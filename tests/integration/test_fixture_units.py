@@ -2938,6 +2938,217 @@ def test_ensure_known_wants_the_refusal_to_name_the_source(source):
         busclient.ensure_known(s, _StoreMachine(s, "b", (403, body)), "ns")
 
 
+class _PersonStore(_PinStore):
+    """A person's records as a directory server keeps them (plan 042):
+    `allowed` (backend not remote) or not. A machine's subscribe is
+    remembered and, with no machine bound, refused 409 SOURCE_IS_SERVICE
+    (never bound); `POST /api/sources/use` binds it; `POST
+    /api/sources/unbind` clears the binding and keeps the machines.
+    `binds_on_connect` plays a server that still binds by connecting;
+    `binds_anyway` one that refuses 409 and binds all the same; `forgetful`
+    one that refuses 409 and remembers nothing; `forgets` one whose unbind
+    forgets the machines and says so; `drops` one whose unbind forgets them
+    and answers `forgotten_machines: 0`."""
+
+    def __init__(self, bound=None, known=(), allowed=True, binds_on_connect=False, forgets=False,
+                 drops=False, binds_anyway=False, forgetful=False):
+        super().__init__(bound=bound, known=known)
+        self.allowed, self.binds_on_connect, self.forgets = allowed, binds_on_connect, forgets
+        self.drops, self.binds_anyway, self.forgetful = drops, binds_anyway, forgetful
+
+    def view(self):
+        machine_source = busclient.MACHINE_SOURCE_ALLOWED if self.allowed else busclient.MACHINE_SOURCE_REFUSED
+        service = {"kind": busclient.SERVICE_KIND, "url": "https://accounts.example.test"}
+        if self.bound is None:
+            return {"user": ident.ALICE, "binding": {"delivery": [service], "signing": []},
+                    "machines": [{"id": m, "name": m, "connected": False, "namespaces": []} for m in self.known],
+                    "machine_source": machine_source}
+        doc = super().view()
+        doc.update(machine_source=machine_source, fallback=service)
+        return doc
+
+    def request(self, method, path, body=None, timeout=None):
+        if method == "POST" and path == "/api/sources/unbind":
+            self.calls.append((method, path, body))
+            if not self.allowed:
+                return 409, {"error": {"code": busclient.SOURCE_IS_SERVICE, "message": "x"}}
+            prev, self.bound = self.bound, None
+            forgot = len(self.known) if self.forgets else 0
+            if self.forgets or self.drops:
+                self.known = []
+            return 200, {"user": ident.ALICE, "unbound": prev is not None, "forgotten_machines": forgot}
+        if method == "POST" and not self.allowed:
+            self.calls.append((method, path, body))
+            return 409, {"error": {"code": busclient.SOURCE_IS_SERVICE, "message": "x"}}
+        return super().request(method, path, body, timeout)
+
+    def admit(self, mid):
+        if not self.allowed:
+            self.calls.append(("subscribe", mid))
+            return 409, {"error": {"code": busclient.SOURCE_IS_SERVICE, "message": "x"}}
+        if self.bound is None and not self.binds_on_connect:
+            self.calls.append(("subscribe", mid))
+            if mid not in self.known and not self.forgetful:
+                self.known.append(mid)
+            if self.binds_anyway:
+                self.bound, self.gen = mid, self.gen + 1
+            return 409, {"error": {"code": busclient.SOURCE_IS_SERVICE, "message": "x"}}
+        return super().admit(mid)
+
+
+def test_ensure_source_binds_a_person_only_by_use():
+    # The account service answers, the machine never seen: presented (409,
+    # remembered, not bound), then bound by POST /api/sources/use.
+    s = _PersonStore()
+    assert busclient.ensure_source(s, _StoreMachine(s, "a"), "ns") == "bound"
+    assert s.bound == "a" and len(_subscribes(s)) == 1
+    assert _moves(s) == [("POST", "/api/sources/use", {"machine_id": "a"})]
+    # Already remembered (a later run): bound with no subscribe.
+    s = _PersonStore(known=["a"])
+    assert busclient.ensure_source(s, _StoreMachine(s, "a"), "ns") == "bound"
+    assert s.bound == "a" and not _subscribes(s)
+    # A person with a machine bound is treated as a local user: moved, the
+    # new machine refused naming the bound one first.
+    s = _PersonStore(bound="b")
+    assert busclient.ensure_source(s, _StoreMachine(s, "a"), "ns") == "moved"
+    assert s.bound == "a" and len(_subscribes(s)) == 1
+    s = _PersonStore(bound="a")
+    assert busclient.ensure_source(s, _StoreMachine(s, "a"), "ns") == "already"
+    assert not _moves(s) and not _subscribes(s)
+
+
+@pytest.mark.parametrize(
+    "store, answer, match",
+    [
+        # A server that binds a person's machine on connecting (the old rule).
+        (lambda: _PersonStore(binds_on_connect=True), None, "409 SOURCE_IS_SERVICE"),
+        # Refused for another reason.
+        (lambda: _PersonStore(), (403, {"error": {"code": busclient.SOURCE_NOT_BOUND}}), "409 SOURCE_IS_SERVICE"),
+        # Refused 409, but never remembered: caught by the read-back, before any bind.
+        (lambda: _PersonStore(), (409, {"error": {"code": busclient.SOURCE_IS_SERVICE}}), "does not list it"),
+    ],
+    ids=["bound-on-connect", "refused-otherwise", "never-remembered"],
+)
+def test_ensure_source_fails_loudly_for_a_person_when_the_server_does_not_do_it(store, answer, match):
+    s = store()
+    with pytest.raises(AssertionError, match=match):
+        busclient.ensure_source(s, _StoreMachine(s, "a", answer), "ns")
+
+
+@pytest.mark.parametrize(
+    "store, match",
+    [
+        (lambda: _PersonStore(binds_anyway=True), "a machine is bound now"),
+        (lambda: _PersonStore(forgetful=True), "does not list it"),
+    ],
+    ids=["409-but-bound", "409-but-not-remembered"],
+)
+def test_a_persons_refusal_is_read_back(store, match):
+    # The 409 alone proves nothing: the machine must be listed, and nothing
+    # bound, before the bind is sent (ensure_source) or the call returns
+    # (ensure_known).
+    for call in (busclient.ensure_source, busclient.ensure_known):
+        s = store()
+        with pytest.raises(AssertionError, match=match):
+            call(s, _StoreMachine(s, "a"), "ns")
+        assert not _moves(s)
+
+
+def test_ensure_source_and_known_refuse_where_only_the_service_answers():
+    # The remote backend (machine_source "refused"): nothing is presented,
+    # nothing asked but the read.
+    for call in (busclient.ensure_source, busclient.ensure_known):
+        s = _PersonStore(allowed=False)
+        with pytest.raises(AssertionError, match="only the account service answers"):
+            call(s, _StoreMachine(s, "a"), "ns")
+        assert not _subscribes(s) and not _moves(s)
+
+
+def test_ensure_known_presents_a_persons_machine_without_binding_it():
+    s = _PersonStore()
+    assert busclient.ensure_known(s, _StoreMachine(s, "b"), "ns") == "presented"
+    assert s.bound is None and "b" in s.known and not _moves(s)
+    assert busclient.ensure_known(s, _StoreMachine(s, "b"), "ns") == "known"
+    assert len(_subscribes(s)) == 1
+    # A server that bound it by connecting: refused loudly.
+    s = _PersonStore(binds_on_connect=True)
+    with pytest.raises(AssertionError, match="want 409 SOURCE_IS_SERVICE"):
+        busclient.ensure_known(s, _StoreMachine(s, "b"), "ns")
+    # A person with a machine bound: as for a local user.
+    s = _PersonStore(bound="a")
+    assert busclient.ensure_known(s, _StoreMachine(s, "b"), "ns") == "presented"
+    assert s.bound == "a"
+
+
+def _unbinds(store):
+    return [c for c in store.calls if c[:2] == ("POST", "/api/sources/unbind")]
+
+
+def test_ensure_service_clears_a_persons_binding_and_keeps_the_machines():
+    s = _PersonStore(bound="a", known=["b"])
+    assert busclient.ensure_service(s) == "unbound"
+    assert s.bound is None and s.known == ["b", "a"] and _unbinds(s) == [("POST", "/api/sources/unbind", {})]
+    assert busclient.ensure_service(s) == "already" and len(_unbinds(s)) == 1
+    # The remote backend: nothing to clear, nothing sent.
+    s = _PersonStore(allowed=False)
+    assert busclient.ensure_service(s) == "service-only" and not _unbinds(s)
+    # An unbind that forgot the person's machines is wrong, whether it says
+    # so or answers 0.
+    s = _PersonStore(bound="a", forgets=True)
+    with pytest.raises(AssertionError, match="forgotten_machines 0"):
+        busclient.ensure_service(s)
+    s = _PersonStore(bound="a", known=["b"], drops=True)
+    with pytest.raises(AssertionError, match="dropped machines"):
+        busclient.ensure_service(s)
+    # A local user: the account service never answers for them.
+    s = _PinStore(bound="a")
+    with pytest.raises(AssertionError, match="never answers for a local user"):
+        busclient.ensure_service(s)
+    assert [c for c in s.calls if c[0] == "POST"] == []
+
+
+def test_rest_source_leaves_a_person_with_the_service_and_a_local_user_on_their_default():
+    s = _PersonStore(bound="a")
+    assert busclient.rest_source(s, _StoreMachine(s, "d"), "ns") == "unbound" and s.bound is None
+    s = _PinStore(bound="a")
+    assert busclient.rest_source(s, _StoreMachine(s, "d"), "ns") == "moved" and s.bound == "d"
+
+
+def _source_fixture(name):
+    return json.loads((dc.REPO_ROOT / "crates" / "fixtures" / "sources" / name).read_text())
+
+
+def test_the_sources_documents_read_as_the_helpers_read_them():
+    # The server's own documents (crates/fixtures/sources, pinned by the Go
+    # and Rust shape tests): who answers, read as busclient reads it.
+    for name, machine_source in (("service.json", busclient.MACHINE_SOURCE_REFUSED),
+                                 ("service-not-delivering.json", busclient.MACHINE_SOURCE_REFUSED),
+                                 ("service-machine-allowed.json", busclient.MACHINE_SOURCE_ALLOWED)):
+        doc = _source_fixture(name)
+        assert busclient.is_person(doc) and doc["machine_source"] == machine_source, name
+        assert busclient.service_answers(doc) and busclient.bound_id(doc) is None, name
+        assert "account service answers" in busclient.describe_sources(doc), name
+    doc = _source_fixture("machine-over-service.json")
+    assert busclient.is_person(doc) and not busclient.service_answers(doc)
+    assert busclient.bound_id(doc) == "9a60b03902c5bf02d5b6da8f8cc14657"
+    assert doc["fallback"]["kind"] == busclient.SERVICE_KIND
+    # The local user's document (no machine_source), as _PinStore plays it.
+    local = _PinStore(bound="a").view()
+    assert not busclient.is_person(local) and not busclient.service_answers(local) and busclient.bound_id(local) == "a"
+    refusal = _source_fixture("source-is-service.json")
+    assert refusal["error"]["code"] == busclient.SOURCE_IS_SERVICE
+
+
+def test_the_busclient_words_match_the_server():
+    types = (dc.REPO_ROOT / "internal" / "config" / "types.go").read_text()
+    assert f'ErrSourceIsService = "{busclient.SOURCE_IS_SERVICE}"' in types
+    assert f'MachineSourceAllowed = "{busclient.MACHINE_SOURCE_ALLOWED}"' in types
+    assert f'MachineSourceRefused = "{busclient.MACHINE_SOURCE_REFUSED}"' in types
+    assert 'json:"machine_source,omitempty"' in types
+    src = (dc.REPO_ROOT / "internal" / "source" / "source.go").read_text()
+    assert f'KindService = "{busclient.SERVICE_KIND}"' in src
+
+
 @pytest.fixture
 def waits(monkeypatch):
     """What the busclient helpers wait for, recorded instead of slept."""
@@ -3106,6 +3317,17 @@ def test_bound_id_reads_one_machine_and_refuses_a_split_binding():
     assert busclient.bound_id({"binding": {"delivery": one, "signing": one}}) == "a"
     with pytest.raises(AssertionError, match="not one machine"):
         busclient.bound_id({"binding": {"delivery": one, "signing": [{"kind": "machine", "id": "b"}]}})
+    # The service is the sole source only as one delivery entry with signing
+    # empty; mixed with a machine it is an invalid answer, not "the service".
+    svc = {"kind": busclient.SERVICE_KIND, "url": "https://accounts.example.test"}
+    assert busclient.service_answers({"binding": {"delivery": [svc], "signing": []}})
+    for mixed in ({"delivery": [svc, one[0]], "signing": one},
+                  {"delivery": [svc], "signing": one},
+                  {"delivery": [one[0], svc], "signing": []}):
+        with pytest.raises(AssertionError, match="beside a machine"):
+            busclient.service_answers({"binding": mixed})
+        with pytest.raises(AssertionError):
+            busclient.bound_id({"binding": mixed})
     view = _PinStore(bound="a", known=["b"]).view()
     assert busclient.known_ids(view) == {"a", "b"} and "bound a" in busclient.describe_sources(view)
 
@@ -5571,7 +5793,8 @@ def test_the_delivery_words_match_the_servers():
     assert f'%q%s: {dfx.ASKING_THE_SERVICE}, deadline %s"' in hosted
     assert 'for shed %q%s: ' + dfx.ASKING_THE_SERVICE in hosted
     serve = (root / "cmd" / "shed-server" / "serve.go").read_text()
-    assert dfx.BINDING_REMOVED.replace('"{user}"', "%q") in serve
+    # The whole line, up to its closing quote: a reworded line fails here.
+    assert dfx.BINDING_MOVED.replace('"{user}"', "%q") + '", e.User)' in serve
 
 
 def test_the_hosted_cases_words_match_the_servers():
@@ -5585,6 +5808,95 @@ def test_the_hosted_cases_words_match_the_servers():
     assert '" from the account service"' in provision
     directory = (dc.REPO_ROOT / "internal" / "config" / "directory.go").read_text()
     assert tdh.SCRIPT_KEY_REFUSED + "; remove script: true" in directory
+
+
+def test_the_plan_042_words_match_the_server_and_the_cli():
+    import test_delivery_hosted as tdh
+
+    pin = (dc.REPO_ROOT / "internal" / "plugin" / "pin.go").read_text()
+    assert dfx.MACHINE_CHOSEN.replace('"{user}"', "%q") in pin
+    assert dfx.SERVICE_AGAIN.replace('"{user}"', "%q") in pin
+    store = (dc.REPO_ROOT / "internal" / "source" / "store.go").read_text()
+    assert f"const FileVersion = {dfx.BINDINGS_VERSION}\n" in store
+    file_go = (dc.REPO_ROOT / "internal" / "source" / "file.go").read_text()
+    assert f'const FileName = "{dfx.BINDINGS_FILE}"' in file_go
+    cli = (dc.REPO_ROOT / "cmd" / "shed" / "source.go").read_text()
+    # Each word as the CLI formats it for "you" (sourceWho), "yours"
+    # (sourceWhose) and `shed source use` with no --user.
+    assert ('"Credential source for %s on %s: the account service (%s). A machine of %s can answer here instead: '
+            '%s <machine>.\\n"') in cli
+    assert tdh.USE_OFFERED == "A machine of yours can answer here instead: shed source use <machine>."
+    assert '"Machine %s is now the credential source for %s on %s.\\n"' in cli
+    assert tdh.NOW_THE_SOURCE == "is now the credential source for you on {entry}."
+    assert '"Unbind it and the account service (%s) answers again."' in cli
+    assert tdh.FALLBACK_LINE == "Unbind it and the account service ("
+    assert '"Machine %s no longer answers: the account service answers for %s on %s again.\\n"' in cli
+    assert tdh.SERVICE_AGAIN_CLI == "the account service answers for you on {entry} again."
+
+
+def test_server_process_parses_its_scripts_output():
+    # No host tool needed: the script's words and the parser.
+    assert dlv.parse_server_process("123 4567\n") == (123, "4567")
+    for bad in ("", "123", "x 1", "0 1", "1 2 3"):
+        with pytest.raises(ValueError):
+            dlv.parse_server_process(bad)
+    assert "sport = :8443" in dlv.server_process_script(8443)
+
+
+@pytest.mark.skipif(not (shutil.which("ss") or shutil.which("lsof")),
+                    reason="neither ss nor lsof is on PATH: the live listener check needs one")
+def test_server_process_reads_the_listener_on_this_host():
+    # A port this process listens on: its own pid, and a start time.
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        pid, start = dlv.server_process(s.getsockname()[1])
+    assert pid == os.getpid() and start
+    # Nothing listening: a failure, never a guess. The port stays bound (and
+    # not listening) through the check, so nothing else can take it.
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        with pytest.raises(AssertionError, match="cannot read the process serving port"):
+            dlv.server_process(s.getsockname()[1])
+
+
+def test_bindings_entry_reads_one_users_records():
+    text = json.dumps({
+        "version": 2, "last_generation": 7, "directory_issuer": "https://accounts.example.test",
+        "users": [{"user": "itest-alice", "origin": "directory"}, {"user": "dev", "origin": "local"}],
+        "bindings": [{"user": "dev", "delivery": [{"kind": "machine", "id": "d" * 32}],
+                      "signing": [{"kind": "machine", "id": "d" * 32}], "generation": 7}],
+        "machines": [{"user": "itest-alice", "id": "a" * 32, "name": "laptop", "first_seen": "2026-11-28T09:00:00Z"},
+                     {"user": "dev", "id": "d" * 32, "name": "desk"},
+                     {"user": "itest-alice", "id": "b" * 32, "name": "other"}],
+    })
+    # Remembered machines and no binding: a person the service answers for.
+    assert dfx.bindings_entry(text, "itest-alice") == {
+        "origin": "directory", "machines": ["a" * 32, "b" * 32], "binding": None,
+        "first_seen": {"a" * 32: "2026-11-28T09:00:00Z", "b" * 32: None}}
+    got = dfx.bindings_entry(text, "dev")
+    assert got["origin"] == "local" and got["machines"] == ["d" * 32] and got["binding"]["generation"] == 7
+    assert dfx.bindings_entry(text, "nobody") == {"origin": None, "machines": [], "first_seen": {}, "binding": None}
+    # Empty lists may be null.
+    assert dfx.bindings_entry(json.dumps({"version": 2, "users": None, "bindings": None, "machines": None}), "x") == {
+        "origin": None, "machines": [], "first_seen": {}, "binding": None}
+
+
+@pytest.mark.parametrize(
+    "text, match",
+    [
+        ("{", "not JSON"),
+        (json.dumps({"version": 1, "bindings": [], "machines": []}), "version 1, want 2"),
+        (json.dumps([]), "version 'list', want 2"),
+        (json.dumps({"version": 2, "users": {}}), "users is not a list"),
+        (json.dumps({"version": 2, "users": [{"user": "u", "origin": "local"}, {"user": "u", "origin": "local"}]}),
+         "'u' has 2 entries"),
+    ],
+    ids=["not-json", "version-1", "not-an-object", "users-not-a-list", "two-entries"],
+)
+def test_bindings_entry_refuses_what_is_not_a_version_2_record(text, match):
+    with pytest.raises(ValueError, match=match):
+        dfx.bindings_entry(text, "u")
 
 
 def test_delivery_entries_and_the_document():
@@ -6355,3 +6667,41 @@ def test_person_shed_records_its_name_only_after_the_create_succeeds(monkeypatch
     shed = env.person_shed()
     assert env.shared.person == shed["name"] and env.made == []
     assert env.shared.created == 1 and env.shared.ids == {shed["name"]: "id-p"}
+
+
+def test_the_person_cases_shared_shed_is_kept_only_once_made(monkeypatch):
+    # A failed create is deleted at once and never becomes the shared shed;
+    # one whose deletion cannot be confirmed stays pending for the teardown.
+    from types import SimpleNamespace
+
+    import test_delivery_hosted as tdh
+
+    created, deleted = [], []
+    outcomes = [AssertionError("create refused"), AssertionError("create refused"), None]
+    deletes = [None, AssertionError("still there")]
+
+    def create(h, name):
+        created.append(name)
+        e = outcomes.pop(0)
+        if e:
+            raise e
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    def delete(env, who, name):
+        deleted.append(name)
+        e = deletes.pop(0)
+        if e:
+            raise e
+
+    monkeypatch.setattr(tdh, "_create", create)
+    monkeypatch.setattr(tdh, "_delete", delete)
+    h = SimpleNamespace(users=None, alice=None)
+    pm = tdh.PersonMachine(h=h, machine=None, cert=None, ident=None, work=None)
+    with pytest.raises(AssertionError, match="create refused"):
+        pm.create_shared("a")
+    assert pm.shed is None and pm.pending == set() and deleted == ["a"]
+    with pytest.raises(AssertionError, match="create refused") as e:
+        pm.create_shared("b")
+    assert pm.shed is None and pm.pending == {"b"} and "still there" in "".join(e.value.__notes__)
+    pm.create_shared("c")
+    assert pm.shed == "c" and pm.pending == {"b"} and created == ["a", "b", "c"]

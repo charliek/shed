@@ -18,7 +18,18 @@
 // MaxMachinesPerUser are remembered per user: when a new one arrives at the
 // limit the least recently seen machine that is not the bound one is
 // forgotten (a broker with a fresh state directory is a new machine every
-// time, so an unbounded list would be a slow leak).
+// time, so an unbounded list would be a slow leak). A user may have
+// remembered machines and no binding (a directory user whose machines have
+// presented themselves while the account service answers for them, or one
+// who unbound).
+//
+// Each user's entry (their binding and machines) records the origin of the
+// user it was made for: delivery.OriginLocal or delivery.OriginDirectory,
+// given by the caller, which knows the configuration (the store reads
+// none). The store as a whole records the account service its directory
+// entries belong to (DirectoryIssuer). An operation given an origin other
+// than the entry's fails with ErrOriginMismatch: a name's origin changes only
+// between starts, and the start-up rule (Retain) has then dropped the entry.
 //
 // # Rules
 //
@@ -29,10 +40,16 @@
 //     the caller can log it. A machine that is not admitted is still
 //     remembered (so the user can move the binding to it), and the Decision
 //     names the bound machine for the refusal.
+//   - Remembering (Remember): as Admit, but it never binds. The caller uses
+//     it for a user whose machine is bound only by an explicit move (a
+//     directory user, plan 042). An unchanged, known machine is not a write.
 //   - Move (Use): both slots are set to a machine already remembered for the
-//     user. Moving to the machine already bound changes nothing and writes
-//     nothing. Who may move is the caller's decision; the store records the
-//     mover string it is given in BoundBy.
+//     user, whether or not the user has a binding. Moving to the machine
+//     already bound changes nothing and writes nothing. Who may move is the
+//     caller's decision; the store records the mover string it is given in
+//     BoundBy.
+//   - Clearing (ClearBinding) removes the binding and keeps the machines;
+//     Drop forgets the whole entry.
 //   - Generation: every bind and every move (and the adoption of the implicit
 //     user's binding) takes the next value of one store-wide counter that is
 //     saved with the records and never goes back, so a user's generation
@@ -56,20 +73,31 @@
 // which under the same one-time rule as the upgrade marker
 // (backend.UsersUpgrade). Nothing in this package calls either.
 //
-// A user removed from the configuration keeps their records until
-// RetainUsers drops them. Because the key is a name, a name configured again
-// later (the same person or someone else) would inherit those records: their
-// machines would be refused, naming the old bound machine, until they moved
-// the binding to one of their own. The old machine itself can never be served
+// A user removed from the configuration keeps their records until Retain
+// drops them. Because the key is a name, a name configured again later (the
+// same person or someone else) would inherit those records: their machines
+// would be refused, naming the old bound machine, until they moved the
+// binding to one of their own. The old machine itself can never be served
 // for the new owner unless it authenticates with a key of the new owner,
 // because admission is always asked for the caller's own user. To make a
 // reused name start clean, whoever opens the store for the bus must call
-// RetainUsers at every start, after the one-time adoption step, with the
-// configured user names (or only ImplicitUser when there is no user list), so
-// the records of a name that is no longer configured are gone before the name
-// can come back. RetainUsers refuses an empty list (ErrNoUsersToKeep), so a
-// caller that builds the list from a configuration that failed to load cannot
-// wipe the store.
+// Retain at every start, after the one-time adoption step, keeping a local
+// entry only for a configured user name (or only ImplicitUser when there is
+// no user list) and a directory entry only while its name is still a
+// directory user of the same account service, so the records of a name that
+// is no longer configured, or whose origin or account service changed, are
+// gone before the name can come back.
+//
+// # Version 1
+//
+// A file of version 1 (shed-server 0.10 to 0.12) has no origin on its
+// entries and no DirectoryIssuer. It loads with every entry unstamped, and
+// no operation but Normalize saves while it is so (ErrNotNormalized):
+// whoever opens the store calls Normalize first at start, before anything
+// else uses it, which stamps each entry with the origin its decide function
+// answers (or drops it) and saves version 2 once. An older shed-server
+// refuses a version 2 file (ErrNewerVersion), so a server is not rolled back
+// past this change.
 //
 // # Concurrency and the locking contract
 //
@@ -81,7 +109,8 @@
 //     atomic pointer: they take no lock, never wait for a writer or for the
 //     disk, and may be called while the caller holds any lock (the bus
 //     registry's lock included).
-//   - Writes (Admit, Use, AdoptImplicit, Drop, RetainUsers) are serialized by
+//   - Writes (Admit, Remember, Use, ClearBinding, AdoptImplicit, Drop,
+//     Normalize, Retain) are serialized by
 //     one store-wide mutex that is held across the save. A save that fails
 //     fails the operation and leaves the in-memory state as it was. Writes
 //     must not be called while holding a lock that a path without a deadline
@@ -110,13 +139,14 @@
 //     file under the one store-wide lock, and a refused machine is remembered
 //     too. Storage is bounded (MaxMachinesPerUser), write volume is not. The
 //     caller rate-limits, per user, the admissions that would write (Admit
-//     reports NewMachine, NameChanged and KeyFingerprintChanged), so one
-//     user's broker cycling ids or names cannot keep the disk and every other
-//     user's admission waiting.
-//   - Drop, AdoptImplicit and RetainUsers change bindings like a move does,
-//     but return no generation to compare. They run either at start-up,
-//     before any listener can register, or under the caller's per-user lock
-//     for every user they touch (`shed source unbind` is a Drop under it).
+//     and Remember report NewMachine, NameChanged and
+//     KeyFingerprintChanged), so one user's broker cycling ids or names
+//     cannot keep the disk and every other user's admission waiting.
+//   - ClearBinding, Drop, AdoptImplicit, Normalize and Retain change
+//     bindings like a move does, but return no generation to compare. They
+//     run either at start-up, before any listener can register, or under
+//     the caller's per-user lock for every user they touch (`shed source
+//     unbind` is a Drop or a ClearBinding under it).
 //
 // # The file
 //
@@ -135,9 +165,10 @@
 // starting with no bindings instead would let the next machine to connect
 // become each user's source. A file that cannot be read, is not valid UTF-8,
 // does not parse, lacks any field (or holds null for one), holds an invalid
-// record, holds a user's machines without that user's binding, holds more
-// than MaxMachinesPerUser machines for a user, or has a newer version fails
-// OpenFileBindings. The store never writes such a file: every save is
+// record, holds a user's records without that user's entry or an entry with
+// no records or no valid origin (version 1: holds a user's machines without
+// that user's binding), holds more than MaxMachinesPerUser machines for a
+// user, or has a newer version fails OpenFileBindings. The store never writes such a file: every save is
 // checked by decoding it as a load would, before it is written. See
 // OpenFileBindings for what an operator does to recover.
 //
@@ -145,9 +176,10 @@
 // at once and reports it. The store cannot tell a first start from a file
 // that was deleted, or left out of a restore of the state directory: in both
 // cases no user has a binding, and the first machine to connect for each
-// user becomes its source. So the caller logs one warning when the store was
+// local user becomes its source. So the caller logs one warning when the store was
 // newly started (StartedEmptyWarning), saying that no source bindings exist,
-// that the first machine to connect for each user will become its source,
+// that the first machine to connect for a local user will become its source
+// (a user of the account service chooses one with `shed source use`),
 // and that if the server had bindings before, every user should check
 // `shed source status`. Starting empty on purpose is also how an operator
 // discards the pins.
@@ -162,6 +194,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/delivery"
 )
 
 // ImplicitUser is the user of a server with no user list.
@@ -171,10 +204,12 @@ const ImplicitUser = ""
 const KindMachine = "machine"
 
 // KindService is the delivery slot's kind in GET /api/sources for a user
-// the account service answers for (a directory user): {"kind": "service",
-// "url": <the directory's URL>}, with "state": StateNotDelivering when the
-// service does not deliver to this server. It is never stored. The shapes
-// are pinned by crates/fixtures/sources/service*.json.
+// the account service answers for (a directory user with no bound machine):
+// {"kind": "service", "url": <the directory's URL>}, with "state":
+// StateNotDelivering when the service does not deliver to this server; and
+// the kind of the document's "fallback" when a directory user's bound
+// machine answers. It is never stored. The shapes are pinned by
+// crates/fixtures/sources/{service*,machine-over-service}.json.
 const KindService = "service"
 
 // StateNotDelivering is a service Ref's state when the account service has
@@ -195,6 +230,9 @@ const MaxMachineNameBytes = 63
 // MaxTextBytes bounds the other strings the store keeps: a key fingerprint
 // and the mover recorded in BoundBy.
 const MaxTextBytes = 256
+
+// MaxIssuerBytes bounds DirectoryIssuer, the account service's URL.
+const MaxIssuerBytes = 2048
 
 var (
 	// ErrInvalidMachine: a machine id, name or key fingerprint is not well
@@ -221,9 +259,18 @@ var (
 	// ErrGenerationExhausted: the store-wide generation counter is at its
 	// maximum, so no bind, move or adoption can take a new generation.
 	ErrGenerationExhausted = errors.New("source: binding generation counter is exhausted")
-	// ErrNoUsersToKeep: RetainUsers was given no user to keep (which would
-	// drop every record). With no user list the caller keeps ImplicitUser.
-	ErrNoUsersToKeep = errors.New("source: RetainUsers needs at least one user to keep")
+	// ErrInvalidOrigin: an origin is neither delivery.OriginLocal nor
+	// delivery.OriginDirectory, or is OriginDirectory for ImplicitUser.
+	ErrInvalidOrigin = errors.New("source: invalid user origin")
+	// ErrOriginMismatch: an operation was given an origin other than the
+	// one the user's entry was made for.
+	ErrOriginMismatch = errors.New("source: the user's records were made for a user of another origin")
+	// ErrNotNormalized: a store read from a version 1 file was asked to save
+	// (or to Retain) before Normalize stamped its entries.
+	ErrNotNormalized = errors.New("source: binding store read from version 1 is not normalized yet")
+	// ErrInvalidIssuer: a directory issuer is not up to MaxIssuerBytes of
+	// UTF-8 without control characters.
+	ErrInvalidIssuer = errors.New("source: invalid directory issuer")
 )
 
 // Ref names one thing a slot points at.
@@ -299,14 +346,16 @@ func (m Machine) seen() time.Time {
 	return m.FirstSeen
 }
 
-// Decision is the outcome of Admit.
+// Decision is the outcome of Admit and Remember.
 type Decision struct {
 	// Admitted: the machine is the user's bound machine.
 	Admitted bool
 	// Binding is the user's binding after the call; its Generation is what
-	// the caller checks with Current.
+	// the caller checks with Current. Zero when the user has none (Remember
+	// only: Admit always leaves one).
 	Binding Binding
-	// Bound is the bound machine (for a refusal, the one to name).
+	// Bound is the bound machine (for a refusal, the one to name); zero
+	// when the user has no binding.
 	Bound Machine
 	// Machine is the presenting machine as the store now remembers it.
 	Machine Machine
@@ -349,17 +398,49 @@ type Adoption struct {
 	Machines int
 }
 
+// Entry names one user's entry: the user and the origin it was made for.
+type Entry struct {
+	User   string
+	Origin string
+}
+
+// Normalized is the outcome of Normalize.
+type Normalized struct {
+	// Upgraded: the store was read from version 1 and is now saved as
+	// version 2. False when there was nothing to do.
+	Upgraded bool
+	// Dropped are the users whose entries decide dropped, sorted.
+	Dropped []string
+}
+
 // Bindings is the seam the bus and the source routes use.
 type Bindings interface {
-	// Admit records machine m for user and decides whether it is the user's
-	// source, binding it if the user has none. m.ID must be a valid,
-	// non-empty id; m.FirstSeen and m.LastSeen are ignored.
-	Admit(user string, m Machine) (Decision, error)
-	// Use moves user's binding to a machine already remembered for them;
-	// by is recorded in BoundBy.
+	// Admit records machine m for user, whose origin is origin, and decides
+	// whether it is the user's source, binding it if the user has none.
+	// m.ID must be a valid, non-empty id; m.FirstSeen and m.LastSeen are
+	// ignored. ErrOriginMismatch when the user's entry has another origin.
+	Admit(user, origin string, m Machine) (Decision, error)
+	// Remember is Admit that never binds: it records or updates m (a new
+	// id, a changed name or key fingerprint, eviction at the limit) and
+	// reports, as Admit does, whether m is the bound machine (never, when
+	// the user has no binding). An unchanged, known machine is not a write:
+	// only its in-memory last-seen time is refreshed, as Seen does.
+	Remember(user, origin string, m Machine) (Decision, error)
+	// Use moves user's binding to a machine already remembered for them,
+	// binding a user who has machines and no binding; by is recorded in
+	// BoundBy.
 	Use(user, machineID, by string) (Move, error)
+	// ClearBinding removes user's binding and keeps their machines; it
+	// reports whether there was one (with none nothing is written).
+	ClearBinding(user string) (bool, error)
 	// Get returns the user's binding.
 	Get(user string) (Binding, bool)
+	// Origin returns the origin user's entry was made for; false when the
+	// user has none ("" for an entry of a version 1 store before Normalize).
+	Origin(user string) (string, bool)
+	// DirectoryIssuer is the account service the store's directory entries
+	// belong to, "" when none.
+	DirectoryIssuer() string
 	// Machines returns the machines remembered for user, oldest first.
 	Machines(user string) []Machine
 	// Bound returns user's binding and its bound machine as one moment of
@@ -380,14 +461,24 @@ type Bindings interface {
 	// writes, so the calling rule for writes applies to it.
 	Seen(user, machineID string) bool
 	// AdoptImplicit makes the implicit user's binding and machines the named
-	// user's, or drops them when that user already has records.
+	// user's (an entry of origin local), or drops them when that user
+	// already has records.
 	AdoptImplicit(user string) (Adoption, error)
 	// Drop forgets user's binding and machines; it reports whether there
 	// were any.
 	Drop(user string) (bool, error)
-	// RetainUsers forgets the records of every user not in keep and returns
-	// their names. An empty keep is refused with ErrNoUsersToKeep.
-	RetainUsers(keep []string) ([]string, error)
+	// Normalize is the first step at start: for a store read from version
+	// 1 it stamps each entry with the origin decide answers for its user,
+	// or drops it when decide answers "", sets DirectoryIssuer to issuer
+	// when an entry was stamped delivery.OriginDirectory (else to ""), and
+	// saves version 2 once. A store not read from version 1 is left as it
+	// is, and nothing is written.
+	Normalize(decide func(user string) string, issuer string) (Normalized, error)
+	// Retain forgets every entry keep refuses (given the user and the
+	// entry's origin), sets DirectoryIssuer to issuer, saves both in one
+	// write (none when nothing changes), and returns the entries it forgot,
+	// sorted by user. ErrNotNormalized before Normalize.
+	Retain(keep func(user, origin string) bool, issuer string) ([]Entry, error)
 }
 
 // Options configure a store.
@@ -423,6 +514,23 @@ func validText(s string) bool {
 // validKeyFingerprint reports whether fp is empty or short text.
 func validKeyFingerprint(fp string) bool {
 	return len(fp) <= MaxTextBytes && validText(fp)
+}
+
+// validIssuer reports whether issuer can be recorded as DirectoryIssuer.
+func validIssuer(issuer string) bool {
+	return len(issuer) <= MaxIssuerBytes && validText(issuer)
+}
+
+// checkOrigin accepts delivery.OriginLocal for any user and
+// delivery.OriginDirectory for a named one (the implicit user is local).
+func checkOrigin(user, origin string) error {
+	switch {
+	case origin == delivery.OriginLocal:
+		return nil
+	case origin == delivery.OriginDirectory && user != ImplicitUser:
+		return nil
+	}
+	return fmt.Errorf("%w: %q for user %q", ErrInvalidOrigin, origin, user)
 }
 
 // validMover reports whether by can be recorded in BoundBy.

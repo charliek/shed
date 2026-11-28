@@ -53,6 +53,9 @@ type fakeSourcesServer struct {
 	queries   []string
 	uses      []map[string]any
 	unbinds   []map[string]any
+	// busyLists is how many reads of the document answer 503 SOURCE_BUSY
+	// (another request holds the user's gate) before they answer again.
+	busyLists int
 	// beforeUse, when set, runs as a POST arrives, before it moves (with the
 	// fake's lock held): another client's move that lands between the CLI's
 	// list and its move.
@@ -75,6 +78,12 @@ func (f *fakeSourcesServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/sources":
 		f.queries = append(f.queries, r.URL.RawQuery)
+		if f.busyLists > 0 {
+			f.busyLists--
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(config.NewAPIError(config.ErrSourceBusy, "another request for this user's credential source is in progress"))
+			return
+		}
 		resp := f.resp
 		if u := r.URL.Query().Get("user"); u != "" {
 			resp.User = u
@@ -100,6 +109,12 @@ func (f *fakeSourcesServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.resp.Binding != nil {
 				gen = f.resp.Binding.Generation + 1
 			}
+			// A person's first machine replaces the service, which the
+			// document then names as the fallback; later moves keep it.
+			if svc := f.resp.Service(); svc != nil && f.resp.Fallback == nil {
+				fb := *svc
+				f.resp.Fallback = &fb
+			}
 			f.resp.Binding = srcBinding(id)
 			f.resp.Binding.Generation = gen
 			f.resp.Binding.BoundBy = "user alice with key SHA256:x"
@@ -110,12 +125,19 @@ func (f *fakeSourcesServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.unbinds = append(f.unbinds, body)
 		// As the server does: the binding and the machines go; nothing to
-		// clear is answered unbound false.
+		// clear is answered unbound false. A person's clear (the document
+		// allows a machine) keeps the machines, and the service answers.
 		resp := config.SourceUnbindResponse{User: f.resp.User}
 		if u, _ := body["user"].(string); u != "" {
 			resp.User = u
 		}
-		if id := f.resp.Binding.MachineID(); id != "" {
+		if id := f.resp.Binding.MachineID(); id != "" && f.resp.MachineSource == config.MachineSourceAllowed {
+			resp.Unbound = true
+			prev, _ := findSourceMachine(f.resp.Machines, id)
+			resp.Previous = &config.SourceMachineRef{ID: id, Name: prev.Name}
+			f.resp.Binding = &config.SourceBinding{Delivery: []config.SourceRef{*f.resp.Fallback}, Signing: []config.SourceRef{}}
+			f.resp.Fallback = nil
+		} else if id != "" {
 			resp.Unbound, resp.ForgottenMachines = true, len(f.resp.Machines)
 			prev, _ := findSourceMachine(f.resp.Machines, id)
 			resp.Previous = &config.SourceMachineRef{ID: id, Name: prev.Name}
@@ -836,11 +858,12 @@ func TestReportErrorLeavesOtherCommandsAlone(t *testing.T) {
 	}
 }
 
-// TestSourceForAServiceUser: for a user the account service answers for, the
-// server's document names the service and no machine. `shed source ls` and
-// `status` say so (and, for a server not delivering, that too); `use` and
-// `unbind` read the document first and change nothing, sending no move and
-// no unbind.
+// TestSourceForAServiceUser: for a user only the account service answers
+// for (a remote-backend server: "machine_source": "refused"), the server's
+// document names the service and no machine. `shed source ls` and `status`
+// say so (and, for a server not delivering, that too); `use` and `unbind`
+// read the document first and change nothing, sending no move and no
+// unbind.
 func TestSourceForAServiceUser(t *testing.T) {
 	f := sourcesRig(t, srcLaptop)
 	f.resp.Machines = []config.SourceMachine{}
@@ -848,6 +871,7 @@ func TestSourceForAServiceUser(t *testing.T) {
 		Delivery: []config.SourceRef{{Kind: "service", URL: "https://accounts.example.test"}},
 		Signing:  []config.SourceRef{},
 	}
+	f.resp.MachineSource = config.MachineSourceRefused
 	for _, args := range [][]string{{"source", "status"}, {"source", "ls"}} {
 		out, err := runShed(t, args...)
 		if err != nil || !strings.Contains(out, "Credential source for you on srv: the account service (https://accounts.example.test); no machine answers here.") ||
@@ -874,5 +898,216 @@ func TestSourceForAServiceUser(t *testing.T) {
 	}
 	if len(f.usesSnapshot()) != 0 || len(f.unbindsSnapshot()) != 0 {
 		t.Fatalf("a move or unbind was sent: %v %v", f.usesSnapshot(), f.unbindsSnapshot())
+	}
+}
+
+// personRig is a client whose server's account service answers for alice
+// on a server that lets her machines answer instead ("machine_source":
+// "allowed"), with machines remembered for her.
+func personRig(t *testing.T, machines ...config.SourceMachine) *fakeSourcesServer {
+	t.Helper()
+	f := sourcesRig(t, machines...)
+	f.resp.Binding = &config.SourceBinding{
+		Delivery: []config.SourceRef{{Kind: "service", URL: "https://accounts.example.test"}},
+		Signing:  []config.SourceRef{},
+	}
+	f.resp.MachineSource = config.MachineSourceAllowed
+	return f
+}
+
+// TestSourceForAPersonWhoMayUseAMachine: where the account service answers
+// and a machine may answer instead, `status` and `ls` say so and list the
+// machines (or say none has connected), `--json` carries machine_source,
+// and `use` sends the move it is asked for.
+func TestSourceForAPersonWhoMayUseAMachine(t *testing.T) {
+	f := personRig(t)
+	for _, args := range [][]string{{"source", "status"}, {"source", "ls"}} {
+		out, err := runShed(t, args...)
+		if err != nil || !strings.Contains(out, "Credential source for you on srv: the account service (https://accounts.example.test). A machine of yours can answer here instead: shed source use <machine>.") ||
+			!strings.Contains(out, "No machine of yours has connected to this server yet: open the desktop app signed in to it.") {
+			t.Fatalf("%v with no machine = %q, %v", args, out, err)
+		}
+	}
+	f.resp.Machines = []config.SourceMachine{srcLaptop}
+	out, err := runShed(t, "source", "status")
+	if err != nil || !strings.Contains(out, "A machine of yours can answer here instead") || !strings.Contains(out, "laptop") ||
+		!strings.Contains(out, shortSourceID(srcLaptop.ID)) || strings.Contains(out, "no machine answers here") {
+		t.Fatalf("status with a machine = %q, %v", out, err)
+	}
+	if out, err := runShed(t, "source", "status", "--user", "bob"); err != nil || !strings.Contains(out, "A machine of user bob's can answer here instead: shed source use --user bob <machine>.") {
+		t.Fatalf("status --user = %q, %v", out, err)
+	}
+	out, err = runShed(t, "source", "status", "--json")
+	var st sourceStatus
+	if err != nil || json.Unmarshal([]byte(out), &st) != nil || st.Service == nil || st.MachineSource != "allowed" || st.Fallback != nil || st.Source != nil {
+		t.Fatalf("status --json = %q, %v", out, err)
+	}
+
+	out, err = runShed(t, "source", "use", "laptop")
+	if err != nil || !strings.Contains(out, `Machine "laptop" (9a60b039) is now the credential source for you on srv.`) ||
+		!strings.Contains(out, "within about 30 s") {
+		t.Fatalf("use = %q, %v", out, err)
+	}
+	if u := f.usesSnapshot(); len(u) != 1 || u[0]["machine_id"] != srcLaptop.ID {
+		t.Fatalf("use posted %v", u)
+	}
+
+	// The move named the service as the fallback; a move to another machine
+	// keeps it, and the unbind after them hands back to the service.
+	if fb := f.resp.Fallback; fb == nil || fb.Kind != "service" || fb.URL != "https://accounts.example.test" {
+		t.Fatalf("after the first move the fallback is %+v, want the service", fb)
+	}
+	f.resp.Machines = []config.SourceMachine{srcLaptop, srcDesk}
+	if _, err := runShed(t, "source", "use", srcDesk.ID); err != nil || f.resp.Binding.MachineID() != srcDesk.ID || f.resp.Fallback == nil {
+		t.Fatalf("second move = %v, binding %+v, fallback %+v", err, f.resp.Binding, f.resp.Fallback)
+	}
+	if out, err := runShed(t, "source", "unbind"); err != nil || !strings.Contains(out, "the account service answers for you on srv again") {
+		t.Fatalf("unbind after the moves = %q, %v", out, err)
+	}
+	// With no binding there is nothing to clear: the server says so.
+	if out, err := runShed(t, "source", "unbind"); err != nil || out != "No machine answers for you on srv: the account service does; nothing changed.\n" {
+		t.Fatalf("unbind with none = %q, %v", out, err)
+	}
+}
+
+// TestSourceUseHintNamesTheServer: the `shed source use` that status
+// suggests acts on the server it read: -s when that is not the default
+// (another server may remember a machine of the same name), quoted for a
+// shell where the name needs it, beside --user.
+func TestSourceUseHintNamesTheServer(t *testing.T) {
+	personRig(t, srcLaptop)
+	entry, err := clientConfig.GetServer("srv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putServerEntry(t, "other", *entry)
+	putServerEntry(t, "my srv's", *entry)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"source", "status"}, "can answer here instead: shed source use <machine>."},
+		{[]string{"-s", "srv", "source", "status"}, "can answer here instead: shed source use <machine>."},
+		{[]string{"-s", "other", "source", "status"}, "can answer here instead: shed -s other source use <machine>."},
+		{[]string{"-s", "other", "source", "ls", "--user", "bob"}, "can answer here instead: shed -s other source use --user bob <machine>."},
+		{[]string{"-s", "my srv's", "source", "status"}, `can answer here instead: shed -s 'my srv'\''s' source use <machine>.`},
+	} {
+		out, err := runShed(t, tc.args...)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Errorf("%q = %q, %v; want %q", tc.args, out, err, tc.want)
+		}
+	}
+}
+
+// TestSourceForAPersonWithAMachine: where a person's machine answers in place
+// of the account service, `status` and `ls` add how to hand back (and that
+// the service is not delivering, when it is not), `--json` carries the
+// fallback, and `unbind` says the account service answers again in place of
+// the first-connect sentence.
+func TestSourceForAPersonWithAMachine(t *testing.T) {
+	f := sourcesRig(t, srcLaptop, srcDesk)
+	f.resp.Binding = srcBinding(srcLaptop.ID)
+	f.resp.MachineSource = config.MachineSourceAllowed
+	f.resp.Fallback = &config.SourceRef{Kind: "service", URL: "https://accounts.example.test"}
+	for _, args := range [][]string{{"source", "status"}, {"source", "ls"}} {
+		out, err := runShed(t, args...)
+		if err != nil || !strings.Contains(out, "Unbind it and the account service (https://accounts.example.test) answers again.") ||
+			strings.Contains(out, "not delivering") {
+			t.Fatalf("%v = %q, %v", args, out, err)
+		}
+	}
+	out, err := runShed(t, "source", "status")
+	if err != nil || !strings.Contains(out, `Credential source for you on srv: "laptop" (9a60b039), connected`) {
+		t.Fatalf("status = %q, %v", out, err)
+	}
+	out, err = runShed(t, "source", "status", "--json")
+	var st sourceStatus
+	if err != nil || json.Unmarshal([]byte(out), &st) != nil || st.Service != nil || st.Source == nil || st.Source.ID != srcLaptop.ID ||
+		st.MachineSource != "allowed" || st.Fallback == nil || st.Fallback.URL != "https://accounts.example.test" || !st.Fallback.Delivering {
+		t.Fatalf("status --json = %q, %v", out, err)
+	}
+	f.resp.Fallback.State = "not_delivering"
+	if out, err := runShed(t, "source", "status"); err != nil || !strings.Contains(out, "answers again. It is not delivering to this server now.") {
+		t.Fatalf("status, not delivering = %q, %v", out, err)
+	}
+	out, err = runShed(t, "source", "status", "--json")
+	if err != nil || json.Unmarshal([]byte(out), &st) != nil || st.Fallback == nil || st.Fallback.Delivering {
+		t.Fatalf("status --json, not delivering = %q, %v", out, err)
+	}
+
+	out, err = runShed(t, "source", "unbind")
+	if err != nil || !strings.Contains(out, `Cleared the credential source for you on srv (it was machine "laptop" (9a60b039)).`) ||
+		!strings.Contains(out, "the account service answers for you on srv again") || strings.Contains(out, "first of your machines") ||
+		strings.Contains(out, "Forgot") {
+		t.Fatalf("unbind = %q, %v", out, err)
+	}
+	if m := f.resp.Machines; len(m) != 2 {
+		t.Fatalf("the person's clear forgot machines: %v", m)
+	}
+}
+
+// TestSourceUnbindRememberedOnly: an unbind that cleared a local entry with
+// remembered machines and no binding (no previous machine, machines
+// forgotten) says so and that the next machine to connect becomes the
+// source, never that the account service answers again, even when the
+// document before it could not be read.
+func TestSourceUnbindRememberedOnly(t *testing.T) {
+	testClientConfig(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(config.NewAPIError(config.ErrSourceBusy, "busy"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(config.SourceUnbindResponse{User: "alice", Unbound: true, ForgottenMachines: 2})
+	}))
+	t.Cleanup(srv.Close)
+	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL})
+	if err := clientConfig.Update(func(c *config.ClientConfig) { c.DefaultServer = "srv" }); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runShed(t, "source", "unbind")
+	if err != nil || !strings.Contains(out, "No machine was the credential source for you on srv; cleared the machines it remembered.") ||
+		!strings.Contains(out, "Forgot 2 machines") || !strings.Contains(out, "The first of your machines to connect next becomes the source") ||
+		strings.Contains(out, "account service") || strings.Contains(out, `machine ""`) {
+		t.Fatalf("unbind = %q, %v", out, err)
+	}
+}
+
+// TestSourceUnbindAfterABusyRead: when the document before the unbind cannot
+// be read (503 SOURCE_BUSY: another request holds the user's gate) and the
+// unbind succeeds once it is free, what answers next comes from the unbind's
+// answer: a person's clear forgets no machine, so the account service
+// answers again; a local user's forgets the bound one, so the next machine
+// to connect becomes the source. An unbind that changed nothing reads the
+// document after it.
+func TestSourceUnbindAfterABusyRead(t *testing.T) {
+	f := sourcesRig(t, srcLaptop, srcDesk)
+	f.resp.Binding = srcBinding(srcLaptop.ID)
+	f.resp.MachineSource = config.MachineSourceAllowed
+	f.resp.Fallback = &config.SourceRef{Kind: "service", URL: "https://accounts.example.test"}
+	f.busyLists = 1
+	out, err := runShed(t, "source", "unbind")
+	if err != nil || !strings.Contains(out, "the account service answers for you on srv again") || strings.Contains(out, "first of your machines") {
+		t.Fatalf("a person's unbind after a busy read = %q, %v", out, err)
+	}
+	// Nothing left to clear, and the first read busy again: the read after
+	// it says the account service answers.
+	f.busyLists = 1
+	if out, err := runShed(t, "source", "unbind"); err != nil || out != "No machine answers for you on srv: the account service does; nothing changed.\n" {
+		t.Fatalf("a person's second unbind after a busy read = %q, %v", out, err)
+	}
+
+	f = sourcesRig(t, srcLaptop, srcDesk)
+	f.resp.Binding = srcBinding(srcLaptop.ID)
+	f.busyLists = 1
+	out, err = runShed(t, "source", "unbind")
+	if err != nil || !strings.Contains(out, "The first of your machines to connect next becomes the source") || strings.Contains(out, "account service") {
+		t.Fatalf("a local user's unbind after a busy read = %q, %v", out, err)
+	}
+	f.busyLists = 1
+	if out, err := runShed(t, "source", "unbind"); err != nil || out != "No credential source for you on srv: nothing changed.\n" {
+		t.Fatalf("a local user's second unbind after a busy read = %q, %v", out, err)
 	}
 }

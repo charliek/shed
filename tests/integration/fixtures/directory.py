@@ -231,9 +231,23 @@ DELIVERY_MEMBERS = frozenset({"mode", "items", "problems", "status", "headers", 
 # The shed-server's line for each hosted request it sends
 # (internal/delivery/hosted.go hostedSource.Ask); the shed's name follows.
 ASKING_THE_SERVICE = "asking the account service"
-# The server's line for each binding it removes at start on a directory
-# server (cmd/shed-server/serve.go).
-BINDING_REMOVED = 'Credential source: removed the binding of "{user}": the account service answers for this user'
+# The server's line for a binding it removes at start on a directory server
+# because the name moved between its local admins and the account service
+# (cmd/shed-server/serve.go; plan 042: a person's binding on a server whose
+# machines are its own is otherwise kept).
+BINDING_MOVED = ("Credential source: removed the binding of \"{user}\": the name moved between this server's local "
+                 "admins and the account service")
+# A person's choice of their own machine (plan 042), on a server whose
+# machines are its own (Firecracker, VZ): the pin's lines when a person's
+# machine takes over from the account service and when the service answers
+# again (internal/plugin/pin.go), and the server's credential source records
+# (internal/source/file.go FileName), version 2 (internal/source/store.go:
+# each user's origin, their remembered machines, and a binding only once one
+# is chosen).
+MACHINE_CHOSEN = 'now answers for "{user}" instead of the account service'
+SERVICE_AGAIN = 'Credential source: the account service answers for "{user}" again'
+BINDINGS_FILE = "source-bindings.json"
+BINDINGS_VERSION = 2
 
 # A private key in PEM form, raw or JSON-escaped: the header and the start of
 # its body.
@@ -957,6 +971,42 @@ def deliveries_document(entries: Mapping[str, object]) -> bytes:
     if bad:
         raise ValueError("deliveries.json entries the reference server would refuse: " + " | ".join(bad))
     return json.dumps(dict(entries), indent=1, sort_keys=True).encode() + b"\n"
+
+
+def bindings_entry(text: str, user: str) -> dict:
+    """What the server's credential source records (`source-bindings.json`,
+    version 2) hold for `user`: `origin` (`local`, `directory`, or None with
+    no entry), `machines` (the ids remembered for them, in file order),
+    `first_seen` (each of those ids to its `first_seen`) and `binding`
+    (theirs, or None). Raises ValueError for a file that is not a
+    version 2 record."""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{BINDINGS_FILE} is not JSON: {e}") from None
+    if not isinstance(doc, dict) or doc.get("version") != BINDINGS_VERSION:
+        got = doc.get("version") if isinstance(doc, dict) else type(doc).__name__
+        raise ValueError(f"{BINDINGS_FILE}: version {got!r}, want {BINDINGS_VERSION}")
+
+    def rows(key: str) -> list[dict]:
+        v = doc.get(key)
+        if v is None:
+            return []
+        if not isinstance(v, list) or not all(isinstance(r, dict) for r in v):
+            raise ValueError(f"{BINDINGS_FILE}: {key} is not a list of objects")
+        return v
+
+    origins = [r.get("origin") for r in rows("users") if r.get("user") == user]
+    bindings = [r for r in rows("bindings") if r.get("user") == user]
+    if len(origins) > 1 or len(bindings) > 1:
+        raise ValueError(f"{BINDINGS_FILE}: {user!r} has {len(origins)} entries and {len(bindings)} bindings")
+    machines = [r for r in rows("machines") if r.get("user") == user]
+    return {
+        "origin": origins[0] if origins else None,
+        "machines": [r.get("id") for r in machines],
+        "first_seen": {r.get("id"): r.get("first_seen") for r in machines},
+        "binding": bindings[0] if bindings else None,
+    }
 
 
 def count_lines(log: str, line: str) -> int:

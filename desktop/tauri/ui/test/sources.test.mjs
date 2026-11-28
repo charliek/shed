@@ -25,6 +25,7 @@ import {
   restartRetries,
   shownRows,
   stopConfirmed,
+  stopFoundAnother,
   stopRetryable,
   stopUnverified,
 } from "../dist-test/sources.js";
@@ -622,4 +623,113 @@ test("stopRetryable: only where a machine can answer and the server can be reach
     assert.equal(canStop(t, "a"), false, JSON.stringify(extra));
   }
   assert.equal(stopRetryable(loaded(), "a"), false, "no unconfirmed stop");
+});
+
+/* ---- plan 042 §3.7: a person's rows ------------------------------------------ */
+
+test("canUse follows can_use: a refused service row cannot be used, an allowed one can", () => {
+  const allowed = row("work", null, { kind: "service", can_use: true });
+  const refused = row("cloud", null, { kind: "service", can_use: false });
+  const old = row("legacy", null, { kind: "service" });
+  const st = applyRead(EMPTY_SOURCES, 1, status(allowed, refused, old)).state;
+  assert.equal(canUse(st, "work"), true);
+  assert.equal(canUse(st, "cloud"), false);
+  assert.equal(canUse(st, "legacy"), false, "a service row with no can_use is not usable");
+  assert.equal(beginMove(st, "cloud"), null);
+  assert.equal(canStop(st, "work"), false, "nothing to stop where the service answers");
+  // Answer from here on the allowed row: this machine, with the service as its fallback.
+  const moved = beginMove(st, "work");
+  assert.equal(shown(moved, "work").kind, "this_machine");
+  assert.equal(shown(moved, "work").fallback, "service");
+  // Even an unconfirmed stop is not retried on a refused service row.
+  const odd = { ...st, unverified: { cloud: true, work: true } };
+  assert.equal(stopRetryable(odd, "cloud"), false);
+  assert.equal(stopRetryable(odd, "work"), false);
+});
+
+test("a stop over the service shows the service at once, with no pause", () => {
+  const mine = row("work", ME, { kind: "this_machine", fallback: "service", can_use: true });
+  const st = applyRead(EMPTY_SOURCES, 1, status(mine)).state;
+  assert.equal(canStop(st, "work"), true);
+  const stopping = beginStop(st, "work");
+  const r = shown(stopping, "work");
+  assert.equal(r.kind, "service");
+  assert.equal(r.paused, false, "a person's stop pauses nothing");
+  assert.equal(r.this_machine, false);
+  assert.equal(r.source, null);
+  assert.equal(r.can_use, true);
+  assert.equal(r.fallback, null);
+  const done = stopConfirmed(stopping, "work", 5);
+  assert.equal(shown(done, "work").kind, "service");
+  // Refused: back to this machine answering.
+  assert.equal(shown(moveFailed(stopping, "work", "no"), "work").kind, "this_machine");
+  // A local user's stop is still nobody, paused.
+  const local = applyRead(EMPTY_SOURCES, 1, status(row("h", ME, { kind: "this_machine" }))).state;
+  const ls = shown(beginStop(local, "h"), "h");
+  assert.equal(ls.kind, "nobody");
+  assert.equal(ls.paused, true);
+});
+
+test("another machine over the service offers no stop", () => {
+  const desk = row("work", DESK, { kind: "other_machine", fallback: "service", can_use: true });
+  const st = applyRead(EMPTY_SOURCES, 1, status(desk)).state;
+  assert.equal(canStop(st, "work"), false);
+  assert.equal(beginStop(st, "work"), null);
+  assert.equal(canUse(st, "work"), true);
+});
+
+test("a confirmed move over the service keeps the fallback until a fresh read, so Stop stays a person's", () => {
+  const allowed = row("work", null, { kind: "service", can_use: true, connected: false });
+  let st = applyRead(EMPTY_SOURCES, 1, status(allowed)).state;
+  st = beginMove(st, "work");
+  // The move's answer says nothing of the fallback; the refresh has not landed yet.
+  st = moveConfirmed(st, "work", 2, row("work", ME, { kind: "this_machine", fallback: null }));
+  assert.equal(shown(st, "work").fallback, "service");
+  const r = shown(beginStop(st, "work"), "work");
+  assert.equal(r.kind, "service");
+  assert.equal(!!r.paused, false);
+  // A local user's move carries nothing.
+  let local = applyRead(EMPTY_SOURCES, 1, status(row("h", DESK, { kind: "other_machine" }))).state;
+  local = moveConfirmed(beginMove(local, "h"), "h", 2, row("h", ME, { kind: "this_machine", fallback: null }));
+  assert.equal(shown(local, "h").fallback, null);
+});
+
+test("a stop that finds another machine shows it, paused only as the answer says", () => {
+  const mine = row("work", ME, { kind: "this_machine", fallback: "service", can_use: true });
+  let st = applyRead(EMPTY_SOURCES, 1, status(mine)).state;
+  st = beginStop(st, "work");
+  assert.equal(shown(st, "work").kind, "service");
+  st = stopFoundAnother(st, "work", 3, DESK, false, "service");
+  const r = shown(st, "work");
+  assert.equal(r.kind, "other_machine");
+  assert.deepEqual(r.source, DESK);
+  assert.equal(r.paused, false);
+  assert.equal(r.fallback, "service");
+  assert.equal(st.moving.work, undefined);
+  assert.equal(st.applied.work, 3);
+  // Another machine over the service: no Stop, even with an old unconfirmed stop.
+  const odd = { ...st, unverified: { work: true } };
+  assert.equal(stopRetryable(odd, "work"), false);
+  assert.equal(canStop(odd, "work"), false);
+});
+
+test("a confirmed stop shows who the answer says answers, even over a stale local row", () => {
+  // The row lacked the person's fallback (a stale read): beginStop guesses nobody, paused.
+  const stale = row("work", ME, { kind: "this_machine", fallback: null });
+  let st = beginStop(applyRead(EMPTY_SOURCES, 1, status(stale)).state, "work");
+  assert.equal(shown(st, "work").kind, "nobody");
+  st = stopConfirmed(st, "work", 4, { kind: "service", paused: false });
+  const r = shown(st, "work");
+  assert.equal(r.kind, "service");
+  assert.equal(r.paused, false);
+  assert.equal(r.source, null);
+  assert.equal(r.can_use, true);
+  // A busy read after it keeps it (busy is not "no source").
+  const busy = applyRead(st, 5, status(row("work", null, { busy: true, supported: true }))).state;
+  assert.equal(shown(busy, "work").kind, "service");
+  // A takeover carries the fallback the answer gives, so no Stop is offered there.
+  let t = beginStop(applyRead(EMPTY_SOURCES, 1, status(stale)).state, "work");
+  t = stopFoundAnother(t, "work", 6, DESK, false, "service");
+  assert.equal(shown(t, "work").fallback, "service");
+  assert.equal(canStop(t, "work"), false);
 });

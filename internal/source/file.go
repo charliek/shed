@@ -130,10 +130,10 @@ func (fb *FileBindings) Close() error {
 // StartedEmptyWarning is the warning the caller logs when OpenFileBindings
 // reports a newly started store.
 func StartedEmptyWarning(path string) string {
-	return fmt.Sprintf("credential source bindings: no file at %s, so an empty one was created: no user has a credential source, "+
-		"and the first machine to connect for each user will become that user's source. "+
+	return fmt.Sprintf("credential source bindings: no file at %s, so an empty one was created: no machine is bound as a credential source, "+
+		"the first machine to connect for a local user will become that user's source, and where the account service answers for a user and allows machines, they choose one with 'shed source use'. "+
 		"If this server had bindings before (the file was deleted, or not restored with the rest of the state), "+
-		"every user should check 'shed source status' and move it with 'shed source use' if it is not their machine", path)
+		"every local user, and every user who had chosen a machine, should check 'shed source status' and choose with 'shed source use'", path)
 }
 
 // lockStore opens (creating, 0600) the lock file beside path and takes an

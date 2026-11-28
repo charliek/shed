@@ -36,6 +36,25 @@ func (c *ServerConfig) UserOrigin(name string) string {
 	return delivery.OriginDirectory
 }
 
+// SourcePolicy is who may answer a user name's credential requests on this
+// server, by the static configuration alone (plan 042, section 3.1):
+// delivery.PolicyMachine for a local user (UserOrigin local: their pinned
+// machine, the first to connect bound); for a directory user,
+// delivery.PolicyService on a server whose backend is remote (the account
+// service supplies the machines, and it alone answers) and
+// delivery.PolicyServiceOrMachine on any other (the account service answers
+// unless the user has bound a machine). Like UserOrigin it reads no lookup,
+// trust state or caller.
+func (c *ServerConfig) SourcePolicy(name string) string {
+	if c.UserOrigin(name) != delivery.OriginDirectory {
+		return delivery.PolicyMachine
+	}
+	if c.DefaultBackend == BackendRemote {
+		return delivery.PolicyService
+	}
+	return delivery.PolicyServiceOrMachine
+}
+
 // UserNames returns the configured user names, sorted.
 func (c *ServerConfig) UserNames() []string {
 	if !c.UsersConfigured() {

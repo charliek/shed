@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/source"
 )
 
@@ -242,29 +243,63 @@ func (r *Registry) SetBindings(b source.Bindings) {
 	r.bindings = b
 }
 
-// ErrSourceIsService refuses every binding of a user the account service
-// answers for (a directory user on a directory server): no machine is
-// admitted, bound, moved to or answered from for them, on the bus's listener
-// routes and on the delivery routes alike (plan 040, section 3.2).
+// ErrSourceIsService refuses a machine of a user the account service
+// answers for (plan 040, section 3.2; plan 042, section 3.3): for policy
+// delivery.PolicyService (a directory user on a remote-backend server) no
+// machine is admitted, remembered, bound, moved to, unbound or answered
+// from, on the bus's listener routes and on the delivery routes alike; for
+// policy delivery.PolicyServiceOrMachine with no binding, a machine that
+// presents itself is remembered and refused with it (it is bound only by
+// Move).
 var ErrSourceIsService = errors.New("the account service is this user's credential source: no machine is bound for them")
 
-// SetServiceUsers tells the registry which users the account service answers
-// for (directory users, by the server's static configuration): from then on
-// no binding is ever created or used for one of them. shed-server calls it
-// once at start-up, before any listener can register; nil (the default)
-// refuses nobody.
-func (r *Registry) SetServiceUsers(isService func(user string) bool) {
+// SetSourcePolicy tells the registry each user's source policy
+// (delivery.PolicyMachine, PolicyServiceOrMachine or PolicyService, by the
+// server's static configuration): it decides how a machine is admitted
+// (bound by first connect, remembered only, or refused), moved to and
+// unbound. shed-server calls it once at start-up, before any listener can
+// register; nil (the default) is PolicyMachine for everyone.
+func (r *Registry) SetSourcePolicy(policy func(user string) string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.serviceUser = isService
+	r.sourcePolicy = policy
 }
 
-// isServiceUser reports whether the account service answers for user.
-func (r *Registry) isServiceUser(user string) bool {
+// policy is user's source policy. An answer the function does not know is
+// PolicyService: no machine answers for a name the server cannot place.
+func (r *Registry) policy(user string) string {
 	r.mu.Lock()
-	f := r.serviceUser
+	f := r.sourcePolicy
 	r.mu.Unlock()
-	return f != nil && f(user)
+	if f == nil {
+		return delivery.PolicyMachine
+	}
+	switch p := f(user); p {
+	case delivery.PolicyMachine, delivery.PolicyServiceOrMachine:
+		return p
+	}
+	return delivery.PolicyService
+}
+
+// ServiceAnswers reports whether the account service answers user's
+// credential requests now: their policy is delivery.PolicyService, or it is
+// delivery.PolicyServiceOrMachine and they have no bound machine. It is the
+// one predicate every refusal of a user's machine (409 SOURCE_IS_SERVICE)
+// uses. The binding is read without the user's gate, so a bind or an unbind
+// may land just after it.
+func (r *Registry) ServiceAnswers(user string) bool {
+	switch r.policy(user) {
+	case delivery.PolicyMachine:
+		return false
+	case delivery.PolicyServiceOrMachine:
+		b := r.pin()
+		if b == nil {
+			return true
+		}
+		_, bound := b.Get(user)
+		return !bound
+	}
+	return true
 }
 
 // pin returns the source bindings, nil when there are none.
@@ -303,6 +338,15 @@ func wouldWrite(b source.Bindings, user string, m source.Machine) bool {
 	if _, ok := b.Get(user); !ok {
 		return true
 	}
+	return rememberWouldWrite(b, user, m)
+}
+
+// rememberWouldWrite reports whether remembering m for user (Remember, which
+// never binds) writes the store: m's id is new for the user, or its name or
+// key fingerprint changed. Unlike wouldWrite, having no binding is not a
+// write: an unbound person's machine that keeps presenting itself unchanged
+// spends nothing. Exact under user's gate, as wouldWrite.
+func rememberWouldWrite(b source.Bindings, user string, m source.Machine) bool {
 	for _, k := range b.Machines(user) {
 		if k.ID == m.ID {
 			return k.Name != m.Name || k.KeyFingerprint != m.KeyFingerprint
@@ -396,18 +440,31 @@ func (r *Registry) Subscribe(ctx context.Context, key ListenerKey, m source.Mach
 }
 
 // admitLocked is the admission Subscribe and SubscribeDelivery share, run
-// under user's gate g once the caller has refused a duplicate: a machine the
-// store already remembers for the user that is not the bound one is refused
-// before anything is spent from the rate limit; an admission that would
-// write the store is spent from the user's rate limit (*ThrottledError when
-// there is none); the store admits or refuses the machine. It returns the
-// binding generation the machine was admitted under. what names the request
-// in a refusal's log line.
+// under user's gate g once the caller has refused a duplicate. By the user's
+// source policy (plan 042, section 3.3):
+//
+//   - delivery.PolicyService: ErrSourceIsService, with nothing recorded.
+//   - delivery.PolicyMachine: a machine the store already remembers for the
+//     user that is not the bound one is refused before anything is spent
+//     from the rate limit; an admission that would write the store is spent
+//     from the user's rate limit (*ThrottledError when there is none); the
+//     store admits or refuses the machine (Admit, which binds the first
+//     machine to connect).
+//   - delivery.PolicyServiceOrMachine: the same early refusal first; then a
+//     token is spent only when remembering the machine would write the
+//     store (a new id, or a changed name or key fingerprint:
+//     rememberWouldWrite); then the store remembers it (Remember, which
+//     never binds). With no binding the answer is ErrSourceIsService; with
+//     one, the machine is admitted if it is the bound one and refused as
+//     not bound otherwise. Nothing here can bind.
+//
+// It returns the binding generation the machine was admitted under. what
+// names the request in a refusal's log line.
 func (r *Registry) admitLocked(g *userGate, b source.Bindings, user string, m source.Machine, what string) (uint64, error) {
-	// A directory user's machine is never admitted: admission would bind
-	// the first one to connect (store.Admit), which is the one path that
-	// creates a binding.
-	if r.isServiceUser(user) {
+	// A machine of a user only the account service answers for is never
+	// admitted, and not even remembered.
+	policy := r.policy(user)
+	if policy == delivery.PolicyService {
 		return 0, ErrSourceIsService
 	}
 	// A machine the store already remembers for the user that is not the
@@ -424,6 +481,9 @@ func (r *Registry) admitLocked(g *userGate, b source.Bindings, user string, m so
 		g.logRefusal(user, bd, m, what, bound)
 		return 0, &NotBoundError{User: user, Bound: bound}
 	}
+	if policy == delivery.PolicyServiceOrMachine {
+		return r.rememberLocked(g, b, user, m, what)
+	}
 	if wouldWrite(b, user, m) {
 		if wait, ok := g.take(pinNow()); !ok {
 			if !g.throttled {
@@ -434,11 +494,41 @@ func (r *Registry) admitLocked(g *userGate, b source.Bindings, user string, m so
 			return 0, &ThrottledError{User: user, RetryAfter: wait}
 		}
 	}
-	d, err := b.Admit(user, m)
+	d, err := b.Admit(user, delivery.OriginLocal, m)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrBindingStore, err)
 	}
 	logAdmission(user, d)
+	if !d.Admitted {
+		g.logRefusal(user, d.Binding, d.Machine, what, d.Bound)
+		return 0, &NotBoundError{User: user, Bound: d.Bound}
+	}
+	return d.Binding.Generation, nil
+}
+
+// rememberLocked is admitLocked's path for policy
+// delivery.PolicyServiceOrMachine, after the early refusal: the store
+// remembers m (spending a token only when that writes) and never binds it.
+// The caller holds user's gate.
+func (r *Registry) rememberLocked(g *userGate, b source.Bindings, user string, m source.Machine, what string) (uint64, error) {
+	if rememberWouldWrite(b, user, m) {
+		if wait, ok := g.take(pinNow()); !ok {
+			if !g.throttled {
+				g.throttled = true
+				log.Printf("credential bus: admissions that change the source records%s are being throttled (machine %s, %q, and any other new or changed machine; retry after %s); logged once until one is admitted",
+					forUser(user), m.ID, m.Name, wait.Round(time.Second))
+			}
+			return 0, &ThrottledError{User: user, RetryAfter: wait}
+		}
+	}
+	d, err := b.Remember(user, delivery.OriginDirectory, m)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrBindingStore, err)
+	}
+	logAdmission(user, d)
+	if d.Binding.MachineID() == "" {
+		return 0, ErrSourceIsService
+	}
 	if !d.Admitted {
 		g.logRefusal(user, d.Binding, d.Machine, what, d.Bound)
 		return 0, &NotBoundError{User: user, Bound: d.Bound}
@@ -456,14 +546,17 @@ func (r *Registry) holdsCurrent(key ListenerKey, machine string) bool {
 }
 
 // logAdmission logs what an admission changed: a new binding, a new machine
-// remembered, and a changed name or key fingerprint for a known machine.
-// Names are quoted, so a name holding quotes or control-like text cannot
-// forge a log line.
+// remembered (with or without a binding), and a changed name or key
+// fingerprint for a known machine. Names are quoted, so a name holding
+// quotes or control-like text cannot forge a log line.
 func logAdmission(user string, d source.Decision) {
 	m := d.Machine
-	if d.NewlyBound {
+	switch {
+	case d.NewlyBound:
 		log.Printf("credential bus: machine %s (%q, key %q) is now the credential source%s (the first machine to connect)", m.ID, m.Name, m.KeyFingerprint, forUser(user))
-	} else if d.NewMachine {
+	case d.NewMachine && d.Binding.MachineID() == "":
+		log.Printf("credential bus: machine %s (%q) is remembered for %q; the account service answers until it is chosen", m.ID, m.Name, user)
+	case d.NewMachine:
 		log.Printf("credential bus: new machine %s (%q, key %q) presented itself%s; it is not the source (machine %s, %q, is)", m.ID, m.Name, m.KeyFingerprint, forUser(user), d.Bound.ID, d.Bound.Name)
 	}
 	if d.NameChanged {
@@ -569,6 +662,11 @@ func (r *Registry) view(b source.Bindings, user string) SourcesView {
 // one. The store's errors are returned as they are. ctx bounds the wait for
 // the gate.
 //
+// A user of policy delivery.PolicyService is refused (ErrSourceIsService).
+// For one of policy delivery.PolicyServiceOrMachine with no binding, the
+// move binds the machine (a remembered one of theirs, as for anyone), which
+// then answers instead of the account service.
+//
 // The routes that call it (and decide who may move) are not part of this
 // package.
 func (r *Registry) Move(ctx context.Context, user, machineID, by string) (MoveResult, error) {
@@ -576,7 +674,8 @@ func (r *Registry) Move(ctx context.Context, user, machineID, by string) (MoveRe
 	if b == nil {
 		return MoveResult{}, ErrNotPinned
 	}
-	if r.isServiceUser(user) {
+	policy := r.policy(user)
+	if policy == delivery.PolicyService {
 		return MoveResult{}, ErrSourceIsService
 	}
 	g := r.gate(user)
@@ -594,7 +693,11 @@ func (r *Registry) Move(ctx context.Context, user, machineID, by string) (MoveRe
 	}
 	closed, dropped := r.retainOnly(user, mv.Binding.MachineID(), mv.Binding.Generation)
 	g.refused = nil
-	if mv.Moved {
+	switch {
+	case mv.Moved && policy == delivery.PolicyServiceOrMachine && mv.From.ID == "":
+		log.Printf("Credential source: machine %s (%q) now answers for %q instead of the account service (bound by %q)",
+			mv.To.ID, mv.To.Name, user, by)
+	case mv.Moved:
 		log.Printf("credential bus: the credential source%s moved from machine %s (%q) to machine %s (%q) by %q; closed %d stream(s) and dropped %d request(s) of other machines",
 			forUser(user), mv.From.ID, mv.From.Name, mv.To.ID, mv.To.Name, by, closed, dropped)
 	}
@@ -605,9 +708,12 @@ func (r *Registry) Move(ctx context.Context, user, machineID, by string) (MoveRe
 type UnbindResult struct {
 	// Unbound is false when the user had no binding: nothing changed.
 	Unbound bool
-	// Previous is the machine that was bound (zero when none was).
+	// Previous is the machine that was bound (zero when none was: an entry
+	// that only remembered machines).
 	Previous source.Machine
-	// Forgotten is how many remembered machines went with the binding.
+	// Forgotten is how many remembered machines were forgotten (every one the
+	// entry held, bound or not; 0 for a user of policy
+	// delivery.PolicyServiceOrMachine, whose machines are kept).
 	Forgotten int
 	// Closed and Dropped count the user's streams closed and requests
 	// dropped.
@@ -616,7 +722,7 @@ type UnbindResult struct {
 
 // Unbind clears user's binding (`shed source unbind`): the store forgets the
 // user's binding and the machines it remembers for the user (Bindings.Drop:
-// the store keeps no machines for a user without a binding), and then, still
+// the user's whole entry), and then, still
 // under the user's gate, every listener and the delivery stream of the user
 // are closed and every request of the user is dropped, as a move closes the
 // old machine's. None of them is current any more, and a stale listener left
@@ -628,6 +734,13 @@ type UnbindResult struct {
 // as on a first start. A machine that was connected reconnects on its next
 // retry, so unless it has stopped it becomes the source again. ctx bounds the
 // wait for the gate. ErrNotPinned with no source bindings.
+//
+// By the user's source policy (plan 042, section 3.3): the above is policy
+// delivery.PolicyMachine. For delivery.PolicyServiceOrMachine only the
+// binding is cleared (Bindings.ClearBinding: the machines are kept, so one
+// can be chosen again), the streams and requests go as above, and the
+// account service answers again; no machine is bound by reconnecting. For
+// delivery.PolicyService it is ErrSourceIsService.
 func (r *Registry) Unbind(ctx context.Context, user, by string) (UnbindResult, error) {
 	return r.UnbindIf(ctx, user, "", by)
 }
@@ -648,20 +761,29 @@ func (r *Registry) UnbindIf(ctx context.Context, user, machineID, by string) (Un
 	if b == nil {
 		return UnbindResult{}, ErrNotPinned
 	}
+	policy := r.policy(user)
+	if policy == delivery.PolicyService {
+		return UnbindResult{}, ErrSourceIsService
+	}
 	g := r.gate(user)
 	if err := g.lock(ctx); err != nil {
 		return UnbindResult{}, err
 	}
 	defer g.unlock()
 
+	if policy == delivery.PolicyServiceOrMachine {
+		return r.clearLocked(g, b, user, machineID, by)
+	}
 	var res UnbindResult
 	if bd, ok := b.Get(user); ok {
 		if machineID != "" && bd.MachineID() != machineID {
 			return UnbindResult{}, ErrSourceMoved
 		}
 		res.Previous = boundMachine(b, user)
-		res.Forgotten = len(b.Machines(user))
 	}
+	// Every machine the entry remembers goes with it, bound or not (an
+	// entry may remember machines and have no binding).
+	res.Forgotten = len(b.Machines(user))
 	dropped, err := b.Drop(user)
 	if err != nil {
 		return UnbindResult{}, err
@@ -672,8 +794,43 @@ func (r *Registry) UnbindIf(ctx context.Context, user, machineID, by string) (Un
 	}
 	res.Closed, res.Dropped = r.retainOnly(user, "", 0)
 	g.refused = nil
+	if res.Previous.ID == "" {
+		log.Printf("credential bus: the remembered machines%s (no credential source was bound) were cleared by %q; forgot %d machine(s), closed %d stream(s) and dropped %d request(s); the next machine to connect becomes the source",
+			forUser(user), by, res.Forgotten, res.Closed, res.Dropped)
+		return res, nil
+	}
 	log.Printf("credential bus: the credential source%s (machine %s, %q) was cleared by %q; forgot %d machine(s), closed %d stream(s) and dropped %d request(s); the next machine to connect becomes the source",
 		forUser(user), res.Previous.ID, res.Previous.Name, by, res.Forgotten, res.Closed, res.Dropped)
+	return res, nil
+}
+
+// clearLocked is UnbindIf for a user of policy
+// delivery.PolicyServiceOrMachine: with no binding nothing changes; with one
+// that names another machine than machineID (when given) it is
+// ErrSourceMoved; otherwise the binding is cleared, the machines kept, and
+// the user's streams closed and requests dropped. The caller holds user's
+// gate.
+func (r *Registry) clearLocked(g *userGate, b source.Bindings, user, machineID, by string) (UnbindResult, error) {
+	bd, ok := b.Get(user)
+	if !ok {
+		return UnbindResult{}, nil
+	}
+	if machineID != "" && bd.MachineID() != machineID {
+		return UnbindResult{}, ErrSourceMoved
+	}
+	res := UnbindResult{Previous: boundMachine(b, user)}
+	cleared, err := b.ClearBinding(user)
+	if err != nil {
+		return UnbindResult{}, err
+	}
+	if !cleared {
+		return UnbindResult{}, nil
+	}
+	res.Unbound = true
+	res.Closed, res.Dropped = r.retainOnly(user, "", 0)
+	g.refused = nil
+	log.Printf("Credential source: the account service answers for %q again: machine %s (%q) was cleared by %q; closed %d stream(s) and dropped %d request(s)",
+		user, res.Previous.ID, res.Previous.Name, by, res.Closed, res.Dropped)
 	return res, nil
 }
 

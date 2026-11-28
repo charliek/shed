@@ -67,6 +67,14 @@ export type SourceRow = {
    *  deliver to that server. */
   url?: string | null;
   state?: string | null;
+  /** Whether this machine may become the source there (`sources.list`'s `can_use`): any
+   *  row but the account service's, and the service's where the server allows a
+   *  machine of yours instead (plan 042 §3.7). Absent: as `true` but for a `service`
+   *  row. */
+  can_use?: boolean;
+  /** `service` while a machine answers for you and the account service answers again
+   *  if it stops; else null. */
+  fallback?: string | null;
   /** This machine stopped answering on that server ("Stop answering from here"). */
   paused?: boolean;
   /** This machine's delivery stream to that server: its state and last error class. */
@@ -222,14 +230,22 @@ export function restartRetries(state: SourcesState): SourcesState {
   return state.unreachableTries === 0 ? state : { ...state, unreachableTries: 0 };
 }
 
+/** Whether a machine may answer on this row at all (`can_use`; absent, any row but the
+ *  account service's). */
+export function rowAllowsMachine(row: SourceRow | undefined): boolean {
+  if (!row) return true;
+  return typeof row.can_use === "boolean" ? row.can_use : row.kind !== "service";
+}
+
 /** Whether `host`'s "Answer from here" can be pressed: an identity to send, no move
- *  of its own in flight, and this machine not already answering there (bound there
- *  but stopped counts as not answering) — the one rule behind the button's
- *  `disabled` and the reported `can_use`. */
+ *  of its own in flight, a machine allowed there ([rowAllowsMachine]), and this machine
+ *  not already answering there (bound there but stopped counts as not answering) — the
+ *  one rule behind the button's `disabled` and the reported `can_use`. */
 export function canUse(state: SourcesState, host: string): boolean {
   const row = state.rows[host];
   // Bound here but stopped (an uncertain stop): answering again is what undoes it.
-  return !!state.thisMachine && !state.moving[host] && (!row?.this_machine || !!row?.paused);
+  return !!state.thisMachine && !state.moving[host] && rowAllowsMachine(row)
+    && (!row?.this_machine || !!row?.paused);
 }
 
 /** A press: `null` when it cannot start ([canUse]), else the state with the row
@@ -246,6 +262,7 @@ export function beginMove(state: SourcesState, host: string): SourcesState | nul
       [host]: {
         ...prev, source: state.thisMachine, this_machine: true, busy: false, unreachable: false, error: null,
         kind: "this_machine", url: null, state: null, paused: false, stream: null, stream_error: null,
+        can_use: true, fallback: prev.kind === "service" ? "service" : (prev.fallback ?? null),
       },
     },
     moving: { ...state.moving, [host]: prev },
@@ -258,8 +275,10 @@ export function beginMove(state: SourcesState, host: string): SourcesState | nul
  *  The one rule behind [canStop] and the view's Stop on such a row. */
 export function stopRetryable(state: SourcesState, host: string): boolean {
   const row = state.rows[host];
-  return !!state.unverified?.[host] && !!row && !row.unreachable
-    && row.kind !== "service" && row.kind !== "unsupported";
+  return !!state.unverified?.[host] && !!row && !row.unreachable && rowAllowsMachine(row)
+    && row.kind !== "service" && row.kind !== "unsupported"
+    // Where the account service is the fallback, only this machine's binding is stopped.
+    && (row.fallback !== "service" || row.this_machine);
 }
 
 /** Whether `host`'s "Stop answering from here" can be pressed, with no move or stop of
@@ -269,23 +288,32 @@ export function canStop(state: SourcesState, host: string): boolean {
   const row = state.rows[host];
   if (state.moving[host] || !row) return false;
   // Where another machine answers, this machine can still stop answering there (a pause
-  // only: that machine's binding is never cleared), while the server can be reached.
-  const other = !row.this_machine && !!row.source && row.kind !== "service";
+  // only: that machine's binding is never cleared), while the server can be reached. Not
+  // where the account service is the fallback: a person's machine is never bound by
+  // arriving, so there is nothing for a pause to prevent.
+  const other = !row.this_machine && !!row.source && row.kind !== "service" && row.fallback !== "service";
   // A stop that could not be confirmed can be tried again, paused or not.
   const retry = stopRetryable(state, host);
   return row.this_machine || retry || (other && !row.paused && !row.unreachable);
 }
 
 /** A "Stop answering from here" press: `null` when it cannot start ([canStop]), else
- *  the state with the row showing this machine stopped there — nobody answering where
- *  this machine did, the other machine kept where it answers — and the row it replaced
- *  kept for a refusal ([moveFailed]). */
+ *  the state with the row showing this machine stopped there — the account service
+ *  answering where it is the fallback (no pause: plan 042 §3.7), nobody answering where
+ *  this machine otherwise did, the other machine kept where it answers — and the row it
+ *  replaced kept for a refusal ([moveFailed]). */
 export function beginStop(state: SourcesState, host: string): SourcesState | null {
   const prev = state.rows[host];
   if (!prev || !canStop(state, host)) return null;
   const errors = { ...state.errors };
   delete errors[host];
-  const next: SourceRow = prev.this_machine
+  const next: SourceRow = prev.this_machine && prev.fallback === "service"
+    ? {
+        ...prev, source: null, this_machine: false, connected: false, busy: false, unreachable: false,
+        error: null, kind: "service", url: null, state: null, can_use: true, fallback: null,
+        paused: !!prev.paused, stream: null, stream_error: null,
+      }
+    : prev.this_machine
     ? {
         ...prev, source: null, this_machine: false, connected: false, busy: false, unreachable: false,
         error: null, kind: "nobody", paused: true, stream: null, stream_error: null,
@@ -299,15 +327,63 @@ export function beginStop(state: SourcesState, host: string): SourcesState | nul
   };
 }
 
-/** The stop was confirmed: the row keeps what [beginStop] showed, and every read issued
- *  before `seq` (allocated as the answer arrives) is older than it. */
-export function stopConfirmed(state: SourcesState, host: string, seq: number): SourcesState {
+/** The stop found another machine answering there (`machine`; nothing was cleared):
+ *  the row shows it, with this machine paused there or not as the answer says
+ *  (`paused`), the account service still its fallback where it was. `seq` is allocated
+ *  as the answer arrives. */
+export function stopFoundAnother(
+  state: SourcesState, host: string, seq: number, machine: SourceMachine | null, paused: boolean,
+  fallback: string | null = null,
+): SourcesState {
+  const moving = { ...state.moving };
+  const prev = moving[host] ?? state.rows[host];
+  delete moving[host];
+  const unverified = { ...(state.unverified ?? {}) };
+  delete unverified[host];
+  const rows = prev
+    ? {
+        ...state.rows,
+        [host]: {
+          ...prev, source: machine ?? prev.source, this_machine: false, busy: false, unreachable: false,
+          error: null, kind: machine || prev.source ? "other_machine" : prev.kind, url: null, state: null,
+          paused, fallback, stream: null, stream_error: null,
+        },
+      }
+    : state.rows;
+  return {
+    ...state,
+    rows,
+    unverified,
+    applied: { ...state.applied, [host]: Math.max(seq, state.applied[host] ?? 0) },
+    moving,
+  };
+}
+
+/** The stop was confirmed: the row shows what the answer said (`as`: the account
+ *  service or nobody answering, and this machine paused there or not), else what
+ *  [beginStop] showed; every read issued before `seq` (allocated as the answer arrives)
+ *  is older than it. */
+export function stopConfirmed(
+  state: SourcesState, host: string, seq: number, as?: { kind: "service" | "nobody"; paused: boolean },
+): SourcesState {
   const moving = { ...state.moving };
   delete moving[host];
   const unverified = { ...(state.unverified ?? {}) };
   delete unverified[host];
+  const shown = state.rows[host];
+  const rows = shown && as
+    ? {
+        ...state.rows,
+        [host]: {
+          ...shown, source: null, this_machine: false, connected: false, busy: false, unreachable: false,
+          error: null, kind: as.kind, url: null, state: null, paused: as.paused, stream: null, stream_error: null,
+          can_use: as.kind === "service" ? true : (shown.can_use ?? true), fallback: null,
+        },
+      }
+    : state.rows;
   return {
     ...state,
+    rows,
     unverified,
     applied: { ...state.applied, [host]: Math.max(seq, state.applied[host] ?? 0) },
     moving,
@@ -337,7 +413,14 @@ export function stopUnverified(state: SourcesState, host: string, seq: number, n
  *  older. */
 export function moveConfirmed(state: SourcesState, host: string, seq: number, row: SourceRow): SourcesState {
   const moving = { ...state.moving };
+  const prev = moving[host];
   delete moving[host];
+  // A move's answer that does not say whether the account service is the fallback (a
+  // server that answers the move without it) keeps what the row it replaced said, until
+  // a fresh read says otherwise.
+  if (!row.fallback && row.source && prev && (prev.fallback === "service" || (prev.kind === "service" && prev.can_use === true))) {
+    row = { ...row, fallback: "service" };
+  }
   const unverified = { ...(state.unverified ?? {}) };
   delete unverified[host];
   return {

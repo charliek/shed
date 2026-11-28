@@ -12,11 +12,18 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/charliek/shed/internal/delivery"
 )
 
-// FileVersion is the version of the stored format this build reads and
-// writes.
-const FileVersion = 1
+// FileVersion is the version of the stored format this build writes. It
+// also reads version 1 (legacyFileVersion), whose entries carry no origin:
+// see Normalize.
+const FileVersion = 2
+
+// legacyFileVersion is the format before each user's entry carried its
+// origin (shed-server 0.10 to 0.12).
+const legacyFileVersion = 1
 
 // Store is the binding rules over an in-memory state that is saved, whole,
 // through a persist function before every change takes effect. FileBindings
@@ -39,12 +46,22 @@ var _ Bindings = (*Store)(nil)
 type state struct {
 	// lastGeneration is the last generation handed out.
 	lastGeneration uint64
-	users          map[string]*userState
+	// directoryIssuer is the account service the OriginDirectory entries
+	// belong to ("" when there is none).
+	directoryIssuer string
+	// legacy: the state was read from a version 1 file and Normalize has not
+	// run. Its entries have no origin, and nothing but Normalize saves it.
+	legacy bool
+	users  map[string]*userState
 }
 
 // userState is one user's records. A user with neither a binding nor a
 // machine has no entry.
 type userState struct {
+	// origin is the origin of the user the entry was made for
+	// (delivery.OriginLocal or delivery.OriginDirectory); "" only in a state
+	// read from version 1, until Normalize.
+	origin   string
 	binding  *Binding
 	machines map[string]Machine
 }
@@ -75,8 +92,22 @@ func LoadStore(data []byte, persist func(data []byte) error, opts Options) (*Sto
 }
 
 // Admit implements Bindings.
-func (s *Store) Admit(user string, m Machine) (Decision, error) {
+func (s *Store) Admit(user, origin string, m Machine) (Decision, error) {
+	return s.admit(user, origin, m, true)
+}
+
+// Remember implements Bindings.
+func (s *Store) Remember(user, origin string, m Machine) (Decision, error) {
+	return s.admit(user, origin, m, false)
+}
+
+// admit is Admit (bind true: a user with no binding is bound to m) and
+// Remember (bind false: nothing is ever bound).
+func (s *Store) admit(user, origin string, m Machine, bind bool) (Decision, error) {
 	if err := checkUser(user); err != nil {
+		return Decision{}, err
+	}
+	if err := checkOrigin(user, origin); err != nil {
 		return Decision{}, err
 	}
 	if err := checkMachine(m); err != nil {
@@ -86,10 +117,14 @@ func (s *Store) Admit(user string, m Machine) (Decision, error) {
 	defer s.writeMu.Unlock()
 
 	now := s.now().UTC()
-	st := s.cur.Load().clone()
+	cur := s.cur.Load()
+	if err := cur.checkEntryOrigin(user, origin); err != nil {
+		return Decision{}, err
+	}
+	st := cur.clone()
 	u := st.users[user]
 	if u == nil {
-		u = &userState{machines: map[string]Machine{}}
+		u = &userState{origin: origin, machines: map[string]Machine{}}
 		st.users[user] = u
 	}
 	var d Decision
@@ -114,7 +149,7 @@ func (s *Store) Admit(user string, m Machine) (Decision, error) {
 	}
 	rec.LastSeen = now
 	u.machines[m.ID] = rec
-	if u.binding == nil {
+	if bind && u.binding == nil {
 		gen, err := st.nextGeneration()
 		if err != nil {
 			return Decision{}, err
@@ -130,10 +165,12 @@ func (s *Store) Admit(user string, m Machine) (Decision, error) {
 	}
 	s.cur.Store(st)
 
-	d.Binding = u.binding.clone()
-	d.Bound = u.machines[d.Binding.MachineID()]
+	if u.binding != nil {
+		d.Binding = u.binding.clone()
+		d.Bound = u.machines[d.Binding.MachineID()]
+		d.Admitted = d.Binding.MachineID() == m.ID
+	}
 	d.Machine = rec
-	d.Admitted = d.Binding.MachineID() == m.ID
 	return d, nil
 }
 
@@ -190,6 +227,18 @@ func (s *Store) Get(user string) (Binding, bool) {
 	}
 	return u.binding.clone(), true
 }
+
+// Origin implements Bindings.
+func (s *Store) Origin(user string) (string, bool) {
+	u := s.cur.Load().users[user]
+	if u == nil {
+		return "", false
+	}
+	return u.origin, true
+}
+
+// DirectoryIssuer implements Bindings.
+func (s *Store) DirectoryIssuer() string { return s.cur.Load().directoryIssuer }
 
 // Bound implements Bindings: the binding and the bound machine from one
 // snapshot. The bound machine is never evicted, so a valid store always
@@ -271,6 +320,7 @@ func (s *Store) AdoptImplicit(user string) (Adoption, error) {
 		}
 	} else {
 		ad.Adopted = true
+		imp.origin = delivery.OriginLocal
 		if imp.binding != nil {
 			gen, err := st.nextGeneration()
 			if err != nil {
@@ -311,36 +361,100 @@ func (s *Store) Drop(user string) (bool, error) {
 	return true, nil
 }
 
-// RetainUsers implements Bindings.
-func (s *Store) RetainUsers(keep []string) ([]string, error) {
-	if len(keep) == 0 {
-		return nil, ErrNoUsersToKeep
-	}
-	kept := make(map[string]bool, len(keep))
-	for _, user := range keep {
-		if err := checkUser(user); err != nil {
-			return nil, err
-		}
-		kept[user] = true
+// ClearBinding implements Bindings.
+func (s *Store) ClearBinding(user string) (bool, error) {
+	if err := checkUser(user); err != nil {
+		return false, err
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	cur := s.cur.Load()
-	var dropped []string
-	for user := range cur.users {
-		if !kept[user] {
-			dropped = append(dropped, user)
+	if u := cur.users[user]; u == nil || u.binding == nil {
+		return false, nil
+	}
+	st := cur.clone()
+	st.users[user].binding = nil
+	if err := s.save(st); err != nil {
+		return false, err
+	}
+	s.cur.Store(st)
+	return true, nil
+}
+
+// Normalize implements Bindings.
+func (s *Store) Normalize(decide func(user string) string, issuer string) (Normalized, error) {
+	if !validIssuer(issuer) {
+		return Normalized{}, fmt.Errorf("%w: %q", ErrInvalidIssuer, issuer)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	cur := s.cur.Load()
+	if !cur.legacy {
+		return Normalized{}, nil
+	}
+	st := cur.clone()
+	st.legacy = false
+	var res Normalized
+	directory := false
+	for _, user := range st.sortedUsers() {
+		u := st.users[user]
+		if u.origin != "" {
+			continue
+		}
+		origin := decide(user)
+		if origin == "" {
+			delete(st.users, user)
+			res.Dropped = append(res.Dropped, user)
+			continue
+		}
+		if err := checkOrigin(user, origin); err != nil {
+			return Normalized{}, err
+		}
+		u.origin = origin
+		if origin == delivery.OriginDirectory {
+			directory = true
 		}
 	}
-	if len(dropped) == 0 {
+	st.directoryIssuer = ""
+	if directory {
+		st.directoryIssuer = issuer
+	}
+	if err := s.save(st); err != nil {
+		return Normalized{}, err
+	}
+	s.cur.Store(st)
+	res.Upgraded = true
+	return res, nil
+}
+
+// Retain implements Bindings.
+func (s *Store) Retain(keep func(user, origin string) bool, issuer string) ([]Entry, error) {
+	if !validIssuer(issuer) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidIssuer, issuer)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	cur := s.cur.Load()
+	if cur.legacy {
+		return nil, ErrNotNormalized
+	}
+	var dropped []Entry
+	for _, user := range cur.sortedUsers() {
+		if origin := cur.users[user].origin; !keep(user, origin) {
+			dropped = append(dropped, Entry{User: user, Origin: origin})
+		}
+	}
+	if len(dropped) == 0 && cur.directoryIssuer == issuer {
 		return nil, nil
 	}
-	sort.Strings(dropped)
 	st := cur.clone()
-	for _, user := range dropped {
-		delete(st.users, user)
+	for _, e := range dropped {
+		delete(st.users, e.User)
 	}
+	st.directoryIssuer = issuer
 	if err := s.save(st); err != nil {
 		return nil, err
 	}
@@ -348,8 +462,12 @@ func (s *Store) RetainUsers(keep []string) ([]string, error) {
 	return dropped, nil
 }
 
-// save encodes st and hands it to persist.
+// save encodes st and hands it to persist. A state read from version 1 is
+// never saved before Normalize has stamped it (ErrNotNormalized).
 func (s *Store) save(st *state) error {
+	if st.legacy {
+		return ErrNotNormalized
+	}
 	data, err := encode(st)
 	if err != nil {
 		return fmt.Errorf("source: encoding bindings: %w", err)
@@ -411,6 +529,33 @@ func olderThan(a, b Machine) bool {
 	return a.ID < b.ID
 }
 
+// sortedUsers returns the names of the users with an entry, sorted.
+func (st *state) sortedUsers() []string {
+	users := make([]string, 0, len(st.users))
+	for user := range st.users {
+		users = append(users, user)
+	}
+	sort.Strings(users)
+	return users
+}
+
+// checkEntryOrigin refuses an operation for user given origin when the
+// user's entry was made for another origin (ErrOriginMismatch), or has none
+// yet because the state was read from version 1 (ErrNotNormalized). A user
+// with no entry passes.
+func (st *state) checkEntryOrigin(user, origin string) error {
+	u := st.users[user]
+	switch {
+	case u == nil:
+		return nil
+	case u.origin == "":
+		return ErrNotNormalized
+	case u.origin != origin:
+		return fmt.Errorf("%w: user %q is %s, not %s", ErrOriginMismatch, user, u.origin, origin)
+	}
+	return nil
+}
+
 // sortedMachines returns the user's machines, first seen first.
 func (u *userState) sortedMachines() []Machine {
 	out := make([]Machine, 0, len(u.machines))
@@ -428,9 +573,9 @@ func (u *userState) sortedMachines() []Machine {
 
 // clone deep-copies the state.
 func (st *state) clone() *state {
-	out := &state{lastGeneration: st.lastGeneration, users: make(map[string]*userState, len(st.users))}
+	out := &state{lastGeneration: st.lastGeneration, directoryIssuer: st.directoryIssuer, legacy: st.legacy, users: make(map[string]*userState, len(st.users))}
 	for user, u := range st.users {
-		c := &userState{machines: make(map[string]Machine, len(u.machines))}
+		c := &userState{origin: u.origin, machines: make(map[string]Machine, len(u.machines))}
 		if u.binding != nil {
 			b := u.binding.clone()
 			c.binding = &b
@@ -445,12 +590,22 @@ func (st *state) clone() *state {
 
 // --- the stored form ---------------------------------------------------------
 
-// fileData is the stored form.
+// fileData is the stored form. Users and DirectoryIssuer are version 2's:
+// a version 1 file has neither.
 type fileData struct {
-	Version        int             `json:"version"`
-	LastGeneration uint64          `json:"last_generation"`
-	Bindings       []Binding       `json:"bindings"`
-	Machines       []machineRecord `json:"machines"`
+	Version         int             `json:"version"`
+	LastGeneration  uint64          `json:"last_generation"`
+	DirectoryIssuer *string         `json:"directory_issuer"`
+	Users           []userRecord    `json:"users"`
+	Bindings        []Binding       `json:"bindings"`
+	Machines        []machineRecord `json:"machines"`
+}
+
+// userRecord is one user's entry as stored: the origin of the user it was
+// made for.
+type userRecord struct {
+	User   string `json:"user"`
+	Origin string `json:"origin"`
 }
 
 // machineRecord is a remembered machine as stored (LastSeen is not).
@@ -462,18 +617,16 @@ type machineRecord struct {
 	FirstSeen      time.Time `json:"first_seen"`
 }
 
-// encode renders st in the stored form, in a stable order, and checks the
-// result by decoding it as a load would: the store never writes a file it
-// would refuse to load.
+// encode renders st in the stored form of FileVersion, in a stable order,
+// and checks the result by decoding it as a load would: the store never
+// writes a file it would refuse to load (an entry with no origin included).
 func encode(st *state) ([]byte, error) {
-	f := fileData{Version: FileVersion, LastGeneration: st.lastGeneration, Bindings: []Binding{}, Machines: []machineRecord{}}
-	users := make([]string, 0, len(st.users))
-	for user := range st.users {
-		users = append(users, user)
-	}
-	sort.Strings(users)
-	for _, user := range users {
+	issuer := st.directoryIssuer
+	f := fileData{Version: FileVersion, LastGeneration: st.lastGeneration, DirectoryIssuer: &issuer,
+		Users: []userRecord{}, Bindings: []Binding{}, Machines: []machineRecord{}}
+	for _, user := range st.sortedUsers() {
 		u := st.users[user]
+		f.Users = append(f.Users, userRecord{User: user, Origin: u.origin})
 		if u.binding != nil {
 			f.Bindings = append(f.Bindings, u.binding.clone())
 		}
@@ -494,11 +647,16 @@ func encode(st *state) ([]byte, error) {
 
 // decode reads the stored form strictly: valid UTF-8 (the JSON decoder would
 // otherwise replace a damaged byte and accept the result), the version first
-// (a newer one is ErrNewerVersion), every field present and not null, then
-// the whole document with no unknown field and nothing after it, then every
-// record (ErrCorrupt names the first bad one), and last the invariants
-// across records: no user has more than MaxMachinesPerUser machines, and a
-// user with machines has a binding.
+// (a newer one is ErrNewerVersion), every field of that version present and
+// not null (and no field of a later one), then the whole document with no
+// unknown field and nothing after it, then every record (ErrCorrupt names
+// the first bad one), and last the invariants across records: no user has
+// more than MaxMachinesPerUser machines, a binding's machine is among its
+// user's, and in version 2 every user with records has exactly one entry
+// with a valid origin (the implicit user's is local), and every entry has
+// records; in version 1 a user with machines has a binding. A version 1
+// file is read with no origin on any entry, as a state that only Normalize
+// may save.
 func decode(data []byte) (*state, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("%w: not valid UTF-8", ErrCorrupt)
@@ -513,11 +671,12 @@ func decode(data []byte) (*state, error) {
 	case probe.Version == nil:
 		return nil, fmt.Errorf("%w: no version", ErrCorrupt)
 	case *probe.Version > FileVersion:
-		return nil, fmt.Errorf("%w (version %d; this build reads version %d)", ErrNewerVersion, *probe.Version, FileVersion)
-	case *probe.Version < 1:
+		return nil, fmt.Errorf("%w (version %d; this build reads versions %d and %d)", ErrNewerVersion, *probe.Version, legacyFileVersion, FileVersion)
+	case *probe.Version < legacyFileVersion:
 		return nil, fmt.Errorf("%w: version %d", ErrCorrupt, *probe.Version)
 	}
-	if err := checkFieldsPresent(data); err != nil {
+	legacy := *probe.Version == legacyFileVersion
+	if err := checkFieldsPresent(data, legacy); err != nil {
 		return nil, err
 	}
 	var f fileData
@@ -530,10 +689,36 @@ func decode(data []byte) (*state, error) {
 		return nil, fmt.Errorf("%w: data after the document", ErrCorrupt)
 	}
 
-	st := &state{lastGeneration: f.LastGeneration, users: map[string]*userState{}}
+	st := &state{lastGeneration: f.LastGeneration, legacy: legacy, users: map[string]*userState{}}
+	if !legacy {
+		// checkFieldsPresent saw the member, but a case-variant duplicate
+		// after it (the decoder matches names without case) may be null.
+		if f.DirectoryIssuer == nil {
+			return nil, fmt.Errorf("%w: null directory_issuer", ErrCorrupt)
+		}
+		if !validIssuer(*f.DirectoryIssuer) {
+			return nil, fmt.Errorf("%w: directory_issuer is not up to %d bytes of UTF-8 without control characters", ErrCorrupt, MaxIssuerBytes)
+		}
+		st.directoryIssuer = *f.DirectoryIssuer
+	}
+	for i, r := range f.Users {
+		bad := func(why string) error {
+			return fmt.Errorf("%w: user %d (%q): %s", ErrCorrupt, i, r.User, why)
+		}
+		if checkUser(r.User) != nil {
+			return nil, bad("invalid user name")
+		}
+		if err := checkOrigin(r.User, r.Origin); err != nil {
+			return nil, bad(err.Error())
+		}
+		if st.users[r.User] != nil {
+			return nil, bad("listed twice")
+		}
+		st.users[r.User] = &userState{origin: r.Origin, machines: map[string]Machine{}}
+	}
 	userOf := func(user string) *userState {
 		u := st.users[user]
-		if u == nil {
+		if u == nil && legacy {
 			u = &userState{machines: map[string]Machine{}}
 			st.users[user] = u
 		}
@@ -553,6 +738,9 @@ func decode(data []byte) (*state, error) {
 			return nil, bad("no first_seen")
 		}
 		u := userOf(r.User)
+		if u == nil {
+			return nil, bad("the user has no entry in users")
+		}
 		if _, dup := u.machines[r.ID]; dup {
 			return nil, bad("listed twice")
 		}
@@ -591,43 +779,64 @@ func decode(data []byte) (*state, error) {
 		b.BoundAt = b.BoundAt.UTC()
 		u.binding = &b
 	}
-	users := make([]string, 0, len(st.users))
-	for user := range st.users {
-		users = append(users, user)
-	}
-	sort.Strings(users)
-	for _, user := range users {
+	for _, user := range st.sortedUsers() {
 		u := st.users[user]
 		if n := len(u.machines); n > MaxMachinesPerUser {
 			return nil, fmt.Errorf("%w: user %q has %d machines; at most %d are kept", ErrCorrupt, user, n, MaxMachinesPerUser)
 		}
-		if u.binding == nil {
+		if len(u.machines) == 0 {
+			return nil, fmt.Errorf("%w: user %q has an entry but no machine", ErrCorrupt, user)
+		}
+		if legacy && u.binding == nil {
 			return nil, fmt.Errorf("%w: user %q has machines but no binding", ErrCorrupt, user)
 		}
 	}
 	return st, nil
 }
 
-// The fields every stored object must carry. A field that is absent or null
-// would otherwise decode as its zero value, and for a user name that is the
-// implicit user: an incomplete file must be refused, not read as fewer
-// records.
+// The fields every stored object must carry, by version. A field that is
+// absent or null would otherwise decode as its zero value, and for a user
+// name that is the implicit user: an incomplete file must be refused, not
+// read as fewer records.
 var (
-	topFields     = []string{"version", "last_generation", "bindings", "machines"}
+	topFieldsV1   = []string{"version", "last_generation", "bindings", "machines"}
+	topFields     = []string{"version", "last_generation", "directory_issuer", "users", "bindings", "machines"}
+	userFields    = []string{"user", "origin"}
 	bindingFields = []string{"user", "delivery", "signing", "bound_at", "bound_by", "generation"}
 	refFields     = []string{"kind", "id"}
 	machineFields = []string{"user", "id", "name", "key_fingerprint", "first_seen"}
 )
 
 // checkFieldsPresent refuses a stored document in which any object lacks one
-// of its fields or holds null for it.
-func checkFieldsPresent(data []byte) error {
+// of its fields or holds null for it, and a version 1 document that holds a
+// field of version 2.
+func checkFieldsPresent(data []byte, legacy bool) error {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
 		return fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
-	if err := requireFields("the document", top, topFields); err != nil {
+	want := topFields
+	if legacy {
+		want = topFieldsV1
+		for _, later := range []string{"directory_issuer", "users"} {
+			if _, ok := top[later]; ok {
+				return fmt.Errorf("%w: the document is version %d but has %s", ErrCorrupt, legacyFileVersion, later)
+			}
+		}
+	}
+	if err := requireFields("the document", top, want); err != nil {
 		return err
+	}
+	if !legacy {
+		var users []map[string]json.RawMessage
+		if err := json.Unmarshal(top["users"], &users); err != nil {
+			return fmt.Errorf("%w: users: %v", ErrCorrupt, err)
+		}
+		for i, u := range users {
+			if err := requireFields(fmt.Sprintf("user %d", i), u, userFields); err != nil {
+				return err
+			}
+		}
 	}
 	var bindings, machines []map[string]json.RawMessage
 	if err := json.Unmarshal(top["bindings"], &bindings); err != nil {

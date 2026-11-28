@@ -10,5 +10,6 @@
     ],
     "signing": []
   },
-  "machines": []
+  "machines": [],
+  "machine_source": "refused"
 }

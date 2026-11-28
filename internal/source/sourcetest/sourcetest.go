@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/source"
 )
 
@@ -69,6 +70,34 @@ func M(n int) source.Machine {
 
 var errInjected = errors.New("injected write failure")
 
+// The two origins, as the store's callers give them.
+const (
+	local = delivery.OriginLocal
+	dir   = delivery.OriginDirectory
+)
+
+// keepUsers is a Retain rule that keeps the entries of the users named,
+// whatever their origin.
+func keepUsers(names ...string) func(user, origin string) bool {
+	return func(user, _ string) bool {
+		for _, n := range names {
+			if n == user {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// entryUsers lists the users of entries, comma-separated.
+func entryUsers(es []source.Entry) string {
+	out := make([]string, len(es))
+	for i, e := range es {
+		out[i] = e.User
+	}
+	return strings.Join(out, ",")
+}
+
 // Run runs the behaviour table.
 func Run(t *testing.T, h Harness) {
 	newInst := func(t *testing.T) (Instance, *Clock) {
@@ -77,9 +106,17 @@ func Run(t *testing.T, h Harness) {
 	}
 	admit := func(t *testing.T, b source.Bindings, user string, m source.Machine) source.Decision {
 		t.Helper()
-		d, err := b.Admit(user, m)
+		d, err := b.Admit(user, local, m)
 		if err != nil {
 			t.Fatalf("Admit(%q, %s): %v", user, m.ID, err)
+		}
+		return d
+	}
+	remember := func(t *testing.T, b source.Bindings, user string, m source.Machine) source.Decision {
+		t.Helper()
+		d, err := b.Remember(user, dir, m)
+		if err != nil {
+			t.Fatalf("Remember(%q, %s): %v", user, m.ID, err)
 		}
 		return d
 	}
@@ -347,7 +384,7 @@ func Run(t *testing.T, h Harness) {
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
-				if _, err := in.Bindings.Admit(c.user, c.m); !errors.Is(err, c.want) {
+				if _, err := in.Bindings.Admit(c.user, local, c.m); !errors.Is(err, c.want) {
 					t.Fatalf("Admit = %v; want %v", err, c.want)
 				}
 			})
@@ -469,17 +506,40 @@ func Run(t *testing.T, h Harness) {
 			do    func(b source.Bindings) error
 		}
 		ops := []op{
-			{"first bind", nil, func(b source.Bindings) error { _, err := b.Admit("alice", M(1)); return err }},
+			{"first bind", nil, func(b source.Bindings) error { _, err := b.Admit("alice", local, M(1)); return err }},
 			{"new refused machine", func(t *testing.T, b source.Bindings) { admit(t, b, "alice", M(1)) },
-				func(b source.Bindings) error { _, err := b.Admit("alice", M(2)); return err }},
+				func(b source.Bindings) error { _, err := b.Admit("alice", local, M(2)); return err }},
 			{"rename", func(t *testing.T, b source.Bindings) { admit(t, b, "alice", M(1)) },
-				func(b source.Bindings) error { m := M(1); m.Name = "other"; _, err := b.Admit("alice", m); return err }},
+				func(b source.Bindings) error {
+					m := M(1)
+					m.Name = "other"
+					_, err := b.Admit("alice", local, m)
+					return err
+				}},
 			{"move", func(t *testing.T, b source.Bindings) { admit(t, b, "alice", M(1)); admit(t, b, "alice", M(2)) },
 				func(b source.Bindings) error { _, err := b.Use("alice", ID(2), "me"); return err }},
 			{"drop", func(t *testing.T, b source.Bindings) { admit(t, b, "alice", M(1)) },
 				func(b source.Bindings) error { _, err := b.Drop("alice"); return err }},
 			{"retain", func(t *testing.T, b source.Bindings) { admit(t, b, "alice", M(1)) },
-				func(b source.Bindings) error { _, err := b.RetainUsers([]string{"bob"}); return err }},
+				func(b source.Bindings) error { _, err := b.Retain(keepUsers("bob"), ""); return err }},
+			{"a new issuer", nil,
+				func(b source.Bindings) error {
+					_, err := b.Retain(keepUsers(), "https://accounts.example.test")
+					return err
+				}},
+			{"remember", nil,
+				func(b source.Bindings) error { _, err := b.Remember("alice", dir, M(1)); return err }},
+			{"remember a rename", func(t *testing.T, b source.Bindings) { remember(t, b, "alice", M(1)) },
+				func(b source.Bindings) error {
+					m := M(1)
+					m.Name = "other"
+					_, err := b.Remember("alice", dir, m)
+					return err
+				}},
+			{"bind a remembered machine", func(t *testing.T, b source.Bindings) { remember(t, b, "alice", M(1)) },
+				func(b source.Bindings) error { _, err := b.Use("alice", ID(1), "me"); return err }},
+			{"clear the binding", func(t *testing.T, b source.Bindings) { admit(t, b, "alice", M(1)) },
+				func(b source.Bindings) error { _, err := b.ClearBinding("alice"); return err }},
 			{"adopt", func(t *testing.T, b source.Bindings) { admit(t, b, source.ImplicitUser, M(1)) },
 				func(b source.Bindings) error { _, err := b.AdoptImplicit("alice"); return err }},
 		}
@@ -662,25 +722,258 @@ func Run(t *testing.T, h Harness) {
 		check("after a reopen", in.Reopen(t).Bindings)
 	})
 
-	t.Run("retain refuses an empty list", func(t *testing.T) {
+	t.Run("retain judges each entry by its user and origin, and records the issuer", func(t *testing.T) {
 		in, _ := newInst(t)
 		admit(t, in.Bindings, source.ImplicitUser, M(1))
 		admit(t, in.Bindings, "alice", M(2))
-		before := snapshot(in.Bindings)
+		remember(t, in.Bindings, "bob", M(3))
+		remember(t, in.Bindings, "carol", M(4))
+		if _, err := in.Bindings.Use("carol", ID(4), "me"); err != nil {
+			t.Fatal(err)
+		}
+		const issuer = "https://accounts.example.test"
+		var asked []string
+		dropped, err := in.Bindings.Retain(func(user, origin string) bool {
+			asked = append(asked, fmt.Sprintf("%q:%s", user, origin))
+			return user == source.ImplicitUser || origin == dir
+		}, issuer)
+		if err != nil || entryUsers(dropped) != "alice" || dropped[0].Origin != local {
+			t.Fatalf("Retain = %+v, %v", dropped, err)
+		}
+		if got := strings.Join(asked, ","); got != `"":local,"alice":local,"bob":directory,"carol":directory` {
+			t.Fatalf("Retain asked about %s", got)
+		}
+		if in.Bindings.DirectoryIssuer() != issuer {
+			t.Fatalf("DirectoryIssuer = %q", in.Bindings.DirectoryIssuer())
+		}
+		// Nothing to drop and the same issuer: no write.
 		w := in.Writes()
-		for _, keep := range [][]string{nil, {}} {
-			dropped, err := in.Bindings.RetainUsers(keep)
-			if !errors.Is(err, source.ErrNoUsersToKeep) || dropped != nil {
-				t.Fatalf("RetainUsers(%#v) = %v, %v; want ErrNoUsersToKeep", keep, dropped, err)
+		if dropped, err := in.Bindings.Retain(keepUsers(source.ImplicitUser, "bob", "carol"), issuer); err != nil || dropped != nil {
+			t.Fatalf("a no-op Retain = %+v, %v", dropped, err)
+		}
+		if in.Writes() != w {
+			t.Fatal("a no-op Retain wrote")
+		}
+		re := in.Reopen(t)
+		if re.Bindings.DirectoryIssuer() != issuer {
+			t.Fatalf("after a reopen DirectoryIssuer = %q", re.Bindings.DirectoryIssuer())
+		}
+		for user, want := range map[string]string{source.ImplicitUser: local, "bob": dir, "carol": dir} {
+			if o, ok := re.Bindings.Origin(user); !ok || o != want {
+				t.Fatalf("after a reopen Origin(%q) = %q, %v; want %q", user, o, ok, want)
 			}
 		}
-		if in.Writes() != w || snapshot(in.Bindings) != before {
-			t.Fatal("a refused RetainUsers changed the store")
+		if _, ok := re.Bindings.Origin("alice"); ok {
+			t.Fatal("alice's entry survived Retain")
 		}
-		// The implicit user alone is the list for a server with no users.
-		dropped, err := in.Bindings.RetainUsers([]string{source.ImplicitUser})
-		if err != nil || strings.Join(dropped, ",") != "alice" {
-			t.Fatalf("RetainUsers(implicit) = %v, %v", dropped, err)
+		if b, ok := re.Bindings.Get("carol"); !ok || b.MachineID() != ID(4) {
+			t.Fatalf("carol's binding = %+v, %v", b, ok)
+		}
+		// An issuer that is not text is refused, and nothing changes.
+		if _, err := re.Bindings.Retain(keepUsers(), "a\nb"); !errors.Is(err, source.ErrInvalidIssuer) {
+			t.Fatalf("Retain with a bad issuer = %v", err)
+		}
+		if re.Bindings.DirectoryIssuer() != issuer {
+			t.Fatal("a refused Retain changed the issuer")
+		}
+	})
+
+	t.Run("remember records a machine and never binds", func(t *testing.T) {
+		in, clk := newInst(t)
+		d := remember(t, in.Bindings, "alice", M(1))
+		if d.Admitted || d.NewlyBound || !d.NewMachine || d.Binding.MachineID() != "" || d.Bound.ID != "" || d.Machine.ID != ID(1) {
+			t.Fatalf("decision = %+v; want a new machine, not bound", d)
+		}
+		if in.Writes() != 1 {
+			t.Fatalf("writes = %d; want 1", in.Writes())
+		}
+		if _, ok := in.Bindings.Get("alice"); ok {
+			t.Fatal("Remember bound the machine")
+		}
+		m := M(1)
+		m.Name = "renamed"
+		if d := remember(t, in.Bindings, "alice", m); !d.NameChanged || d.PreviousName != "machine-1" || d.NewMachine {
+			t.Fatalf("rename = %+v", d)
+		}
+		m.KeyFingerprint = "SHA256:rotated"
+		if d := remember(t, in.Bindings, "alice", m); !d.KeyFingerprintChanged || d.PreviousKeyFingerprint != "SHA256:key1" {
+			t.Fatalf("key change = %+v", d)
+		}
+		if in.Writes() != 3 {
+			t.Fatalf("writes = %d; want 3", in.Writes())
+		}
+		// Twenty identical presentations write nothing; the last-seen time is
+		// kept in memory.
+		for i := 0; i < 20; i++ {
+			clk.Advance(time.Second)
+			if d := remember(t, in.Bindings, "alice", m); d.NewMachine || d.NameChanged || d.KeyFingerprintChanged || d.Admitted {
+				t.Fatalf("identical presentation = %+v", d)
+			}
+		}
+		if in.Writes() != 3 {
+			t.Fatalf("identical presentations wrote %d times", in.Writes()-3)
+		}
+		if ms := in.Bindings.Machines("alice"); len(ms) != 1 || !ms[0].LastSeen.Equal(clk.Now()) {
+			t.Fatalf("machines = %+v", ms)
+		}
+		re := in.Reopen(t)
+		if _, ok := re.Bindings.Get("alice"); ok {
+			t.Fatal("bound after a reopen")
+		}
+		if ms := re.Bindings.Machines("alice"); len(ms) != 1 || ms[0].Name != "renamed" || ms[0].KeyFingerprint != "SHA256:rotated" {
+			t.Fatalf("after a reopen machines = %+v", ms)
+		}
+		if o, ok := re.Bindings.Origin("alice"); !ok || o != dir {
+			t.Fatalf("after a reopen Origin = %q, %v", o, ok)
+		}
+	})
+
+	t.Run("remember evicts the least recently seen at the limit", func(t *testing.T) {
+		in, clk := newInst(t)
+		for n := 1; n <= source.MaxMachinesPerUser; n++ {
+			clk.Advance(time.Second)
+			remember(t, in.Bindings, "alice", M(n))
+		}
+		clk.Advance(time.Second)
+		remember(t, in.Bindings, "alice", M(1)) // seen again: machine 2 is now the oldest
+		clk.Advance(time.Second)
+		d := remember(t, in.Bindings, "alice", M(500))
+		if len(d.Evicted) != 1 || d.Evicted[0].ID != ID(2) {
+			t.Fatalf("evicted = %+v; want machine 2", d.Evicted)
+		}
+		if n := len(in.Bindings.Machines("alice")); n != source.MaxMachinesPerUser {
+			t.Fatalf("machines = %d", n)
+		}
+		if _, ok := in.Bindings.Get("alice"); ok {
+			t.Fatal("bound")
+		}
+	})
+
+	t.Run("use binds a user with machines and no binding", func(t *testing.T) {
+		in, clk := newInst(t)
+		remember(t, in.Bindings, "alice", M(1))
+		remember(t, in.Bindings, "alice", M(2))
+		clk.Advance(time.Minute)
+		mv, err := in.Bindings.Use("alice", ID(2), "user alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !mv.Moved || mv.From.ID != "" || mv.To.ID != ID(2) || mv.Binding.MachineID() != ID(2) ||
+			mv.Binding.BoundBy != "user alice" || !mv.Binding.BoundAt.Equal(clk.Now()) || mv.Binding.Generation == 0 {
+			t.Fatalf("move = %+v", mv)
+		}
+		if d := remember(t, in.Bindings, "alice", M(2)); !d.Admitted || d.Binding.Generation != mv.Binding.Generation {
+			t.Fatalf("the bound machine remembered = %+v", d)
+		}
+		if d := remember(t, in.Bindings, "alice", M(1)); d.Admitted || d.Bound.ID != ID(2) {
+			t.Fatalf("another machine remembered = %+v", d)
+		}
+		if d := remember(t, in.Bindings, "alice", M(3)); d.Admitted || d.Bound.ID != ID(2) || !d.NewMachine {
+			t.Fatalf("a new machine remembered = %+v", d)
+		}
+		if b, _ := in.Bindings.Get("alice"); b.MachineID() != ID(2) {
+			t.Fatalf("Remember moved the binding: %+v", b)
+		}
+		if _, err := in.Bindings.Use("alice", ID(9), "me"); !errors.Is(err, source.ErrUnknownMachine) {
+			t.Fatalf("Use of an unknown machine = %v", err)
+		}
+		re := in.Reopen(t)
+		if b, ok := re.Bindings.Get("alice"); !ok || b.MachineID() != ID(2) || b.Generation != mv.Binding.Generation {
+			t.Fatalf("after a reopen = %+v, %v", b, ok)
+		}
+	})
+
+	t.Run("clear binding keeps the machines", func(t *testing.T) {
+		in, _ := newInst(t)
+		first := admit(t, in.Bindings, "alice", M(1))
+		admit(t, in.Bindings, "alice", M(2))
+		ok, err := in.Bindings.ClearBinding("alice")
+		if err != nil || !ok {
+			t.Fatalf("ClearBinding = %v, %v", ok, err)
+		}
+		if _, ok := in.Bindings.Get("alice"); ok {
+			t.Fatal("still bound")
+		}
+		if in.Bindings.Current("alice", ID(1), first.Binding.Generation) {
+			t.Fatal("the cleared binding is still current")
+		}
+		if got := ids(in.Bindings.Machines("alice")); got != ID(1)+","+ID(2) {
+			t.Fatalf("machines = %s", got)
+		}
+		// None to clear: nothing changes and nothing is written.
+		w := in.Writes()
+		for _, user := range []string{"alice", "bob"} {
+			if ok, err := in.Bindings.ClearBinding(user); err != nil || ok {
+				t.Fatalf("ClearBinding(%q) with none = %v, %v", user, ok, err)
+			}
+		}
+		if in.Writes() != w {
+			t.Fatal("a ClearBinding with no binding wrote")
+		}
+		if _, err := in.Bindings.ClearBinding("Bad"); !errors.Is(err, source.ErrInvalidUser) {
+			t.Fatalf("ClearBinding(bad) = %v", err)
+		}
+		re := in.Reopen(t)
+		if _, ok := re.Bindings.Get("alice"); ok {
+			t.Fatal("bound after a reopen")
+		}
+		if got := ids(re.Bindings.Machines("alice")); got != ID(1)+","+ID(2) {
+			t.Fatalf("after a reopen machines = %s", got)
+		}
+		// A move binds again, at a new generation.
+		mv, err := re.Bindings.Use("alice", ID(1), "me")
+		if err != nil || mv.Binding.Generation <= first.Binding.Generation {
+			t.Fatalf("Use after a clear = %+v, %v", mv, err)
+		}
+	})
+
+	t.Run("an origin other than the entry's is refused", func(t *testing.T) {
+		in, _ := newInst(t)
+		admit(t, in.Bindings, "alice", M(1))
+		remember(t, in.Bindings, "bob", M(2))
+		before := snapshot(in.Bindings)
+		w := in.Writes()
+		for _, c := range []struct {
+			name string
+			do   func() error
+			want error
+		}{
+			{"remember a local user's machine as a directory user's", func() error { _, err := in.Bindings.Remember("alice", dir, M(3)); return err }, source.ErrOriginMismatch},
+			{"admit a local user's machine as a directory user's", func() error { _, err := in.Bindings.Admit("alice", dir, M(1)); return err }, source.ErrOriginMismatch},
+			{"admit a directory user's machine as a local user's", func() error { _, err := in.Bindings.Admit("bob", local, M(2)); return err }, source.ErrOriginMismatch},
+			{"remember a directory user's machine as a local user's", func() error { _, err := in.Bindings.Remember("bob", local, M(2)); return err }, source.ErrOriginMismatch},
+			{"an unknown origin", func() error { _, err := in.Bindings.Admit("carol", "elsewhere", M(4)); return err }, source.ErrInvalidOrigin},
+			{"no origin", func() error { _, err := in.Bindings.Remember("carol", "", M(4)); return err }, source.ErrInvalidOrigin},
+			{"the implicit user from the directory", func() error { _, err := in.Bindings.Remember(source.ImplicitUser, dir, M(4)); return err }, source.ErrInvalidOrigin},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				if err := c.do(); !errors.Is(err, c.want) {
+					t.Fatalf("err = %v; want %v", err, c.want)
+				}
+			})
+		}
+		if in.Writes() != w || snapshot(in.Bindings) != before {
+			t.Fatal("a refused operation changed the store")
+		}
+		// After a Drop the name starts clean, with any origin.
+		if _, err := in.Bindings.Drop("alice"); err != nil {
+			t.Fatal(err)
+		}
+		if d := remember(t, in.Bindings, "alice", M(3)); !d.NewMachine {
+			t.Fatalf("remember after a drop = %+v", d)
+		}
+	})
+
+	t.Run("normalize leaves a store of this version alone", func(t *testing.T) {
+		in, _ := newInst(t)
+		admit(t, in.Bindings, "alice", M(1))
+		w := in.Writes()
+		res, err := in.Bindings.Normalize(func(string) string { t.Fatal("decide was asked"); return "" }, "")
+		if err != nil || res.Upgraded || res.Dropped != nil {
+			t.Fatalf("Normalize = %+v, %v", res, err)
+		}
+		if in.Writes() != w {
+			t.Fatal("Normalize wrote")
 		}
 	})
 
@@ -894,18 +1187,15 @@ func Run(t *testing.T, h Harness) {
 		if _, err := in.Bindings.Drop("Bad"); !errors.Is(err, source.ErrInvalidUser) {
 			t.Fatalf("Drop(bad) = %v", err)
 		}
-		if dropped, err := in.Bindings.RetainUsers([]string{"alice", "bob", "carol", "dave"}); err != nil || dropped != nil {
-			t.Fatalf("RetainUsers(all) = %v, %v", dropped, err)
+		if dropped, err := in.Bindings.Retain(keepUsers("alice", "bob", "carol", "dave"), ""); err != nil || dropped != nil {
+			t.Fatalf("Retain(all) = %v, %v", dropped, err)
 		}
 		if in.Writes() != w {
 			t.Fatalf("no-op drop or retain wrote")
 		}
-		if _, err := in.Bindings.RetainUsers([]string{"alice", "Bad"}); !errors.Is(err, source.ErrInvalidUser) {
-			t.Fatalf("RetainUsers(bad) = %v", err)
-		}
-		dropped, err := in.Bindings.RetainUsers([]string{"alice"})
-		if err != nil || strings.Join(dropped, ",") != "bob,carol" {
-			t.Fatalf("RetainUsers = %v, %v", dropped, err)
+		dropped, err := in.Bindings.Retain(keepUsers("alice"), "")
+		if err != nil || entryUsers(dropped) != "bob,carol" {
+			t.Fatalf("Retain = %v, %v", dropped, err)
 		}
 		re := in.Reopen(t)
 		for _, u := range []string{source.ImplicitUser, "bob", "carol"} {
@@ -944,7 +1234,7 @@ func Run(t *testing.T, h Harness) {
 		res := make(chan source.Decision, 2)
 		errs := make(chan error, 2)
 		run := func(m source.Machine) {
-			d, err := in.Bindings.Admit("alice", m)
+			d, err := in.Bindings.Admit("alice", local, m)
 			if err != nil {
 				errs <- err
 				return
@@ -1007,7 +1297,7 @@ func Run(t *testing.T, h Harness) {
 			go func(i int) {
 				defer wg.Done()
 				<-start
-				res[i], errs[i] = in.Bindings.Admit("alice", M(i+1))
+				res[i], errs[i] = in.Bindings.Admit("alice", local, M(i+1))
 				_ = in.Bindings.Current("alice", ID(i+1), res[i].Binding.Generation)
 				_, _ = in.Bindings.Get("alice")
 				_ = in.Bindings.Machines("alice")
@@ -1068,7 +1358,11 @@ func ids(ms []source.Machine) string {
 // form, for comparison.
 func snapshot(b source.Bindings) string {
 	var sb strings.Builder
+	fmt.Fprintf(&sb, "[issuer %q]", b.DirectoryIssuer())
 	for _, u := range []string{source.ImplicitUser, "alice", "bob", "carol"} {
+		if o, ok := b.Origin(u); ok {
+			fmt.Fprintf(&sb, "[%q origin %s]", u, o)
+		}
 		if bd, ok := b.Get(u); ok {
 			fmt.Fprintf(&sb, "[%q bound %s gen %d at %s by %s]", u, bd.MachineID(), bd.Generation, bd.BoundAt.Format(time.RFC3339Nano), bd.BoundBy)
 		}

@@ -31,15 +31,15 @@ import {
   type DeliverySettings, type Shed,
 } from "@/lib/bridge";
 import {
-  EMPTY_SOURCES, beginMove, beginStop, canUse, createSourceReader, moveConfirmed, moveFailed,
-  shownRows, stopConfirmed, stopRetryable, stopUnverified,
+  EMPTY_SOURCES, beginMove, beginStop, canStop, canUse, createSourceReader, moveConfirmed, moveFailed,
+  shownRows, stopConfirmed, stopFoundAnother, stopRetryable, stopUnverified,
   type SourceReader, type SourcesState,
 } from "@/lib/sources";
 import {
   ACTION_LABEL, BACKENDS, BACKEND_LABEL, EMPTY_CHECK, EVERY_SERVER, ONLY_THESE,
   checkErrorText, checkNote, checkRequest, checkResult, checkRuns, sameRuns, choiceOptions, clean, configFromDraft, draftFromConfig, edit,
   configErrorText, entryFields, fieldControl, machineFields, missing, pausedErrorText, readDescriptors, recentRows,
-  redactedConfig, refusalCode, refusalText, stopOutcome, stopUnverifiedText, saveEnabled, saveLabel, serverTicks, shedPick, switched,
+  redactedConfig, refusalCode, refusalText, stopConfirmedAs, stopFoundMachine, stopOutcome, stopUnverifiedText, saveEnabled, saveLabel, serverTicks, shedPick, switched,
   whatView, whereRowOfMove, whereStatusOf, whereView,
   type CheckForm, type CheckResult, type ProviderDesc, type ProviderDraft, type ProviderSetting,
   type RecentView, type ScopeAt, type ScopeDraft, type WhatAction, type WhereRow,
@@ -165,8 +165,14 @@ export function useCredentialSources(active: boolean, shown: number): Credential
         // Unconfirmed (nothing sent, or sent and not read back): the binding it
         // showed, paused, with a note saying which, and Stop available; never "nobody".
         const outcome = stopOutcome(done);
+        if (outcome === "another_machine") {
+          const found = stopFoundMachine(done);
+          commit(stopFoundAnother(srcRef.current, host, ++seq.current, found.machine, found.paused, found.fallback));
+          reader.current?.read(host);
+          return;
+        }
         commit(outcome === "confirmed"
-          ? stopConfirmed(srcRef.current, host, ++seq.current)
+          ? stopConfirmed(srcRef.current, host, ++seq.current, stopConfirmedAs(done))
           : stopUnverified(srcRef.current, host, ++seq.current,
             stopUnverifiedText(host, outcome === "sent_unconfirmed")));
         reader.current?.read(host);
@@ -462,6 +468,8 @@ export function CredentialsView({ sources, sheds, shown }: {
         url: text("[data-where-url]", r),
         not_delivering: !!r.querySelector("[data-where-not-delivering]"),
         detail: text("[data-where-detail]", r),
+        note: text("[data-where-note]", r),
+        fallback: shownRow?.fallback ?? null,
         this_machine: !!shownRow?.this_machine,
         connected: !!shownRow?.connected,
         paused: !!shownRow?.paused,
@@ -916,6 +924,8 @@ function WhereLine({ row, src, onUse, onStop }: {
     canUse: canUse(src, row.host),
     refusal: src.errors[row.host] ?? null,
     stopUnverified: stopRetryable(src, row.host),
+    // Shown exactly where a press is dispatched (beginStop checks the same rule).
+    canStop: canStop(src, row.host),
   });
   return (
     <div className="flex items-center gap-3 border-t border-shed-border px-3.5 py-2.5" data-source-row={row.host} data-kind={v.kind}>
@@ -938,6 +948,7 @@ function WhereLine({ row, src, onUse, onStop }: {
             {v.detail}
           </div>
         )}
+        {v.note && <div className="truncate text-[12px] text-shed-text-muted" data-where-note>{v.note}</div>}
         {v.error && <div className="mt-1 text-[12px] font-medium text-shed-danger" data-source-error>{v.error}</div>}
       </div>
       {v.actions.map((action) => (

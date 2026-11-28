@@ -26,7 +26,13 @@ that machine. A user's DEFAULT machine (`FakeMachine(user, ...)`, no tag) is
 the very machine `BusListener(name=user)` subscribes as, so the two modules
 share it. `ensure_source` and `ensure_known` set a user's binding up through
 the routes a user has (`GET /api/sources`, `POST /api/sources/use`), never by
-assuming a fresh server: bindings outlive a server restart. Two answers a
+assuming a fresh server: bindings outlive a server restart. A person (a user
+from the account service, on a directory server whose backend is not remote:
+the sources document carries `machine_source`) is never bound by a first
+connect: their machine's subscribe is refused 409 SOURCE_IS_SERVICE and the
+machine remembered, and only `POST /api/sources/use` binds it (plan 042);
+`ensure_service` clears a person's binding so the account service answers
+again. Two answers a
 correct server may give for a moment are waited out a bounded number of
 times, honouring Retry-After: 503 SOURCE_BUSY on `GET /api/sources`
 (`sources`, and `cli_retrying_busy` for the `shed source` commands) and 429
@@ -350,6 +356,20 @@ SOURCE_DUPLICATE_STREAM = "SOURCE_DUPLICATE_STREAM"
 SOURCE_RATE_LIMITED = "SOURCE_RATE_LIMITED"
 SOURCE_MACHINE_NOT_FOUND = "SOURCE_MACHINE_NOT_FOUND"
 SOURCE_BUSY = "SOURCE_BUSY"
+# 409: only the account service answers for the user now (a person with no
+# bound machine, or any person on a remote-backend server).
+SOURCE_IS_SERVICE = "SOURCE_IS_SERVICE"
+
+# The sources document of a person (a directory user) carries
+# `machine_source` (internal/config/types.go MachineSourceAllowed,
+# MachineSourceRefused): "allowed" where a machine of theirs may answer
+# instead of the account service (bound only by POST /api/sources/use),
+# "refused" where only the service answers (the remote backend). A local
+# user's document has no such member. A service entry in a binding is
+# `{"kind": "service", "url": ...}`.
+MACHINE_SOURCE_ALLOWED = "allowed"
+MACHINE_SOURCE_REFUSED = "refused"
+SERVICE_KIND = "service"
 
 # Two answers a correct server may give for a moment, which the helpers wait
 # out rather than fail on:
@@ -530,12 +550,34 @@ def sources(api, user: Optional[str] = None) -> dict:
     return body
 
 
+def is_person(view: dict) -> bool:
+    """Whether a sources view is a person's (a directory user's): their
+    document carries `machine_source`, a local user's never does."""
+    return "machine_source" in view
+
+
+def service_answers(view: dict) -> bool:
+    """Whether a sources view says the account service answers now: its
+    binding's delivery slot is exactly one entry, the service, and its signing
+    slot is empty (no machine is bound). A binding that names the service
+    beside a machine, or the service with a signing entry, is an error."""
+    binding = view.get("binding") or {}
+    delivery = binding.get("delivery") or []
+    signing = binding.get("signing") or []
+    if not any((r or {}).get("kind") == SERVICE_KIND for r in delivery):
+        return False
+    if len(delivery) != 1 or signing:
+        raise AssertionError(f"a binding that names the account service beside a machine: {binding!r}")
+    return True
+
+
 def bound_id(view: dict) -> Optional[str]:
     """The bound machine's id in a sources view, or None when there is no
-    binding. Delivery and signing always name the same machine in this cut;
-    a view where they differ is an error."""
+    binding (for a person, also when the account service answers). Delivery
+    and signing always name the same machine in this cut; a view where they
+    differ is an error."""
     binding = view.get("binding")
-    if not binding:
+    if not binding or service_answers(view):
         return None
     delivery = [r.get("id") for r in binding.get("delivery") or []]
     signing = [r.get("id") for r in binding.get("signing") or []]
@@ -556,8 +598,12 @@ def describe_sources(view: dict) -> str:
         f"{m.get('name')!r} {str(m.get('id'))[:8]}" + (f" connected {m.get('namespaces')}" if m.get("connected") else "")
         for m in view.get("machines") or []
     )
-    return (f"user {view.get('user')!r}: bound {str(bound_id(view))[:8]} "
-            f"(generation {binding.get('generation')}, by {binding.get('bound_by')!r}); machines: {machines or 'none'}")
+    if service_answers(view):
+        who = f"the account service answers (machine_source {view.get('machine_source')!r})"
+    else:
+        who = (f"bound {str(bound_id(view))[:8]} "
+               f"(generation {binding.get('generation')}, by {binding.get('bound_by')!r})")
+    return f"user {view.get('user')!r}: {who}; machines: {machines or 'none'}"
 
 
 def _present(machine: FakeMachine, namespace: str) -> Subscription:
@@ -589,17 +635,56 @@ def _refused_naming(sub: Subscription, view: dict, bound: Optional[str]) -> bool
     return sub.source == {"machine_id": bound, "machine_name": names[0] if len(names) == 1 else None}
 
 
+def _remembered_refusal(sub: Subscription) -> bool:
+    """Whether `sub` is the refusal a person's machine gets while the account
+    service answers for them: 409 SOURCE_IS_SERVICE, which the server gives
+    only after it has remembered the machine."""
+    return (sub.status, sub.code) == (409, SOURCE_IS_SERVICE)
+
+
+def _check_remembered_unbound(api, machine: FakeMachine, sub: Subscription) -> None:
+    """After a person's machine was refused 409 SOURCE_IS_SERVICE: read back
+    that the server now lists the machine and that the account service
+    still answers (the refusal bound nothing)."""
+    view = sources(api)
+    if machine.id not in known_ids(view):
+        raise AssertionError(f"{machine!r} was refused ({sub}) but the server does not list it: "
+                             f"{describe_sources(view)}")
+    if not service_answers(view):
+        raise AssertionError(f"{machine!r} was refused ({sub}) but a machine is bound now: {describe_sources(view)}")
+
+
+def _require_machines_allowed(view: dict, machine: FakeMachine) -> None:
+    """A person whose machines may not answer (the remote backend) can be
+    neither bound nor introduced: fail, saying so."""
+    if is_person(view) and view.get("machine_source") != MACHINE_SOURCE_ALLOWED:
+        raise AssertionError(f"{machine!r}: on this server only the account service answers for its user "
+                             f"(machine_source {view.get('machine_source')!r}), so no machine of theirs can be "
+                             f"remembered or bound ({describe_sources(view)})")
+
+
 def ensure_known(api, machine: FakeMachine, namespace: str) -> str:
     """Make sure the server remembers `machine` for its user WITHOUT changing
-    which machine is the source: if it is not listed, it subscribes once to
-    `namespace`, which the server refuses (SOURCE_NOT_BOUND, naming the
-    source) and records the machine as first seen. The user must already
-    have a source (call `ensure_source` for it first): a user with none would
-    bind this machine. Returns "known" or "presented"."""
+    which machine (or the account service) answers: if it is not listed, it
+    subscribes once to `namespace`, which the server refuses and records the
+    machine as first seen. For a user with a source the refusal is 403
+    SOURCE_NOT_BOUND naming the source. For a person with no bound machine
+    it is 409 SOURCE_IS_SERVICE (presenting only remembers a person's
+    machine). A local user must already have a source (call `ensure_source`
+    for it first): one with none would bind this machine. Returns "known" or
+    "presented"."""
     view = sources(api)
+    _require_machines_allowed(view, machine)
     if machine.id in known_ids(view):
         return "known"
     bound = bound_id(view)
+    if bound is None and is_person(view):
+        sub = _present(machine, namespace)
+        if not _remembered_refusal(sub):
+            raise AssertionError(f"presenting {machine!r} to the server ({describe_sources(view)}): {sub}; want 409 "
+                                 f"{SOURCE_IS_SERVICE} (the account service answers; the machine is remembered)")
+        _check_remembered_unbound(api, machine, sub)
+        return "presented"
     if bound is None:
         raise AssertionError(f"{machine!r}: its user has no source yet, so presenting it would bind it "
                              f"({describe_sources(view)})")
@@ -614,28 +699,83 @@ def ensure_source(api, machine: FakeMachine, namespace: str) -> str:
     """Make `machine` its user's source through the routes the user has, from
     whatever state the server is in (a fresh one, or one that kept bindings
     from an earlier run). A machine the server does not know yet subscribes
-    once to `namespace` first: with no binding that binds it (the first
-    machine to connect), otherwise it is refused and recorded; then
-    `POST /api/sources/use` moves the binding to it. Returns how: "already",
-    "first-connect" or "moved". The stream of that one subscribe is closed;
-    the caller subscribes for real afterwards."""
+    once to `namespace` first: for a local user with no binding that binds
+    it (the first machine to connect), otherwise it is refused and recorded
+    (403 SOURCE_NOT_BOUND naming the source; for a person with no bound
+    machine, 409 SOURCE_IS_SERVICE); then `POST /api/sources/use` binds or
+    moves the binding to it. A person (the sources document carries
+    `machine_source`) is never bound by connecting, only by that POST.
+    Returns how: "already", "first-connect", "moved", or "bound" (a person's
+    first binding, taking over from the account service). The stream of that
+    one subscribe is closed; the caller subscribes for real afterwards."""
     view = sources(api)
+    _require_machines_allowed(view, machine)
+    person = is_person(view)
     bound = bound_id(view)
     if bound == machine.id:
         return "already"
-    how = "moved"
+    how = "bound" if person and bound is None else "moved"
     if machine.id not in known_ids(view):
         sub = _present(machine, namespace)
-        if sub.status == 200 and bound is None:
+        if how == "bound":
+            if not _remembered_refusal(sub):
+                raise AssertionError(f"presenting {machine!r} to the server ({describe_sources(view)}): {sub}; want "
+                                     f"409 {SOURCE_IS_SERVICE} (a person's machine is remembered, never bound by "
+                                     f"connecting)")
+            _check_remembered_unbound(api, machine, sub)
+        elif sub.status == 200 and bound is None:
             how = "first-connect"
         elif not _refused_naming(sub, view, bound):
             raise AssertionError(f"presenting {machine!r} to the server ({describe_sources(view)}): {sub}; want "
                                  f"{'200 (the first machine is bound)' if bound is None else '403 ' + SOURCE_NOT_BOUND + ' naming the bound machine'}")
-    if how == "moved":
+    if how in ("moved", "bound"):
         status, body = api.request("POST", "/api/sources/use", {"machine_id": machine.id})
         if status != 200:
-            raise AssertionError(f"moving the source to {machine!r}: {status} {body!r}")
+            raise AssertionError(f"{'binding' if how == 'bound' else 'moving'} the source to {machine!r}: "
+                                 f"{status} {body!r}")
     view = sources(api)
     if bound_id(view) != machine.id:
         raise AssertionError(f"{machine!r} is not the source after {how}: {describe_sources(view)}")
     return how
+
+
+def ensure_service(api) -> str:
+    """Make the account service answer for a person again: clear their
+    binding (`POST /api/sources/unbind`), which keeps their remembered
+    machines. Returns "already" (no machine was bound), "unbound", or
+    "service-only" (a server where no machine of theirs may answer: nothing
+    to clear). A local user's document (no `machine_source`) fails: the
+    account service never answers for them."""
+    view = sources(api)
+    if not is_person(view):
+        raise AssertionError(f"the account service never answers for a local user: {describe_sources(view)}")
+    if view.get("machine_source") != MACHINE_SOURCE_ALLOWED:
+        if not service_answers(view):
+            raise AssertionError(f"machine_source {view.get('machine_source')!r} but no service answers: "
+                                 f"{describe_sources(view)}")
+        return "service-only"
+    if service_answers(view):
+        return "already"
+    machines = known_ids(view)
+    status, body = api.request("POST", "/api/sources/unbind", {})
+    if status != 200 or not (body or {}).get("unbound"):
+        raise AssertionError(f"clearing the person's binding: {status} {body!r}")
+    if (body or {}).get("forgotten_machines") != 0:
+        raise AssertionError(f"a person's unbind must answer forgotten_machines 0 (it keeps them): {body!r}")
+    after = sources(api)
+    if not service_answers(after):
+        raise AssertionError(f"the account service does not answer after the unbind: {describe_sources(after)}")
+    if not machines <= known_ids(after):
+        raise AssertionError(f"a person's unbind dropped machines {sorted(machines - known_ids(after))}: "
+                             f"{describe_sources(after)}")
+    return "unbound"
+
+
+def rest_source(api, default: FakeMachine, namespace: str) -> str:
+    """Where a module leaves a user's source when it ends: a person with the
+    account service answering (`ensure_service`), so the next module meets
+    the account service as a fresh person would; a local user on their
+    DEFAULT machine (`ensure_source`)."""
+    if is_person(sources(api)):
+        return ensure_service(api)
+    return ensure_source(api, default, namespace)

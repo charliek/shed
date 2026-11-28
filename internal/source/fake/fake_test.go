@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/source"
 	"github.com/charliek/shed/internal/source/sourcetest"
 )
@@ -36,14 +37,14 @@ func TestFailWritesFailsAdmitAndBindsNothing(t *testing.T) {
 	b := New(source.Options{})
 	boom := errors.New("disk full")
 	b.FailWrites(boom)
-	if _, err := b.Admit("alice", sourcetest.M(1)); !errors.Is(err, boom) {
+	if _, err := b.Admit("alice", delivery.OriginLocal, sourcetest.M(1)); !errors.Is(err, boom) {
 		t.Fatalf("Admit = %v; want %v", err, boom)
 	}
 	if _, ok := b.Get("alice"); ok {
 		t.Fatal("bound despite the failed write")
 	}
 	b.FailWrites(nil)
-	if d, err := b.Admit("alice", sourcetest.M(1)); err != nil || !d.Admitted {
+	if d, err := b.Admit("alice", delivery.OriginLocal, sourcetest.M(1)); err != nil || !d.Admitted {
 		t.Fatalf("Admit after clearing = %+v, %v", d, err)
 	}
 	if b.Writes() != 1 {

@@ -14,9 +14,16 @@ package api
 //
 //	403 FORBIDDEN                  a caller with no place here (a service
 //	                               client) or a script key (both routes)
+//	409 SOURCE_IS_SERVICE          the account service answers for the
+//	                               caller: here when only it may (a person on
+//	                               a remote-backend server; both routes), and
+//	                               on the answer when the person has bound no
+//	                               machine
 //	403 SOURCE_MACHINE_ID_REQUIRED no valid machine headers (both)
 //	429 SOURCE_RATE_LIMITED        a new or changed machine past the user's
 //	                               rate limit (stream)
+//	409 SOURCE_IS_SERVICE          a person with no bound machine, once the
+//	                               machine is remembered (stream)
 //	403 SOURCE_NOT_BOUND           not the user's bound machine (both)
 //	409 SOURCE_DUPLICATE_STREAM    the machine holds its stream already
 //	404 unknown_request            (answer, and the rest below)
@@ -120,10 +127,14 @@ func (s *Server) deliveryReady(w http.ResponseWriter) bool {
 // disconnects. The 200 names the stream in X-Shed-Delivery-Stream; each
 // request is one "request" event; a keepalive comment is written every 15
 // seconds. Nothing is ever replayed: Last-Event-ID is ignored, and when the
-// stream ends every request it carried fails.
+// stream ends every request it carried fails. A directory user is 409
+// SOURCE_IS_SERVICE before the machine headers are checked when only the
+// account service answers for them (a remote-backend server), and after
+// them, from admission once the machine is remembered, when they have bound
+// no machine (plan 042, section 3.3).
 func (s *Server) handleDeliveryStream(w http.ResponseWriter, r *http.Request) {
 	user, ok := deliveryCaller(w, r)
-	if !ok || s.refuseServiceTarget(w, r, user) || !s.deliveryReady(w) {
+	if !ok || s.refuseServiceTarget(w, r, user, s.serviceOnly) || !s.deliveryReady(w) {
 		return
 	}
 	machine, ok := machineFromRequest(r)
@@ -142,7 +153,7 @@ func (s *Server) handleDeliveryStream(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &throttled):
 			writeAdmissionThrottled(w, throttled.RetryAfter)
 		case errors.Is(err, plugin.ErrSourceIsService):
-			writeError(w, http.StatusConflict, config.ErrSourceIsService, config.SourceIsServiceMessage)
+			writeSourceIsService(w)
 		case errors.Is(err, plugin.ErrDuplicateStream):
 			writeDuplicateDeliveryStream(w)
 		case errors.Is(err, plugin.ErrBindingStore):
@@ -285,7 +296,7 @@ func writeAnswerRefused(w http.ResponseWriter, rule delivery.Rule, where string)
 // a directory server, against the user list as it is now).
 func (s *Server) handleDeliveryAnswer(w http.ResponseWriter, r *http.Request) {
 	user, ok := deliveryCaller(w, r)
-	if !ok || s.refuseServiceTarget(w, r, user) || !s.deliveryReady(w) {
+	if !ok || s.refuseServiceTarget(w, r, user, s.serviceAnswers) || !s.deliveryReady(w) {
 		return
 	}
 	machine, ok := machineFromRequest(r)

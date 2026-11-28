@@ -30,7 +30,11 @@ got them. These cells speak HTTP to the mock directly (no app), as two machines:
   the stream, an answer, a move, an unbind — is `409 SOURCE_IS_SERVICE` with the
   shared fixture's body, and when it stops, the first machine to connect is bound;
 * an unbind forgets the binding and the remembered machines and ends the streams, and
-  the first machine to connect next is bound again (the server's first-connect rule).
+  the first machine to connect next is bound again (the server's first-connect rule);
+* for a person where a machine of theirs may answer instead of the account service
+  (plan 042 §3.3), a stream is remembered and refused `409 SOURCE_IS_SERVICE` until a
+  move binds it, the documents are the shared fixtures' shapes, and an unbind keeps the
+  machines and puts the service back.
 """
 
 from __future__ import annotations
@@ -38,6 +42,7 @@ from __future__ import annotations
 import http.client
 import json
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -361,11 +366,89 @@ def test_an_unbind_forgets_the_source_and_the_next_machine_is_bound(armed):
     assert len(mock.source_unbind_requests()) == 3
 
 
+def test_a_server_with_no_user_list_names_its_implicit_user(armed):
+    """`serve_implicit_user`: the documents and the unbind name the user `""`, as a
+    shed-server with no user list does (the shared fixture `local-implicit.json`, which
+    shed-server's own handler is held to, has the same keys and that user)."""
+    mock = armed
+    mock.serve_implicit_user()
+    doc = _get(mock, "/api/sources")
+    fixture = json.loads((Path(__file__).resolve().parents[3] / "crates" / "fixtures" / "sources"
+                          / "local-implicit.json").read_text())
+    assert doc["user"] == fixture["user"] == ""
+    assert set(doc) == set(fixture) and "machine_source" not in doc
+    assert doc["binding"]["delivery"] == [{"kind": "machine", "id": DESK}]
+    status, body = _unbind(mock, {"machine_id": DESK})
+    assert status == 200 and body["user"] == "" and body["unbound"] is True, body
+    assert _get(mock, "/api/sources") == {"user": "", "binding": None, "machines": []}
+
+
 def test_an_unarmed_server_has_no_unbind_route():
     mock = MockShedServer()
     mock.start()
     try:
         status, body = _unbind(mock)
         assert (status, body) == (404, "404 page not found\n")
+    finally:
+        mock.stop()
+
+
+def test_a_person_is_remembered_refused_then_bound_by_a_move_and_unbound_to_the_service():
+    """Plan 042 §3.3/§3.5 on the mock's wire: the allowed service document; a stream
+    remembered and refused (again and again, never bound); a move binds it and the
+    document is the machine's with the service as its fallback; another machine is not
+    bound; an unbind naming this machine keeps both machines and the service answers
+    again."""
+    from mockserver import (MACHINE_OVER_SERVICE_DOCUMENT, SERVICE_MACHINE_ALLOWED_DOCUMENT,
+                            SOURCE_IS_SERVICE_BODY)
+    mock = MockShedServer()
+    mock.start()
+    try:
+        mock.serve_person_source()
+        doc = _get(mock, "/api/sources")
+        assert doc["machine_source"] == "allowed" and doc["machines"] == [], doc
+        assert doc["binding"] == SERVICE_MACHINE_ALLOWED_DOCUMENT["binding"], doc
+        assert "fallback" not in doc
+        # A move to a machine the server has not seen is refused.
+        assert _use(mock, LAPTOP)[0] == 404
+        for _ in range(2):
+            c, refused = _stream(mock, LAPTOP, "laptop")
+            assert refused.status == 409, refused.status
+            assert json.loads(refused.read()) == SOURCE_IS_SERVICE_BODY
+            c.close()
+        assert mock.source_bound() is None, "never bound by arriving"
+        doc = _get(mock, "/api/sources")
+        assert [m["id"] for m in doc["machines"]] == [LAPTOP], doc
+        assert doc["binding"]["delivery"][0]["kind"] == "service"
+        assert _answer(mock, LAPTOP, "ab" * 16, "cd" * 16) == (409, SOURCE_IS_SERVICE_BODY)
+
+        status, bound = _use(mock, LAPTOP)
+        assert status == 200, bound
+        assert bound["binding"]["delivery"] == [{"kind": "machine", "id": LAPTOP}], bound
+        assert bound["machine_source"] == "allowed"
+        assert bound["fallback"] == MACHINE_OVER_SERVICE_DOCUMENT["fallback"], bound
+        c_live, live = _stream(mock, LAPTOP, "laptop")
+        assert live.status == 200
+        c, other = _stream(mock, DESK, "desk")
+        assert other.status == 403, other.status
+        c.close()
+        assert mock.source_bound() == LAPTOP
+
+        status, body = _unbind(mock, {"machine_id": LAPTOP})
+        assert status == 200, body
+        assert body == {"user": "mock-user", "unbound": True,
+                        "previous": {"id": LAPTOP, "name": "laptop"}, "forgotten_machines": 0}
+        _wait(lambda: not mock._dlv_live, "the person's stream ended")
+        c_live.close()
+        doc = _get(mock, "/api/sources")
+        assert doc["binding"]["delivery"][0]["kind"] == "service", doc
+        assert sorted(m["id"] for m in doc["machines"]) == sorted([LAPTOP, DESK]), doc
+        assert "fallback" not in doc
+        c, refused = _stream(mock, LAPTOP, "laptop")
+        assert refused.status == 409
+        c.close()
+        # Forgotten (an upgrade under a running app): nothing remembered.
+        mock.forget_machines()
+        assert _get(mock, "/api/sources")["machines"] == []
     finally:
         mock.stop()

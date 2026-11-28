@@ -28,14 +28,15 @@ Which source is asked depends on the server's own configuration and on the shed 
 |---|---|---|
 | not a directory server | any name | the pinned machine |
 | a directory server (`auth.directory`) | a name in the local-admin set | the pinned machine |
-| a directory server | any other name | the account service, and nothing else |
+| a directory server, Firecracker or VZ backend | any other name (a person) | the account service, until the person binds a machine with `shed source use`; then that machine, instead of the service |
+| a directory server, remote backend | any other name | the account service, and nothing else |
 
-A directory user is never asked through a machine, and there is **no fallback**: when the account service has nothing for them or cannot be reached, the delivery is `not_applicable` or fails with a reason below, and no pinned machine is tried. The same rule applies to a create, a `shed provision`, a delayed cloud create and a resumed one. See [Credentials from the account service](../guides/credentials-from-the-account-service.md) for what the service does with the request.
+A person who has not bound a machine is never asked through one, and there is **no fallback** in either direction: when the account service has nothing for them or cannot be reached, the delivery is `not_applicable` or fails with a reason below, and no machine is tried; once they bind a machine the service is not asked, and a bound machine that is offline is `source_offline`. Connecting never binds a person's machine; only `shed source use` or the desktop app's **Answer from here** does, and `shed source unbind` returns them to the service while the server keeps listing their machines. On a server whose backend is `remote` a directory user (a person) cannot bind a machine; local users and local admins there keep their pinned machine, as in the table. The source is chosen when the request is made: a bind or an unbind during a delivery does not move that delivery to the other source. The same rule applies to a create, a `shed provision`, a delayed cloud create and a resumed one. See [Credentials from the account service](../guides/credentials-from-the-account-service.md) for what the service does with the request.
 
 No request is made, and the state is `not_applicable` with no warning, when:
 
 - the user is a directory user and the account service has no source for them on this server (it answers `NO_SOURCE`), does not offer delivery, or does not let this server ask. The server remembers a refusal of delivery or of the server for five minutes, and asks again after that, or after `shed users refresh` or a new enrolment;
-- the user has no bound machine: none was bound with `shed source use`, and no machine has connected as their source yet (the first that does is bound; see [below](#what-limits-a-sources-answers)). Such a person sees the behaviour that existed before delivery;
+- the user is a local user with no bound machine: none was bound with `shed source use`, and no machine has connected as their source yet (the first that does is bound; see [below](#what-limits-a-sources-answers)). Such a person sees the behaviour that existed before delivery;
 - the shed was created by a service client, or the create used a script key (`shed provision` with a script key, or by a service client, is refused with `403`);
 - the shed was restored from a snapshot.
 
@@ -43,7 +44,7 @@ A bound machine that is not connected ends the delivery at once as `source_offli
 
 ### What limits a source's answers
 
-A person does not have to bind a machine on purpose: the **first machine that connects** for a user (the desktop app, signed in to that server) becomes the user's source. The desktop app opens a delivery stream to **every server in its shed config**, and answers each request without a prompt. So with a provider enabled, any server in that config can ask for that provider's items.
+A local user does not have to bind a machine on purpose: the **first machine that connects** for a user (the desktop app, signed in to that server) becomes the user's source. The desktop app opens a delivery stream to **every server in its shed config**, and answers each request without a prompt. So with a provider enabled, any server in that config can ask for that provider's items.
 
 A provider's `only` rules (in the app's `delivery.toml`, see [Provisioning](../desktop/credentials.md#the-only-rules)) are what narrow this, and they do not all protect the same way:
 

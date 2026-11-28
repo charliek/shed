@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 
 use shed_app::Backend;
 use shed_core::http::{Client, SourceError};
-use shed_core::models::{SourceDocument, SOURCE_IS_SERVICE};
+use shed_core::models::{
+    SourceDocument, MACHINE_SOURCE_ALLOWED, MACHINE_SOURCE_REFUSED, SOURCE_IS_SERVICE,
+};
 use shed_desktop_core::delivery::settings_file::provider_names;
 use shed_desktop_core::delivery::source;
 use shed_desktop_core::delivery::source::delivery::{ServiceCheck, SourceCheck};
@@ -40,12 +42,40 @@ fn bad(message: impl Into<String>) -> OpError {
 }
 
 /// What a server's `GET /api/sources` says of the account service, for a stream settled
-/// on it: still answering (the document names it, or the route refuses
-/// `SOURCE_IS_SERVICE`), no longer (a machine's document, or a server older than the
-/// route), or unknown (any other failure: ask again at the next re-check).
-pub fn service_check_of(read: &Result<SourceDocument, SourceError>) -> ServiceCheck {
+/// on it, as seen by this machine (`me`, its id): still answering (the document names
+/// it, or the route refuses `SOURCE_IS_SERVICE`) with no machine allowed there, said
+/// explicitly (`machine_source: refused`: `Refused`, re-checked on the longer clock) or
+/// not said (no `machine_source`, a server older than plan 042: `Service`, re-checked
+/// on the shorter clock so an upgrade is noticed soon); with a machine of the user's
+/// allowed (`machine_source: allowed`, plan 042 §3.7) and this one known to the server
+/// (`Allowed`) or not (`Present`: the stream makes one attempt so the server remembers
+/// it); no longer because a machine is bound over it (`MachineBound`); no longer (a
+/// machine's document, or a server older than the route); or unknown (a document whose
+/// `machine_source` is present but neither `allowed` nor `refused`, which keeps the
+/// clock as it was, or any other failure: ask again at the next re-check).
+pub fn service_check_of(
+    read: &Result<SourceDocument, SourceError>,
+    me: Option<&str>,
+) -> ServiceCheck {
     match read {
+        Ok(doc)
+            if !doc.machine_source.is_empty()
+                && doc.machine_source != MACHINE_SOURCE_ALLOWED
+                && doc.machine_source != MACHINE_SOURCE_REFUSED =>
+        {
+            ServiceCheck::Unknown
+        }
+        Ok(doc) if doc.service().is_some() && doc.machine_source_allowed() => match me {
+            Some(id) if doc.machine(id).is_none() => ServiceCheck::Present,
+            _ => ServiceCheck::Allowed,
+        },
+        Ok(doc) if doc.service().is_some() && doc.machine_source == MACHINE_SOURCE_REFUSED => {
+            ServiceCheck::Refused
+        }
         Ok(doc) if doc.service().is_some() => ServiceCheck::Service,
+        // A machine bound over the service: the stream opens, and the shorter clock is
+        // kept for when the service answers again.
+        Ok(doc) if doc.machine_source_allowed() => ServiceCheck::MachineBound,
         Ok(_) | Err(SourceError::Unsupported) => ServiceCheck::NotService,
         Err(SourceError::Api { code, .. }) if code == SOURCE_IS_SERVICE => ServiceCheck::Service,
         Err(_) => ServiceCheck::Unknown,
@@ -83,10 +113,12 @@ pub fn client_for_target(
 /// The source runtime's re-check of a server settled on the account service: `GET
 /// /api/sources` on a control-scope client for the stream's current target
 /// ([`client_for_target`]; the stream's credentials-scope certificate cannot reach the
-/// route). A target no client matches is unknown.
-fn service_check(backend: Arc<Backend>, fresh: FreshBackend) -> SourceCheck {
+/// route). A target no client matches is unknown. `me` is this machine's id (`None`
+/// with no identity, when no stream runs anyway).
+fn service_check(backend: Arc<Backend>, fresh: FreshBackend, me: Option<String>) -> SourceCheck {
     Arc::new(move |target: &ServerTarget| {
         let (backend, fresh, target) = (backend.clone(), fresh.clone(), target.clone());
+        let me = me.clone();
         Box::pin(async move {
             let client =
                 tokio::task::spawn_blocking(move || client_for_target(&backend, &*fresh, &target))
@@ -94,7 +126,7 @@ fn service_check(backend: Arc<Backend>, fresh: FreshBackend) -> SourceCheck {
                     .ok()
                     .flatten();
             match client {
-                Some(c) => service_check_of(&c.source_status().await),
+                Some(c) => service_check_of(&c.source_status().await, me.as_deref()),
                 None => ServiceCheck::Unknown,
             }
         })
@@ -138,7 +170,13 @@ pub fn start(
             .unwrap_or(source::delivery::SERVICE_RECHECK),
         paused_path: source::paused::paused_state_path(),
     };
-    let rt = DeliveryRuntime::start(handle, opts, machine, Some(service_check(backend, fresh)));
+    let me = machine.as_ref().ok().map(|m| m.id.clone());
+    let rt = DeliveryRuntime::start(
+        handle,
+        opts,
+        machine,
+        Some(service_check(backend, fresh, me)),
+    );
     app_info!(
         "shed-desktop-tauri: delivery: settings at {}",
         env.delivery_settings_path.display()
@@ -669,6 +707,8 @@ mod tests {
     /// unknown (asked again later, never a reconnect loop).
     #[test]
     fn a_settled_stream_is_rechecked_from_the_sources_document() {
+        const ME: &str = "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b";
+        const LAPTOP: &str = "9a60b03902c5bf02d5b6da8f8cc14657";
         let doc = |text: &str| -> Result<SourceDocument, SourceError> {
             Ok(serde_json::from_str(text).unwrap())
         };
@@ -683,41 +723,105 @@ mod tests {
             include_str!("../../../../crates/fixtures/sources/service.json"),
             include_str!("../../../../crates/fixtures/sources/service-not-delivering.json"),
         ] {
-            assert_eq!(service_check_of(&doc(text)), ServiceCheck::Service);
+            assert_eq!(
+                service_check_of(&doc(text), Some(ME)),
+                ServiceCheck::Refused
+            );
         }
+        // A v0.12 server's document (no machine_source) says nothing of machines: the
+        // service answers, re-checked on the shorter clock, and nothing takes over.
         assert_eq!(
-            service_check_of(&api(409, SOURCE_IS_SERVICE)),
+            service_check_of(
+                &doc(include_str!(
+                    "../../../../crates/fixtures/sources/service-v0.12.json"
+                )),
+                Some(ME)
+            ),
             ServiceCheck::Service
         );
         assert_eq!(
-            service_check_of(&doc(
-                r#"{"user":"ada","binding":{"delivery":[{"kind":"machine","id":"fedcba9876543210fedcba9876543210"}]},"machines":[]}"#
-            )),
+            service_check_of(&api(409, SOURCE_IS_SERVICE), Some(ME)),
+            ServiceCheck::Service
+        );
+        assert_eq!(
+            service_check_of(
+                &doc(
+                    r#"{"user":"ada","binding":{"delivery":[{"kind":"machine","id":"fedcba9876543210fedcba9876543210"}]},"machines":[]}"#
+                ),
+                Some(ME)
+            ),
             ServiceCheck::NotService
         );
         assert_eq!(
-            service_check_of(&doc(r#"{"user":"ada","binding":null,"machines":[]}"#)),
+            service_check_of(
+                &doc(r#"{"user":"ada","binding":null,"machines":[]}"#),
+                Some(ME)
+            ),
             ServiceCheck::NotService
         );
         assert_eq!(
-            service_check_of(&Err(SourceError::Unsupported)),
+            service_check_of(&Err(SourceError::Unsupported), Some(ME)),
             ServiceCheck::NotService
         );
+        // Plan 042 §3.7: where a machine may answer, the service's document is
+        // `Allowed` when it lists this machine, `Present` when it does not (and
+        // `Allowed` with no identity to present); a machine bound over the service is
+        // no longer the service's.
+        let allowed =
+            include_str!("../../../../crates/fixtures/sources/service-machine-allowed.json");
         assert_eq!(
-            service_check_of(&api(403, "FORBIDDEN")),
+            service_check_of(&doc(allowed), Some(LAPTOP)),
+            ServiceCheck::Allowed
+        );
+        assert_eq!(
+            service_check_of(&doc(allowed), Some(ME)),
+            ServiceCheck::Present
+        );
+        assert_eq!(service_check_of(&doc(allowed), None), ServiceCheck::Allowed);
+        for me in [Some(LAPTOP), Some(ME)] {
+            assert_eq!(
+                service_check_of(
+                    &doc(include_str!(
+                        "../../../../crates/fixtures/sources/machine-over-service.json"
+                    )),
+                    me
+                ),
+                ServiceCheck::MachineBound
+            );
+        }
+        assert_eq!(
+            service_check_of(&api(403, "FORBIDDEN"), Some(ME)),
+            ServiceCheck::Unknown
+        );
+        // A machine_source that is present but not one this client knows (a later value,
+        // a wrong type) says nothing: the clock stays as the last answer set it.
+        for ms in [r#""later""#, "true", "7", "null", r#""""#] {
+            let text = format!(
+                r#"{{"user":"ada","binding":{{"delivery":[{{"kind":"service","url":"https://accounts.example.test"}}],"signing":[]}},"machines":[],"machine_source":{ms}}}"#
+            );
+            assert_eq!(
+                service_check_of(&doc(&text), Some(ME)),
+                ServiceCheck::Unknown,
+                "{ms}"
+            );
+        }
+        assert_eq!(
+            service_check_of(
+                &Err(SourceError::Busy {
+                    retry_after: None,
+                    message: "x".into()
+                }),
+                Some(ME)
+            ),
             ServiceCheck::Unknown
         );
         assert_eq!(
-            service_check_of(&Err(SourceError::Busy {
-                retry_after: None,
-                message: "x".into()
-            })),
-            ServiceCheck::Unknown
-        );
-        assert_eq!(
-            service_check_of(&Err(SourceError::Shed(
-                shed_core::http::ShedError::Transport("refused".into())
-            ))),
+            service_check_of(
+                &Err(SourceError::Shed(shed_core::http::ShedError::Transport(
+                    "refused".into()
+                ))),
+                Some(ME)
+            ),
             ServiceCheck::Unknown
         );
     }

@@ -1,6 +1,6 @@
 # Credentials from the account service
 
-On a server that takes its users from an [account service](user-directory.md), the service can also be where those users' credentials come from. When one of them creates a shed, or runs `shed provision`, the server asks the account service, not a machine of theirs, for the files and environment variables the shed should hold. The person needs no desktop app running and no machine bound.
+On a server that takes its users from an [account service](user-directory.md), the service can also be where those users' credentials come from. When one of them creates a shed, or runs `shed provision`, the server asks the account service for the files and environment variables the shed should hold, unless the person has chosen one of their own machines to answer instead (see [Answering from a machine of yours](#answering-from-a-machine-of-yours)). By default the person needs no desktop app running and no machine bound.
 
 This page is for the admin of such a server and for the people on it. The wire format is the hosted source in [The provision contract](../reference/provision-contract.md) (section 3b); what the server does with the answer is the same as for any source, in [Credential delivery](../reference/delivery.md).
 
@@ -10,15 +10,16 @@ This page is for the admin of such a server and for the people on it. The wire f
 |---|---|---|
 | not a directory server | anyone | the user's pinned machine |
 | a directory server | a local admin (named in the server's config) | the user's pinned machine |
-| a directory server | any other user | the account service, and nothing else |
+| a directory server, Firecracker or VZ backend | any other user (a person) | the account service, until the person binds a machine; then that machine |
+| a directory server, remote backend | any other user (a person) | the account service, and nothing else |
 
-For a directory user:
+For a directory user, when the account service answers (the person has bound no machine, or the backend is `remote`):
 
 1. The server signs in to the service for the scope `deliveries:request`, with the key it enrolled with (a separate token request from the one that pulls the user list).
 2. It makes one call, `POST <issuer>/v1/deliveries`, with the request document: the shed's name, backend and repository, the person's name, and a deadline.
 3. The service answers with the items for that person, or says it has none. The server checks the answer with the same rules as any source and writes the items into the shed.
 
-There is no fallback. If the service has no source for the person here, delivery is `not_applicable`. If it is unreachable, or refuses, the delivery fails with a reason ([below](#when-the-service-does-not-deliver)). A pinned machine is never tried for a directory user, and none can be pinned.
+There is no fallback between the two. If the service has no source for the person here, delivery is `not_applicable`. If it is unreachable, or refuses, the delivery fails with a reason ([below](#when-the-service-does-not-deliver)). A machine is never tried for a person who has not bound one, and the service is never tried for one who has: a bound machine that is offline is `source_offline`. On a server whose backend is `remote`, a person cannot bind a machine (a local admin there keeps their pinned machine).
 
 ## What an admin sets up
 
@@ -27,7 +28,7 @@ Nothing new in the server's configuration. A server with `auth.directory` set an
 Two things to know:
 
 - **Whether the service delivers is the service's choice.** It decides which servers may ask and for which people. A server the service does not allow to ask is treated as `not_applicable`; the server remembers that for five minutes (`shed users refresh` and a new enrolment clear it) and `shed source status` says so.
-- **Upgrading changes who is asked.** From the first start of a server with this behaviour, a pinned machine no longer delivers to directory users, and their bindings on that server are removed (the server logs each). Put the values into the account service first, then upgrade the servers and the desktop apps together.
+- **Upgrading to v0.12 changed who is asked.** From the first start of a v0.12 server, a pinned machine no longer delivered to directory users, and their bindings on that server were removed (the server logged each). From v0.13, on a Firecracker or VZ server, a person's binding made by choice is kept across restarts while the name is still theirs, the server is enrolled with the same account service and the backend is not remote; the [upgrade page](../upgrades/v0.12-to-v0.13.md) lists when it goes. Put the values into the account service first, then upgrade the servers and the desktop apps together. A person can bind a machine again on a Firecracker or VZ server, by choice: connecting never binds one. See [Upgrade: v0.12 to v0.13](../upgrades/v0.12-to-v0.13.md).
 
 ## What a person does
 
@@ -39,7 +40,15 @@ Then, on the server, nothing different: `shed create` and `shed provision <name>
 Last:      2026-11-25T10:00:00Z (create) accepted from the account service
 ```
 
-`shed source status` shows that the service is the source, and `shed source use` and `shed source unbind` refuse, since there is no pin to move:
+`shed source status` shows that the service is the source. On a Firecracker or VZ server it also says a machine of yours can answer instead:
+
+```text
+$ shed source status
+Credential source for you on my-server: the account service (https://accounts.example.test). A machine of yours can answer here instead: shed source use <machine>.
+No machine of yours has connected to this server yet: open the desktop app signed in to it.
+```
+
+On a server whose backend is `remote`, no machine of a person's can answer, and `shed source use` and `shed source unbind` refuse (`409 SOURCE_IS_SERVICE`):
 
 ```text
 $ shed source status
@@ -48,6 +57,20 @@ Credential source for you on my-server: the account service (https://accounts.ex
 
 Use the account service for what to store. Everything stored there is usable by a shed, so store a key made for sheds and a fine-grained, expiring token, not a personal one. See [Security](../reference/security.md#a-hosted-credential-source).
 
+## Answering from a machine of yours
+
+On a server whose backend is Firecracker or VZ, a person can make one of their own machines answer in place of the account service. The machine replaces the service: the two are never merged, and while a machine is bound the service is not asked, even if the machine is offline.
+
+1. Open the desktop app on that machine, signed in to the server. The server remembers the machine; it does **not** bind it. Connecting never binds a person's machine.
+2. Choose it, either way:
+    - in the desktop app's **Credentials** view, **Answer from here** on the server's row;
+    - on the command line, `shed source use <machine>` (the machine is listed by `shed source ls`).
+3. The machine's stream connects within about 30 seconds (at once from the app).
+
+To go back, use **Stop answering from here** in the app or `shed source unbind`. The account service answers again from the next delivery, and the server keeps listing the person's machines, so choosing one again needs no new connection. A bind or an unbind made while a delivery is in flight does not move that delivery to the other source.
+
+A local admin is unaffected: their first machine to connect is still bound. Where and how a machine is chosen is in [Credential source](../extensions/source-binding.md).
+
 ## When the service does not deliver
 
 A delivery that cannot finish prints the usual warning and records a reason; the shed starts regardless.
@@ -55,7 +78,7 @@ A delivery that cannot finish prints the usual warning and records a reason; the
 | What you see | Meaning | What to do |
 |---|---|---|
 | `delivery: not_applicable`, no warning | the service has no source for you on this server, does not offer delivery, or does not let this server ask | store values at the service, or ask its admin to allow the server; then `shed provision <name>` (a refusal of the server is remembered for five minutes) |
-| `source_offline` | the service could not be reached, or was busy | `shed provision <name>` when it is back |
+| `source_offline` | the service could not be reached, or was busy; or the machine you bound is not connected | `shed provision <name>` when it is back, or when the machine is connected (or `shed source unbind` to return to the service) |
 | `source_timeout` | no answer within `delivery.timeout` | `shed provision <name>` |
 | `source_disconnected` | the reply ended before it was complete | `shed provision <name>` |
 | `source_refused` | the service refused this server's sign-in or its request | the server's enrolment may be disabled or stale; see [Enrolling again](user-directory.md#enrolling-again) |

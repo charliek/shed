@@ -675,6 +675,52 @@ def _ssh(host: str, command: str, timeout: float = 120) -> subprocess.CompletedP
     )
 
 
+def server_process_script(port: int) -> str:
+    """A shell script that prints `<pid> <start>` for the process listening
+    on TCP `port`: Linux (`ss`, then the start time in clock ticks since
+    boot, field 22 of /proc/<pid>/stat), else `lsof` and `ps -o lstart=`
+    (macOS). It exits 3 when no process listens there."""
+    p = int(port)
+    return (
+        f"pid=$(ss -Hltnp 'sport = :{p}' 2>/dev/null | grep -o 'pid=[0-9]*' | head -n 1 | cut -d= -f2); "
+        f"[ -n \"$pid\" ] || pid=$(lsof -nP -iTCP:{p} -sTCP:LISTEN -t 2>/dev/null | head -n 1); "
+        "[ -n \"$pid\" ] || exit 3; "
+        "if [ -r \"/proc/$pid/stat\" ]; then st=$(sed 's/.*) //' \"/proc/$pid/stat\" | awk '{print $20}'); "
+        "else st=$(ps -o lstart= -p \"$pid\" | tr -s ' ' '_'); fi; "
+        "[ -n \"$st\" ] || exit 3; "
+        "echo \"$pid $st\""
+    )
+
+
+def parse_server_process(stdout: str) -> tuple[int, str]:
+    """`(pid, start)` from `server_process_script`'s output; raises
+    ValueError for anything else."""
+    parts = stdout.strip().split()
+    if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or not parts[1]:
+        raise ValueError(f"not '<pid> <start>': {stdout!r}")
+    return int(parts[0]), parts[1]
+
+
+def server_process(port: int, ssh_host: Optional[str] = None) -> tuple[int, str]:
+    """The pid and start time of the process serving TCP `port`, on
+    `ssh_host` (as root) or this host. Raises AssertionError when it cannot
+    be read: a test that needs it fails, never guesses."""
+    script = server_process_script(port)
+    if ssh_host is None:
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, errors="replace", timeout=60)
+        where = "this host"
+    else:
+        r = _ssh(ssh_host, f"sudo -n sh -c {shlex.quote(script)}", timeout=60)
+        where = ssh_host
+    if r.returncode != 0:
+        raise AssertionError(f"cannot read the process serving port {port} on {where} (exit {r.returncode}): "
+                             f"{r.stderr.strip()[-300:]!r}")
+    try:
+        return parse_server_process(r.stdout)
+    except ValueError as e:
+        raise AssertionError(f"the process serving port {port} on {where}: {e}") from None
+
+
 def read_audit_log(files: ServerFiles) -> str:
     """The whole audit log (raises AssertionError when it cannot be read: a
     server with delivery keeps one, on by default in mtls)."""

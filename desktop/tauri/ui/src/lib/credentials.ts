@@ -116,6 +116,8 @@ export function whereRowOf(raw: unknown): WhereRow | null {
     kind,
     url: kind === "service" ? (str(o.url) ? clean(o.url as string) : null) : null,
     state: kind === "service" ? str(o.state) : null,
+    can_use: typeof o.can_use === "boolean" ? o.can_use : kind !== "service",
+    fallback: o.fallback === "service" && (kind === "this_machine" || kind === "other_machine") ? "service" : null,
     paused: o.paused === true,
     stream: stream ? str(stream.state) : null,
     stream_error: stream ? str(stream.last_error) : null,
@@ -163,6 +165,10 @@ export function whereRowOfMove(raw: unknown, host: string): WhereRow {
     kind: mine ? "this_machine" : m ? "other_machine" : "nobody",
     url: null,
     state: null,
+    can_use: true,
+    // A person's move answers the machine's document with the account service as its
+    // fallback (`shed_app::HostSource.fallback`).
+    fallback: m && obj(o.fallback) ? "service" : null,
     paused: false,
     stream: null,
     stream_error: null,
@@ -211,6 +217,10 @@ export type WhereView = {
   url: string | null;
   /** The line under it: the stream, "not delivering", a pause, an older server. */
   detail: string | null;
+  /** What the row's action would change, in one line (plan 042 §3.7; no confirmation
+   *  dialog): this machine answering instead of the account service, or the service
+   *  answering again after a stop. */
+  note: string | null;
   notDelivering: boolean;
   /** The last thing known, kept while the server cannot say (or, with nothing known
    *  yet, a row that says the server cannot be reached). */
@@ -229,14 +239,23 @@ export type WhereView = {
  *  (`unbind`). */
 export type WhereAction = { id: "use" | "unbind"; label: string; enabled: boolean };
 
+/** The line on an account service's row where a machine of yours may answer instead. */
+export const WOULD_ANSWER_INSTEAD = "This machine would answer here instead of the account service.";
+/** The line beside "Stop answering from here" where the account service is the fallback. */
+export const SERVICE_IF_YOU_STOP = "The account service answers here if you stop.";
+
 /** One row as the view draws it. `moving`: a move or a stop of this row is in flight
- *  (the row shows its optimistic result); `canUse`: this machine has an identity and
- *  is not already the source (`sources.ts`'s rule); `refusal`: the last refused action's
- *  fixed words. Where the account service answers there is no action, and none on a
- *  server older than sources. */
+ *  (the row shows its optimistic result); `canUse`: this machine has an identity, a
+ *  machine may answer there and this one is not already the source (`sources.ts`'s
+ *  rule); `refusal`: the last refused action's fixed words. Where the account service
+ *  answers there is no action unless the server allows a machine instead (`can_use`:
+ *  then "Answer from here", with the line saying what it changes), and none on a server
+ *  older than sources. Where the account service is the fallback, "Stop answering from
+ *  here" is offered on this machine's row only, with the line saying the service
+ *  answers again. */
 export function whereView(
   r: WhereRow,
-  o: { moving: boolean; canUse: boolean; refusal: string | null; stopUnverified?: boolean },
+  o: { moving: boolean; canUse: boolean; refusal: string | null; stopUnverified?: boolean; canStop?: boolean },
 ): WhereView {
   const kind = whereKind(r);
   const name = r.source ? r.source.name || "an unnamed machine" : null;
@@ -274,24 +293,37 @@ export function whereView(
   if (r.unreachable && kind === "unknown") detail = "Nothing is known of it yet.";
   else if (r.unreachable) detail = detail ? `${detail} · cannot reach the server` : "cannot reach the server";
   else if (r.busy) detail = detail ? `${detail} · the server is busy, retrying` : "the server is busy, retrying";
-  // No action where the account service answers, on a server older than sources, or
-  // on one that cannot be reached now (the server could not take it). Where this
+  // No action where only the account service answers, on a server older than sources,
+  // or on one that cannot be reached now (the server could not take it). Where the
+  // service answers and a machine may instead, "Answer from here" binds this one. Where this
   // machine is bound and yet stopped answering (a stop whose outcome was uncertain),
   // "Answer from here" undoes the pause, and "Stop answering from here" tries again.
   // Where another machine answers and this one has not stopped there, it can stop (a
   // pause only: that machine's binding is never cleared).
   const actions: WhereAction[] = [];
-  if (r.unreachable || kind === "service" || kind === "unsupported") {
+  const allowed = typeof r.can_use === "boolean" ? r.can_use : kind !== "service";
+  const fallback = r.fallback === "service";
+  let note: string | null = null;
+  if (r.unreachable || kind === "unsupported" || (kind === "service" && !allowed)) {
     // none
+  } else if (kind === "service") {
+    actions.push({ id: "use", label: o.moving ? "Stopping…" : "Answer from here", enabled: !o.moving && o.canUse });
+    note = WOULD_ANSWER_INSTEAD;
   } else if (kind === "this_machine") {
     if (r.paused && !o.moving) actions.push({ id: "use", label: "Answer from here", enabled: o.canUse });
     actions.push({ id: "unbind", label: o.moving ? "Switching…" : "Stop answering from here", enabled: !o.moving });
+    if (fallback && !o.moving) note = SERVICE_IF_YOU_STOP;
   } else {
     actions.push({ id: "use", label: o.moving ? "Stopping…" : "Answer from here", enabled: !o.moving && o.canUse });
-    // Where another machine answers and this one has not stopped there; and on any
-    // row whose last stop could not be confirmed (`stopUnverified`, `sources.ts`'s
-    // `stopRetryable`: the same rule as `canStop`), to try again.
-    if (((kind === "other_machine" && !r.paused) || o.stopUnverified) && !o.moving) {
+    // Where another machine answers and this one has not stopped there (not where the
+    // account service is the fallback: a person's stop is offered on this machine's
+    // row only); and on any row whose last stop could not be confirmed
+    // (`stopUnverified`, `sources.ts`'s `stopRetryable`: the same rule as `canStop`),
+    // to try again.
+    // The view passes `sources.ts`'s `canStop`, the rule a press is dispatched by.
+    const stoppable = o.canStop
+      ?? ((kind === "other_machine" && !r.paused && !fallback) || (!!o.stopUnverified && !fallback));
+    if (stoppable && !o.moving) {
       actions.push({ id: "unbind", label: "Stop answering from here", enabled: true });
     }
   }
@@ -302,6 +334,7 @@ export function whereView(
     name: kind === "other_machine" ? name : null,
     url: kind === "service" ? (r.url ?? null) : null,
     detail,
+    note,
     notDelivering: kind === "service" && r.state === "not_delivering",
     unreachable: !!r.unreachable,
     retrying: r.busy,
@@ -323,6 +356,14 @@ export function refusalText(code: string, server: string, what: "use" | "unbind"
       return `${server} is older than credential sources.`;
     case "source_machine_not_found":
       return `${server} has not seen this machine yet: its delivery stream has not reached that server. Check the server, then try again.`;
+    case "machine_not_introduced":
+      return `This machine could not be introduced to ${server}, so it cannot answer there yet. Check that its stream to ${server} connects, then try again.`;
+    case "source_unreadable":
+      return `${server}'s credential source could not be read, so nothing was changed. Try again.`;
+    case "pause_not_undone":
+      return `The account service answers for you on ${server}, so this machine did not need to stop there, but that could not be recorded: it stays stopped there until Answer from here.`;
+    case "service_source_moved":
+      return `Another machine took over as your credential source on ${server}; nothing was cleared.`;
     case "forbidden":
       return `${server} does not let this client change its credential source.`;
     case "unauthorized":
@@ -347,15 +388,35 @@ export function refusalText(code: string, server: string, what: "use" | "unbind"
 }
 
 /** What a stop's answer (`source.unbind`) says happened: `confirmed` (the binding was
- *  read back, or another machine answers and only this one paused), `unsent` (the
+ *  read back, or cleared by a compare-and-clear the server confirmed), `another_machine`
+ *  (another machine answers there: nothing was cleared, and this one is paused or not
+ *  as `paused` says; the row shows that machine, [stopFoundAnother]), `unsent` (the
  *  binding could not be read, so nothing was sent: `unverified`), or `sent_unconfirmed`
  *  (the unbind was sent and the binding not read back: `verified: false`). */
-export function stopOutcome(done: unknown): "confirmed" | "unsent" | "sent_unconfirmed" {
+export function stopOutcome(done: unknown): "confirmed" | "another_machine" | "unsent" | "sent_unconfirmed" {
   const o = obj(done) ?? {};
   if (o.unverified === true) return "unsent";
-  if (o.another_machine_answers === true) return "confirmed";
+  if (o.another_machine_answers === true) return "another_machine";
   if (o.verified === false) return "sent_unconfirmed";
   return "confirmed";
+}
+
+/** The machine a stop's answer says answers there instead (`previous`, cleaned),
+ *  whether this one is paused there now, and whether the account service is that
+ *  machine's fallback (`fallback: "service"`). */
+export function stopFoundMachine(done: unknown): {
+  machine: { id: string; name: string } | null; paused: boolean; fallback: string | null;
+} {
+  const o = obj(done) ?? {};
+  return { machine: machine(o.previous), paused: o.paused === true, fallback: o.fallback === "service" ? "service" : null };
+}
+
+/** Who answers after a confirmed stop, and whether this machine is paused there, as the
+ *  stop's answer says: the account service where the stop was a person's
+ *  (`service_answers`), else nobody. */
+export function stopConfirmedAs(done: unknown): { kind: "service" | "nobody"; paused: boolean } {
+  const o = obj(done) ?? {};
+  return { kind: o.service_answers === true ? "service" : "nobody", paused: o.paused === true };
 }
 
 /** The note under a row whose stop could not be confirmed: fixed words, saying whether
@@ -535,13 +596,14 @@ export function onlyOf(s: ScopeDraft, ticks?: readonly string[]): Record<string,
 }
 
 /** The servers a scope can be ticked for: each configured server where a machine can
- *  answer (not where the account service answers, nor one older than sources), then
- *  any the scope already names that is not among them, so nothing is dropped unseen. */
+ *  answer (not one older than sources, nor where only the account service answers; one
+ *  where it answers and a machine may instead is offered), then any the scope already
+ *  names that is not among them, so nothing is dropped unseen. */
 export function serverTicks(rows: readonly WhereRow[], scope: ScopeDraft | null): string[] {
   const out = rows
     .filter((r) => {
       const k = whereKind(r);
-      return k !== "service" && k !== "unsupported";
+      return k !== "unsupported" && (k !== "service" || r.can_use === true);
     })
     .map((r) => r.host);
   for (const s of scope?.servers ?? []) if (!out.includes(s)) out.push(s);

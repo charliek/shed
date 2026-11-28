@@ -998,6 +998,15 @@ pub struct HostSource {
     /// row otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<SourceServiceRow>,
+    /// A person's row only (plan 042 §3.5): `allowed` where a machine of theirs may be
+    /// bound on that server instead of the account service, `refused` where only the
+    /// service answers. Absent for a local user (and from an older server).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_source: Option<&'static str>,
+    /// While a machine answers for a person: the account service, which answers again
+    /// after an unbind. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<SourceServiceRow>,
     /// Whether `source` is this machine.
     pub this_machine: bool,
     /// Whether `source` holds a live subscription right now.
@@ -1093,6 +1102,12 @@ pub struct SourceServiceRow {
 pub const SOURCE_SERVICE_URL_MAX_BYTES: usize = 256;
 
 impl HostSource {
+    /// Whether a machine of this user's may be bound on that server instead of the
+    /// account service (the document's `machine_source` is `allowed`).
+    pub fn machines_allowed(&self) -> bool {
+        self.machine_source == Some(shed_core::models::MACHINE_SOURCE_ALLOWED)
+    }
+
     /// The row a source document gives, as seen from the machine whose id is
     /// `this_machine` (`None`: not known, so no row is "this machine").
     pub fn from_document(host: String, doc: &SourceDocument, this_machine: Option<&str>) -> Self {
@@ -1104,18 +1119,29 @@ impl HostSource {
                 .map(|m| display_source_text(&m.name, SOURCE_TEXT_MAX_BYTES))
                 .unwrap_or_default(),
         });
-        let service = doc.service().map(|r| SourceServiceRow {
+        let service_row = |r: &shed_core::models::SourceRef| SourceServiceRow {
             url: display_source_text(&r.url, SOURCE_SERVICE_URL_MAX_BYTES),
             state: (r.state == shed_core::models::SOURCE_STATE_NOT_DELIVERING)
                 .then(|| r.state.clone()),
-        });
+        };
+        let machine_source = match doc.machine_source.as_str() {
+            shed_core::models::MACHINE_SOURCE_ALLOWED => {
+                Some(shed_core::models::MACHINE_SOURCE_ALLOWED)
+            }
+            shed_core::models::MACHINE_SOURCE_REFUSED => {
+                Some(shed_core::models::MACHINE_SOURCE_REFUSED)
+            }
+            _ => None,
+        };
         Self {
             host,
             supported: true,
             this_machine: source_id.is_some() && source_id == this_machine,
             connected: entry.is_some_and(|m| m.connected),
             source,
-            service,
+            service: doc.service().map(service_row),
+            machine_source,
+            fallback: doc.fallback_service().map(service_row),
             busy: false,
             unreachable: false,
             error: None,
@@ -1146,6 +1172,8 @@ impl HostSource {
             supported,
             source: None,
             service: None,
+            machine_source: None,
+            fallback: None,
             this_machine: false,
             connected: false,
             busy: matches!(e, SourceError::Busy { .. }),
@@ -2160,6 +2188,76 @@ mod tests {
         assert_eq!(m.service, None);
         let shown = serde_json::to_value(&m).unwrap();
         assert!(shown.get("service").is_none(), "{shown}");
+        // Neither person member on a local user's row, nor where the service only answers
+        // but for `machine_source: refused`.
+        assert!(shown.get("machine_source").is_none() && shown.get("fallback").is_none());
+        assert!(!m.machines_allowed());
+        assert_eq!(s.machine_source, Some("refused"));
+        assert!(!s.machines_allowed() && s.fallback.is_none());
+    }
+
+    /// Plan 042 §3.5: a person's rows. Where machines are allowed and none is bound the
+    /// row is the service's and says so; once one is bound the row is that machine's,
+    /// with the service as its fallback (`not_delivering` carried), and no service.
+    #[tokio::test]
+    async fn source_status_reads_a_persons_machine_source() {
+        const LAPTOP: &str = "9a60b03902c5bf02d5b6da8f8cc14657";
+        let answering = |body: String| async move {
+            let s = MockServer::start_async().await;
+            s.mock_async(|w, t| {
+                w.method(GET).path("/api/sources");
+                t.status(200).body(body);
+            })
+            .await;
+            s
+        };
+        let allowed = answering(
+            include_str!("../../fixtures/sources/service-machine-allowed.json").to_string(),
+        )
+        .await;
+        let bound =
+            answering(include_str!("../../fixtures/sources/machine-over-service.json").to_string())
+                .await;
+        let off = answering(
+            include_str!("../../fixtures/sources/machine-over-service.json").replace(
+                r#""url": "https://accounts.example.test"
+  }"#,
+                r#""url": "https://accounts.example.test", "state": "not_delivering"
+  }"#,
+            ),
+        )
+        .await;
+        let rows = backend_with(vec![
+            client_at("allowed", allowed.base_url()),
+            client_at("bound", bound.base_url()),
+            client_at("off", off.base_url()),
+        ])
+        .source_status(Some(LAPTOP))
+        .await;
+        let row = |h: &str| rows.iter().find(|r| r.host == h).unwrap().clone();
+        let a = row("allowed");
+        assert!(a.service.is_some() && a.source.is_none() && a.fallback.is_none());
+        assert!(a.machines_allowed());
+        let b = row("bound");
+        assert!(
+            b.service.is_none() && b.this_machine && b.connected,
+            "{b:?}"
+        );
+        assert!(b.machines_allowed());
+        assert_eq!(
+            b.fallback,
+            Some(SourceServiceRow {
+                url: "https://accounts.example.test".into(),
+                state: None
+            })
+        );
+        let shown = serde_json::to_value(&b).unwrap();
+        assert_eq!(shown["machine_source"], "allowed");
+        assert_eq!(shown["fallback"]["url"], "https://accounts.example.test");
+        assert_eq!(
+            row("off").fallback.unwrap().state.as_deref(),
+            Some("not_delivering")
+        );
     }
 
     /// A failed source call is classed from a closed list: no server's words, codes or

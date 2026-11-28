@@ -132,7 +132,10 @@ explicit list in `ui/package.json`), so a port is a port of that module and a re
 Its forms come from `delivery.describe`'s descriptors. "Stop answering from here" sticks
 through `paused-servers.json` beside `machine.json` (`src/source.rs`; unbind and use are
 serialised per server). A server where the account service answers is a settled state,
-`kind: service`, with no action. IPC for it: `sources.list`, `source.unbind`,
+`kind: service`; it offers "Answer from here" (`can_use`) where the server's `machine_source`
+is `allowed` (a Firecracker or VZ directory server), and none on a remote-backend server.
+A person's bound machine is `this_machine`/`other_machine` with `fallback: "service"`, and its
+"Stop answering from here" is one unbind and no pause. IPC for it: `sources.list`, `source.unbind`,
 `delivery.describe`, `delivery.recent`, `credentials.dump`, `sidebar.dump`, `ui.fill_check`,
 `ui.press_check`, `ui.press_source_unbind` (the Preferences provisioning doors and the `source_status` command are gone).
 The egress decision feed (`src/egress.rs`, `shed_desktop_core::egress`) is the other

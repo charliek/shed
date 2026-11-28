@@ -34,7 +34,7 @@ Preferences holds General and Terminal only. Credentials are set up in the **Cre
 
 A shed server asks one of your machines only for your sheds' credentials: your
 [credential source](../extensions/source-binding.md) on that server, or, on a server where the
-account service answers, the service instead. The sidebar's **Credentials** view shows who
+account service answers, the service until you choose a machine of yours there (not on a remote-backend server, where only the service answers). The sidebar's **Credentials** view shows who
 answers on each server and offers **Answer from here** and **Stop answering from here**; see
 [Credentials → Where](credentials.md#where).
 

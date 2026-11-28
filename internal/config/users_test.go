@@ -8,6 +8,8 @@ import (
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"github.com/charliek/shed/internal/delivery"
 )
 
 // userKeyLine returns a fresh ed25519 authorized_keys line (no newline).
@@ -217,5 +219,43 @@ func TestParseKeyExpiry(t *testing.T) {
 		if (err != nil) != tc.err || !same {
 			t.Errorf("ParseKeyExpiry(%q) = %v, %v; want %v (error %v)", tc.in, got, err, tc.want, tc.err)
 		}
+	}
+}
+
+// TestSourcePolicy: who may answer a name's credential requests, by the
+// static configuration alone (plan 042, section 3.1): every name on a server
+// with no directory, and a local admin on a directory server, is the
+// machine's; a person (any other name on a directory server) is the account
+// service's alone on the remote backend, and the service's or a bound
+// machine's on Firecracker and VZ.
+func TestSourcePolicy(t *testing.T) {
+	withDirectory := func(backend string) *ServerConfig {
+		return &ServerConfig{DefaultBackend: backend, Auth: &AuthConfig{
+			Users:     map[string]UserConfig{"root": {Admin: true}},
+			Directory: &DirectoryConfig{URL: "https://accounts.example.test"},
+		}}
+	}
+	noDirectory := &ServerConfig{DefaultBackend: BackendFirecracker, Auth: &AuthConfig{Users: map[string]UserConfig{"root": {Admin: true}}}}
+	for _, tc := range []struct {
+		name string
+		cfg  *ServerConfig
+		user string
+		want string
+	}{
+		{"no directory, a configured user", noDirectory, "root", delivery.PolicyMachine},
+		{"no directory, any other name", noDirectory, "alice", delivery.PolicyMachine},
+		{"no directory, the implicit user", noDirectory, "", delivery.PolicyMachine},
+		{"no config", nil, "alice", delivery.PolicyMachine},
+		{"a local admin on a directory server", withDirectory(BackendFirecracker), "root", delivery.PolicyMachine},
+		{"a local admin on a remote directory server", withDirectory(BackendRemote), "root", delivery.PolicyMachine},
+		{"a person on Firecracker", withDirectory(BackendFirecracker), "alice", delivery.PolicyServiceOrMachine},
+		{"a person on VZ", withDirectory(BackendVZ), "alice", delivery.PolicyServiceOrMachine},
+		{"a person on the remote backend", withDirectory(BackendRemote), "alice", delivery.PolicyService},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.SourcePolicy(tc.user); got != tc.want {
+				t.Fatalf("SourcePolicy(%q) = %q, want %q", tc.user, got, tc.want)
+			}
+		})
 	}
 }

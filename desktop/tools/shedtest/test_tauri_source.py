@@ -794,6 +794,8 @@ def test_sources_list_says_who_answers_on_each_server():
             for name, state in (("account", None), ("paused", "not_delivering")):
                 r = rows[name]
                 assert (r["url"], r["state"], r["machine"]) == (SERVICE_URL, state, None), r
+                # Only the account service answers there (`machine_source: refused`).
+                assert (r["can_use"], r["fallback"]) == (False, None), r
                 assert r["stream"]["state"] == "service", r
                 assert r["stream"]["last_error"] == "source_is_service", r
             for name in ("here", "desk", "fresh", "old"):
@@ -852,6 +854,7 @@ def test_sources_list_says_who_answers_on_each_server():
                 r = shown[name]
                 assert r["who"] == "The account service answers here", r
                 assert r["url"] == SERVICE_URL and r["action"] is None, r
+                assert r["note"] is None and r["can_use"] is False, r
             assert shown["account"]["not_delivering"] is False
             assert shown["paused"]["not_delivering"] is True
             assert shown["paused"]["detail"] == "It is not delivering to this server."
@@ -1233,9 +1236,11 @@ def test_a_stop_whose_first_read_is_stale_unbinds_this_machine():
 
 
 def test_a_stop_the_server_cannot_confirm_keeps_the_binding_paused():
-    """The server is busy for every read a stop makes: nothing is sent, this machine
-    stays paused there, and the view keeps the row's binding (never "Nobody answers
-    here"), says the answer could not be confirmed, and keeps Stop available."""
+    """The server is busy for every read a stop makes, its first included: the stop
+    pauses first, as v0.12 did, then sends nothing on the busy read after the pause.
+    This machine stays paused there (the pause is written), and the view keeps the row's
+    binding (never "Nobody answers here"), says the answer could not be confirmed, and
+    keeps Stop available."""
     with _source_app(source={}) as (client, mock, _i):
         client.wait_until(lambda: _not_bound(client), timeout=20, what="the stream not_bound")
         client.source_use("mock")
@@ -1258,6 +1263,29 @@ def test_a_stop_the_server_cannot_confirm_keeps_the_binding_paused():
         finally:
             mock.source_busy(0)
         assert client.call("delivery.status")["paused"] == ["mock"]
+
+
+def test_a_stop_on_a_server_with_no_user_list():
+    """A server with no user list names its implicit user `""` in its sources document
+    (finding 1 of the branch review): Stop answering from here is a local user's stop,
+    a pause and an unbind naming this machine."""
+    mock = MockShedServer()
+    mock.start()
+    mock.arm_source()
+    mock.serve_implicit_user()
+    with _source_app(mock=mock) as (client, mock, _i):
+        client.wait_until(lambda: _not_bound(client), timeout=20, what="the stream not_bound")
+        machine = _machine(client)
+        client.source_use("mock")
+        client.wait_until(lambda: _stream(client)["state"] == "connected", timeout=30,
+                          what="this machine the source")
+        done = client.source_unbind("mock")
+        assert done["unbound"] is True and done["previous_was_this_machine"] is True, done
+        assert (done["paused"], done["verified"]) == (True, True), done
+        assert mock.source_unbind_requests() == [{"machine_id": machine["id"]}]
+        assert mock.source_bound() is None
+        row = _list_row(client, "mock")
+        assert (row["kind"], row["paused"]) == ("nobody", True), row
 
 
 def test_an_unusable_paused_file_starts_no_stream():
@@ -1371,3 +1399,234 @@ def test_a_stop_never_clears_a_machine_that_took_over_meanwhile():
         assert done["unbound"] is True and done["verified"] is True, done
         assert mock.source_unbind_requests()[3:] == [mine, {}]
         assert mock.source_bound() is None
+
+
+# ---------------------------------------------------------------------------
+# Plan 042 §3.7: a person on a server where a machine of theirs may answer instead of
+# the account service (the mock's `serve_person_source`)
+# ---------------------------------------------------------------------------
+
+def _person_mock() -> MockShedServer:
+    mock = MockShedServer()
+    mock.start()
+    mock.serve_person_source()
+    return mock
+
+
+def _settled_and_remembered(client, mock) -> dict:
+    """Wait until this machine's stream is settled on the account service and the server
+    remembers it; this machine's identity."""
+    client.wait_until(lambda: _stream(client)["state"] == "service", timeout=30,
+                      what="the stream settled on the service")
+    machine = _machine(client)
+    client.wait_until(lambda: machine["id"] in mock.remembered_machines(), timeout=10,
+                      what="the server remembering this machine")
+    return machine
+
+
+def test_a_person_answers_from_here_then_stops_back_to_the_service():
+    """An allowed service row offers Answer from here with its one line, and its server
+    is offered in a provider's scope ticks. Pressing it (no confirmation) binds this
+    machine and the stream connects with no relaunch; the row then offers Stop answering
+    from here with the line saying the service answers again. Stop is an unbind naming
+    this machine and no pause: the row is the service's again, with no "stopped
+    answering" suffix, and the stream is settled on the service, the machine still
+    remembered."""
+    with _source_app(mock=_person_mock()) as (client, mock, _i):
+        machine = _settled_and_remembered(client, mock)
+        row = _list_row(client, "mock")
+        assert (row["kind"], row["can_use"], row["fallback"]) == ("service", True, None), row
+        assert row["url"] == SERVICE_URL, row
+
+        _open_view(client)
+        client.wait_until(lambda: (_view_row(client) or {}).get("kind") == "service",
+                          timeout=20, what="the service row")
+        v = _view_row(client)
+        assert v["who"] == "The account service answers here", v
+        assert v["action"] == {"id": "use", "label": "Answer from here", "enabled": True}, v
+        assert v["note"] == "This machine would answer here instead of the account service.", v
+        assert v["can_use"] is True and v["paused_shown"] is False, v
+        _shot(client, "where-person-allowed.png", "credentials-where")
+
+        # The scope ticks offer it.
+        client.call("ui.press_delivery_button", {"provider": "github", "button": "setup"})
+        client.wait_until(lambda: ((client.credentials_dump() or {}).get("what") or {})
+                          .get("editor"), timeout=15, what="github's form")
+        client.call("ui.press_delivery_button", {"provider": "github", "button": "scope:only"})
+        client.wait_until(
+            lambda: "server:mock" in (client.credentials_dump()["what"]["editor"] or {})
+            .get("values", {}), timeout=10, what="mock's tick")
+        _open_view(client)
+
+        client.press_source_use("mock")
+        client.wait_until(lambda: _stream(client)["state"] == "connected", timeout=30,
+                          what="the stream connected after Answer from here")
+        assert mock.source_use_requests() == [{"machine_id": machine["id"]}], \
+            "one move: the server had met this machine"
+        assert mock.source_bound() == machine["id"]
+        client.wait_until(
+            lambda: (lambda r: r and r["kind"] == "this_machine" and not r["busy"]
+                     and r["note"])(_view_row(client)),
+            timeout=20, what="this machine answering, over the service")
+        v = _view_row(client)
+        assert v["note"] == "The account service answers here if you stop.", v
+        assert v["fallback"] == "service", v
+        assert [(a["id"], a["label"]) for a in v["actions"]] == [
+            ("unbind", "Stop answering from here")], v
+        row = _list_row(client, "mock")
+        assert (row["kind"], row["fallback"], row["can_use"]) == ("this_machine", "service", True)
+        _shot(client, "where-person-bound.png", "credentials-where")
+
+        client.press_source_unbind("mock")
+        client.wait_until(
+            lambda: (lambda r: r and r["kind"] == "service" and not r["busy"]
+                     and r["url"] == SERVICE_URL)(_view_row(client)),
+            timeout=20, what="the row back to the service")
+        assert mock.source_unbind_requests() == [{"machine_id": machine["id"]}]
+        v = _view_row(client)
+        assert v["paused"] is False and v["paused_shown"] is False, v
+        assert "stopped answering" not in (v["detail"] or "") + v["text"], v
+        assert v["error"] is None, v
+        assert v["action"] == {"id": "use", "label": "Answer from here", "enabled": True}, v
+        assert client.call("delivery.status")["paused"] == [], "a person's stop pauses nothing"
+        assert _list_row(client, "mock")["paused"] is False
+        client.wait_until(lambda: _stream(client)["state"] == "service", timeout=30,
+                          what="the stream settled on the service again")
+        assert mock.source_bound() is None
+        assert machine["id"] in mock.remembered_machines()
+
+
+def test_a_bind_made_elsewhere_connects_within_the_recheck_and_a_forgotten_machine_presents():
+    """The re-check (shortened here; 30 s where machines are allowed) asks the server:
+    one that forgot this machine (an upgrade under a running app) is presented to with
+    ONE stream attempt per re-check, which it remembers and refuses, and the stream stays
+    settled; a bind made at the server behind the app's back (the CLI, an admin) then
+    connects the stream with no action in the app."""
+    with _source_app(mock=_person_mock(), source_recheck_ms=500) as (client, mock, _i):
+        machine = _settled_and_remembered(client, mock)
+        mock.forget_machines()
+        client.wait_until(lambda: machine["id"] in mock.remembered_machines(), timeout=20,
+                          what="this machine presented again")
+        assert _stream(client)["state"] == "service", _stream(client)
+        assert mock.delivery_streams() == []
+        attempts = len(mock.delivery_attempts())
+        checks = _stream(client)["service_checks"]
+        client.wait_until(lambda: _stream(client)["service_checks"] >= checks + 3, timeout=20,
+                          what="re-checks that find it known")
+        assert len(mock.delivery_attempts()) <= attempts + 1, \
+            "a known machine is not presented again"
+
+        mock.move_source(machine["id"], machine["name"])
+        client.wait_until(lambda: _stream(client)["state"] == "connected", timeout=20,
+                          what="the stream connected after the bind behind its back")
+        assert mock.live_delivery_stream()["machine_id"] == machine["id"]
+        assert mock.source_use_requests() == []
+        assert _list_row(client, "mock")["kind"] == "this_machine"
+
+
+def test_a_server_upgraded_from_v012_is_presented_to_within_the_machine_recheck():
+    """A running app whose server answers with a v0.12 document (the account service, no
+    `machine_source`) re-checks it on the 30 s clock, not the 300 s one (real clocks
+    here): once the server is upgraded and allows a machine (and does not know this one),
+    the next re-check presents this machine with one stream attempt, within about 30 s
+    of the check that read the v0.12 document. Answer from here is not offered on the
+    v0.12 document."""
+    mock = MockShedServer()
+    mock.start()
+    mock.serve_service_source("v0.12")
+    with _source_app(mock=mock) as (client, mock, _i):
+        client.wait_until(lambda: _stream(client)["state"] == "service", timeout=30,
+                          what="the stream settled on the service")
+        gets = mock.source_gets()
+        client.wait_until(lambda: mock.source_gets() > gets, timeout=45,
+                          what="the re-check reading the v0.12 document")
+        read_at = time.monotonic()
+        attempts = len(mock.delivery_attempts())
+        row = _list_row(client, "mock")
+        assert (row["kind"], row["can_use"]) == ("service", False), row
+        mock.serve_person_source()  # the upgrade: a machine may answer; this one unknown
+        machine = _machine(client)
+        client.wait_until(lambda: machine["id"] in mock.remembered_machines(), timeout=45,
+                          what="this machine presented to the upgraded server")
+        assert time.monotonic() - read_at < 40, "the re-check after a v0.12 document is 30 s"
+        assert len(mock.delivery_attempts()) == attempts + 1, "one presentation"
+        client.wait_until(lambda: _stream(client)["state"] == "service", timeout=10,
+                          what="settled again after the presentation")
+        row = _list_row(client, "mock")
+        assert (row["kind"], row["can_use"]) == ("service", True), row
+
+
+def test_a_move_the_server_does_not_know_introduces_this_machine_once():
+    """A move refused as an unknown machine restarts this machine's stream (which the
+    server remembers), waits for its attempt and sends once more; a second refusal is
+    fixed words, never the server's."""
+    with _source_app(mock=_person_mock()) as (client, mock, _i):
+        machine = _settled_and_remembered(client, mock)
+        # The server forgot it (an upgrade under the running app): the first move is the
+        # mock's own 404, and the second can succeed only once a stream attempt has
+        # introduced the machine again.
+        mock.forget_machines()
+        used = client.source_use("mock")
+        assert used["row"]["this_machine"] is True, used
+        assert mock.source_use_requests() == [{"machine_id": machine["id"]}] * 2
+        assert machine["id"] in mock.remembered_machines()
+        client.wait_until(lambda: _stream(client)["state"] == "connected", timeout=30,
+                          what="the stream connected")
+        client.source_unbind("mock")
+        client.wait_until(lambda: _stream(client)["state"] == "service", timeout=30,
+                          what="settled on the service again")
+
+        mock.source_use_script([404, 404])
+        with pytest.raises(ShedError) as e:
+            client.source_use("mock")
+        assert e.value.code == "machine_not_introduced", e.value
+        assert e.value.message == ("this machine could not be introduced to mock, so it cannot "
+                                   "answer there yet; check that its stream to mock connects, "
+                                   "then try again")
+        assert len(mock.source_use_requests()) == 4
+        assert mock.source_bound() is None
+
+
+def test_a_persons_stop_with_an_unreadable_server_keeps_the_pause():
+    """A bound person's Stop whose reads of the server all say nothing (busy): as v0.12
+    for every user, it pauses first, and the read after the pause says nothing either,
+    so no unbind is sent, the pause stays, and the answer is `unverified`."""
+    with _source_app(mock=_person_mock()) as (client, mock, _i):
+        _settled_and_remembered(client, mock)
+        client.source_use("mock")
+        client.wait_until(lambda: _stream(client)["state"] == "connected", timeout=30,
+                          what="this machine answering for the person")
+        mock.source_busy(1000, retry_after="0")
+        try:
+            done = client.source_unbind("mock")
+        finally:
+            mock.source_busy(0)
+        assert done["unverified"] is True and done["unbound"] is False, done
+        assert done["paused"] is True, done
+        assert client.call("delivery.status")["paused"] == ["mock"]
+        assert mock.source_unbind_requests() == []
+
+
+def test_a_persons_stop_whose_first_read_is_busy_leaves_no_pause():
+    """A bound person's Stop whose first read is busy pauses first (it cannot tell whose
+    document it is); the read after the pause is the person's, so the stop is the named
+    unbind and the pause it wrote is taken back: no pause is left, and the stream settles
+    on the account service, the machine still remembered."""
+    with _source_app(mock=_person_mock()) as (client, mock, _i):
+        machine = _settled_and_remembered(client, mock)
+        client.source_use("mock")
+        client.wait_until(lambda: _stream(client)["state"] == "connected", timeout=30,
+                          what="this machine answering for the person")
+        mock.source_busy(3, retry_after="0")  # every attempt of the first read
+        try:
+            done = client.source_unbind("mock")
+        finally:
+            mock.source_busy(0)
+        assert done["unbound"] is True and done["service_answers"] is True, done
+        assert done["paused"] is False and done["previous_was_this_machine"] is True, done
+        assert mock.source_unbind_requests() == [{"machine_id": machine["id"]}]
+        assert client.call("delivery.status")["paused"] == []
+        assert mock.source_bound() is None
+        client.wait_until(lambda: _stream(client)["state"] == "service", timeout=30,
+                          what="the stream settled on the service again")
+        assert machine["id"] in mock.remembered_machines()

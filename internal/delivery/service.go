@@ -31,6 +31,8 @@ type Service struct {
 	admission *admission
 	// origin tells where a user name comes from (SetOrigin).
 	origin func(user string) string
+	// policy tells a user name's source policy (SetSourcePolicy).
+	policy func(user string) string
 	// hosted is the account service, late-bound (SetHosted).
 	hosted atomic.Pointer[hostedHolder]
 	// inflight is the cancel of every hosted request in flight (EndShed,
@@ -97,13 +99,20 @@ type Params struct {
 // Applicable reports whether a delivery for p would ask a source: false for
 // a shed created by a service client, a create with a script key, a
 // snapshot restore, and a local user with no bound machine (each
-// not_applicable, with no warning); true for every directory user. It has no
-// side effect and makes no network call.
+// not_applicable, with no warning); true for every directory user, whichever
+// source answers them (a bound machine, or the account service), by their
+// policy alone and with no read of the binding: an unbind between this check
+// and Request's choice must not keep a request from the account service.
+// Request makes the choice, and the machine source reads the binding again
+// when it dispatches. It has no side effect and makes no network call.
 func (s *Service) Applicable(p Params) bool {
 	if s == nil || p.ServiceClient || p.ScriptKey || p.FromSnapshot {
 		return false
 	}
-	return s.source(p).Applicable(p)
+	if s.Policy(p.User) != PolicyMachine {
+		return true
+	}
+	return machineSource{s: s}.Applicable(p)
 }
 
 // Result is what became of one Request.

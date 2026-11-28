@@ -77,6 +77,12 @@ package plugin
 //     is asked, so a duplicate changes no record. No listener is
 //     ever replaced by another: a stream that went dead is reaped by its
 //     handler's write deadline, and its machine's next subscribe succeeds.
+//     That is a user of source policy delivery.PolicyMachine
+//     (SetSourcePolicy). A directory user's machine is never bound by
+//     connecting: for policy delivery.PolicyServiceOrMachine the store only
+//     remembers it (Bindings.Remember) and, with no binding, it is refused
+//     ErrSourceIsService (the account service answers) until Move binds it;
+//     for delivery.PolicyService it is refused before the store is asked.
 //   - Delivery: a Message is stamped with its listener's machine and
 //     generation when it is made. A stamped Message is live only while that
 //     machine at that generation is still the user's binding
@@ -98,7 +104,10 @@ package plugin
 //     (Bindings.Drop) and then, under the same hold of the gate, closes
 //     every listener and the delivery stream of the user and drops the
 //     user's requests: none is current any more. The next machine of the
-//     user to subscribe is bound, as the first one was.
+//     user to subscribe is bound, as the first one was. For policy
+//     delivery.PolicyServiceOrMachine only the binding is cleared
+//     (Bindings.ClearBinding, the machines kept) and the account service
+//     answers again.
 //
 // The user's gate (pin.go: userGate, one per user) is the per-user critical
 // section: admission and registration (Subscribe), a move with its clean-up
@@ -374,9 +383,9 @@ type Registry struct {
 	// by SetBindings, before any listener registers; read under mu, or
 	// through pin().
 	bindings source.Bindings
-	// serviceUser reports the users the account service answers for
-	// (SetServiceUsers): never admitted, bound or moved to a machine.
-	serviceUser func(user string) bool
+	// sourcePolicy is each user's source policy (SetSourcePolicy): how a
+	// machine of theirs is admitted, moved to and unbound.
+	sourcePolicy func(user string) string
 	// deliveries is each user's delivery stream (delivery.go), at most one.
 	deliveries map[string]*DeliveryStream
 	// closed is set by Close: nothing registers from then on.

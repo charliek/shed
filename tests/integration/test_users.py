@@ -67,13 +67,16 @@ import pytest
 from fixtures.busclient import (
     BusListener,
     FakeMachine,
+    ensure_service,
     ensure_source,
+    is_person,
     machine_headers,
     payload_has,
     publish_argv,
     response_body,
+    sources,
 )
-from fixtures.identity import ADMIN, ALICE, BOB, Identity, UsersEnv
+from fixtures.identity import ADMIN, ALICE, BOB, Identity, UsersEnv, itest_source
 from fixtures.tlsclient import error_code, error_message, pinned_request
 
 LOCAL = "the remote run is kept to one shed per user, which proves ownership"
@@ -701,15 +704,17 @@ def test_bus_requests_reach_only_their_users_listener(users_env, alice_shed, bob
     _ensure_running(env, env.bob, bob_shed)
     ns = f"itest-users-{uuid.uuid4().hex[:8]}"
     certs = {who.user: who.enrol("credentials", enrolled / who.user) for who in env.people}
-    # Each listener subscribes as its user's default synthetic machine, which
-    # must be that user's credential source (the pin). Bindings outlive a
-    # restart and test_source_pin.py moves them, so set them here, from
-    # whatever state the server is in (a run killed mid-move included).
-    for who in env.people:
-        ensure_source(who.api(), FakeMachine(who.user, who.host, certs[who.user]),
-                      f"itest-users-setup-{uuid.uuid4().hex[:8]}")
     listeners: dict[str, BusListener] = {}
     try:
+        # Each listener subscribes as its user's default synthetic machine,
+        # which must be that user's credential source (the pin). Bindings
+        # outlive a restart and test_source_pin.py moves them, so set them
+        # here, from whatever state the server is in (a run killed mid-move
+        # included). Under the directory source each user is a person, bound
+        # here by `shed source use`'s route; the clean-up below clears it.
+        for who in env.people:
+            ensure_source(who.api(), FakeMachine(who.user, who.host, certs[who.user]),
+                          f"itest-users-setup-{uuid.uuid4().hex[:8]}")
         for who in env.people:
             c = certs[who.user]
             listener = BusListener(who.host, c.https_port, c.pin, c.pair, ns, name=who.user)
@@ -764,8 +769,35 @@ def test_bus_requests_reach_only_their_users_listener(users_env, alice_shed, bob
                 else:
                     assert not got, f"{sender}'s request reached {user}'s listener: {got}"
     finally:
-        for listener in listeners.values():
-            listener.close()
+        if itest_source() != "directory":
+            for listener in listeners.values():
+                listener.close()
+        else:
+            failures = []
+            for user, listener in listeners.items():
+                try:
+                    listener.close()
+                except Exception as e:  # noqa: BLE001 - reported below, with the rest
+                    failures.append(f"{user}: closing the listener: {type(e).__name__}: {e}")
+            _clear_persons_bindings(env, failures)
+
+
+def _clear_persons_bindings(env: UsersEnv, failures: list[str]) -> None:
+    """After the bus case, under the directory source: each person has the
+    account service answering again (`ensure_service`), so their next create
+    is not sent to a synthetic machine that no longer listens. Every user is
+    tried; the failures (with `failures`, the listeners' that came before)
+    are reported together."""
+    for who in env.people:
+        try:
+            if is_person(sources(who.api())):
+                ensure_service(who.api())
+        except Exception as e:  # noqa: BLE001 - reported below, with the rest
+            failures.append(f"{who.user}: {type(e).__name__}: {e}")
+    if failures:
+        raise AssertionError("CLEAN-UP FAILED after the bus case (a listener not closed, or a person's binding "
+                             "not cleared):\n"
+                             + "\n".join(failures))
 
 
 # ----------------------------------------------------------------------------

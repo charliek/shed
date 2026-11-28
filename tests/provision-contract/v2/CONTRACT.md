@@ -381,7 +381,11 @@ with two headers:
 
 The server takes delivery requests for a user from one machine only, the
 user's **bound** machine (the same binding that `shed source use` moves).
-A machine becomes bound when it opens the stream and the user has none.
+A machine becomes bound when it opens the stream and the user has none,
+unless the server chooses the user's source another way (a hosted source
+that answers until the user binds a machine): then the stream is refused
+`409 SOURCE_IS_SERVICE` and the machine is bound only by the server's own
+means.
 
 ### The stream
 
@@ -456,6 +460,7 @@ The server judges a call in this order and answers the first that applies:
 | Case | Route | Status and code |
 |---|---|---|
 | The caller is not a person (a service client), or uses a script key | both | `403 FORBIDDEN` |
+| A hosted source answers for the caller (see the note below) | both | `409 SOURCE_IS_SERVICE` |
 | The machine headers are missing or invalid | both | `403 SOURCE_MACHINE_ID_REQUIRED` |
 | Admitting a new or changed machine would pass the user's rate limit | stream | `429 SOURCE_RATE_LIMITED`, with `Retry-After` in seconds |
 | The machine is not the user's bound machine | both | `403 SOURCE_NOT_BOUND`, naming the bound machine in `source` beside `error` |
@@ -468,11 +473,17 @@ The server judges a call in this order and answers the first that applies:
 | The body is not a document | answer | `400 answer_refused`, rule `not_json` |
 | The answer breaks a rule | answer | `422 answer_refused`, with the rule |
 
-The first five are the API's own refusals, with its codes; they are the
+The first six are the API's own refusals, with its codes; they are the
 same answers its credential stream gives today. The checks up to and
 including `deadline_passed` read no body, so a caller that does not own a
 request cannot consume it. From `body_too_large` on, the request is
 consumed: answered, and over.
+
+`409 SOURCE_IS_SERVICE` has two positions on the stream. A server may give
+it before it checks the machine headers (where it does not let the user
+bind a machine at all), or after it has checked them and remembered the
+machine (where the user may bind it by the server's own means but has
+not). On the answer it is given in the position the table shows.
 
 ### Binding
 
