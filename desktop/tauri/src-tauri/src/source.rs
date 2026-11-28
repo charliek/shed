@@ -369,6 +369,14 @@ fn identity_json(me: &Result<MachineIdentity, String>) -> (Value, Value) {
 /// this machine, and when another machine took over meanwhile it refuses `409
 /// SOURCE_MOVED`, changing nothing: that is `source_moved`, the pause stays and no
 /// further unbind is sent. Refusals in fixed words ([`refusal`]).
+///
+/// The route is v0.12's order (plan 042 §3.7): a first read that is a person's document
+/// is one unbind naming this machine and no pause ([`stop_over_service`]); a local
+/// user's document, or a read that says nothing (busy, unreachable, malformed), pauses
+/// first, and the read after the pause decides. That read showing a user of the account
+/// service ([`directory_users`]) takes back the pause this stop wrote and is the
+/// person's stop; one that says nothing keeps the pause, `unverified`. So does the read
+/// back after the unbind. A pause that cannot be taken back is `pause_not_undone`.
 pub async fn unbind(
     servers: &Resolver,
     rt: Option<&DeliveryRuntime>,
@@ -381,11 +389,6 @@ pub async fn unbind(
     let lock = server_lock(host);
     let _held = lock.lock().await;
     let client = &servers.client(host).await?;
-    // Nothing is paused without positive evidence that the server binds this user's
-    // machines by arriving (a well-formed local user's document): a read that says
-    // nothing (busy past the read's own retries, unreachable, an answer that cannot be
-    // read, an empty or malformed document) refuses the stop with nothing changed. A
-    // person's machine is never paused.
     let read = client.source_status().await;
     let me_now = this_machine(rt).await.ok();
     let me_id = me_now.as_ref().map(|m| m.id.as_str());
@@ -395,9 +398,8 @@ pub async fn unbind(
         // unbind is sent.
         (StopRoute::Service, _) => return Err(service_refusal(host)),
         // A server older than sources has nothing to stop: refused, nothing paused.
-        (StopRoute::Unsupported, Err(e)) => return Err(refusal(host, e, "unbind")),
-        (StopRoute::Inconclusive, _) | (StopRoute::Unsupported, Ok(_)) => {
-            return Err(source_unreadable(host))
+        (StopRoute::Unsupported, _) => {
+            return Err(refusal(host, &SourceError::Unsupported, "unbind"))
         }
         // A person's machine over the account service (plan 042 §3.7): an unbind naming
         // this machine and NO pause. The server never binds a person's machine by itself,
@@ -412,8 +414,9 @@ pub async fn unbind(
             )
             .await;
         }
-        (StopRoute::Person, Err(_)) => return Err(source_unreadable(host)),
-        (StopRoute::Local, _) => {}
+        // A local user's document, or a read that says nothing: pause first, as v0.12
+        // did; the read after the pause decides.
+        _ => {}
     }
     let was_paused = rt.is_some_and(|rt| rt.is_paused(host));
     if let Some(rt) = rt {
@@ -439,20 +442,26 @@ pub async fn unbind(
     // a read that failed (or is busy) says nothing, so nothing is sent either. In both
     // cases this machine stays paused there.
     let again = client.source_status().await;
-    if let (StopRoute::Person, Ok(doc)) = (stop_route(&again), &again) {
-        // A person's after all: the pause this stop wrote prevents nothing, so it is
-        // taken back, and the stop is the person's (a named unbind, no pause).
-        if let (Some(rt), false) = (rt, was_paused) {
-            let _ = rt.resume(host);
-        }
-        return stop_over_service(
-            host,
-            doc,
-            me_now.as_ref(),
-            was_paused,
-            |id: String| async move { client.source_unbind_if(&id).await },
-        )
-        .await;
+    if directory_users(&again) {
+        // A user of the account service (the first read said nothing, or the server
+        // restarted or the name's origin changed between the reads), whether the
+        // service answers already or a machine of theirs is bound: the pause this stop
+        // wrote prevents nothing, so it is taken back, and the stop is the person's (a
+        // named unbind, no pause), or nothing to stop where the service answers.
+        undo_pause(rt, host, was_paused)?;
+        return match &again {
+            Ok(doc) if doc.is_persons() => {
+                stop_over_service(
+                    host,
+                    doc,
+                    me_now.as_ref(),
+                    was_paused,
+                    |id: String| async move { client.source_unbind_if(&id).await },
+                )
+                .await
+            }
+            _ => Err(service_refusal(host)),
+        };
     }
     match stop_decision(&again, me_id) {
         StopDecision::Unbind => {}
@@ -510,11 +519,40 @@ pub async fn unbind(
         }
     };
     let me = me_now;
+    let previous = done.previous.as_ref();
+    let previous_json = previous.map(|p| {
+        json!({
+            "id": display_source_text(&p.id, SOURCE_TEXT_MAX_BYTES),
+            "name": display_source_text(&p.name, SOURCE_TEXT_MAX_BYTES),
+        })
+    });
+    let previous_was_this_machine = previous.zip(me.as_ref()).is_some_and(|(p, m)| p.id == m.id);
+    // The read back. One that shows a user of the account service (the server
+    // restarted, or the name's origin changed, since the read before the unbind) takes
+    // back the pause this stop wrote: nothing binds a person's machine by arriving.
+    let after = client.source_status().await;
+    if directory_users(&after) {
+        undo_pause(rt, host, was_paused)?;
+        return Ok(json!({
+            "server": host,
+            "unbound": done.unbound,
+            "previous": previous_json,
+            "previous_was_this_machine": previous_was_this_machine,
+            "forgotten_machines": done.forgotten_machines,
+            "paused": was_paused,
+            "verified": true,
+            "service_answers": true,
+        }));
+    }
     // A stream attempt the server received before the unbind can still be admitted
     // after it and bind this machine again. Look once; if so, unbind once more; if it
     // is still bound then, say so (the pause stays).
+    let bound_after = after
+        .ok()
+        .zip(me.as_ref())
+        .map(|(doc, m)| doc.source_machine_id() == Some(m.id.as_str()));
     let verified = match me.as_ref() {
-        Some(m) => match still_bound(client, &m.id).await {
+        Some(m) => match bound_after {
             Some(true) => {
                 // Another machine that took over meanwhile is never cleared: the
                 // server refuses SOURCE_MOVED, and nothing more is sent. The first
@@ -543,21 +581,45 @@ pub async fn unbind(
         },
         None => false,
     };
-    let previous = done.previous.as_ref();
     Ok(json!({
         "server": host,
         "unbound": done.unbound,
-        "previous": previous.map(|p| json!({
-            "id": display_source_text(&p.id, SOURCE_TEXT_MAX_BYTES),
-            "name": display_source_text(&p.name, SOURCE_TEXT_MAX_BYTES),
-        })),
-        "previous_was_this_machine": previous
-            .zip(me.as_ref())
-            .is_some_and(|(p, m)| p.id == m.id),
+        "previous": previous_json,
+        "previous_was_this_machine": previous_was_this_machine,
         "forgotten_machines": done.forgotten_machines,
         "paused": rt.is_some(),
         "verified": verified,
     }))
+}
+
+/// Takes back the pause a stop wrote on `host` (none when the server was paused
+/// before it, `was_paused`, or with no source runtime). A pause that cannot be taken
+/// back is `pause_not_undone`, in fixed words: this machine stays stopped there.
+fn undo_pause(
+    rt: Option<&DeliveryRuntime>,
+    host: &str,
+    was_paused: bool,
+) -> Result<(), (String, String)> {
+    match (rt, was_paused) {
+        (Some(rt), false) => rt
+            .resume(host)
+            .map(|_| ())
+            .map_err(|_| pause_not_undone(host)),
+        _ => Ok(()),
+    }
+}
+
+/// A stop that paused this machine on `host`, found the account service's user there
+/// (so the pause prevents nothing), and could not record taking it back.
+fn pause_not_undone(host: &str) -> (String, String) {
+    err(
+        "pause_not_undone",
+        format!(
+            "the account service answers for you on {host}, so this machine did not need to \
+             stop there, but that could not be recorded: it stays stopped there until Answer \
+             from here"
+        ),
+    )
 }
 
 /// What a stop may do, from a read of the server's sources.
@@ -578,6 +640,13 @@ enum StopRoute {
     Inconclusive,
 }
 
+/// Whether a read is of a user of the account service: a person's document (the service
+/// answering, or a machine of theirs bound over it), or the service answering (a
+/// document naming it, from any server, or the `SOURCE_IS_SERVICE` refusal).
+fn directory_users(read: &Result<shed_core::models::SourceDocument, SourceError>) -> bool {
+    matches!(read, Ok(doc) if doc.is_persons()) || stop_route(read) == StopRoute::Service
+}
+
 fn stop_route(read: &Result<shed_core::models::SourceDocument, SourceError>) -> StopRoute {
     match read {
         Ok(doc) if doc.service().is_some() => StopRoute::Service,
@@ -588,17 +657,6 @@ fn stop_route(read: &Result<shed_core::models::SourceDocument, SourceError>) -> 
         Err(SourceError::Unsupported) => StopRoute::Unsupported,
         Err(_) => StopRoute::Inconclusive,
     }
-}
-
-/// A stop whose reads of the server said nothing: refused, nothing changed.
-fn source_unreadable(host: &str) -> (String, String) {
-    err(
-        "source_unreadable",
-        format!(
-            "{host}'s credential source could not be read, so nothing was changed and this \
-             machine was not stopped there; try again"
-        ),
-    )
 }
 
 /// "Stop answering from here" where a machine answers for a person and the account
@@ -1701,11 +1759,11 @@ mod tests {
         assert!(first.1.contains("nothing was cleared") && !words.contains("nothing"));
     }
 
-    /// A stop's route from its read (finding 1 of the A2 review): the account service's
-    /// document or refusal is nothing to stop; only a local user's document (no
-    /// `machine_source`) leads to a pause; a person's document to an unbind with no
-    /// pause; a read that says nothing (busy, unreachable, another refusal) to nothing at
-    /// all.
+    /// A stop's route from its first read: the account service's document or refusal is
+    /// nothing to stop; a person's document is an unbind with no pause; a local user's
+    /// document (no `machine_source`), or a read that says nothing (busy, unreachable,
+    /// another refusal, a malformed document), pauses first, as v0.12 did, and the read
+    /// after the pause decides.
     #[test]
     fn a_stop_pauses_only_on_a_local_users_document() {
         let doc = |t: &str| Ok(serde_json::from_str::<SourceDocument>(t).unwrap());
@@ -1728,10 +1786,23 @@ mod tests {
         );
         assert_eq!(stop_route(&doc(&machine_doc(Some(ME)))), StopRoute::Local);
         assert_eq!(stop_route(&doc(&machine_doc(None))), StopRoute::Local);
-        // An empty or malformed answer is no evidence of a local user: nothing is paused.
+        // A server with no user list names its implicit user "" (finding 1 of the branch
+        // review): shed-server's own document, a local user's, so the stop pauses.
+        assert_eq!(
+            stop_route(&doc(include_str!(
+                "../../../../crates/fixtures/sources/local-implicit.json"
+            ))),
+            StopRoute::Local
+        );
+        assert_eq!(
+            stop_route(&doc(r#"{"user":"","binding":null,"machines":[]}"#)),
+            StopRoute::Local
+        );
+        // An empty or malformed answer says nothing: the read after the pause decides.
         for t in [
             "{}",
-            r#"{"user":"","binding":null,"machines":[]}"#,
+            r#"{"binding":null,"machines":[]}"#,
+            r#"{"user":null,"binding":null,"machines":[]}"#,
             r#"{"user":"ada","binding":null,"machines":[],"machine_source":true}"#,
             r#"{"user":"ada","binding":null,"machines":[],"machine_source":"later"}"#,
         ] {
@@ -1753,13 +1824,42 @@ mod tests {
         ] {
             assert_eq!(stop_route(&Err(e)), StopRoute::Inconclusive);
         }
-        let (code, words) = source_unreadable("mini");
-        assert_eq!(code, "source_unreadable");
+        let (code, words) = pause_not_undone("mini");
+        assert_eq!(code, "pause_not_undone");
         assert_eq!(
             words,
-            "mini's credential source could not be read, so nothing was changed and this \
-             machine was not stopped there; try again"
+            "the account service answers for you on mini, so this machine did not need to \
+             stop there, but that could not be recorded: it stays stopped there until Answer \
+             from here"
         );
+        // With no source runtime, or a pause from before the stop, nothing is taken back.
+        assert_eq!(undo_pause(None, "mini", false), Ok(()));
+        assert_eq!(undo_pause(None, "mini", true), Ok(()));
+    }
+
+    /// The read after a stop's pause names a user of the account service (finding 4 of
+    /// the branch review): a person's document whether the service answers or a machine
+    /// is bound, a v0.12 service document, or the refusal; a local user's document, or a
+    /// read that says nothing, does not.
+    #[test]
+    fn the_read_after_the_pause_tells_a_directory_user() {
+        for t in [
+            include_str!("../../../../crates/fixtures/sources/machine-over-service.json"),
+            include_str!("../../../../crates/fixtures/sources/service-machine-allowed.json"),
+            include_str!("../../../../crates/fixtures/sources/service.json"),
+            include_str!("../../../../crates/fixtures/sources/service-v0.12.json"),
+        ] {
+            assert!(directory_users(&Ok(doc_of(t))), "{t}");
+        }
+        assert!(directory_users(&Err(api(409, SOURCE_IS_SERVICE, "x"))));
+        for t in [
+            machine_doc(Some(ME)),
+            include_str!("../../../../crates/fixtures/sources/local-implicit.json").to_string(),
+            "{}".to_string(),
+        ] {
+            assert!(!directory_users(&Ok(doc_of(&t))), "{t}");
+        }
+        assert!(!directory_users(&Err(api(503, "SOURCE_BUSY", "x"))));
     }
 
     /// After the pause a stop unbinds only on a read that names this machine; another

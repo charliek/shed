@@ -708,11 +708,12 @@ func (r *Registry) Move(ctx context.Context, user, machineID, by string) (MoveRe
 type UnbindResult struct {
 	// Unbound is false when the user had no binding: nothing changed.
 	Unbound bool
-	// Previous is the machine that was bound (zero when none was).
+	// Previous is the machine that was bound (zero when none was: an entry
+	// that only remembered machines).
 	Previous source.Machine
-	// Forgotten is how many remembered machines went with the binding (0
-	// for a user of policy delivery.PolicyServiceOrMachine, whose machines
-	// are kept).
+	// Forgotten is how many remembered machines were forgotten (every one the
+	// entry held, bound or not; 0 for a user of policy
+	// delivery.PolicyServiceOrMachine, whose machines are kept).
 	Forgotten int
 	// Closed and Dropped count the user's streams closed and requests
 	// dropped.
@@ -779,8 +780,10 @@ func (r *Registry) UnbindIf(ctx context.Context, user, machineID, by string) (Un
 			return UnbindResult{}, ErrSourceMoved
 		}
 		res.Previous = boundMachine(b, user)
-		res.Forgotten = len(b.Machines(user))
 	}
+	// Every machine the entry remembers goes with it, bound or not (an
+	// entry may remember machines and have no binding).
+	res.Forgotten = len(b.Machines(user))
 	dropped, err := b.Drop(user)
 	if err != nil {
 		return UnbindResult{}, err
@@ -791,6 +794,11 @@ func (r *Registry) UnbindIf(ctx context.Context, user, machineID, by string) (Un
 	}
 	res.Closed, res.Dropped = r.retainOnly(user, "", 0)
 	g.refused = nil
+	if res.Previous.ID == "" {
+		log.Printf("credential bus: the remembered machines%s (no credential source was bound) were cleared by %q; forgot %d machine(s), closed %d stream(s) and dropped %d request(s); the next machine to connect becomes the source",
+			forUser(user), by, res.Forgotten, res.Closed, res.Dropped)
+		return res, nil
+	}
 	log.Printf("credential bus: the credential source%s (machine %s, %q) was cleared by %q; forgot %d machine(s), closed %d stream(s) and dropped %d request(s); the next machine to connect becomes the source",
 		forUser(user), res.Previous.ID, res.Previous.Name, by, res.Forgotten, res.Closed, res.Dropped)
 	return res, nil

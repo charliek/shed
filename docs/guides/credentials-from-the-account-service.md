@@ -13,7 +13,7 @@ This page is for the admin of such a server and for the people on it. The wire f
 | a directory server, Firecracker or VZ backend | any other user (a person) | the account service, until the person binds a machine; then that machine |
 | a directory server, remote backend | any other user (a person) | the account service, and nothing else |
 
-For a directory user:
+For a directory user, when the account service answers (the person has bound no machine, or the backend is `remote`):
 
 1. The server signs in to the service for the scope `deliveries:request`, with the key it enrolled with (a separate token request from the one that pulls the user list).
 2. It makes one call, `POST <issuer>/v1/deliveries`, with the request document: the shed's name, backend and repository, the person's name, and a deadline.

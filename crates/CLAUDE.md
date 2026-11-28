@@ -105,9 +105,11 @@ shedctl (no internal deps)
   provider, refusing every credential shape but one complete one).
   Plan 040 adds three things. A `409 SOURCE_IS_SERVICE` on the stream is a **settled
   state** (the account service answers for that user): no backoff loop; the stream is
-  re-checked through `GET /api/sources` every 30 s while the last document said
-  `machine_source: allowed` (`MACHINE_RECHECK`) and every 300 s otherwise
-  (`SERVICE_RECHECK`), and on a server-list change; the re-check answers `Present`
+  re-checked through `GET /api/sources` every 300 s while the last document said
+  `machine_source: refused` (`SERVICE_RECHECK`, `ServiceCheck::Refused`) and every 30 s
+  otherwise (`MACHINE_RECHECK`: `allowed`, or a document with no `machine_source`, a
+  v0.12 server's, `ServiceCheck::Service`, which never offers a takeover), and on a
+  server-list change; the re-check answers `Present`
   (one stream attempt, which the server remembers and refuses, then settled again) when
   a machine is allowed and this machine's id is not among the document's `machines`,
   using the app's control-scope client for the server as configured now, not the

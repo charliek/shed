@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 
 use shed_app::Backend;
 use shed_core::http::{Client, SourceError};
-use shed_core::models::{SourceDocument, SOURCE_IS_SERVICE};
+use shed_core::models::{
+    SourceDocument, MACHINE_SOURCE_ALLOWED, MACHINE_SOURCE_REFUSED, SOURCE_IS_SERVICE,
+};
 use shed_desktop_core::delivery::settings_file::provider_names;
 use shed_desktop_core::delivery::source;
 use shed_desktop_core::delivery::source::delivery::{ServiceCheck, SourceCheck};
@@ -41,22 +43,35 @@ fn bad(message: impl Into<String>) -> OpError {
 
 /// What a server's `GET /api/sources` says of the account service, for a stream settled
 /// on it, as seen by this machine (`me`, its id): still answering (the document names
-/// it, or the route refuses `SOURCE_IS_SERVICE`) with no machine allowed there
-/// (`Service`), or with a machine of the user's allowed (`machine_source: allowed`,
-/// plan 042 §3.7) and this one known to the server (`Allowed`) or not (`Present`: the
-/// stream makes one attempt so the server remembers it); no longer because a machine is
-/// bound over it (`MachineBound`); no longer (a machine's document, or a server older
-/// than the route); or unknown (any other failure: ask
-/// again at the next re-check).
+/// it, or the route refuses `SOURCE_IS_SERVICE`) with no machine allowed there, said
+/// explicitly (`machine_source: refused`: `Refused`, re-checked on the longer clock) or
+/// not said (no `machine_source`, a server older than plan 042: `Service`, re-checked
+/// on the shorter clock so an upgrade is noticed soon); with a machine of the user's
+/// allowed (`machine_source: allowed`, plan 042 §3.7) and this one known to the server
+/// (`Allowed`) or not (`Present`: the stream makes one attempt so the server remembers
+/// it); no longer because a machine is bound over it (`MachineBound`); no longer (a
+/// machine's document, or a server older than the route); or unknown (a document whose
+/// `machine_source` is present but neither `allowed` nor `refused`, which keeps the
+/// clock as it was, or any other failure: ask again at the next re-check).
 pub fn service_check_of(
     read: &Result<SourceDocument, SourceError>,
     me: Option<&str>,
 ) -> ServiceCheck {
     match read {
+        Ok(doc)
+            if !doc.machine_source.is_empty()
+                && doc.machine_source != MACHINE_SOURCE_ALLOWED
+                && doc.machine_source != MACHINE_SOURCE_REFUSED =>
+        {
+            ServiceCheck::Unknown
+        }
         Ok(doc) if doc.service().is_some() && doc.machine_source_allowed() => match me {
             Some(id) if doc.machine(id).is_none() => ServiceCheck::Present,
             _ => ServiceCheck::Allowed,
         },
+        Ok(doc) if doc.service().is_some() && doc.machine_source == MACHINE_SOURCE_REFUSED => {
+            ServiceCheck::Refused
+        }
         Ok(doc) if doc.service().is_some() => ServiceCheck::Service,
         // A machine bound over the service: the stream opens, and the shorter clock is
         // kept for when the service answers again.
@@ -710,9 +725,20 @@ mod tests {
         ] {
             assert_eq!(
                 service_check_of(&doc(text), Some(ME)),
-                ServiceCheck::Service
+                ServiceCheck::Refused
             );
         }
+        // A v0.12 server's document (no machine_source) says nothing of machines: the
+        // service answers, re-checked on the shorter clock, and nothing takes over.
+        assert_eq!(
+            service_check_of(
+                &doc(include_str!(
+                    "../../../../crates/fixtures/sources/service-v0.12.json"
+                )),
+                Some(ME)
+            ),
+            ServiceCheck::Service
+        );
         assert_eq!(
             service_check_of(&api(409, SOURCE_IS_SERVICE), Some(ME)),
             ServiceCheck::Service
@@ -767,6 +793,18 @@ mod tests {
             service_check_of(&api(403, "FORBIDDEN"), Some(ME)),
             ServiceCheck::Unknown
         );
+        // A machine_source that is present but not one this client knows (a later value,
+        // a wrong type) says nothing: the clock stays as the last answer set it.
+        for ms in [r#""later""#, "true", "7", "null", r#""""#] {
+            let text = format!(
+                r#"{{"user":"ada","binding":{{"delivery":[{{"kind":"service","url":"https://accounts.example.test"}}],"signing":[]}},"machines":[],"machine_source":{ms}}}"#
+            );
+            assert_eq!(
+                service_check_of(&doc(&text), Some(ME)),
+                ServiceCheck::Unknown,
+                "{ms}"
+            );
+        }
         assert_eq!(
             service_check_of(
                 &Err(SourceError::Busy {

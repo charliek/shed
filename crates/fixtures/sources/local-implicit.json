@@ -1,0 +1,30 @@
+{
+  "user": "",
+  "binding": {
+    "delivery": [
+      {
+        "kind": "machine",
+        "id": "9a60b03902c5bf02d5b6da8f8cc14657"
+      }
+    ],
+    "signing": [
+      {
+        "kind": "machine",
+        "id": "9a60b03902c5bf02d5b6da8f8cc14657"
+      }
+    ],
+    "bound_at": "2026-11-28T09:05:00Z",
+    "bound_by": "first-connect",
+    "generation": 1
+  },
+  "machines": [
+    {
+      "id": "9a60b03902c5bf02d5b6da8f8cc14657",
+      "name": "laptop",
+      "key_fingerprint": "SHA256:laptopkey",
+      "first_seen": "2026-11-28T09:00:00Z",
+      "connected": true,
+      "namespaces": []
+    }
+  ]
+}

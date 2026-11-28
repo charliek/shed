@@ -691,6 +691,11 @@ func decode(data []byte) (*state, error) {
 
 	st := &state{lastGeneration: f.LastGeneration, legacy: legacy, users: map[string]*userState{}}
 	if !legacy {
+		// checkFieldsPresent saw the member, but a case-variant duplicate
+		// after it (the decoder matches names without case) may be null.
+		if f.DirectoryIssuer == nil {
+			return nil, fmt.Errorf("%w: null directory_issuer", ErrCorrupt)
+		}
 		if !validIssuer(*f.DirectoryIssuer) {
 			return nil, fmt.Errorf("%w: directory_issuer is not up to %d bytes of UTF-8 without control characters", ErrCorrupt, MaxIssuerBytes)
 		}

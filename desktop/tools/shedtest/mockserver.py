@@ -149,6 +149,8 @@ SERVICE_SOURCE_DOCUMENT = json.loads((_SOURCE_SHAPES / "service.json").read_text
 SERVICE_NOT_DELIVERING_DOCUMENT = json.loads(
     (_SOURCE_SHAPES / "service-not-delivering.json").read_text())
 SOURCE_IS_SERVICE_BODY = json.loads((_SOURCE_SHAPES / "source-is-service.json").read_text())
+#: A v0.12 server's document for the same user, as v0.12.0 shipped it: no `machine_source`.
+SERVICE_V012_DOCUMENT = json.loads((_SOURCE_SHAPES / "service-v0.12.json").read_text())
 #: A person's documents where a machine of theirs may answer (plan 042 §3.5): the account
 #: service answering with the remembered machines listed (`machine_source: allowed`), and
 #: a machine bound over it (`fallback` naming the service).
@@ -489,13 +491,17 @@ class MockShedServer:
         self._port = 0
         # ---- credential sources (plan 035 §3.4); all under _dlv_cond ----
         self._src_armed = False
-        # The account service answers (None: machines do): "" or "not_delivering".
+        # The account service answers (None: machines do): "" or "not_delivering", or
+        # "v0.12" (a v0.12 server's document, with no `machine_source`).
         self._src_service: str | None = None
         # A person on a server where a machine of theirs may answer instead of the
         # account service (plan 042 §3.1's `service_or_machine`): the service answers
         # until a machine is bound by a move, a stream is never bound by arriving, and
         # an unbind keeps the remembered machines.
         self._src_person = False
+        # The user the documents name: "" is a server with no user list (its implicit
+        # user, as `crates/fixtures/sources/local-implicit.json` pins it).
+        self._src_user = "mock-user"
         self._src_bound: str | None = None  # the bound machine's id
         self._src_generation = 0
         # id -> {"name", "first_seen", "connected" (None: its live slots decide)}
@@ -949,6 +955,12 @@ class MockShedServer:
                 "name": machine_name, "first_seen": "2026-11-16T09:00:00Z",
                 "connected": connected}
 
+    def serve_implicit_user(self) -> None:
+        """Name the user of every local document and unbind answer `""`: a server with
+        no user list, whose only user is the implicit one."""
+        with self._dlv_cond:
+            self._src_user = ""
+
     def arm_source_unbound(self) -> None:
         """Become a pinning server with no machine bound yet: the first machine whose
         delivery stream arrives is bound (the server's first-connect rule)."""
@@ -959,10 +971,11 @@ class MockShedServer:
     def serve_service_source(self, state: str = "") -> None:
         """Become a directory server on which the account service answers for this user
         (plan 040 §3.2): `GET /api/sources` answers the fixture's document, with
-        `"state": "not_delivering"` when `state` says so, and the stream, answer, move and
-        unbind routes answer `409 SOURCE_IS_SERVICE`. As the server does when it starts
-        so, no machine is bound and none is remembered, and every live stream ends."""
-        assert state in ("", "not_delivering"), state
+        `"state": "not_delivering"` when `state` says so (`"v0.12"`: a v0.12 server's
+        document, with no `machine_source`), and the stream, answer, move and unbind routes
+        answer `409 SOURCE_IS_SERVICE`. As the server does when it starts so, no machine
+        is bound and none is remembered, and every live stream ends."""
+        assert state in ("", "not_delivering", "v0.12"), state
         with self._dlv_cond:
             self._src_armed = True
             self._src_service = state
@@ -1102,7 +1115,8 @@ class MockShedServer:
     def _src_document(self) -> dict:
         """The GET/POST answer (caller holds _dlv_cond)."""
         if self._src_service is not None:
-            doc = SERVICE_NOT_DELIVERING_DOCUMENT if self._src_service else SERVICE_SOURCE_DOCUMENT
+            doc = {"": SERVICE_SOURCE_DOCUMENT, "not_delivering": SERVICE_NOT_DELIVERING_DOCUMENT,
+                   "v0.12": SERVICE_V012_DOCUMENT}[self._src_service]
             return json.loads(json.dumps(doc))
         if self._src_person and self._src_bound is None:
             doc = json.loads(json.dumps(SERVICE_MACHINE_ALLOWED_DOCUMENT))
@@ -1115,7 +1129,7 @@ class MockShedServer:
             binding = {"delivery": ref, "signing": list(ref),
                        "bound_at": "2026-11-16T10:00:00Z", "bound_by": "mock-user",
                        "generation": self._src_generation}
-        doc = {"user": "mock-user", "binding": binding, "machines": self._src_machine_list()}
+        doc = {"user": self._src_user, "binding": binding, "machines": self._src_machine_list()}
         if self._src_person:
             doc["machine_source"] = "allowed"
             doc["fallback"] = dict(MACHINE_OVER_SERVICE_DOCUMENT["fallback"])
@@ -1254,7 +1268,7 @@ class MockShedServer:
                                            "first_seen": "2026-11-16T09:30:00Z"}
                 self._src_bound = mid
                 self._src_generation += 1
-            return 200, {"user": "mock-user", "unbound": bound is not None,
+            return 200, {"user": self._src_user, "unbound": bound is not None,
                          "previous": previous,
                          "forgotten_machines": forgotten if bound is not None else 0}
 

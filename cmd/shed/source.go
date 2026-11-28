@@ -315,14 +315,15 @@ func runSourceUnbind(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	// The document first: a user only the account service answers for has
-	// no binding to clear. A server too old to answer it is asked to unbind
-	// as before, and refuses or answers for itself.
-	var fallback bool
+	// no binding to clear. A server too old to answer it, or one busy with
+	// this user, is asked to unbind as before, and refuses or answers for
+	// itself.
+	var fallback, read bool
 	if before, err := client.ListSources(sourceUserFlag); err == nil {
 		if svc := before.Service(); svc != nil && !machinesAllowed(*before) {
 			return sourceIsServiceError(server, svc, "nothing to clear")
 		}
-		fallback = before.Fallback != nil || before.Service() != nil
+		fallback, read = before.Fallback != nil || before.Service() != nil, true
 	}
 	resp, err := client.UnbindSource(sourceUserFlag)
 	if err != nil {
@@ -334,13 +335,26 @@ func runSourceUnbind(cmd *cobra.Command, args []string) error {
 	if jsonFlag {
 		return writeTermJSON(cmd.OutOrStdout(), resp)
 	}
+	switch {
+	case resp.Unbound:
+		// What answers next is read from the answer, not the document
+		// before it (which may be unread, or older than the unbind): a
+		// person's clear keeps their machines, so it forgets none, and a
+		// local user's forgets at least the machine that was bound.
+		fallback = resp.ForgottenMachines == 0
+	case !read:
+		if after, err := client.ListSources(sourceUserFlag); err == nil {
+			fallback = after.Service() != nil
+		}
+	}
 	renderSourceUnbind(cmd.OutOrStdout(), server, *resp, fallback)
 	return nil
 }
 
 // renderSourceUnbind says what an unbind did, and what happens next. fallback
-// is set when the document before it said the account service answers after
-// an unbind (or answered already).
+// is set when the account service answers after it: the unbind kept the
+// user's machines, or, when it changed nothing, the document says the
+// service answers.
 func renderSourceUnbind(w io.Writer, server string, resp config.SourceUnbindResponse, fallback bool) {
 	if !resp.Unbound {
 		if fallback {
@@ -353,8 +367,11 @@ func renderSourceUnbind(w io.Writer, server string, resp config.SourceUnbindResp
 	prev := config.SourceMachine{}
 	if resp.Previous != nil {
 		prev = config.SourceMachine{ID: resp.Previous.ID, Name: resp.Previous.Name}
+		fmt.Fprintf(w, "Cleared the credential source for %s on %s (it was machine %s).\n", sourceWho(), server, sourceMachineLabel(prev))
+	} else {
+		// An entry that only remembered machines: none was bound.
+		fmt.Fprintf(w, "No machine was the credential source for %s on %s; cleared the machines it remembered.\n", sourceWho(), server)
 	}
-	fmt.Fprintf(w, "Cleared the credential source for %s on %s (it was machine %s).\n", sourceWho(), server, sourceMachineLabel(prev))
 	switch n := resp.ForgottenMachines; {
 	case n == 1:
 		fmt.Fprintln(w, "Forgot 1 machine; it is listed again when it next connects.")

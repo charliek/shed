@@ -1401,6 +1401,30 @@ func TestPinUnbind(t *testing.T) {
 	}
 }
 
+// TestPinUnbindRememberedOnlyLocalEntry: a local user's entry that remembers
+// machines and has no binding (the version 2 file allows one) is dropped by
+// an unbind, which counts the machines it forgot and names no previous
+// machine, so a client never reads the unbind as one that kept them (a
+// person's, after which the account service answers).
+func TestPinUnbindRememberedOnlyLocalEntry(t *testing.T) {
+	reg, _, b := pinned(t)
+	for _, m := range []source.Machine{mach(1), mach(2)} {
+		if _, err := b.Remember("alice", delivery.OriginLocal, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := reg.UnbindIf(context.Background(), "alice", mach(1).ID, "me")
+	if err != nil || !res.Unbound || res.Previous.ID != "" || res.Forgotten != 2 {
+		t.Fatalf("UnbindIf = %+v, %v; want unbound, no previous, 2 forgotten", res, err)
+	}
+	if _, ok := b.Origin("alice"); ok || len(b.Machines("alice")) != 0 {
+		t.Fatal("the unbind left alice's entry")
+	}
+	if res, err := reg.Unbind(context.Background(), "alice", "me"); err != nil || res.Unbound || res.Forgotten != 0 {
+		t.Fatalf("second Unbind = %+v, %v", res, err)
+	}
+}
+
 // TestPinUnbindStoreFailureChangesNothing: an unbind whose save fails keeps
 // the binding and every stream.
 func TestPinUnbindStoreFailureChangesNothing(t *testing.T) {

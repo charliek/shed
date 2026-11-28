@@ -528,7 +528,7 @@ func (s *Server) handleUnbindSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := config.SourceUnbindResponse{User: user, Unbound: res.Unbound, ForgottenMachines: res.Forgotten}
-	if res.Unbound {
+	if res.Unbound && res.Previous.ID != "" {
 		resp.Previous = &config.SourceMachineRef{ID: res.Previous.ID, Name: res.Previous.Name}
 	}
 	writeJSON(w, http.StatusOK, resp)

@@ -58,6 +58,48 @@ func TestSourceIsServiceShape(t *testing.T) {
 	}
 }
 
+// TestLocalSourceDocumentShapes: a server with no user list names its
+// implicit user "" (present, empty) in its sources document, which
+// local-implicit.json pins for the desktop app's Stop; and a v0.12 server's
+// document for a directory user (service-v0.12.json, as v0.12.0 shipped it)
+// is today's refused one without machine_source, the one member a newer
+// client reads its absence of.
+func TestLocalSourceDocumentShapes(t *testing.T) {
+	laptop := source.Machine{ID: "9a60b03902c5bf02d5b6da8f8cc14657", Name: "laptop", KeyFingerprint: "SHA256:laptopkey",
+		FirstSeen: time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)}
+	binding := source.Binding{User: source.ImplicitUser, Delivery: []source.Ref{{Kind: source.KindMachine, ID: laptop.ID}},
+		Signing: []source.Ref{{Kind: source.KindMachine, ID: laptop.ID}}, BoundAt: time.Date(2026, 11, 28, 9, 5, 0, 0, time.UTC),
+		BoundBy: "first-connect", Generation: 1}
+	implicit := sourcesResponse(plugin.SourcesView{User: source.ImplicitUser, Binding: &binding, Machines: []source.Machine{laptop},
+		Connected: map[string][]string{laptop.ID: {}}, Delivery: true})
+	b, err := json.Marshal(implicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := canonical(t, b), canonical(t, readShape(t, "local-implicit.json")); got != want {
+		t.Fatalf("the implicit user's document is\n%s\nthe fixture\n%s", got, want)
+	}
+
+	s := &Server{cfg: &config.ServerConfig{Auth: &config.AuthConfig{Directory: &config.DirectoryConfig{URL: "https://accounts.example.test/"}}}}
+	svc := delivery.NewService(plugin.NewRegistry(), time.Second)
+	svc.SetHosted(fakeHosted{})
+	s.SetDelivery(svc)
+	if b, err = json.Marshal(s.serviceSources("ada", nil, config.MachineSourceRefused)); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	delete(doc, "machine_source")
+	if b, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := canonical(t, b), canonical(t, readShape(t, "service-v0.12.json")); got != want {
+		t.Fatalf("the refused document without machine_source is\n%s\nv0.12's\n%s", got, want)
+	}
+}
+
 // TestServiceSourceDocumentShape: a directory user's sources document, as
 // the handler's own builders make it (plan 042, section 3.5): where only
 // the account service answers, no machine, no signing slot, one delivery

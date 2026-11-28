@@ -42,10 +42,12 @@
 //!   the service no longer answers ([`ServiceCheck::NotService`]: the stream opens
 //!   again), or that the server allows a machine and does not know this one
 //!   ([`ServiceCheck::Present`]: ONE stream attempt, which the server remembers and
-//!   refuses, then settled again). It checks every [`MACHINE_RECHECK`] while the last
-//!   check said machines are allowed there (and before any check has said), every
-//!   [`SERVICE_RECHECK`] otherwise (and always with no check, when the stream itself is
-//!   tried again), and whenever the server list changes. A presentation that fails
+//!   refuses, then settled again). It checks every [`SERVICE_RECHECK`] while the last
+//!   check said explicitly that no machine may answer there (`machine_source: refused`)
+//!   (and always with no check, when the stream itself is tried again), every
+//!   [`MACHINE_RECHECK`] otherwise (machines allowed, or a document that does not say,
+//!   from a server older than plan 042, and before any check has said), and whenever the
+//!   server list changes. A presentation that fails
 //!   before the server admits it goes back to the checks (after any `Retry-After`), not
 //!   to the backoff. A wake ([`DeliveryClient::with_wake`], after this machine was made
 //!   the source) opens a settled stream or cuts a backoff short at once, and leaves a
@@ -102,11 +104,13 @@ pub const REFRESH_CHECK: Duration = Duration::from_secs(30);
 /// One answer POST's bound, from send to the response's end.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a server whose stream was refused `SOURCE_IS_SERVICE` is checked again
-/// where no machine may answer.
+/// where the server says no machine may answer (`machine_source: refused`).
 pub const SERVICE_RECHECK: Duration = Duration::from_secs(300);
-/// How often it is checked while the server allows a machine to answer for the user
-/// (plan 042 §3.7): a bind made elsewhere (the CLI, an admin) connects the stream, and
-/// a server that forgot this machine is presented to, within this.
+/// How often it is checked otherwise: while the server allows a machine to answer for
+/// the user (plan 042 §3.7), so a bind made elsewhere (the CLI, an admin) connects the
+/// stream, and a server that forgot this machine is presented to, within this; and
+/// while its document does not say (a server older than plan 042), so one upgraded
+/// under a running app is noticed within this too.
 pub const MACHINE_RECHECK: Duration = Duration::from_secs(30);
 /// How much of a refusal's body is read.
 const MAX_ERROR_BODY: usize = 4 << 10;
@@ -114,9 +118,16 @@ const MAX_ERROR_BODY: usize = 4 << 10;
 /// What a re-check of a server settled on the account service found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceCheck {
-    /// The account service still answers for the user there, and no machine may (or the
-    /// server does not say): stay settled, checking every [`Timing::service_recheck`].
+    /// The account service still answers for the user there, and the server does not say
+    /// whether a machine may (no `machine_source`: a server older than plan 042, or a
+    /// refusal with no document): stay settled, checking every
+    /// [`Timing::machine_recheck`], so an upgrade that allows a machine is noticed soon.
+    /// Nothing here offers to take over from the service.
     Service,
+    /// The account service still answers, and the server says no machine may
+    /// (`machine_source: refused`, the remote backend): stay settled, checking every
+    /// [`Timing::service_recheck`].
+    Refused,
     /// The account service still answers, a machine of the user's may be bound there
     /// instead, and the server knows this one: stay settled, checking every
     /// [`Timing::machine_recheck`].
@@ -138,17 +149,24 @@ pub enum ServiceCheck {
 
 impl ServiceCheck {
     /// What the document this answer was read from said of machines on the server:
-    /// allowed (`Allowed`, `Present`, `MachineBound`), not allowed (`Service`, and
-    /// `NotService`: a document with no `machine_source`, or a server older than the
-    /// route), or nothing (`Unknown`).
+    /// allowed (`Allowed`, `Present`, `MachineBound`), refused (`Refused`), or nothing
+    /// (`Service` and `NotService`: no `machine_source`, a server older than the route;
+    /// and `Unknown`, nothing read). Every answer but `Unknown` sets the re-check's clock
+    /// to this ([`Self::read_something`]).
     pub fn machines_allowed(self) -> Option<bool> {
         match self {
             ServiceCheck::Allowed | ServiceCheck::Present | ServiceCheck::MachineBound => {
                 Some(true)
             }
-            ServiceCheck::Service | ServiceCheck::NotService => Some(false),
-            ServiceCheck::Unknown => None,
+            ServiceCheck::Refused => Some(false),
+            ServiceCheck::Service | ServiceCheck::NotService | ServiceCheck::Unknown => None,
         }
+    }
+
+    /// Whether the check read an answer from the server (anything but `Unknown`, which
+    /// leaves the clock as the last answer set it).
+    pub fn read_something(self) -> bool {
+        self != ServiceCheck::Unknown
     }
 }
 
@@ -186,11 +204,11 @@ pub struct Timing {
     pub answer_timeout: Duration,
     pub header_timeout: Duration,
     pub refresh_check: Duration,
-    /// How often a server settled on the account service is checked again where no
-    /// machine may answer.
+    /// How often a server settled on the account service is checked again where the
+    /// server says no machine may answer.
     pub service_recheck: Duration,
-    /// How often it is checked while machines may answer there, and before the first
-    /// check has said; never longer than `service_recheck`.
+    /// How often it is checked otherwise (machines may answer there, the server does not
+    /// say, or no check has said yet); never longer than `service_recheck`.
     pub machine_recheck: Duration,
 }
 
@@ -212,9 +230,9 @@ impl Default for Timing {
 
 impl Timing {
     /// The wait before the next re-check of a settled stream: `machine_recheck` (at most
-    /// `service_recheck`) while machines may answer there or nothing has said yet
-    /// (`allowed` `None`), `service_recheck` once a check said they may not. A client
-    /// with no check waits `service_recheck` (its `settle`).
+    /// `service_recheck`) while machines may answer there or the last answer did not say
+    /// (`allowed` `None`), `service_recheck` once a check said explicitly they may not. A
+    /// client with no check waits `service_recheck` (its `settle`).
     pub fn recheck(&self, allowed: Option<bool>) -> Duration {
         match allowed {
             Some(false) => self.service_recheck,
@@ -905,14 +923,18 @@ impl DeliveryClient {
                 f = check(&self.target) => f,
                 n = woken(wake) => return Settled::Woken(n),
             };
-            // Every document that says something about machines sets the clock.
-            if let Some(a) = found.machines_allowed() {
-                *allowed = Some(a);
+            // Every answer read sets the clock: only an explicit refusal waits the longer
+            // one; a document that does not say (an older server) keeps the shorter.
+            if found.read_something() {
+                *allowed = found.machines_allowed();
             }
             match found {
                 ServiceCheck::NotService | ServiceCheck::MachineBound => return Settled::Open,
                 ServiceCheck::Present => return Settled::Present,
-                ServiceCheck::Allowed | ServiceCheck::Service | ServiceCheck::Unknown => {}
+                ServiceCheck::Allowed
+                | ServiceCheck::Service
+                | ServiceCheck::Refused
+                | ServiceCheck::Unknown => {}
             }
         }
     }

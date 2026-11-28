@@ -1009,13 +1009,15 @@ pub const MACHINE_SOURCE_ALLOWED: &str = "allowed";
 /// remote-backend server).
 pub const MACHINE_SOURCE_REFUSED: &str = "refused";
 
-/// What a `machine_source` that is present but not a string reads as: neither absent
-/// (a local user's document) nor allowed.
+/// What a `machine_source` that is present but not a non-empty string reads as: neither
+/// absent (a local user's document) nor allowed.
 pub const MACHINE_SOURCE_UNREADABLE: &str = "unreadable";
 
 fn machine_source_text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(d)? {
-        Value::String(s) => s,
+        Value::String(s) if !s.is_empty() => s,
+        // The server omits the member rather than send it empty: present and empty is
+        // as malformed as a wrong type, never taken for absent.
         _ => MACHINE_SOURCE_UNREADABLE.to_string(),
     })
 }
@@ -1088,13 +1090,19 @@ pub struct SourceMachine {
 
 /// The body of `GET /api/sources` and of a successful `POST /api/sources/use`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(from = "SourceDocumentWire")]
 pub struct SourceDocument {
-    #[serde(default, deserialize_with = "lenient")]
+    /// The user the document is for; empty for the implicit user (a server with no user
+    /// list sends `"user": ""`) and when absent ([`Self::user_present`] tells the two
+    /// apart).
     pub user: String,
+    /// Whether the document carried `user` as a string, the empty one included: a
+    /// server with no user list names its implicit user `""`, and an answer with no
+    /// `user` (`{}`) names nobody.
+    #[serde(skip)]
+    pub user_present: bool,
     /// `None` until a machine has been bound for the user.
-    #[serde(default, deserialize_with = "lenient")]
     pub binding: Option<SourceBinding>,
-    #[serde(default, deserialize_with = "lenient_list")]
     pub machines: Vec<SourceMachine>,
     /// A person's document only (plan 042 §3.5): [`MACHINE_SOURCE_ALLOWED`] where a
     /// machine of theirs may be bound on this server, [`MACHINE_SOURCE_REFUSED`] where
@@ -1102,20 +1110,40 @@ pub struct SourceDocument {
     /// older server) reads as not allowed ([`Self::machine_source_allowed`]); present
     /// but not a string is [`MACHINE_SOURCE_UNREADABLE`], so it is never taken for
     /// absent.
-    #[serde(
-        default,
-        deserialize_with = "machine_source_text",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub machine_source: String,
     /// A person's document while a machine of theirs answers: what answers after an
     /// unbind (`{"kind":"service","url":…,"state"?}`). `None` otherwise.
-    #[serde(
-        default,
-        deserialize_with = "lenient",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<SourceRef>,
+}
+
+/// [`SourceDocument`] as it is read: `user` kept as present or not.
+#[derive(Deserialize)]
+struct SourceDocumentWire {
+    #[serde(default, deserialize_with = "lenient")]
+    user: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    binding: Option<SourceBinding>,
+    #[serde(default, deserialize_with = "lenient_list")]
+    machines: Vec<SourceMachine>,
+    #[serde(default, deserialize_with = "machine_source_text")]
+    machine_source: String,
+    #[serde(default, deserialize_with = "lenient")]
+    fallback: Option<SourceRef>,
+}
+
+impl From<SourceDocumentWire> for SourceDocument {
+    fn from(w: SourceDocumentWire) -> SourceDocument {
+        SourceDocument {
+            user_present: w.user.is_some(),
+            user: w.user.unwrap_or_default(),
+            binding: w.binding,
+            machines: w.machines,
+            machine_source: w.machine_source,
+            fallback: w.fallback,
+        }
+    }
 }
 
 /// The body of a successful `POST /api/sources/unbind`.
@@ -1179,12 +1207,13 @@ impl SourceDocument {
         self.machine_source == MACHINE_SOURCE_ALLOWED
     }
 
-    /// Whether this is, by its shape, a local user's document: it names its user and
-    /// carries no `machine_source` (a person's always does). An empty or malformed
-    /// answer (`{}`, a mistyped `machine_source`) is not, and says nothing of who the
-    /// user is.
+    /// Whether this is, by its shape, a local user's document: it names its user (the
+    /// implicit user of a server with no user list as `""`) and carries no
+    /// `machine_source` (a person's always does). An empty or malformed answer (`{}`, a
+    /// `user` that is not a string, a mistyped `machine_source`) is not, and says
+    /// nothing of who the user is.
     pub fn is_local_users(&self) -> bool {
-        !self.user.is_empty() && self.machine_source.is_empty()
+        self.user_present && self.machine_source.is_empty()
     }
 
     /// Whether this is, by its shape, a person's document: it names its user and says
@@ -2245,6 +2274,7 @@ mod tests {
             r#"{"user":"ada","machine_source":true}"#,
             r#"{"user":"ada","machine_source":null}"#,
             r#"{"user":"ada","machine_source":"later"}"#,
+            r#"{"user":"ada","machine_source":""}"#,
             r#"{"machine_source":"allowed"}"#,
         ] {
             let doc = read(text);
@@ -2254,6 +2284,34 @@ mod tests {
             read(r#"{"machine_source":7}"#).machine_source,
             MACHINE_SOURCE_UNREADABLE
         );
+        // A server with no user list names its implicit user "": present, so a local
+        // user's document (shed-server's own, pinned by the fixture). A `user` that is
+        // absent, null or not a string names nobody.
+        let implicit = read(include_str!("../../fixtures/sources/local-implicit.json"));
+        assert!(implicit.user.is_empty() && implicit.user_present);
+        assert!(implicit.is_local_users() && !implicit.is_persons());
+        assert_eq!(
+            implicit.source_machine_id(),
+            Some("9a60b03902c5bf02d5b6da8f8cc14657")
+        );
+        assert!(read(r#"{"user":"","binding":null,"machines":[]}"#).is_local_users());
+        for text in [
+            r#"{"binding":null,"machines":[]}"#,
+            r#"{"user":null,"binding":null,"machines":[]}"#,
+            r#"{"user":7,"binding":null,"machines":[]}"#,
+        ] {
+            let doc = read(text);
+            assert!(!doc.user_present && !doc.is_local_users(), "{text}");
+        }
+        // Presence is not written back: the document serializes as before.
+        let shown = serde_json::to_value(&implicit).unwrap();
+        assert!(shown.get("user_present").is_none() && shown["user"] == "");
+        // A v0.12 server's document for a directory user (as v0.12.0 shipped it) has no
+        // machine_source: the service answers, no machine is allowed, and it is no
+        // local user's and no person's by its shape.
+        let v012 = read(include_str!("../../fixtures/sources/service-v0.12.json"));
+        assert!(v012.service().is_some() && !v012.machine_source_allowed());
+        assert!(v012.machine_source.is_empty() && !v012.is_persons());
     }
 
     /// A malformed slot keeps its position: with `[null, {machine B}]` the first slot

@@ -922,9 +922,9 @@ async fn a_settled_stream_rechecks_on_its_timer_and_reopens_when_the_service_sto
     fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
     let (check, calls) = scripted_check(
         vec![
-            ServiceCheck::Service,
+            ServiceCheck::Refused,
             ServiceCheck::Unknown,
-            ServiceCheck::Service,
+            ServiceCheck::Refused,
         ],
         ServiceCheck::NotService,
     );
@@ -1057,16 +1057,16 @@ fn timed_check(
 }
 
 /// The first re-check comes on the shorter clock (nothing has said yet); after a check
-/// that says no machine may answer the next waits the longer one, after one that says
-/// machines may, the shorter again. A bind the re-check then sees (`NotService`) opens
-/// the stream, which connects.
+/// that says no machine may answer (`refused`) the next waits the longer one, after one
+/// that says machines may, the shorter again. A bind the re-check then sees
+/// (`NotService`) opens the stream, which connects.
 #[tokio::test]
 async fn the_recheck_follows_what_the_last_check_said_and_a_bind_reopens_the_stream() {
     let fake = Fake::start().await;
     fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
     let (check, at) = timed_check(
         vec![
-            ServiceCheck::Service,
+            ServiceCheck::Refused,
             ServiceCheck::Allowed,
             ServiceCheck::Unknown,
         ],
@@ -1224,7 +1224,7 @@ async fn a_machine_bound_over_the_service_keeps_the_shorter_clock() {
     fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
     fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
     let (check, at) = timed_check(
-        vec![ServiceCheck::Service, ServiceCheck::MachineBound],
+        vec![ServiceCheck::Refused, ServiceCheck::MachineBound],
         ServiceCheck::NotService,
     );
     let r = run_checked(
@@ -1406,16 +1406,21 @@ async fn a_list_change_does_not_cut_a_retry_after_short() {
     r.stop().await;
 }
 
-/// Every document sets the clock: after `MachineBound` (allowed) a `NotService`
-/// (no machine_source) goes back to the longer clock.
+/// Every document read sets the clock: after `MachineBound` (allowed) the shorter one,
+/// after `Refused` the longer one, and after `Service` (a document that does not say,
+/// from an older server) the shorter one again.
 #[tokio::test]
 async fn every_document_sets_the_clock() {
     let fake = Fake::start().await;
-    for _ in 0..3 {
+    for _ in 0..2 {
         fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
     }
     let (check, at) = timed_check(
-        vec![ServiceCheck::MachineBound, ServiceCheck::NotService],
+        vec![
+            ServiceCheck::MachineBound,
+            ServiceCheck::Refused,
+            ServiceCheck::Service,
+        ],
         ServiceCheck::NotService,
     );
     let r = run_checked(
@@ -1429,13 +1434,56 @@ async fn every_document_sets_the_clock() {
     );
     fake.wait_streams(1).await;
     let at = at.lock().unwrap().clone();
-    assert_eq!(at.len(), 3, "{at:?}");
+    assert_eq!(at.len(), 4, "{at:?}");
     assert!(at[1] - at[0] < Duration::from_millis(600), "{at:?}");
     assert!(at[2] - at[1] >= Duration::from_millis(700), "{at:?}");
-    assert_eq!(
-        ServiceCheck::Unknown.machines_allowed(),
-        None,
+    assert!(at[3] - at[2] < Duration::from_millis(600), "{at:?}");
+    assert!(
+        !ServiceCheck::Unknown.read_something(),
         "an unknown answer changes nothing"
+    );
+    r.stop().await;
+}
+
+/// A server upgraded under a running app (plan 042 §3.7): the last document read was a
+/// v0.12 service document, with no `machine_source` (`Service`). It is checked again on
+/// the shorter clock, not the longer, so the upgraded server's first allowed document
+/// (one that does not know this machine: `Present`) is seen within it, and this
+/// machine presents itself with one attempt, refused and settled again.
+#[tokio::test]
+async fn a_server_upgraded_from_v012_is_noticed_on_the_shorter_clock() {
+    let fake = Fake::start().await;
+    for _ in 0..2 {
+        fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    }
+    let (check, at) = timed_check(
+        vec![
+            ServiceCheck::Service,
+            ServiceCheck::Service,
+            ServiceCheck::Present,
+        ],
+        ServiceCheck::NotService,
+    );
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            service_recheck: Duration::from_millis(5_000),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait_streams(1).await;
+    let at = at.lock().unwrap().clone();
+    assert_eq!(at.len(), 4, "{at:?}");
+    for pair in at.windows(2) {
+        assert!(pair[1] - pair[0] < Duration::from_millis(2_000), "{at:?}");
+    }
+    let opened = fake.streams();
+    assert_eq!(
+        opened.len(),
+        3,
+        "the refused one, the presentation, then the bound one: {opened:?}"
     );
     r.stop().await;
 }

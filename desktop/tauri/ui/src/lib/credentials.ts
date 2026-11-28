@@ -360,6 +360,8 @@ export function refusalText(code: string, server: string, what: "use" | "unbind"
       return `${server} could not be reached to introduce this machine, so it cannot answer there yet. Check the server, then try again.`;
     case "source_unreadable":
       return `${server}'s credential source could not be read, so nothing was changed. Try again.`;
+    case "pause_not_undone":
+      return `The account service answers for you on ${server}, so this machine did not need to stop there, but that could not be recorded: it stays stopped there until Answer from here.`;
     case "service_source_moved":
       return `Another machine took over as your credential source on ${server}; nothing was cleared.`;
     case "forbidden":

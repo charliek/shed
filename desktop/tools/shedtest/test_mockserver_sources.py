@@ -42,6 +42,7 @@ from __future__ import annotations
 import http.client
 import json
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -363,6 +364,23 @@ def test_an_unbind_forgets_the_source_and_the_next_machine_is_bound(armed):
     assert mock.source_bound() == LAPTOP
     c.close()
     assert len(mock.source_unbind_requests()) == 3
+
+
+def test_a_server_with_no_user_list_names_its_implicit_user(armed):
+    """`serve_implicit_user`: the documents and the unbind name the user `""`, as a
+    shed-server with no user list does (the shared fixture `local-implicit.json`, which
+    shed-server's own handler is held to, has the same keys and that user)."""
+    mock = armed
+    mock.serve_implicit_user()
+    doc = _get(mock, "/api/sources")
+    fixture = json.loads((Path(__file__).resolve().parents[3] / "crates" / "fixtures" / "sources"
+                          / "local-implicit.json").read_text())
+    assert doc["user"] == fixture["user"] == ""
+    assert set(doc) == set(fixture) and "machine_source" not in doc
+    assert doc["binding"]["delivery"] == [{"kind": "machine", "id": DESK}]
+    status, body = _unbind(mock, {"machine_id": DESK})
+    assert status == 200 and body["user"] == "" and body["unbound"] is True, body
+    assert _get(mock, "/api/sources") == {"user": "", "binding": None, "machines": []}
 
 
 def test_an_unarmed_server_has_no_unbind_route():

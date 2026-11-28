@@ -188,6 +188,74 @@ func TestDirectoryServerDropsPersonsOfAnotherServiceOrOnRemote(t *testing.T) {
 	}
 }
 
+// TestRemoteStartPurgesPersonsBeforeTheList: a start of a remote-backend
+// server drops every person's entry and records the account service before
+// it waits for its backend's first list (purgeDirectorySourceEntries), so a
+// degraded start leaves no person's binding on disk for a later start on
+// Firecracker or VZ to find again. The local admin's binding waits for the
+// start-up rule, and a second pass changes nothing.
+func TestRemoteStartPurgesPersonsBeforeTheList(t *testing.T) {
+	oneDir, _, _ := directoryConfigs(t)
+	fb, state := personsStore(t, oneDir)
+	fb = restart(t, fb)
+	if err := normalizeSourceBindings(onRemote(oneDir), fb, fb.Path()); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	if err := purgeDirectorySourceEntries(fb, onRemote(withIssuer(oneDir, "https://other.example.test"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := purgeDirectorySourceEntries(fb, onRemote(withIssuer(oneDir, "https://other.example.test"))); err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(os.Stderr)
+	if want := "Credential source: removed the records of 2 user(s) of another account service"; strings.Count(logs.String(), want) != 1 {
+		t.Errorf("want one %q:\n%s", want, logs.String())
+	}
+	// What is on disk, read again: the remote server never received its
+	// list, and the operator moves it back to the first account service on
+	// Firecracker or VZ.
+	fb = restart(t, fb)
+	for _, u := range []string{"ada", "bea"} {
+		if _, ok := fb.Origin(u); ok {
+			t.Errorf("%s's entry is on disk", u)
+		}
+	}
+	if boundTo(fb, "ops") != smachine(4).ID {
+		t.Errorf("ops's binding was not kept: %q", boundTo(fb, "ops"))
+	}
+	if got := fb.DirectoryIssuer(); got != "https://other.example.test" {
+		t.Errorf("DirectoryIssuer = %q", got)
+	}
+	fb, _ = startWith(t, oneDir, state, fb)
+	if boundTo(fb, "ada") != "" || len(fb.Machines("ada")) != 0 {
+		t.Errorf("ada: bound to %q, %d machines", boundTo(fb, "ada"), len(fb.Machines("ada")))
+	}
+
+	// The same backend and account service: the remote backend alone drops
+	// each person, logged as the start-up rule logs it.
+	fb, _ = personsStore(t, oneDir)
+	logs.Reset()
+	log.SetOutput(&logs)
+	if err := purgeDirectorySourceEntries(fb, onRemote(oneDir)); err != nil {
+		t.Fatal(err)
+	}
+	log.SetOutput(os.Stderr)
+	for _, u := range []string{"ada", "bea"} {
+		if _, ok := fb.Origin(u); ok {
+			t.Errorf("%s's entry survived", u)
+		}
+		if line := `Credential source: removed the binding of "` + u + `": the account service answers for this user on this server, and no machine does`; !strings.Contains(logs.String(), line) {
+			t.Errorf("not logged: %s\n%s", line, logs.String())
+		}
+	}
+	if fb.DirectoryIssuer() != directoryIssuer(oneDir) {
+		t.Errorf("DirectoryIssuer = %q", fb.DirectoryIssuer())
+	}
+}
+
 // TestRemovedLocalUserIsPruned: a configured local user removed from
 // auth.users is pruned at the next start, on a directory server (where the
 // name now belongs to the account service) and on one without, each

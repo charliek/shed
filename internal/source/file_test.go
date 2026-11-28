@@ -600,6 +600,9 @@ func TestOpenRefusesBadFilesAndNeverRewritesThem(t *testing.T) {
 			}
 			s["machines"] = ms
 		}, want: ErrCorrupt, about: "at most"},
+		// A case-variant member after the canonical one: Go's decoder matches
+		// it to the same field, so a null there empties the pointer.
+		{name: "a case-variant null directory_issuer", raw: strings.TrimSuffix(mustJSON(validStore()), "}") + `,"Directory_Issuer":null}`, want: ErrCorrupt, about: "directory_issuer"},
 		{name: "invalid UTF-8 in a name", raw: strings.Replace(mustJSON(validStore()), `"name":"two"`, "\"name\":\"t\xffo\"", 1), want: ErrCorrupt, about: "UTF-8"},
 	}
 	for _, c := range cases {

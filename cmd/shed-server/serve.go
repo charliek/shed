@@ -448,6 +448,13 @@ func runServe(cmd *cobra.Command, args []string) error {
 	log.Printf("Resuming message channels for already-running sheds in the background")
 	go resumeChannels(resumeCtx)
 	if waitBackendReady != nil {
+		// No person's credential source records survive on this backend:
+		// they go now, not once the list below arrives, so a degraded start
+		// leaves none on disk.
+		if err := purgeDirectorySourceEntries(sourceBindings, cfg); err != nil {
+			releaseResumes()
+			return err
+		}
 		// The backend's first complete list of its machines rebuilds the
 		// records the start-up steps below act on. The listeners wait for it
 		// a bounded time; past that the server starts degraded (reads from
@@ -1228,18 +1235,60 @@ func applySourceUpgrade(b source.Bindings, plan backend.UpgradePlan, cfg *config
 	for _, u := range keep {
 		kept[u] = true
 	}
-	directory := cfg.DirectoryConfigured()
-	issuer := directoryIssuer(cfg)
-	sameService := directory && b.DirectoryIssuer() == issuer
+	keepPerson, sameService := directoryEntryRule(b, cfg)
 	dropped, err := b.Retain(func(user, origin string) bool {
 		if origin == delivery.OriginDirectory {
-			return sameService && cfg.UserOrigin(user) == delivery.OriginDirectory && cfg.SourcePolicy(user) != delivery.PolicyService
+			return keepPerson(user)
 		}
 		return kept[user]
-	}, issuer)
+	}, directoryIssuer(cfg))
 	if err != nil {
 		return fmt.Errorf("credential source bindings: dropping the records of users no longer configured: %w", err)
 	}
+	logDroppedSourceEntries(dropped, cfg, sameService)
+	return nil
+}
+
+// purgeDirectorySourceEntries is the part of applySourceUpgrade's rule for
+// entries of origin directory, run on its own at a start of a remote-backend
+// server before it waits for its backend's first list of its machines: such
+// a server keeps no person's entry (their policy is delivery.PolicyService),
+// so they go, and the account service the server is enrolled with is
+// recorded, before a degraded start can keep them on disk. A server moved
+// back to Firecracker or VZ while it was degraded then finds none to bind
+// again. Entries of origin local wait for applySourceUpgrade, which follows
+// the one-time user list step that needs the list. A store that cannot be
+// written fails the start.
+func purgeDirectorySourceEntries(b source.Bindings, cfg *config.ServerConfig) error {
+	if b == nil {
+		return nil
+	}
+	keepPerson, sameService := directoryEntryRule(b, cfg)
+	dropped, err := b.Retain(func(user, origin string) bool {
+		return origin != delivery.OriginDirectory || keepPerson(user)
+	}, directoryIssuer(cfg))
+	if err != nil {
+		return fmt.Errorf("credential source bindings: dropping the records of the account service's users: %w", err)
+	}
+	logDroppedSourceEntries(dropped, cfg, sameService)
+	return nil
+}
+
+// directoryEntryRule is the start-up rule for an entry of origin directory
+// (plan 042, section 3.2): kept while the server has a directory, enrolled
+// with the account service the store records (sameService), the name is
+// still a directory user's, and their policy is not delivery.PolicyService.
+func directoryEntryRule(b source.Bindings, cfg *config.ServerConfig) (keep func(user string) bool, sameService bool) {
+	sameService = cfg.DirectoryConfigured() && b.DirectoryIssuer() == directoryIssuer(cfg)
+	return func(user string) bool {
+		return sameService && cfg.UserOrigin(user) == delivery.OriginDirectory && cfg.SourcePolicy(user) != delivery.PolicyService
+	}, sameService
+}
+
+// logDroppedSourceEntries logs each entry a start-up Retain dropped, with
+// one line counting the people of another account service.
+func logDroppedSourceEntries(dropped []source.Entry, cfg *config.ServerConfig, sameService bool) {
+	directory := cfg.DirectoryConfigured()
 	otherService := 0
 	for _, e := range dropped {
 		switch {
@@ -1258,7 +1307,6 @@ func applySourceUpgrade(b source.Bindings, plan backend.UpgradePlan, cfg *config
 	if otherService > 0 {
 		log.Printf("Credential source: removed the records of %d user(s) of another account service", otherService)
 	}
-	return nil
 }
 
 // stampUserOrigins is the start-up step that records where the user of each
