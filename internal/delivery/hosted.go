@@ -151,7 +151,7 @@ func (s *Service) Close() {
 // hostedSource is the account service.
 type hostedSource struct{ s *Service }
 
-// Applicable is true for every directory user. Whether the service is
+// Applicable is true for every directory user it is chosen for. Whether the service is
 // delivering to this server is Deliver's to say (its memory of a refusal
 // answers not applicable with no request), under the enrolment it reads.
 func (h hostedSource) Applicable(Params) bool { return true }

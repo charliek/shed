@@ -8,15 +8,41 @@ import (
 	"time"
 )
 
-// Who is asked (plan 040, section 3.2). The Service chooses one Source per
-// request by where the shed's user comes from, read from the server's static
-// configuration alone (SetOrigin): no lookup snapshot, no trust state, no
-// caller. So the choice is the same for an HTTP caller, a delayed cloud job
-// and a resumed one, and does not change when a directory's trust time ends.
+// Who is asked (plan 040, section 3.2; plan 042, section 3.4). The Service
+// chooses one Source per request by the source policy of the shed's user,
+// read from the server's static configuration alone (SetSourcePolicy), and,
+// for policy PolicyServiceOrMachine, whether the user has a bound machine at
+// that moment: no lookup snapshot, no trust state, no caller. So the choice
+// is the same for an HTTP caller, a delayed cloud job and a resumed one, and
+// does not change when a directory's trust time ends.
 //
 //	not a directory server               anyone          the pinned machine
 //	a directory server                   a local admin   the pinned machine
-//	a directory server                   anyone else     the account service, and nothing else
+//	a directory server, remote backend   anyone else     the account service, and nothing else
+//	a directory server, other backends   anyone else     the machine they bound, else the account service
+//
+// The choice is made once per request, where Request calls source. There is
+// no fallback and no switch in flight: a binding cleared after the choice
+// leaves the request not_applicable (the machine source's own read finds
+// none), a bound machine that is not connected is source_offline, and a
+// binding made during a hosted call does not affect that call.
+
+// The source policies of a user name (plan 042, section 3.1), as
+// SetSourcePolicy's function answers them (config.ServerConfig.SourcePolicy).
+const (
+	// PolicyMachine is a local user: their pinned machine answers, and the
+	// first machine of theirs to connect is bound.
+	PolicyMachine = "machine"
+	// PolicyServiceOrMachine is a directory user on a server whose machines
+	// are its own (Firecracker, VZ): the account service answers unless the
+	// user has bound a machine (POST /api/sources/use), which then answers
+	// instead. No machine is bound by connecting.
+	PolicyServiceOrMachine = "service_or_machine"
+	// PolicyService is a directory user on a server whose machines come from
+	// the account service (the remote backend): the account service answers,
+	// and nothing else.
+	PolicyService = "service"
+)
 
 // The origins of a user name, as SetOrigin's function answers them and as a
 // shed's metadata records the origin of its user at create (user_origin).
@@ -25,7 +51,8 @@ const (
 	// directory server's local-admin set: their pinned machine answers.
 	OriginLocal = "local"
 	// OriginDirectory is every other name on a directory server: the
-	// account service answers, and nothing else.
+	// account service answers, unless the policy lets the user bind a
+	// machine and they have (PolicyServiceOrMachine).
 	OriginDirectory = "directory"
 	// OriginUnknown is the recorded origin of a shed recovered with no
 	// evidence of where its user came from (a cloud VM adopted, or a lost
@@ -118,12 +145,48 @@ func (s *Service) CheckOrigin(user, recorded string) error {
 	return ErrShedOriginChanged
 }
 
-// source is the Source that answers p's user.
-func (s *Service) source(p Params) Source {
-	if s.Origin(p.User) == OriginDirectory {
-		return hostedSource{s: s}
+// SetSourcePolicy sets how the Service tells a user name's source policy:
+// PolicyMachine, PolicyServiceOrMachine or PolicyService, from the server's
+// static configuration (config.ServerConfig.SourcePolicy). Unset, the
+// policy follows the origin alone: PolicyService for a directory user,
+// PolicyMachine otherwise. Called once, before the Service is used.
+func (s *Service) SetSourcePolicy(policy func(user string) string) {
+	if s != nil {
+		s.policy = policy
 	}
-	return machineSource{s: s}
+}
+
+// Policy is user's source policy. An answer the policy function does not
+// know is PolicyService: no machine answers for a name the server cannot
+// place.
+func (s *Service) Policy(user string) string {
+	if s == nil || s.policy == nil {
+		if s.Origin(user) == OriginDirectory {
+			return PolicyService
+		}
+		return PolicyMachine
+	}
+	switch p := s.policy(user); p {
+	case PolicyMachine, PolicyServiceOrMachine:
+		return p
+	}
+	return PolicyService
+}
+
+// source is the Source that answers p's user: the machine source for
+// policy PolicyMachine, the hosted source for PolicyService, and for
+// PolicyServiceOrMachine the machine source when the user has a bound
+// machine at this moment, else the hosted source.
+func (s *Service) source(p Params) Source {
+	switch s.Policy(p.User) {
+	case PolicyMachine:
+		return machineSource{s: s}
+	case PolicyServiceOrMachine:
+		if _, bound := s.pin.DeliveryBound(p.User); bound {
+			return machineSource{s: s}
+		}
+	}
+	return hostedSource{s: s}
 }
 
 // machineSource is the user's pinned machine, over the pin: today's

@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/source"
 )
 
@@ -44,13 +47,6 @@ func canonical(t *testing.T, b []byte) string {
 	return string(out)
 }
 
-// serviceRef is the delivery slot of a directory user's sources document.
-type serviceRef struct {
-	Kind  string `json:"kind"`
-	URL   string `json:"url"`
-	State string `json:"state,omitempty"`
-}
-
 // TestSourceIsServiceShape: the 409 body the source routes answer for a
 // directory user is the API's error shape with ErrSourceIsService and its
 // fixed message, exactly as the fixture holds it.
@@ -62,27 +58,53 @@ func TestSourceIsServiceShape(t *testing.T) {
 	}
 }
 
-// TestServiceSourceDocumentShape: a directory user's sources document is
-// the existing document with no machine, no signing slot and one delivery
-// entry {"kind": "service", "url": ...}, with "state": "not_delivering"
-// while the service is not delivering to this server.
+// TestServiceSourceDocumentShape: a directory user's sources document, as
+// the handler's own builders make it (plan 042, section 3.5): where only
+// the account service answers, no machine, no signing slot, one delivery
+// entry {"kind": "service", "url": ...} ("state": "not_delivering" while the
+// service is not delivering to this server) and "machine_source":
+// "refused"; where machines are allowed and none is bound, the same with
+// the remembered machines and "allowed"; and a bound person's machine
+// document with "allowed" and the service as its "fallback".
 func TestServiceSourceDocumentShape(t *testing.T) {
-	for name, state := range map[string]string{"service.json": "", "service-not-delivering.json": source.StateNotDelivering} {
+	newServer := func(notDelivering bool) *Server {
+		s := &Server{cfg: &config.ServerConfig{Auth: &config.AuthConfig{Directory: &config.DirectoryConfig{URL: "https://accounts.example.test/"}}}}
+		svc := delivery.NewService(plugin.NewRegistry(), time.Second)
+		svc.SetHosted(fakeHosted{notDelivering: notDelivering})
+		s.SetDelivery(svc)
+		return s
+	}
+	laptop := source.Machine{ID: "9a60b03902c5bf02d5b6da8f8cc14657", Name: "laptop", KeyFingerprint: "SHA256:laptopkey",
+		FirstSeen: time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)}
+	binding := source.Binding{User: "ada", Delivery: []source.Ref{{Kind: source.KindMachine, ID: laptop.ID}},
+		Signing: []source.Ref{{Kind: source.KindMachine, ID: laptop.ID}}, BoundAt: time.Date(2026, 11, 28, 9, 5, 0, 0, time.UTC),
+		BoundBy: `user ada with key "laptop" (SHA256:laptopkey)`, Generation: 4}
+	unbound := sourcesResponse(plugin.SourcesView{User: "ada", Machines: []source.Machine{laptop}, Connected: map[string][]string{}})
+	bound := sourcesResponse(plugin.SourcesView{User: "ada", Binding: &binding, Machines: []source.Machine{laptop},
+		Connected: map[string][]string{laptop.ID: {}}, Delivery: true})
+	fallback := newServer(false).serviceRef()
+	bound.MachineSource, bound.Fallback = config.MachineSourceAllowed, &fallback
+	for name, doc := range map[string]any{
+		"service.json":                 newServer(false).serviceSources("ada", nil, config.MachineSourceRefused),
+		"service-not-delivering.json":  newServer(true).serviceSources("ada", nil, config.MachineSourceRefused),
+		"service-machine-allowed.json": newServer(false).serviceSources("ada", unbound.Machines, config.MachineSourceAllowed),
+		"machine-over-service.json":    bound,
+	} {
 		t.Run(name, func(t *testing.T) {
-			doc := map[string]any{
-				"user": "ada",
-				"binding": map[string]any{
-					"delivery": []serviceRef{{Kind: source.KindService, URL: "https://accounts.example.test", State: state}},
-					"signing":  []source.Ref{},
-				},
-				"machines": []any{},
-			}
 			b, err := json.Marshal(doc)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got, want := canonical(t, b), canonical(t, readShape(t, name)); got != want {
 				t.Fatalf("the document is\n%s\nthe fixture\n%s", got, want)
+			}
+			// Each fixture reads back as the client reads it.
+			var resp config.SourcesResponse
+			if err := json.Unmarshal(readShape(t, name), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if svc := resp.Service(); (svc != nil) != (name != "machine-over-service.json") {
+				t.Fatalf("Service() = %+v", svc)
 			}
 		})
 	}

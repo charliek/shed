@@ -264,7 +264,7 @@ func TestHostedDeliveryRedaction(t *testing.T) {
 		Directory: &config.DirectoryConfig{URL: hs.issuer},
 	}}
 	reg := plugin.NewRegistry()
-	reg.SetServiceUsers(func(u string) bool { return cfg.UserOrigin(u) == delivery.OriginDirectory })
+	reg.SetSourcePolicy(cfg.SourcePolicy)
 	svc := delivery.NewService(reg, 10*time.Second)
 	svc.SetOrigin(cfg.UserOrigin)
 	svc.SetHosted(hs.rt)

@@ -85,7 +85,7 @@ func (s *Server) sourceTarget(w http.ResponseWriter, own string, admin bool, nam
 	// whether or not the live list holds them now (it does not after the
 	// directory's trust time ends): judged before the lookup, so the answer
 	// does not depend on the directory's state.
-	if config.ValidUserName(named) && s.serviceUser(named) {
+	if config.ValidUserName(named) && s.directoryUser(named) {
 		return named, true
 	}
 	if !s.configuredUser(named) {
@@ -96,41 +96,80 @@ func (s *Server) sourceTarget(w http.ResponseWriter, own string, admin bool, nam
 	return named, true
 }
 
-// serviceUser reports whether the account service answers for user on this
-// server: a directory user (any name but a local admin's, on a directory
-// server), by the server's static configuration (plan 040, section 3.2).
-func (s *Server) serviceUser(user string) bool {
+// directoryUser reports whether user is a directory user (a person): any
+// name but a local admin's, on a directory server, by the server's static
+// configuration (plan 040, section 3.2).
+func (s *Server) directoryUser(user string) bool {
 	return s.cfg.UserOrigin(user) == delivery.OriginDirectory
 }
 
-// refuseServiceTarget is refuseServiceUser for the target of a delivery or
-// listener route: the user an admin names with ?user=, or the caller.
-func (s *Server) refuseServiceTarget(w http.ResponseWriter, r *http.Request, caller string) bool {
+// serviceOnly reports whether only the account service answers for user on
+// this server, and no machine may: a directory user on a remote-backend
+// server (policy delivery.PolicyService, plan 042, section 3.1).
+func (s *Server) serviceOnly(user string) bool {
+	return s.cfg.SourcePolicy(user) == delivery.PolicyService
+}
+
+// serviceAnswers reports whether the account service answers for user now:
+// serviceOnly, or a directory user with no bound machine
+// (plugin.Registry.ServiceAnswers, the one predicate every refusal of a
+// bound person's machine uses).
+func (s *Server) serviceAnswers(user string) bool {
+	switch s.cfg.SourcePolicy(user) {
+	case delivery.PolicyMachine:
+		return false
+	case delivery.PolicyServiceOrMachine:
+		return s.plugins == nil || s.plugins.ServiceAnswers(user)
+	}
+	return true
+}
+
+// refuseServiceTarget refuses a credentials-scope route (the delivery
+// stream and answer, the listener list, subscribe and respond) with 409
+// SOURCE_IS_SERVICE for the user an admin names with ?user= when only the
+// account service answers for them (serviceOnly: such a value has no other
+// effect, since these routes act for the caller), and then for the caller
+// when refuse reports so: serviceOnly for the two subscribe routes, whose
+// later refusal of an unbound person comes from admission once their
+// machine is remembered, and serviceAnswers for the others.
+func (s *Server) refuseServiceTarget(w http.ResponseWriter, r *http.Request, caller string, refuse func(user string) bool) bool {
 	if named := r.URL.Query()["user"]; len(named) > 0 {
 		for _, u := range named {
-			if s.refuseServiceUser(w, u) {
+			if s.serviceOnly(u) {
+				writeSourceIsService(w)
 				return true
 			}
 		}
 	}
-	return s.refuseServiceUser(w, caller)
+	if refuse(caller) {
+		writeSourceIsService(w)
+		return true
+	}
+	return false
 }
 
-// refuseServiceUser answers 409 SOURCE_IS_SERVICE, with its one fixed
-// message, and reports true when user is a directory user: no machine is
-// bound, moved to, streamed to or answered from for them, on any route.
-func (s *Server) refuseServiceUser(w http.ResponseWriter, user string) bool {
-	if !s.serviceUser(user) {
+// refuseServiceOnly answers 409 SOURCE_IS_SERVICE and reports true when only
+// the account service answers for user (serviceOnly): no machine is bound,
+// moved to or cleared for them.
+func (s *Server) refuseServiceOnly(w http.ResponseWriter, user string) bool {
+	if !s.serviceOnly(user) {
 		return false
 	}
-	writeError(w, http.StatusConflict, config.ErrSourceIsService, config.SourceIsServiceMessage)
+	writeSourceIsService(w)
 	return true
 }
 
-// serviceSourcesDocument is GET /api/sources for a directory user: no
-// machine, no signing slot, and one delivery entry naming the account
-// service, with "state": "not_delivering" while the service has refused this
-// server deliveries (the five-minute memory). Its shape is pinned by
+// writeSourceIsService answers 409 SOURCE_IS_SERVICE with its one fixed
+// message.
+func writeSourceIsService(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, config.ErrSourceIsService, config.SourceIsServiceMessage)
+}
+
+// serviceSourcesDocument is GET /api/sources for a directory user the
+// account service answers for: no signing slot, one delivery entry naming
+// the account service (serviceRef), the machines remembered for the user
+// (none where no machine may answer), and machine_source: "allowed" when one
+// of them may be bound, "refused" when not. Its shape is pinned by
 // crates/fixtures/sources/service*.json.
 type serviceSourcesDocument struct {
 	User    string `json:"user"`
@@ -138,10 +177,25 @@ type serviceSourcesDocument struct {
 		Delivery []config.SourceRef `json:"delivery"`
 		Signing  []config.SourceRef `json:"signing"`
 	} `json:"binding"`
-	Machines []config.SourceMachine `json:"machines"`
+	Machines      []config.SourceMachine `json:"machines"`
+	MachineSource string                 `json:"machine_source"`
 }
 
-func (s *Server) serviceSources(user string) serviceSourcesDocument {
+func (s *Server) serviceSources(user string, machines []config.SourceMachine, machineSource string) serviceSourcesDocument {
+	if machines == nil {
+		machines = []config.SourceMachine{}
+	}
+	doc := serviceSourcesDocument{User: user, Machines: machines, MachineSource: machineSource}
+	doc.Binding.Delivery = []config.SourceRef{s.serviceRef()}
+	doc.Binding.Signing = []config.SourceRef{}
+	return doc
+}
+
+// serviceRef is the account service as a sources document names it:
+// {"kind": "service", "url": <the directory's URL>}, with "state":
+// "not_delivering" while the service has refused this server deliveries
+// (the five-minute memory).
+func (s *Server) serviceRef() config.SourceRef {
 	ref := config.SourceRef{Kind: source.KindService}
 	if s.cfg.DirectoryConfigured() {
 		ref.URL = s.cfg.Auth.Directory.Issuer()
@@ -149,10 +203,7 @@ func (s *Server) serviceSources(user string) serviceSourcesDocument {
 	if s.delivery != nil && s.delivery.NotDelivering() {
 		ref.State = source.StateNotDelivering
 	}
-	doc := serviceSourcesDocument{User: user, Machines: []config.SourceMachine{}}
-	doc.Binding.Delivery = []config.SourceRef{ref}
-	doc.Binding.Signing = []config.SourceRef{}
-	return doc
+	return ref
 }
 
 // sourceBindings returns the bus's source bindings, answering 503 and
@@ -231,8 +282,14 @@ func sourceRefs(refs []source.Ref) []config.SourceRef {
 // answered nothing.
 //
 // For a directory user (the target, which for an admin's ?user= is the
-// user named) the answer is the account service's document
-// (serviceSourcesDocument), read from no binding.
+// user named) the answer depends on their policy (plan 042, section 3.5):
+// on a remote-backend server it is the account service's document with no
+// machine and "machine_source": "refused", read from no binding; elsewhere
+// the bindings are read, and it is the account service's document with the
+// remembered machines and "machine_source": "allowed" while no machine is
+// bound, or the machine document (as for a local user) with
+// "machine_source": "allowed" and "fallback" naming the account service,
+// which answers again after an unbind.
 //
 //	403 FORBIDDEN         a script key, a service client, or a user who is not
 //	                      an admin naming another user
@@ -258,10 +315,11 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.serviceUser(user) {
-		// The target's source is the account service: no machine's binding
-		// is read, or exists.
-		writeJSON(w, http.StatusOK, s.serviceSources(user))
+	policy := s.cfg.SourcePolicy(user)
+	if policy == delivery.PolicyService {
+		// Only the account service answers: no machine's binding is read,
+		// or exists.
+		writeJSON(w, http.StatusOK, s.serviceSources(user, nil, config.MachineSourceRefused))
 		return
 	}
 	if s.sourceBindings(w) == nil {
@@ -285,7 +343,17 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, sourcesResponse(v))
+	resp := sourcesResponse(v)
+	if policy == delivery.PolicyServiceOrMachine {
+		if v.Binding == nil {
+			// The account service answers; a remembered machine may be bound.
+			writeJSON(w, http.StatusOK, s.serviceSources(user, resp.Machines, config.MachineSourceAllowed))
+			return
+		}
+		fallback := s.serviceRef()
+		resp.MachineSource, resp.Fallback = config.MachineSourceAllowed, &fallback
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleUseSource is POST /api/sources/use (`shed source use`): make a
@@ -307,8 +375,12 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 //	403 FORBIDDEN                 as for GET /api/sources
 //	404 SOURCE_MACHINE_NOT_FOUND  no machine with that id has presented
 //	                              itself for the user
-//	409 SOURCE_IS_SERVICE         the target user is a directory user: the
-//	                              account service answers for them
+//	409 SOURCE_IS_SERVICE         the target user is a directory user on a
+//	                              remote-backend server: only the account
+//	                              service answers for them. (A directory
+//	                              user elsewhere is bound by this route: the
+//	                              machine then answers instead of the
+//	                              service.)
 //	500 INTERNAL_ERROR            the move was not confirmed: the store could
 //	                              not save it. The source in use is unchanged
 //	                              for now, but a save that failed late may
@@ -326,7 +398,7 @@ func (s *Server) handleUseSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, ok := s.sourceTarget(w, own, admin, req.User)
-	if !ok || s.refuseServiceUser(w, user) {
+	if !ok || s.refuseServiceOnly(w, user) {
 		return
 	}
 	if !source.ValidMachineID(req.MachineID) {
@@ -343,7 +415,7 @@ func (s *Server) handleUseSource(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, plugin.ErrSourceIsService):
-			writeError(w, http.StatusConflict, config.ErrSourceIsService, config.SourceIsServiceMessage)
+			writeSourceIsService(w)
 		case errors.Is(err, source.ErrUnknownMachine):
 			writeError(w, http.StatusNotFound, config.ErrSourceMachineNotFound,
 				fmt.Sprintf("no machine with id %s has presented itself for %s on this server; 'shed source ls' lists those that have",
@@ -382,12 +454,15 @@ func (s *Server) handleUseSource(w http.ResponseWriter, r *http.Request) {
 // their requests dropped. Idempotent: a user with no binding is answered 200
 // with "unbound": false. The first of the user's machines to connect next is
 // bound (first-connect), so a machine still running reconnects and becomes
-// the source again.
+// the source again. For a directory user (plan 042, section 3.3) only the
+// binding is cleared ("forgotten_machines": 0, the machines kept) and the
+// account service answers again; nothing binds by reconnecting.
 //
 //	400 INVALID_REQUEST   the body, a malformed machine_id, or an admin
 //	                      naming a user who is not configured
 //	403 FORBIDDEN         as for GET /api/sources
-//	409 SOURCE_IS_SERVICE the target user is a directory user
+//	409 SOURCE_IS_SERVICE the target user is a directory user on a
+//	                      remote-backend server
 //	409 SOURCE_MOVED      machine_id was given and the user's source is
 //	                      another machine: nothing changed
 //	500 INTERNAL_ERROR    the store could not save it: the source in use is
@@ -405,7 +480,7 @@ func (s *Server) handleUnbindSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, ok := s.sourceTarget(w, own, admin, req.User)
-	if !ok || s.refuseServiceUser(w, user) {
+	if !ok || s.refuseServiceOnly(w, user) {
 		return
 	}
 	if req.MachineID != "" && !source.ValidMachineID(req.MachineID) {
@@ -420,6 +495,8 @@ func (s *Server) handleUnbindSource(w http.ResponseWriter, r *http.Request) {
 	res, err := s.plugins.UnbindIf(r.Context(), user, req.MachineID, by)
 	if err != nil {
 		switch {
+		case errors.Is(err, plugin.ErrSourceIsService):
+			writeSourceIsService(w)
 		case errors.Is(err, plugin.ErrSourceMoved):
 			writeError(w, http.StatusConflict, config.ErrSourceMoved,
 				fmt.Sprintf("the credential source of %s is not machine %s any more: nothing was cleared; 'shed source ls' shows which machine it is", whoseSources(user, user != own), req.MachineID))

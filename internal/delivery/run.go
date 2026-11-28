@@ -90,9 +90,10 @@ type Run struct {
 	Now func() time.Time
 	// Ticket is the run's admission (Service.Admit), taken by the backend
 	// where it admitted the run; zero, it is taken when Execute starts. For
-	// a directory user's run (the account service answers), a stop or
-	// delete of the shed since then ends the run: it asks nothing, and no
-	// step writes a bundle after it.
+	// a directory user's run (whoever answers: the account service, or a
+	// machine the user bound; it is keyed on the origin, not the source), a
+	// stop or delete of the shed since then ends the run: it asks nothing,
+	// and no step writes a bundle after it.
 	Ticket Ticket
 
 	// saved is the record as last saved, for the run's audit event.

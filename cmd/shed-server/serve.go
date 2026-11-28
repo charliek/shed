@@ -242,13 +242,14 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// over the pin; the delivery routes hand answers to the same service the
 	// backends' create and provision ask.
 	deliveryService := delivery.NewService(pluginRegistry, cfg.DeliveryTimeout())
-	// Who is asked (plan 040, section 3.2), from the static configuration
-	// alone: on a directory server every name but a local admin's is the
-	// account service's, and no machine is ever bound for it on the bus.
+	// Who is asked (plan 040, section 3.2; plan 042, section 3.1), from the
+	// static configuration alone: on a directory server every name but a
+	// local admin's is the account service's, which answers alone on the
+	// remote backend and, on any other, until the person binds a machine
+	// (POST /api/sources/use); no machine is bound for them by connecting.
 	deliveryService.SetOrigin(cfg.UserOrigin)
-	pluginRegistry.SetServiceUsers(func(user string) bool {
-		return cfg.UserOrigin(user) == delivery.OriginDirectory
-	})
+	deliveryService.SetSourcePolicy(cfg.SourcePolicy)
+	pluginRegistry.SetSourcePolicy(cfg.SourcePolicy)
 
 	// On a directory server the directory runtime (its client and token
 	// caches) is built now, before the backend: a remote backend whose
@@ -401,6 +402,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}()
 	if created {
 		log.Printf("WARNING: %s", source.StartedEmptyWarning(bindingsPath))
+	}
+	// A file of version 1 (before each entry recorded its user's origin) is
+	// stamped and rewritten as version 2 before anything else uses it.
+	if err := normalizeSourceBindings(cfg, sourceBindings, bindingsPath); err != nil {
+		return err
 	}
 	log.Printf("Credential source bindings: %s", bindingsPath)
 	pluginRegistry.SetBindings(sourceBindings)
@@ -1090,7 +1096,7 @@ func stampUnassignedWith(cfg *config.ServerConfig, be backend.Backend, stateDir 
 	if err != nil {
 		return backend.UpgradeReport{}, upgrade, err
 	}
-	if err := applySourceUpgrade(bindings, plan, cfg.UserNames(), cfg.DirectoryConfigured()); err != nil {
+	if err := applySourceUpgrade(bindings, plan, cfg); err != nil {
 		return backend.UpgradeReport{}, upgrade, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), upgradePassTimeout)
@@ -1106,6 +1112,43 @@ func stampUnassignedWith(cfg *config.ServerConfig, be backend.Backend, stateDir 
 	rep := backend.StampUnassigned(ctx, be, passUsers, stamp, backend.UpgradeLog{Infof: log.Printf, Debugf: debugf})
 	upgrade.Finish(plan, rep, time.Now())
 	return rep, upgrade, nil
+}
+
+// directoryIssuer is the account service the server is enrolled with, as
+// the credential source bindings record it, "" with no directory.
+func directoryIssuer(cfg *config.ServerConfig) string {
+	if !cfg.DirectoryConfigured() {
+		return ""
+	}
+	return cfg.Auth.Directory.Issuer()
+}
+
+// normalizeSourceBindings is the first step on the credential source
+// bindings at start (plan 042, section 3.2), before the start-up rule
+// (applySourceUpgrade) and before any route is served: a file of version 1
+// has no origin on its entries, so each is stamped local when its name's
+// policy is delivery.PolicyMachine and dropped otherwise (a directory
+// user's binding in a version 1 file was made by first connect under an
+// older rule, and v0.12 dropped those at every start, so none should
+// exist), and the file is rewritten as version 2 once. A file of version 2
+// is left as it is. A store that cannot be written fails the start.
+func normalizeSourceBindings(cfg *config.ServerConfig, b source.Bindings, path string) error {
+	res, err := b.Normalize(func(user string) string {
+		if cfg.SourcePolicy(user) == delivery.PolicyMachine {
+			return delivery.OriginLocal
+		}
+		return ""
+	}, directoryIssuer(cfg))
+	if err != nil {
+		return fmt.Errorf("credential source bindings %s: rewriting the file as version %d: %w; the server does not start without its bindings", path, source.FileVersion, err)
+	}
+	for _, u := range res.Dropped {
+		log.Printf("Credential source: removed the binding of %q from the version 1 file: it was made when the first machine to connect was bound, which no longer binds a user of the account service", u)
+	}
+	if res.Upgraded {
+		log.Printf("Credential source bindings: %s rewritten as version %d (a shed-server older than this one cannot read it)", path, source.FileVersion)
+	}
+	return nil
 }
 
 // applySourceUpgrade is the start-up step for the credential source bindings
@@ -1128,22 +1171,30 @@ func stampUnassignedWith(cfg *config.ServerConfig, be backend.Backend, stateDir 
 //   - When the step could not begin (plan.Deferred: its pending marker
 //     could not be written) the implicit user's records are kept for the
 //     start that takes it.
-//   - At every start, the records of every user that is not configured are
-//     dropped (RetainUsers with the configured names, or with the implicit
-//     user alone when there is no user list), so a name configured again
-//     later starts clean. With no user list nothing is adopted, and only
-//     named users' records (unreachable without a user list) are dropped.
-//     On a directory server (directory true) the names are the local admins
-//     alone, and every other user is the account service's (plan 040,
-//     section 3.2): their bindings are removed, each logged, and none is
-//     ever made again (the bus refuses to admit a machine for them).
+//   - At every start, the store keeps (Retain, plan 042, section 3.2) an
+//     entry of origin local only when its name is configured (the
+//     configured names, or the implicit user alone when there is no user
+//     list), so a name configured again later starts clean; with no user
+//     list nothing is adopted, and only named users' records (unreachable
+//     without a user list) are dropped. It keeps an entry of origin
+//     directory (a person's binding and remembered machines) only while
+//     the server has a directory, enrolled with the account service the
+//     entry belongs to, the name is still a directory user's, and their
+//     policy is not delivery.PolicyService (a remote-backend server). So a
+//     name that moved between the local admins and the account service
+//     loses its entry, and a change of account service or to the remote
+//     backend drops every person's. A person who left the service's list
+//     keeps theirs: they cannot log in, and the directory contract never
+//     gives their name to another person. The store then records the
+//     account service the server is enrolled with, in the same write.
 //
 // A store that cannot be written fails the start; the marker still says what
 // the next start does.
-func applySourceUpgrade(b source.Bindings, plan backend.UpgradePlan, names []string, directory bool) error {
+func applySourceUpgrade(b source.Bindings, plan backend.UpgradePlan, cfg *config.ServerConfig) error {
 	if b == nil {
 		return nil
 	}
+	names := cfg.UserNames()
 	keep := names
 	switch {
 	case len(names) == 0:
@@ -1173,19 +1224,39 @@ func applySourceUpgrade(b source.Bindings, plan backend.UpgradePlan, names []str
 	case plan.Deferred:
 		keep = append(append([]string(nil), names...), source.ImplicitUser)
 	}
-	dropped, err := b.RetainUsers(keep)
+	kept := make(map[string]bool, len(keep))
+	for _, u := range keep {
+		kept[u] = true
+	}
+	directory := cfg.DirectoryConfigured()
+	issuer := directoryIssuer(cfg)
+	sameService := directory && b.DirectoryIssuer() == issuer
+	dropped, err := b.Retain(func(user, origin string) bool {
+		if origin == delivery.OriginDirectory {
+			return sameService && cfg.UserOrigin(user) == delivery.OriginDirectory && cfg.SourcePolicy(user) != delivery.PolicyService
+		}
+		return kept[user]
+	}, issuer)
 	if err != nil {
 		return fmt.Errorf("credential source bindings: dropping the records of users no longer configured: %w", err)
 	}
-	for _, u := range dropped {
+	otherService := 0
+	for _, e := range dropped {
 		switch {
-		case u == source.ImplicitUser:
+		case e.User == source.ImplicitUser:
 			log.Printf("Users: dropped the credential source records from before the user list")
-		case directory:
-			log.Printf("Credential source: removed the binding of %q: the account service answers for this user on this server, and no machine does", u)
+		case e.Origin == delivery.OriginDirectory && !sameService:
+			otherService++
+		case directory && cfg.UserOrigin(e.User) != e.Origin:
+			log.Printf("Credential source: removed the binding of %q: the name moved between this server's local admins and the account service", e.User)
+		case e.Origin == delivery.OriginDirectory:
+			log.Printf("Credential source: removed the binding of %q: the account service answers for this user on this server, and no machine does", e.User)
 		default:
-			log.Printf("Users: dropped the credential source records of %q, which is not a configured user", u)
+			log.Printf("Users: dropped the credential source records of %q, which is not a configured user", e.User)
 		}
+	}
+	if otherService > 0 {
+		log.Printf("Credential source: removed the records of %d user(s) of another account service", otherService)
 	}
 	return nil
 }

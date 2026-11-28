@@ -894,7 +894,24 @@ type SourcesResponse struct {
 	Binding *SourceBinding `json:"binding"`
 	// Machines are the machines remembered for the user, oldest first.
 	Machines []SourceMachine `json:"machines"`
+	// MachineSource is set for a directory user only: MachineSourceAllowed
+	// when a machine of theirs may answer instead of the account service
+	// (they bind it with POST /api/sources/use), MachineSourceRefused when
+	// only the account service answers. Absent (an older server, or a local
+	// user) is read as refused for a directory user's document.
+	MachineSource string `json:"machine_source,omitempty"`
+	// Fallback is set when a directory user's bound machine answers: the
+	// account service, which answers again after an unbind ({"kind":
+	// "service", "url": ...}, with "state": "not_delivering" under the same
+	// condition as a service entry in the delivery slot).
+	Fallback *SourceRef `json:"fallback,omitempty"`
 }
+
+// The values of SourcesResponse.MachineSource.
+const (
+	MachineSourceAllowed = "allowed"
+	MachineSourceRefused = "refused"
+)
 
 // SourceBinding is a user's credential source. Delivery (the machine the
 // user's requests are sent to) and Signing (the machine whose answers are

@@ -111,7 +111,7 @@ func (s *Server) handleListListeners(w http.ResponseWriter, r *http.Request) {
 		refuseBusCaller(w)
 		return
 	}
-	if s.refuseServiceTarget(w, r, user) {
+	if s.refuseServiceTarget(w, r, user, s.serviceAnswers) {
 		return
 	}
 	if s.plugins == nil {
@@ -135,7 +135,11 @@ func (s *Server) handleListListeners(w http.ResponseWriter, r *http.Request) {
 // one that is; the source machine already holding the namespace is 409
 // SOURCE_DUPLICATE_STREAM (nothing is replaced); a store failure is 500 and
 // registers nothing. Another user's subscription to the namespace is
-// independent.
+// independent. A directory user is 409 SOURCE_IS_SERVICE in one of two
+// places (plan 042, section 3.3): before everything above but the caller
+// check when only the account service answers for them (a remote-backend
+// server), and from admission, after the machine headers and once the
+// machine is remembered, when they have bound no machine.
 func (s *Server) handlePluginSubscribe(w http.ResponseWriter, r *http.Request) {
 	namespace := chi.URLParam(r, "namespace")
 
@@ -144,7 +148,7 @@ func (s *Server) handlePluginSubscribe(w http.ResponseWriter, r *http.Request) {
 		refuseBusCaller(w)
 		return
 	}
-	if s.refuseServiceTarget(w, r, user) {
+	if s.refuseServiceTarget(w, r, user, s.serviceOnly) {
 		return
 	}
 	if refuseScriptKey(w, r) {
@@ -186,7 +190,7 @@ func (s *Server) handlePluginSubscribe(w http.ResponseWriter, r *http.Request) {
 		case errors.As(err, &throttled):
 			writeAdmissionThrottled(w, throttled.RetryAfter)
 		case errors.Is(err, plugin.ErrSourceIsService):
-			writeError(w, http.StatusConflict, config.ErrSourceIsService, config.SourceIsServiceMessage)
+			writeSourceIsService(w)
 		case errors.Is(err, plugin.ErrDuplicateStream):
 			writeDuplicateStream(w, namespace)
 		case errors.Is(err, plugin.ErrBindingStore):
@@ -394,7 +398,7 @@ func (s *Server) handlePluginRespond(w http.ResponseWriter, r *http.Request) {
 		refuseBusCaller(w)
 		return
 	}
-	if s.refuseServiceTarget(w, r, user) {
+	if s.refuseServiceTarget(w, r, user, s.serviceAnswers) {
 		return
 	}
 	if refuseScriptKey(w, r) {

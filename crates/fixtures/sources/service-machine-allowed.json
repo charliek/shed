@@ -1,0 +1,23 @@
+{
+  "user": "ada",
+  "binding": {
+    "delivery": [
+      {
+        "kind": "service",
+        "url": "https://accounts.example.test"
+      }
+    ],
+    "signing": []
+  },
+  "machines": [
+    {
+      "id": "9a60b03902c5bf02d5b6da8f8cc14657",
+      "name": "laptop",
+      "key_fingerprint": "SHA256:laptopkey",
+      "first_seen": "2026-11-28T09:00:00Z",
+      "connected": false,
+      "namespaces": []
+    }
+  ],
+  "machine_source": "allowed"
+}

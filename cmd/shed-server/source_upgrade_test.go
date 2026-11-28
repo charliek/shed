@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/charliek/shed/internal/backend"
+	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/source"
 	"github.com/charliek/shed/internal/source/fake"
 )
@@ -41,7 +42,7 @@ func restart(t *testing.T, fb *source.FileBindings) *source.FileBindings {
 
 func admitT(t *testing.T, b source.Bindings, user string, m source.Machine) {
 	t.Helper()
-	if _, err := b.Admit(user, m); err != nil {
+	if _, err := b.Admit(user, delivery.OriginLocal, m); err != nil {
 		t.Fatal(err)
 	}
 }

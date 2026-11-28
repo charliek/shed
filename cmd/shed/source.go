@@ -28,13 +28,19 @@ var sourceCmd = &cobra.Command{
 	Short: "Show, move and clear the machine that answers your credential requests",
 	Long: `A shed server sends your sheds' credential requests (SSH agent, Docker and
 AWS helpers) to one of your machines only: your credential source on that
-server. The first of your machines to connect becomes it; the others are
-refused and keep retrying, naming the source.
+server. For a local user the first of your machines to connect becomes it;
+the others are refused and keep retrying, naming the source.
+
+On a server enrolled with an account service, the account service answers
+for its users instead. Where the server's machines are its own (Firecracker,
+VZ), such a user can make one of their machines answer in its place with
+'shed source use', and hand back to the account service with 'shed source
+unbind'; no machine becomes the source by connecting.
 
   shed source status           Which machine is the source, and is it connected
   shed source ls               Every machine that has presented itself for you
   shed source use <machine>    Make another of your machines the source
-  shed source unbind           Clear the source: the next machine to connect becomes it
+  shed source unbind           Clear the source (for a local user, the next machine to connect becomes it)
 
 Use -s/--server to pick the server. An admin can name another user with
 --user.`,
@@ -61,7 +67,11 @@ name that begins with '-'.
 
 The old machine stops answering at once. The new one starts answering when
 its desktop app next connects, within about 30 seconds
-(at once from the desktop app's "Use this machine").`,
+(at once from the desktop app's "Use this machine").
+
+For a user of the server's account service, where machines are allowed, the
+machine answers in place of the account service. It must have connected to
+the server once (open the desktop app signed in to it): it is then listed.`,
 	Example: `  shed source use laptop
   shed source use 9a60b039
   shed -s myserver source use -- "-odd name"`,
@@ -74,17 +84,20 @@ var sourceUnbindCmd = &cobra.Command{
 	Short: "Clear your credential source on this server",
 	Long: `Clear your credential source on this server, so that no machine is it.
 
-The server forgets the source and every machine it remembers for you, and
-closes your machines' credential streams. Until a machine is the source
-again, a create asks no machine for credentials and runs its install hook
-as it would with no source (a source that is offline holds the hook back
-until 'shed provision').
+For a local user, the server forgets the source and every machine it
+remembers for you, and closes your machines' credential streams. Until a
+machine is the source again, a create asks no machine for credentials and
+runs its install hook as it would with no source (a source that is offline
+holds the hook back until 'shed provision'). The first of your machines to
+connect afterwards becomes the source, as on a first start. A desktop app
+that is running reconnects within about 30 seconds, so its machine becomes
+the source again: quit the app on that machine first, or use 'shed source
+use' to pick another machine. Nothing changes when you have no source.
 
-The first of your machines to connect afterwards becomes the source, as on
-a first start. A desktop app that is running reconnects within about 30
-seconds, so its machine becomes the source again: quit the app on that
-machine first, or use 'shed source use' to pick another machine. Nothing
-changes when you have no source.`,
+For a user of the server's account service, the server closes the machine's
+credential streams and keeps listing your machines, and the account service
+answers again: the next create and 'shed provision' ask it. No machine
+becomes the source by connecting; 'shed source use' chooses one again.`,
 	Example: `  shed source unbind
   shed -s myserver source unbind --user bob`,
 	Args: cobra.NoArgs,
@@ -168,6 +181,15 @@ func sourceIsServiceError(server string, svc *config.SourceRef, what string) err
 	return fmt.Errorf("on %s, %s (%s): %s; nothing changed", server, config.SourceIsServiceMessage, termSafe(svc.URL), what)
 }
 
+// sourceWhose names whose machines a command shows, after "of": "yours",
+// or "user bob's".
+func sourceWhose() string {
+	if sourceUserFlag == "" {
+		return "yours"
+	}
+	return "user " + sourceUserFlag + "'s"
+}
+
 // sourceWho names whose sources a command shows, in a sentence.
 func sourceWho() string {
 	if sourceUserFlag == "" {
@@ -189,10 +211,11 @@ func runSourceLs(cmd *cobra.Command, args []string) error {
 		return writeTermJSON(cmd.OutOrStdout(), resp)
 	}
 	if svc := resp.Service(); svc != nil {
-		renderServiceStatus(cmd.OutOrStdout(), server, svc)
+		renderServiceStatus(cmd.OutOrStdout(), server, *resp, svc)
 		return nil
 	}
 	renderSources(cmd.OutOrStdout(), server, *resp)
+	renderFallback(cmd.OutOrStdout(), resp.Fallback)
 	return nil
 }
 
@@ -202,6 +225,14 @@ func renderSources(w io.Writer, server string, resp config.SourcesResponse) {
 		fmt.Fprintf(w, "No machine has presented itself for %s on %s yet: the first one to connect becomes the credential source.\n", sourceWho(), server)
 		return
 	}
+	renderMachineTable(w, resp)
+	if resp.Binding.MachineID() == "" {
+		fmt.Fprintf(w, "\nNo machine is the credential source for %s yet: the next one to connect becomes it.\n", sourceWho())
+	}
+}
+
+// renderMachineTable prints one row per machine, the bound one marked.
+func renderMachineTable(w io.Writer, resp config.SourcesResponse) {
 	bound := resp.Binding.MachineID()
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "MACHINE\tID\tKEY\tBOUND\tCONNECTED\tFIRST SEEN")
@@ -214,9 +245,26 @@ func renderSources(w io.Writer, server string, resp config.SourcesResponse) {
 			termSafe(m.Name), shortSourceID(m.ID), termSafe(key), yesNo(m.ID == bound), yesNo(m.Connected), formatTimeAgo(m.FirstSeen))
 	}
 	tw.Flush()
-	if bound == "" {
-		fmt.Fprintf(w, "\nNo machine is the credential source for %s yet: the next one to connect becomes it.\n", sourceWho())
+}
+
+// machinesAllowed reports whether a document naming the account service
+// lets one of the user's machines answer instead (machine_source
+// "allowed"; an older server, which sends none, does not).
+func machinesAllowed(resp config.SourcesResponse) bool {
+	return resp.MachineSource == config.MachineSourceAllowed
+}
+
+// renderFallback says, under a bound machine's status, that the account
+// service answers again after an unbind, when the document names it.
+func renderFallback(w io.Writer, fallback *config.SourceRef) {
+	if fallback == nil {
+		return
 	}
+	fmt.Fprintf(w, "Unbind it and the account service (%s) answers again.", termSafe(fallback.URL))
+	if fallback.State == source.StateNotDelivering {
+		fmt.Fprint(w, " It is not delivering to this server now.")
+	}
+	fmt.Fprintln(w)
 }
 
 func runSourceUse(cmd *cobra.Command, args []string) error {
@@ -228,7 +276,7 @@ func runSourceUse(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return sourceError("list credential sources", server, err)
 	}
-	if svc := before.Service(); svc != nil {
+	if svc := before.Service(); svc != nil && !machinesAllowed(*before) {
 		return sourceIsServiceError(server, svc, "nothing to move")
 	}
 	m, err := resolveSourceMachine(before.Machines, args[0])
@@ -266,13 +314,15 @@ func runSourceUnbind(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	// The document first: a user the account service answers for has no
-	// binding to clear. A server too old to answer it is asked to unbind as
-	// before, and refuses or answers for itself.
+	// The document first: a user only the account service answers for has
+	// no binding to clear. A server too old to answer it is asked to unbind
+	// as before, and refuses or answers for itself.
+	var fallback bool
 	if before, err := client.ListSources(sourceUserFlag); err == nil {
-		if svc := before.Service(); svc != nil {
+		if svc := before.Service(); svc != nil && !machinesAllowed(*before) {
 			return sourceIsServiceError(server, svc, "nothing to clear")
 		}
+		fallback = before.Fallback != nil || before.Service() != nil
 	}
 	resp, err := client.UnbindSource(sourceUserFlag)
 	if err != nil {
@@ -284,13 +334,19 @@ func runSourceUnbind(cmd *cobra.Command, args []string) error {
 	if jsonFlag {
 		return writeTermJSON(cmd.OutOrStdout(), resp)
 	}
-	renderSourceUnbind(cmd.OutOrStdout(), server, *resp)
+	renderSourceUnbind(cmd.OutOrStdout(), server, *resp, fallback)
 	return nil
 }
 
-// renderSourceUnbind says what an unbind did, and what happens next.
-func renderSourceUnbind(w io.Writer, server string, resp config.SourceUnbindResponse) {
+// renderSourceUnbind says what an unbind did, and what happens next. fallback
+// is set when the document before it said the account service answers after
+// an unbind (or answered already).
+func renderSourceUnbind(w io.Writer, server string, resp config.SourceUnbindResponse, fallback bool) {
 	if !resp.Unbound {
+		if fallback {
+			fmt.Fprintf(w, "No machine answers for %s on %s: the account service does; nothing changed.\n", sourceWho(), server)
+			return
+		}
 		fmt.Fprintf(w, "No credential source for %s on %s: nothing changed.\n", sourceWho(), server)
 		return
 	}
@@ -304,6 +360,10 @@ func renderSourceUnbind(w io.Writer, server string, resp config.SourceUnbindResp
 		fmt.Fprintln(w, "Forgot 1 machine; it is listed again when it next connects.")
 	case n > 1:
 		fmt.Fprintf(w, "Forgot %d machines; each is listed again when it next connects.\n", n)
+	}
+	if fallback {
+		fmt.Fprintf(w, "Machine %s no longer answers: the account service answers for %s on %s again.\n", sourceMachineLabel(prev), sourceWho(), server)
+		return
 	}
 	whose := "your"
 	if sourceUserFlag != "" {
@@ -411,8 +471,15 @@ type sourceStatus struct {
 	// account service answers for.
 	Source *sourceStatusMachine `json:"source"`
 	// Service is set when the account service answers for the user on this
-	// server (no machine does).
+	// server now (no machine does).
 	Service *sourceStatusService `json:"service,omitempty"`
+	// MachineSource is the server's word on whether a machine of the user's
+	// may answer instead of the account service ("allowed" or "refused"),
+	// for a user of the account service; absent for a local user.
+	MachineSource string `json:"machine_source,omitempty"`
+	// Fallback is the account service when a machine of the user's answers
+	// in its place: it answers again after an unbind.
+	Fallback *sourceStatusService `json:"fallback,omitempty"`
 }
 
 // sourceStatusService is the account service as `shed source status
@@ -424,8 +491,27 @@ type sourceStatusService struct {
 }
 
 // renderServiceStatus says that the account service answers for the user on
-// server, and whether it is delivering to it.
-func renderServiceStatus(w io.Writer, server string, svc *config.SourceRef) {
+// server, and whether it is delivering to it; where a machine of the user's
+// may answer instead, how to choose one, and the machines to choose from.
+func renderServiceStatus(w io.Writer, server string, resp config.SourcesResponse, svc *config.SourceRef) {
+	if machinesAllowed(resp) {
+		use := "shed source use"
+		if sourceUserFlag != "" {
+			use += " --user " + sourceUserFlag
+		}
+		fmt.Fprintf(w, "Credential source for %s on %s: the account service (%s). A machine of %s can answer here instead: %s <machine>.\n",
+			sourceWho(), server, termSafe(svc.URL), sourceWhose(), use)
+		if svc.State == source.StateNotDelivering {
+			fmt.Fprintln(w, "The account service is not delivering credentials to this server: deliveries are not applicable (asked again after five minutes, or after 'shed users refresh').")
+		}
+		if len(resp.Machines) == 0 {
+			fmt.Fprintf(w, "No machine of %s has connected to this server yet: open the desktop app signed in to it.\n", sourceWhose())
+			return
+		}
+		fmt.Fprintln(w)
+		renderMachineTable(w, resp)
+		return
+	}
 	fmt.Fprintf(w, "Credential source for %s on %s: the account service (%s); no machine answers here.\n", sourceWho(), server, termSafe(svc.URL))
 	if svc.State == source.StateNotDelivering {
 		fmt.Fprintln(w, "The account service is not delivering credentials to this server: deliveries are not applicable (asked again after five minutes, or after 'shed users refresh').")
@@ -451,14 +537,17 @@ func runSourceStatus(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return sourceError("read the credential source", server, err)
 	}
-	st := sourceStatus{Server: server, User: resp.User}
+	st := sourceStatus{Server: server, User: resp.User, MachineSource: resp.MachineSource}
 	if svc := resp.Service(); svc != nil {
 		st.Service = &sourceStatusService{URL: svc.URL, Delivering: svc.State != source.StateNotDelivering}
 		if jsonFlag {
 			return writeTermJSON(cmd.OutOrStdout(), st)
 		}
-		renderServiceStatus(cmd.OutOrStdout(), server, svc)
+		renderServiceStatus(cmd.OutOrStdout(), server, *resp, svc)
 		return nil
+	}
+	if fb := resp.Fallback; fb != nil {
+		st.Fallback = &sourceStatusService{URL: fb.URL, Delivering: fb.State != source.StateNotDelivering}
 	}
 	if id := resp.Binding.MachineID(); id != "" {
 		m, ok := findSourceMachine(resp.Machines, id)
@@ -511,6 +600,7 @@ func renderSourceStatus(w io.Writer, server string, resp config.SourcesResponse)
 		by = "the first machine to connect"
 	}
 	fmt.Fprintf(w, "Bound %s by %s.\n", formatTimeAgo(resp.Binding.BoundAt), termSafe(by))
+	renderFallback(w, resp.Fallback)
 }
 
 // termSafe escapes what must not reach a terminal raw: control characters,

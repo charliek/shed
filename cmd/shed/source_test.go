@@ -836,11 +836,12 @@ func TestReportErrorLeavesOtherCommandsAlone(t *testing.T) {
 	}
 }
 
-// TestSourceForAServiceUser: for a user the account service answers for, the
-// server's document names the service and no machine. `shed source ls` and
-// `status` say so (and, for a server not delivering, that too); `use` and
-// `unbind` read the document first and change nothing, sending no move and
-// no unbind.
+// TestSourceForAServiceUser: for a user only the account service answers
+// for (a remote-backend server: "machine_source": "refused"), the server's
+// document names the service and no machine. `shed source ls` and `status`
+// say so (and, for a server not delivering, that too); `use` and `unbind`
+// read the document first and change nothing, sending no move and no
+// unbind.
 func TestSourceForAServiceUser(t *testing.T) {
 	f := sourcesRig(t, srcLaptop)
 	f.resp.Machines = []config.SourceMachine{}
@@ -848,6 +849,7 @@ func TestSourceForAServiceUser(t *testing.T) {
 		Delivery: []config.SourceRef{{Kind: "service", URL: "https://accounts.example.test"}},
 		Signing:  []config.SourceRef{},
 	}
+	f.resp.MachineSource = config.MachineSourceRefused
 	for _, args := range [][]string{{"source", "status"}, {"source", "ls"}} {
 		out, err := runShed(t, args...)
 		if err != nil || !strings.Contains(out, "Credential source for you on srv: the account service (https://accounts.example.test); no machine answers here.") ||
@@ -874,5 +876,109 @@ func TestSourceForAServiceUser(t *testing.T) {
 	}
 	if len(f.usesSnapshot()) != 0 || len(f.unbindsSnapshot()) != 0 {
 		t.Fatalf("a move or unbind was sent: %v %v", f.usesSnapshot(), f.unbindsSnapshot())
+	}
+}
+
+// personRig is a client whose server's account service answers for alice
+// on a server that lets her machines answer instead ("machine_source":
+// "allowed"), with machines remembered for her.
+func personRig(t *testing.T, machines ...config.SourceMachine) *fakeSourcesServer {
+	t.Helper()
+	f := sourcesRig(t, machines...)
+	f.resp.Binding = &config.SourceBinding{
+		Delivery: []config.SourceRef{{Kind: "service", URL: "https://accounts.example.test"}},
+		Signing:  []config.SourceRef{},
+	}
+	f.resp.MachineSource = config.MachineSourceAllowed
+	return f
+}
+
+// TestSourceForAPersonWhoMayUseAMachine: where the account service answers
+// and a machine may answer instead, `status` and `ls` say so and list the
+// machines (or say none has connected), `--json` carries machine_source,
+// and `use` sends the move it is asked for.
+func TestSourceForAPersonWhoMayUseAMachine(t *testing.T) {
+	f := personRig(t)
+	for _, args := range [][]string{{"source", "status"}, {"source", "ls"}} {
+		out, err := runShed(t, args...)
+		if err != nil || !strings.Contains(out, "Credential source for you on srv: the account service (https://accounts.example.test). A machine of yours can answer here instead: shed source use <machine>.") ||
+			!strings.Contains(out, "No machine of yours has connected to this server yet: open the desktop app signed in to it.") {
+			t.Fatalf("%v with no machine = %q, %v", args, out, err)
+		}
+	}
+	f.resp.Machines = []config.SourceMachine{srcLaptop}
+	out, err := runShed(t, "source", "status")
+	if err != nil || !strings.Contains(out, "A machine of yours can answer here instead") || !strings.Contains(out, "laptop") ||
+		!strings.Contains(out, shortSourceID(srcLaptop.ID)) || strings.Contains(out, "no machine answers here") {
+		t.Fatalf("status with a machine = %q, %v", out, err)
+	}
+	if out, err := runShed(t, "source", "status", "--user", "bob"); err != nil || !strings.Contains(out, "A machine of user bob's can answer here instead: shed source use --user bob <machine>.") {
+		t.Fatalf("status --user = %q, %v", out, err)
+	}
+	out, err = runShed(t, "source", "status", "--json")
+	var st sourceStatus
+	if err != nil || json.Unmarshal([]byte(out), &st) != nil || st.Service == nil || st.MachineSource != "allowed" || st.Fallback != nil || st.Source != nil {
+		t.Fatalf("status --json = %q, %v", out, err)
+	}
+
+	out, err = runShed(t, "source", "use", "laptop")
+	if err != nil || !strings.Contains(out, `Machine "laptop" (9a60b039) is now the credential source for you on srv.`) ||
+		!strings.Contains(out, "within about 30 s") {
+		t.Fatalf("use = %q, %v", out, err)
+	}
+	if u := f.usesSnapshot(); len(u) != 1 || u[0]["machine_id"] != srcLaptop.ID {
+		t.Fatalf("use posted %v", u)
+	}
+
+	// With no binding there is nothing to clear: the server says so.
+	f.resp.Binding = &config.SourceBinding{
+		Delivery: []config.SourceRef{{Kind: "service", URL: "https://accounts.example.test"}},
+		Signing:  []config.SourceRef{},
+	}
+	if out, err := runShed(t, "source", "unbind"); err != nil || out != "No machine answers for you on srv: the account service does; nothing changed.\n" {
+		t.Fatalf("unbind with none = %q, %v", out, err)
+	}
+}
+
+// TestSourceForAPersonWithAMachine: where a person's machine answers in place
+// of the account service, `status` and `ls` add how to hand back (and that
+// the service is not delivering, when it is not), `--json` carries the
+// fallback, and `unbind` says the account service answers again in place of
+// the first-connect sentence.
+func TestSourceForAPersonWithAMachine(t *testing.T) {
+	f := sourcesRig(t, srcLaptop, srcDesk)
+	f.resp.Binding = srcBinding(srcLaptop.ID)
+	f.resp.MachineSource = config.MachineSourceAllowed
+	f.resp.Fallback = &config.SourceRef{Kind: "service", URL: "https://accounts.example.test"}
+	for _, args := range [][]string{{"source", "status"}, {"source", "ls"}} {
+		out, err := runShed(t, args...)
+		if err != nil || !strings.Contains(out, "Unbind it and the account service (https://accounts.example.test) answers again.") ||
+			strings.Contains(out, "not delivering") {
+			t.Fatalf("%v = %q, %v", args, out, err)
+		}
+	}
+	out, err := runShed(t, "source", "status")
+	if err != nil || !strings.Contains(out, `Credential source for you on srv: "laptop" (9a60b039), connected`) {
+		t.Fatalf("status = %q, %v", out, err)
+	}
+	out, err = runShed(t, "source", "status", "--json")
+	var st sourceStatus
+	if err != nil || json.Unmarshal([]byte(out), &st) != nil || st.Service != nil || st.Source == nil || st.Source.ID != srcLaptop.ID ||
+		st.MachineSource != "allowed" || st.Fallback == nil || st.Fallback.URL != "https://accounts.example.test" || !st.Fallback.Delivering {
+		t.Fatalf("status --json = %q, %v", out, err)
+	}
+	f.resp.Fallback.State = "not_delivering"
+	if out, err := runShed(t, "source", "status"); err != nil || !strings.Contains(out, "answers again. It is not delivering to this server now.") {
+		t.Fatalf("status, not delivering = %q, %v", out, err)
+	}
+	out, err = runShed(t, "source", "status", "--json")
+	if err != nil || json.Unmarshal([]byte(out), &st) != nil || st.Fallback == nil || st.Fallback.Delivering {
+		t.Fatalf("status --json, not delivering = %q, %v", out, err)
+	}
+
+	out, err = runShed(t, "source", "unbind")
+	if err != nil || !strings.Contains(out, `Cleared the credential source for you on srv (it was machine "laptop" (9a60b039)).`) ||
+		!strings.Contains(out, "the account service answers for you on srv again") || strings.Contains(out, "first of your machines") {
+		t.Fatalf("unbind = %q, %v", out, err)
 	}
 }

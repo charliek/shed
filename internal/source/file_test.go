@@ -14,6 +14,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/charliek/shed/internal/delivery"
+)
+
+// The two origins, as the store's callers give them.
+const (
+	local     = delivery.OriginLocal
+	directory = delivery.OriginDirectory
 )
 
 func testID(n int) string { return fmt.Sprintf("%032x", n) }
@@ -152,7 +160,7 @@ func TestOpenFailsWhenTheEmptyStoreCannotBeWritten(t *testing.T) {
 
 func TestSecondOpenOfOnePathFails(t *testing.T) {
 	fb, path := openTemp(t)
-	if _, err := fb.Admit("alice", testMachine(1)); err != nil {
+	if _, err := fb.Admit("alice", local, testMachine(1)); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(path + LockSuffix)
@@ -176,7 +184,7 @@ func TestSecondOpenOfOnePathFails(t *testing.T) {
 		t.Fatal("a refused open changed the file")
 	}
 	// The first store is unaffected and keeps working.
-	if _, err := fb.Admit("bob", testMachine(2)); err != nil {
+	if _, err := fb.Admit("bob", local, testMachine(2)); err != nil {
 		t.Fatalf("first store after a refused second open: %v", err)
 	}
 
@@ -188,7 +196,7 @@ func TestSecondOpenOfOnePathFails(t *testing.T) {
 	if err := fb.Close(); err != nil {
 		t.Fatalf("second Close = %v", err)
 	}
-	if _, err := fb.Admit("carol", testMachine(3)); !errors.Is(err, ErrClosed) {
+	if _, err := fb.Admit("carol", local, testMachine(3)); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Admit after Close = %v; want ErrClosed", err)
 	}
 	if b, ok := fb.Get("alice"); !ok || b.MachineID() != testID(1) {
@@ -266,10 +274,10 @@ func TestSecondOpenFromAnotherProcessFails(t *testing.T) {
 
 func TestFileIsPrivateVersionedAndSorted(t *testing.T) {
 	fb, path := openTemp(t)
-	if _, err := fb.Admit("bob", testMachine(2)); err != nil {
+	if _, err := fb.Admit("bob", local, testMachine(2)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fb.Admit(ImplicitUser, testMachine(1)); err != nil {
+	if _, err := fb.Admit(ImplicitUser, local, testMachine(1)); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(path)
@@ -301,10 +309,10 @@ func TestFileIsPrivateVersionedAndSorted(t *testing.T) {
 
 func TestRepeatAdmitDoesNotRewriteTheFile(t *testing.T) {
 	fb, path := openTemp(t)
-	if _, err := fb.Admit("alice", testMachine(1)); err != nil {
+	if _, err := fb.Admit("alice", local, testMachine(1)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fb.Admit("alice", testMachine(2)); err != nil {
+	if _, err := fb.Admit("alice", local, testMachine(2)); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(path)
@@ -316,10 +324,10 @@ func TestRepeatAdmitDoesNotRewriteTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := fb.Admit("alice", testMachine(1)); err != nil {
+		if _, err := fb.Admit("alice", local, testMachine(1)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fb.Admit("alice", testMachine(2)); err != nil {
+		if _, err := fb.Admit("alice", local, testMachine(2)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -353,10 +361,10 @@ func TestFailedSyncFailsTheChangeAndKeepsMemory(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fb, path := openTemp(t)
-			if _, err := fb.Admit("alice", testMachine(1)); err != nil {
+			if _, err := fb.Admit("alice", local, testMachine(1)); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fb.Admit("alice", testMachine(2)); err != nil {
+			if _, err := fb.Admit("alice", local, testMachine(2)); err != nil {
 				t.Fatal(err)
 			}
 			onDisk, err := os.ReadFile(path)
@@ -408,8 +416,21 @@ func TestFailedSyncFailsTheChangeAndKeepsMemory(t *testing.T) {
 	}
 }
 
-// validStore is a well-formed stored file, to be broken one way at a time.
+// validStore is a well-formed stored file of FileVersion, to be broken one
+// way at a time.
 func validStore() map[string]any {
+	s := validStoreV1()
+	s["version"] = FileVersion
+	s["directory_issuer"] = ""
+	s["users"] = []any{map[string]any{"user": "alice", "origin": local}}
+	return s
+}
+
+func user0(s map[string]any) map[string]any { return s["users"].([]any)[0].(map[string]any) }
+
+// validStoreV1 is a well-formed stored file of version 1 (shed-server 0.10
+// to 0.12): no entries, no directory issuer.
+func validStoreV1() map[string]any {
 	m1, m2 := testID(1), testID(2)
 	ref := func(id string) []any { return []any{map[string]any{"kind": "machine", "id": id}} }
 	return map[string]any{
@@ -466,10 +487,10 @@ func TestOpenRefusesBadFilesAndNeverRewritesThem(t *testing.T) {
 		{name: "empty file", raw: " ", want: ErrCorrupt},
 		{name: "zero bytes", raw: "", want: ErrCorrupt},
 		{name: "not JSON", raw: "{bindings", want: ErrCorrupt},
-		{name: "trailing data", raw: `{"version":1,"last_generation":0,"bindings":[],"machines":[]} {}`, want: ErrCorrupt, about: "after"},
+		{name: "trailing data", raw: `{"version":2,"last_generation":0,"directory_issuer":"","users":[],"bindings":[],"machines":[]} {}`, want: ErrCorrupt, about: "after"},
 		{name: "no version", edit: func(s map[string]any) { delete(s, "version") }, want: ErrCorrupt, about: "version"},
 		{name: "version zero", edit: func(s map[string]any) { s["version"] = 0 }, want: ErrCorrupt},
-		{name: "newer version", edit: func(s map[string]any) { s["version"] = 2; s["new_field"] = true }, want: ErrNewerVersion},
+		{name: "newer version", edit: func(s map[string]any) { s["version"] = FileVersion + 1; s["new_field"] = true }, want: ErrNewerVersion},
 		{name: "unknown field", edit: func(s map[string]any) { s["extra"] = 1 }, want: ErrCorrupt, about: "extra"},
 		{name: "unknown field in a binding", edit: func(s map[string]any) { binding0(s)["extra"] = 1 }, want: ErrCorrupt},
 		{name: "empty delivery slot", edit: func(s map[string]any) { binding0(s)["delivery"] = []any{} }, want: ErrCorrupt, about: "exactly one"},
@@ -519,7 +540,45 @@ func TestOpenRefusesBadFilesAndNeverRewritesThem(t *testing.T) {
 		{name: "no last_generation", edit: func(s map[string]any) { delete(s, "last_generation") }, want: ErrCorrupt, about: "no last_generation"},
 		{name: "null last_generation", edit: func(s map[string]any) { s["last_generation"] = nil }, want: ErrCorrupt, about: "null last_generation"},
 		{name: "null version", edit: func(s map[string]any) { s["version"] = nil }, want: ErrCorrupt, about: "version"},
-		{name: "machines but no binding", edit: func(s map[string]any) { s["bindings"] = []any{} }, want: ErrCorrupt, about: "no binding"},
+		{name: "version 1: machines but no binding", raw: mustJSON(func() map[string]any {
+			s := validStoreV1()
+			s["bindings"] = []any{}
+			return s
+		}()), want: ErrCorrupt, about: "no binding"},
+		{name: "version 1 with users", raw: mustJSON(func() map[string]any {
+			s := validStoreV1()
+			s["users"] = []any{map[string]any{"user": "alice", "origin": local}}
+			return s
+		}()), want: ErrCorrupt, about: "users"},
+		{name: "version 1 with a directory issuer", raw: mustJSON(func() map[string]any {
+			s := validStoreV1()
+			s["directory_issuer"] = ""
+			return s
+		}()), want: ErrCorrupt, about: "directory_issuer"},
+		// Version 2's entries.
+		{name: "no users", edit: func(s map[string]any) { delete(s, "users") }, want: ErrCorrupt, about: "no users"},
+		{name: "null users", edit: func(s map[string]any) { s["users"] = nil }, want: ErrCorrupt, about: "null users"},
+		{name: "no directory_issuer", edit: func(s map[string]any) { delete(s, "directory_issuer") }, want: ErrCorrupt, about: "no directory_issuer"},
+		{name: "a control character in directory_issuer", edit: func(s map[string]any) { s["directory_issuer"] = "https://a\x01" }, want: ErrCorrupt, about: "directory_issuer"},
+		{name: "records with no entry", edit: func(s map[string]any) { s["users"] = []any{} }, want: ErrCorrupt, about: "no entry"},
+		{name: "an entry with no records", edit: func(s map[string]any) {
+			s["users"] = append(s["users"].([]any), map[string]any{"user": "bob", "origin": local})
+		}, want: ErrCorrupt, about: "no machine"},
+		{name: "an entry listed twice", edit: func(s map[string]any) {
+			s["users"] = append(s["users"].([]any), user0(s))
+		}, want: ErrCorrupt, about: "twice"},
+		{name: "no origin", edit: func(s map[string]any) { delete(user0(s), "origin") }, want: ErrCorrupt, about: "no origin"},
+		{name: "empty origin", edit: func(s map[string]any) { user0(s)["origin"] = "" }, want: ErrCorrupt, about: "origin"},
+		{name: "unknown origin", edit: func(s map[string]any) { user0(s)["origin"] = "elsewhere" }, want: ErrCorrupt, about: "origin"},
+		{name: "invalid entry user", edit: func(s map[string]any) { user0(s)["user"] = "Alice" }, want: ErrCorrupt},
+		{name: "the implicit user from the directory", edit: func(s map[string]any) {
+			user0(s)["user"], user0(s)["origin"] = "", directory
+			binding0(s)["user"] = ""
+			for _, m := range s["machines"].([]any) {
+				m.(map[string]any)["user"] = ""
+			}
+		}, want: ErrCorrupt, about: "origin"},
+		{name: "unknown field in an entry", edit: func(s map[string]any) { user0(s)["extra"] = 1 }, want: ErrCorrupt},
 		{name: "null binding", edit: func(s map[string]any) { s["bindings"] = []any{nil} }, want: ErrCorrupt, about: "null"},
 		{name: "a user's names removed", edit: func(s map[string]any) {
 			// Every record of alice falls to the implicit user if a missing
@@ -685,6 +744,7 @@ func TestGenerationExhaustionIsRefusedNotWrapped(t *testing.T) {
 		"bound_at": "2026-11-16T09:00:00Z", "bound_by": "first-connect", "generation": 3,
 	})
 	s["machines"] = append(s["machines"].([]any), map[string]any{"user": "", "id": m9, "name": "nine", "key_fingerprint": "", "first_seen": "2026-11-16T09:00:00Z"})
+	s["users"] = append([]any{map[string]any{"user": "", "origin": local}}, s["users"].([]any)...)
 	data := []byte(mustJSON(s))
 	path := filepath.Join(t.TempDir(), FileName)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -696,7 +756,7 @@ func TestGenerationExhaustionIsRefusedNotWrapped(t *testing.T) {
 	if _, err := fb.Use("alice", testID(2), "mover"); !errors.Is(err, ErrGenerationExhausted) {
 		t.Fatalf("Use = %v; want ErrGenerationExhausted", err)
 	}
-	if _, err := fb.Admit("bob", testMachine(3)); !errors.Is(err, ErrGenerationExhausted) {
+	if _, err := fb.Admit("bob", local, testMachine(3)); !errors.Is(err, ErrGenerationExhausted) {
 		t.Fatalf("first Admit for a user = %v; want ErrGenerationExhausted", err)
 	}
 	if _, err := fb.AdoptImplicit("carol"); !errors.Is(err, ErrGenerationExhausted) {
@@ -712,7 +772,7 @@ func TestGenerationExhaustionIsRefusedNotWrapped(t *testing.T) {
 		t.Fatal("bob bound with an exhausted counter")
 	}
 	// What needs no new generation still works.
-	if d, err := fb.Admit("alice", testMachine(1)); err != nil || !d.Admitted {
+	if d, err := fb.Admit("alice", local, testMachine(1)); err != nil || !d.Admitted {
 		t.Fatalf("Admit of the bound machine = %+v, %v", d, err)
 	}
 	if _, err := fb.Drop("alice"); err != nil {
@@ -740,10 +800,11 @@ func TestEncodeRefusesAStateItWouldNotLoad(t *testing.T) {
 		st    *state
 		about string
 	}{
-		{"machines with no binding", &state{users: map[string]*userState{"alice": {machines: machines(1)}}}, "no binding"},
-		{"more machines than the limit", &state{lastGeneration: 1, users: map[string]*userState{"alice": {
+		{"an entry with no origin", &state{users: map[string]*userState{"alice": {machines: machines(1)}}}, "origin"},
+		{"an entry with no records", &state{users: map[string]*userState{"alice": {origin: local, machines: map[string]Machine{}}}}, "no machine"},
+		{"more machines than the limit", &state{lastGeneration: 1, users: map[string]*userState{"alice": {origin: local,
 			binding: newBinding("alice", testID(1), m.FirstSeen, BoundByFirstConnect, 1), machines: machines(MaxMachinesPerUser + 1)}}}, "at most"},
-		{"generation past the counter", &state{lastGeneration: 1, users: map[string]*userState{"alice": {
+		{"generation past the counter", &state{lastGeneration: 1, users: map[string]*userState{"alice": {origin: local,
 			binding: newBinding("alice", testID(1), m.FirstSeen, BoundByFirstConnect, 2), machines: machines(1)}}}, "generation"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -756,14 +817,14 @@ func TestEncodeRefusesAStateItWouldNotLoad(t *testing.T) {
 	// And a store holding such a state cannot save it: the change fails and
 	// memory is kept.
 	fb, path := openTemp(t)
-	if _, err := fb.Admit("alice", testMachine(1)); err != nil {
+	if _, err := fb.Admit("alice", local, testMachine(1)); err != nil {
 		t.Fatal(err)
 	}
 	onDisk, _ := os.ReadFile(path)
 	bad := fb.cur.Load().clone()
 	bad.users["bob"] = &userState{machines: machines(1)}
 	fb.cur.Store(bad)
-	if _, err := fb.Admit("alice", testMachine(2)); !errors.Is(err, ErrCorrupt) {
+	if _, err := fb.Admit("alice", local, testMachine(2)); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("Admit over a bad state = %v; want ErrCorrupt", err)
 	}
 	if now, _ := os.ReadFile(path); !bytes.Equal(now, onDisk) {
@@ -773,7 +834,7 @@ func TestEncodeRefusesAStateItWouldNotLoad(t *testing.T) {
 
 func TestRefusedMachineChurnDoesNotGrowTheFile(t *testing.T) {
 	fb, path := openTemp(t)
-	if _, err := fb.Admit("alice", testMachine(1)); err != nil {
+	if _, err := fb.Admit("alice", local, testMachine(1)); err != nil {
 		t.Fatal(err)
 	}
 	churn := func(i int) {
@@ -781,7 +842,7 @@ func TestRefusedMachineChurnDoesNotGrowTheFile(t *testing.T) {
 		m := testMachine(2)
 		m.Name = []string{"name-a", "name-b"}[i%2]
 		m.KeyFingerprint = []string{"SHA256:x", "SHA256:y"}[(i/2)%2]
-		if _, err := fb.Admit("alice", m); err != nil {
+		if _, err := fb.Admit("alice", local, m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -878,5 +939,172 @@ func TestWriteDurableSyncsBeforeRenameAndDirAfter(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %v", fi.Mode().Perm())
+	}
+}
+
+// writeV1 writes a version 1 store holding alice's records (validStoreV1)
+// and ada's (machine 5, bound), as shed-server 0.12 left it, and returns its
+// path and bytes.
+func writeV1(t *testing.T) (string, []byte) {
+	t.Helper()
+	s := validStoreV1()
+	m5 := testID(5)
+	ref := []any{map[string]any{"kind": "machine", "id": m5}}
+	s["bindings"] = append(s["bindings"].([]any), map[string]any{
+		"user": "ada", "delivery": ref, "signing": ref,
+		"bound_at": "2026-11-16T09:00:00Z", "bound_by": "first-connect", "generation": 2,
+	})
+	s["machines"] = append(s["machines"].([]any), map[string]any{"user": "ada", "id": m5, "name": "five", "key_fingerprint": "", "first_seen": "2026-11-16T09:00:00Z"})
+	data := []byte(mustJSON(s))
+	path := filepath.Join(t.TempDir(), FileName)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, data
+}
+
+// TestVersion1LoadsUnstampedAndSavesNothingBeforeNormalize: a version 1
+// file loads, its entries with no origin, and every operation that would
+// save before Normalize fails, leaving the file as it was; reads work.
+func TestVersion1LoadsUnstampedAndSavesNothingBeforeNormalize(t *testing.T) {
+	path, data := writeV1(t)
+	fb := openPath(t, path)
+	if b, ok := fb.Get("alice"); !ok || b.MachineID() != testID(1) || b.Generation != 3 {
+		t.Fatalf("Get(alice) = %+v, %v", b, ok)
+	}
+	if o, ok := fb.Origin("ada"); !ok || o != "" {
+		t.Fatalf("Origin(ada) = %q, %v; want unstamped", o, ok)
+	}
+	if !fb.Seen("alice", testID(2)) {
+		t.Fatal("Seen of a remembered machine = false")
+	}
+	for _, c := range []struct {
+		name string
+		do   func() error
+	}{
+		{"admit a new machine", func() error { _, err := fb.Admit("alice", local, testMachine(9)); return err }},
+		{"admit for a new user", func() error { _, err := fb.Admit("bob", local, testMachine(9)); return err }},
+		{"remember", func() error { _, err := fb.Remember("ada", directory, testMachine(9)); return err }},
+		{"use", func() error { _, err := fb.Use("alice", testID(2), "mover"); return err }},
+		{"clear the binding", func() error { _, err := fb.ClearBinding("alice"); return err }},
+		{"drop", func() error { _, err := fb.Drop("ada"); return err }},
+		{"retain", func() error { _, err := fb.Retain(func(string, string) bool { return true }, ""); return err }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := c.do(); !errors.Is(err, ErrNotNormalized) {
+				t.Fatalf("err = %v; want ErrNotNormalized", err)
+			}
+		})
+	}
+	if now, _ := os.ReadFile(path); !bytes.Equal(now, data) {
+		t.Fatal("a version 1 file was written before Normalize")
+	}
+}
+
+// TestNormalizeRewritesVersion1Once: Normalize stamps each entry as decide
+// answers (a person's entry, made by first connect under the old rule, is
+// dropped), saves version 2 with no directory issuer, and from then on the
+// store works and a second Normalize does nothing.
+func TestNormalizeRewritesVersion1Once(t *testing.T) {
+	path, _ := writeV1(t)
+	fb := openPath(t, path)
+	var asked []string
+	res, err := fb.Normalize(func(user string) string {
+		asked = append(asked, user)
+		if user == "alice" {
+			return local
+		}
+		return ""
+	}, "https://accounts.example.test")
+	if err != nil || !res.Upgraded || strings.Join(res.Dropped, ",") != "ada" {
+		t.Fatalf("Normalize = %+v, %v", res, err)
+	}
+	if got := strings.Join(asked, ","); got != "ada,alice" {
+		t.Fatalf("decide was asked about %s", got)
+	}
+	var f struct {
+		Version         int     `json:"version"`
+		DirectoryIssuer *string `json:"directory_issuer"`
+		Users           []userRecord
+	}
+	data, _ := os.ReadFile(path)
+	if err := json.Unmarshal(data, &f); err != nil || f.Version != FileVersion || f.DirectoryIssuer == nil || *f.DirectoryIssuer != "" ||
+		len(f.Users) != 1 || f.Users[0] != (userRecord{User: "alice", Origin: local}) {
+		t.Fatalf("stored = %s (%v)", data, err)
+	}
+	// The first Remember for a person of the directory now succeeds.
+	if d, err := fb.Remember("ada", directory, testMachine(5)); err != nil || !d.NewMachine || d.Admitted {
+		t.Fatalf("Remember after Normalize = %+v, %v", d, err)
+	}
+	if b, ok := fb.Get("alice"); !ok || b.MachineID() != testID(1) || b.Generation != 3 {
+		t.Fatalf("alice's binding = %+v, %v", b, ok)
+	}
+	w := len(data)
+	if res, err := fb.Normalize(func(string) string { return "" }, ""); err != nil || res.Upgraded || res.Dropped != nil {
+		t.Fatalf("a second Normalize = %+v, %v", res, err)
+	}
+	re := reopen(t, fb)
+	if o, ok := re.Origin("ada"); !ok || o != directory {
+		t.Fatalf("after a restart Origin(ada) = %q, %v", o, ok)
+	}
+	if o, ok := re.Origin("alice"); !ok || o != local {
+		t.Fatalf("after a restart Origin(alice) = %q, %v", o, ok)
+	}
+	if now, _ := os.ReadFile(path); len(now) == w {
+		t.Fatal("the Remember after Normalize was not saved")
+	}
+}
+
+// TestNormalizeRecordsTheIssuerOfDirectoryEntries: an entry decide stamps
+// as a directory user's belongs to the issuer given; an origin decide makes
+// up is refused and nothing is saved.
+func TestNormalizeRecordsTheIssuerOfDirectoryEntries(t *testing.T) {
+	path, data := writeV1(t)
+	fb := openPath(t, path)
+	if _, err := fb.Normalize(func(string) string { return "elsewhere" }, ""); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("Normalize with a bad origin = %v", err)
+	}
+	if now, _ := os.ReadFile(path); !bytes.Equal(now, data) {
+		t.Fatal("a refused Normalize wrote the file")
+	}
+	const issuer = "https://accounts.example.test"
+	res, err := fb.Normalize(func(user string) string {
+		if user == "ada" {
+			return directory
+		}
+		return local
+	}, issuer)
+	if err != nil || !res.Upgraded || res.Dropped != nil {
+		t.Fatalf("Normalize = %+v, %v", res, err)
+	}
+	if fb.DirectoryIssuer() != issuer {
+		t.Fatalf("DirectoryIssuer = %q", fb.DirectoryIssuer())
+	}
+	if b, ok := reopen(t, fb).Get("ada"); !ok || b.MachineID() != testID(5) {
+		t.Fatalf("ada's binding after a restart = %+v, %v", b, ok)
+	}
+}
+
+// TestVersion2MachinesWithoutABindingLoad: a version 2 file may hold a
+// user's machines with no binding (a directory user's, remembered while the
+// account service answers).
+func TestVersion2MachinesWithoutABindingLoad(t *testing.T) {
+	s := validStore()
+	s["bindings"] = []any{}
+	user0(s)["origin"] = directory
+	s["directory_issuer"] = "https://accounts.example.test"
+	path := filepath.Join(t.TempDir(), FileName)
+	if err := os.WriteFile(path, []byte(mustJSON(s)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb := openPath(t, path)
+	if _, ok := fb.Get("alice"); ok {
+		t.Fatal("bound")
+	}
+	if n := len(fb.Machines("alice")); n != 2 {
+		t.Fatalf("machines = %d", n)
+	}
+	if mv, err := fb.Use("alice", testID(2), "user alice"); err != nil || !mv.Moved || mv.Binding.Generation != 4 {
+		t.Fatalf("Use = %+v, %v", mv, err)
 	}
 }
