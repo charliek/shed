@@ -27,6 +27,7 @@ pub(crate) fn fast() -> Timing {
         header_timeout: Duration::from_secs(5),
         refresh_check: Duration::from_secs(60),
         service_recheck: Duration::from_secs(60),
+        machine_recheck: Duration::from_secs(60),
     }
 }
 
@@ -962,7 +963,8 @@ async fn with_no_check_the_timer_tries_the_stream_again() {
     let r = run_checked(
         &fake,
         Timing {
-            service_recheck: Duration::from_millis(80),
+            service_recheck: Duration::from_millis(150),
+            machine_recheck: Duration::from_millis(10),
             ..fast()
         },
         None,
@@ -970,9 +972,10 @@ async fn with_no_check_the_timer_tries_the_stream_again() {
     fake.wait_streams(1).await;
     let opened = fake.streams();
     assert_eq!(opened.len(), 3);
+    // With no check nothing can say machines are allowed: the longer clock, always.
     for pair in opened.windows(2) {
         assert!(
-            pair[1].at - pair[0].at >= Duration::from_millis(80),
+            pair[1].at - pair[0].at >= Duration::from_millis(150),
             "{opened:?}"
         );
     }
@@ -1013,5 +1016,426 @@ async fn a_server_list_change_rechecks_at_once() {
     list.send_modify(|n| *n += 1);
     fake.wait_streams(1).await;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    r.stop().await;
+}
+
+/// The re-check's clock (plan 042 §3.7): the shorter interval while machines may answer
+/// there and before any check has said, never longer than the other; the longer once a
+/// check said they may not; an unknown answer changes nothing.
+#[test]
+fn the_recheck_is_shorter_where_machines_are_allowed() {
+    let t = Timing::default();
+    assert_eq!(t.recheck(Some(true)), MACHINE_RECHECK);
+    assert_eq!(t.recheck(None), MACHINE_RECHECK);
+    assert_eq!(t.recheck(Some(false)), SERVICE_RECHECK);
+    assert_eq!(
+        (MACHINE_RECHECK, SERVICE_RECHECK),
+        (Duration::from_secs(30), Duration::from_secs(300))
+    );
+    // Shortened for a test, the other bound still holds.
+    let short = Timing {
+        service_recheck: Duration::from_millis(400),
+        ..Timing::default()
+    };
+    assert_eq!(short.recheck(Some(true)), Duration::from_millis(400));
+}
+
+/// A check that answers from a script (then `then`), recording when it was asked.
+fn timed_check(
+    script: Vec<ServiceCheck>,
+    then: ServiceCheck,
+) -> (SourceCheck, Arc<Mutex<Vec<tokio::time::Instant>>>) {
+    let at = Arc::new(Mutex::new(Vec::new()));
+    let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
+    let seen = at.clone();
+    let check: SourceCheck = Arc::new(move |_t: &ServerTarget| {
+        seen.lock().unwrap().push(tokio::time::Instant::now());
+        let next = script.lock().unwrap().pop_front().unwrap_or(then);
+        Box::pin(async move { next })
+    });
+    (check, at)
+}
+
+/// The first re-check comes on the shorter clock (nothing has said yet); after a check
+/// that says no machine may answer the next waits the longer one, after one that says
+/// machines may, the shorter again. A bind the re-check then sees (`NotService`) opens
+/// the stream, which connects.
+#[tokio::test]
+async fn the_recheck_follows_what_the_last_check_said_and_a_bind_reopens_the_stream() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    let (check, at) = timed_check(
+        vec![
+            ServiceCheck::Service,
+            ServiceCheck::Allowed,
+            ServiceCheck::Unknown,
+        ],
+        ServiceCheck::NotService,
+    );
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            service_recheck: Duration::from_millis(700),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait_streams(1).await;
+    r.wait_status("connected after the bind", |s| {
+        s.state == StreamState::Connected
+    })
+    .await;
+    let at = at.lock().unwrap().clone();
+    assert_eq!(at.len(), 4, "{at:?}");
+    let gaps: Vec<Duration> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps[0] >= Duration::from_millis(700), "refused: {gaps:?}");
+    assert!(gaps[1] >= Duration::from_millis(50), "allowed: {gaps:?}");
+    assert!(gaps[1] < Duration::from_millis(600), "allowed: {gaps:?}");
+    assert!(
+        gaps[2] >= Duration::from_millis(50) && gaps[2] < Duration::from_millis(600),
+        "an unknown answer keeps the shorter clock: {gaps:?}"
+    );
+    assert_eq!(
+        fake.streams().len(),
+        2,
+        "the refused one, then the bound one"
+    );
+    r.stop().await;
+}
+
+/// `Present`: the server allows a machine and does not know this one. Each such
+/// re-check makes exactly ONE stream attempt (refused again, so remembered), and the
+/// stream settles again, on the shorter clock, without reconnecting on its backoff; an
+/// `Allowed` re-check makes none. A later bind opens it.
+#[tokio::test]
+async fn present_makes_one_attempt_per_recheck_and_settles_again() {
+    let fake = Fake::start().await;
+    for _ in 0..3 {
+        fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    }
+    let (check, calls) = scripted_check(
+        vec![
+            ServiceCheck::Present,
+            ServiceCheck::Allowed,
+            ServiceCheck::Present,
+            ServiceCheck::Allowed,
+        ],
+        ServiceCheck::NotService,
+    );
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(80),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait_streams(1).await;
+    r.wait_status("connected after the bind", |s| {
+        s.state == StreamState::Connected
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    let opened = fake.streams();
+    assert_eq!(
+        opened.len(),
+        4,
+        "the first refusal, one per Present, then the bound one: {opened:?}"
+    );
+    // Each attempt waited out a re-check (two for the last, which followed an
+    // `Allowed`), never the backoff's 20 ms floor.
+    let gaps: Vec<Duration> = opened.windows(2).map(|w| w[1].at - w[0].at).collect();
+    assert!(gaps[0] >= Duration::from_millis(80), "{gaps:?}");
+    assert!(gaps[1] >= Duration::from_millis(160), "{gaps:?}");
+    assert!(gaps[2] >= Duration::from_millis(160), "{gaps:?}");
+    let s = r.stop().await;
+    assert_eq!(s.service_checks, 5);
+}
+
+/// A `Present` attempt the server now admits (a bind landed meanwhile) is simply the
+/// stream: it connects at once.
+#[tokio::test]
+async fn a_present_attempt_that_is_admitted_connects() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    let (check, calls) = scripted_check(Vec::new(), ServiceCheck::Present);
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            ..fast()
+        },
+        Some(check),
+    );
+    r.wait_status("connected", |s| s.state == StreamState::Connected)
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.streams().len(), 2);
+    r.stop().await;
+}
+
+const RATE_LIMITED_BODY: &str = r#"{"error":{"code":"SOURCE_RATE_LIMITED","message":"slow down"}}"#;
+
+/// A `Present` attempt that fails before admission (here a `429` while the server would
+/// remember it) is not a stream to reconnect on the backoff: the client goes back to its
+/// settled checks, the next one after the `Retry-After`, and stays `service`.
+#[tokio::test]
+async fn a_failed_presentation_goes_back_to_the_checks_after_retry_after() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    fake.refuse_next_stream(429, RATE_LIMITED_BODY, &[("Retry-After", "1")]);
+    let (check, at) = timed_check(
+        vec![ServiceCheck::Present, ServiceCheck::Allowed],
+        ServiceCheck::NotService,
+    );
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait("the refused presentation", |s, _| s.len() >= 2)
+        .await;
+    r.wait_status("settled again", |s| {
+        s.state == StreamState::Service && s.last_error == Some(ErrorClass::RateLimited)
+    })
+    .await;
+    r.wait_status("connected", |s| s.state == StreamState::Connected)
+        .await;
+    let at = at.lock().unwrap().clone();
+    let opened = fake.streams();
+    assert_eq!(opened.len(), 3, "409, the 429, then the open: {opened:?}");
+    assert_eq!(at.len(), 3, "{at:?}");
+    // The check after the 429 waited out its Retry-After, not the 20 ms backoff floor.
+    let after = at[1] - tokio::time::Instant::from_std(opened[1].at);
+    assert!(after >= Duration::from_millis(950), "{after:?}");
+    r.stop().await;
+}
+
+/// The clock follows the latest document even when it opened the stream: a check that
+/// finds a machine bound over the service (`MachineBound`) keeps the shorter clock, so
+/// after the service answers again (an unbind) the next check is not 300 s away.
+#[tokio::test]
+async fn a_machine_bound_over_the_service_keeps_the_shorter_clock() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    let (check, at) = timed_check(
+        vec![ServiceCheck::Service, ServiceCheck::MachineBound],
+        ServiceCheck::NotService,
+    );
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            service_recheck: Duration::from_millis(700),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait_streams(1).await;
+    let at = at.lock().unwrap().clone();
+    assert_eq!(at.len(), 3, "{at:?}");
+    assert!(at[1] - at[0] >= Duration::from_millis(700), "{at:?}");
+    assert!(
+        at[2] - at[1] < Duration::from_millis(600),
+        "after MachineBound, the shorter clock: {at:?}"
+    );
+    r.stop().await;
+}
+
+fn run_woken(
+    fake: &Fake,
+    timing: Timing,
+    check: Option<SourceCheck>,
+) -> (Running, watch::Sender<u64>) {
+    let (wake, wake_rx) = watch::channel(0u64);
+    let client = DeliveryClient::new(&target(&fake.url), machine(), Arc::new(NoCredentials))
+        .unwrap()
+        .with_timing(timing)
+        .with_service_check(check, None)
+        .with_wake(Some(wake_rx));
+    let status = new_status();
+    let (stop, rx) = watch::channel(false);
+    let st = status.clone();
+    let task = tokio::spawn(async move { client.run(Arc::new(Recorder::default()), st, rx).await });
+    (Running { status, stop, task }, wake)
+}
+
+/// A wake opens a settled stream at once, with no check; skips a backoff; and leaves a
+/// stream the server admitted alone (it is spent on it).
+#[tokio::test]
+async fn a_wake_opens_a_settled_stream_skips_a_backoff_and_keeps_an_admitted_one() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    let (check, calls) = scripted_check(Vec::new(), ServiceCheck::Allowed);
+    let (r, wake) = run_woken(&fake, fast(), Some(check));
+    r.wait_status("settled", |s| s.state == StreamState::Service)
+        .await;
+    wake.send_modify(|n| *n += 1);
+    fake.wait_streams(1).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no check: the wake opens it"
+    );
+    r.wait_status("connected", |s| s.state == StreamState::Connected)
+        .await;
+    // Admitted: another wake changes nothing.
+    wake.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fake.streams().len(), 2, "the admitted stream is kept");
+    // That wake was spent on the admitted stream: when it ends, the reconnect waits
+    // its backoff floor (20 ms) as usual and opens one stream.
+    fake.end_stream();
+    fake.wait_streams(2).await;
+    assert_eq!(fake.streams().len(), 3);
+    r.stop().await;
+
+    // A backoff is cut short: a long floor, and a wake.
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(
+        503,
+        r#"{"error":{"code":"DELIVERY_DISABLED","message":"x"}}"#,
+        &[],
+    );
+    let (r, wake) = run_woken(
+        &fake,
+        Timing {
+            min_backoff: Duration::from_secs(30),
+            ..fast()
+        },
+        None,
+    );
+    r.wait_status("backing off", |s| s.state == StreamState::Offline)
+        .await;
+    wake.send_modify(|n| *n += 1);
+    fake.wait_streams(1).await;
+    r.stop().await;
+}
+
+/// A wake that arrives while a settled re-check is under way opens the stream at once,
+/// without waiting for that check; the attempt it asked for is acknowledged
+/// (`wake_done`) once it resolves.
+#[tokio::test]
+async fn a_wake_during_a_recheck_opens_at_once_and_is_acknowledged() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    // A check that never answers: the re-check hangs.
+    let check: SourceCheck = Arc::new(move |_t: &ServerTarget| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending::<ServiceCheck>())
+    });
+    let (r, wake) = run_woken(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(30),
+            ..fast()
+        },
+        Some(check),
+    );
+    while asked.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    wake.send_replace(7);
+    fake.wait("the woken attempt", |s, _| s.len() >= 2).await;
+    r.wait_status("the wake answered", |s| s.wake_done >= 7)
+        .await;
+    assert_eq!(r.status().state, StreamState::Service);
+    r.stop().await;
+}
+
+/// A wake while the server holds the stream admitted is answered by that stream: no new
+/// stream, and `wake_done` reaches it.
+#[tokio::test]
+async fn a_wake_while_admitted_is_answered_by_the_stream() {
+    let fake = Fake::start().await;
+    let (r, wake) = run_woken(&fake, fast(), None);
+    fake.wait_streams(1).await;
+    r.wait_status("connected", |s| s.state == StreamState::Connected)
+        .await;
+    wake.send_replace(3);
+    r.wait_status("the wake answered", |s| s.wake_done >= 3)
+        .await;
+    assert_eq!(fake.streams().len(), 1);
+    r.stop().await;
+}
+
+/// After a refused presentation, a server-list change does not bring the next check
+/// (and so no presentation) before the server's Retry-After.
+#[tokio::test]
+async fn a_list_change_does_not_cut_a_retry_after_short() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    fake.refuse_next_stream(429, RATE_LIMITED_BODY, &[("Retry-After", "1")]);
+    let (check, at) = timed_check(vec![ServiceCheck::Present], ServiceCheck::Allowed);
+    let (list, list_rx) = watch::channel(0u64);
+    let client = DeliveryClient::new(&target(&fake.url), machine(), Arc::new(NoCredentials))
+        .unwrap()
+        .with_timing(Timing {
+            machine_recheck: Duration::from_millis(50),
+            ..fast()
+        })
+        .with_service_check(Some(check), Some(list_rx));
+    let status = new_status();
+    let (stop, rx) = watch::channel(false);
+    let st = status.clone();
+    let task = tokio::spawn(async move { client.run(Arc::new(Recorder::default()), st, rx).await });
+    let r = Running { status, stop, task };
+    fake.wait("the refused presentation", |s, _| s.len() >= 2)
+        .await;
+    let refused_at = tokio::time::Instant::from_std(fake.streams()[1].at);
+    list.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    list.send_modify(|n| *n += 1);
+    r.wait_status("a check after the Retry-After", |s| s.service_checks >= 2)
+        .await;
+    let at = at.lock().unwrap().clone();
+    assert!(
+        at[1] - refused_at >= Duration::from_millis(950),
+        "{:?}",
+        at[1] - refused_at
+    );
+    assert_eq!(fake.streams().len(), 2, "no presentation meanwhile");
+    r.stop().await;
+}
+
+/// Every document sets the clock: after `MachineBound` (allowed) a `NotService`
+/// (no machine_source) goes back to the longer clock.
+#[tokio::test]
+async fn every_document_sets_the_clock() {
+    let fake = Fake::start().await;
+    for _ in 0..3 {
+        fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    }
+    let (check, at) = timed_check(
+        vec![ServiceCheck::MachineBound, ServiceCheck::NotService],
+        ServiceCheck::NotService,
+    );
+    let r = run_checked(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            service_recheck: Duration::from_millis(700),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait_streams(1).await;
+    let at = at.lock().unwrap().clone();
+    assert_eq!(at.len(), 3, "{at:?}");
+    assert!(at[1] - at[0] < Duration::from_millis(600), "{at:?}");
+    assert!(at[2] - at[1] >= Duration::from_millis(700), "{at:?}");
+    assert_eq!(
+        ServiceCheck::Unknown.machines_allowed(),
+        None,
+        "an unknown answer changes nothing"
+    );
     r.stop().await;
 }

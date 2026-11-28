@@ -46,6 +46,8 @@ struct Running {
     target: ServerTarget,
     status: SharedStatus,
     stop: watch::Sender<bool>,
+    /// Bumped by [`SourceTasks::restart`]: the task tries a stream at once.
+    wake: watch::Sender<u64>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -147,14 +149,27 @@ impl SourceTasks {
     }
 
     fn spawn(&self, target: &ServerTarget) -> Running {
+        self.spawn_for(target, 0)
+    }
+
+    /// [`Self::spawn`], its first attempt answering wake `first_wake` (a restart that
+    /// had to start the task afresh).
+    fn spawn_for(&self, target: &ServerTarget, first_wake: u64) -> Running {
         let status = new_status();
+        {
+            let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
+            s.wake_asked = first_wake;
+            s.wake_attempt = first_wake;
+        }
         let (stop, rx) = watch::channel(false);
+        let (wake, wake_rx) = watch::channel(0u64);
         let creds = (self.credentials)(target, rx.clone());
         let task = match DeliveryClient::new(target, self.machine.clone(), creds) {
             Ok(client) => {
                 let client = client
                     .with_timing(self.timing)
-                    .with_service_check(self.check.clone(), Some(self.list_changed.subscribe()));
+                    .with_service_check(self.check.clone(), Some(self.list_changed.subscribe()))
+                    .with_wake(Some(wake_rx));
                 let answerer = self.answerer.clone();
                 let st = status.clone();
                 Some(
@@ -173,19 +188,50 @@ impl SourceTasks {
             target: target.clone(),
             status,
             stop,
+            wake,
             task,
         }
     }
 
-    /// Opens `name`'s stream again at once, whatever it was waiting for (a machine just
-    /// made the source should not wait out a backoff). `false` when no stream runs for
-    /// `name`, or after [`Self::stop`].
+    /// Has `name`'s stream try again at once, whatever it was waiting for (a machine just
+    /// made the source should not wait out a backoff, nor a re-check while settled on
+    /// the account service). The task is woken, not replaced: one holding a stream the
+    /// server admitted keeps it (a bind seen by its own re-check may already have opened
+    /// it, with requests on it), and one mid-attempt tries again after that attempt only
+    /// if it was not admitted. The state reads `connecting` from the call until the
+    /// attempt it asks for resolves (but `connected` is left as it is). A task that has
+    /// ended (or never started) is started afresh. Each restart is a numbered wake
+    /// (`wake_asked` in the server's status); `wake_done` reaches it once an attempt made
+    /// for it has resolved, or an admitted stream held it. `false` when no stream runs
+    /// for `name`, or after [`Self::stop`].
     pub fn restart(&self, name: &str) -> bool {
         let stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
         if *stopped {
             return false;
         }
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(live) = running.get(name) else {
+            return false;
+        };
+        if live.task.as_ref().is_some_and(|h| !h.is_finished()) {
+            let asked = {
+                let mut s = live.status.lock().unwrap_or_else(|e| e.into_inner());
+                if s.state != StreamState::Connected && s.state != StreamState::Connecting {
+                    s.state = StreamState::Connecting;
+                    s.since = crate::time::now_rfc3339();
+                }
+                s.wake_asked += 1;
+                s.wake_asked
+            };
+            live.wake.send_replace(asked);
+            return true;
+        }
+        let asked = live
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_asked
+            + 1;
         let Some(mut old) = running.remove(name) else {
             return false;
         };
@@ -198,7 +244,7 @@ impl SourceTasks {
                 .or_default()
                 .push(h);
         }
-        running.insert(name.to_string(), self.spawn(&old.target));
+        running.insert(name.to_string(), self.spawn_for(&old.target, asked));
         true
     }
 
@@ -376,18 +422,30 @@ mod tests {
         assert_eq!(b.streams().len(), 1);
     }
 
-    /// "Use this machine" reopens a server's stream at once; an unknown server, or a
-    /// stopped set, restarts nothing.
+    /// "Use this machine" has a server's stream try at once: a settled one opens now
+    /// (its state `connecting` from the call), and one the server admitted is kept, not
+    /// torn down; an unknown server, or a stopped set, restarts nothing.
     #[tokio::test]
-    async fn restart_reopens_one_servers_stream() {
+    async fn restart_wakes_one_servers_stream_and_keeps_an_admitted_one() {
         let a = Fake::start().await;
-        let t = tasks();
+        a.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+        let (check, calls) = scripted_check(Vec::new(), ServiceCheck::Allowed);
+        let t = tasks().with_service_check(check);
         let mut ta = target(&a.url);
         ta.name = "a".into();
         t.reconcile(&[ta]);
-        a.wait_streams(1).await;
+        wait_state(&t, "a", StreamState::Service).await;
         assert!(t.restart("a"));
-        a.wait_streams(2).await;
+        assert_eq!(t.status()[0].status.state, StreamState::Connecting);
+        assert_eq!(t.status()[0].status.wake_asked, 1);
+        a.wait_streams(1).await;
+        wait_state(&t, "a", StreamState::Connected).await;
+        assert!(t.status()[0].status.wake_done >= 1, "the wake answered");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(t.restart("a"));
+        assert_eq!(t.status()[0].status.state, StreamState::Connected);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(a.streams().len(), 2, "the admitted stream is kept");
         assert_eq!(t.servers(), vec!["a"]);
         assert!(!t.restart("nope"));
         t.stop();

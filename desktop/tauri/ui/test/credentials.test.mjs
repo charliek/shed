@@ -14,6 +14,8 @@ import {
   checkRequest,
   checkRuns,
   sameRuns,
+  stopConfirmedAs,
+  stopFoundMachine,
   stopOutcome,
   stopUnverifiedText,
   checkResult,
@@ -184,7 +186,7 @@ test("an unconfirmed stop is fixed words, and says whether the unbind was sent",
   assert.equal(stopOutcome({ unbound: false, verified: true }), "confirmed", "nobody was bound");
   assert.equal(stopOutcome({ unbound: true, verified: false }), "sent_unconfirmed", "sent, not read back");
   assert.equal(stopOutcome({ unbound: false, verified: false, unverified: true }), "unsent");
-  assert.equal(stopOutcome({ unbound: false, verified: false, another_machine_answers: true }), "confirmed");
+  assert.equal(stopOutcome({ unbound: false, verified: false, another_machine_answers: true }), "another_machine");
 });
 
 test("the view offers Stop wherever an unconfirmed stop can be tried again", () => {
@@ -508,4 +510,97 @@ test("recent deliveries in words, with no value", () => {
   assert.equal(outcomeText(null), "unknown");
   assert.equal(whenText("2026-11-25T10:00:01.5Z"), "2026-11-25 10:00:01 UTC");
   assert.deepEqual(recentRows(null), []);
+});
+
+/* ---- plan 042 §3.7: a person's rows ------------------------------------------ */
+
+test("a service row where a machine may answer offers Answer from here, with its line", () => {
+  const allowed = whereRowOf(listRow("work", "service", { url: "https://accounts.example.test", can_use: true }));
+  assert.equal(allowed.can_use, true);
+  const v = whereView(allowed, { moving: false, canUse: true, refusal: null });
+  assert.equal(v.who, "The account service answers here");
+  assert.deepEqual(v.actions, [{ id: "use", label: "Answer from here", enabled: true }]);
+  assert.equal(v.note, "This machine would answer here instead of the account service.");
+  assert.equal(v.url, "https://accounts.example.test");
+  // Pressed: in flight, the button says so and cannot be pressed again.
+  const moving = whereView(allowed, { moving: true, canUse: false, refusal: null });
+  assert.deepEqual(moving.actions.map((a) => a.enabled), [false]);
+  // Refused (`can_use` false, or absent on a service row): today's row, no action.
+  for (const extra of [{ can_use: false }, {}]) {
+    const refused = whereRowOf(listRow("cloud", "service", { url: "https://accounts.example.test", ...extra }));
+    assert.equal(refused.can_use, false);
+    const rv = whereView(refused, { moving: false, canUse: false, refusal: null });
+    assert.deepEqual(rv.actions, []);
+    assert.equal(rv.note, null);
+  }
+});
+
+test("a machine over the service offers Stop on this machine's row only, with its line", () => {
+  const mine = whereRowOf(listRow("work", "this_machine", { machine: ME, connected: true, fallback: "service", can_use: true }));
+  assert.equal(mine.fallback, "service");
+  const v = whereView(mine, { moving: false, canUse: false, refusal: null });
+  assert.equal(v.who, "This machine answers here");
+  assert.deepEqual(v.actions, [{ id: "unbind", label: "Stop answering from here", enabled: true }]);
+  assert.equal(v.note, "The account service answers here if you stop.");
+  assert.equal(v.url, null, "the service is not who answers now");
+  // Another of your machines answers over the service: Answer from here, no stop.
+  const other = whereRowOf(listRow("work", "other_machine", { machine: DESK, fallback: "service", can_use: true }));
+  const ov = whereView(other, { moving: false, canUse: true, refusal: null });
+  assert.deepEqual(ov.actions.map((a) => a.id), ["use"]);
+  assert.equal(ov.note, null);
+  // A local user's rows carry no fallback, whatever an odd row says.
+  assert.equal(whereRowOf(listRow("x", "nobody", { fallback: "service" })).fallback, null);
+  assert.equal(whereView(whereRowOf(listRow("h", "this_machine", { machine: ME })),
+    { moving: false, canUse: false, refusal: null }).note, null);
+  // A move's answer (a person's document) keeps the fallback.
+  const moved = whereRowOfMove({ host: "work", supported: true, source: ME, this_machine: true, connected: false,
+    machine_source: "allowed", fallback: { url: "https://accounts.example.test", state: null } }, "work");
+  assert.equal(moved.fallback, "service");
+  assert.equal(whereRowOfMove({ source: ME, this_machine: true }, "h").fallback, null);
+});
+
+test("the scope ticks offer a server where a machine may answer instead of the service", () => {
+  const rows = [
+    whereRowOf(listRow("work", "service", { url: "https://accounts.example.test", can_use: true })),
+    whereRowOf(listRow("cloud", "service", { url: "https://accounts.example.test", can_use: false })),
+    whereRowOf(listRow("bound", "this_machine", { machine: ME, fallback: "service", can_use: true })),
+    whereRowOf(listRow("old", "unsupported")),
+  ];
+  assert.deepEqual(serverTicks(rows, null), ["work", "bound"]);
+});
+
+test("the refusals of a person's move and stop are fixed words", () => {
+  assert.equal(refusalText("machine_not_introduced", "work", "use"),
+    "work could not be reached to introduce this machine, so it cannot answer there yet. Check the server, then try again.");
+  assert.equal(refusalText("service_source_moved", "work", "unbind"),
+    "Another machine took over as your credential source on work; nothing was cleared.");
+  // A person's stop pauses nothing and is confirmed by the server's answer.
+  assert.equal(stopOutcome({ unbound: true, paused: false, verified: true, service_answers: true }), "confirmed");
+});
+
+test("a stop that finds another machine says which, and whether this one is paused", () => {
+  const done = { unbound: false, previous: { id: DESK.id, name: "desk\u0007" }, another_machine_answers: true,
+    paused: false, verified: true, service_answers: false };
+  assert.equal(stopOutcome(done), "another_machine");
+  assert.deepEqual(stopFoundMachine(done), { machine: { id: DESK.id, name: "desk" }, paused: false, fallback: null });
+  assert.equal(stopFoundMachine({ ...done, fallback: "service" }).fallback, "service");
+  // A confirmed stop says who answers now, and whether this machine is paused there.
+  assert.deepEqual(stopConfirmedAs({ unbound: true, verified: true, service_answers: true, paused: false }),
+    { kind: "service", paused: false });
+  assert.deepEqual(stopConfirmedAs({ unbound: true, verified: true, paused: true }), { kind: "nobody", paused: true });
+  assert.equal(stopFoundMachine({ ...done, paused: true }).paused, true);
+  assert.equal(refusalText("source_unreadable", "work", "unbind"),
+    "work's credential source could not be read, so nothing was changed. Try again.");
+});
+
+test("the view's Stop follows the dispatch rule it is given", () => {
+  const other = whereRowOf(listRow("work", "other_machine", { machine: DESK, fallback: "service", can_use: true }));
+  // An unconfirmed stop left over never shows Stop on another machine's row over the service.
+  assert.deepEqual(whereView(other, { moving: false, canUse: true, refusal: null, stopUnverified: true })
+    .actions.map((a) => a.id), ["use"]);
+  const desk = whereRowOf(listRow("d", "other_machine", { machine: DESK }));
+  assert.deepEqual(whereView(desk, { moving: false, canUse: true, refusal: null, canStop: false })
+    .actions.map((a) => a.id), ["use"]);
+  assert.deepEqual(whereView(desk, { moving: false, canUse: true, refusal: null, canStop: true })
+    .actions.map((a) => a.id), ["use", "unbind"]);
 });

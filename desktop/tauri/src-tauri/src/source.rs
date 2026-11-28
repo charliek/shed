@@ -243,9 +243,9 @@ pub async fn status(servers: &Servers, rt: Option<&DeliveryRuntime>) -> Value {
 ///
 /// | kind | the row |
 /// |---|---|
-/// | `this_machine` | this machine is the bound source (`machine` is it) |
-/// | `other_machine` | another machine is (`machine` names it) |
-/// | `service` | the account service answers, and no machine (`url`, and `state` `not_delivering` when the service does not deliver to that server) |
+/// | `this_machine` | this machine is the bound source (`machine` is it), a person's included |
+/// | `other_machine` | another machine is (`machine` names it), a person's included |
+/// | `service` | the account service answers now (`binding.delivery[0]` names it), and no machine (`url`, and `state` `not_delivering` when the service does not deliver to that server) |
 /// | `nobody` | no source is bound |
 /// | `unsupported` | the server is older than credential sources |
 /// | `unknown` | the server could not say (unreachable, busy, or it refused the read: `error`) |
@@ -265,14 +265,24 @@ pub fn kind_of(row: &HostSource) -> &'static str {
     }
 }
 
+/// Whether this machine may become the source on a row of `kind` (plan 042 §3.7): any row
+/// but the account service's, and the service's where the server allows a machine of
+/// the user's instead (`machine_source: allowed`).
+pub fn can_use(row: &HostSource, kind: &str) -> bool {
+    kind != "service" || row.machines_allowed()
+}
+
 /// One `sources.list` row: the server's [`HostSource`] in the view's terms, with this
 /// machine's delivery stream to it (`stream`, the runtime's status for that server, or
 /// null when none runs) and whether this machine stopped answering there (`paused`).
 fn list_row(row: &HostSource, stream: Option<Value>, paused: bool) -> Value {
     let service = row.service.as_ref();
+    let kind = kind_of(row);
     json!({
         "server": row.host,
-        "kind": kind_of(row),
+        "kind": kind,
+        "can_use": can_use(row, kind),
+        "fallback": row.fallback.as_ref().map(|_| "service"),
         "machine": row.source.as_ref().map(|m| json!({"id": m.id, "name": m.name})),
         "connected": row.connected,
         "url": service.map(|s| s.url.clone()),
@@ -287,8 +297,10 @@ fn list_row(row: &HostSource, stream: Option<Value>, paused: bool) -> Value {
 }
 
 /// `sources.list` → `{servers, this_machine, this_machine_error, paused_error}`: one row
-/// per configured server, by name — `{server, kind, machine, connected, url, state,
-/// stream, paused, busy, unreachable, error, error_message}` ([`kind_of`] for `kind`;
+/// per configured server, by name — `{server, kind, can_use, fallback, machine,
+/// connected, url, state, stream, paused, busy, unreachable, error, error_message}`
+/// ([`kind_of`] for `kind`; [`can_use`]; `fallback` `"service"` while a machine answers
+/// for a person and the account service answers again after an unbind, else null;
 /// `paused`: this machine stopped answering there, so it holds no stream; `error` a class
 /// from [`shed_app::SOURCE_ERROR_CLASSES`] and `error_message` its fixed words, never the
 /// server's) — this machine's `{id, name}` (or why there is none), and `paused_error`,
@@ -369,19 +381,40 @@ pub async fn unbind(
     let lock = server_lock(host);
     let _held = lock.lock().await;
     let client = &servers.client(host).await?;
-    // Where the account service answers there is no machine to stop: refused before
-    // anything changes (no pause, so no stream is stopped and started again), and no
-    // unbind is sent.
+    // Nothing is paused without positive evidence that the server binds this user's
+    // machines by arriving (a well-formed local user's document): a read that says
+    // nothing (busy past the read's own retries, unreachable, an answer that cannot be
+    // read, an empty or malformed document) refuses the stop with nothing changed. A
+    // person's machine is never paused.
     let read = client.source_status().await;
-    if answers_by_service(&read) {
-        return Err(service_refusal(host));
-    }
-    // A server older than sources has nothing to stop: refused, nothing paused.
-    if let Err(e @ SourceError::Unsupported) = &read {
-        return Err(refusal(host, e, "unbind"));
-    }
     let me_now = this_machine(rt).await.ok();
     let me_id = me_now.as_ref().map(|m| m.id.as_str());
+    match (stop_route(&read), &read) {
+        // Where the account service answers there is no machine to stop: refused before
+        // anything changes (no pause, so no stream is stopped and started again), and no
+        // unbind is sent.
+        (StopRoute::Service, _) => return Err(service_refusal(host)),
+        // A server older than sources has nothing to stop: refused, nothing paused.
+        (StopRoute::Unsupported, Err(e)) => return Err(refusal(host, e, "unbind")),
+        (StopRoute::Inconclusive, _) | (StopRoute::Unsupported, Ok(_)) => {
+            return Err(source_unreadable(host))
+        }
+        // A person's machine over the account service (plan 042 §3.7): an unbind naming
+        // this machine and NO pause. The server never binds a person's machine by itself,
+        // so there is nothing for a pause to prevent; the account service answers again.
+        (StopRoute::Person, Ok(doc)) => {
+            return stop_over_service(
+                host,
+                doc,
+                me_now.as_ref(),
+                rt.is_some_and(|rt| rt.is_paused(host)),
+                |id: String| async move { client.source_unbind_if(&id).await },
+            )
+            .await;
+        }
+        (StopRoute::Person, Err(_)) => return Err(source_unreadable(host)),
+        (StopRoute::Local, _) => {}
+    }
     let was_paused = rt.is_some_and(|rt| rt.is_paused(host));
     if let Some(rt) = rt {
         rt.pause(host).map_err(|_| {
@@ -406,6 +439,21 @@ pub async fn unbind(
     // a read that failed (or is busy) says nothing, so nothing is sent either. In both
     // cases this machine stays paused there.
     let again = client.source_status().await;
+    if let (StopRoute::Person, Ok(doc)) = (stop_route(&again), &again) {
+        // A person's after all: the pause this stop wrote prevents nothing, so it is
+        // taken back, and the stop is the person's (a named unbind, no pause).
+        if let (Some(rt), false) = (rt, was_paused) {
+            let _ = rt.resume(host);
+        }
+        return stop_over_service(
+            host,
+            doc,
+            me_now.as_ref(),
+            was_paused,
+            |id: String| async move { client.source_unbind_if(&id).await },
+        )
+        .await;
+    }
     match stop_decision(&again, me_id) {
         StopDecision::Unbind => {}
         StopDecision::AnotherMachine(previous) => {
@@ -418,6 +466,7 @@ pub async fn unbind(
                 "paused": rt.is_some(),
                 "verified": false,
                 "another_machine_answers": true,
+                "fallback": null,
             }));
         }
         StopDecision::Nobody => {
@@ -511,15 +560,131 @@ pub async fn unbind(
     }))
 }
 
-/// Whether a read of a server's sources says the account service answers there: its
-/// document names the service, or the route refuses `SOURCE_IS_SERVICE`. Anything else
-/// (a machine, nobody, a read that failed) is not.
-fn answers_by_service(read: &Result<shed_core::models::SourceDocument, SourceError>) -> bool {
+/// What a stop may do, from a read of the server's sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopRoute {
+    /// The account service answers now: nothing to stop.
+    Service,
+    /// A server older than sources.
+    Unsupported,
+    /// A person's document (it names its user and says `allowed` or `refused`): an
+    /// unbind, never a pause.
+    Person,
+    /// A well-formed local user's document (it names its user and carries no
+    /// `machine_source`): the server binds by arriving, so pause first.
+    Local,
+    /// The read said nothing (busy, unreachable, unreadable, another refusal, or a
+    /// document empty or malformed: `{}`, a mistyped `machine_source`).
+    Inconclusive,
+}
+
+fn stop_route(read: &Result<shed_core::models::SourceDocument, SourceError>) -> StopRoute {
     match read {
-        Ok(doc) => doc.service().is_some(),
-        Err(SourceError::Api { code, .. }) => code == SOURCE_IS_SERVICE,
-        Err(_) => false,
+        Ok(doc) if doc.service().is_some() => StopRoute::Service,
+        Ok(doc) if doc.is_persons() => StopRoute::Person,
+        Ok(doc) if doc.is_local_users() => StopRoute::Local,
+        Ok(_) => StopRoute::Inconclusive,
+        Err(SourceError::Api { code, .. }) if code == SOURCE_IS_SERVICE => StopRoute::Service,
+        Err(SourceError::Unsupported) => StopRoute::Unsupported,
+        Err(_) => StopRoute::Inconclusive,
     }
+}
+
+/// A stop whose reads of the server said nothing: refused, nothing changed.
+fn source_unreadable(host: &str) -> (String, String) {
+    err(
+        "source_unreadable",
+        format!(
+            "{host}'s credential source could not be read, so nothing was changed and this \
+             machine was not stopped there; try again"
+        ),
+    )
+}
+
+/// "Stop answering from here" where a machine answers for a person and the account
+/// service answers after an unbind (`doc` is a person's, plan 042 §3.7): with this
+/// machine bound, ONE compare-and-clear naming it (`unbind`; no plain-unbind retry, so
+/// an older server that refuses the field changes nothing) and nothing paused; with
+/// another machine bound, nothing sent and nothing paused (`another_machine_answers`;
+/// the view offers no stop there). The server's answer confirms it: it never binds a
+/// person's machine by itself, so no read-back is needed. Answers `source.unbind`'s shape
+/// with `service_answers: true` and `paused` the pause this machine already had there
+/// (`paused`), which a stop leaves as it is.
+async fn stop_over_service<U, UF>(
+    host: &str,
+    doc: &shed_core::models::SourceDocument,
+    me: Option<&MachineIdentity>,
+    paused: bool,
+    unbind: U,
+) -> Result<Value, (String, String)>
+where
+    U: FnOnce(String) -> UF,
+    UF: std::future::Future<Output = Result<shed_core::models::SourceUnbound, SourceError>>,
+{
+    let me_id = me.map(|m| m.id.as_str());
+    let read = Ok(doc.clone());
+    match stop_decision(&read, me_id) {
+        StopDecision::Unbind => {}
+        StopDecision::AnotherMachine(previous) => {
+            return Ok(json!({
+                "server": host,
+                "unbound": false,
+                "previous": previous,
+                "previous_was_this_machine": false,
+                "forgotten_machines": 0,
+                "paused": paused,
+                "verified": true,
+                "another_machine_answers": true,
+                "service_answers": false,
+                "fallback": doc.fallback_service().map(|_| "service"),
+            }));
+        }
+        StopDecision::Nobody | StopDecision::Unknown => {
+            return Ok(json!({
+                "server": host,
+                "unbound": false,
+                "previous": null,
+                "previous_was_this_machine": false,
+                "forgotten_machines": 0,
+                "paused": paused,
+                "verified": true,
+                "service_answers": true,
+            }));
+        }
+    }
+    let Some(me) = me else {
+        return Err(err(
+            "machine_identity_unavailable",
+            "this machine has no identity, so nothing was sent".to_string(),
+        ));
+    };
+    let done = unbind(me.id.clone()).await.map_err(|e| {
+        if is_source_moved(&e) {
+            err(
+                "service_source_moved",
+                format!(
+                    "another machine took over as your credential source on {host}; nothing \
+                     was cleared"
+                ),
+            )
+        } else {
+            refusal(host, &e, "unbind")
+        }
+    })?;
+    let previous = done.previous.as_ref();
+    Ok(json!({
+        "server": host,
+        "unbound": done.unbound,
+        "previous": previous.map(|p| json!({
+            "id": display_source_text(&p.id, SOURCE_TEXT_MAX_BYTES),
+            "name": display_source_text(&p.name, SOURCE_TEXT_MAX_BYTES),
+        })),
+        "previous_was_this_machine": previous.is_some_and(|p| p.id == me.id),
+        "forgotten_machines": done.forgotten_machines,
+        "paused": paused,
+        "verified": true,
+        "service_answers": true,
+    }))
 }
 
 /// What a stop does once this machine's stream has stopped, from a fresh read of the
@@ -724,8 +889,15 @@ fn refusal(host: &str, e: &SourceError, what: &str) -> (String, String) {
 /// reopen its delivery stream to `host` so it connects at once. Answers `{row,
 /// woke_source}` (`woke_source`: a stream was reopened).
 ///
-/// One request, never retried: a refusal is reported in fixed words ([`refusal`]). An unknown `host` is `bad_request`; no identity is
-/// `machine_identity_unavailable`, with the reason, and nothing is sent.
+/// The move names a machine the server must have seen: this machine's stream is what
+/// shows it (a person's, refused `SOURCE_IS_SERVICE`, is remembered all the same), so
+/// the move ALWAYS waits for that stream's first attempt ([`RESUME_FIRST_ATTEMPT`] at
+/// most; at once unless it is still connecting). A move refused as an unknown machine
+/// restarts the stream, waits for its attempt again and is sent once more; a second
+/// such refusal is `machine_not_introduced` in fixed words ([`use_introducing`]). Any
+/// other refusal is reported in fixed words ([`refusal`]). An unknown `host` is
+/// `bad_request`; no identity is `machine_identity_unavailable`, with the reason, and
+/// nothing is sent.
 pub async fn use_this_machine(
     servers: &Resolver,
     rt: Option<&DeliveryRuntime>,
@@ -753,7 +925,7 @@ pub async fn use_this_machine(
         )
     })?;
     if let Some(rt) = rt {
-        let was_paused = rt.resume(host).map_err(|_| {
+        rt.resume(host).map_err(|_| {
             err(
                 "action_failed",
                 format!(
@@ -761,25 +933,146 @@ pub async fn use_this_machine(
                 ),
             )
         })?;
-        // After "Stop answering from here" the server has forgotten this machine, and a
-        // move to a machine it has not seen is refused: let the stream that now runs
-        // again reach it first (with no binding there, it is bound by arriving).
-        if was_paused {
+    }
+    // A move to a machine the server has not seen is refused: let this machine's stream
+    // (resumed, or settled on the account service) reach it first.
+    let wait = || async move {
+        if let Some(rt) = rt {
             rt.wait_first_attempt(host, RESUME_FIRST_ATTEMPT).await;
         }
-    }
-    let doc = client
-        .source_use(&me.id)
-        .await
-        .map_err(|e| refusal(host, &e, "move"))?;
+    };
+    // The resend waits for the very attempt its restart asked for (its wake number).
+    let restart = || {
+        let rt = rt?;
+        rt.retry_now(host).then_some(())?;
+        stream_of(rt, host).map(|s| s.wake_asked)
+    };
+    let answered = |n: u64| async move {
+        match rt {
+            Some(rt) => wait_wake_answered(rt, host, n, RESUME_FIRST_ATTEMPT).await,
+            None => false,
+        }
+    };
+    let doc = use_introducing(
+        || client.source_use(&me.id),
+        wait,
+        restart,
+        answered,
+        rt.is_some(),
+    )
+    .await
+    .map_err(|e| match e {
+        UseFailure::NotIntroduced => not_introduced(host),
+        UseFailure::Refused(e) => refusal(host, &e, "move"),
+    })?;
     let row = HostSource::from_document(host.to_string(), &doc, Some(&me.id));
     let woke_source = rt.is_some_and(|rt| rt.retry_now(host));
     Ok(json!({ "row": row, "woke_source": woke_source }))
 }
 
-/// How long "Answer from here" waits for a resumed stream's first attempt before the
-/// move.
+/// How long "Answer from here" waits for this machine's stream's first attempt before
+/// the move (and before the one resend).
 const RESUME_FIRST_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why a move was not made.
+#[derive(Debug)]
+enum UseFailure {
+    /// Refused as an unknown machine twice, around a restart of this machine's stream.
+    NotIntroduced,
+    /// Any other refusal (or the first unknown-machine one, with no stream to restart).
+    Refused(SourceError),
+}
+
+fn machine_not_found(e: &SourceError) -> bool {
+    matches!(e, SourceError::Api { code, .. } if code == SOURCE_MACHINE_NOT_FOUND)
+}
+
+/// `host`'s stream status in the runtime, if one runs.
+fn stream_of(
+    rt: &DeliveryRuntime,
+    host: &str,
+) -> Option<shed_desktop_core::delivery::source::delivery::StreamStatus> {
+    rt.streams()
+        .into_iter()
+        .find(|s| s.server == host)
+        .map(|s| s.status)
+}
+
+/// Waits, at most `bound`, until `host`'s stream has answered wake `n` (an attempt made
+/// for it resolved, or an admitted stream held it). `false` at the bound, or when no
+/// stream runs for `host` (or a new one replaced it and never saw `n`).
+async fn wait_wake_answered(
+    rt: &DeliveryRuntime,
+    host: &str,
+    n: u64,
+    bound: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        match stream_of(rt, host) {
+            None => return false,
+            Some(s) if s.wake_done >= n => return true,
+            Some(s) if s.wake_asked < n => return false,
+            Some(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// "Answer from here"'s sends: `wait` for this machine's stream's first attempt, `send`
+/// the move; refused as an unknown machine and `can_restart` (a source runtime runs),
+/// `restart` the stream (its wake number, or `None` when no stream runs), wait until
+/// the stream has `answered` that wake, and `send` once more. A restart that found no
+/// stream, an attempt not answered in time, or a second unknown machine is
+/// [`UseFailure::NotIntroduced`] (no resend where nothing introduced the machine).
+async fn use_introducing<S, SF, W, WF, R, A, AF>(
+    mut send: S,
+    mut wait: W,
+    mut restart: R,
+    mut answered: A,
+    can_restart: bool,
+) -> Result<shed_core::models::SourceDocument, UseFailure>
+where
+    S: FnMut() -> SF,
+    SF: std::future::Future<Output = Result<shed_core::models::SourceDocument, SourceError>>,
+    W: FnMut() -> WF,
+    WF: std::future::Future<Output = ()>,
+    R: FnMut() -> Option<u64>,
+    A: FnMut(u64) -> AF,
+    AF: std::future::Future<Output = bool>,
+{
+    wait().await;
+    match send().await {
+        Err(e) if machine_not_found(&e) && can_restart => {
+            let Some(n) = restart() else {
+                return Err(UseFailure::NotIntroduced);
+            };
+            if !answered(n).await {
+                return Err(UseFailure::NotIntroduced);
+            }
+            match send().await {
+                Err(e) if machine_not_found(&e) => Err(UseFailure::NotIntroduced),
+                other => other.map_err(UseFailure::Refused),
+            }
+        }
+        other => other.map_err(UseFailure::Refused),
+    }
+}
+
+/// The refusal of a move whose machine the server still did not know after this
+/// machine's stream was restarted to show it: fixed words.
+fn not_introduced(host: &str) -> (String, String) {
+    err(
+        "machine_not_introduced",
+        format!(
+            "{host} could not be reached to introduce this machine, so it cannot answer \
+             there yet; check the server, then try again"
+        ),
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -1026,6 +1319,285 @@ mod tests {
         assert_eq!(kind_of(&both), "other_machine");
     }
 
+    /// Plan 042 §3.7: a person's rows. The account service's document is `service`, with
+    /// `can_use` only where the server allows a machine; a machine bound over the
+    /// service is `this_machine` or `other_machine` (never `service`), with `fallback`
+    /// naming the service. A local user's rows can be used and have no fallback.
+    #[test]
+    fn a_persons_rows_say_whether_a_machine_may_answer() {
+        const LAPTOP: &str = "9a60b03902c5bf02d5b6da8f8cc14657";
+        let fixture = |name: &str| match name {
+            "service" => include_str!("../../../../crates/fixtures/sources/service.json"),
+            "off" => {
+                include_str!("../../../../crates/fixtures/sources/service-not-delivering.json")
+            }
+            "allowed" => {
+                include_str!("../../../../crates/fixtures/sources/service-machine-allowed.json")
+            }
+            _ => include_str!("../../../../crates/fixtures/sources/machine-over-service.json"),
+        };
+        let shown = |name: &str, me: &str| list_row(&row_of(fixture(name), Some(me)), None, false);
+        for name in ["service", "off"] {
+            let r = shown(name, LAPTOP);
+            assert_eq!(
+                (
+                    r["kind"].clone(),
+                    r["can_use"].clone(),
+                    r["fallback"].clone()
+                ),
+                (json!("service"), json!(false), Value::Null),
+                "{name}"
+            );
+        }
+        let r = shown("allowed", LAPTOP);
+        assert_eq!(
+            (
+                r["kind"].clone(),
+                r["can_use"].clone(),
+                r["fallback"].clone()
+            ),
+            (json!("service"), json!(true), Value::Null)
+        );
+        assert_eq!(r["url"], "https://accounts.example.test");
+        assert_eq!(r["machine"], Value::Null);
+        let r = shown("bound", LAPTOP);
+        assert_eq!(
+            (
+                r["kind"].clone(),
+                r["can_use"].clone(),
+                r["fallback"].clone()
+            ),
+            (json!("this_machine"), json!(true), json!("service"))
+        );
+        assert_eq!(
+            (r["url"].clone(), r["state"].clone()),
+            (Value::Null, Value::Null)
+        );
+        assert_eq!(r["machine"], json!({"id": LAPTOP, "name": "laptop"}));
+        let r = shown("bound", ME);
+        assert_eq!(
+            (r["kind"].clone(), r["fallback"].clone()),
+            (json!("other_machine"), json!("service"))
+        );
+        for bound in [Some(ME), None] {
+            let r = list_row(&row_of(&machine_doc(bound), Some(ME)), None, false);
+            assert_eq!(
+                (r["can_use"].clone(), r["fallback"].clone()),
+                (json!(true), Value::Null)
+            );
+        }
+        let r = list_row(
+            &HostSource::from_error("mini".into(), &SourceError::Unsupported),
+            None,
+            false,
+        );
+        assert_eq!(r["fallback"], Value::Null);
+    }
+
+    fn not_found() -> SourceError {
+        api(404, SOURCE_MACHINE_NOT_FOUND, "ghp_SENTINEL")
+    }
+
+    fn doc_of(text: &str) -> SourceDocument {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// Runs [`use_introducing`] over scripted answers, recording each step in order.
+    async fn introduce(
+        answers: Vec<Result<SourceDocument, SourceError>>,
+        can_restart: bool,
+    ) -> (Result<SourceDocument, UseFailure>, Vec<&'static str>) {
+        introduce_with(answers, can_restart, Some(4), true).await
+    }
+
+    /// [`introduce`] with what the restart gives (a wake number, or none) and whether the
+    /// stream answers that wake in time.
+    async fn introduce_with(
+        answers: Vec<Result<SourceDocument, SourceError>>,
+        can_restart: bool,
+        wake: Option<u64>,
+        in_time: bool,
+    ) -> (Result<SourceDocument, UseFailure>, Vec<&'static str>) {
+        let steps = std::sync::Mutex::new(Vec::new());
+        let answers = std::sync::Mutex::new(std::collections::VecDeque::from(answers));
+        let got = use_introducing(
+            || {
+                steps.lock().unwrap().push("send");
+                let next = answers.lock().unwrap().pop_front().expect("an answer");
+                async move { next }
+            },
+            || {
+                steps.lock().unwrap().push("wait");
+                async {}
+            },
+            || {
+                steps.lock().unwrap().push("restart");
+                wake
+            },
+            |n| {
+                assert_eq!(Some(n), wake, "the wake the restart asked for");
+                steps.lock().unwrap().push("answered");
+                async move { in_time }
+            },
+            can_restart,
+        )
+        .await;
+        (got, steps.into_inner().unwrap())
+    }
+
+    /// "Answer from here" always waits for this machine's stream's first attempt before
+    /// its move (plan 042 §3.7); an unknown machine restarts the stream, waits again and
+    /// sends once more; a second unknown machine is `machine_not_introduced` in fixed
+    /// words. Any other answer is sent once.
+    #[tokio::test]
+    async fn a_move_waits_for_the_stream_and_introduces_this_machine_once() {
+        let bound = || Ok(doc_of(&machine_doc(Some(ME))));
+        let (got, steps) = introduce(vec![bound()], true).await;
+        assert!(got.is_ok());
+        assert_eq!(steps, ["wait", "send"]);
+
+        let (got, steps) = introduce(vec![Err(not_found()), bound()], true).await;
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(steps, ["wait", "send", "restart", "answered", "send"]);
+
+        let (got, steps) = introduce(vec![Err(not_found()), Err(not_found())], true).await;
+        assert!(matches!(got, Err(UseFailure::NotIntroduced)), "{got:?}");
+        assert_eq!(steps, ["wait", "send", "restart", "answered", "send"]);
+
+        // No stream to wake, or the attempt it asked for not answered in time: not
+        // introduced, and no resend.
+        let (got, steps) = introduce_with(vec![Err(not_found())], true, None, true).await;
+        assert!(matches!(got, Err(UseFailure::NotIntroduced)), "{got:?}");
+        assert_eq!(steps, ["wait", "send", "restart"]);
+        let (got, steps) = introduce_with(vec![Err(not_found())], true, Some(2), false).await;
+        assert!(matches!(got, Err(UseFailure::NotIntroduced)), "{got:?}");
+        assert_eq!(steps, ["wait", "send", "restart", "answered"]);
+        let (code, words) = not_introduced("mini");
+        assert_eq!(code, "machine_not_introduced");
+        assert_eq!(
+            words,
+            "mini could not be reached to introduce this machine, so it cannot answer there \
+             yet; check the server, then try again"
+        );
+
+        // The resend's other refusal is reported as itself.
+        let (got, _) = introduce(
+            vec![Err(not_found()), Err(api(409, SOURCE_IS_SERVICE, "x"))],
+            true,
+        )
+        .await;
+        assert!(
+            matches!(got, Err(UseFailure::Refused(SourceError::Api { ref code, .. })) if code == SOURCE_IS_SERVICE),
+            "{got:?}"
+        );
+        // Any other first refusal is not resent; with no stream to restart, neither is
+        // an unknown machine.
+        for (first, can_restart) in [
+            (api(409, SOURCE_IS_SERVICE, "x"), true),
+            (api(500, "INTERNAL_ERROR", "x"), true),
+            (not_found(), false),
+        ] {
+            let (got, steps) = introduce(vec![Err(first)], can_restart).await;
+            assert!(matches!(got, Err(UseFailure::Refused(_))), "{got:?}");
+            assert_eq!(steps, ["wait", "send"]);
+        }
+    }
+
+    fn unbound_answer(id: &str) -> shed_core::models::SourceUnbound {
+        shed_core::models::SourceUnbound {
+            user: "ada".into(),
+            unbound: true,
+            previous: Some(shed_core::models::SourceMachineRef {
+                id: id.into(),
+                name: "laptop".into(),
+            }),
+            forgotten_machines: 0,
+        }
+    }
+
+    /// Plan 042 §3.7: a stop on a person's row with a fallback is ONE unbind naming this
+    /// machine, with no pause (the function holds no runtime to pause with) and no
+    /// read-back; where another machine is bound nothing is sent; a takeover meanwhile is
+    /// its own fixed words.
+    #[tokio::test]
+    async fn a_stop_over_the_service_unbinds_this_machine_and_pauses_nothing() {
+        const LAPTOP: &str = "9a60b03902c5bf02d5b6da8f8cc14657";
+        let doc = doc_of(include_str!(
+            "../../../../crates/fixtures/sources/machine-over-service.json"
+        ));
+        let laptop = MachineIdentity {
+            id: LAPTOP.into(),
+            name: "laptop".into(),
+        };
+        let sent = std::sync::Mutex::new(Vec::<String>::new());
+        let done = stop_over_service("mini", &doc, Some(&laptop), false, |id| {
+            sent.lock().unwrap().push(id.clone());
+            async move { Ok(unbound_answer(&id)) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*sent.lock().unwrap(), [LAPTOP]);
+        assert_eq!(
+            done,
+            json!({"server": "mini", "unbound": true,
+                   "previous": {"id": LAPTOP, "name": "laptop"},
+                   "previous_was_this_machine": true, "forgotten_machines": 0,
+                   "paused": false, "verified": true, "service_answers": true})
+        );
+
+        // A pause left from earlier is reported as it is (and not lifted or written).
+        let done = stop_over_service("mini", &doc, Some(&laptop), true, |id| async move {
+            Ok(unbound_answer(&id))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            (done["unbound"].clone(), done["paused"].clone()),
+            (json!(true), json!(true))
+        );
+
+        // Another machine of the person's answers: nothing is sent or paused.
+        let me = MachineIdentity {
+            id: ME.into(),
+            name: "box".into(),
+        };
+        let done = stop_over_service("mini", &doc, Some(&me), true, |_id| async {
+            panic!("nothing is sent where another machine answers")
+        })
+        .await
+        .unwrap();
+        assert_eq!(done["another_machine_answers"], true);
+        assert_eq!(done["fallback"], "service");
+        assert_eq!(
+            done["paused"], true,
+            "an earlier pause is reported, not changed"
+        );
+        assert_eq!(done["previous"], json!({"id": LAPTOP, "name": "laptop"}));
+
+        // Taken over between the read and the unbind: nothing was cleared, and nothing
+        // is said of a pause.
+        let e = stop_over_service("mini", &doc, Some(&laptop), false, |_id| async {
+            Err(api(409, SOURCE_MOVED, "ghp_SENTINEL"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            e,
+            (
+                "service_source_moved".to_string(),
+                "another machine took over as your credential source on mini; nothing was \
+                 cleared"
+                    .to_string()
+            )
+        );
+        let e = stop_over_service("mini", &doc, Some(&laptop), false, |_id| async {
+            Err(api(403, "FORBIDDEN", "ghp_SENTINEL"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.0, "forbidden");
+    }
+
     fn api(status: u16, code: &str, message: &str) -> SourceError {
         SourceError::Api {
             status,
@@ -1129,23 +1701,65 @@ mod tests {
         assert!(first.1.contains("nothing was cleared") && !words.contains("nothing"));
     }
 
-    /// An unbind where the account service answers is refused before any pause: from
-    /// the service's document (the shared fixtures) or its `SOURCE_IS_SERVICE` refusal;
-    /// a machine's document, nobody, or a failed read is not the service.
+    /// A stop's route from its read (finding 1 of the A2 review): the account service's
+    /// document or refusal is nothing to stop; only a local user's document (no
+    /// `machine_source`) leads to a pause; a person's document to an unbind with no
+    /// pause; a read that says nothing (busy, unreachable, another refusal) to nothing at
+    /// all.
     #[test]
-    fn the_service_is_told_from_the_sources_read() {
+    fn a_stop_pauses_only_on_a_local_users_document() {
         let doc = |t: &str| Ok(serde_json::from_str::<SourceDocument>(t).unwrap());
         for t in [
             include_str!("../../../../crates/fixtures/sources/service.json"),
             include_str!("../../../../crates/fixtures/sources/service-not-delivering.json"),
+            include_str!("../../../../crates/fixtures/sources/service-machine-allowed.json"),
         ] {
-            assert!(answers_by_service(&doc(t)));
+            assert_eq!(stop_route(&doc(t)), StopRoute::Service);
         }
-        assert!(answers_by_service(&Err(api(409, SOURCE_IS_SERVICE, "x"))));
-        assert!(!answers_by_service(&doc(&machine_doc(Some(ME)))));
-        assert!(!answers_by_service(&doc(&machine_doc(None))));
-        assert!(!answers_by_service(&Err(api(403, "FORBIDDEN", "x"))));
-        assert!(!answers_by_service(&Err(SourceError::Unsupported)));
+        assert_eq!(
+            stop_route(&Err(api(409, SOURCE_IS_SERVICE, "x"))),
+            StopRoute::Service
+        );
+        assert_eq!(
+            stop_route(&doc(include_str!(
+                "../../../../crates/fixtures/sources/machine-over-service.json"
+            ))),
+            StopRoute::Person
+        );
+        assert_eq!(stop_route(&doc(&machine_doc(Some(ME)))), StopRoute::Local);
+        assert_eq!(stop_route(&doc(&machine_doc(None))), StopRoute::Local);
+        // An empty or malformed answer is no evidence of a local user: nothing is paused.
+        for t in [
+            "{}",
+            r#"{"user":"","binding":null,"machines":[]}"#,
+            r#"{"user":"ada","binding":null,"machines":[],"machine_source":true}"#,
+            r#"{"user":"ada","binding":null,"machines":[],"machine_source":"later"}"#,
+        ] {
+            assert_eq!(stop_route(&doc(t)), StopRoute::Inconclusive, "{t}");
+        }
+        assert_eq!(
+            stop_route(&Err(SourceError::Unsupported)),
+            StopRoute::Unsupported
+        );
+        for e in [
+            SourceError::Busy {
+                retry_after: None,
+                message: "x".into(),
+            },
+            SourceError::Shed(ShedError::Transport("x".into())),
+            SourceError::Shed(ShedError::Decode("x".into())),
+            api(403, "FORBIDDEN", "x"),
+            api(500, "INTERNAL_ERROR", "x"),
+        ] {
+            assert_eq!(stop_route(&Err(e)), StopRoute::Inconclusive);
+        }
+        let (code, words) = source_unreadable("mini");
+        assert_eq!(code, "source_unreadable");
+        assert_eq!(
+            words,
+            "mini's credential source could not be read, so nothing was changed and this \
+             machine was not stopped there; try again"
+        );
     }
 
     /// After the pause a stop unbinds only on a read that names this machine; another

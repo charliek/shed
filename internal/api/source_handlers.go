@@ -344,20 +344,33 @@ func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := sourcesResponse(v)
-	if policy == delivery.PolicyServiceOrMachine {
-		if v.Binding == nil {
-			// The account service answers; a remembered machine may be bound.
-			writeJSON(w, http.StatusOK, s.serviceSources(user, resp.Machines, config.MachineSourceAllowed))
-			return
-		}
-		fallback := s.serviceRef()
-		resp.MachineSource, resp.Fallback = config.MachineSourceAllowed, &fallback
+	if policy == delivery.PolicyServiceOrMachine && v.Binding == nil {
+		// The account service answers; a remembered machine may be bound.
+		writeJSON(w, http.StatusOK, s.serviceSources(user, resp.Machines, config.MachineSourceAllowed))
+		return
 	}
+	s.withFallback(user, &resp)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// withFallback adds a person's two members to the document of a machine
+// bound for them (plan 042, section 3.5): "machine_source": "allowed" and
+// "fallback" naming the account service, which answers again after an
+// unbind. A local user's document, and one with no binding, are left as
+// they are. GET /api/sources and a successful POST /api/sources/use answer
+// the same document.
+func (s *Server) withFallback(user string, resp *config.SourcesResponse) {
+	if resp.Binding == nil || s.cfg.SourcePolicy(user) != delivery.PolicyServiceOrMachine {
+		return
+	}
+	fallback := s.serviceRef()
+	resp.MachineSource, resp.Fallback = config.MachineSourceAllowed, &fallback
 }
 
 // handleUseSource is POST /api/sources/use (`shed source use`): make a
 // machine that has presented itself for the user their credential source.
+// For a person the answer carries "machine_source" and "fallback" as GET
+// /api/sources does (withFallback).
 // Body {"machine_id":"<32 hex>"} and, for an admin, "user". The move is
 // Registry.Move: the store is changed first, then, under the user's gate,
 // the old machine's streams are closed and the requests sent to it dropped.
@@ -440,7 +453,9 @@ func (s *Server) handleUseSource(w http.ResponseWriter, r *http.Request) {
 	if sourceMovedHook != nil {
 		sourceMovedHook()
 	}
-	writeJSON(w, http.StatusOK, sourcesResponse(res.View))
+	resp := sourcesResponse(res.View)
+	s.withFallback(user, &resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleUnbindSource is POST /api/sources/unbind (`shed source unbind`):

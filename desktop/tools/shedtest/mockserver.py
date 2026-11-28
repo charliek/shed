@@ -149,6 +149,13 @@ SERVICE_SOURCE_DOCUMENT = json.loads((_SOURCE_SHAPES / "service.json").read_text
 SERVICE_NOT_DELIVERING_DOCUMENT = json.loads(
     (_SOURCE_SHAPES / "service-not-delivering.json").read_text())
 SOURCE_IS_SERVICE_BODY = json.loads((_SOURCE_SHAPES / "source-is-service.json").read_text())
+#: A person's documents where a machine of theirs may answer (plan 042 §3.5): the account
+#: service answering with the remembered machines listed (`machine_source: allowed`), and
+#: a machine bound over it (`fallback` naming the service).
+SERVICE_MACHINE_ALLOWED_DOCUMENT = json.loads(
+    (_SOURCE_SHAPES / "service-machine-allowed.json").read_text())
+MACHINE_OVER_SERVICE_DOCUMENT = json.loads(
+    (_SOURCE_SHAPES / "machine-over-service.json").read_text())
 
 #: The contract's `records/accept/none.json` record: a shed from before delivery.
 NONE_RECORD = {"state": "none"}
@@ -346,7 +353,10 @@ NOT_SOURCE_ACTIVE = {
 # no machine bound (after an unbind), the first machine whose stream arrives is bound, as
 # on the server. A user the account service answers for (`serve_service_source`, plan
 # 040 §3.2) is refused `409 SOURCE_IS_SERVICE` (the shared fixture's body) on the stream,
-# the answer, the move and the unbind routes. An unbind naming a `machine_id` is a
+# the answer, the move and the unbind routes. A person where a machine of theirs may
+# answer instead (`serve_person_source`, plan 042 §3.3) has each stream remembered and,
+# while none is bound, refused `409 SOURCE_IS_SERVICE`; a move binds, and an unbind
+# clears the binding and keeps the machines. An unbind naming a `machine_id` is a
 # compare-and-clear, as on the server: while another machine is bound it is refused
 # `409 SOURCE_MOVED` and nothing changes (`unbind_like_v011` makes it a v0.11 server,
 # which refuses the field `400 INVALID_REQUEST`).
@@ -360,6 +370,8 @@ _MACHINE_ID_RE = re.compile(r"[0-9a-f]{32}")
 # The answers a scripted move (`source_use_script`) gives, by status — the codes the
 # server's `handleUseSource` (`internal/api/source_handlers.go`) writes.
 _SOURCE_USE_REFUSALS: dict[int, dict] = {
+    404: {"error": {"code": "SOURCE_MACHINE_NOT_FOUND",
+                    "message": "this server has not seen that machine"}},
     403: {"error": {"code": "FORBIDDEN",
                     "message": "a script key cannot see or move a credential source"}},
     500: {"error": {"code": "INTERNAL_ERROR",
@@ -479,6 +491,11 @@ class MockShedServer:
         self._src_armed = False
         # The account service answers (None: machines do): "" or "not_delivering".
         self._src_service: str | None = None
+        # A person on a server where a machine of theirs may answer instead of the
+        # account service (plan 042 §3.1's `service_or_machine`): the service answers
+        # until a machine is bound by a move, a stream is never bound by arriving, and
+        # an unbind keeps the remembered machines.
+        self._src_person = False
         self._src_bound: str | None = None  # the bound machine's id
         self._src_generation = 0
         # id -> {"name", "first_seen", "connected" (None: its live slots decide)}
@@ -498,6 +515,7 @@ class MockShedServer:
         # The next GETs answer 503 SOURCE_BUSY (with this Retry-After) this many times.
         self._src_busy_left = 0
         self._src_busy_retry_after = "1"
+        self._src_busy_skip = 0  # GETs answered as usual before the busy ones
         # The next GETs that take their document on arrival and answer it this many
         # seconds later (a read overtaken in transit), one entry per GET.
         self._src_late_reads: list[float] = []
@@ -948,9 +966,39 @@ class MockShedServer:
         with self._dlv_cond:
             self._src_armed = True
             self._src_service = state
+            self._src_person = False
             self._src_bound = None
             self._src_machines.clear()
             self._dlv_end_all_locked()
+
+    def serve_person_source(self) -> None:
+        """Become a directory server on which a machine of this person's may answer
+        instead of the account service (plan 042 §3.3, policy `service_or_machine`).
+        `GET /api/sources` is the account service's document with the remembered
+        machines and `machine_source: allowed` while none is bound, else the machine's
+        with `fallback` naming the service. A stream is remembered and, with no machine
+        bound, refused `409 SOURCE_IS_SERVICE` (never bound by arriving); a move binds a
+        remembered machine; an unbind clears the binding, keeps the machines and ends
+        the streams. Starts with nothing remembered or bound, every live stream ended."""
+        with self._dlv_cond:
+            self._src_armed = True
+            self._src_person = True
+            self._src_service = None
+            self._src_bound = None
+            self._src_machines.clear()
+            self._dlv_end_all_locked()
+
+    def forget_machines(self) -> None:
+        """The server forgets every remembered machine and the binding (what an upgrade
+        under a running app, or an eviction, looks like to the app)."""
+        with self._dlv_cond:
+            self._src_bound = None
+            self._src_machines.clear()
+            self._dlv_cond.notify_all()
+
+    def remembered_machines(self) -> list[str]:
+        with self._dlv_cond:
+            return list(self._src_machines)
 
     def stop_service_source(self) -> None:
         """The account service no longer answers for this user (the name moved to the
@@ -980,11 +1028,13 @@ class MockShedServer:
                 "connected": True})
             self._src_move_locked(machine_id)
 
-    def source_busy(self, times: int, retry_after: str = "1") -> None:
-        """Answer the next `times` source reads 503 SOURCE_BUSY with `Retry-After`."""
+    def source_busy(self, times: int, retry_after: str = "1", skip: int = 0) -> None:
+        """Answer the next `times` source reads 503 SOURCE_BUSY with `Retry-After`, after
+        `skip` reads answered as usual."""
         with self._dlv_cond:
             self._src_busy_left = times
             self._src_busy_retry_after = retry_after
+            self._src_busy_skip = skip
 
     def source_reads_late(self, *delays: float) -> None:
         """The next source reads each take the document as they arrive and answer it
@@ -1054,12 +1104,25 @@ class MockShedServer:
         if self._src_service is not None:
             doc = SERVICE_NOT_DELIVERING_DOCUMENT if self._src_service else SERVICE_SOURCE_DOCUMENT
             return json.loads(json.dumps(doc))
+        if self._src_person and self._src_bound is None:
+            doc = json.loads(json.dumps(SERVICE_MACHINE_ALLOWED_DOCUMENT))
+            doc["user"] = "mock-user"
+            doc["machines"] = self._src_machine_list()
+            return doc
         binding = None
         if self._src_bound is not None:
             ref = [{"kind": "machine", "id": self._src_bound}]
             binding = {"delivery": ref, "signing": list(ref),
                        "bound_at": "2026-11-16T10:00:00Z", "bound_by": "mock-user",
                        "generation": self._src_generation}
+        doc = {"user": "mock-user", "binding": binding, "machines": self._src_machine_list()}
+        if self._src_person:
+            doc["machine_source"] = "allowed"
+            doc["fallback"] = dict(MACHINE_OVER_SERVICE_DOCUMENT["fallback"])
+        return doc
+
+    def _src_machine_list(self) -> list[dict]:
+        """The remembered machines as the document lists them (caller holds _dlv_cond)."""
         machines = []
         for mid, m in self._src_machines.items():
             connected = m["connected"]
@@ -1068,7 +1131,7 @@ class MockShedServer:
             machines.append({"id": mid, "name": m["name"], "key_fingerprint": "SHA256:mock",
                              "first_seen": m["first_seen"], "connected": connected,
                              "namespaces": []})
-        return {"user": "mock-user", "binding": binding, "machines": machines}
+        return machines
 
     def _src_move_locked(self, mid: str) -> None:
         """Bind `mid` (caller holds _dlv_cond). As the real server's move, and at
@@ -1099,7 +1162,9 @@ class MockShedServer:
                 return None
             self._src_gets += 1
             self._dlv_cond.notify_all()
-            if self._src_busy_left > 0:
+            if self._src_busy_skip > 0:
+                self._src_busy_skip -= 1
+            elif self._src_busy_left > 0:
                 self._src_busy_left -= 1
                 return "busy", self._src_busy_retry_after, 0.0
             delay = self._src_late_reads.pop(0) if self._src_late_reads else 0.0
@@ -1176,13 +1241,14 @@ class MockShedServer:
             if bound is not None:
                 previous = {"id": bound,
                             "name": self._src_machines.get(bound, {}).get("name", "")}
-            forgotten = len(self._src_machines)
+            forgotten = 0 if self._src_person else len(self._src_machines)
             if bound is not None:
                 self._src_bound = None
                 self._src_generation += 1
-                self._src_machines.clear()
+                if not self._src_person:  # a person's unbind keeps their machines
+                    self._src_machines.clear()
                 self._dlv_end_all_locked()
-            if self._src_late_admits:
+            if self._src_late_admits and not self._src_person:
                 mid, name = self._src_late_admits.pop(0)
                 self._src_machines[mid] = {"name": name, "connected": False,
                                            "first_seen": "2026-11-16T09:30:00Z"}
@@ -1205,6 +1271,10 @@ class MockShedServer:
         if mid not in self._src_machines:
             self._src_machines[mid] = {"name": name or "", "connected": None,
                                        "first_seen": "2026-11-16T09:30:00Z"}
+        if self._src_person and self._src_bound is None:
+            # Remembered, never bound by arriving: the account service answers.
+            self._dlv_cond.notify_all()
+            return 409, _source_is_service()
         if self._src_bound is None:
             self._src_bound = mid
             self._src_generation += 1
@@ -1377,7 +1447,8 @@ class MockShedServer:
         with self._dlv_cond:
             known = self._dlv_pending.get(rid) or self._dlv_done.get(rid)
             bound = self._src_bound if self._src_armed else None
-            if self._src_armed and self._src_service is not None:
+            if self._src_armed and (self._src_service is not None
+                                    or (self._src_person and bound is None)):
                 status, body = 409, _source_is_service()
             elif bound is not None and mid != bound:
                 status, body = 403, _not_source_body(

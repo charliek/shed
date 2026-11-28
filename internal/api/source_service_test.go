@@ -188,10 +188,18 @@ func TestDirectoryUserSourceRoutes(t *testing.T) {
 				t.Fatal("the stream bound the machine")
 			}
 
-			// use binds it; the stream opens; the routes follow the binding.
+			// use binds it, answering the document GET answers now (the
+			// machine, with the service as its fallback); the stream opens; the
+			// routes follow the binding.
+			want := canonical(t, []byte(`{"kind":"service","url":"https://accounts.example.test"}`))
 			r = useSource(h, aliceFP, `{"machine_id":"`+alice.ID+`"}`)
-			if r.code != http.StatusOK || json.Unmarshal(r.body, &doc) != nil || doc.Binding.MachineID() != alice.ID {
+			doc = config.SourcesResponse{}
+			if r.code != http.StatusOK || json.Unmarshal(r.body, &doc) != nil || doc.Binding.MachineID() != alice.ID ||
+				doc.MachineSource != config.MachineSourceAllowed || doc.Fallback == nil || canonical(t, mustMarshal(t, doc.Fallback)) != want {
 				t.Fatalf("use = %d %s", r.code, r.body)
+			}
+			if got := getSources(h, aliceFP, ""); got.code != http.StatusOK || canonical(t, got.body) != canonical(t, r.body) {
+				t.Fatalf("use answered %s, GET answers %s", r.body, got.body)
 			}
 			if code, ec := streamCode(t, h, aliceFP, "/api/delivery/requests"); code != http.StatusOK {
 				t.Fatalf("stream after use = %d %s", code, ec)
@@ -206,7 +214,6 @@ func TestDirectoryUserSourceRoutes(t *testing.T) {
 				notService(t, route.method+" "+route.path+" when bound", do(h, credsAs(aliceFP), route.method, route.path, "{}"))
 			}
 			r = getSources(h, aliceFP, "")
-			want := canonical(t, []byte(`{"kind":"service","url":"https://accounts.example.test"}`))
 			if r.code != http.StatusOK || json.Unmarshal(r.body, &doc) != nil || doc.Binding.MachineID() != alice.ID ||
 				doc.MachineSource != config.MachineSourceAllowed || doc.Fallback == nil || canonical(t, mustMarshal(t, doc.Fallback)) != want {
 				t.Fatalf("the document when bound = %d %s", r.code, r.body)

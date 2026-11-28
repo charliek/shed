@@ -33,14 +33,23 @@
 //!   resolving only to loopback); anything else must be `https://` with a pinned
 //!   certificate fingerprint. Every mode, test mode included.
 //!
-//! * **The account service is a settled state** (plan 040 §3.9). On a directory server
-//!   the account service, not a machine, answers for a directory user, and the stream
-//!   route refuses `409 SOURCE_IS_SERVICE`. That is no failure to retry: the client stops
-//!   reconnecting ([`StreamState::Service`]) and asks again only when its
-//!   [`SourceCheck`] (the shell's `GET /api/sources`, which needs the control scope this
-//!   client does not hold) says the service no longer answers, checked every
-//!   [`SERVICE_RECHECK`] and whenever the server list changes. With no check, the
-//!   stream itself is tried again on that schedule.
+//! * **The account service is a settled state** (plan 040 §3.9, plan 042 §3.7). On a
+//!   directory server the account service, not a machine, answers for a directory user
+//!   until they bind a machine, and the stream route refuses `409 SOURCE_IS_SERVICE`.
+//!   That is no failure to retry: the client stops reconnecting
+//!   ([`StreamState::Service`]) and asks again only when its [`SourceCheck`] (the shell's
+//!   `GET /api/sources`, which needs the control scope this client does not hold) says
+//!   the service no longer answers ([`ServiceCheck::NotService`]: the stream opens
+//!   again), or that the server allows a machine and does not know this one
+//!   ([`ServiceCheck::Present`]: ONE stream attempt, which the server remembers and
+//!   refuses, then settled again). It checks every [`MACHINE_RECHECK`] while the last
+//!   check said machines are allowed there (and before any check has said), every
+//!   [`SERVICE_RECHECK`] otherwise (and always with no check, when the stream itself is
+//!   tried again), and whenever the server list changes. A presentation that fails
+//!   before the server admits it goes back to the checks (after any `Retry-After`), not
+//!   to the backoff. A wake ([`DeliveryClient::with_wake`], after this machine was made
+//!   the source) opens a settled stream or cuts a backoff short at once, and leaves a
+//!   stream the server admitted alone.
 //!
 //! [`StreamStatus`] is what a shell shows: a state, a last error CLASS (never a server's
 //! message or a value), and counters. An answer's refusal is reported by the contract's
@@ -92,21 +101,55 @@ pub const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const REFRESH_CHECK: Duration = Duration::from_secs(30);
 /// One answer POST's bound, from send to the response's end.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a server whose stream was refused `SOURCE_IS_SERVICE` is checked again.
+/// How often a server whose stream was refused `SOURCE_IS_SERVICE` is checked again
+/// where no machine may answer.
 pub const SERVICE_RECHECK: Duration = Duration::from_secs(300);
+/// How often it is checked while the server allows a machine to answer for the user
+/// (plan 042 §3.7): a bind made elsewhere (the CLI, an admin) connects the stream, and
+/// a server that forgot this machine is presented to, within this.
+pub const MACHINE_RECHECK: Duration = Duration::from_secs(30);
 /// How much of a refusal's body is read.
 const MAX_ERROR_BODY: usize = 4 << 10;
 
 /// What a re-check of a server settled on the account service found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceCheck {
-    /// The account service still answers for the user there: stay settled.
+    /// The account service still answers for the user there, and no machine may (or the
+    /// server does not say): stay settled, checking every [`Timing::service_recheck`].
     Service,
+    /// The account service still answers, a machine of the user's may be bound there
+    /// instead, and the server knows this one: stay settled, checking every
+    /// [`Timing::machine_recheck`].
+    Allowed,
+    /// As [`Self::Allowed`], but the server does not know this machine (it was upgraded
+    /// under a running app, or evicted it): make ONE stream attempt, which the server
+    /// remembers and refuses, then settle again.
+    Present,
     /// It no longer does (a machine answers, or nobody yet): open the stream again.
     NotService,
+    /// It no longer does because a machine of the user's is bound over it, where machines
+    /// are allowed (a person's document with a `fallback`): open the stream again, and
+    /// keep the shorter clock for when the service answers again.
+    MachineBound,
     /// The check could not tell (the server could not be reached or read): stay
     /// settled and ask at the next re-check.
     Unknown,
+}
+
+impl ServiceCheck {
+    /// What the document this answer was read from said of machines on the server:
+    /// allowed (`Allowed`, `Present`, `MachineBound`), not allowed (`Service`, and
+    /// `NotService`: a document with no `machine_source`, or a server older than the
+    /// route), or nothing (`Unknown`).
+    pub fn machines_allowed(self) -> Option<bool> {
+        match self {
+            ServiceCheck::Allowed | ServiceCheck::Present | ServiceCheck::MachineBound => {
+                Some(true)
+            }
+            ServiceCheck::Service | ServiceCheck::NotService => Some(false),
+            ServiceCheck::Unknown => None,
+        }
+    }
 }
 
 /// A [`SourceCheck`]'s answer.
@@ -143,8 +186,12 @@ pub struct Timing {
     pub answer_timeout: Duration,
     pub header_timeout: Duration,
     pub refresh_check: Duration,
-    /// How often a server settled on the account service is checked again.
+    /// How often a server settled on the account service is checked again where no
+    /// machine may answer.
     pub service_recheck: Duration,
+    /// How often it is checked while machines may answer there, and before the first
+    /// check has said; never longer than `service_recheck`.
+    pub machine_recheck: Duration,
 }
 
 impl Default for Timing {
@@ -158,6 +205,20 @@ impl Default for Timing {
             header_timeout: HEADER_TIMEOUT,
             refresh_check: REFRESH_CHECK,
             service_recheck: SERVICE_RECHECK,
+            machine_recheck: MACHINE_RECHECK,
+        }
+    }
+}
+
+impl Timing {
+    /// The wait before the next re-check of a settled stream: `machine_recheck` (at most
+    /// `service_recheck`) while machines may answer there or nothing has said yet
+    /// (`allowed` `None`), `service_recheck` once a check said they may not. A client
+    /// with no check waits `service_recheck` (its `settle`).
+    pub fn recheck(&self, allowed: Option<bool>) -> Duration {
+        match allowed {
+            Some(false) => self.service_recheck,
+            _ => self.machine_recheck.min(self.service_recheck),
         }
     }
 }
@@ -371,6 +432,16 @@ pub struct StreamStatus {
     pub dropped: u64,
     /// Re-checks made while settled on the account service.
     pub service_checks: u64,
+    /// The last wake asked for ([`crate::tasks::SourceTasks::restart`]); not shown.
+    #[serde(skip)]
+    pub wake_asked: u64,
+    /// The wake the attempt under way (or the last one) answers; not shown.
+    #[serde(skip)]
+    pub wake_attempt: u64,
+    /// The last wake answered: an attempt made for it has resolved (refused, failed or
+    /// admitted), or a stream the server admitted held it. Not shown.
+    #[serde(skip)]
+    pub wake_done: u64,
 }
 
 /// A status shared between a stream's task and its readers.
@@ -413,11 +484,46 @@ pub fn percent_encode_name(name: &str) -> String {
     out
 }
 
+/// Resolves, with its value, when `wake` holds a change not yet seen (marking it seen);
+/// never without one.
+async fn woken(wake: &mut Option<watch::Receiver<u64>>) -> u64 {
+    if let Some(w) = wake.as_mut() {
+        if w.changed().await.is_ok() {
+            return *w.borrow_and_update();
+        }
+    }
+    std::future::pending::<u64>().await
+}
+
+/// What a settled stream's wait listens to besides the shutdown.
+struct Waits<'a> {
+    recheck: &'a mut Option<watch::Receiver<u64>>,
+    wake: &'a mut Option<watch::Receiver<u64>>,
+    /// No automatic check before this long from now (a refused presentation's
+    /// `Retry-After`), whatever else wakes the wait; a wake still opens at once.
+    floor: Option<Duration>,
+}
+
+/// How a settled stream's wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// The account service no longer answers: open the stream again.
+    Open,
+    /// The server should meet this machine: one attempt, then settled again.
+    Present,
+    /// A wake (its value): open the stream at once, for that wake.
+    Woken(u64),
+    /// Shutdown.
+    Shutdown,
+}
+
 /// How one stream ended.
 #[derive(Debug)]
 struct StreamEnd {
     /// `None`: shutdown.
     class: Option<ErrorClass>,
+    /// The server admitted the stream (a `200` with a stream id) before it ended.
+    admitted: bool,
     held: Duration,
     retry_after: Option<Duration>,
 }
@@ -426,6 +532,7 @@ impl StreamEnd {
     fn shutdown() -> Self {
         StreamEnd {
             class: None,
+            admitted: false,
             held: Duration::ZERO,
             retry_after: None,
         }
@@ -433,6 +540,7 @@ impl StreamEnd {
     fn refused(class: ErrorClass) -> Self {
         StreamEnd {
             class: Some(class),
+            admitted: false,
             held: Duration::ZERO,
             retry_after: None,
         }
@@ -543,6 +651,10 @@ pub struct DeliveryClient {
     check: Option<SourceCheck>,
     /// Bumped when the server list changes: a settled client checks at once.
     recheck: Option<watch::Receiver<u64>>,
+    /// Bumped to try a stream at once (after this machine was made the source): a
+    /// settled client opens one without checking, one waiting out a backoff stops
+    /// waiting, and one holding an admitted stream keeps it.
+    wake: Option<watch::Receiver<u64>>,
 }
 
 impl DeliveryClient {
@@ -613,6 +725,7 @@ impl DeliveryClient {
             timing: Timing::default(),
             check: None,
             recheck: None,
+            wake: None,
         })
     }
 
@@ -634,6 +747,13 @@ impl DeliveryClient {
         self
     }
 
+    /// The same client trying a stream at once whenever `wake` changes (a change seen
+    /// while a stream is admitted, or before it was, is spent on it).
+    pub fn with_wake(mut self, wake: Option<watch::Receiver<u64>>) -> Self {
+        self.wake = wake;
+        self
+    }
+
     /// Holds a stream, opening a new one each time it ends, until `shutdown` reads
     /// `true`. Each request read is answered by `answerer`; `status` is kept current.
     pub async fn run(
@@ -644,25 +764,59 @@ impl DeliveryClient {
     ) {
         let mut last: Option<Duration> = None;
         let mut recheck = self.recheck.clone();
+        let mut wake = self.wake.clone();
+        // What the last re-check said of machines on this server (`None`: nothing yet),
+        // kept whether that check settled or opened the stream.
+        let mut allowed: Option<bool> = None;
+        // The attempt about to be made is a one-shot presentation (`Present`).
+        let mut presenting = false;
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            let end = self.one_stream(&answerer, &status, shutdown.clone()).await;
+            let end = self
+                .one_stream(&answerer, &status, shutdown.clone(), &mut wake)
+                .await;
+            // The attempt a wake asked for has resolved.
+            bump(&status, |s| s.wake_done = s.wake_done.max(s.wake_attempt));
             let Some(class) = end.class else { break };
-            if class == ErrorClass::SourceIsService {
-                // Settled: no backoff, no reconnect, until a re-check finds the account
-                // service no longer answers here.
-                set_state(&status, StreamState::Service, Some(class));
-                if !self.settle(&status, &shutdown, &mut recheck).await {
-                    break;
-                }
-                set_state(&status, StreamState::Connecting, None);
-                last = None;
-                continue;
-            }
             if class == ErrorClass::Unauthorized {
                 self.creds.refused();
+            }
+            // A presentation that failed before admission (no connection, a 429 while
+            // being remembered, …) is not a stream to reconnect: back to the settled
+            // checks, after any `Retry-After`. One the server admitted is a stream.
+            let failed_presentation = presenting && !end.admitted;
+            presenting = false;
+            if class == ErrorClass::SourceIsService || failed_presentation {
+                // Settled: no backoff, no reconnect, until a re-check finds the account
+                // service no longer answers here, or that the server should meet this
+                // machine (one attempt, which it remembers and refuses: settled again,
+                // and the state stays `Service` through it), or a wake.
+                set_state(&status, StreamState::Service, Some(class));
+                match self
+                    .settle(
+                        &status,
+                        &shutdown,
+                        Waits {
+                            recheck: &mut recheck,
+                            wake: &mut wake,
+                            floor: end.retry_after,
+                        },
+                        &mut allowed,
+                    )
+                    .await
+                {
+                    Settled::Shutdown => break,
+                    Settled::Present => presenting = true,
+                    Settled::Open => set_state(&status, StreamState::Connecting, None),
+                    Settled::Woken(n) => {
+                        bump(&status, |s| s.wake_attempt = n);
+                        set_state(&status, StreamState::Connecting, None);
+                    }
+                }
+                last = None;
+                continue;
             }
             if class == ErrorClass::Rotated {
                 // A renewal is not a failure: reconnect from the floor.
@@ -675,24 +829,41 @@ impl DeliveryClient {
             tokio::select! {
                 _ = sd.wait_for(|v| *v) => break,
                 _ = tokio::time::sleep(wait) => {}
+                n = woken(&mut wake) => {
+                    last = None;
+                    bump(&status, |s| s.wake_attempt = n);
+                }
             }
         }
         set_state(&status, StreamState::Stopped, None);
     }
 
     /// Waits while the account service answers here: checks every
-    /// [`Timing::service_recheck`] and whenever `recheck` changes, and returns `true`
-    /// once a check says it no longer answers (with no check, at the first of those),
-    /// `false` at shutdown. A change of `recheck` seen before settling is not one.
+    /// [`Timing::recheck`] for what the last check said of machines (`allowed`, kept
+    /// current here) and whenever `recheck` changes, and returns [`Settled::Open`] once a
+    /// check says it no longer answers (with no check, at the first of those),
+    /// [`Settled::Present`] once one says the server allows a machine and does not know
+    /// this one, and [`Settled::Shutdown`] at shutdown. A change of `recheck` seen
+    /// before settling is not one.
+    /// The first wait is at least `waits.floor` (a refused presentation's
+    /// `Retry-After`); with no check every wait is [`Timing::service_recheck`]. A wake
+    /// (one not yet spent) opens the stream at once, with no check.
     async fn settle(
         &self,
         status: &SharedStatus,
         shutdown: &watch::Receiver<bool>,
-        recheck: &mut Option<watch::Receiver<u64>>,
-    ) -> bool {
+        waits: Waits<'_>,
+        allowed: &mut Option<bool>,
+    ) -> Settled {
+        let Waits {
+            recheck,
+            wake,
+            floor,
+        } = waits;
         if let Some(r) = recheck.as_mut() {
             r.borrow_and_update();
         }
+        let not_before = floor.map(|f| Instant::now() + f);
         loop {
             let mut sd = shutdown.clone();
             let list_changed = async {
@@ -705,21 +876,43 @@ impl DeliveryClient {
                     std::future::pending::<()>().await;
                 }
             };
+            let interval = if self.check.is_some() {
+                self.timing.recheck(*allowed)
+            } else {
+                self.timing.service_recheck
+            };
+            let wake_at = match not_before {
+                Some(d) => (Instant::now() + interval).max(d),
+                None => Instant::now() + interval,
+            };
             tokio::select! {
-                _ = sd.wait_for(|v| *v) => return false,
-                _ = tokio::time::sleep(self.timing.service_recheck) => {}
-                _ = list_changed => {}
+                _ = sd.wait_for(|v| *v) => return Settled::Shutdown,
+                _ = tokio::time::sleep_until(wake_at) => {}
+                _ = list_changed => {
+                    if not_before.is_some_and(|d| Instant::now() < d) {
+                        // Not before the server's Retry-After, list change or not.
+                        continue;
+                    }
+                }
+                n = woken(wake) => return Settled::Woken(n),
             }
             bump(status, |s| s.service_checks += 1);
             let Some(check) = &self.check else {
-                return true;
+                return Settled::Open;
             };
             let found = tokio::select! {
-                _ = sd.wait_for(|v| *v) => return false,
+                _ = sd.wait_for(|v| *v) => return Settled::Shutdown,
                 f = check(&self.target) => f,
+                n = woken(wake) => return Settled::Woken(n),
             };
-            if found == ServiceCheck::NotService {
-                return true;
+            // Every document that says something about machines sets the clock.
+            if let Some(a) = found.machines_allowed() {
+                *allowed = Some(a);
+            }
+            match found {
+                ServiceCheck::NotService | ServiceCheck::MachineBound => return Settled::Open,
+                ServiceCheck::Present => return Settled::Present,
+                ServiceCheck::Allowed | ServiceCheck::Service | ServiceCheck::Unknown => {}
             }
         }
     }
@@ -735,11 +928,15 @@ impl DeliveryClient {
         }
     }
 
+    /// One stream. While the server holds it admitted, a wake is answered by it (the
+    /// stream is what the wake asked for); a wake that comes before admission, or after
+    /// the stream ended, is left for the caller's next wait.
     async fn one_stream(
         &self,
         answerer: &Arc<dyn Answerer>,
         status: &SharedStatus,
         shutdown: watch::Receiver<bool>,
+        wake: &mut Option<watch::Receiver<u64>>,
     ) -> StreamEnd {
         let mut sd = shutdown.clone();
         let bearer = tokio::select! {
@@ -781,6 +978,7 @@ impl DeliveryClient {
             let class = classify_refusal(code, &body);
             return StreamEnd {
                 class: Some(class),
+                admitted: false,
                 held: Duration::ZERO,
                 retry_after: (class == ErrorClass::RateLimited)
                     .then_some(retry_after)
@@ -797,7 +995,12 @@ impl DeliveryClient {
             return StreamEnd::refused(ErrorClass::Protocol);
         };
         set_state(status, StreamState::Connected, None);
-        bump(status, |s| s.streams += 1);
+        // Admitted: every wake asked for so far is answered by this stream.
+        let seen = wake.as_mut().map(|w| *w.borrow_and_update()).unwrap_or(0);
+        bump(status, |s| {
+            s.streams += 1;
+            s.wake_done = s.wake_done.max(s.wake_attempt).max(seen);
+        });
         let opened = Instant::now();
 
         let (end_tx, mut end_rx) = watch::channel(false);
@@ -828,6 +1031,7 @@ impl DeliveryClient {
                     }
                 }
                 Some(_) = answers.join_next(), if !answers.is_empty() => {}
+                n = woken(wake) => bump(status, |s| s.wake_done = s.wake_done.max(n)),
                 chunk = tokio::time::timeout_at(silent_at, body.next()) => {
                     let bytes = match chunk {
                         Err(_) => break Some(ErrorClass::Silent),
@@ -875,6 +1079,7 @@ impl DeliveryClient {
         }
         StreamEnd {
             class,
+            admitted: true,
             held,
             retry_after: None,
         }
