@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::reader::{Command, CommandOutput, FileData, ReadError, Reader, RunError};
+use crate::reader::{Captured, Command, CommandOutput, FileData, ReadError, Reader, RunError};
 
 /// What stands at a path in a [`FakeReader`].
 #[derive(Debug, Clone)]
@@ -27,12 +27,20 @@ const MAX_LINK_HOPS: usize = 40;
 /// contract: links are followed, the type is judged where the links end
 /// (anything but a regular file is [`ReadError::NotAFile`]), and a file over
 /// the limit is [`ReadError::TooLarge`]. It records every command it is
-/// asked to run.
+/// asked to run, its stdin and environment included.
+///
+/// [`Reader::run_captured`] answers a result given by
+/// [`FakeReader::captured`] for the argv (what a run that failed with
+/// output gave), else what [`Reader::run`] would. [`Reader::check_program`]
+/// judges a path held as a file by its mode (no group or other write bit),
+/// refuses anything else held at the path, and lets a path it does not
+/// hold through, since a command's program is matched by its argv alone.
 #[derive(Debug)]
 pub struct FakeReader {
     home: PathBuf,
     files: HashMap<PathBuf, Entry>,
     commands: HashMap<Vec<String>, Result<CommandOutput, RunError>>,
+    captured: HashMap<Vec<String>, Captured>,
     ran: Mutex<Vec<Command>>,
 }
 
@@ -43,8 +51,17 @@ impl FakeReader {
             home: home.into(),
             files: HashMap::new(),
             commands: HashMap::new(),
+            captured: HashMap::new(),
             ran: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Makes [`Reader::run_captured`] of `argv` give `result`: a run that
+    /// failed or timed out with what it wrote.
+    pub fn captured(mut self, argv: &[&str], result: Captured) -> FakeReader {
+        self.captured
+            .insert(argv.iter().map(|s| (*s).to_string()).collect(), result);
+        self
     }
 
     /// Adds a file at `path` (absolute, or `~/...`) with `mode`.
@@ -138,6 +155,32 @@ impl Reader for FakeReader {
             Some(Err(e)) => Err(*e),
             Some(Ok(o)) if o.stdout.len() > command.max_output => Err(RunError::OutputTooLarge),
             Some(Ok(o)) => Ok(o.clone()),
+        }
+    }
+
+    fn run_captured(&self, command: &Command) -> Captured {
+        // Its "process" is gone at once: what the command holds goes now, not with
+        // the record of it.
+        drop(command.hold.take());
+        let argv: Vec<String> = std::iter::once(command.program.clone())
+            .chain(command.args.iter().cloned())
+            .collect();
+        match self.captured.get(&argv) {
+            Some(c) => {
+                self.ran.lock().expect("not poisoned").push(command.clone());
+                c.clone()
+            }
+            None => Captured::from(self.run(command)),
+        }
+    }
+
+    fn check_program(&self, program: &Path) -> Result<(), ReadError> {
+        match self.files.get(program) {
+            None => Ok(()),
+            Some(Entry::File(f)) if f.mode & 0o022 == 0 => Ok(()),
+            Some(Entry::File(_)) => Err(ReadError::Denied),
+            Some(Entry::Error(e)) => Err(*e),
+            Some(_) => Err(ReadError::NotAFile),
         }
     }
 }

@@ -48,6 +48,7 @@ use shed_source::tasks::SourceTasks;
 use shed_source::ServerTarget;
 use tokio::sync::watch;
 
+use super::plugins::PluginHost;
 use super::reader::DiskReader;
 use super::settings_file;
 
@@ -123,6 +124,21 @@ struct SourceAnswerer {
     reader: DiskReader,
     key: Result<FingerprintKey, String>,
     recent: Mutex<VecDeque<Answered>>,
+    plugins: Arc<PluginHost>,
+}
+
+/// How long a Check's plugins have, all together.
+pub const CHECK_PLUGIN_BUDGET: Duration = Duration::from_secs(60);
+
+/// Why a Check lists a plugin as not run when it has no request to give it.
+pub const PICK_A_SERVER: &str = "Pick a server to check a plugin.";
+
+/// The directory of the plugins' logs: `plugins` beside the fingerprint key
+/// (`<state>/delivery/plugins`).
+pub fn plugin_log_dir(key_path: &std::path::Path) -> PathBuf {
+    key_path
+        .parent()
+        .map_or_else(|| PathBuf::from("plugins"), |d| d.join("plugins"))
 }
 
 /// The instant an answer must be built by: the request's deadline (`deadline`, the
@@ -172,13 +188,15 @@ impl SourceAnswerer {
                 ))
             }
         };
-        let settings = match settings_file::load(&self.settings_path).settings {
+        let loaded = settings_file::load(&self.settings_path);
+        let settings = match loaded.usable() {
             Ok(s) => s,
             Err(e) => return empty(runtime_problem(&e)),
         };
         let now = shed_source::time::now_unix();
-        match shed_provision_providers::build_answer(
+        match shed_provision_providers::build_answer_with(
             &settings,
+            &self.plugins.opts(&settings),
             request,
             server,
             now,
@@ -186,7 +204,20 @@ impl SourceAnswerer {
             &self.reader,
             key,
         ) {
-            Ok(built) => (built.answer, built.preview.items),
+            Ok(mut built) => {
+                if loaded.plugins_unsafe {
+                    // Said first, so the cap on problems never drops it.
+                    built
+                        .answer
+                        .problems
+                        .insert(0, runtime_problem(settings_file::PLUGINS_UNSAFE));
+                    built
+                        .answer
+                        .problems
+                        .truncate(shed_provision::limits::MAX_PROBLEMS);
+                }
+                (built.answer, built.preview.items)
+            }
             // The builder exists to keep the rules; a refusal is a bug, said plainly.
             Err(_) => empty(runtime_problem(
                 "the answer broke the contract's rules and was not sent",
@@ -306,6 +337,7 @@ impl DeliveryRuntime {
             reader: opts.reader.clone(),
             key,
             recent: Mutex::new(VecDeque::new()),
+            plugins: PluginHost::new(opts.reader.clone(), plugin_log_dir(&opts.key_path)),
         });
         let (stop, stop_rx) = watch::channel(false);
         let tasks = machine.as_ref().ok().map(|m| {
@@ -569,23 +601,79 @@ impl DeliveryRuntime {
         })
     }
 
-    /// `delivery.settings`.
+    /// `delivery.settings`: the five providers and each registered plugin (its form
+    /// drawn from the descriptor held now). Starts the `describe`s the cache lacks.
     pub fn settings(&self) -> Value {
         let path = &self.opts.settings_path;
-        settings_file::view(path, &settings_file::load(path))
+        let loaded = settings_file::load(path);
+        let host = &self.answerer.plugins;
+        host.refresh(&loaded);
+        settings_file::view_with(path, &loaded, &host.loaded_descriptors(&loaded))
+    }
+
+    /// `delivery.describe`, a runtime call that never waits for a plugin: the five
+    /// descriptors, then each registered plugin with `plugin: {state, error?,
+    /// revision?}` ([`PluginHost::describe_view`]). Blocking file I/O (it reads the
+    /// settings), but no plugin run.
+    pub fn describe(&self) -> Value {
+        let loaded = settings_file::load(&self.opts.settings_path);
+        self.answerer.plugins.describe_view(&loaded)
+    }
+
+    /// `delivery.plugin_reload`: drops the plugin `name`'s descriptor and starts its
+    /// `describe` again. Refused `bad_request` for a name the settings do not register
+    /// (or while plugins are off).
+    pub fn plugin_reload(&self, name: &str) -> Result<(), (String, String)> {
+        let loaded = settings_file::load(&self.opts.settings_path);
+        if self.answerer.plugins.reload(&loaded, name) {
+            Ok(())
+        } else {
+            Err((
+                "bad_request".to_string(),
+                "no plugin of that name is registered, or plugins are off".to_string(),
+            ))
+        }
+    }
+
+    /// The plugins' descriptor cache, limiter and log.
+    pub fn plugin_host(&self) -> &Arc<PluginHost> {
+        &self.answerer.plugins
+    }
+
+    /// Where the plugin `name`'s log is on this machine.
+    pub fn plugin_log_path(&self, name: &str) -> PathBuf {
+        self.answerer.plugins.log_path(name)
     }
 
     /// `delivery.set`: one provider's table replaced (or removed, with null); answers the
     /// new `delivery.settings` view. With `base` (the provider's `config` as the form
     /// read it) the table must still be that, or it is refused `conflict` unwritten
-    /// ([`settings_file::set_if`]).
+    /// ([`settings_file::set_if`]). A plugin needs its revision:
+    /// [`Self::set_with_revision`].
     pub fn set(
         &self,
         provider: &str,
         config: &Value,
         base: Option<&Value>,
     ) -> Result<Value, (String, String)> {
-        settings_file::set_if(&self.opts.settings_path, provider, config, base)?;
+        self.set_with_revision(provider, config, base, None)
+    }
+
+    /// [`Self::set`] for a built-in provider or a registered plugin, with the plugin's
+    /// `revision` as its view gave it ([`settings_file::set_with`]).
+    pub fn set_with_revision(
+        &self,
+        provider: &str,
+        config: &Value,
+        base: Option<&Value>,
+        revision: Option<&str>,
+    ) -> Result<Value, (String, String)> {
+        let path = &self.opts.settings_path;
+        let descriptors = self
+            .answerer
+            .plugins
+            .loaded_descriptors(&settings_file::load(path));
+        settings_file::set_with(path, provider, config, base, revision, &descriptors)?;
         Ok(self.settings())
     }
 
@@ -613,30 +701,24 @@ impl DeliveryRuntime {
                 .key
                 .clone()
                 .map_err(|e| ("key_unavailable".to_string(), e))?;
-            let settings = settings_file::load(&answerer.settings_path)
-                .settings
+            let loaded = settings_file::load(&answerer.settings_path);
+            let settings = loaded
+                .usable()
                 .map_err(|e| ("settings_unreadable".to_string(), e))?;
-            let runs = settings_file::commands_run(&settings);
-            if expect_runs.is_some_and(|want| want != runs) {
-                return Err((
-                    "settings_changed".to_string(),
-                    "the settings changed since the commands a check runs were shown".to_string(),
-                ));
-            }
+            let unsafe_words = loaded.unsafe_words();
             let now = shed_source::time::now_unix();
             let deadline = shed_provision::format_time(now + 3600);
-            let (request, named) = match of {
-                PreviewOf::Everything => {
-                    let p =
-                        shed_provision_providers::preview(&settings, now, &answerer.reader, &key);
-                    return Ok(json!({"server": server, "shed": null, "runs": runs, "preview": p}));
-                }
-                PreviewOf::Shed(doc) => (
+            // The request first: which plugins the Check runs is judged against it, as
+            // the builder judges it. Everything has none to give a plugin: none runs,
+            // and each is listed as not run.
+            let target = match of {
+                PreviewOf::Everything => None,
+                PreviewOf::Shed(doc) => Some((
                     super::preview::request_for(&doc, Reason::Provision, &deadline)
                         .map_err(|e| ("bad_shed".to_string(), e))?,
                     true,
-                ),
-                PreviewOf::Target { backend, repo } => (
+                )),
+                PreviewOf::Target { backend, repo } => Some((
                     super::preview::request_for_target(
                         &backend,
                         repo.as_deref(),
@@ -645,12 +727,44 @@ impl DeliveryRuntime {
                     )
                     .map_err(|e| ("bad_request".to_string(), e.to_string()))?,
                     false,
-                ),
+                )),
+            };
+            let runs = settings_file::commands_run(
+                &settings,
+                target.as_ref().map(|(r, _)| (server.as_str(), r)),
+            );
+            if expect_runs.is_some_and(|want| want != runs) {
+                return Err((
+                    "settings_changed".to_string(),
+                    "the settings changed since the commands a check runs were shown".to_string(),
+                ));
+            }
+            let Some((request, named)) = target else {
+                let p = shed_provision_providers::preview(&settings, now, &answerer.reader, &key);
+                let not_run: Vec<Value> = settings
+                    .plugins
+                    .iter()
+                    .filter(|(_, p)| p.enabled)
+                    .map(|(name, _)| json!({"provider": name, "why": PICK_A_SERVER}))
+                    .collect();
+                return Ok(json!({
+                    "server": server, "shed": null, "runs": runs, "preview": p,
+                    "not_run": not_run, "plugins_unsafe": unsafe_words,
+                }));
             };
             // A preview is asked for by a person and bounded by each command's own
-            // timeout, as before: it has no budget.
-            let built = shed_provision_providers::build_answer(
+            // timeout, as before: it has no budget. Its plugins share one of
+            // CHECK_PLUGIN_BUDGET, are told it is a Check, and are given its end as
+            // their deadline.
+            let mut opts = answerer.plugins.opts(&settings);
+            opts.check = true;
+            opts.budget = Some(std::time::Instant::now() + CHECK_PLUGIN_BUDGET);
+            opts.deadline = Some(shed_provision::format_time(
+                now + CHECK_PLUGIN_BUDGET.as_secs() as i64,
+            ));
+            let built = shed_provision_providers::build_answer_with(
                 &settings,
+                &opts,
                 &request,
                 &server,
                 now,
@@ -670,6 +784,7 @@ impl DeliveryRuntime {
                 },
                 "runs": runs,
                 "preview": built.preview,
+                "plugins_unsafe": unsafe_words,
             }))
         })
         .await
@@ -698,6 +813,12 @@ impl DeliveryRuntime {
             None => true,
         }
     }
+}
+
+/// The answerer `rt`'s streams call, for tests that answer a request directly.
+#[cfg(test)]
+pub(crate) fn tests_answering(rt: &DeliveryRuntime) -> impl Answerer {
+    Answering(rt.answerer.clone())
 }
 
 /// The servers to hold a stream on: the shed CLI config's, redirected in test mode.
@@ -756,6 +877,7 @@ mod tests {
             reader: DiskReader::new(home, None),
             key: Ok(FingerprintKey::from_bytes([1; 32])),
             recent: Mutex::new(VecDeque::new()),
+            plugins: PluginHost::new(DiskReader::new(home, None), home.join("plugin-logs")),
         }
     }
 
@@ -885,6 +1007,7 @@ mod tests {
             reader: DiskReader::new(dir.path(), None),
             key: Ok(shed_provision::FingerprintKey::from_bytes([1; 32])),
             recent: Mutex::new(VecDeque::new()),
+            plugins: PluginHost::new(DiskReader::new(dir.path(), None), dir.path().join("logs")),
         };
         let mut r = request(None);
         r.deadline = shed_provision::format_time(shed_source::time::now_unix());

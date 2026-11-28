@@ -30,6 +30,12 @@
 //! [`Prepared`](shed_provision::Prepared). [`describe`] says what each
 //! provider is and which fields it has, for forms on both sides.
 //!
+//! Credential plugins (plan 042) are programs registered by hand under
+//! `[plugins.<name>]`: [`plugin::PluginProvider`] runs one for a delivery
+//! (after the five, in name order), and [`plugin::describe_plugin`] asks it
+//! for its form. A host injects its log and limits through
+//! [`PluginOpts`] ([`Settings::providers_with`], [`build_answer_with`]).
+//!
 //! Depends on `shed-provision` only (no other workspace crate), and has no
 //! YAML parser.
 
@@ -40,11 +46,13 @@ pub mod api_keys;
 pub mod envsecrets;
 pub mod files;
 pub mod github;
+pub mod plugin;
 mod render;
 pub mod settings;
 pub mod ssh_key;
 
 pub use describe::{describe, Descriptor, Field, FieldDefault, FieldKind, Place};
+pub use plugin::{PluginOpts, PluginProvider, PluginSettings};
 pub use render::{ProviderTable, SettingValue};
 pub use settings::{settings_path, Settings, SettingsError, SETTINGS_FILE_NAME};
 
@@ -67,8 +75,16 @@ pub struct Gathered<I> {
 
 impl Settings {
     /// The enabled providers, in the one order they are asked: `ssh-key`,
-    /// `github`, `api-keys`, `envsecrets-login`, `files`.
+    /// `github`, `api-keys`, `envsecrets-login`, `files`, then the enabled
+    /// plugins in name order, under default [`PluginOpts`] (no log, no
+    /// shared limiter): see [`Settings::providers_with`].
     pub fn providers(&self) -> Vec<Box<dyn Provider + Send + Sync>> {
+        self.providers_with(&PluginOpts::default())
+    }
+
+    /// [`Settings::providers`], the plugins run under `opts` (what the
+    /// desktop injects: its log, its limiter, a Check's budget).
+    pub fn providers_with(&self, opts: &PluginOpts) -> Vec<Box<dyn Provider + Send + Sync>> {
         let mut out: Vec<Box<dyn Provider + Send + Sync>> = Vec::new();
         if let Some(s) = self.ssh_key.as_ref().filter(|s| s.enabled) {
             out.push(Box::new(ssh_key::SshKey::new(s.clone())));
@@ -84,6 +100,13 @@ impl Settings {
         }
         if let Some(s) = self.files.as_ref().filter(|s| s.enabled) {
             out.push(Box::new(files::Files::new(s.clone())));
+        }
+        for (name, s) in self.plugins.iter().filter(|(_, s)| s.enabled) {
+            out.push(Box::new(PluginProvider::new(
+                name.clone(),
+                s.clone(),
+                opts.clone(),
+            )));
         }
         out
     }
@@ -105,12 +128,37 @@ pub fn build_answer(
     reader: &dyn Reader,
     key: &FingerprintKey,
 ) -> Result<Built, Refusal> {
-    let list = settings.providers();
+    build_answer_with(
+        settings,
+        &PluginOpts::default(),
+        request,
+        server,
+        now,
+        budget,
+        reader,
+        key,
+    )
+}
+
+/// [`build_answer`], the plugins run under `opts`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_answer_with(
+    settings: &Settings,
+    opts: &PluginOpts,
+    request: &Request,
+    server: &str,
+    now: i64,
+    budget: Option<Instant>,
+    reader: &dyn Reader,
+    key: &FingerprintKey,
+) -> Result<Built, Refusal> {
+    let list = settings.providers_with(opts);
     shed_provision::build_answer(request, server, now, budget, &as_dyn(&list), reader, key)
 }
 
 /// What `settings` would deliver, redacted, with no request, at `now`: see
-/// [`shed_provision::preview`].
+/// [`shed_provision::preview`]. A plugin runs only for a request, so each
+/// enabled one is reported here as not run.
 pub fn preview(
     settings: &Settings,
     now: i64,
@@ -118,7 +166,13 @@ pub fn preview(
     key: &FingerprintKey,
 ) -> Preview {
     let list = settings.providers();
-    shed_provision::preview(now, &as_dyn(&list), reader, key)
+    let mut p = shed_provision::preview(now, &as_dyn(&list), reader, key);
+    for r in &mut p.providers {
+        if settings.plugins.contains_key(&r.provider) {
+            r.ran = false;
+        }
+    }
+    p
 }
 
 #[cfg(test)]

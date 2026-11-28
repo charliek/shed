@@ -19,10 +19,15 @@
 //!   [`Preview`] beside the answer. [`preview`] shows the same without a
 //!   request.
 //!
+//! - Credential plugins' protocol (version 1): [`plugin`], the documents a
+//!   plugin's program is given and answers, read strictly, and an answer
+//!   made into a [`Contribution`]. Running one is a [`Reader`]'s
+//!   ([`Reader::run_captured`], [`Reader::check_program`]).
+//!
 //! It depends on no workspace crate and has no file or process access of
 //! its own: providers read through a [`Reader`] the caller gives them. The
-//! five providers and the `delivery.toml` settings are in
-//! `shed-provision-providers`.
+//! five providers, the plugin provider and the `delivery.toml` settings are
+//! in `shed-provision-providers`.
 
 mod answer;
 mod bundle;
@@ -30,6 +35,7 @@ mod fingerprint;
 mod json;
 pub mod limits;
 mod only;
+pub mod plugin;
 mod printable_table;
 mod provider;
 mod reader;
@@ -54,7 +60,9 @@ pub use bundle::{
 pub use fingerprint::{fingerprint, fingerprint_body, FingerprintKey};
 pub use only::{repo_pattern_matches, valid_repo_pattern, Only};
 pub use provider::{Context, Contribution, Draft, GitSection, Prepared, ProblemDraft, Provider};
-pub use reader::{Command, CommandOutput, FileData, NoReader, ReadError, Reader, RunError};
+pub use reader::{
+    Captured, Command, CommandOutput, FileData, Hold, NoReader, ReadError, Reader, RunError,
+};
 pub use record::{
     derive_state, parse_record, Failure, ItemResult, Last, Outcome, Record, RecordItem,
     SourceMachine, State, Step, StepReason, StepState, Steps, STEP_NAMES,

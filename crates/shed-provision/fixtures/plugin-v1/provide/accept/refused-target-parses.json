@@ -1,0 +1,1 @@
+{"version":1,"items":[{"name":"bashrc","kind":"file","base":"home","path":".ssh/authorized_keys","text":"x"},{"name":"path","kind":"env","variable":"PATH","value":"/x"}]}

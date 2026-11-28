@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 
+use shed_provision::plugin::ConfigValue;
 use shed_provision::{Base, Only};
 
 use crate::describe::describe;
@@ -194,6 +195,43 @@ impl Settings {
                     v => {
                         let _ = writeln!(out, "{key} = {}", value(v));
                     }
+                }
+            }
+        }
+        // The plugins after the five, in name order, so a change to any
+        // provider keeps every registration. Their names, `env` names and
+        // config keys passed the walk's bare-key rules.
+        for (name, p) in &self.plugins {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "[plugins.{name}]");
+            let _ = writeln!(out, "enabled = {}", p.enabled);
+            let _ = writeln!(
+                out,
+                "command = {}",
+                list(p.command.iter().map(String::as_str))
+            );
+            if let Some(t) = p.timeout_seconds {
+                let _ = writeln!(out, "timeout_seconds = {t}");
+            }
+            if let Some(o) = &p.only {
+                let _ = writeln!(out, "only = {}", only(o));
+            }
+            if !p.env.is_empty() {
+                let _ = writeln!(out, "[plugins.{name}.env]");
+                for (k, v) in &p.env {
+                    let _ = writeln!(out, "{k} = {}", string(v));
+                }
+            }
+            if !p.config.is_empty() {
+                let _ = writeln!(out, "[plugins.{name}.config]");
+                for (k, v) in &p.config {
+                    let v = match v {
+                        ConfigValue::Text(s) => string(s),
+                        ConfigValue::Switch(b) => b.to_string(),
+                    };
+                    let _ = writeln!(out, "{k} = {v}");
                 }
             }
         }

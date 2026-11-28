@@ -16,18 +16,53 @@
 //! A change is rendered as a TOML table and read by the same schema walk as the file
 //! ([`Settings::parse`]), so every rule (unknown keys, types, paths, `only` lists) holds
 //! for it, and its error says where in fixed words, never quoting the value.
+//!
+//! # Plugins (plan 042 §4.1)
+//!
+//! The file is opened once, non-blocking, and judged on that descriptor ([`load`]):
+//! when it registers a plugin, the file and its directory must be the person's own and
+//! writable by nobody else, or no plugin is described or run ([`Loaded::plugins_unsafe`],
+//! [`PLUGINS_UNSAFE`]); the built-in providers work either way. A registered plugin's
+//! view is `{name, plugin: true, configured: true, enabled, only, config, revision}`,
+//! `config` flat as a built-in's (`enabled`, `only`, and each described field's stored
+//! value or default), and [`set_with`] takes that shape back: only `enabled`, `only` and
+//! the described fields can be written (into `[plugins.<name>.config]`, replacing it),
+//! never `command`, `env` or `timeout_seconds`. Its `revision` ([`plugin_revision`]) is
+//! a digest of the registration and the descriptor, so a command edited by hand between
+//! a form's load and its save refuses the save. The view never shows the argv, `env`
+//! or its values.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use super::reader::{open_regular, owned_and_private, OpenError};
 use serde_json::{json, Map, Value};
-use shed_provision::Only;
-use shed_provision_providers::{describe, Descriptor, Field, FieldDefault, SettingValue, Settings};
+use shed_provision::plugin::{revision, valid_plugin_name, ConfigValue, PluginDescriptor};
+use shed_provision::{Only, Request};
+use shed_provision_providers::{
+    describe, Descriptor, Field, FieldDefault, PluginSettings, SettingValue, Settings,
+};
 
 /// A write-only field (a `passphrase_command`) as the view shows one, and as
 /// `delivery.set` takes it back: the stored value, never shown.
 pub const KEEP: &str = "set";
+
+/// The largest settings file read.
+pub const MAX_SETTINGS_BYTES: usize = 1 << 20;
+
+/// What the view, an answer and a Check say when plugins are off because the file or
+/// its directory could be changed by another user.
+pub const PLUGINS_UNSAFE: &str = "Plugins are off: delivery.toml (or its directory) can be changed by another user. Run: chmod 600 ~/.config/shed/delivery.toml";
+
+/// Why no change is written while plugins are off: saving would make the app the
+/// file's owner and so trust every registration in it.
+pub const UNSAFE_WRITE: &str = "Nothing was written: delivery.toml (or its directory) can be changed by another user and it registers a plugin. Fix it first: chmod 600 ~/.config/shed/delivery.toml";
+
+/// The descriptors the app holds for the registered plugins, by name: each the one its
+/// current registration's `describe` gave. A plugin with none is not in it.
+pub type Descriptors = BTreeMap<String, PluginDescriptor>;
 
 /// The providers' names, in the one order they are asked.
 pub fn provider_names() -> Vec<&'static str> {
@@ -38,34 +73,91 @@ pub fn provider_names() -> Vec<&'static str> {
 pub struct Loaded {
     pub exists: bool,
     /// The settings, or why they could not be used (fixed text, never the file's).
+    /// Plugins included even when [`Self::plugins_unsafe`], so a write keeps them.
     pub settings: Result<Settings, String>,
+    /// The settings register a plugin, and the file or its directory is not the
+    /// person's own or can be written by its group or others: no plugin may be
+    /// described or run ([`Self::usable`]).
+    pub plugins_unsafe: bool,
+}
+
+impl Loaded {
+    /// The settings providers run from: without the plugins when they are unsafe.
+    pub fn usable(&self) -> Result<Settings, String> {
+        let mut s = self.settings.clone()?;
+        if self.plugins_unsafe {
+            s.plugins.clear();
+        }
+        Ok(s)
+    }
+
+    /// The plugins that may be described and run: none when the settings could not be
+    /// read or plugins are off.
+    pub fn plugins(&self) -> Option<&BTreeMap<String, PluginSettings>> {
+        self.settings
+            .as_ref()
+            .ok()
+            .filter(|_| !self.plugins_unsafe)
+            .map(|s| &s.plugins)
+    }
+
+    /// What an answer's `plugins_unsafe` says: [`PLUGINS_UNSAFE`] while plugins are
+    /// off, else null.
+    pub fn unsafe_words(&self) -> Value {
+        if self.plugins_unsafe {
+            json!(PLUGINS_UNSAFE)
+        } else {
+            Value::Null
+        }
+    }
 }
 
 /// The settings file at `path`. A missing file is no providers.
+///
+/// The file is opened once, non-blocking (a FIFO at the path cannot stall it), and
+/// judged on that descriptor: it must be a regular file of at most
+/// [`MAX_SETTINGS_BYTES`]. A symbolic link is followed and the file it leads to is
+/// judged. When the settings register a plugin, the descriptor and the directory
+/// holding `path` must each be the person's own with no group or other write bit, else
+/// [`Loaded::plugins_unsafe`].
 pub fn load(path: &Path) -> Loaded {
-    match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
-            exists: false,
-            settings: Ok(Settings::default()),
-        },
-        Err(e) => Loaded {
-            exists: true,
-            settings: Err(format!(
-                "{} could not be read: {}",
-                shed_provision_providers::SETTINGS_FILE_NAME,
-                e.kind()
-            )),
-        },
-        Ok(bytes) => Loaded {
-            exists: true,
-            settings: match String::from_utf8(bytes) {
-                Ok(text) => Settings::parse(&text).map_err(|e| e.to_string()),
-                Err(_) => Err(format!(
-                    "{} is not UTF-8 text",
-                    shed_provision_providers::SETTINGS_FILE_NAME
-                )),
-            },
-        },
+    let name = shed_provision_providers::SETTINGS_FILE_NAME;
+    let failed = |why: String| Loaded {
+        exists: true,
+        settings: Err(why),
+        plugins_unsafe: false,
+    };
+    let (bytes, meta) = match open_regular(path, MAX_SETTINGS_BYTES) {
+        Ok(r) => r,
+        Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Loaded {
+                exists: false,
+                settings: Ok(Settings::default()),
+                plugins_unsafe: false,
+            }
+        }
+        Err(OpenError::Io(e)) => return failed(format!("{name} could not be read: {}", e.kind())),
+        Err(OpenError::NotAFile) => return failed(format!("{name} is not a regular file")),
+        Err(OpenError::TooLarge) => return failed(format!("{name} is larger than 1 MiB")),
+    };
+    let settings = match String::from_utf8(bytes) {
+        Ok(text) => Settings::parse(&text).map_err(|e| e.to_string()),
+        Err(_) => Err(format!("{name} is not UTF-8 text")),
+    };
+    let plugins_unsafe = settings.as_ref().is_ok_and(|s| !s.plugins.is_empty()) && {
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        let dir_ok = std::fs::metadata(dir)
+            .ok()
+            .is_some_and(|m| owned_and_private(&m, false));
+        !(owned_and_private(&meta, false) && dir_ok)
+    };
+    Loaded {
+        exists: true,
+        settings,
+        plugins_unsafe,
     }
 }
 
@@ -164,36 +256,93 @@ fn shown_config(s: &Settings, d: &Descriptor) -> Option<(bool, Option<Only>, Map
     Some((enabled, only, config))
 }
 
-/// The `delivery.settings` view of `loaded`, read from `path`.
+/// The `delivery.settings` view of `loaded`, read from `path`, with no plugin
+/// described: [`view_with`].
 pub fn view(path: &Path, loaded: &Loaded) -> Value {
+    view_with(path, loaded, &Descriptors::new())
+}
+
+/// A registered plugin's `config` as the view shows it (and `delivery.set` takes it
+/// back): `enabled`, `only` when set, and each described field's stored value, else its
+/// default (a stored value that does not fit the field shows the default). Stored keys
+/// the descriptor lacks are not shown; with no descriptor, only `enabled` and `only`.
+pub fn plugin_config(p: &PluginSettings, d: Option<&PluginDescriptor>) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("enabled".into(), json!(p.enabled));
+    if p.only.is_some() {
+        m.insert("only".into(), only_json(p.only.as_ref()));
+    }
+    for f in d.map(|d| d.fields.as_slice()).unwrap_or(&[]) {
+        let stored = p.config.get(&f.key).filter(|v| f.accepts(v));
+        if let Some(v) = stored.or(f.default.as_ref()) {
+            m.insert(f.key.clone(), json!(v));
+        }
+    }
+    m
+}
+
+/// A registered plugin's revision: a digest of its registration revision and the
+/// descriptor drawn for it (none when `describe` is pending or failed). A form drawn
+/// from one revision cannot save over another.
+pub fn plugin_revision(name: &str, p: &PluginSettings, d: Option<&PluginDescriptor>) -> String {
+    let registration = p.registration_revision(name);
+    let described = d
+        .and_then(|d| serde_json::to_vec(&json!({"version": d.version, "d": d})).ok())
+        .unwrap_or_default();
+    revision(&[b"plugin", registration.as_bytes(), &described])
+}
+
+/// One registered plugin's view.
+fn plugin_view(name: &str, p: &PluginSettings, d: Option<&PluginDescriptor>) -> Value {
+    json!({
+        "name": name,
+        "plugin": true,
+        "configured": true,
+        "enabled": p.enabled,
+        "only": only_json(p.only.as_ref()),
+        "config": plugin_config(p, d),
+        "revision": plugin_revision(name, p, d),
+    })
+}
+
+/// The `delivery.settings` view of `loaded`, read from `path`: the five providers, then
+/// each registered plugin in name order, drawn from `descriptors`. With plugins off
+/// ([`Loaded::plugins_unsafe`]) no plugin is listed and `plugins_unsafe` says why.
+pub fn view_with(path: &Path, loaded: &Loaded, descriptors: &Descriptors) -> Value {
     let (error, providers) = match &loaded.settings {
         Err(e) => (Value::from(e.clone()), Value::Array(Vec::new())),
-        Ok(s) => (
-            Value::Null,
-            Value::Array(
-                describe()
-                    .iter()
-                    .map(|d| (d.name, shown_config(s, d)))
-                    .map(|(name, config)| match config {
-                        None => json!({
-                            "name": name, "configured": false, "enabled": false,
-                            "only": null, "config": null,
-                        }),
-                        Some((enabled, only, config)) => {
-                            json!({
-                                "name": name, "configured": true, "enabled": enabled,
-                                "only": only_json(only.as_ref()), "config": config,
-                            })
-                        }
-                    })
-                    .collect(),
-            ),
-        ),
+        Ok(s) => {
+            let mut list: Vec<Value> = describe()
+                .iter()
+                .map(|d| (d.name, shown_config(s, d)))
+                .map(|(name, config)| match config {
+                    None => json!({
+                        "name": name, "configured": false, "enabled": false,
+                        "only": null, "config": null,
+                    }),
+                    Some((enabled, only, config)) => {
+                        json!({
+                            "name": name, "configured": true, "enabled": enabled,
+                            "only": only_json(only.as_ref()), "config": config,
+                        })
+                    }
+                })
+                .collect();
+            if let Some(plugins) = loaded.plugins() {
+                list.extend(
+                    plugins
+                        .iter()
+                        .map(|(name, p)| plugin_view(name, p, descriptors.get(name))),
+                );
+            }
+            (Value::Null, Value::Array(list))
+        }
     };
     json!({
         "path": path.to_string_lossy(),
         "exists": loaded.exists,
         "error": error,
+        "plugins_unsafe": loaded.unsafe_words(),
         "providers": providers,
     })
 }
@@ -305,12 +454,41 @@ pub fn set_if(
     config: &Value,
     base: Option<&Value>,
 ) -> Result<(), SetError> {
+    set_with(path, provider, config, base, None, &Descriptors::new())
+}
+
+/// [`set_if`] for a built-in provider or a registered plugin. For a plugin (named
+/// `provider`, registered in the file now) `config` is its flat view ([`plugin_config`]),
+/// `revision` the view's ([`plugin_revision`], checked against `descriptors`, the
+/// descriptors held now) and `base` as for a built-in. Refused, nothing written:
+/// `bad_request` for a key that is neither `enabled`, `only` nor a described field (so
+/// `command`, `env` and `timeout_seconds` never), a value of the wrong type or outside
+/// a choice's choices, or a null config (a plugin is removed by editing the file);
+/// `incomplete` for `enabled` with a required text or choice left out or empty;
+/// `conflict` for a revision that is not the current one. A change that only turns the
+/// plugin off (`enabled` false, nothing else changed) needs no descriptor and no
+/// revision. For any provider: `plugins_unsafe` ([`UNSAFE_WRITE`]) while plugins are
+/// off, since a save would make the file the app's own and so trust its
+/// registrations; `too_large` when the rendered file would be over
+/// [`MAX_SETTINGS_BYTES`].
+pub fn set_with(
+    path: &Path,
+    provider: &str,
+    config: &Value,
+    base: Option<&Value>,
+    revision: Option<&str>,
+    descriptors: &Descriptors,
+) -> Result<(), SetError> {
     let names = provider_names();
-    if !names.contains(&provider) {
-        return Err(bad(format!(
-            "unknown provider; one of {}",
+    let builtin = names.contains(&provider);
+    let unknown = || {
+        bad(format!(
+            "unknown provider; one of {}, or a registered plugin",
             names.join(", ")
-        )));
+        ))
+    };
+    if !builtin && !valid_plugin_name(provider) {
+        return Err(unknown());
     }
     // The whole read-modify-write is one transaction: in this process under one mutex,
     // and across processes under a lock file beside the settings (the app is single
@@ -318,7 +496,8 @@ pub fn set_if(
     static SETTINGS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _in_process = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let _across = FileLock::acquire(path).map_err(|e| ("write_failed".to_string(), e))?;
-    let mut settings = match load(path).settings {
+    let loaded = load(path);
+    let mut settings = match loaded.settings {
         Ok(s) => s,
         Err(e) => {
             return Err((
@@ -327,6 +506,29 @@ pub fn set_if(
             ))
         }
     };
+    if !builtin && !settings.plugins.contains_key(provider) {
+        return Err(unknown());
+    }
+    // A write would replace the file with one of the app's own, 0600, trusting every
+    // registration another user may have put there: nothing is written, for any
+    // provider, until the file and its directory are repaired.
+    if loaded.plugins_unsafe {
+        return Err(("plugins_unsafe".into(), UNSAFE_WRITE.into()));
+    }
+    if !builtin {
+        change_plugin(
+            &mut settings,
+            provider,
+            config,
+            base,
+            revision,
+            descriptors.get(provider),
+        )?;
+        let text = settings.to_toml();
+        // What is written reads back: the walk is the last word on every value.
+        Settings::parse(&text).map_err(|e| bad(format!("the new settings: {e}")))?;
+        return write_settings(path, &text);
+    }
     if let Some(base) = base {
         let d = describe()
             .into_iter()
@@ -374,25 +576,175 @@ pub fn set_if(
         "github" => settings.github = new.github,
         "api-keys" => settings.api_keys = new.api_keys,
         "envsecrets-login" => settings.envsecrets_login = new.envsecrets_login,
-        _ => settings.files = new.files,
+        "files" => settings.files = new.files,
+        _ => return Err(unknown()),
     }
-    write(path, settings.to_toml().as_bytes()).map_err(|e| ("write_failed".to_string(), e))
+    write_settings(path, &settings.to_toml())
+}
+
+/// Writes the rendered settings `text` over `path`, unless it is over
+/// [`MAX_SETTINGS_BYTES`] (rendering can grow a file: escapes are written out), which
+/// [`load`] would then refuse: refused `too_large`, nothing written.
+fn write_settings(path: &Path, text: &str) -> Result<(), SetError> {
+    if text.len() > MAX_SETTINGS_BYTES {
+        return Err((
+            "too_large".to_string(),
+            "the settings would be larger than 1 MiB written out; nothing was written".to_string(),
+        ));
+    }
+    write(path, text.as_bytes()).map_err(|e| ("write_failed".to_string(), e))
+}
+
+/// One field's value from `v` as `f` takes it, or why not (fixed words naming the
+/// field's key, which the descriptor wrote, never the value).
+fn field_value(
+    f: &shed_provision::plugin::PluginField,
+    v: &Value,
+) -> Result<ConfigValue, SetError> {
+    let value = match v {
+        Value::Bool(b) => Some(ConfigValue::Switch(*b)),
+        Value::String(s) => Some(ConfigValue::Text(s.clone())),
+        _ => None,
+    };
+    value
+        .filter(|v| f.accepts(v))
+        .ok_or_else(|| bad(format!("{}: not a value this field takes", f.key)))
+}
+
+/// `only` from its flat JSON, read by the same walk as the file.
+fn plugin_only(name: &str, v: &Value) -> Result<Option<Only>, SetError> {
+    let text = format!(
+        "[plugins.{name}]\nenabled = false\ncommand = [\"/\"]\nonly = {}\n",
+        toml_value(v)?
+    );
+    let s = Settings::parse(&text).map_err(|e| bad(format!("the new settings: {e}")))?;
+    Ok(s.plugins.get(name).and_then(|p| p.only.clone()))
+}
+
+/// Applies a plugin's flat `config` to its registration in `settings`: see
+/// [`set_with`].
+fn change_plugin(
+    settings: &mut Settings,
+    name: &str,
+    config: &Value,
+    base: Option<&Value>,
+    revision: Option<&str>,
+    d: Option<&PluginDescriptor>,
+) -> Result<(), SetError> {
+    let stored = settings.plugins.get(name).expect("registered").clone();
+    let o = match config {
+        Value::Object(o) => o,
+        Value::Null => {
+            return Err(bad(
+                "a plugin is not removed here: edit delivery.toml to remove its registration",
+            ))
+        }
+        _ => return Err(bad("config is not an object or null")),
+    };
+    let now = plugin_config(&stored, d);
+    if base.is_some_and(|b| *b != Value::Object(now.clone())) {
+        return Err((
+            "conflict".to_string(),
+            format!("{name} changed since it was read; nothing was written: read it again"),
+        ));
+    }
+    for k in o.keys() {
+        if k != "enabled" && k != "only" && d.and_then(|d| d.field(k)).is_none() {
+            return Err(bad(format!(
+                "{name}: a key that is neither enabled, only nor one of the plugin's fields"
+            )));
+        }
+    }
+    let Some(Value::Bool(enabled)) = o.get("enabled") else {
+        return Err(bad(format!("{name}.enabled: true or false is required")));
+    };
+    // Off, and nothing else changed: no descriptor and no revision needed.
+    let only_off = !enabled
+        && o.keys()
+            .chain(now.keys())
+            .filter(|k| *k != "enabled")
+            .all(|k| o.get(k) == now.get(k));
+    let mut next = stored.clone();
+    next.enabled = *enabled;
+    if !only_off {
+        if revision != Some(plugin_revision(name, &stored, d).as_str()) {
+            return Err((
+                "conflict".to_string(),
+                format!(
+                    "{name}'s registration or form changed since it was read; nothing was written: read it again"
+                ),
+            ));
+        }
+        next.only = match o.get("only") {
+            None => None,
+            Some(v) => plugin_only(name, v)?,
+        };
+        if let Some(d) = d {
+            // A required text or choice left out or empty is `incomplete`, judged
+            // before a choice's values: an empty choice is not a wrong one.
+            if next.enabled {
+                let empty = d.fields.iter().find(|f| {
+                    f.required
+                        && match o.get(&f.key) {
+                            None => true,
+                            Some(Value::String(s)) => s.is_empty(),
+                            Some(_) => false,
+                        }
+                });
+                if let Some(f) = empty {
+                    return Err((
+                        "incomplete".to_string(),
+                        format!("{name} cannot be on: {} is required", f.key),
+                    ));
+                }
+            }
+            let mut values = BTreeMap::new();
+            for f in &d.fields {
+                if let Some(v) = o.get(&f.key) {
+                    values.insert(f.key.clone(), field_value(f, v)?);
+                }
+            }
+            next.config = values;
+        }
+    }
+    settings.plugins.insert(name.to_string(), next);
+    Ok(())
+}
+
+/// What a Check says it runs for the plugin `name` registered as `p`:
+/// `plugin:<name>:<registration revision>`, so a command changed by hand between the
+/// note and the run refuses the Check.
+pub fn plugin_run_label(name: &str, p: &PluginSettings) -> String {
+    format!("plugin:{name}:{}", p.registration_revision(name))
 }
 
 /// The commands building an answer from `s` runs on this machine, by name: `gh` (the
 /// github provider, when on) and `passphrase_command` (envsecrets-login, when on with a
-/// command). What the Credentials view's Check says before it runs, and what
-/// `delivery.preview` holds a Check to.
-pub fn commands_run(s: &Settings) -> Vec<&'static str> {
+/// command), then, for a Check of `request` from `server`, the [`plugin_run_label`] of
+/// each plugin that Check will run, in name order: enabled, and let through by its
+/// `only` rule exactly as the builder judges it. What the Credentials view's Check says
+/// before it runs, and what `delivery.preview` holds a Check to. A Check with no request
+/// (`None`) runs no plugin, so it lists none.
+pub fn commands_run(s: &Settings, check: Option<(&str, &Request)>) -> Vec<String> {
     let mut out = Vec::new();
     if s.github.as_ref().is_some_and(|p| p.enabled) {
-        out.push("gh");
+        out.push("gh".to_string());
     }
     if s.envsecrets_login
         .as_ref()
         .is_some_and(|p| p.enabled && p.passphrase_command.is_some())
     {
-        out.push("passphrase_command");
+        out.push("passphrase_command".to_string());
+    }
+    if let Some((server, request)) = check {
+        out.extend(
+            s.plugins
+                .iter()
+                .filter(|(_, p)| {
+                    p.enabled && p.only.as_ref().is_none_or(|o| o.matches(server, request))
+                })
+                .map(|(name, p)| plugin_run_label(name, p)),
+        );
     }
     out
 }
@@ -485,9 +837,9 @@ fn unique_temp(path: &Path) -> Result<(std::path::PathBuf, std::fs::File), Strin
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
         let tmp = dir.join(format!(
-            ".{}.{}.{}.{nanos}.tmp",
-            shed_provision_providers::SETTINGS_FILE_NAME,
+            ".{file_name}.{}.{}.{nanos}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -506,8 +858,8 @@ fn unique_temp(path: &Path) -> Result<(std::path::PathBuf, std::fs::File), Strin
 }
 
 /// Writes `data` to `path` whole: a temporary file of its own in the same directory,
-/// `0600`, synced, renamed into place.
-fn write(path: &Path, data: &[u8]) -> Result<(), String> {
+/// `0600`, synced, renamed into place (the settings file, and each plugin's log).
+pub(super) fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "the settings path has no directory".to_string())?;
@@ -626,16 +978,63 @@ mod tests {
     #[test]
     fn the_commands_a_check_runs() {
         let s = |t: &str| Settings::parse(t).unwrap();
-        assert!(commands_run(&s("")).is_empty());
-        assert_eq!(commands_run(&s("[github]\nenabled = true\n")), ["gh"]);
-        assert!(commands_run(&s("[github]\nenabled = false\n")).is_empty());
+        let req = crate::delivery::preview::request_for_target(
+            "vz",
+            Some("example/widgets"),
+            shed_provision::Reason::Create,
+            "2999-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let work = Some(("work", &req));
+        assert!(commands_run(&s(""), work).is_empty());
+        assert_eq!(commands_run(&s("[github]\nenabled = true\n"), work), ["gh"]);
+        assert!(commands_run(&s("[github]\nenabled = false\n"), work).is_empty());
         let env = "[envsecrets-login]\nenabled = true\npassphrase_command = [\"pass\"]\n";
         assert_eq!(
-            commands_run(&s(&format!("[github]\nenabled = true\n{env}"))),
+            commands_run(&s(&format!("[github]\nenabled = true\n{env}")), work),
             ["gh", "passphrase_command"]
         );
         let file = "[envsecrets-login]\nenabled = true\npassphrase_file = \"~/p\"\n";
-        assert!(commands_run(&s(file)).is_empty());
+        assert!(commands_run(&s(file), work).is_empty());
+        // Each plugin the Check will run after the built-ins, in name order, labelled
+        // with its registration revision: enabled, and let through by its `only` for
+        // this server, backend and repository; none when the Check runs no plugin.
+        let plugins = "[github]\nenabled = true\n\
+            [plugins.zeta]\nenabled = true\ncommand = [\"/bin/z\"]\n\
+            [plugins.alpha]\nenabled = true\ncommand = [\"/bin/a\"]\n\
+            [plugins.off]\nenabled = false\ncommand = [\"/bin/o\"]\n\
+            [plugins.personal]\nenabled = true\ncommand = [\"/bin/p\"]\nonly = { servers = [\"personal\"] }\n\
+            [plugins.remote]\nenabled = true\ncommand = [\"/bin/r\"]\nonly = { backends = [\"remote\"] }\n\
+            [plugins.widgets]\nenabled = true\ncommand = [\"/bin/w\"]\nonly = { repos = [\"example/*\"] }\n";
+        let st = s(plugins);
+        let rev = |n: &str| st.plugins[n].registration_revision(n);
+        let label = |n: &str| format!("plugin:{n}:{}", rev(n));
+        assert_eq!(
+            commands_run(&st, work),
+            [
+                "gh".to_string(),
+                label("alpha"),
+                label("widgets"),
+                label("zeta")
+            ]
+        );
+        assert_eq!(
+            commands_run(&st, Some(("personal", &req))),
+            [
+                "gh".to_string(),
+                label("alpha"),
+                label("personal"),
+                label("widgets"),
+                label("zeta")
+            ]
+        );
+        assert_eq!(commands_run(&st, None), ["gh"]);
+        // A command edited by hand is another label; one the Check will not run changes
+        // nothing.
+        let edited = s(&plugins.replace("/bin/a", "/bin/a2"));
+        assert_ne!(commands_run(&edited, work), commands_run(&st, work));
+        let excluded = s(&plugins.replace("/bin/p", "/bin/p2"));
+        assert_eq!(commands_run(&excluded, work), commands_run(&st, work));
     }
 
     #[test]
@@ -863,6 +1262,350 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    const PLUGIN: &str = "[plugins.vault]\nenabled = true\ncommand = [\"~/bin/vault\", \"--x\"]\ntimeout_seconds = 30\n\
+        [plugins.vault.env]\nVAULT_TOKEN = \"SENTINEL-ENV\"\n\
+        [plugins.vault.config]\nvault = \"Dev\"\nold_key = \"gone\"\n";
+
+    fn private(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The file and its directory are judged on what was opened: with a plugin, a file
+    /// or directory others may write turns the plugins off and leaves the built-ins; with
+    /// none, the modes are as before. A FIFO does not block the read, and a file over
+    /// 1 MiB is refused.
+    #[test]
+    fn loading_judges_the_file_and_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("shed");
+        std::fs::create_dir(&conf).unwrap();
+        chmod(&conf, 0o700);
+        let path = conf.join("delivery.toml");
+        let text = format!("[github]\nenabled = true\n{PLUGIN}");
+        private(&path, &text);
+        let ok = load(&path);
+        assert!(!ok.plugins_unsafe);
+        assert_eq!(ok.usable().unwrap().plugins.len(), 1);
+        for mode in [0o620, 0o602] {
+            chmod(&path, mode);
+            let l = load(&path);
+            assert!(l.plugins_unsafe, "{mode:o}");
+            let usable = l.usable().unwrap();
+            assert!(usable.plugins.is_empty() && usable.github.is_some());
+            assert_eq!(
+                l.settings.as_ref().unwrap().plugins.len(),
+                1,
+                "kept for a write"
+            );
+            let v = view(&path, &l);
+            assert_eq!(v["plugins_unsafe"], PLUGINS_UNSAFE);
+            assert_eq!(v["providers"].as_array().unwrap().len(), 5);
+        }
+        chmod(&path, 0o600);
+        chmod(&conf, 0o770);
+        assert!(load(&path).plugins_unsafe, "a group-writable directory");
+        chmod(&conf, 0o755);
+        assert!(
+            !load(&path).plugins_unsafe,
+            "a directory others may read only"
+        );
+        // A file with no plugin, writable by its group, loads as today.
+        private(&path, "[github]\nenabled = true\n");
+        chmod(&path, 0o664);
+        let l = load(&path);
+        assert!(!l.plugins_unsafe && l.settings.unwrap().github.is_some());
+        // A FIFO at the path is refused without blocking.
+        std::fs::remove_file(&path).unwrap();
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let l = load(&path);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(l.settings.unwrap_err().contains("not a regular file"));
+        std::fs::remove_file(&path).unwrap();
+        // Over 1 MiB.
+        let mut big = String::from("[github]\nenabled = true\n");
+        big.push_str(&"#".repeat(MAX_SETTINGS_BYTES));
+        private(&path, &big);
+        assert!(load(&path)
+            .settings
+            .unwrap_err()
+            .contains("larger than 1 MiB"));
+    }
+
+    /// A `delivery.set` for a built-in keeps every `[plugins.*]` table as it was.
+    #[test]
+    fn a_builtin_change_keeps_every_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        let two = format!("{PLUGIN}[plugins.other]\nenabled = false\ncommand = [\"/opt/other\"]\nonly = {{ servers = [\"work\"] }}\n");
+        private(&path, &two);
+        let before = load(&path).settings.unwrap().plugins;
+        set(&path, "github", &json!({"enabled": true})).unwrap();
+        set(&path, "files", &json!({"enabled": false})).unwrap();
+        let after = load(&path).settings.unwrap();
+        assert_eq!(after.plugins, before);
+        assert!(after.github.unwrap().enabled);
+    }
+
+    /// While plugins are off (the file or its directory can be changed by another user),
+    /// no change is written for any provider: a save would make the file the app's own
+    /// and so trust its registrations. Repaired, the same change is written.
+    #[test]
+    fn no_change_is_written_while_plugins_are_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("shed");
+        std::fs::create_dir(&conf).unwrap();
+        chmod(&conf, 0o700);
+        let path = conf.join("delivery.toml");
+        let text = format!("[github]\nenabled = false\n{PLUGIN}");
+        for (file_mode, dir_mode) in [(0o620, 0o700), (0o602, 0o700), (0o600, 0o770)] {
+            private(&path, &text);
+            chmod(&path, file_mode);
+            chmod(&conf, dir_mode);
+            let before = std::fs::read(&path).unwrap();
+            for (provider, config) in [
+                ("github", json!({"enabled": true})),
+                ("files", Value::Null),
+                ("vault", json!({"enabled": false})),
+            ] {
+                let e = set(&path, provider, &config).unwrap_err();
+                assert_eq!(e, ("plugins_unsafe".to_string(), UNSAFE_WRITE.to_string()));
+                assert_eq!(std::fs::read(&path).unwrap(), before, "{provider}");
+                let m = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(m, file_mode, "the mode is not repaired by a save");
+            }
+            chmod(&conf, 0o700);
+        }
+        chmod(&path, 0o600);
+        set(&path, "github", &json!({"enabled": true})).unwrap();
+        assert!(load(&path).settings.unwrap().github.unwrap().enabled);
+    }
+
+    /// A save whose rendered file would be over 1 MiB (escapes are written out, so a
+    /// file under it can render over it) is refused, and the file left as it was, in
+    /// both save paths.
+    #[test]
+    fn a_save_never_writes_a_file_too_large_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        // Literal strings of backslashes: about 0.6 MiB as written, twice that rendered.
+        let arg = "\\".repeat(2600);
+        let args: Vec<String> = (0..15).map(|_| format!("'{arg}'")).collect();
+        let mut text = String::new();
+        for i in 0..16 {
+            text.push_str(&format!(
+                "[plugins.p{i}]\nenabled = false\ncommand = [\"/bin/p\", {}]\n",
+                args.join(", ")
+            ));
+        }
+        assert!(text.len() < MAX_SETTINGS_BYTES);
+        private(&path, &text);
+        assert!(load(&path).settings.unwrap().to_toml().len() > MAX_SETTINGS_BYTES);
+        let before = std::fs::read(&path).unwrap();
+        let e = set(&path, "github", &json!({"enabled": true})).unwrap_err();
+        assert_eq!(e.0, "too_large", "{}", e.1);
+        let e = set(&path, "p0", &json!({"enabled": false})).unwrap_err();
+        assert_eq!(e.0, "too_large", "{}", e.1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(load(&path).settings.is_ok());
+    }
+
+    fn descriptor() -> PluginDescriptor {
+        shed_provision::plugin::parse_describe(
+            "vault",
+            br#"{"version":1,"title":"Vault","summary":"S","lands":"L","fields":[
+                {"key":"vault","kind":"text","title":"Vault","required":true},
+                {"key":"tag","kind":"text","title":"Tag","default":"shed"},
+                {"key":"scope","kind":"choice","title":"Scope","choices":["all","env only"],"default":"all"},
+                {"key":"per_repo","kind":"switch","title":"Per repo","default":false},
+                {"key":"mode","kind":"choice","title":"Mode","choices":["a","b"],"required":true}]}"#,
+            &shed_provision::plugin::VERSIONS,
+        )
+        .unwrap()
+    }
+
+    fn plugin_view_of(path: &Path, ds: &Descriptors) -> Value {
+        provider(&view_with(path, &load(path), ds), "vault").clone()
+    }
+
+    #[test]
+    fn a_plugin_is_set_through_its_flat_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        private(&path, PLUGIN);
+        let ds: Descriptors = [("vault".to_string(), descriptor())].into_iter().collect();
+        let v = plugin_view_of(&path, &ds);
+        assert_eq!(v["plugin"], true);
+        // Stored values, else defaults; the stored key the descriptor lacks is not shown,
+        // and nothing of the registration is.
+        assert_eq!(
+            v["config"],
+            json!({"enabled": true, "vault": "Dev", "tag": "shed", "scope": "all", "per_repo": false})
+        );
+        let shown = v.to_string();
+        assert!(!shown.contains("SENTINEL") && !shown.contains("~/bin") && !shown.contains("--x"));
+        let rev = v["revision"].as_str().unwrap().to_string();
+        let base = v["config"].clone();
+        // The view set back, with a change: written to [plugins.vault.config], replacing
+        // it, and nothing else of the registration moves.
+        let mut config = base.clone();
+        config["scope"] = json!("env only");
+        config["mode"] = json!("b");
+        config["only"] = json!({"servers": ["work"]});
+        set_with(&path, "vault", &config, Some(&base), Some(&rev), &ds).unwrap();
+        let s = load(&path).settings.unwrap();
+        let p = &s.plugins["vault"];
+        assert_eq!(p.command, ["~/bin/vault", "--x"]);
+        assert_eq!(p.timeout_seconds, Some(30));
+        assert_eq!(p.env["VAULT_TOKEN"], "SENTINEL-ENV");
+        assert_eq!(p.only.as_ref().unwrap().servers, Some(vec!["work".into()]));
+        assert_eq!(
+            p.config.get("old_key"),
+            None,
+            "a stored key the form lacks goes"
+        );
+        assert_eq!(p.config["scope"], ConfigValue::Text("env only".into()));
+        let v = plugin_view_of(&path, &ds);
+        let mut want = config.clone();
+        want["only"] = json!({"servers": ["work"]});
+        assert_eq!(v["config"], want, "the flat shape round-trips");
+        // Set back as shown, nothing changes.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rev = v["revision"].as_str().unwrap().to_string();
+        set_with(
+            &path,
+            "vault",
+            &v["config"],
+            Some(&v["config"]),
+            Some(&rev),
+            &ds,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn a_plugin_set_is_refused_with_the_right_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        private(&path, &format!("[files]\nenabled = false\n{PLUGIN}"));
+        let ds: Descriptors = [("vault".to_string(), descriptor())].into_iter().collect();
+        let v = plugin_view_of(&path, &ds);
+        let rev = v["revision"].as_str().unwrap().to_string();
+        let good = {
+            let mut c = v["config"].clone();
+            c["mode"] = json!("a");
+            c
+        };
+        let before = std::fs::read_to_string(&path).unwrap();
+        let with = |k: &str, val: Value| {
+            let mut c = good.clone();
+            c[k] = val;
+            c
+        };
+        let cases: Vec<(Value, Option<&str>, &str)> = vec![
+            (
+                with("command", json!(["/bin/SENTINEL"])),
+                Some(&rev),
+                "bad_request",
+            ),
+            (
+                with("env", json!({"A": "SENTINEL"})),
+                Some(&rev),
+                "bad_request",
+            ),
+            (with("timeout_seconds", json!(5)), Some(&rev), "bad_request"),
+            (with("SENTINEL", json!(1)), Some(&rev), "bad_request"),
+            (Value::Null, Some(&rev), "bad_request"),
+            (
+                with("per_repo", json!("SENTINEL")),
+                Some(&rev),
+                "bad_request",
+            ),
+            (with("vault", json!(true)), Some(&rev), "bad_request"),
+            (with("scope", json!("SENTINEL")), Some(&rev), "bad_request"),
+            (with("vault", Value::Null), Some(&rev), "bad_request"),
+            (
+                with("enabled", json!("SENTINEL")),
+                Some(&rev),
+                "bad_request",
+            ),
+            (with("vault", json!("")), Some(&rev), "incomplete"),
+            // A required choice left empty is incomplete, not a wrong choice; an empty
+            // choice that is not required is a wrong one.
+            (with("mode", json!("")), Some(&rev), "incomplete"),
+            (with("mode", json!("SENTINEL")), Some(&rev), "bad_request"),
+            (with("scope", json!("")), Some(&rev), "bad_request"),
+            (
+                {
+                    let mut c = good.clone();
+                    c.as_object_mut().unwrap().remove("mode");
+                    c
+                },
+                Some(&rev),
+                "incomplete",
+            ),
+            (good.clone(), Some("stale"), "conflict"),
+            (good.clone(), None, "conflict"),
+        ];
+        for (config, revision, code) in &cases {
+            let e = set_with(&path, "vault", config, None, *revision, &ds).unwrap_err();
+            assert_eq!(e.0, *code, "{config}: {}", e.1);
+            assert!(!e.1.contains("SENTINEL"), "{}", e.1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        // A base that is not the view now is a conflict.
+        let e = set_with(
+            &path,
+            "vault",
+            &good,
+            Some(&json!({"enabled": false})),
+            Some(&rev),
+            &ds,
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "conflict");
+        // A name that is neither a built-in nor registered; the old catch-all is gone, so
+        // `files` is untouched by any plugin's set.
+        for name in ["nope", "Bad Name", "git-config"] {
+            let e = set_with(&path, name, &good, None, Some(&rev), &ds).unwrap_err();
+            assert_eq!(e.0, "bad_request", "{name}");
+        }
+        // Off, nothing else changed: no descriptor and no revision needed, the config kept.
+        let off = json!({"enabled": false});
+        set_with(&path, "vault", &off, None, None, &Descriptors::new()).unwrap();
+        let s = load(&path).settings.unwrap();
+        assert!(!s.plugins["vault"].enabled);
+        assert_eq!(
+            s.plugins["vault"].config["vault"],
+            ConfigValue::Text("Dev".into())
+        );
+        assert!(
+            s.files.is_some() && !s.files.as_ref().unwrap().enabled,
+            "files untouched"
+        );
+        // The form's own view with enabled false is a turn-off too.
+        private(&path, &format!("[files]\nenabled = false\n{PLUGIN}"));
+        let mut c = plugin_view_of(&path, &ds)["config"].clone();
+        c["enabled"] = json!(false);
+        set_with(&path, "vault", &c, None, None, &ds).unwrap();
+        // A command edited by hand since the form was drawn: its revision is stale.
+        private(&path, &PLUGIN.replace("~/bin/vault", "~/bin/other"));
+        let e = set_with(&path, "vault", &good, None, Some(&rev), &ds).unwrap_err();
+        assert_eq!(e.0, "conflict");
+        // While plugins are off, no plugin is set.
+        chmod(&path, 0o620);
+        let e = set_with(&path, "vault", &off, None, None, &ds).unwrap_err();
+        assert_eq!(e.0, "plugins_unsafe");
     }
 
     #[test]
