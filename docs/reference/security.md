@@ -928,7 +928,7 @@ over pinned TLS or pinned-host-key SSH.
 
 ### A hosted credential source
 
-On a server that takes its users from an [account service](../guides/user-directory.md), delivery to a directory user is answered by the service itself ([Credentials from the account service](../guides/credentials-from-the-account-service.md)). It is a different trade from a person's own machine, and the page states it plainly.
+On a server that takes its users from an [account service](../guides/user-directory.md), delivery to a directory user (a person) is answered by the service itself, unless the person has bound a machine of their own on a Firecracker or VZ server ([Credentials from the account service](../guides/credentials-from-the-account-service.md)). It is a different trade from a person's own machine, and the page states it plainly.
 
 | Party | What it can see |
 |---|---|
@@ -939,7 +939,7 @@ On a server that takes its users from an [account service](../guides/user-direct
 - **The service becomes a store of usable credentials.** Whoever controls its running host, or its sealed storage and key together, can read every stored value. What limits this is how the service protects its data (sealed rows and dumps, values that can be written but not read back through a route) and what people choose to store. Store a key made for sheds and a fine-grained, expiring token, not a personal one.
 - **A server that may ask can ask for anyone the service holds values for**, for a shed that does not exist, and the service answers without a prompt. The controls are the service's: which servers may ask, a person's opt-out, and its audit rows. A newly enrolled server that may ask can receive each person's values on its first request.
 - **A scope on backend or repo trusts the server.** A rule at the service that narrows what is sent by the shed's backend or repository is judged against the request the server wrote, so a dishonest server satisfies it. A scope by server is the one the service checks itself: it knows the server from the token.
-- **There is no fallback.** A directory user is never asked through a machine, so a pinned machine cannot be used to reach a directory user's sheds, and a service outage ends in a recorded failure, not another source.
+- **There is no fallback.** A person who has not bound a machine is never asked through one, so connecting a machine cannot be used to reach a person's sheds: a machine is bound only by `shed source use` or **Answer from here**, by the person or by an admin naming them. An admin can bind (the first time too), move or clear a person's pin, but only to a machine already remembered for that person, and cannot introduce one: a machine is remembered only when it presents that person's own credentials certificate. A bound machine replaces the service and is not merged with it. A service outage, or an offline bound machine, ends in a recorded failure, not another source. On a remote-backend server no machine can be bound.
 - **Nothing the service sends as text is kept.** An error message, a token error description, a redirect target or an unparseable body is classified and dropped, and a reply that holds the token or assertion the server presented is refused.
 - **A name that changes sets is a different person.** Each shed records whether its user was local or from the directory; a delivery after the name moved is refused (`SHED_ORIGIN_CHANGED`), so one person's credentials do not go into a shed another person of that name made. On the remote backend the origin is also the VM's `shed_user_origin` label, and it is trusted when a VM is adopted or a lost user restored, so whoever can write the cloud project's instance labels is inside the trusted control plane.
 
@@ -977,12 +977,12 @@ one user, so one machine answers every shed.
 
 ### One machine answers for each user
 
-Each user has one **credential source** per server (for a user the account service answers for there is none: see [A hosted credential source](#a-hosted-credential-source)): the machine whose
+Each user has one **credential source** per server (for a person of the account service it is the service until they bind a machine, and on a remote-backend server always: see [A hosted credential source](#a-hosted-credential-source)): the machine whose
 subscriptions the server takes and whose answers it accepts. The **first
-machine to connect for a user becomes it.** Any other machine of that user is
+machine to connect for a local user becomes it** (a person of the account service binds one on purpose; connecting does not). Any other machine of that user is
 refused, told which machine is the source, and keeps retrying on its usual
 backoff; it never takes over by itself. A move is explicit, with [`shed source
-use`](cli.md#shed-source) or the desktop app's "Use this machine".
+use`](cli.md#shed-source) or the desktop app's "Answer from here".
 
 A machine names itself on every subscribe and respond with two headers:
 

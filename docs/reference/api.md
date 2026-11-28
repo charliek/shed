@@ -619,7 +619,7 @@ A failed delivery is a progress warning, `Credentials were not delivered (<reaso
 
 ### Delivery routes
 
-The server's channel to a person's credential source; the wire format is the [provision contract](provision-contract.md). Both routes are the machine source's. They need the `credentials` scope and the machine headers, and are refused for service clients and script keys, and with `409 SOURCE_IS_SERVICE` for a user the account service answers for. A hosted source has no route on the server: the server calls the service.
+The server's channel to a person's credential source; the wire format is the [provision contract](provision-contract.md). Both routes are the machine source's. They need the `credentials` scope and the machine headers, and are refused for service clients and script keys, and with `409 SOURCE_IS_SERVICE` for a user the account service answers for now (see [the service refusal](#the-service-refusal-409-source_is_service)). A hosted source has no route on the server: the server calls the service.
 
 | Route | Purpose |
 |---|---|
@@ -1700,11 +1700,18 @@ certificate can neither read nor move a binding, and they are not on the
 service-client route list. A script key is refused both (`403 FORBIDDEN`, the
 read included).
 
-A user reads and moves their own. An admin may name another configured user
-(`?user=` on the read, `"user"` in the body of the move) and can then choose
-only among that user's own machines; an admin naming a user who is not
-configured gets `400 INVALID_REQUEST`. A user who is not an admin naming anyone
-else gets one fixed `403 FORBIDDEN`, whether or not that user exists.
+### The target user
+
+The three routes act on a target. A user reads, moves and clears their own.
+An admin may name another user (`?user=` on the read, `"user"` in the body of
+the move and of the unbind) and can then choose only among that user's own
+machines. The name must be a configured user (`auth.users`) or, on a server
+with `auth.directory`, any valid name that is not a local admin's: that name is
+taken as a directory user by the static rule, whether or not the account
+service's list holds it now, and the routes answer with whatever the server
+keeps for it (a pin it retained included). Any other name an admin gives is
+`400 INVALID_REQUEST`. A user who is not an admin naming anyone else gets one
+fixed `403 FORBIDDEN`, whether or not that user exists.
 
 ### GET /api/sources
 
@@ -1735,14 +1742,18 @@ read as one moment's state.
 | Field | Description |
 |-------|-------------|
 | `user` | The user the answer is for; `""` for the implicit user |
-| `binding` | `null` when no machine is the source yet (the first to connect becomes it). `delivery` (where requests are sent) and `signing` (whose answers are accepted) each name exactly one machine, the same one. |
+| `binding` | For a local user, `null` when no machine is the source yet (the first to connect becomes it). With a machine bound, `delivery` (where requests are sent) and `signing` (whose answers are accepted) each name exactly one machine, the same one. For a directory user the account service answers for, it is never `null`: one service entry in `delivery` and an empty `signing` (below). |
 | `binding.bound_by` | `first-connect`, or who moved it last: `user <name> with key "<label>" (<fingerprint>)` for a key listed with a label, `user <name> with key <fingerprint>` otherwise, `admin <name> ...` when an admin moved another user's, `the implicit user ...` on a server with no user list |
 | `binding.generation` | Increases on every bind and move |
 | `machines` | Up to 32 machines remembered for the user, oldest first. A machine is known only once its app has tried to connect. |
 | `machines[].key_fingerprint` | The key the machine's certificate was enrolled with (empty in open mode) |
 | `machines[].connected`, `namespaces` | Whether it holds a subscription now, and for which request types |
 
-For a user the account service answers for (a directory user on a server with `auth.directory`), the document has no machine and no pin: `machines` is `[]`, and the delivery slot holds one service entry. The user is the target user, so an admin's `?user=` is judged by that user's name.
+For a directory user (a person, on a server with `auth.directory`) the document depends on the server's backend. The user is the target user, so an admin's `?user=` is judged by that user's name.
+
+- **Remote backend** (only the service answers): no machine and no pin. `machines` is `[]`, the delivery slot holds one service entry, and `machine_source` is `"refused"`.
+- **Firecracker or VZ, no machine bound** (the service answers): the same service entry, `machines` holds the machines the server remembers for the person, and `machine_source` is `"allowed"`.
+- **Firecracker or VZ, a machine bound**: the machine document above (`binding` names the machine), plus `"machine_source": "allowed"` and `fallback`, the service entry that answers again after an unbind.
 
 ```json
 {
@@ -1751,26 +1762,40 @@ For a user the account service answers for (a directory user on a server with `a
     "delivery": [{"kind": "service", "url": "https://accounts.example.test"}],
     "signing": []
   },
-  "machines": []
+  "machines": [
+    {"id": "9a60b03902c5bf02d5b6da8f8cc14657", "name": "laptop", "key_fingerprint": "SHA256:...",
+     "first_seen": "2026-11-28T09:00:00Z", "connected": false, "namespaces": []}
+  ],
+  "machine_source": "allowed"
 }
 ```
 
 | Field | Description |
 |-------|-------------|
-| `binding.delivery[].kind` | `service` here; `machine` for a pinned machine (then `id` is present) |
-| `binding.delivery[].url` | The account service's URL, as the server's `auth.directory.url` has it |
+| `binding.delivery[].kind` | `service` when the account service answers now; `machine` for a bound machine (then `id` is present). The one place that says who answers now |
+| `binding.delivery[].url` | The account service's issuer: the server's `auth.directory.url` with one trailing `/` removed. The same in `fallback.url` |
 | `binding.delivery[].state` | Absent normally. `not_delivering` while the server remembers, for up to five minutes, that the service does not offer delivery or does not let this server ask |
+| `machine_source` | For a directory user only: `allowed` when a machine of theirs may answer instead of the service, `refused` when none may (remote backend). Absent for a local user and from an older server, which a client reads as `refused` |
+| `fallback` | Only with a bound machine of a directory user: the service entry (`kind`, `url`, and `state` as above) that answers again after an unbind |
 
-The members are additive: a client that reads only `machine` entries ignores a `service` one.
+The members are additive: a client that reads only `machine` entries ignores a `service` one, and one that does not know `machine_source` or `fallback` ignores them. A local user's document has neither.
 
-**Errors:** `400 INVALID_REQUEST` (`?user` twice, or an unknown user named by
-an admin), `403 FORBIDDEN`, `503 SOURCE_BUSY` with `Retry-After` (the user's
+**Errors:** `400 INVALID_REQUEST` (`?user` twice, or an admin naming a user
+outside [the target rule](#the-target-user)), `403 FORBIDDEN`, `503 SOURCE_BUSY` with `Retry-After` (the user's
 records were being changed or saved for more than 2 s; retry), `503
 PLUGINS_DISABLED` (the server has no credential bus).
 
 ### The service refusal: `409 SOURCE_IS_SERVICE`
 
-For a user the account service answers for, `POST /api/sources/use`, `POST /api/sources/unbind`, `GET /api/delivery/requests`, `POST /api/delivery/requests/{id}` and the listener routes under `/api/plugins/listeners` answer `409` with one fixed body, judged by the target user:
+Each route below has its own rule, judged by who the route acts on: the target of a control route, the caller of a credentials route, and on the credentials routes also any directory user a `?user=` names. A caller is never refused for being a local user, but a local caller on a remote-backend server is refused when its `?user=` names a directory user.
+
+| Route | Refused when |
+|---|---|
+| `POST /api/sources/use`, `POST /api/sources/unbind` | the target (the caller, or the user an admin names) is a directory user on a remote-backend server. Checked after the body is decoded and the target authorized, before the machine id is validated. A local admin on a remote-backend server binds and clears as anywhere, and a directory user on Firecracker or VZ binds and clears whether or not the service answers now |
+| `GET /api/delivery/requests`, `GET /api/plugins/listeners/{ns}/messages` | the caller is a directory user on a remote-backend server: before the machine headers are read. A person with no binding on Firecracker or VZ: by admission itself, after the machine headers are valid and the machine was remembered (that step may be rate limited first); the machine is then listed |
+| `POST /api/delivery/requests/{id}`, `GET /api/plugins/listeners`, `POST /api/plugins/listeners/{ns}/respond` | the service answers for the caller now |
+
+On the five credentials-scope routes a `?user=` naming a directory user on a remote-backend server is refused, and that check comes first, before the caller's own; elsewhere the value has no effect, since those routes act for the caller. The body is one fixed message:
 
 ```json
 {
@@ -1793,7 +1818,10 @@ given twice, or trailing data is refused.
 ```
 
 **Response (200 OK):** the same document as `GET /api/sources`, as the move
-left it.
+left it. For a directory user that includes `machine_source` and `fallback`.
+
+For a directory user on a Firecracker or VZ server this route **binds**: the machine
+(one the server remembers for that person) answers in place of the account service.
 
 The move takes effect at once: the old machine's streams end, the requests
 sent to it are dropped, and its answers are refused. The new machine is not
@@ -1804,9 +1832,10 @@ machine already bound changes nothing (the `generation` is unchanged).
 
 | Code | Error | Description |
 |------|-------|-------------|
-| 400 | `INVALID_REQUEST` | The body, a malformed `machine_id`, or an admin naming a user who is not configured |
+| 400 | `INVALID_REQUEST` | The body, a malformed `machine_id`, or an admin naming a user outside [the target rule](#the-target-user) |
 | 403 | `FORBIDDEN` | As for `GET /api/sources` |
 | 404 | `SOURCE_MACHINE_NOT_FOUND` | No machine with that id has presented itself for the user |
+| 409 | `SOURCE_IS_SERVICE` | The target is a directory user on a remote-backend server |
 | 500 | `INTERNAL_ERROR` | The move was not confirmed: the store could not save it. The current source stays in use for now, but the move may take effect when the server restarts; check with `GET /api/sources` before retrying |
 | 503 | `PLUGINS_DISABLED` | The server has no credential bus |
 
@@ -1843,20 +1872,23 @@ unbind, which clears whichever machine is bound by then.
 |-------|-------------|
 | `unbound` | `false` when the user had no source: nothing changed (`previous` is then `null`) |
 | `previous` | The machine that was the source |
-| `forgotten_machines` | How many remembered machines were forgotten with the pin |
+| `forgotten_machines` | How many remembered machines were forgotten with the pin (always `0` for a directory user) |
 
-The server forgets the pin and the machines it remembers for the user, closes
+For a local user the server forgets the pin and the machines it remembers for the user, closes
 the user's streams and drops the requests sent on them. The first of the
 user's machines to connect next is bound (`first-connect`), so a machine whose
 app is still running reconnects and becomes the source again. Until then a
 create asks no source (delivery is `not_applicable`).
 
+For a directory user on a Firecracker or VZ server only the binding is cleared: the machines stay listed, the user's streams close, and the account service answers again. Nothing binds by reconnecting. With no binding the answer is `200` with `"unbound": false`.
+
 **Errors:**
 
 | Code | Error | Description |
 |------|-------|-------------|
-| 400 | `INVALID_REQUEST` | The body, a malformed `machine_id`, or an admin naming a user who is not configured |
+| 400 | `INVALID_REQUEST` | The body, a malformed `machine_id`, or an admin naming a user outside [the target rule](#the-target-user) |
 | 403 | `FORBIDDEN` | As for `GET /api/sources` |
+| 409 | `SOURCE_IS_SERVICE` | The target is a directory user on a remote-backend server |
 | 409 | `SOURCE_MOVED` | `machine_id` was given and the pin names another machine: nothing changed |
 | 500 | `INTERNAL_ERROR` | The change was not confirmed: the store could not save it. The current source stays in use for now, but the change may take effect when the server restarts; check with `GET /api/sources` before retrying |
 | 503 | `PLUGINS_DISABLED` | The server has no credential bus |
@@ -1914,7 +1946,9 @@ taken within 15 s closes it.
 | `INTERNAL_ERROR` | 500 | The bindings store could not be saved; nothing was registered |
 | `PLUGINS_DISABLED` | 503 | The server has no credential bus, or is shutting down |
 
-The first machine to connect for a user becomes the source. A request the
+For a local user the first machine to connect becomes the source. A directory
+user is never bound by connecting: see [the service refusal](#the-service-refusal-409-source_is_service)
+for when this route answers `409 SOURCE_IS_SERVICE`. A request the
 source has not answered when it disconnects is kept for that machine's
 reconnect only; no other machine receives it.
 

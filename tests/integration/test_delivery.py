@@ -11,7 +11,10 @@ provision-ref`), run as a subprocess in a throwaway HOME with a throwaway
 credentials certificate, on loopback to the server under test
 (`fixtures/delivery.py`). Before any case the module makes that machine
 alice's source through the routes a person has (`ensure_source`), and at the
-end puts her default machine back.
+end puts her source back where a module leaves it (`rest_source`): her
+default machine, or, under the directory source, where alice is a person of
+the account service's, the account service (her machine is bound only by
+`POST /api/sources/use` there, never by connecting; plan 042).
 
 What it shows, live (the plan's case numbers):
 
@@ -69,7 +72,11 @@ What it shows, live (the plan's case numbers):
     source. The no-source case skips when itest-admin already has a bound
     machine on this server (bindings outlive a restart, and test_users.py
     binds one; the Mac dev server keeps the itest users' bindings only for a
-    module).
+    module). Under the directory source itest-admin is a person: the case
+    clears any binding of theirs (`ensure_service`), tells the reference
+    account service to answer `NO_SOURCE` for them (it needs
+    `SHED_ITEST_DIRECTORY_CONTROL` and `SHED_ITEST_DIRECTORY_LOG`, and skips
+    without them), and asserts the create asked it once.
 
 **What it needs.** `bin/` first on PATH (`make build`: the CLI with `shed
 provision`) and the reference source (`make provision-ref`, or
@@ -111,8 +118,19 @@ import pytest
 import test_smoke
 from fixtures import delivery as dl
 from fixtures import devcontrol
-from fixtures.busclient import FakeMachine, bound_id, describe_sources, ensure_known, ensure_source, sources
-from fixtures.identity import ALICE, BOB, Identity, UsersEnv
+from fixtures.busclient import (
+    FakeMachine,
+    bound_id,
+    describe_sources,
+    ensure_known,
+    ensure_service,
+    ensure_source,
+    is_person,
+    rest_source,
+    sources,
+)
+from fixtures.directory import NO_SOURCE, hosted_control
+from fixtures.identity import ADMIN, ALICE, BOB, Identity, UsersEnv
 from fixtures.server import resolve_server_entry
 from fixtures.tlsclient import Pinned, error_code, pinned_request
 from test_users import _delete, _timeout
@@ -313,9 +331,10 @@ def delivery_env(users_env, tmp_path_factory, request):
             yield d
     finally:
         try:
-            # alice's source back on her default machine, as test_source_pin.py
-            # leaves it (test_users.py sets its own and does not rely on it).
-            ensure_source(env.alice.api(), default, _ns())
+            # alice's source back where test_source_pin.py leaves it: her
+            # default machine, or the account service for a person
+            # (test_users.py sets its own and does not rely on it).
+            rest_source(env.alice.api(), default, _ns())
         finally:
             shutil.rmtree(certs, ignore_errors=True)
 
@@ -681,16 +700,33 @@ def test_create_delivers_a_canned_bundle(delivery_env, main_shed):
 @pytest.mark.local_vm_only(CORE_ONLY)
 def test_no_source_bound_is_not_applicable_and_silent(delivery_env):
     """A person with no bound machine gets the create they always had: no
-    request, no warning, the clone, and the record `not_applicable`."""
+    request, no warning, the clone, and the record `not_applicable`. Under
+    the directory source itest-admin is a person: any binding is cleared
+    first, the reference account service is told it has no source for them
+    (`NO_SOURCE`), and the create asks it exactly once."""
     d = delivery_env
     admin = d.users.admin
-    if bound_id(sources(admin.api())) is not None:
+    view = sources(admin.api())
+    ctl = None
+    if is_person(view):
+        missing = [v for v in ("SHED_ITEST_DIRECTORY_CONTROL", "SHED_ITEST_DIRECTORY_LOG")
+                   if not os.environ.get(v, "").strip()]
+        if missing:
+            pytest.skip(f"{', '.join(missing)} not set: under the directory source the no-source case tells the "
+                        f"reference account service to answer NO_SOURCE for itest-admin (tests/integration/README.md)")
+        ensure_service(admin.api())
+        ctl = hosted_control()
+        ctl.set({ADMIN: NO_SOURCE})
+    elif bound_id(view) is not None:
         pytest.skip("itest-admin has a credential source bound on this server (bindings outlive a restart, and "
                     "test_users.py binds one): the no-source case needs a user who never had one. The Mac dev "
                     "server keeps the itest users' bindings only for a module.")
     name = _name("nosrc")
     try:
+        calls = ctl.calls() if ctl is not None else 0
         r = _create(d, admin, name, repo=REPO)
+        if ctl is not None:
+            assert ctl.calls() == calls + 1, f"the account service got {ctl.calls() - calls} calls, want 1"
         assert dl.delivery_warnings(r.stdout + r.stderr) == [], r.stderr
         rec = _record(d, admin, name)
         assert rec.get("state") == "not_applicable", rec
@@ -702,7 +738,11 @@ def test_no_source_bound_is_not_applicable_and_silent(delivery_env):
         r = _exec(admin, name, "git", "-C", REPO_DIR, "rev-parse", "--is-inside-work-tree")
         assert r.stdout.strip() == "true", r.stdout
     finally:
-        _delete(d.users, admin, name)
+        try:
+            _delete(d.users, admin, name)
+        finally:
+            if ctl is not None:
+                ctl.clear()
 
 
 def test_offline_source_at_create_then_provision_finishes_it(delivery_env):

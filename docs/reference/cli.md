@@ -484,7 +484,7 @@ shed provision <name> [flags]
 | `--status` | | `false` | Print the shed's delivery record instead of provisioning: its state, each step, the last delivery and the delivered items (names, targets and fingerprints, never values). With `--json`, the record. |
 | `--timeout` | | `10m` | Timeout for the provision |
 
-The shed must be running, and only its own user may provision it (an admin may not provision another user's shed; script keys and service clients are refused). It asks your credential source for a bundle: on a server with an account service, for a user who is not a local admin, the account service; otherwise the machine bound with [`shed source use`](#shed-source). Then it runs stage 1, the clone, stage 2 and the install hook in that order, each only if it is owed or failed; the delivered files are written again whenever your source answers. On a shed whose create finished, this is a re-delivery and nothing else. An existing project directory is never removed. A failure prints `Credentials were not delivered (<reason>). Run: shed provision <name>`. Nothing is written when no answer is accepted (the source was offline or timed out, or the answer was refused), but a write failure can leave the items before the failed one written. A shed whose image is too old to take a delivery prints `Credentials were not delivered (image_too_old). Recreate the shed from a current image.` instead: its stages are skipped, so its clone and install hook still run. Run `shed provision <name> --status` to see what the shed holds and what is owed; its `Last:` line says who answered, `from <machine>` or `from the account service`. A delivery to a shed whose user's name has moved between the local admins and the account service since the shed was made is refused with `SHED_ORIGIN_CHANGED` (and a shed with no recorded origin with `SHED_ORIGIN_UNKNOWN`); create a new shed. See [Credential delivery](delivery.md#where-a-sheds-user-came-from). See [Credential delivery](delivery.md).
+The shed must be running, and only its own user may provision it (an admin may not provision another user's shed; script keys and service clients are refused). It asks your credential source for a bundle: on a server with an account service, for a user who is not a local admin, the account service, unless that person has bound a machine of theirs with [`shed source use`](#shed-source); otherwise the machine bound with [`shed source use`](#shed-source). Then it runs stage 1, the clone, stage 2 and the install hook in that order, each only if it is owed or failed; the delivered files are written again whenever your source answers. On a shed whose create finished, this is a re-delivery and nothing else. An existing project directory is never removed. A failure prints `Credentials were not delivered (<reason>). Run: shed provision <name>`. Nothing is written when no answer is accepted (the source was offline or timed out, or the answer was refused), but a write failure can leave the items before the failed one written. A shed whose image is too old to take a delivery prints `Credentials were not delivered (image_too_old). Recreate the shed from a current image.` instead: its stages are skipped, so its clone and install hook still run. Run `shed provision <name> --status` to see what the shed holds and what is owed; its `Last:` line says who answered, `from <machine>` or `from the account service`. A delivery to a shed whose user's name has moved between the local admins and the account service since the shed was made is refused with `SHED_ORIGIN_CHANGED` (and a shed with no recorded origin with `SHED_ORIGIN_UNKNOWN`); create a new shed. See [Credential delivery](delivery.md#where-a-sheds-user-came-from). See [Credential delivery](delivery.md).
 
 On a Firecracker or VZ shed created before delivery existed with `--no-provision`, `shed provision` runs the install hook: the server kept no record of that flag for such a shed (the remote backend did). See [Sheds created before delivery](delivery.md#sheds-created-before-delivery).
 
@@ -708,7 +708,7 @@ older than 'shed users status')`.
 
 A server sends your sheds' credential requests to one of your machines only:
 your **credential source** on that server (on a server that takes its users from an account
-service, the exception is below). The first of your machines to connect becomes it; the others are
+service, the exception is below). For a local user the first of your machines to connect becomes it; the others are
 refused, keep retrying and name the source. See [Security › One machine
 answers for each user](security.md#one-machine-answers-for-each-user).
 
@@ -716,7 +716,7 @@ answers for each user](security.md#one-machine-answers-for-each-user).
 shed source status           # which machine is the source, and is it connected
 shed source ls               # every machine that has presented itself for you
 shed source use <machine>    # make another of your machines the source
-shed source unbind           # clear the source: the next machine to connect becomes it
+shed source unbind           # clear the source (a local user: the next machine to connect becomes it)
 ```
 
 | Flag | Description |
@@ -730,11 +730,11 @@ hex digits, or its exact name, as `shed source ls` shows them. An argument
 that matches more than one machine in any of those ways changes nothing and
 lists them. Put `--` before a name that begins with `-`. The old machine stops
 answering at once; the new one starts when its desktop app
-next connects, within about 30 s (at once from the desktop app's "Use this
-machine"). Nothing fails over on its own.
+next connects, within about 30 s (at once from the desktop app's "Answer from here"). Nothing fails over on its own.
 
-`shed source unbind` clears your source on the server. The server forgets
-the source and every machine it remembers for you, and closes your machines'
+`shed source unbind` clears your source on the server. For a local user
+(for a user of the account service, see below) the server forgets the
+source and every machine it remembers for you, and closes your machines'
 streams. Until a machine is the source again, a create asks no machine and
 runs its install hook as with no delivery. The first of your machines to
 connect next becomes the source: a desktop app that is still running
@@ -764,15 +764,34 @@ Forgot 2 machines; each is listed again when it next connects.
 The first of your machines to connect next becomes the source: a desktop app that is still running reconnects within about 30 s, and its machine becomes the source again.
 ```
 
-For a user the account service answers for (a directory user on a server with `auth.directory`), there is no pin and no machine. `shed source status` says so, `shed source ls` lists no machines, and `shed source use` and `shed source unbind` refuse and change nothing, because the document they fetch first names the service as the source:
+For a user of the account service (a directory user on a server with `auth.directory`), what the commands do depends on the server's backend.
+
+**On a Firecracker or VZ server** the account service answers until you bind a machine of yours, and connecting never binds one. `shed source status` and `ls` say so and how to choose a machine, then list the machines the server remembers for you (a machine is listed once its desktop app has connected to that server):
 
 ```text
 $ shed source status
-Credential source for you on my-server: the account service (https://accounts.example.test); no machine answers here.
-The account service is not delivering credentials to this server: deliveries are not applicable (asked again after five minutes, or after 'shed users refresh').
+Credential source for you on my-server: the account service (https://accounts.example.test). A machine of yours can answer here instead: shed source use <machine>.
+
+MACHINE  ID        KEY         BOUND  CONNECTED  FIRST SEEN
+laptop   01234567  SHA256:...  no     no         1 hour ago
 ```
 
-The second line appears only while the server remembers that the service does not deliver to it. `use` and `unbind` exit non-zero and print the server's fixed message (`the account service is this user's credential source on this server: no machine answers here`) with the service's URL; the CLI prints no error code. The API answers the same routes (`POST /api/sources/use`, `POST /api/sources/unbind`) with `409 SOURCE_IS_SERVICE`. With `--user`, an admin sees the same for another user, judged by that user's name. See [Credentials from the account service](../guides/credentials-from-the-account-service.md).
+With no machine listed the second part reads `No machine of yours has connected to this server yet: open the desktop app signed in to it.` An admin's `--user` names the person in place of "you". `shed source use <machine>` binds the machine, which answers in place of the service. Status then shows the machine and how to go back:
+
+```text
+$ shed source status
+Credential source for you on my-server: "laptop" (01234567), connected.
+Bound 1 min ago by user ada with key "laptop" (SHA256:...).
+Unbind it and the account service (https://accounts.example.test) answers again.
+```
+
+When the service is not delivering to this server, that line adds ` It is not delivering to this server now.` `shed source unbind` clears the binding and keeps your machines listed, and ends `Machine "laptop" (01234567) no longer answers: the account service answers for you on my-server again.` With no machine bound it prints `No machine answers for you on my-server: the account service does; nothing changed.` While a machine is bound, the account service is not asked, even if the machine is offline.
+
+**On a remote-backend server** only the account service answers. `shed source status` says `the account service (<url>); no machine answers here.`, `shed source ls` lists no machines, and `shed source use` and `unbind` exit non-zero, print the server's fixed message (`the account service is this user's credential source on this server: no machine answers here`) with the service's URL, and change nothing. The API answers `POST /api/sources/use` and `POST /api/sources/unbind` with `409 SOURCE_IS_SERVICE`.
+
+In both cases, while the account service answers, `status` and `ls` add a line only while the server remembers that the service does not deliver to it: `The account service is not delivering credentials to this server: deliveries are not applicable (asked again after five minutes, or after 'shed users refresh').` With a machine bound in its place, the shorter ` It is not delivering to this server now.` suffix above is all that is shown.
+
+`--json` for `status` adds `machine_source` (`allowed` or `refused`, for a user of the account service) and, when a machine answers in the service's place, `fallback` (`{"url": ..., "delivering": ...}`); its `service` member keeps meaning "the service answers now", and `source` is `null` while it does. `ls --json` and `use --json` print the sources document, which carries `machine_source` and `fallback` as in [the API](api.md#get-apisources). An older server sends neither member, which the CLI reads as refused. See [Credentials from the account service](../guides/credentials-from-the-account-service.md).
 
 `shed source status` lists in parentheses the bus namespaces the source holds,
 when it holds any (`connected (ssh-agent)`); a source connected by its

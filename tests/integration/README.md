@@ -93,6 +93,7 @@ tests they would have run, not the whole session.
 | `SHED_DELIVERY_OLD_IMAGE` | _unset_                                          | An image alias that boots a published image (an agent below protocol 2), so `test_delivery.py`'s `image_too_old` case runs on a backend `SHED_IMAGE_HAS_DELIVERY` lists. Without it the case runs only where that gate is unset. |
 | `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
+| `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test, for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
 | `SHED_HOSTED_V011_SHED` | _unset_                                           | A shed `itest-alice` made on a v0.11 server binary before the server was upgraded to this build (same state): `test_delivery_hosted.py`'s case 8 lists it and delivers to it. Unset, that case skips. |
 | `SHED_VZ_DEV_AUDIT_LOG`, `SHED_VZ_DEV_STATE_DIRS`, `SHED_FC_DEV_AUDIT_LOG`, `SHED_FC_DEV_STATE_DIRS`, `SHED_REMOTE_AUDIT_LOG`, `SHED_REMOTE_STATE_DIRS`, `SHED_REMOTE_DEV_DIR` | the dev servers' own | Where `test_delivery.py`'s sentinel sweep reads each dev server's audit log and state directories (comma lists). Defaults: the Mac dev server's directory above `vz.instance_dir` and its `state_dir`; `/var/lib/shed-dev/firecracker/audit.jsonl`, its directory and the `state` directory beside it (on `SHED_FC_HOST`); `~/.shed/dev-remote/remote` and `state`. |
 | `SHED_ITEST_USERS`     | _unset_                                            | A comma list of the backends (`fc`) whose dev server was STARTED with the itest user list (see [Named users](#named-users-authusers)). Gates the users cases on `[fc]`, which skip saying what to set when it is missing; `[vz]` always restarts the Mac dev server with the list itself, and `[remote]` takes its people from the account service. `test-integration-dev-fc` sets it from `SHED_DEV_USERS`. |
@@ -768,6 +769,26 @@ identity's credentials certificate plus a machine id and name, subscribing
 and answering as a bus listener does. No real listener runs (the desktop's
 credential broker was retired in plan 039).
 
+Under the directory source (`SHED_ITEST_SOURCE=directory`) alice, bob and
+the admin are people of the account service's, on a server whose machines
+are its own: no machine of theirs is bound by connecting (plan 042). The
+helpers set a person's binding up the way the server allows:
+`busclient.ensure_source` presents the machine, expects 409
+`SOURCE_IS_SERVICE` (the machine is now remembered), then binds it with
+`POST /api/sources/use`; `ensure_known` presents a machine of a person with
+no binding (presenting only remembers it). A person is told from the
+sources document (it carries `machine_source`), never from the identity.
+The helpers read back what the server did: after a person's 409 the
+machine is listed and nothing is bound; after a person's unbind
+`forgotten_machines` is 0 and every machine is still listed. Once bound, a
+person is held to the pin exactly as a local user, so the cases run as
+written, with three differences by the source: the admin's read of a user
+the server does not know is the account service's document for that name
+there (every name but a local admin's is the service's), not a 400; the
+developer's own entry is the local admin `localadmin`; and the script-key
+case skips (a list never marks a key script). `test_users.py`'s bus case
+binds each person and clears their bindings again when it ends.
+
 | Case | Shows |
 |---|---|
 | `test_the_server_advertises_the_pin` | `GET /api/info` lists `source_binding` |
@@ -778,7 +799,8 @@ credential broker was retired in plan 039).
 | `test_moving_the_source_ends_the_old_stream_and_drops_its_requests` | with a request pending on A, `shed source use -- <B>`: A's stream ends, A's late answer and next subscribe are refused naming B, B receives the next request and never the pending one. The case's request is a raw POST to the in-VM agent's port, which waits its full lifetime (30 s) and ends in the guest's timeout (checked after B's stream shows it still delivers); a real client in the shed, such as `ssh` through the guest's SSH agent, sees `agent refused operation` after about 3 s instead, because the guest helper waits only `sdk.DefaultBusTimeout` for an answer. Nothing fails back: with B disconnected, A is still refused naming B and the binding and its generation are unchanged; B, reconnected, answers again |
 | `test_shed_source_as_the_user` | `shed source ls`, `status` and `use` as alice, text and `--json`; `use` by name after `--`, by an 8-digit id prefix, and `--json` by full id (a real move, checked through the API with its generation); "already the source"; a machine that is not hers is refused and nothing changes |
 | `test_an_admin_reads_and_moves_another_users_source` | the admin's `--user itest-alice` on `ls`, `status` and `use`; the binding records `admin itest-admin`; only alice's machines can be chosen (bob's is 404 `SOURCE_MACHINE_NOT_FOUND`); an unknown user is 400 |
-| `test_another_user_a_script_key_and_a_machine_cannot_read_or_move_a_source` | bob naming alice gets one fixed 403, the same as for a user that does not exist; alice's script key is refused both routes; a credentials certificate cannot reach them (control scope); nothing moved. Control: alice's own key moves her source to B and back, each read back with a new generation |
+| `test_another_user_and_a_machine_cannot_read_or_move_a_source` | bob naming alice gets one fixed 403, the same as for a user that does not exist; a credentials certificate cannot reach the routes (control scope); nothing moved. Control: alice's own key moves her source to B and back, each read back with a new generation |
+| `test_a_script_key_cannot_read_or_move_a_source` | alice's script key is refused both routes while the same certificate reaches a control route; nothing moved. Skips under the directory source (a list never marks a key script) |
 | `test_the_developers_own_source_is_readable` | on the developer's own entry (`shed_server_dev`, with or without a user list): the feature, `GET /api/sources` and `shed source status` read. Read only |
 
 **What it needs.** The same as the users cases (see [Named users](#named-users-authusers)):
@@ -829,7 +851,9 @@ bus case does not depend on this: it sets each identity's source to the
 machine it subscribes as (`ensure_source`), so the two modules run in either
 order from any state, a run killed in the middle of a move included. On a
 server that had no binding for a user, the module leaves one (its default
-machine, bound by its first connect), as `test_users.py` does.
+machine, bound by its first connect), as `test_users.py` does. Under the
+directory source a person is left with the account service answering
+(`busclient.rest_source`: their binding cleared, their machines kept).
 
 **On `[vz]`** `users_env` restarts the Mac dev server with the user list for
 the module and restores the committed base afterwards (`dev_config()`), so
@@ -867,7 +891,12 @@ stages around the clone (plan 039; `tests/provision-contract/v2/CONTRACT.md`).
 credentials certificate, on loopback to the server under test (an `ssh -L`
 forward when the server is on another host). The module first makes that
 machine alice's source (`ensure_source`) and puts her default machine back at
-the end.
+the end (`rest_source`; under the directory source, where alice is a person,
+the account service answers for her again instead). Under the directory
+source the no-source case clears itest-admin's binding, tells the reference
+account service to answer `NO_SOURCE` for them, and asserts the create asked
+it once (it needs `SHED_ITEST_DIRECTORY_CONTROL` and
+`SHED_ITEST_DIRECTORY_LOG`, and skips without them).
 
 It runs on `users_env` (a dev server with the itest user list, as the users
 cases do) and needs `bin/` first on PATH. The cases that need the new agent
@@ -889,8 +918,11 @@ passing.
 
 On a server whose users come from an account service, a directory user's
 credentials come from the service (the provision contract's hosted source,
-`POST /v1/deliveries`) and from nothing else; a local admin keeps the machine
-they pinned (plan 040). The account service is the directory contract's
+`POST /v1/deliveries`); a local admin keeps the machine they pinned (plan
+040). Where the server's machines are its own (Firecracker, VZ) a person may
+choose a machine of theirs with `shed source use`, which then answers
+instead of the service, until `shed source unbind` (plan 042); on the
+remote backend the service answers and nothing else can. The account service is the directory contract's
 reference server, told what to answer through its control directory
 (`fixtures/directory.py: DeliveriesControl`): `deliveries.json` (per person:
 canned items, `NO_SOURCE`, or a failure mode), `no-deliveries` (the servers
@@ -915,7 +947,9 @@ The module has two halves, split by whether a case writes into a shed:
   user's shed asking nothing, and a script key on a local admin refused at
   config load. `409 SHED_ORIGIN_CHANGED` for a shed made before a move is
   not here: the harness's fake provider loses its instances at the restart
-  that moves the name.
+  that moves the name. The harness's backend is remote, so case 5 is also
+  plan 042's case 7: there `use`, unbind and the stream are refused and
+  nothing is remembered.
 - **Cases 1, 3, 4, 6 and 8 write into a VM** and run on real backends only,
   on `users_env` under `SHED_ITEST_SOURCE=directory`, with
   `SHED_ITEST_DIRECTORY_CONTROL` and `SHED_ITEST_DIRECTORY_LOG` naming the
@@ -927,6 +961,25 @@ The module has two halves, split by whether a case writes into a shed:
   create and the healthy provision of case 3, and the sweep run (two VMs).
   The sweep reads the same server files as `test_delivery.py`'s (the
   variables above).
+- **Plan 042's cases 2 to 6, a person's own machine**, run with the writing
+  cases, on `[fc]` and `[vz]` only (they skip on `[remote]`). alice's
+  machine is the provision contract's reference source (`make
+  provision-ref`), with machine ids new for each run (two more machines in
+  alice's list per run; the server keeps at most 32 per user). A machine
+  never seen has its stream refused 409 `SOURCE_IS_SERVICE` and is
+  remembered (`source-bindings.json`, read from the server's state
+  directories, holds it with no binding; this case creates no shed and
+  needs no image gate); after `shed source use` a create and a provision
+  are answered by it and the service gets no call; stopped, it is
+  `source_offline` with no call at the service; after `shed source unbind`
+  every machine is still listed with its `first_seen`, and the service
+  answers again; with `SHED_ITEST_SERVER_RESTART` set, the choice survives
+  a restart shown by a new pid or start time of the process serving the server's HTTPS port (read over SSH on an FC host), at the same generation (unset,
+  that case skips before any fixture runs). Each "no call" has a control in
+  the same case, a hosted create or provision that moved the counters by
+  one. Each case starts and ends with the service answering for alice, and
+  so does the module (earlier modules leave a machine of hers bound). Plan
+  042's case 1 is case 1 above.
 
 Every case is listed in the module's docstring. With the server's choice of
 source forced to local, case 1 would fail; there is no switch for that in

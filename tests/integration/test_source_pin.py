@@ -3,7 +3,11 @@
 A server sends each user's credential-bus requests to one machine of that
 user, its credential source: the first machine to connect is bound, any
 other machine of the user is refused naming the bound one, and the user (or
-an admin) moves the binding with `shed source use`. These cases drive one dev
+an admin) moves the binding with `shed source use`. Under the directory
+source (`SHED_ITEST_SOURCE=directory`) alice, bob and the admin are people of
+the account service's: no machine of theirs is bound by connecting (it is
+refused 409 SOURCE_IS_SERVICE and remembered), `shed source use` binds it,
+and from then on the pin treats them exactly as a local user (plan 042). These cases drive one dev
 server with the itest user list (`fixtures/identity.py`) through synthetic
 machines (`fixtures/busclient.py: FakeMachine`): an identity's credentials
 certificate plus a machine id and name, subscribing and answering exactly as
@@ -48,7 +52,9 @@ binding (`busclient.ensure_source`), never by assuming a fresh server, and
 runs in any order. Only the throwaway itest identities are ever bound or
 moved by these cases, never the developer's own user (whose real desktop
 app may be the source on this server). When the module ends each itest user's
-source is again their DEFAULT machine (alice: A; bob: his), each user put
+source is again their DEFAULT machine (alice: A; bob: his), or, for a person
+under the directory source, the account service (`busclient.rest_source`),
+each user put
 back on their own as soon as their certificate exists, so a set-up that
 fails part-way still repairs what it can; the teardown fails loudly when it
 cannot. `test_users.py`'s bus case does not rely on it: it sets each user's
@@ -100,6 +106,7 @@ import yaml
 
 from fixtures.busclient import (
     MACHINE_ID_HEADER,
+    MACHINE_SOURCE_ALLOWED,
     SOURCE_DUPLICATE_STREAM,
     SOURCE_MACHINE_ID_REQUIRED,
     SOURCE_MACHINE_NOT_FOUND,
@@ -114,13 +121,27 @@ from fixtures.busclient import (
     known_ids,
     payload_has,
     publish_argv,
+    rest_source,
+    service_answers,
     sources,
 )
-from fixtures.identity import ADMIN, ALICE, BOB, DEV_USER, Identity, UsersEnv, started_with_users
+from fixtures.identity import (
+    ADMIN,
+    ALICE,
+    BOB,
+    DEV_USER,
+    LOCAL_ADMIN,
+    Identity,
+    UsersEnv,
+    itest_source,
+    started_with_users,
+)
 from fixtures.tlsclient import Pinned, error_code, error_message, pinned_request
 from test_users import _delete, _ensure_running, _shed_fixture
 
 pytestmark = pytest.mark.local_vm_only("the remote backend's sheds carry no helper requests")
+# Why the script-key case does not run under the directory source.
+NO_SCRIPT_KEY_IN_A_LIST = "a list never marks a key script (the server never reads script from it)"
 
 FEATURE = "source_binding"
 
@@ -217,20 +238,22 @@ class _Restorable:
 
 def _restore_defaults(server_name: str, users: list[_Restorable]) -> None:
     """Leave each user's source on their default machine (what
-    test_users.py's bus case subscribes as), checked: every user is tried,
-    each on their own, and every failure is reported together."""
+    test_users.py's bus case subscribes as), or, for a person under the
+    directory source, with the account service answering
+    (`busclient.rest_source`), checked: every user is tried, each on their
+    own, and every failure is reported together."""
     failures = []
     for r in users:
         try:
             for m in r.machines:
                 m.close()
-            ensure_source(r.who.api(), r.default, _ns())
+            rest_source(r.who.api(), r.default, _ns())
         except Exception as e:  # noqa: BLE001 - reported below, with the rest
             failures.append(f"{r.who.user}: {type(e).__name__}: {e}")
     if failures:
         raise AssertionError(
             f"CLEAN-UP FAILED on server {server_name!r}: an itest user's credential source is not back on "
-            f"their default machine. test_users.py's bus case sets its own and does not depend on it; run "
+            f"their default machine (or, for a person, the account service). test_users.py's bus case sets its own and does not depend on it; run "
             f"test_source_pin.py again to put it back:\n" + "\n".join(failures)
         )
 
@@ -507,6 +530,12 @@ def test_one_machine_is_the_source_and_another_is_refused_by_name(pin):
     if how == "first-connect":
         # A server that had no binding for alice: A, the first to connect, is bound.
         assert sources(api)["binding"]["bound_by"] == "first-connect", describe_sources(sources(api))
+    elif how == "bound":
+        # alice is a person (the directory source) with no machine bound: A
+        # was remembered on connecting, and bound only by her `use`.
+        view = sources(api)
+        assert view["binding"]["bound_by"].startswith(f"user {ALICE}"), describe_sources(view)
+        assert view.get("machine_source") == MACHINE_SOURCE_ALLOWED and view.get("fallback"), view
     ns = _ns()
 
     # Positive control: the source subscribes.
@@ -892,9 +921,17 @@ def test_an_admin_reads_and_moves_another_users_source(pin):
     status, body = admin_api.request("POST", "/api/sources/use", {"machine_id": p.bob_m.id, "user": BOB})
     assert status == 200 and bound_id(body) == p.bob_m.id, (status, body)
 
-    # A user that is not configured is a bad request for an admin.
+    # A user that is not configured is a bad request for an admin. On a
+    # directory server every name but a local admin's is the account
+    # service's by the static rule, whether or not its list holds it: the
+    # account service's document, with no machine.
     status, body = admin_api.request("GET", "/api/sources?user=itest-nobody")
-    assert (status, error_code(body)) == (400, "INVALID_REQUEST"), (status, body)
+    if itest_source() == "directory":
+        assert status == 200 and body.get("user") == "itest-nobody", (status, body)
+        assert body.get("machine_source") == MACHINE_SOURCE_ALLOWED, body
+        assert service_answers(body) and body.get("machines") == [], (status, body)
+    else:
+        assert (status, error_code(body)) == (400, "INVALID_REQUEST"), (status, body)
 
     # And back to A, by id prefix.
     out = _ok(admin, "source", "use", "--user", ALICE, p.alice_a.id[:8])
@@ -902,7 +939,7 @@ def test_an_admin_reads_and_moves_another_users_source(pin):
     assert bound_id(sources(alice_api)) == p.alice_a.id
 
 
-def test_another_user_a_script_key_and_a_machine_cannot_read_or_move_a_source(pin, enrolled):
+def test_another_user_and_a_machine_cannot_read_or_move_a_source(pin):
     p = pin
     env = p.users
     _a_source_with_b_known(p)
@@ -924,19 +961,6 @@ def test_another_user_a_script_key_and_a_machine_cannot_read_or_move_a_source(pi
     assert len({json.dumps(b, sort_keys=True) for _, b in refusals}) == 1, f"the refusal differs: {refusals}"
     out = _refused(env.bob, "source", "ls", "--user", ALICE)
     assert NOT_ADMIN in out, out
-
-    # A script key of alice's: refused both routes, while her own key reads
-    # (the `before` above) ...
-    ctl = env.alice_script.enrol("control", enrolled / "script-control")
-    script = env.alice_script.pinned(ctl)
-    for method, path, body in (("GET", "/api/sources", None),
-                               ("POST", "/api/sources/use", {"machine_id": p.alice_b.id})):
-        status, resp = script.request(method, path, body)
-        assert (status, error_code(resp)) == (403, "FORBIDDEN") and error_message(resp) == SCRIPT_KEY, \
-            (method, status, resp)
-    # ... and the same certificate is alice's otherwise (a control route).
-    status, resp = script.request("GET", "/api/sheds")
-    assert status == 200, (status, resp)
 
     # A credentials certificate (what a machine holds) does not reach the
     # routes at all: they need the control scope.
@@ -966,6 +990,31 @@ def test_another_user_a_script_key_and_a_machine_cannot_read_or_move_a_source(pi
         assert view["binding"]["generation"] == body["binding"]["generation"], (body, describe_sources(view))
         assert view["binding"]["bound_by"].startswith(f"user {ALICE}"), view["binding"]
         gen = view["binding"]["generation"]
+
+
+@pytest.mark.not_under_directory_source(NO_SCRIPT_KEY_IN_A_LIST)
+def test_a_script_key_cannot_read_or_move_a_source(pin, enrolled):
+    """A script key of alice's is refused both routes, while her own key
+    reads, and nothing moves. A list never marks a key script, so under the
+    directory source alice has no script key to enrol."""
+    p = pin
+    env = p.users
+    _a_source_with_b_known(p)
+    alice_api = p.alice_api()
+    before = sources(alice_api)
+    ctl = env.alice_script.enrol("control", enrolled / "script-control")
+    script = env.alice_script.pinned(ctl)
+    for method, path, body in (("GET", "/api/sources", None),
+                               ("POST", "/api/sources/use", {"machine_id": p.alice_b.id})):
+        status, resp = script.request(method, path, body)
+        assert (status, error_code(resp)) == (403, "FORBIDDEN") and error_message(resp) == SCRIPT_KEY, \
+            (method, status, resp)
+    # ... and the same certificate is alice's otherwise (a control route).
+    status, resp = script.request("GET", "/api/sheds")
+    assert status == 200, (status, resp)
+    after = sources(alice_api)
+    assert bound_id(after) == p.alice_a.id, describe_sources(after)
+    assert after["binding"]["generation"] == before["binding"]["generation"], (describe_sources(before), describe_sources(after))
 
 
 # ----------------------------------------------------------------------------
@@ -1010,6 +1059,10 @@ def test_the_developers_own_source_is_readable(shed_server_dev):
     # (The [vz] users cases restart the Mac dev server with the list for the
     # length of a module, so either can be met there.)
     want = {DEV_USER} if backend == "fc" and started_with_users("fc") else {"", DEV_USER}
+    if itest_source() == "directory":
+        # The server was started with render-directory's auth block, whose
+        # one local admin holds the developer's key.
+        want = {LOCAL_ADMIN}
     assert view["user"] in want, view
 
     r = cli_retrying_busy(lambda: server.cli("source", "status"), "shed source status")

@@ -19,12 +19,57 @@ machines show, and how to move it. The server side of the same rules is in
 
 ## Users the account service answers for
 
-On a server that takes its users from an [account service](../guides/user-directory.md), a user the service lists has **no binding**: the account service is their credential source, and no machine answers for them there. Local admins, named in the server's own config, keep a pin as described on this page.
+On a server that takes its users from an [account service](../guides/user-directory.md), a user the service lists is a **person**. Local admins, named in the server's own config, keep a pin as described on this page. What a person gets depends on the server's backend:
 
-- At start, a directory server removes every binding whose user is not a local admin, and logs each removal. Nothing recreates one: a first connection from such a user's machine is not bound, and every route that would bind, move or clear a pin answers `409 SOURCE_IS_SERVICE`. That covers `shed source use` and `unbind`, the bus's listener routes and the delivery stream and answer routes.
-- The source routes judge the **target** user. An admin's `?user=` names the user they act on, so an admin asking about a directory user gets the service document, not their own.
-- `GET /api/sources` answers `machines: []` and a service entry in the delivery slot; `shed source status` says the account service answers. See [the API](../reference/api.md#get-apisources).
-- A name that moves into the local-admin set later never meets a pin made while it was a directory user, because none was made.
+| Server | A person's credential source |
+|---|---|
+| Firecracker or VZ backend | the account service, **until the person binds a machine of theirs**; then that machine, instead of the service |
+| remote backend | the account service, and nothing else |
+
+Where a machine may answer:
+
+- **Connecting never binds.** A person's machine that opens a delivery stream with no binding is remembered and refused `409 SOURCE_IS_SERVICE`. Only `shed source use` or the desktop app's **Answer from here** binds it, and only a machine the server remembers for that person (one that has connected with their own certificate).
+- **A bound machine replaces the service.** There is no merging and no fallback while a machine is bound: a bound machine that is not connected is `source_offline`, and the service is not asked. A bind or an unbind made while a delivery is in flight does not move that delivery to the other source.
+- **`shed source unbind` returns the person to the service** and keeps their machines listed (`forgotten_machines` is `0`), so they can choose one again without reconnecting. A person's machine never rebinds itself by reconnecting.
+- A bound person is treated exactly as a local user by every source route, the bus's listener routes included. An admin has the same powers over a person's pin as over a local user's: binding it (the first time too, while the service answers), moving it among that person's remembered machines, and unbinding it. An admin cannot introduce a machine: a machine is remembered only when it presents the person's own credentials certificate.
+
+Where only the service answers (a directory user on a remote-backend server; a local admin there keeps their pin as anywhere):
+
+- Every route that would bind, move or clear that person's pin answers `409 SOURCE_IS_SERVICE`, and so do the bus's listener routes and the delivery stream and answer routes when that person calls them, or when a `?user=` names them. Nothing is remembered.
+- `GET /api/sources` answers `machines: []`, a service entry in the delivery slot and `"machine_source": "refused"`; `shed source status` says the account service answers and no machine does.
+
+The source routes judge the **target** user. An admin's `?user=` names the user they act on, so an admin asking about a person gets that person's document, not their own.
+
+### Which routes refuse when
+
+| Route | Refused `409 SOURCE_IS_SERVICE` when |
+|---|---|
+| `GET /api/sources` | never |
+| `POST /api/sources/use`, `POST /api/sources/unbind` | the target is a directory user on a remote-backend server (a local admin there binds and clears as anywhere); checked after the body is decoded and the target authorized, before the machine id is validated |
+| `GET /api/delivery/requests`, `GET /api/plugins/listeners/{ns}/messages` (the subscribe routes) | the caller is a directory user on a remote-backend server: before the machine headers are read. A person with no binding on Firecracker or VZ: by admission itself, after the machine headers are valid and the machine was remembered (that step may be rate limited first) |
+| `POST /api/delivery/requests/{id}`, `GET /api/plugins/listeners`, `POST /api/plugins/listeners/{ns}/respond` | the service answers for the caller now (a directory user on a remote-backend server, or a person with no binding) |
+
+On the five credentials-scope routes, a `?user=` value naming a directory user on a remote-backend server is refused, and that check comes before the caller's own; elsewhere the value has no effect, since those routes act for the caller.
+
+### At start
+
+`source-bindings.json` is file version 2: each user's entry records whether the user is `local` or a `directory` user, and the file records the account service its `directory` entries belong to. The first start on this version rewrites a version 1 file once (an older shed-server then refuses it: [upgrade guide](../upgrades/v0.12-to-v0.13.md)). At every start:
+
+| Entry | Kept when |
+|---|---|
+| the implicit user (from before a user list) | as before: kept on a server with no named users, or while the user-list upgrade step is deferred; given to the one user on the first start with exactly one, dropped on the first start with several |
+| a local user | the name is a configured user (as before) |
+| a person | the server has a directory, the issuer it is configured with equals the file's `directory_issuer` (the account service the entry belongs to; the live list is not consulted), the name is still a directory user's, and the server's backend is not `remote` |
+
+A person who has left the service's list keeps their entry: they cannot sign in, and the directory contract never reuses a name. The server logs each removal, the first that applies:
+
+- `Credential source: removed the records of <n> user(s) of another account service`: every person's entry, in one line, when the server has no directory any more or is enrolled with another account service
+- `Credential source: removed the binding of "<name>": the name moved between this server's local admins and the account service`
+- `Credential source: removed the binding of "<name>": the account service answers for this user on this server, and no machine does` (a remote-backend server)
+
+A version 1 file's person entry, dropped once when the file is rewritten, logs `Credential source: removed the binding of "<name>" from the version 1 file: it was made when the first machine to connect was bound, which no longer binds a user of the account service`.
+
+A name that moves between the local admins and the account service never meets an entry made for its other origin.
 
 See [Credentials from the account service](../guides/credentials-from-the-account-service.md).
 
@@ -83,16 +128,16 @@ Every delivery stream the app opens, and every answer it sends, carries two head
 
 The server keeps one pin per user. It is set in one of two ways:
 
-- **Automatically, by the first connecting desktop app.** The first machine to connect for a
-  user is bound (the pin records `first-connect` as who bound it). The app opens a stream to
+- **Automatically, by the first connecting desktop app (a local user).** The first machine to connect for a
+  local user is bound (the pin records `first-connect` as who bound it). The app opens a stream to
   **every server in your shed config**, so you do not choose a server for it to ask: the
   first of your machines to sign in to a server becomes your source there.
-- **On purpose, by moving it.** **Use this machine** in the app's
-  [Credentials view](../desktop/credentials.md), or `shed source use` (the app's IPC op is `source.use`).
+- **On purpose, by moving it.** **Answer from here** in the app's
+  [Credentials view](../desktop/credentials.md), or `shed source use` (the app's IPC op is `source.use`). This is the only way to bind a person of the account service on a Firecracker or VZ server.
 
 A pin can also be **cleared** with `shed source unbind` (see [Clearing the
-source](#clearing-the-source)); the next machine to connect is then bound, as the first one
-was. An operator can discard every user's pin at once by deleting the server's
+source](#clearing-the-source)); for a local user the next machine to connect is then bound,
+as the first one was, and for a person the account service answers again. An operator can discard every user's pin at once by deleting the server's
 `source-bindings.json` (below).
 
 After that the server answers each connection as follows:
@@ -137,7 +182,7 @@ A machine that is not the source shows it in these places:
   duplicate.
 - From a terminal, `shed source status` names the source and says whether it is connected.
 
-To move the source to the machine you are on, press **Use this machine** or run this
+To move the source to the machine you are on, press **Answer from here** or run this
 command, which names the machine by its full id:
 
 ```text
@@ -164,7 +209,7 @@ A machine appears in `shed source ls` only after its app has opened a stream to 
 at least once. An admin can act on another user's source with `--user`.
 
 From the desktop app: the Credentials view lists each server that supports
-credential sources, and **Use this machine** makes the machine the app runs on the source
+credential sources, and **Answer from here** makes the machine the app runs on the source
 there. See [Credentials](../desktop/credentials.md).
 
 What a move does:
@@ -184,7 +229,7 @@ credential:
 | Answer | Code | Meaning |
 |---|---|---|
 | `200` | | the user's pin and machines (`use` answers the same document, after the move) |
-| `400` | `INVALID_REQUEST` | a malformed body or machine id, or an admin naming a user who is not configured |
+| `400` | `INVALID_REQUEST` | a malformed body or machine id, or an admin naming a user outside [the target rule](../reference/api.md#the-target-user) (on a directory server, any valid name that is not a local admin's is taken as a directory user) |
 | `403` | `FORBIDDEN` | a script key, a service client, or a non-admin naming another user |
 | `404` | `SOURCE_MACHINE_NOT_FOUND` | no machine with that id has presented itself for the user |
 | `500` | `INTERNAL_ERROR` | the move could not be confirmed; check `shed source ls` before retrying |
@@ -199,20 +244,21 @@ shed -s devbox source unbind --user bob   # an admin clears another user's
 
 What an unbind does:
 
-1. The server forgets your pin **and every machine it remembers for you** (the store keeps no
+1. For a local user, the server forgets your pin **and every machine it remembers for you** (the store keeps no
    machines for a user without a pin), so `shed source ls` is empty until a machine connects
    again.
 2. It closes your machines' streams and fails every delivery request it had sent, as a move
    does.
-3. Until a machine is bound again, you have no source: a create asks nothing and warns about
-   nothing, and its install hook runs as it would with no delivery (an offline pin, by
-   contrast, holds the hook back until `shed provision`).
-4. **The first of your machines to connect next becomes the source** (`first-connect`). A
+3. For a local user, until a machine is bound again you have no source: a create asks nothing
+   and warns about nothing, and its install hook runs as it would with no delivery (an
+   offline pin, by contrast, holds the hook back until `shed provision`). A person's next
+   create is answered by the account service, even with their desktop app still running.
+4. **For a local user, the first of your machines to connect next becomes the source** (`first-connect`). A
    desktop app that is still running reconnects within about 30 seconds, so its machine is
    bound again. To leave no source, quit the app on your machines first; to choose another
    machine, use `shed source use` instead.
 
-With no pin, nothing changes and the command says so. The route is `POST /api/sources/unbind`
+For a person of the account service, an unbind clears only the binding: the machines stay listed, the account service answers again, and nothing binds by reconnecting. With no pin, nothing changes and the command says so. The route is `POST /api/sources/unbind`
 with `{}` (an admin may add `"user"`); it answers `200` with `unbound` (false when there was
 nothing to clear), the `previous` machine and `forgotten_machines`. It needs a control-scope
 credential, refuses a script key and a service client with `403`, and answers `500
@@ -234,7 +280,8 @@ unbind there, which clears whichever machine is bound by then.
   stream and on every source route, with `403 FORBIDDEN`.
 - A shed owned by a service client gets nothing from any source: no delivery request is made
   for it, and the bus is off.
-- With no bound machine, a create asks nothing and warns about nothing.
+- For a local user with no bound machine, a create asks nothing and warns about nothing. A
+  person with no bound machine is answered by the account service.
 
 ## Nothing fails over by itself
 
@@ -246,11 +293,14 @@ the user's machines keeps reporting `not_bound` and does not take over. Move the
 
 ## Upgrading
 
-On its first start with credential sources a server has no pins, so whichever of a user's
-machines connects first becomes the source. Start the intended machine first, or check
+On its first start with credential sources a server has no pins, so whichever of a local
+user's machines connects first becomes the source (a person of the account service is bound
+only by choice). Start the intended machine first, or check
 `shed source status` afterwards and move it.
 
 When a user list is added to a server that had none, the first start with the list hands the
 implicit user's pin and remembered machines to the user if exactly one user is configured,
-and drops them if several are; each user's first machine to connect is then bound. At every
-start the records of users no longer configured are dropped.
+and drops them if several are; each local user's first machine to connect is then bound. At
+every start the records of local users no longer configured are dropped, and a person's are
+kept or dropped by their origin and the account service's issuer, as [At start](#at-start)
+says.
