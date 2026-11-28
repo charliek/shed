@@ -122,7 +122,7 @@ func TestOpenMissingFileStartsAnEmptyStoreOnDisk(t *testing.T) {
 	}
 	// The warning the caller logs says what follows from it.
 	w := StartedEmptyWarning(path)
-	for _, part := range []string{path, "no user has a credential source", "first machine to connect", "shed source status"} {
+	for _, part := range []string{path, "no machine is bound as a credential source", "first machine to connect for a local user", "shed source status"} {
 		if !strings.Contains(w, part) {
 			t.Fatalf("warning %q does not say %q", w, part)
 		}

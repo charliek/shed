@@ -176,9 +176,10 @@
 // at once and reports it. The store cannot tell a first start from a file
 // that was deleted, or left out of a restore of the state directory: in both
 // cases no user has a binding, and the first machine to connect for each
-// user becomes its source. So the caller logs one warning when the store was
+// local user becomes its source. So the caller logs one warning when the store was
 // newly started (StartedEmptyWarning), saying that no source bindings exist,
-// that the first machine to connect for each user will become its source,
+// that the first machine to connect for a local user will become its source
+// (a user of the account service chooses one with `shed source use`),
 // and that if the server had bindings before, every user should check
 // `shed source status`. Starting empty on purpose is also how an operator
 // discards the pins.

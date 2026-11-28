@@ -74,7 +74,7 @@ def test_meta_available_probe_missing_cli(monkeypatch):
     on PATH. The fixture's `if not s.available(): pytest.skip(...)`
     chain then produces a clean skip.
     """
-    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
     s = LocalServer(name="any", backend="vz")
     assert s.available() is False
 
@@ -89,7 +89,7 @@ def test_meta_available_probe_unreachable_server(monkeypatch):
     or returns non-zero. Catches: dev server not running → skip, not
     crash.
     """
-    monkeypatch.setattr(shutil, "which", lambda _: "/fake/path/shed")
+    monkeypatch.setattr(shutil, "which", lambda *a, **kw: "/fake/path/shed")
 
     # Case A: subprocess.run returns non-zero.
     def fake_run_nonzero(*args, **kwargs):
