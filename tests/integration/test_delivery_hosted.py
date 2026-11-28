@@ -699,6 +699,11 @@ class HostedEnv:
     # The server's log from the module's start up to a restart (plan 042 case
     # 6), kept so the sweep still reads it when the restart starts a new log.
     earlier_log: str = ""
+    # Where the sweep reads the current log from after a restart (None: no
+    # restart, the sweep reads `log()`): the start of the file, whether the
+    # restart replaced, truncated or appended to it (an appended file repeats
+    # the earlier segment: more than needed, never less).
+    sweep_offset: Any = None
 
     @property
     def backend(self) -> str:
@@ -724,7 +729,17 @@ class HostedEnv:
         self.ctl.set({ALICE: entry})
 
     def log(self) -> str:
+        """The server's log since the module began, each line once: what the
+        request counts (`asks`) and the log checks read. After a restart, the
+        part the restarted server wrote once it answered."""
         return self.earlier_log + self.users.server._read_log_since(self.log_offset)
+
+    def sweep_log(self) -> str:
+        """Everything the server logged in the module, for the sweep: after
+        a restart, the current file from byte zero (`sweep_offset`)."""
+        if self.sweep_offset is None:
+            return self.log()
+        return self.earlier_log + self.users.server._read_log_since(self.sweep_offset)
 
     def asks(self, name: str) -> int:
         return sum(1 for ln in self.log().splitlines() if ASKING_THE_SERVICE in ln and f'for shed "{name}"' in ln)
@@ -1153,7 +1168,9 @@ class PersonMachine:
     """alice's machine for the plan 042 cases: a synthetic machine of her
     credentials certificate (`machine`, `cert`), what the reference source
     connects as (`ident`), and where it runs (`work`). `shed` is the shed the
-    cases share (made by the first case that needs one)."""
+    cases share (made by the first case that needs one), set only once its
+    create succeeded; `pending` holds the names of creates under way or
+    failed whose deletion is not confirmed, for the module's teardown."""
 
     h: HostedEnv
     machine: FakeMachine
@@ -1161,7 +1178,28 @@ class PersonMachine:
     ident: dl.SourceIdentity
     work: Path
     shed: Optional[str] = None
+    pending: set[str] = field(default_factory=set)
     n: int = 0
+
+    def create_shared(self, name: str) -> subprocess.CompletedProcess:
+        """Create `name` as the cases' shared shed: kept for cleanup
+        (`pending`) before the create, and the shed the cases share only
+        once it was made. A failed create is deleted at once; a name whose
+        deletion cannot be confirmed stays pending."""
+        h = self.h
+        self.pending.add(name)
+        try:
+            r = _create(h, name)
+        except BaseException as e:
+            try:
+                _delete(h.users, h.alice, name)
+                self.pending.discard(name)
+            except AssertionError as cleanup:
+                e.add_note(str(cleanup))
+            raise
+        self.pending.discard(name)
+        self.shed = name
+        return r
 
     @property
     def record_source(self) -> dict:
@@ -1216,8 +1254,15 @@ def person_machine(hosted_server, tmp_path_factory):
             ensure_service(h.alice.api())
         finally:
             try:
-                if pm is not None and pm.shed is not None:
-                    _delete(h.users, h.alice, pm.shed)
+                if pm is not None:
+                    failed = []
+                    for name in [n for n in (pm.shed, *sorted(pm.pending)) if n]:
+                        try:
+                            _delete(h.users, h.alice, name)
+                        except AssertionError as e:
+                            failed.append(e)
+                    if failed:
+                        raise failed[0]
             finally:
                 shutil.rmtree(certs, ignore_errors=True)
 
@@ -1327,9 +1372,8 @@ def _service_control(pm: PersonMachine) -> str:
     if pm.shed is None:
         name = f"itest-hdl-person-{_uid()}"
         h.delivered.add(name)
-        pm.shed = name
         asks = h.asks(name)
-        r = _create(h, name)
+        r = pm.create_shared(name)
     else:
         name = pm.shed
         _ensure_running(h.users, h.alice, name)
@@ -1419,9 +1463,11 @@ def test_a_chosen_machine_answers_and_the_service_is_not_asked(hosted, person):
         calls = h.ctl.calls()
         name = f"itest-hdl-person-{_uid()}"
         h.delivered.add(name)
-        pm.shed = name
+        # The old shed stays the shared one (teardown deletes it) until it
+        # is shown gone; the new one is pending until its create succeeds.
         _delete(h.users, alice, old)
-        r = _create(h, name)
+        pm.shed = None
+        r = pm.create_shared(name)
         assert dl.delivery_warnings(r.stdout + r.stderr) == [], r.stderr
         rec = _record(h, name)
         assert rec.get("state") == "delivered", rec
@@ -1546,7 +1592,7 @@ def test_a_persons_choice_survives_a_restart(hosted, person):
         process = dl.server_process(pm.cert.https_port, ssh_host)
         # The module's log so far, kept for the sweep whatever the restart
         # does to the file.
-        earlier, before = h.log(), server._log_offset()
+        earlier, before = h.sweep_log(), server._log_offset()
         t = time.monotonic()
         r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
         assert r.returncode == 0, f"{RESTART_ENV}: exit {r.returncode}: {(r.stdout + r.stderr)[-1500:]}"
@@ -1554,13 +1600,15 @@ def test_a_persons_choice_survives_a_restart(hosted, person):
         restarted = dl.server_process(pm.cert.https_port, ssh_host)
         assert restarted != process, (f"{RESTART_ENV} ran, but the process serving port {pm.cert.https_port} is the "
                                       f"same (pid, start) {process}: the hook did not restart the server under test")
-        after = server._log_offset()
+        # Two cursors, never one guessed from the file's length (a replaced
+        # file can outgrow the old one before the server answers). The
+        # counts read from where the file ends now that the restarted
+        # server answers: nothing asks the service while it starts, and no
+        # line is counted twice. The sweep reads the current file from byte
+        # zero (a timestamp cursor, for a journal, from before the restart).
         h.earlier_log = earlier
-        # The new segment: from the start of a new file, or past the old end
-        # of the same one. A size that could not be read reads from the start
-        # (more than needed, never less).
-        new_file = isinstance(before, int) and isinstance(after, int) and after < before
-        h.log_offset = 0 if new_file else before
+        h.log_offset = server._log_offset()
+        h.sweep_offset = 0 if isinstance(before, int) else before
         view = sources(alice.api())
         h.keep(view)
         assert not service_answers(view) and (view["binding"]["delivery"][0] or {}).get("id") == pm.machine.id, view
@@ -1572,13 +1620,17 @@ def test_a_persons_choice_survives_a_restart(hosted, person):
         _wait_stream_after(src, t, timeout=RECONNECT_WAIT + 30)
         _ensure_running(h.users, alice, name)
 
-        calls = h.ctl.calls()
+        calls, asks = h.ctl.calls(), h.asks(name)
         r = _provision_cli(h, name)
         assert dl.delivery_warnings(r.stdout + r.stderr) == [], r.stderr
         rec = _record(h, name)
         _machine_answered(pm, rec, "provision", "the provision after the restart")
         assert not dl.record_item_problems(rec, items), dl.record_item_problems(rec, items)
         assert "provision" in [q.get("reason") for q in src.requests(name)], src.requests(name)
+        # The server attempted no hosted request (one that failed before
+        # reaching the service included), and the service received none.
+        assert h.asks(name) == asks, (f"the server logged {h.asks(name) - asks} hosted request(s) for {name} after "
+                                      f"the restart: the choice did not survive it")
     assert h.ctl.calls() == calls, "the service was asked after the restart: the choice did not survive it"
 
 
@@ -1665,7 +1717,7 @@ def test_no_value_or_service_text_leaves_the_shed(hosted, main_shed):
     assert any(h.problem in r for r in h.records), "the problem's message is not in alice's record (the control)"
 
     everything = values + [h.problem]
-    log = h.log()
+    log = h.sweep_log()
     assert any(ASKING_THE_SERVICE in ln for ln in log.splitlines()), (
         "the server log read since the module began holds no hosted request: the wrong log, or none")
     if dl.found_forms(log, everything):

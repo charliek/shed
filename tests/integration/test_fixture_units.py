@@ -3317,6 +3317,17 @@ def test_bound_id_reads_one_machine_and_refuses_a_split_binding():
     assert busclient.bound_id({"binding": {"delivery": one, "signing": one}}) == "a"
     with pytest.raises(AssertionError, match="not one machine"):
         busclient.bound_id({"binding": {"delivery": one, "signing": [{"kind": "machine", "id": "b"}]}})
+    # The service is the sole source only as one delivery entry with signing
+    # empty; mixed with a machine it is an invalid answer, not "the service".
+    svc = {"kind": busclient.SERVICE_KIND, "url": "https://accounts.example.test"}
+    assert busclient.service_answers({"binding": {"delivery": [svc], "signing": []}})
+    for mixed in ({"delivery": [svc, one[0]], "signing": one},
+                  {"delivery": [svc], "signing": one},
+                  {"delivery": [one[0], svc], "signing": []}):
+        with pytest.raises(AssertionError, match="beside a machine"):
+            busclient.service_answers({"binding": mixed})
+        with pytest.raises(AssertionError):
+            busclient.bound_id({"binding": mixed})
     view = _PinStore(bound="a", known=["b"]).view()
     assert busclient.known_ids(view) == {"a", "b"} and "bound a" in busclient.describe_sources(view)
 
@@ -5823,6 +5834,17 @@ def test_the_plan_042_words_match_the_server_and_the_cli():
     assert tdh.SERVICE_AGAIN_CLI == "the account service answers for you on {entry} again."
 
 
+def test_server_process_parses_its_scripts_output():
+    # No host tool needed: the script's words and the parser.
+    assert dlv.parse_server_process("123 4567\n") == (123, "4567")
+    for bad in ("", "123", "x 1", "0 1", "1 2 3"):
+        with pytest.raises(ValueError):
+            dlv.parse_server_process(bad)
+    assert "sport = :8443" in dlv.server_process_script(8443)
+
+
+@pytest.mark.skipif(not (shutil.which("ss") or shutil.which("lsof")),
+                    reason="neither ss nor lsof is on PATH: the live listener check needs one")
 def test_server_process_reads_the_listener_on_this_host():
     # A port this process listens on: its own pid, and a start time.
     with socket.socket() as s:
@@ -5830,17 +5852,12 @@ def test_server_process_reads_the_listener_on_this_host():
         s.listen()
         pid, start = dlv.server_process(s.getsockname()[1])
     assert pid == os.getpid() and start
-    assert dlv.parse_server_process("123 4567\n") == (123, "4567")
-    for bad in ("", "123", "x 1", "0 1", "1 2 3"):
-        with pytest.raises(ValueError):
-            dlv.parse_server_process(bad)
-    # Nothing listening: a failure, never a guess.
+    # Nothing listening: a failure, never a guess. The port stays bound (and
+    # not listening) through the check, so nothing else can take it.
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    with pytest.raises(AssertionError, match="cannot read the process serving port"):
-        dlv.server_process(port)
-    assert "sport = :8443" in dlv.server_process_script(8443)
+        with pytest.raises(AssertionError, match="cannot read the process serving port"):
+            dlv.server_process(s.getsockname()[1])
 
 
 def test_bindings_entry_reads_one_users_records():
@@ -6650,3 +6667,41 @@ def test_person_shed_records_its_name_only_after_the_create_succeeds(monkeypatch
     shed = env.person_shed()
     assert env.shared.person == shed["name"] and env.made == []
     assert env.shared.created == 1 and env.shared.ids == {shed["name"]: "id-p"}
+
+
+def test_the_person_cases_shared_shed_is_kept_only_once_made(monkeypatch):
+    # A failed create is deleted at once and never becomes the shared shed;
+    # one whose deletion cannot be confirmed stays pending for the teardown.
+    from types import SimpleNamespace
+
+    import test_delivery_hosted as tdh
+
+    created, deleted = [], []
+    outcomes = [AssertionError("create refused"), AssertionError("create refused"), None]
+    deletes = [None, AssertionError("still there")]
+
+    def create(h, name):
+        created.append(name)
+        e = outcomes.pop(0)
+        if e:
+            raise e
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    def delete(env, who, name):
+        deleted.append(name)
+        e = deletes.pop(0)
+        if e:
+            raise e
+
+    monkeypatch.setattr(tdh, "_create", create)
+    monkeypatch.setattr(tdh, "_delete", delete)
+    h = SimpleNamespace(users=None, alice=None)
+    pm = tdh.PersonMachine(h=h, machine=None, cert=None, ident=None, work=None)
+    with pytest.raises(AssertionError, match="create refused"):
+        pm.create_shared("a")
+    assert pm.shed is None and pm.pending == set() and deleted == ["a"]
+    with pytest.raises(AssertionError, match="create refused") as e:
+        pm.create_shared("b")
+    assert pm.shed is None and pm.pending == {"b"} and "still there" in "".join(e.value.__notes__)
+    pm.create_shared("c")
+    assert pm.shed == "c" and pm.pending == {"b"} and created == ["a", "b", "c"]

@@ -50,8 +50,9 @@
 //!   server list changes. A presentation that fails
 //!   before the server admits it goes back to the checks (after any `Retry-After`), not
 //!   to the backoff. A wake ([`DeliveryClient::with_wake`], after this machine was made
-//!   the source) opens a settled stream or cuts a backoff short at once, and leaves a
-//!   stream the server admitted alone.
+//!   the source) opens a settled stream or cuts a backoff short at once (but never
+//!   before a `429`'s `Retry-After`: it is kept until then), and leaves a stream the
+//!   server admitted alone.
 //!
 //! [`StreamStatus`] is what a shell shows: a state, a last error CLASS (never a server's
 //! message or a value), and counters. An answer's refusal is reported by the contract's
@@ -513,12 +514,26 @@ async fn woken(wake: &mut Option<watch::Receiver<u64>>) -> u64 {
     std::future::pending::<u64>().await
 }
 
+/// Waits until `until` (a `429`'s `Retry-After` deadline) for a wake that came before
+/// it: the wake is kept and answered once the deadline passes. At once with no deadline
+/// or one already past; false at shutdown.
+async fn hold_until(until: Option<Instant>, shutdown: &watch::Receiver<bool>) -> bool {
+    let Some(d) = until.filter(|d| Instant::now() < *d) else {
+        return true;
+    };
+    let mut sd = shutdown.clone();
+    tokio::select! {
+        _ = sd.wait_for(|v| *v) => false,
+        _ = tokio::time::sleep_until(d) => true,
+    }
+}
+
 /// What a settled stream's wait listens to besides the shutdown.
 struct Waits<'a> {
     recheck: &'a mut Option<watch::Receiver<u64>>,
     wake: &'a mut Option<watch::Receiver<u64>>,
     /// No automatic check before this long from now (a refused presentation's
-    /// `Retry-After`), whatever else wakes the wait; a wake still opens at once.
+    /// `Retry-After`), whatever else wakes the wait; a wake is kept until then.
     floor: Option<Duration>,
 }
 
@@ -843,14 +858,20 @@ impl DeliveryClient {
             set_state(&status, class.state(), Some(class));
             let wait = next_backoff(&self.timing, last, end.held, end.retry_after);
             last = Some(wait);
+            // A wake skips the backoff, never the server's Retry-After.
+            let not_before = end.retry_after.map(|r| Instant::now() + r);
             let mut sd = shutdown.clone();
-            tokio::select! {
+            let woke = tokio::select! {
                 _ = sd.wait_for(|v| *v) => break,
-                _ = tokio::time::sleep(wait) => {}
-                n = woken(&mut wake) => {
-                    last = None;
-                    bump(&status, |s| s.wake_attempt = n);
+                _ = tokio::time::sleep(wait) => None,
+                n = woken(&mut wake) => Some(n),
+            };
+            if let Some(n) = woke {
+                last = None;
+                if !hold_until(not_before, &shutdown).await {
+                    break;
                 }
+                bump(&status, |s| s.wake_attempt = n);
             }
         }
         set_state(&status, StreamState::Stopped, None);
@@ -865,7 +886,8 @@ impl DeliveryClient {
     /// before settling is not one.
     /// The first wait is at least `waits.floor` (a refused presentation's
     /// `Retry-After`); with no check every wait is [`Timing::service_recheck`]. A wake
-    /// (one not yet spent) opens the stream at once, with no check.
+    /// (one not yet spent) opens the stream at once, with no check, though not before
+    /// `waits.floor`.
     async fn settle(
         &self,
         status: &SharedStatus,
@@ -903,16 +925,24 @@ impl DeliveryClient {
                 Some(d) => (Instant::now() + interval).max(d),
                 None => Instant::now() + interval,
             };
-            tokio::select! {
+            let woke = tokio::select! {
                 _ = sd.wait_for(|v| *v) => return Settled::Shutdown,
-                _ = tokio::time::sleep_until(wake_at) => {}
+                _ = tokio::time::sleep_until(wake_at) => None,
                 _ = list_changed => {
                     if not_before.is_some_and(|d| Instant::now() < d) {
                         // Not before the server's Retry-After, list change or not.
                         continue;
                     }
+                    None
                 }
-                n = woken(wake) => return Settled::Woken(n),
+                n = woken(wake) => Some(n),
+            };
+            if let Some(n) = woke {
+                return if hold_until(not_before, shutdown).await {
+                    Settled::Woken(n)
+                } else {
+                    Settled::Shutdown
+                };
             }
             bump(status, |s| s.service_checks += 1);
             let Some(check) = &self.check else {
@@ -920,8 +950,13 @@ impl DeliveryClient {
             };
             let found = tokio::select! {
                 _ = sd.wait_for(|v| *v) => return Settled::Shutdown,
-                f = check(&self.target) => f,
-                n = woken(wake) => return Settled::Woken(n),
+                f = check(&self.target) => Ok(f),
+                n = woken(wake) => Err(n),
+            };
+            let found = match found {
+                Ok(f) => f,
+                Err(n) if hold_until(not_before, shutdown).await => return Settled::Woken(n),
+                Err(_) => return Settled::Shutdown,
             };
             // Every answer read sets the clock: only an explicit refusal waits the longer
             // one; a document that does not say (an older server) keeps the shorter.

@@ -1340,9 +1340,13 @@ async fn a_wake_during_a_recheck_opens_at_once_and_is_acknowledged() {
         },
         Some(check),
     );
-    while asked.load(Ordering::SeqCst) == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the re-check never started");
     wake.send_replace(7);
     fake.wait("the woken attempt", |s, _| s.len() >= 2).await;
     r.wait_status("the wake answered", |s| s.wake_done >= 7)
@@ -1364,6 +1368,76 @@ async fn a_wake_while_admitted_is_answered_by_the_stream() {
     r.wait_status("the wake answered", |s| s.wake_done >= 3)
         .await;
     assert_eq!(fake.streams().len(), 1);
+    r.stop().await;
+}
+
+/// A wake during a `429`'s backoff is kept until its `Retry-After` and then opens the
+/// stream, still well before the (longer) ordinary backoff.
+#[tokio::test]
+async fn a_wake_waits_out_a_retry_after_in_the_backoff() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(429, RATE_LIMITED_BODY, &[("Retry-After", "1")]);
+    let (r, wake) = run_woken(
+        &fake,
+        Timing {
+            min_backoff: Duration::from_secs(30),
+            ..fast()
+        },
+        None,
+    );
+    r.wait_status("rate limited", |s| {
+        s.last_error == Some(ErrorClass::RateLimited)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    wake.send_replace(5);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.streams().len(), 1, "no stream before the Retry-After");
+    fake.wait_streams(1).await;
+    let s = fake.streams();
+    let waited = s[1].at - s[0].at;
+    assert!(waited >= Duration::from_millis(950), "{waited:?}");
+    assert!(
+        waited < Duration::from_secs(10),
+        "the backoff was not cut short: {waited:?}"
+    );
+    r.wait_status("the wake answered", |s| s.wake_done >= 5)
+        .await;
+    r.stop().await;
+}
+
+/// A wake while settled after a refused presentation (a `429`) is kept until its
+/// `Retry-After`, then opens the stream with no check.
+#[tokio::test]
+async fn a_wake_waits_out_a_retry_after_while_settled() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(409, SOURCE_IS_SERVICE_BODY, &[]);
+    fake.refuse_next_stream(429, RATE_LIMITED_BODY, &[("Retry-After", "1")]);
+    let (check, at) = timed_check(vec![ServiceCheck::Present], ServiceCheck::Allowed);
+    let (r, wake) = run_woken(
+        &fake,
+        Timing {
+            machine_recheck: Duration::from_millis(50),
+            ..fast()
+        },
+        Some(check),
+    );
+    fake.wait("the refused presentation", |s, _| s.len() >= 2)
+        .await;
+    let refused_at = fake.streams()[1].at;
+    wake.send_replace(9);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.streams().len(), 2, "no stream before the Retry-After");
+    fake.wait_streams(1).await;
+    let opened = fake.streams();
+    assert_eq!(opened.len(), 3, "{opened:?}");
+    let waited = opened[2].at - refused_at;
+    assert!(waited >= Duration::from_millis(950), "{waited:?}");
+    assert_eq!(
+        at.lock().unwrap().len(),
+        1,
+        "the wake opened it, not a check"
+    );
     r.stop().await;
 }
 

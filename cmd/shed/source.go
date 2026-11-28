@@ -512,12 +512,8 @@ type sourceStatusService struct {
 // may answer instead, how to choose one, and the machines to choose from.
 func renderServiceStatus(w io.Writer, server string, resp config.SourcesResponse, svc *config.SourceRef) {
 	if machinesAllowed(resp) {
-		use := "shed source use"
-		if sourceUserFlag != "" {
-			use += " --user " + sourceUserFlag
-		}
 		fmt.Fprintf(w, "Credential source for %s on %s: the account service (%s). A machine of %s can answer here instead: %s <machine>.\n",
-			sourceWho(), server, termSafe(svc.URL), sourceWhose(), use)
+			sourceWho(), server, termSafe(svc.URL), sourceWhose(), termSafe(sourceUseCommand()))
 		if svc.State == source.StateNotDelivering {
 			fmt.Fprintln(w, "The account service is not delivering credentials to this server: deliveries are not applicable (asked again after five minutes, or after 'shed users refresh').")
 		}
@@ -533,6 +529,33 @@ func renderServiceStatus(w io.Writer, server string, resp config.SourcesResponse
 	if svc.State == source.StateNotDelivering {
 		fmt.Fprintln(w, "The account service is not delivering credentials to this server: deliveries are not applicable (asked again after five minutes, or after 'shed users refresh').")
 	}
+}
+
+// sourceUseCommand is the `shed source use` command that acts where this one
+// did: the server chosen with -s when it is not the default (another server
+// may remember a machine of the same name), and --user when one was given,
+// each quoted for a shell where it needs it.
+func sourceUseCommand() string {
+	use := "shed"
+	if serverFlag != "" && serverFlag != clientConfig.DefaultServer {
+		use += " -s " + shellWord(serverFlag)
+	}
+	use += " source use"
+	if sourceUserFlag != "" {
+		use += " --user " + shellWord(sourceUserFlag)
+	}
+	return use
+}
+
+// shellWord is s as one shell word: unchanged when it holds only characters
+// a shell takes literally, single-quoted otherwise.
+func shellWord(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("._-+=:,/@%", r)
+	}) < 0 {
+		return s
+	}
+	return shellQuoteArg(s)
 }
 
 type sourceStatusMachine struct {

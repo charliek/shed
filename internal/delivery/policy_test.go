@@ -170,6 +170,8 @@ func TestNoSwitchInFlight(t *testing.T) {
 		pin := &steppingPin{fakePin: newFakePin(), at: 3}
 		old := pin.connect("ada")
 		var moved *fakeStream
+		// stepped is closed once the move has installed the new stream.
+		stepped := make(chan struct{})
 		pin.step = func() {
 			pin.fakePin.mu.Lock()
 			defer pin.fakePin.mu.Unlock()
@@ -177,22 +179,27 @@ func TestNoSwitchInFlight(t *testing.T) {
 			moved = newFakeStream()
 			moved.gen = 2
 			pin.streams["ada"] = moved
+			close(stepped)
 		}
 		hosted := &countingHosted{}
 		svc := policyService(pin, PolicyServiceOrMachine, hosted)
 		ch := requestAsync(svc, params("ada", "a"))
 		select {
+		case <-stepped:
 		case o := <-old.out:
 			t.Fatalf("request %s went to the old stream", o.ID)
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(5 * time.Second):
+			t.Fatal("the move never ran")
 		}
 		pin.fakePin.mu.Lock()
 		got := moved
 		pin.fakePin.mu.Unlock()
-		if got == nil {
-			t.Fatal("the move never ran")
-		}
 		o := got.next(t)
+		select {
+		case o := <-old.out:
+			t.Fatalf("request %s went to the old stream", o.ID)
+		default:
+		}
 		answer(t, svc, got, o)
 		if res := resultOf(t, ch); res.Outcome != OutcomeAccepted {
 			t.Fatalf("Request = %+v", res)

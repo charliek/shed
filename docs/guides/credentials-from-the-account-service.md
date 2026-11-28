@@ -19,7 +19,7 @@ For a directory user, when the account service answers (the person has bound no 
 2. It makes one call, `POST <issuer>/v1/deliveries`, with the request document: the shed's name, backend and repository, the person's name, and a deadline.
 3. The service answers with the items for that person, or says it has none. The server checks the answer with the same rules as any source and writes the items into the shed.
 
-There is no fallback between the two. If the service has no source for the person here, delivery is `not_applicable`. If it is unreachable, or refuses, the delivery fails with a reason ([below](#when-the-service-does-not-deliver)). A machine is never tried for a person who has not bound one, and the service is never tried for one who has: a bound machine that is offline is `source_offline`. On a server whose backend is `remote`, no machine can be bound.
+There is no fallback between the two. If the service has no source for the person here, delivery is `not_applicable`. If it is unreachable, or refuses, the delivery fails with a reason ([below](#when-the-service-does-not-deliver)). A machine is never tried for a person who has not bound one, and the service is never tried for one who has: a bound machine that is offline is `source_offline`. On a server whose backend is `remote`, a person cannot bind a machine (a local admin there keeps their pinned machine).
 
 ## What an admin sets up
 
@@ -48,7 +48,7 @@ Credential source for you on my-server: the account service (https://accounts.ex
 No machine of yours has connected to this server yet: open the desktop app signed in to it.
 ```
 
-On a server whose backend is `remote`, no machine can answer, and `shed source use` and `shed source unbind` refuse (`409 SOURCE_IS_SERVICE`):
+On a server whose backend is `remote`, no machine of a person's can answer, and `shed source use` and `shed source unbind` refuse (`409 SOURCE_IS_SERVICE`):
 
 ```text
 $ shed source status

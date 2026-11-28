@@ -109,6 +109,12 @@ func (f *fakeSourcesServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.resp.Binding != nil {
 				gen = f.resp.Binding.Generation + 1
 			}
+			// A person's first machine replaces the service, which the
+			// document then names as the fallback; later moves keep it.
+			if svc := f.resp.Service(); svc != nil && f.resp.Fallback == nil {
+				fb := *svc
+				f.resp.Fallback = &fb
+			}
 			f.resp.Binding = srcBinding(id)
 			f.resp.Binding.Generation = gen
 			f.resp.Binding.BoundBy = "user alice with key SHA256:x"
@@ -946,13 +952,50 @@ func TestSourceForAPersonWhoMayUseAMachine(t *testing.T) {
 		t.Fatalf("use posted %v", u)
 	}
 
-	// With no binding there is nothing to clear: the server says so.
-	f.resp.Binding = &config.SourceBinding{
-		Delivery: []config.SourceRef{{Kind: "service", URL: "https://accounts.example.test"}},
-		Signing:  []config.SourceRef{},
+	// The move named the service as the fallback; a move to another machine
+	// keeps it, and the unbind after them hands back to the service.
+	if fb := f.resp.Fallback; fb == nil || fb.Kind != "service" || fb.URL != "https://accounts.example.test" {
+		t.Fatalf("after the first move the fallback is %+v, want the service", fb)
 	}
+	f.resp.Machines = []config.SourceMachine{srcLaptop, srcDesk}
+	if _, err := runShed(t, "source", "use", srcDesk.ID); err != nil || f.resp.Binding.MachineID() != srcDesk.ID || f.resp.Fallback == nil {
+		t.Fatalf("second move = %v, binding %+v, fallback %+v", err, f.resp.Binding, f.resp.Fallback)
+	}
+	if out, err := runShed(t, "source", "unbind"); err != nil || !strings.Contains(out, "the account service answers for you on srv again") {
+		t.Fatalf("unbind after the moves = %q, %v", out, err)
+	}
+	// With no binding there is nothing to clear: the server says so.
 	if out, err := runShed(t, "source", "unbind"); err != nil || out != "No machine answers for you on srv: the account service does; nothing changed.\n" {
 		t.Fatalf("unbind with none = %q, %v", out, err)
+	}
+}
+
+// TestSourceUseHintNamesTheServer: the `shed source use` that status
+// suggests acts on the server it read: -s when that is not the default
+// (another server may remember a machine of the same name), quoted for a
+// shell where the name needs it, beside --user.
+func TestSourceUseHintNamesTheServer(t *testing.T) {
+	personRig(t, srcLaptop)
+	entry, err := clientConfig.GetServer("srv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putServerEntry(t, "other", *entry)
+	putServerEntry(t, "my srv's", *entry)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"source", "status"}, "can answer here instead: shed source use <machine>."},
+		{[]string{"-s", "srv", "source", "status"}, "can answer here instead: shed source use <machine>."},
+		{[]string{"-s", "other", "source", "status"}, "can answer here instead: shed -s other source use <machine>."},
+		{[]string{"-s", "other", "source", "ls", "--user", "bob"}, "can answer here instead: shed -s other source use --user bob <machine>."},
+		{[]string{"-s", "my srv's", "source", "status"}, `can answer here instead: shed -s 'my srv'\''s' source use <machine>.`},
+	} {
+		out, err := runShed(t, tc.args...)
+		if err != nil || !strings.Contains(out, tc.want) {
+			t.Errorf("%q = %q, %v; want %q", tc.args, out, err, tc.want)
+		}
 	}
 }
 

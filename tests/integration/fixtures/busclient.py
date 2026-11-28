@@ -558,9 +558,17 @@ def is_person(view: dict) -> bool:
 
 def service_answers(view: dict) -> bool:
     """Whether a sources view says the account service answers now: its
-    binding's delivery entry is the service (no machine is bound)."""
-    delivery = (view.get("binding") or {}).get("delivery") or []
-    return bool(delivery) and (delivery[0] or {}).get("kind") == SERVICE_KIND
+    binding's delivery slot is exactly one entry, the service, and its signing
+    slot is empty (no machine is bound). A binding that names the service
+    beside a machine, or the service with a signing entry, is an error."""
+    binding = view.get("binding") or {}
+    delivery = binding.get("delivery") or []
+    signing = binding.get("signing") or []
+    if not any((r or {}).get("kind") == SERVICE_KIND for r in delivery):
+        return False
+    if len(delivery) != 1 or signing:
+        raise AssertionError(f"a binding that names the account service beside a machine: {binding!r}")
+    return True
 
 
 def bound_id(view: dict) -> Optional[str]:

@@ -376,7 +376,8 @@ fn identity_json(me: &Result<MachineIdentity, String>) -> (Value, Value) {
 /// first, and the read after the pause decides. That read showing a user of the account
 /// service ([`directory_users`]) takes back the pause this stop wrote and is the
 /// person's stop; one that says nothing keeps the pause, `unverified`. So does the read
-/// back after the unbind. A pause that cannot be taken back is `pause_not_undone`.
+/// back after the unbind, which reports who answers then ([`read_back_over_service`]).
+/// A pause that cannot be taken back is `pause_not_undone`.
 pub async fn unbind(
     servers: &Resolver,
     rt: Option<&DeliveryRuntime>,
@@ -533,16 +534,13 @@ pub async fn unbind(
     let after = client.source_status().await;
     if directory_users(&after) {
         undo_pause(rt, host, was_paused)?;
-        return Ok(json!({
-            "server": host,
-            "unbound": done.unbound,
-            "previous": previous_json,
-            "previous_was_this_machine": previous_was_this_machine,
-            "forgotten_machines": done.forgotten_machines,
-            "paused": was_paused,
-            "verified": true,
-            "service_answers": true,
-        }));
+        return Ok(read_back_over_service(
+            host,
+            &done,
+            me.as_ref(),
+            was_paused,
+            &after,
+        ));
     }
     // A stream attempt the server received before the unbind can still be admitted
     // after it and bind this machine again. Look once; if so, unbind once more; if it
@@ -590,6 +588,63 @@ pub async fn unbind(
         "paused": rt.is_some(),
         "verified": verified,
     }))
+}
+
+/// The answer of a local stop whose read-back (`after`) shows a user of the account
+/// service (the server restarted, or the name's origin changed, since the read before
+/// the unbind). The clear's own result is kept as it was (`unbound`,
+/// `previous_was_this_machine`, `forgotten_machines`, and the machine it cleared in
+/// `cleared`), and who answers now is what the read-back says: a machine of the
+/// person's bound there (never this one: it was just cleared) is reported as the one
+/// that answers (`another_machine_answers`, `previous` naming it, as a stop that found
+/// another machine says), with nothing more sent; the service is said to answer
+/// (`service_answers`) only when the read-back names it, or refuses as it does.
+fn read_back_over_service(
+    host: &str,
+    done: &shed_core::models::SourceUnbound,
+    me: Option<&MachineIdentity>,
+    paused: bool,
+    after: &Result<shed_core::models::SourceDocument, SourceError>,
+) -> Value {
+    let cleared = done.previous.as_ref().map(|p| {
+        json!({
+            "id": display_source_text(&p.id, SOURCE_TEXT_MAX_BYTES),
+            "name": display_source_text(&p.name, SOURCE_TEXT_MAX_BYTES),
+        })
+    });
+    let previous_was_this_machine = done
+        .previous
+        .as_ref()
+        .zip(me)
+        .is_some_and(|(p, m)| p.id == m.id);
+    let mut out = json!({
+        "server": host,
+        "unbound": done.unbound,
+        "previous": cleared,
+        "previous_was_this_machine": previous_was_this_machine,
+        "forgotten_machines": done.forgotten_machines,
+        "paused": paused,
+        "verified": true,
+    });
+    let me_id = me.map(|m| m.id.as_str());
+    let bound = after.as_ref().ok().and_then(|d| d.source_machine_id());
+    match (bound, other_machine_bound(after, me_id)) {
+        (Some(_), Some(other)) => {
+            out["cleared"] = cleared.unwrap_or(Value::Null);
+            out["previous"] = other;
+            out["another_machine_answers"] = json!(true);
+            out["service_answers"] = json!(false);
+            out["fallback"] = json!(after
+                .as_ref()
+                .ok()
+                .and_then(|d| d.fallback_service())
+                .map(|_| "service"));
+        }
+        // This machine still bound after its own clear: not confirmed.
+        (Some(_), None) => out["verified"] = json!(false),
+        (None, _) => out["service_answers"] = json!(stop_route(after) == StopRoute::Service),
+    }
+    out
 }
 
 /// Takes back the pause a stop wrote on `host` (none when the server was paused
@@ -1126,8 +1181,8 @@ fn not_introduced(host: &str) -> (String, String) {
     err(
         "machine_not_introduced",
         format!(
-            "{host} could not be reached to introduce this machine, so it cannot answer \
-             there yet; check the server, then try again"
+            "this machine could not be introduced to {host}, so it cannot answer there \
+             yet; check that its stream to {host} connects, then try again"
         ),
     )
 }
@@ -1534,8 +1589,8 @@ mod tests {
         assert_eq!(code, "machine_not_introduced");
         assert_eq!(
             words,
-            "mini could not be reached to introduce this machine, so it cannot answer there \
-             yet; check the server, then try again"
+            "this machine could not be introduced to mini, so it cannot answer there yet; \
+             check that its stream to mini connects, then try again"
         );
 
         // The resend's other refusal is reported as itself.
@@ -1571,6 +1626,47 @@ mod tests {
             }),
             forgotten_machines: 0,
         }
+    }
+
+    /// A local stop that cleared this machine and whose read-back shows a person (the
+    /// server switched to the account service meanwhile) reports who answers then: a
+    /// machine of the person's bound there is the one that answers (with the clear kept
+    /// in `cleared`), and the service only where the read-back names it.
+    #[test]
+    fn a_read_back_over_the_service_reports_the_active_source() {
+        const LAPTOP: &str = "9a60b03902c5bf02d5b6da8f8cc14657";
+        let me = MachineIdentity {
+            id: ME.into(),
+            name: "box".into(),
+        };
+        let mut done = unbound_answer(ME);
+        done.previous.as_mut().unwrap().name = "box".into();
+        let after = Ok(doc_of(include_str!(
+            "../../../../crates/fixtures/sources/machine-over-service.json"
+        )));
+        let got = read_back_over_service("mini", &done, Some(&me), true, &after);
+        assert_eq!(
+            got,
+            json!({"server": "mini", "unbound": true,
+                   "previous": {"id": LAPTOP, "name": "laptop"},
+                   "cleared": {"id": ME, "name": "box"},
+                   "previous_was_this_machine": true, "forgotten_machines": 0,
+                   "paused": true, "verified": true,
+                   "another_machine_answers": true, "service_answers": false,
+                   "fallback": "service"})
+        );
+
+        let after = Ok(doc_of(include_str!(
+            "../../../../crates/fixtures/sources/service-machine-allowed.json"
+        )));
+        let got = read_back_over_service("mini", &done, Some(&me), false, &after);
+        assert_eq!(got["service_answers"], true);
+        assert_eq!(got["previous"], json!({"id": ME, "name": "box"}));
+        assert!(got.get("another_machine_answers").is_none());
+
+        let after = Err(api(409, SOURCE_IS_SERVICE, "x"));
+        let got = read_back_over_service("mini", &done, Some(&me), false, &after);
+        assert_eq!(got["service_answers"], true);
     }
 
     /// Plan 042 §3.7: a stop on a person's row with a fallback is ONE unbind naming this

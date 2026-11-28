@@ -357,7 +357,7 @@ export function refusalText(code: string, server: string, what: "use" | "unbind"
     case "source_machine_not_found":
       return `${server} has not seen this machine yet: its delivery stream has not reached that server. Check the server, then try again.`;
     case "machine_not_introduced":
-      return `${server} could not be reached to introduce this machine, so it cannot answer there yet. Check the server, then try again.`;
+      return `This machine could not be introduced to ${server}, so it cannot answer there yet. Check that its stream to ${server} connects, then try again.`;
     case "source_unreadable":
       return `${server}'s credential source could not be read, so nothing was changed. Try again.`;
     case "pause_not_undone":

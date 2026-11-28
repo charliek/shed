@@ -1580,8 +1580,9 @@ def test_a_move_the_server_does_not_know_introduces_this_machine_once():
         with pytest.raises(ShedError) as e:
             client.source_use("mock")
         assert e.value.code == "machine_not_introduced", e.value
-        assert e.value.message == ("mock could not be reached to introduce this machine, so it "
-                                   "cannot answer there yet; check the server, then try again")
+        assert e.value.message == ("this machine could not be introduced to mock, so it cannot "
+                                   "answer there yet; check that its stream to mock connects, "
+                                   "then try again")
         assert len(mock.source_use_requests()) == 4
         assert mock.source_bound() is None
 

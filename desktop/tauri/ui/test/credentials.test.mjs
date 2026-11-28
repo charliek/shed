@@ -571,7 +571,7 @@ test("the scope ticks offer a server where a machine may answer instead of the s
 
 test("the refusals of a person's move and stop are fixed words", () => {
   assert.equal(refusalText("machine_not_introduced", "work", "use"),
-    "work could not be reached to introduce this machine, so it cannot answer there yet. Check the server, then try again.");
+    "This machine could not be introduced to work, so it cannot answer there yet. Check that its stream to work connects, then try again.");
   assert.equal(refusalText("service_source_moved", "work", "unbind"),
     "Another machine took over as your credential source on work; nothing was cleared.");
   // A person's stop pauses nothing and is confirmed by the server's answer.
