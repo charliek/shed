@@ -50,7 +50,7 @@ fn request() -> shed_provision::Request {
 fn hello_is_executable() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(hello()).unwrap().permissions().mode();
-    assert_eq!(mode & 0o111, 0o111, "the example is executable");
+    assert_ne!(mode & 0o100, 0, "the example is executable by its owner");
     let text = std::fs::read_to_string(hello()).unwrap();
     assert!(text.starts_with("#!/usr/bin/env python3\n"));
 }

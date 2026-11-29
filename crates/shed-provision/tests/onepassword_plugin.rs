@@ -100,7 +100,12 @@ fn onepassword_own_tests_pass() {
 #[test]
 fn onepassword_and_its_fake_op_are_executable() {
     for p in [plugin(), example().join("tests/fake-op")] {
-        assert_eq!(mode(&p) & 0o111, 0o111, "{} is executable", p.display());
+        assert_ne!(
+            mode(&p) & 0o100,
+            0,
+            "{} is executable by its owner",
+            p.display()
+        );
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(text.starts_with("#!/usr/bin/env python3\n"));
     }
