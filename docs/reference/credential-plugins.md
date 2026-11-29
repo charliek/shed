@@ -236,7 +236,7 @@ Before each run, the app expands a leading `~/` and requires the program to be a
 
 Two limits are part of the design:
 
-- **The check and the spawn are two steps.** A file changed in between is not caught.
+- **The check and the spawn are two steps.** They resolve the program's path separately, and a file changed or swapped in between is not caught. So keep the program, and **every directory on its path** (each one from `/` down, and those a symbolic link on the way leads through), writable only by you or by root: the check judges the file alone, and whoever can change a directory on the path can put another program at it after the check.
 - **The interpreter is not checked.** For a script, the check applies to the script, not to `python3` or the program its first line names, and not to the directory holding the script or to the files the script reads.
 
 ## The settings file check

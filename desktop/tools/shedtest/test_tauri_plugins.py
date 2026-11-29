@@ -220,7 +220,8 @@ def test_saving_writes_the_config_table_and_leaves_command_alone(r):
                       "config": {"greeting": "howdy", "loud": True, "punctuation": "?"}}, stored
     assert r.settings.stat().st_mode & 0o777 == 0o600
     assert _provider(c, "hello")["actions"] == ["edit", "turn_off", "reload"]
-    # Turned off: only `enabled` changes.
+    # Turned off, right after the save ended (its request holds nothing back once it
+    # ends): only `enabled` changes.
     _press(c, "hello", "turn_off")
     c.wait_until(lambda: _provider(c, "hello").get("state") == "off", timeout=15, what="hello off")
     assert _stored(r)["plugins"]["hello"] == {**stored, "enabled": False}

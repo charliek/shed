@@ -36,6 +36,20 @@ export function own<T>(rec: Readonly<Record<string, T>>, key: string): T | undef
 }
 const has = (rec: object, key: string): boolean => Object.prototype.hasOwnProperty.call(rec, key);
 
+/** Whether a provider's request is under way: its entry is there and true (an entry
+ *  is removed when its request ends, [doneBusy]). */
+export function isBusy(busy: Readonly<Record<string, boolean>>, name: string): boolean {
+  return own(busy, name) === true;
+}
+
+/** `busy` with `name`'s request ended: its entry removed, so nothing of it is left to
+ *  hold a later action back. */
+export function doneBusy(busy: Readonly<Record<string, boolean>>, name: string): Record<string, boolean> {
+  const next = { ...busy };
+  delete next[name];
+  return next;
+}
+
 /** White space as the app's Rust core trims it (`str::trim`: Unicode White_Space,
  *  U+0085 included, U+FEFF not), so what the view sends and what the app reads are
  *  the same text. */

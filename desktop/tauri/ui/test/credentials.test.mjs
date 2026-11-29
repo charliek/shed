@@ -7,6 +7,8 @@ import { readFileSync } from "node:fs";
 
 import {
   CHECK_PLAN_READING,
+  doneBusy,
+  isBusy,
   baseStored,
   checkBackendFor,
   RECENT_POLL_MS,
@@ -997,4 +999,16 @@ test("Check by server's backend: the one picked for that server, else the sheds'
   assert.equal(checkBackendFor("work", sheds, manual), "remote");
   assert.equal(checkBackendFor("home", sheds, manual), "vz", "a choice stays with its server");
   assert.equal(checkBackendFor("constructor", sheds, {}), "vz");
+});
+
+test("a provider's request, once ended, holds no later action back", () => {
+  let busy = {};
+  assert.equal(isBusy(busy, "hello"), false);
+  busy = { ...busy, hello: true };
+  assert.equal(isBusy(busy, "hello"), true, "a save under way holds Turn off back");
+  busy = doneBusy(busy, "hello");
+  assert.deepEqual(busy, {}, "the entry is gone when the save ends");
+  assert.equal(isBusy(busy, "hello"), false, "so Turn off starts a write");
+  assert.equal(isBusy({ hello: false }, "hello"), false, "an entry left false holds nothing back");
+  assert.equal(isBusy({}, "constructor"), false);
 });

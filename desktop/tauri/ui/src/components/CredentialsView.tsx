@@ -43,7 +43,7 @@ import {
 import {
   ACTION_LABEL, BACKENDS, BACKEND_LABEL, CHECK_PLAN_READING, DESCRIBE_POLL_MS, EMPTY_CHECK, RECENT_POLL_MS, EVERY_SERVER, ONLY_THESE,
   checkBackendFor, readCheckPlan, samePlan,
-  anyPending, baseStored, checkAt, checkNotRun, checkRunRevisions, formStillCurrent, formable, own, pluginsKey, pluginsUnsafeText,
+  anyPending, baseStored, doneBusy, isBusy, checkAt, checkNotRun, checkRunRevisions, formStillCurrent, formable, own, pluginsKey, pluginsUnsafeText,
   selectOptions, setRevision, shownDescriptors,
   checkErrorText, checkNote, checkRequest, checkResult, checkRuns, sameRuns, choiceOptions, clean, configFromDraft, draftFromConfig, edit,
   configErrorText, entryFields, fieldControl, machineFields, missing, pausedErrorText, readDescriptors, recentRows,
@@ -401,7 +401,7 @@ export function CredentialsView({ sources, sheds, shown }: {
     name: string, config: Record<string, unknown> | null, then?: () => void, base?: string,
     revision: string | undefined = setRevision(providerOf(name)), stored?: string[],
   ) => {
-    if (own(busy, name)) return;
+    if (isBusy(busy, name)) return;
     setBusy((b) => ({ ...b, [name]: true }));
     setErrors((e) => ({ ...e, [name]: "" }));
     void setDeliveryProvider(name, config, base, revision, stored)
@@ -418,7 +418,7 @@ export function CredentialsView({ sources, sheds, shown }: {
         }
         setErrors((x) => ({ ...x, [name]: errText(e) }));
       })
-      .finally(() => setBusy((b) => ({ ...b, [name]: false })));
+      .finally(() => setBusy((b) => doneBusy(b, name)));
   };
   const act = (name: string, a: WhatAction) => {
     const d = descOf(name);
@@ -441,7 +441,7 @@ export function CredentialsView({ sources, sheds, shown }: {
       write(name, null);
     } else if (a === "reload") {
       // The plugin described again: its row shows pending, then its descriptor.
-      if (own(busy, name)) return;
+      if (isBusy(busy, name)) return;
       if (form?.provider === name) setForm(null);
       setBusy((b) => ({ ...b, [name]: true }));
       setErrors((e) => ({ ...e, [name]: "" }));
@@ -451,7 +451,7 @@ export function CredentialsView({ sources, sheds, shown }: {
           setPluginsOff(pluginsUnsafeText(d));
         })
         .catch((e) => setErrors((x) => ({ ...x, [name]: errText(e) })))
-        .finally(() => setBusy((b) => ({ ...b, [name]: false })));
+        .finally(() => setBusy((b) => doneBusy(b, name)));
     }
   };
   // A reload that finds the provider changed elsewhere discards the open form (and
@@ -771,7 +771,7 @@ export function CredentialsView({ sources, sheds, shown }: {
             editing: !!row.querySelector("[data-delivery-editor]"),
             error: text("[data-delivery-error]", row),
             notice: text("[data-delivery-notice]", row),
-            busy: !!own(busy, name),
+            busy: isBusy(busy, name),
           };
         }),
         editor,
@@ -964,8 +964,8 @@ export function CredentialsView({ sources, sheds, shown }: {
                 {!open && (
                   <div className="flex flex-none items-center gap-1.5" data-what-actions>
                     {v.actions.map((a) => (
-                      <button key={a} type="button" className={prefsButton} disabled={!!own(busy, d.name)}
-                        style={{ opacity: own(busy, d.name) ? 0.5 : 1 }}
+                      <button key={a} type="button" className={prefsButton} disabled={isBusy(busy, d.name)}
+                        style={{ opacity: isBusy(busy, d.name) ? 0.5 : 1 }}
                         onClick={() => act(d.name, a)} data-delivery-button={a}>
                         {ACTION_LABEL[a]}
                       </button>
@@ -980,7 +980,7 @@ export function CredentialsView({ sources, sheds, shown }: {
                   current={p}
                   ticksFor={ticksFor}
                   setDraft={setDraft}
-                  busy={!!own(busy, d.name)}
+                  busy={isBusy(busy, d.name)}
                   onSave={save}
                   onCancel={() => {
                     setForm(null);

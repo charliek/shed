@@ -420,6 +420,15 @@ fn plugin_spawn(
 /// A program check with nothing captured: what a run with no check passes.
 type ProgramCheck = fn(&Path) -> Result<(), ReadError>;
 
+/// What a supervised run and its helper share ([`DiskReader::supervise`]).
+#[derive(Debug, Default)]
+struct Handoff {
+    /// The run stopped waiting.
+    gave_up: bool,
+    /// A process the helper made and has neither handed over nor begun to reap.
+    pid: Option<libc::pid_t>,
+}
+
 /// Why a supervised start gave no process.
 enum StartError {
     /// The program's check refused it.
@@ -571,14 +580,27 @@ impl DiskReader {
         let (tx, rx) = mpsc::channel();
         {
             let (children, exit_at, reaped) = (children.clone(), exit_at.clone(), reaped.clone());
-            let held = command.hold.take();
-            std::thread::spawn(move || {
+            // A share of the hold, let go of only after the reap: the guard goes when the
+            // last share does, so neither the caller dropping the command nor a waiter
+            // that never started can free the slot before the process is gone.
+            let held = command.hold.clone();
+            let waiter = std::thread::Builder::new().spawn(move || {
                 wait_exit_unreaped(pid);
                 let _ = exit_at.set(std::time::Instant::now());
                 let status = children.finish(pid, Some(&reaped));
                 drop(held);
                 let _ = tx.send(status);
             });
+            if waiter.is_err() {
+                // No waiter (the system refused a thread): the leader and its group are
+                // killed and reaped here, then the run is not a result. The hold is the
+                // caller's still, and goes when it drops the command, after the reap.
+                kill_unreaped(pid);
+                wait_exit_unreaped(pid);
+                self.children.finish(pid, None);
+                drop(child);
+                return failed(RunError::Failed);
+            }
         }
         let kill = || reaped.kill(pid);
         let mut stdin = child.stdin.take();
@@ -748,10 +770,12 @@ impl DiskReader {
     /// program on a mount that does not answer). The helper looks at the cancel before
     /// the check and before each spawn, counts each spawn as pending in the registry, and
     /// registers the process it makes as the spawn ends, under the registry's lock: the
-    /// shared lock is never held across a spawn. It then offers the process to the run
-    /// under a lock of their own (`gave_up`), which the run takes only briefly and never
-    /// while the helper waits for the registry: a run whose deadline passed, or a
-    /// cancelled reader, leaves the process with the helper, which kills and reaps it.
+    /// shared lock is never held across a spawn. A process made is published to the run
+    /// at once ([`Handoff`]), so a run at its deadline kills it even while the helper
+    /// waits for the registry; the helper then offers it to the run under that lock, which
+    /// neither holds while it waits: a run whose deadline passed, or a cancelled reader,
+    /// leaves the process with the helper, which kills and reaps it. The deadline is
+    /// looked at again once the registry's lock is had, before a spawn is reserved.
     /// The helper keeps the command's [`Command::hold`] (a plugin's process slot) until
     /// it ends. A result the helper reached at or after the deadline is a timeout, what
     /// it says otherwise; a refused check reached in time is `Err`.
@@ -779,17 +803,20 @@ impl DiskReader {
         type Started = Result<(std::process::Child, libc::pid_t), StartError>;
         // Each result with the instant the helper reached it.
         let (tx, rx) = mpsc::channel::<(Started, std::time::Instant)>();
-        // Whether the run stopped waiting: set under this lock, which the helper holds
-        // only while it hands a registered process over, so the process is either the
-        // run's or the helper's to kill.
-        let gave_up: Arc<Mutex<bool>> = Arc::default();
+        // The handoff between the run and its helper, under a lock of its own that
+        // neither holds while it waits for anything: whether the run stopped waiting, and
+        // the pid of a process the helper made and has neither handed over nor begun to
+        // reap. At its deadline the run kills that pid and its group at once (the helper
+        // may be waiting for the registry); only the helper reaps it, after it has cleared
+        // the pid here, so the id cannot be reused under the run's signal.
+        let handoff: Arc<Mutex<Handoff>> = Arc::default();
         {
-            let gave_up = gave_up.clone();
+            let handoff = handoff.clone();
             let children = self.children.clone();
             let path = self.path.clone();
             let program = command.program.clone();
             let hold = command.hold.clone();
-            std::thread::spawn(move || {
+            let helper = std::thread::Builder::new().spawn(move || {
                 // Kept until this thread ends: past any late process's reap.
                 let _hold = hold;
                 let past = || std::time::Instant::now() >= deadline;
@@ -822,9 +849,25 @@ impl DiskReader {
                             drop(registry);
                             return send(run_error(RunError::Failed));
                         }
+                        // The lock may have been waited for (a built-in's spawn holds
+                        // it): a deadline passed meanwhile starts nothing.
+                        if past() {
+                            drop(registry);
+                            return send(run_error(RunError::TimedOut));
+                        }
                         registry.pending += 1;
                     }
                     let r = spawn(&program);
+                    // Published before the registry is waited for, so a run at its
+                    // deadline kills the process at once; it stays pending (visible to a
+                    // cancel) until it is registered below.
+                    if let Ok(c) = &r {
+                        let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
+                        h.pid = Some(c.id() as libc::pid_t);
+                        if h.gave_up {
+                            kill_unreaped(c.id() as libc::pid_t);
+                        }
+                    }
                     let mut registry = children.lock();
                     registry.pending -= 1;
                     if let Ok(c) = &r {
@@ -853,9 +896,12 @@ impl DiskReader {
                     }
                 };
                 let pid = child.id() as libc::pid_t;
-                if !cancelled && !past() {
-                    let gave_up = gave_up.lock().unwrap_or_else(|e| e.into_inner());
-                    if !*gave_up {
+                {
+                    let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
+                    // From here the run no longer signals it: it is handed over, or this
+                    // thread kills and reaps it.
+                    h.pid = None;
+                    if !cancelled && !past() && !h.gave_up {
                         let _ = tx.send((Ok((child, pid)), std::time::Instant::now()));
                         return;
                     }
@@ -873,6 +919,11 @@ impl DiskReader {
                     RunError::TimedOut
                 }));
             });
+            if helper.is_err() {
+                // No helper (the system refused a thread): nothing was looked up or
+                // started, and the run is not a result.
+                return Ok(failed(RunError::Failed));
+            }
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let got = match rx.recv_timeout(left) {
@@ -883,7 +934,14 @@ impl DiskReader {
                 std::time::Instant::now(),
             )),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                *gave_up.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                let mut h = handoff.lock().unwrap_or_else(|e| e.into_inner());
+                h.gave_up = true;
+                // Made, and still the helper's (it may be waiting for the registry): killed
+                // now, at the deadline; the helper reaps it.
+                if let Some(pid) = h.pid {
+                    kill_unreaped(pid);
+                }
+                drop(h);
                 // Handed over just before the run gave up: it is registered and served
                 // (past its deadline, so killed at once).
                 rx.try_recv().ok()
@@ -1727,12 +1785,34 @@ mod tests {
         #[derive(Clone, Default)]
         struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
+        /// The longest a test waits at a gate: a seam the run never reached fails the
+        /// test with words, never hangs it.
+        const GATE_WAIT: Duration = Duration::from_secs(20);
+
         impl Gate {
-            fn wait(&self) {
+            /// Waits until the gate opens, at most `bound`; whether it did.
+            fn wait_for(&self, bound: Duration) -> bool {
                 let (m, c) = &*self.0;
-                let mut open = m.lock().unwrap();
-                while !*open {
-                    open = c.wait(open).unwrap();
+                let open = m.lock().unwrap();
+                let (open, _) = c.wait_timeout_while(open, bound, |open| !*open).unwrap();
+                *open
+            }
+
+            /// A seam's wait: until the test opens the gate, at most [`GATE_WAIT`] (a
+            /// test that failed first has opened it, or the seam goes on by itself).
+            fn wait(&self) {
+                self.wait_for(GATE_WAIT);
+            }
+
+            /// The test's wait for a seam to be reached: at most [`GATE_WAIT`]; past it,
+            /// every gate in `release` is opened (so no worker stays blocked) and the
+            /// test fails, saying `what`.
+            fn reached(&self, what: &str, release: &[&Gate]) {
+                if !self.wait_for(GATE_WAIT) {
+                    for g in release {
+                        g.open();
+                    }
+                    panic!("{what} was not reached within {GATE_WAIT:?}");
                 }
             }
 
@@ -1855,7 +1935,7 @@ mod tests {
                     (out, started.elapsed())
                 })
             };
-            entered.wait();
+            entered.reached("the seam", &[&gate]);
             let started = std::time::Instant::now();
             let builtin = r
                 .run(&Command::new(echo.to_str().unwrap(), Vec::<String>::new()))
@@ -1904,7 +1984,7 @@ mod tests {
                     r.supervise(&c, check, spawn, std::thread::sleep)
                 })
             };
-            entered.wait();
+            entered.reached("the seam", &[&gate]);
             // The drain waits, within its bound, for the spawn under way, and returns
             // only once what it made is killed and reaped.
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1960,7 +2040,7 @@ mod tests {
                 let r = r.clone();
                 std::thread::spawn(move || r.supervise(&c, Some(check), spawn, std::thread::sleep))
             };
-            entered.wait();
+            entered.reached("the seam", &[&gate]);
             assert!(r.cancel(Duration::from_secs(1)));
             gate.open();
             let out = runner.join().unwrap().unwrap();
@@ -2031,6 +2111,18 @@ mod tests {
             let took = started.elapsed();
             assert_eq!(out.status, Err(RunError::TimedOut), "{out:?}");
             assert!(took < Duration::from_secs(2), "{took:?}");
+            // Killed by the run at its deadline, while the built-in still holds the
+            // registry (its gate is shut): not left running until the helper can
+            // register it.
+            let made = pid.lock().unwrap().expect("the plugin's process was made");
+            let gone = std::time::Instant::now() + Duration::from_secs(2);
+            while alive(made) {
+                if std::time::Instant::now() >= gone {
+                    builtin_gate.open();
+                    panic!("the plugin's process outlived its run's deadline");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             drop(c);
             assert!(
                 !dropped.load(std::sync::atomic::Ordering::SeqCst),
@@ -2048,6 +2140,68 @@ mod tests {
             });
             let pid = pid.lock().unwrap().expect("the plugin's process was made");
             assert!(!alive(pid), "the late process was left behind");
+            assert_eq!(r.children().running(), 0);
+        }
+
+        /// A plugin whose deadline passes while it waits for the registry (a built-in's
+        /// spawn holds it) reserves no spawn once it has the lock: it starts nothing.
+        #[test]
+        fn a_deadline_passed_waiting_for_the_registry_starts_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let echo = script(dir.path(), "echoer", "echo ok");
+            let r = reader(dir.path());
+            let gate = Gate::default();
+            let entered = Gate::default();
+            let builtin = {
+                let (r, gate, entered) = (r.clone(), gate.clone(), entered.clone());
+                let cmd = Command::new(echo.to_str().unwrap(), Vec::<String>::new());
+                std::thread::spawn(move || {
+                    r.run_spawning(
+                        &cmd,
+                        |prog: &Path| {
+                            entered.open();
+                            gate.wait();
+                            std::process::Command::new(prog)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .process_group(0)
+                                .spawn()
+                        },
+                        std::thread::sleep,
+                    )
+                })
+            };
+            entered.reached("the built-in's spawn", &[&gate]);
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c = command(&p)
+                .with_timeout(Duration::from_millis(300))
+                .with_hold(Flag(dropped.clone()));
+            let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let spawn = {
+                let spawns = spawns.clone();
+                let mut real = plugin_spawn(&c);
+                move |p: &Path| {
+                    spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    real(p)
+                }
+            };
+            let check: Option<ProgramCheck> = None;
+            let out = r.supervise(&c, check, spawn, std::thread::sleep).unwrap();
+            assert_eq!(out.status, Err(RunError::TimedOut), "{out:?}");
+            drop(c);
+            gate.open();
+            assert_eq!(builtin.join().unwrap().unwrap().stdout, b"ok\n");
+            // The helper, done, lets go of its share of the slot.
+            until("the helper ended", || {
+                dropped.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            assert_eq!(
+                spawns.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a late spawn started"
+            );
             assert_eq!(r.children().running(), 0);
         }
 
