@@ -5,10 +5,11 @@
 //! | op | params | result |
 //! |---|---|---|
 //! | `delivery.status` | — | this machine, each server's stream, recent answers (redacted) |
-//! | `delivery.describe` | — | `{providers}`: each provider's descriptor (title, summary, where it lands, fields) |
+//! | `delivery.describe` | — | `{providers, plugins_unsafe}`: the five built-in descriptors, then each registered plugin's (`plugin: {state, error?, revision}`); never waits for a plugin |
+//! | `delivery.plugin_reload` | `name` | drops a plugin's descriptor and describes it again; the new `delivery.describe` |
 //! | `delivery.recent` | — | `{recent}`: the answers this machine gave, newest first, redacted |
-//! | `delivery.settings` | — | `delivery.toml` as `{path, exists, error, providers}` |
-//! | `delivery.set` | `provider`, `config` (object, or null to remove) | the new settings view |
+//! | `delivery.settings` | — | `delivery.toml` as `{path, exists, error, plugins_unsafe, providers}`, a plugin's row with its `revision`, its Check `run` label and its `log` path |
+//! | `delivery.set` | `provider`, `config` (object, or null to remove), `base`?, `revision`? (a plugin's) | the new settings view |
 //! | `delivery.preview` | `server`, `shed`? or `backend` and `repo`?, `runs`? | what that shed (or a new shed on that backend with that repo) would get, redacted |
 //! | `shed.delivery` | `server`, `shed` | the shed document's delivery record, and the shed's effective egress |
 //! | `shed.provision` | `server`, `shed` | the provision's progress and its outcome |
@@ -17,6 +18,7 @@
 //! The runtime is this machine's only source: it holds this machine's identity and the
 //! credentials-scope store (see `shed_desktop_core::delivery::runtime`).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -26,7 +28,7 @@ use shed_core::http::{Client, SourceError};
 use shed_core::models::{
     SourceDocument, MACHINE_SOURCE_ALLOWED, MACHINE_SOURCE_REFUSED, SOURCE_IS_SERVICE,
 };
-use shed_desktop_core::delivery::settings_file::provider_names;
+use shed_desktop_core::delivery::settings_file::{self, provider_names};
 use shed_desktop_core::delivery::source;
 use shed_desktop_core::delivery::source::delivery::{ServiceCheck, SourceCheck};
 use shed_desktop_core::delivery::source::ServerTarget;
@@ -223,9 +225,54 @@ fn failure(e: &shed_core::http::ApiFailure) -> OpError {
 }
 
 /// `delivery.describe`: every provider's descriptor, in the order they are asked (what a
-/// form is drawn from: title, summary, where its items land, its fields).
-pub fn describe() -> Value {
-    json!({ "providers": shed_desktop_core::delivery::providers::describe() })
+/// form is drawn from: title, summary, where its items land, its fields): the five
+/// built-ins, then each registered plugin in name order with `plugin: {state, error?,
+/// revision}`, a pending or failed one titled by its name with no fields, and
+/// `plugins_unsafe` (fixed words while plugins are off). Never waits for a plugin: a
+/// `describe` the cache lacks is started in the background.
+pub fn describe(rt: &DeliveryRuntime) -> Value {
+    rt.describe()
+}
+
+/// `delivery.plugin_reload {name}`: drops the plugin's descriptor and starts its
+/// `describe` again; answers the new `delivery.describe` (the plugin pending). Refused
+/// `bad_request` for a name the settings do not register, or while plugins are off.
+pub fn plugin_reload(rt: &DeliveryRuntime, name: &str) -> Result<Value, OpError> {
+    rt.plugin_reload(name)?;
+    Ok(rt.describe())
+}
+
+/// `delivery.settings`: the view of `delivery.toml` at `path` (the runtime's), each
+/// registered plugin's row drawn from the descriptor held now, with its `run` label
+/// and every command's keyed `run_revision` (what `delivery.preview` holds a Check to),
+/// and carrying, beside the crate's view, `log`, where its log is on this machine.
+/// Never the argv or the `env` table. With `refresh` it starts the `describe`s the
+/// cache lacks; a Check's guard reads it with none, so a command edited by hand is not
+/// started by the read that refuses the Check.
+pub fn settings(rt: &DeliveryRuntime, path: &Path, refresh: bool) -> Value {
+    let loaded = settings_file::load(path);
+    let host = rt.plugin_host();
+    if refresh {
+        host.refresh(&loaded);
+    }
+    let mut view = settings_file::view_with(
+        path,
+        &loaded,
+        &host.loaded_descriptors(&loaded),
+        host.revision_key(),
+    );
+    if let Some(rows) = view.get_mut("providers").and_then(Value::as_array_mut) {
+        for row in rows
+            .iter_mut()
+            .filter(|r| r.get("plugin") == Some(&json!(true)))
+        {
+            let Some(name) = row.get("name").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            row["log"] = json!(rt.plugin_log_path(&name).to_string_lossy());
+        }
+    }
+    view
 }
 
 /// `delivery.recent`: the answers this machine gave, newest first (at most
@@ -238,11 +285,16 @@ pub fn recent(rt: &DeliveryRuntime) -> Value {
 
 /// `delivery.set`. With `base` (the provider's `config` as the form read it, null for a
 /// provider not set up) a table changed since is refused `conflict`, nothing written.
+/// A registered plugin takes the same flat shape and its `revision` as its row gave it
+/// (a registration or form changed since is `conflict`); its `command`, `env` and
+/// `timeout_seconds` can never be set here. Answers [`settings`].
 pub fn set(
     rt: &DeliveryRuntime,
+    path: &Path,
     provider: &str,
     config: &Value,
     base: Option<&Value>,
+    revision: Option<&str>,
 ) -> Result<Value, OpError> {
     if !config.is_object() && !config.is_null() {
         return Err(bad("config is an object, or null to remove the provider"));
@@ -250,7 +302,17 @@ pub fn set(
     if base.is_some_and(|b| !b.is_object() && !b.is_null()) {
         return Err(bad("base is an object, or null for a provider not set up"));
     }
-    rt.set(provider, config, base)
+    rt.set_with_revision(provider, config, base, revision)?;
+    Ok(settings(rt, path, true))
+}
+
+/// The plugins the settings at `path` register and may run now (none while plugins are
+/// off): the names the `ui.*` doors take beside the five.
+pub fn registered_plugins(path: &Path) -> Vec<String> {
+    settings_file::load(path)
+        .plugins()
+        .map(|ps| ps.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// What a `delivery.preview` names: a shed on the server, or a new shed's backend and
@@ -263,6 +325,9 @@ pub struct PreviewParams<'a> {
     /// The commands the person was told would run: a preview whose settings would run
     /// others runs nothing (`settings_changed`).
     pub expect_runs: Option<Vec<String>>,
+    /// Those commands' keyed revisions as the view read them (`run_revision`): a
+    /// command replaced under the same label is refused the same way.
+    pub expect_revisions: Option<Vec<String>>,
 }
 
 /// A shed document that could not be read for a preview, as a code and fixed words:
@@ -282,14 +347,26 @@ fn shed_read_failure(e: &shed_core::http::ApiFailure) -> OpError {
 /// a shed and a backend together are refused, as is a repository with no backend. The
 /// server is resolved as the source doors resolve it ([`crate::source::Resolver`]): the
 /// shed config as it reads now, so a server added while the app runs is known and a
-/// changed endpoint is read at the new one, for both forms.
+/// changed endpoint is read at the new one, for both forms. With neither (everything
+/// the providers have) no server is needed: one given is still resolved, and with none
+/// the answer's `server` is empty; no plugin runs, and each that is on is listed as not
+/// run.
 pub async fn preview(
     rt: &DeliveryRuntime,
     servers: &crate::source::Resolver,
-    server: &str,
+    server: Option<&str>,
     p: PreviewParams<'_>,
 ) -> Result<Value, OpError> {
-    let c = servers.client(server).await?;
+    let everything = p.shed.is_none() && p.backend.is_none() && p.repo.is_none();
+    let c = match server {
+        Some(name) => Some(servers.client(name).await?),
+        None if everything => None,
+        None => {
+            return Err(bad(
+                "missing 'server': only a preview of everything needs none",
+            ))
+        }
+    };
     let of = match (p.shed, p.backend) {
         (Some(_), Some(_)) => return Err(bad("name a shed, or a backend and a repo, not both")),
         (Some(name), None) => {
@@ -297,6 +374,7 @@ pub async fn preview(
                 return Err(bad("a shed's repo is its own"));
             }
             shed_param(name)?;
+            let c = c.as_ref().ok_or_else(|| bad("missing 'server'"))?;
             PreviewOf::Shed(
                 c.shed_document(name)
                     .await
@@ -310,7 +388,8 @@ pub async fn preview(
         (None, None) if p.repo.is_some() => return Err(bad("a repo needs a backend")),
         (None, None) => PreviewOf::Everything,
     };
-    rt.preview(server, of, p.expect_runs).await
+    rt.preview(server.unwrap_or(""), of, p.expect_runs, p.expect_revisions)
+        .await
 }
 
 /// `shed.delivery`: the delivery record of the shed's document (null for a server
@@ -458,14 +537,18 @@ pub async fn activity(
         .map_err(bad)
 }
 
-/// A provider as `ui.*` doors name one: one of [`provider_names`].
-fn provider_param(params: &Value) -> Result<&str, OpError> {
+/// A provider as `ui.*` doors name one: one of [`provider_names`], or a registered
+/// plugin's name (`plugins`).
+fn provider_param<'a>(params: &'a Value, plugins: &[String]) -> Result<&'a str, OpError> {
     let p = params.get("provider").and_then(Value::as_str).unwrap_or("");
     let names = provider_names();
-    if names.contains(&p) {
+    if names.contains(&p) || plugins.iter().any(|n| n == p) {
         Ok(p)
     } else {
-        Err(bad(format!("'provider' is one of {}", names.join(", "))))
+        Err(bad(format!(
+            "'provider' is one of {}, or a registered plugin",
+            names.join(", ")
+        )))
     }
 }
 
@@ -491,7 +574,7 @@ fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, OpError> {
 /// | `ui.show_shed_delivery` | `server`, `shed` | `show-shed-delivery` |
 /// | `ui.close_shed_delivery` | — | `close-shed-delivery` |
 /// | `ui.press_deliver_again` | `server`, `shed` | `press-deliver-again` (test) |
-/// | `ui.press_delivery_button` | `provider`, `button` | `press-delivery-button` (test) |
+/// | `ui.press_delivery_button` | `provider` (one of the five, or a registered plugin), `button` | `press-delivery-button` (test) |
 /// | `ui.type_delivery_field` | `provider`, `field`, `index`?, `value` | `type-delivery-field` (test) |
 /// | `ui.fill_check` | `field` (by, shed, server, backend, repo), `value` | `fill-check` (test) |
 /// | `ui.press_check` | `button` (run, details) | `press-check` (test) |
@@ -503,6 +586,17 @@ pub fn ui_door(
     test_mode: bool,
     op: &str,
     params: &Value,
+) -> Result<(&'static str, Value), OpError> {
+    ui_door_with(test_mode, op, params, &[])
+}
+
+/// [`ui_door`], the provider doors also taking a registered plugin's name (`plugins`,
+/// [`registered_plugins`]).
+pub fn ui_door_with(
+    test_mode: bool,
+    op: &str,
+    params: &Value,
+    plugins: &[String],
 ) -> Result<(&'static str, Value), OpError> {
     let gated = !matches!(op, "ui.show_shed_delivery" | "ui.close_shed_delivery");
     if gated && !test_mode {
@@ -523,10 +617,10 @@ pub fn ui_door(
         "ui.press_deliver_again" => Ok(("press-deliver-again", shed_pair(params)?)),
         "ui.press_delivery_button" => Ok((
             "press-delivery-button",
-            json!({ "provider": provider_param(params)?, "button": str_param(params, "button")? }),
+            json!({ "provider": provider_param(params, plugins)?, "button": str_param(params, "button")? }),
         )),
         "ui.type_delivery_field" => {
-            let provider = provider_param(params)?;
+            let provider = provider_param(params, plugins)?;
             let field = str_param(params, "field")?;
             let index = match params.get("index") {
                 None | Some(Value::Null) => Value::Null,
@@ -884,11 +978,94 @@ mod tests {
         assert!(client_for_target(&startup, &fresh, &target("a", "http://127.0.0.1:5")).is_none());
     }
 
+    /// A runtime over a throwaway home: no machine identity (so no stream), its settings
+    /// at `<home>/.config/shed/delivery.toml` (the directory `0700`).
+    fn runtime(home: &Path) -> (Arc<DeliveryRuntime>, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home.join(".config/shed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings = dir.join("delivery.toml");
+        let state = home.join("state");
+        let opts = DeliveryOptions {
+            shed_config_path: home.join("config.yaml"),
+            settings_path: settings.clone(),
+            key_path: shed_desktop_core::delivery::key::key_path(&state),
+            known_hosts: home.join("known_hosts").to_string_lossy().into_owned(),
+            mock_base_url: None,
+            unreachable_hosts: Default::default(),
+            reader: DiskReader::new(home, None),
+            rescan: std::time::Duration::from_secs(3600),
+            service_recheck: std::time::Duration::from_secs(3600),
+            paused_path: state.join("paused-servers.json"),
+        };
+        let rt = DeliveryRuntime::start(
+            &tokio::runtime::Handle::current(),
+            opts,
+            Err("no identity in this test".to_string()),
+            None,
+        );
+        (rt, settings)
+    }
+
+    /// `path`, written `0600` (the settings) or `0700` (a plugin's program).
+    fn write(path: &Path, text: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A plugin program that waits for `gate` to exist, then answers `describe` with
+    /// `answer` (a text field with a default, a switch and a choice).
+    fn plugin(path: &Path, gate: &Path, answer: &str) {
+        write(
+            path,
+            &format!(
+                "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\ncat >/dev/null\nprintf '%s' '{answer}'\n",
+                gate.display()
+            ),
+            0o700,
+        );
+    }
+
+    const HELLO_DESCRIBE: &str = r#"{"version":1,"title":"Hello","summary":"Says hello.","lands":"~/.hello and $HELLO_GREETING","fields":[{"key":"greeting","kind":"text","title":"Greeting","default":"hello"},{"key":"loud","kind":"switch","title":"Loud","default":false},{"key":"color","kind":"choice","title":"Color","choices":["red","blue"],"default":"blue"}]}"#;
+
+    fn settings_with_hello(program: &Path) -> String {
+        format!(
+            "[github]\nenabled = false\n\n[plugins.hello]\nenabled = false\ncommand = [\"{}\"]\n",
+            program.display()
+        )
+    }
+
+    fn plugin_entry(d: &Value) -> Value {
+        d["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "hello")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !f() {
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// The descriptors are the providers' own, in their order: the `ui.*` doors take
-    /// exactly those names.
-    #[test]
-    fn describe_lists_the_providers_the_doors_take() {
-        let d = describe();
+    /// exactly those names, and a registered plugin's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn describe_lists_the_providers_the_doors_take() {
+        let home = tempfile::tempdir().unwrap();
+        let (rt, _) = runtime(home.path());
+        let d = describe(&rt);
         let names: Vec<&str> = d["providers"]
             .as_array()
             .unwrap()
@@ -900,26 +1077,289 @@ mod tests {
             names,
             ["ssh-key", "github", "api-keys", "envsecrets-login", "files"]
         );
+        assert_eq!(d["plugins_unsafe"], Value::Null);
         for p in d["providers"].as_array().unwrap() {
             assert!(p["title"].as_str().is_some_and(|t| !t.is_empty()), "{p}");
             assert!(p["fields"].as_array().is_some_and(|f| !f.is_empty()), "{p}");
-            assert!(provider_param(&json!({ "provider": p["name"] })).is_ok());
+            assert!(provider_param(&json!({ "provider": p["name"] }), &[]).is_ok());
         }
-        let e = provider_param(&json!({ "provider": "nope" })).unwrap_err();
+        let e = provider_param(&json!({ "provider": "nope" }), &[]).unwrap_err();
         assert_eq!(
             e.1,
-            "'provider' is one of ssh-key, github, api-keys, envsecrets-login, files"
+            "'provider' is one of ssh-key, github, api-keys, envsecrets-login, files, or a registered plugin"
+        );
+        let plugins = vec!["hello".to_string()];
+        assert!(provider_param(&json!({ "provider": "hello" }), &plugins).is_ok());
+        assert!(provider_param(&json!({ "provider": "hello" }), &[]).is_err());
+        let (_, press) = ui_door_with(
+            true,
+            "ui.press_delivery_button",
+            &json!({"provider": "hello", "button": "reload"}),
+            &plugins,
+        )
+        .unwrap();
+        assert_eq!(press["provider"], "hello");
+    }
+
+    /// `delivery.describe` never waits for a plugin: a plugin whose `describe` has not
+    /// answered is listed pending, titled by its name with no fields, and later with its
+    /// descriptor; `delivery.settings` then draws its form; the doors take its name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn describe_returns_at_once_with_a_pending_plugin_and_later_its_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let (rt, path) = runtime(home.path());
+        let (program, gate) = (home.path().join("bin/hello"), home.path().join("gate"));
+        plugin(&program, &gate, HELLO_DESCRIBE);
+        write(&path, &settings_with_hello(&program), 0o600);
+        let started = std::time::Instant::now();
+        let d = describe(&rt);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let e = plugin_entry(&d);
+        assert_eq!(e["plugin"]["state"], "pending", "{e}");
+        assert_eq!(
+            (e["title"].as_str(), e["fields"].as_array().map(Vec::len)),
+            (Some("hello"), Some(0))
+        );
+        let pending_rev = e["plugin"]["revision"].clone();
+        assert!(pending_rev.is_string());
+        assert_eq!(registered_plugins(&path), ["hello"]);
+        // The program answers.
+        write(&gate, "", 0o600);
+        until("the plugin described", || {
+            plugin_entry(&describe(&rt))["plugin"]["state"] == "ok"
+        });
+        let e = plugin_entry(&describe(&rt));
+        assert_eq!(e["title"], "Hello");
+        let keys: Vec<&str> = e["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["greeting", "loud", "color"]);
+        assert_eq!(e["fields"][2]["choices"], json!(["red", "blue"]));
+        assert_ne!(
+            e["plugin"]["revision"], pending_rev,
+            "a revision drawn from the descriptor"
+        );
+        // The settings row: the flat config with the defaults, the run label, the log.
+        let s = settings(&rt, &path, true);
+        let row = s["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "hello")
+            .unwrap()
+            .clone();
+        assert_eq!(row["plugin"], true);
+        assert_eq!(
+            row["config"],
+            json!({"enabled": false, "greeting": "hello", "loud": false, "color": "blue"})
+        );
+        assert_eq!(row["revision"], e["plugin"]["revision"]);
+        assert!(
+            row["run"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("plugin:hello:")),
+            "{row}"
+        );
+        assert!(
+            row["log"]
+                .as_str()
+                .is_some_and(|l| l.ends_with("/delivery/plugins/hello.log")),
+            "{row}"
+        );
+        let shown = s.to_string();
+        assert!(
+            !shown.contains(&program.display().to_string()),
+            "the argv never shows"
+        );
+        // Every digest is keyed: the unkeyed registration digest is in no answer.
+        let loaded = settings_file::load(&path);
+        let unkeyed = loaded.plugins().unwrap()["hello"].registration_revision("hello");
+        assert!(!shown.contains(&unkeyed));
+        assert!(!describe(&rt).to_string().contains(&unkeyed));
+        assert_eq!(
+            row["run_revision"]
+                .as_str()
+                .map(|r| row["run"].as_str().unwrap().ends_with(r)),
+            Some(true)
         );
     }
 
+    /// The Check's guard reads the settings with no `refresh`: a registration the cache
+    /// lacks is not described (no process is started) by that read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settings_read_without_refresh_starts_no_describe() {
+        let home = tempfile::tempdir().unwrap();
+        let (rt, path) = runtime(home.path());
+        let (program, gate) = (home.path().join("bin/hello"), home.path().join("gate"));
+        write(&gate, "", 0o600);
+        plugin(&program, &gate, HELLO_DESCRIBE);
+        write(&path, &settings_with_hello(&program), 0o600);
+        let s = settings(&rt, &path, false);
+        let row = s["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "hello")
+            .unwrap()
+            .clone();
+        assert!(row["run"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("plugin:hello:")));
+        let loaded = settings_file::load(&path);
+        let p = &loaded.plugins().unwrap()["hello"];
+        assert_eq!(
+            rt.plugin_host().described("hello", p),
+            None,
+            "no describe was started"
+        );
+        // A read with refresh starts it.
+        settings(&rt, &path, true);
+        assert!(rt.plugin_host().described("hello", p).is_some());
+    }
+
+    /// A `describe` that answers what the protocol refuses is listed failed with its
+    /// class; `delivery.plugin_reload` describes it again; an unknown name is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_describe_is_listed_failed_and_a_reload_describes_again() {
+        let home = tempfile::tempdir().unwrap();
+        let (rt, path) = runtime(home.path());
+        let (program, gate) = (home.path().join("bin/hello"), home.path().join("gate"));
+        write(&gate, "", 0o600);
+        plugin(&program, &gate, "not json");
+        write(&path, &settings_with_hello(&program), 0o600);
+        describe(&rt);
+        until("the describe failed", || {
+            plugin_entry(&describe(&rt))["plugin"]["state"] == "failed"
+        });
+        let e = plugin_entry(&describe(&rt));
+        assert_eq!(e["plugin"]["error"], "not_json", "{e}");
+        assert_eq!(e["fields"], json!([]));
+        // Fixed, and reloaded: described again.
+        plugin(&program, &gate, HELLO_DESCRIBE);
+        let d = plugin_reload(&rt, "hello").unwrap();
+        assert!(["pending", "ok"].contains(&plugin_entry(&d)["plugin"]["state"].as_str().unwrap()));
+        until("the reload described", || {
+            plugin_entry(&describe(&rt))["plugin"]["state"] == "ok"
+        });
+        let e = plugin_reload(&rt, "nope").unwrap_err();
+        assert_eq!(e.0, "bad_request");
+    }
+
+    /// `delivery.set` for a plugin: the flat shape round-trips with its row and writes
+    /// `[plugins.hello.config]`, leaving `command` alone; `command`, `env` and
+    /// `timeout_seconds` are refused, as are a value outside a choice's choices, a null
+    /// config and a stale revision.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_set_path_for_a_plugin() {
+        let home = tempfile::tempdir().unwrap();
+        let (rt, path) = runtime(home.path());
+        let (program, gate) = (home.path().join("bin/hello"), home.path().join("gate"));
+        write(&gate, "", 0o600);
+        plugin(&program, &gate, HELLO_DESCRIBE);
+        write(&path, &settings_with_hello(&program), 0o600);
+        describe(&rt);
+        until("the plugin described", || {
+            plugin_entry(&describe(&rt))["plugin"]["state"] == "ok"
+        });
+        let row = |s: &Value| {
+            s["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "hello")
+                .unwrap()
+                .clone()
+        };
+        let now = row(&settings(&rt, &path, true));
+        let rev = now["revision"].as_str().unwrap().to_string();
+        let base = now["config"].clone();
+        let mut config = base.clone();
+        for (k, v) in [
+            ("command", json!(["/bin/sh"])),
+            ("env", json!({"A": "b"})),
+            ("timeout_seconds", json!(5)),
+        ] {
+            let mut c = config.clone();
+            c[k] = v;
+            let e = set(&rt, &path, "hello", &c, Some(&base), Some(&rev)).unwrap_err();
+            assert_eq!(e.0, "bad_request", "{k}");
+        }
+        let mut c = config.clone();
+        c["color"] = json!("green");
+        assert_eq!(
+            set(&rt, &path, "hello", &c, Some(&base), Some(&rev))
+                .unwrap_err()
+                .0,
+            "bad_request"
+        );
+        assert_eq!(
+            set(&rt, &path, "hello", &Value::Null, None, Some(&rev))
+                .unwrap_err()
+                .0,
+            "bad_request"
+        );
+        // With no descriptor for the registration (a new argv, not described yet), only
+        // turning it off is taken.
+        let pending_program = home.path().join("bin/hello2");
+        plugin(&pending_program, &home.path().join("never"), HELLO_DESCRIBE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        write(
+            &path,
+            &text.replace(
+                &program.display().to_string(),
+                &pending_program.display().to_string(),
+            ),
+            0o600,
+        );
+        let bare = row(&settings(&rt, &path, false));
+        let e = set(
+            &rt,
+            &path,
+            "hello",
+            &json!({"enabled": true}),
+            Some(&bare["config"]),
+            bare["revision"].as_str(),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "not_described");
+        write(&path, &text, 0o600);
+        config["enabled"] = json!(true);
+        config["greeting"] = json!("howdy");
+        assert_eq!(
+            set(&rt, &path, "hello", &config, Some(&base), Some("stale"))
+                .unwrap_err()
+                .0,
+            "conflict"
+        );
+        let s = set(&rt, &path, "hello", &config, Some(&base), Some(&rev)).unwrap();
+        assert_eq!(row(&s)["config"], config);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[plugins.hello.config]"), "{text}");
+        assert!(
+            text.contains(&format!("command = [\"{}\"]", program.display())),
+            "{text}"
+        );
+        assert!(text.contains("greeting = \"howdy\""), "{text}");
+        // A set for a built-in keeps the plugin's table.
+        set(&rt, &path, "github", &json!({"enabled": false}), None, None).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[plugins.hello.config]"));
+    }
+
     /// The Credentials view's view-model tests (`ui/test/credentials.test.mjs`) draw their
-    /// forms from a copy of `delivery.describe`: it is this answer exactly.
-    /// `UPDATE_DESCRIBE_FIXTURE=1` rewrites it.
-    #[test]
-    fn the_ui_tests_describe_fixture_is_the_answer() {
+    /// forms from a copy of `delivery.describe` with no plugin registered: it is this
+    /// answer exactly. `UPDATE_DESCRIBE_FIXTURE=1` rewrites it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ui_tests_describe_fixture_is_the_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let (rt, _) = runtime(home.path());
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../ui/test/fixtures/describe.json");
-        let want = serde_json::to_string_pretty(&describe()).unwrap() + "\n";
+        let want = serde_json::to_string_pretty(&describe(&rt)).unwrap() + "\n";
         if std::env::var_os("UPDATE_DESCRIBE_FIXTURE").is_some() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &want).unwrap();

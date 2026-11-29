@@ -29,6 +29,9 @@ export type Shed = {
    *  null — shown beside the status by `statusText` (`lib/shedStatus`). */
   status_reason?: string | null;
   backend?: string | null;
+  /** The shed's repository URL, as its server listed it (a Check's plugin scope reads
+   *  its `owner/name`). */
+  repo?: string | null;
   image?: string | null;
   cpus?: number | null;
   memory_mb?: number | null;
@@ -710,6 +713,12 @@ export interface DeliveryProvider {
   enabled: boolean;
   only: { servers?: string[]; backends?: string[]; repos?: string[] } | null;
   config: Record<string, unknown> | null;
+  /** A credential plugin's row: its revision, its Check label and its log's path. */
+  plugin?: boolean;
+  revision?: string;
+  run?: string;
+  run_revision?: string;
+  log?: string;
 }
 
 export interface DeliverySettings {
@@ -717,6 +726,8 @@ export interface DeliverySettings {
   exists: boolean;
   /** Why the file cannot be used (fixed words, never its text), or null. */
   error: string | null;
+  /** Fixed words while plugins are off, or null. */
+  plugins_unsafe?: string | null;
   providers: DeliveryProvider[];
 }
 
@@ -738,8 +749,10 @@ export function getDeliveryStatus(): Promise<Record<string, unknown>> {
   return invokeStrict("delivery_status");
 }
 
-export function getDeliverySettings(): Promise<DeliverySettings> {
-  return invokeStrict("delivery_settings");
+/** `delivery.settings`. `refresh: false` is the Check's guard: a read that starts no
+ *  plugin's `describe`. */
+export function getDeliverySettings(o: { refresh?: boolean } = {}): Promise<DeliverySettings> {
+  return o.refresh === false ? invokeStrict("delivery_settings", { refresh: false }) : invokeStrict("delivery_settings");
 }
 
 /** Replace one provider's table (`config` null removes it); answers the new settings.
@@ -750,8 +763,14 @@ export function setDeliveryProvider(
   provider: string,
   config: Record<string, unknown> | null,
   base?: string,
+  revision?: string,
 ): Promise<DeliverySettings> {
-  return invokeStrict("delivery_set", base === undefined ? { provider, config } : { provider, config, base });
+  const args: Record<string, unknown> = { provider, config };
+  if (base !== undefined) args.base = base;
+  // A plugin's revision, as its row gave it: a registration or form changed since is
+  // refused `{code: "conflict"}`.
+  if (revision !== undefined) args.revision = revision;
+  return invokeStrict("delivery_set", args);
 }
 
 /** What a shed on `server` would be delivered (the Credentials view's Check): a named
@@ -761,18 +780,27 @@ export function previewDelivery(
   server: string,
   of: { shed: string } | { backend: string; repo: string | null },
   runs: readonly string[],
+  runRevisions: readonly string[],
 ): Promise<Record<string, unknown>> {
-  // `runs`: the commands the person was told would run; settings that would run others
+  // `runs`: the commands the person was told would run, and `runRevisions` their keyed
+  // digests; settings that would run others, or another command under the same label,
   // are refused `settings_changed`, and nothing runs. THROWS `{code, message}`.
   return "shed" in of
-    ? invokeStrict("delivery_preview", { server, shed: of.shed, runs })
-    : invokeStrict("delivery_preview", { server, vmBackend: of.backend, repo: of.repo, runs });
+    ? invokeStrict("delivery_preview", { server, shed: of.shed, runs, runRevisions })
+    : invokeStrict("delivery_preview", { server, vmBackend: of.backend, repo: of.repo, runs, runRevisions });
 }
 
 /** `delivery.describe`: each provider's descriptor (title, summary, where it lands,
- *  fields), in the order they are asked. */
+ *  fields), in the order they are asked: the five, then each registered plugin with its
+ *  `plugin: {state, error?, revision}`. Never waits for a plugin. */
 export function describeDelivery(): Promise<unknown> {
   return invokeStrict("delivery_describe");
+}
+
+/** `delivery.plugin_reload`: the plugin described again; answers `delivery.describe`.
+ *  THROWS `{code, message}`. */
+export function reloadDeliveryPlugin(name: string): Promise<unknown> {
+  return invokeStrict("delivery_plugin_reload", { name });
 }
 
 /** `delivery.recent`: the answers this machine gave, newest first, redacted. */

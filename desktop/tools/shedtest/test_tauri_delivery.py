@@ -351,10 +351,13 @@ def test_the_preview_shows_no_values(settings):
     shown = json.dumps(c.client.call("delivery.settings"))
     for s in SENTINELS:
         assert s not in shown, s
-    for bad in ({"server": "nope"}, {"server": SERVER, "shed": "../x"}, {}):
+    for bad in ({"server": "nope"}, {"server": SERVER, "shed": "../x"}, {"backend": "vz"},
+                {"shed": "widgets"}):
         with pytest.raises(ShedError) as e:
             c.client.call("delivery.preview", bad)
         assert e.value.code == "bad_request", bad
+    # Everything the providers have needs no server (plan 042: no plugin runs then).
+    assert c.client.call("delivery.preview", {})["server"] == ""
     with pytest.raises(ShedError) as e:
         c.client.call("delivery.preview", {"server": SERVER, "shed": "no-such-shed"})
     assert e.value.code == "not_found"

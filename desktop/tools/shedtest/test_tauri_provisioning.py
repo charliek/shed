@@ -865,7 +865,11 @@ def test_check_from_a_shed_renders_items_and_no_value(r):
     # A rule that leaves a provider out: it is named, and its items are gone.
     c.call("delivery.set", {"provider": "github", "config": {
         "enabled": True, "gh": str(r.home / "bin" / "gh"), "only": {"backends": ["remote"]}}})
+    # The scope changed behind the note (which named gh): this Check would not run gh
+    # now, so the first press is refused and shows the new note; the next one runs.
     pv = _run(c, shed="folio")
+    assert pv["error"].startswith("The settings changed since this view read them"), pv
+    pv = _press_check(c)
     assert pv["left_out"] == "Left out by their scope: GitHub", pv
     assert "github" not in {i["name"] for i in pv["items"]}
     # A shed the server will not send is fixed words by code: never the server's.
@@ -888,7 +892,8 @@ def test_check_never_runs_under_a_stale_warning(r):
     c = r.client
     gh = {"enabled": False, "gh": str(r.home / "bin" / "gh")}
     c.call("delivery.set", {"provider": "github", "config": gh})
-    _view(c)
+    # The view's own read of it (an earlier cell's rows can say "runs no command" too).
+    _fresh(c, lambda w: _cfg(w, "github").get("enabled") is False, "github off in the view")
     c.wait_until(lambda: "runs no command" in (_check(c).get("note") or ""), timeout=15,
                  what="the warning naming no command")
     c.call("delivery.set", {"provider": "github", "config": {**gh, "enabled": True}})
@@ -900,10 +905,14 @@ def test_check_never_runs_under_a_stale_warning(r):
     pv = _press_check(c)
     assert pv["error"] is None and "github" in {i["name"] for i in pv["items"]}, pv
     assert _gh_runs(r) > before
-    # Held to the commands it was told: the preview itself refuses another list.
+    # Held to the commands it was told: the preview itself refuses another list, and a
+    # guard of labels without their revisions.
     with pytest.raises(ShedError) as e:
-        c.call("delivery.preview", {"server": SERVER, "shed": "widgets", "runs": []})
+        c.call("delivery.preview", {"server": SERVER, "shed": "widgets", "runs": [], "run_revisions": []})
     assert e.value.code == "settings_changed", e.value
+    with pytest.raises(ShedError) as e:
+        c.call("delivery.preview", {"server": SERVER, "shed": "widgets", "runs": ["gh"]})
+    assert e.value.code == "bad_request", e.value
 
 
 def test_check_from_a_server_backend_and_repo(r):

@@ -30,7 +30,9 @@
 //! never `command`, `env` or `timeout_seconds`. Its `revision` ([`plugin_revision`]) is
 //! a digest of the registration and the descriptor, so a command edited by hand between
 //! a form's load and its save refuses the save. The view never shows the argv, `env`
-//! or its values.
+//! or its values. Every digest the view (or a Check's run list) carries is KEYED with
+//! the machine's fingerprint key ([`FingerprintKey`]), so it cannot be used to check a
+//! guess at an argument or a variable's value off the machine.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -40,7 +42,7 @@ use std::path::Path;
 use super::reader::{open_regular, owned_and_private, OpenError};
 use serde_json::{json, Map, Value};
 use shed_provision::plugin::{revision, valid_plugin_name, ConfigValue, PluginDescriptor};
-use shed_provision::{Only, Request};
+use shed_provision::{fingerprint, FingerprintKey, Only, Request};
 use shed_provision_providers::{
     describe, Descriptor, Field, FieldDefault, PluginSettings, SettingValue, Settings,
 };
@@ -258,8 +260,8 @@ fn shown_config(s: &Settings, d: &Descriptor) -> Option<(bool, Option<Only>, Map
 
 /// The `delivery.settings` view of `loaded`, read from `path`, with no plugin
 /// described: [`view_with`].
-pub fn view(path: &Path, loaded: &Loaded) -> Value {
-    view_with(path, loaded, &Descriptors::new())
+pub fn view(path: &Path, loaded: &Loaded, key: &FingerprintKey) -> Value {
+    view_with(path, loaded, &Descriptors::new(), key)
 }
 
 /// A registered plugin's `config` as the view shows it (and `delivery.set` takes it
@@ -281,19 +283,50 @@ pub fn plugin_config(p: &PluginSettings, d: Option<&PluginDescriptor>) -> Map<St
     m
 }
 
+/// `parts`' digest keyed with `key` under `kind`: what crosses IPC in place of an
+/// unkeyed digest of a registration or a command, which anyone holding it could test a
+/// guessed argument or value against.
+fn keyed(key: &FingerprintKey, kind: &str, parts: &[&[u8]]) -> String {
+    fingerprint(key, kind, revision(parts).as_bytes())
+}
+
+/// A registered plugin's registration, as the view and a Check name it: its
+/// registration revision ([`PluginSettings::registration_revision`]) keyed with `key`.
+pub fn registration_key(name: &str, p: &PluginSettings, key: &FingerprintKey) -> String {
+    keyed(
+        key,
+        "plugin registration",
+        &[p.registration_revision(name).as_bytes()],
+    )
+}
+
 /// A registered plugin's revision: a digest of its registration revision and the
-/// descriptor drawn for it (none when `describe` is pending or failed). A form drawn
-/// from one revision cannot save over another.
-pub fn plugin_revision(name: &str, p: &PluginSettings, d: Option<&PluginDescriptor>) -> String {
+/// descriptor drawn for it (none when `describe` is pending or failed), keyed with
+/// `key`. A form drawn from one revision cannot save over another.
+pub fn plugin_revision(
+    name: &str,
+    p: &PluginSettings,
+    d: Option<&PluginDescriptor>,
+    key: &FingerprintKey,
+) -> String {
     let registration = p.registration_revision(name);
     let described = d
         .and_then(|d| serde_json::to_vec(&json!({"version": d.version, "d": d})).ok())
         .unwrap_or_default();
-    revision(&[b"plugin", registration.as_bytes(), &described])
+    keyed(
+        key,
+        "plugin revision",
+        &[b"plugin", registration.as_bytes(), &described],
+    )
 }
 
 /// One registered plugin's view.
-fn plugin_view(name: &str, p: &PluginSettings, d: Option<&PluginDescriptor>) -> Value {
+fn plugin_view(
+    name: &str,
+    p: &PluginSettings,
+    d: Option<&PluginDescriptor>,
+    key: &FingerprintKey,
+) -> Value {
     json!({
         "name": name,
         "plugin": true,
@@ -301,14 +334,24 @@ fn plugin_view(name: &str, p: &PluginSettings, d: Option<&PluginDescriptor>) -> 
         "enabled": p.enabled,
         "only": only_json(p.only.as_ref()),
         "config": plugin_config(p, d),
-        "revision": plugin_revision(name, p, d),
+        "revision": plugin_revision(name, p, d, key),
+        "run": plugin_run_label(name, p, key),
+        "run_revision": registration_key(name, p, key),
     })
 }
 
 /// The `delivery.settings` view of `loaded`, read from `path`: the five providers, then
 /// each registered plugin in name order, drawn from `descriptors`. With plugins off
-/// ([`Loaded::plugins_unsafe`]) no plugin is listed and `plugins_unsafe` says why.
-pub fn view_with(path: &Path, loaded: &Loaded, descriptors: &Descriptors) -> Value {
+/// ([`Loaded::plugins_unsafe`]) no plugin is listed and `plugins_unsafe` says why. A
+/// built-in that would run a command (`gh`, a passphrase command) carries `run`, its
+/// label, and `run_revision`, a keyed digest of that command (`key`), as each plugin
+/// does: what a Check is held to ([`commands_run`]).
+pub fn view_with(
+    path: &Path,
+    loaded: &Loaded,
+    descriptors: &Descriptors,
+    key: &FingerprintKey,
+) -> Value {
     let (error, providers) = match &loaded.settings {
         Err(e) => (Value::from(e.clone()), Value::Array(Vec::new())),
         Ok(s) => {
@@ -321,10 +364,15 @@ pub fn view_with(path: &Path, loaded: &Loaded, descriptors: &Descriptors) -> Val
                         "only": null, "config": null,
                     }),
                     Some((enabled, only, config)) => {
-                        json!({
+                        let mut row = json!({
                             "name": name, "configured": true, "enabled": enabled,
                             "only": only_json(only.as_ref()), "config": config,
-                        })
+                        });
+                        if let Some(run) = builtin_run(s, name, key) {
+                            row["run"] = json!(run.label);
+                            row["run_revision"] = json!(run.revision);
+                        }
+                        row
                     }
                 })
                 .collect();
@@ -332,7 +380,7 @@ pub fn view_with(path: &Path, loaded: &Loaded, descriptors: &Descriptors) -> Val
                 list.extend(
                     plugins
                         .iter()
-                        .map(|(name, p)| plugin_view(name, p, descriptors.get(name))),
+                        .map(|(name, p)| plugin_view(name, p, descriptors.get(name), key)),
                 );
             }
             (Value::Null, Value::Array(list))
@@ -454,7 +502,17 @@ pub fn set_if(
     config: &Value,
     base: Option<&Value>,
 ) -> Result<(), SetError> {
-    set_with(path, provider, config, base, None, &Descriptors::new())
+    // A built-in's change needs no key: none of its revisions is compared.
+    let key = FingerprintKey::from_bytes([0; 32]);
+    set_with(
+        path,
+        provider,
+        config,
+        base,
+        None,
+        &Descriptors::new(),
+        &key,
+    )
 }
 
 /// [`set_if`] for a built-in provider or a registered plugin. For a plugin (named
@@ -465,9 +523,11 @@ pub fn set_if(
 /// `command`, `env` and `timeout_seconds` never), a value of the wrong type or outside
 /// a choice's choices, or a null config (a plugin is removed by editing the file);
 /// `incomplete` for `enabled` with a required text or choice left out or empty;
-/// `conflict` for a revision that is not the current one. A change that only turns the
-/// plugin off (`enabled` false, nothing else changed) needs no descriptor and no
-/// revision. For any provider: `plugins_unsafe` ([`UNSAFE_WRITE`]) while plugins are
+/// `conflict` for a revision that is not the current one (keyed with `key`, as the view
+/// gave it); `not_described` for any other change while the app holds no descriptor
+/// for the current registration (its `describe` pending or failed). A change that only
+/// turns the plugin off (`enabled` false, nothing else changed) needs no descriptor and
+/// no revision. For any provider: `plugins_unsafe` ([`UNSAFE_WRITE`]) while plugins are
 /// off, since a save would make the file the app's own and so trust its
 /// registrations; `too_large` when the rendered file would be over
 /// [`MAX_SETTINGS_BYTES`].
@@ -478,6 +538,31 @@ pub fn set_with(
     base: Option<&Value>,
     revision: Option<&str>,
     descriptors: &Descriptors,
+    key: &FingerprintKey,
+) -> Result<(), SetError> {
+    set_resolved(
+        path,
+        provider,
+        config,
+        base,
+        revision,
+        &|name, _| descriptors.get(name).cloned(),
+        key,
+    )
+}
+
+/// [`set_with`], the plugin's descriptor resolved by `descriptor_of` from its
+/// registration as this write reads it, inside the write's lock: a registration whose
+/// `describe` has not answered (pending, failed, or reloaded meanwhile) has none, and
+/// only turning it off is taken.
+pub fn set_resolved(
+    path: &Path,
+    provider: &str,
+    config: &Value,
+    base: Option<&Value>,
+    revision: Option<&str>,
+    descriptor_of: &dyn Fn(&str, &PluginSettings) -> Option<PluginDescriptor>,
+    key: &FingerprintKey,
 ) -> Result<(), SetError> {
     let names = provider_names();
     let builtin = names.contains(&provider);
@@ -516,13 +601,18 @@ pub fn set_with(
         return Err(("plugins_unsafe".into(), UNSAFE_WRITE.into()));
     }
     if !builtin {
+        let described = settings
+            .plugins
+            .get(provider)
+            .and_then(|p| descriptor_of(provider, p));
         change_plugin(
             &mut settings,
             provider,
             config,
             base,
             revision,
-            descriptors.get(provider),
+            described.as_ref(),
+            key,
         )?;
         let text = settings.to_toml();
         // What is written reads back: the walk is the last word on every value.
@@ -630,6 +720,7 @@ fn change_plugin(
     base: Option<&Value>,
     revision: Option<&str>,
     d: Option<&PluginDescriptor>,
+    key: &FingerprintKey,
 ) -> Result<(), SetError> {
     let stored = settings.plugins.get(name).expect("registered").clone();
     let o = match config {
@@ -667,7 +758,7 @@ fn change_plugin(
     let mut next = stored.clone();
     next.enabled = *enabled;
     if !only_off {
-        if revision != Some(plugin_revision(name, &stored, d).as_str()) {
+        if revision != Some(plugin_revision(name, &stored, d, key).as_str()) {
             return Err((
                 "conflict".to_string(),
                 format!(
@@ -675,11 +766,22 @@ fn change_plugin(
                 ),
             ));
         }
+        // Anything but turning it off needs the descriptor of the registration it is for:
+        // with none (its `describe` pending or failed) no field can be judged, and the
+        // plugin is not turned on or rescoped unseen.
+        let Some(d) = d else {
+            return Err((
+                "not_described".to_string(),
+                format!(
+                    "{name} has not described itself, so only turning it off is possible: reload it, then try again"
+                ),
+            ));
+        };
         next.only = match o.get("only") {
             None => None,
             Some(v) => plugin_only(name, v)?,
         };
-        if let Some(d) = d {
+        {
             // A required text or choice left out or empty is `incomplete`, judged
             // before a choice's values: an empty choice is not a wrong one.
             if next.enabled {
@@ -712,29 +814,79 @@ fn change_plugin(
 }
 
 /// What a Check says it runs for the plugin `name` registered as `p`:
-/// `plugin:<name>:<registration revision>`, so a command changed by hand between the
-/// note and the run refuses the Check.
-pub fn plugin_run_label(name: &str, p: &PluginSettings) -> String {
-    format!("plugin:{name}:{}", p.registration_revision(name))
+/// `plugin:<name>:<registration>` ([`registration_key`], keyed with `key`), so a command
+/// changed by hand between the note and the run refuses the Check.
+pub fn plugin_run_label(name: &str, p: &PluginSettings, key: &FingerprintKey) -> String {
+    format!("plugin:{name}:{}", registration_key(name, p, key))
 }
 
-/// The commands building an answer from `s` runs on this machine, by name: `gh` (the
-/// github provider, when on) and `passphrase_command` (envsecrets-login, when on with a
-/// command), then, for a Check of `request` from `server`, the [`plugin_run_label`] of
-/// each plugin that Check will run, in name order: enabled, and let through by its
-/// `only` rule exactly as the builder judges it. What the Credentials view's Check says
-/// before it runs, and what `delivery.preview` holds a Check to. A Check with no request
-/// (`None`) runs no plugin, so it lists none.
-pub fn commands_run(s: &Settings, check: Option<(&str, &Request)>) -> Vec<String> {
-    let mut out = Vec::new();
-    if s.github.as_ref().is_some_and(|p| p.enabled) {
-        out.push("gh".to_string());
+/// One command a Check runs: its label, which the view words (`gh`,
+/// `passphrase_command`, [`plugin_run_label`]), and a keyed digest of the command
+/// itself (the `gh` program, the passphrase argv, the plugin's registration), so a
+/// command replaced under an unchanged label refuses the Check too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRun {
+    pub label: String,
+    pub revision: String,
+}
+
+/// The command the built-in provider `name` of `s` runs when it is on: `gh` for
+/// github, the passphrase command for envsecrets-login (when it has one).
+fn builtin_run(s: &Settings, name: &str, key: &FingerprintKey) -> Option<CommandRun> {
+    match name {
+        "github" => s.github.as_ref().filter(|p| p.enabled).map(|p| CommandRun {
+            label: "gh".to_string(),
+            revision: keyed(
+                key,
+                "command gh",
+                &[p.gh.as_deref().unwrap_or("gh").as_bytes()],
+            ),
+        }),
+        "envsecrets-login" => s
+            .envsecrets_login
+            .as_ref()
+            .filter(|p| p.enabled)
+            .and_then(|p| p.passphrase_command.as_ref())
+            .map(|argv| {
+                let count = argv.len().to_string();
+                let mut parts: Vec<&[u8]> = vec![count.as_bytes()];
+                parts.extend(argv.iter().map(|a| a.as_bytes()));
+                CommandRun {
+                    label: "passphrase_command".to_string(),
+                    revision: keyed(key, "command passphrase", &parts),
+                }
+            }),
+        _ => None,
     }
-    if s.envsecrets_login
-        .as_ref()
-        .is_some_and(|p| p.enabled && p.passphrase_command.is_some())
-    {
-        out.push("passphrase_command".to_string());
+}
+
+/// The commands building an answer from `s` runs on this machine: `gh` (the github
+/// provider, when on) and `passphrase_command` (envsecrets-login, when on with a
+/// command), then, for a Check of `request` from `server`, each plugin that Check will
+/// run ([`plugin_run_label`]), in name order. For a Check, each (built-in or plugin)
+/// only when it is let through by its `only` rule exactly as the builder judges it; a
+/// Check with no request (`None`) judges no `only` and runs no plugin, so it lists
+/// none. What the Credentials view's Check says before it runs, and what
+/// `delivery.preview` holds a Check to, label and revision.
+pub fn commands_run(
+    s: &Settings,
+    check: Option<(&str, &Request)>,
+    key: &FingerprintKey,
+) -> Vec<CommandRun> {
+    let passes = |only: Option<&Only>| {
+        check.is_none_or(|(server, request)| only.is_none_or(|o| o.matches(server, request)))
+    };
+    let mut out = Vec::new();
+    for (name, only) in [
+        ("github", s.github.as_ref().and_then(|p| p.only.as_ref())),
+        (
+            "envsecrets-login",
+            s.envsecrets_login.as_ref().and_then(|p| p.only.as_ref()),
+        ),
+    ] {
+        if let Some(run) = builtin_run(s, name, key).filter(|_| passes(only)) {
+            out.push(run);
+        }
     }
     if let Some((server, request)) = check {
         out.extend(
@@ -743,7 +895,10 @@ pub fn commands_run(s: &Settings, check: Option<(&str, &Request)>) -> Vec<String
                 .filter(|(_, p)| {
                     p.enabled && p.only.as_ref().is_none_or(|o| o.matches(server, request))
                 })
-                .map(|(name, p)| plugin_run_label(name, p)),
+                .map(|(name, p)| CommandRun {
+                    label: plugin_run_label(name, p, key),
+                    revision: registration_key(name, p, key),
+                }),
         );
     }
     out
@@ -885,6 +1040,10 @@ pub(super) fn write(path: &Path, data: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn k() -> FingerprintKey {
+        FingerprintKey::from_bytes([9; 32])
+    }
+
     fn provider<'a>(v: &'a Value, name: &str) -> &'a Value {
         v["providers"]
             .as_array()
@@ -986,19 +1145,25 @@ mod tests {
         )
         .unwrap();
         let work = Some(("work", &req));
-        assert!(commands_run(&s(""), work).is_empty());
-        assert_eq!(commands_run(&s("[github]\nenabled = true\n"), work), ["gh"]);
-        assert!(commands_run(&s("[github]\nenabled = false\n"), work).is_empty());
+        let labels = |st: &Settings, check: Option<(&str, &Request)>| -> Vec<String> {
+            commands_run(st, check, &k())
+                .into_iter()
+                .map(|c| c.label)
+                .collect()
+        };
+        assert!(labels(&s(""), work).is_empty());
+        assert_eq!(labels(&s("[github]\nenabled = true\n"), work), ["gh"]);
+        assert!(labels(&s("[github]\nenabled = false\n"), work).is_empty());
         let env = "[envsecrets-login]\nenabled = true\npassphrase_command = [\"pass\"]\n";
         assert_eq!(
-            commands_run(&s(&format!("[github]\nenabled = true\n{env}")), work),
+            labels(&s(&format!("[github]\nenabled = true\n{env}")), work),
             ["gh", "passphrase_command"]
         );
         let file = "[envsecrets-login]\nenabled = true\npassphrase_file = \"~/p\"\n";
-        assert!(commands_run(&s(file), work).is_empty());
+        assert!(labels(&s(file), work).is_empty());
         // Each plugin the Check will run after the built-ins, in name order, labelled
-        // with its registration revision: enabled, and let through by its `only` for
-        // this server, backend and repository; none when the Check runs no plugin.
+        // with its keyed registration: enabled, and let through by its `only` for this
+        // server, backend and repository; none when the Check runs no plugin.
         let plugins = "[github]\nenabled = true\n\
             [plugins.zeta]\nenabled = true\ncommand = [\"/bin/z\"]\n\
             [plugins.alpha]\nenabled = true\ncommand = [\"/bin/a\"]\n\
@@ -1007,10 +1172,9 @@ mod tests {
             [plugins.remote]\nenabled = true\ncommand = [\"/bin/r\"]\nonly = { backends = [\"remote\"] }\n\
             [plugins.widgets]\nenabled = true\ncommand = [\"/bin/w\"]\nonly = { repos = [\"example/*\"] }\n";
         let st = s(plugins);
-        let rev = |n: &str| st.plugins[n].registration_revision(n);
-        let label = |n: &str| format!("plugin:{n}:{}", rev(n));
+        let label = |n: &str| format!("plugin:{n}:{}", registration_key(n, &st.plugins[n], &k()));
         assert_eq!(
-            commands_run(&st, work),
+            labels(&st, work),
             [
                 "gh".to_string(),
                 label("alpha"),
@@ -1019,7 +1183,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            commands_run(&st, Some(("personal", &req))),
+            labels(&st, Some(("personal", &req))),
             [
                 "gh".to_string(),
                 label("alpha"),
@@ -1028,20 +1192,92 @@ mod tests {
                 label("zeta")
             ]
         );
-        assert_eq!(commands_run(&st, None), ["gh"]);
+        assert_eq!(labels(&st, None), ["gh"]);
         // A command edited by hand is another label; one the Check will not run changes
         // nothing.
         let edited = s(&plugins.replace("/bin/a", "/bin/a2"));
-        assert_ne!(commands_run(&edited, work), commands_run(&st, work));
+        assert_ne!(labels(&edited, work), labels(&st, work));
         let excluded = s(&plugins.replace("/bin/p", "/bin/p2"));
-        assert_eq!(commands_run(&excluded, work), commands_run(&st, work));
+        assert_eq!(
+            commands_run(&excluded, work, &k()),
+            commands_run(&st, work, &k())
+        );
+        // The labels are keyed: another machine's key, another label, and no unkeyed
+        // digest of the registration is in one.
+        let other = FingerprintKey::from_bytes([1; 32]);
+        assert_ne!(
+            plugin_run_label("alpha", &st.plugins["alpha"], &other),
+            label("alpha")
+        );
+        let unkeyed = st.plugins["alpha"].registration_revision("alpha");
+        assert!(!label("alpha").contains(&unkeyed));
+    }
+
+    /// A built-in's command is judged by its scope for a Check, as the builder judges it,
+    /// and a changed program or argv under the same label changes its revision.
+    #[test]
+    fn a_builtin_command_is_scoped_and_revisioned() {
+        let s = |t: &str| Settings::parse(t).unwrap();
+        let req = crate::delivery::preview::request_for_target(
+            "vz",
+            None,
+            shed_provision::Reason::Create,
+            "2999-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let gh = |only: &str, prog: &str| {
+            s(&format!(
+                "[github]\nenabled = true\ngh = \"{prog}\"\n{only}\n\
+                 [envsecrets-login]\nenabled = true\npassphrase_command = [\"pass\", \"{prog}\"]\n{only}\n"
+            ))
+        };
+        let personal = gh("only = { servers = [\"personal\"] }", "/bin/gh");
+        assert!(commands_run(&personal, Some(("work", &req)), &k()).is_empty());
+        let on_work = commands_run(&personal, Some(("personal", &req)), &k());
+        assert_eq!(
+            on_work.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            ["gh", "passphrase_command"]
+        );
+        // With no request (everything) no scope is judged.
+        assert_eq!(commands_run(&personal, None, &k()).len(), 2);
+        // Another program or argv: the same labels, other revisions.
+        let other = gh("only = { servers = [\"personal\"] }", "/opt/gh");
+        let again = commands_run(&other, Some(("personal", &req)), &k());
+        for (a, b) in on_work.iter().zip(&again) {
+            assert_eq!(a.label, b.label);
+            assert_ne!(a.revision, b.revision, "{}", a.label);
+        }
+        // The view carries the same run and revision.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        std::fs::write(
+            &path,
+            "[github]\nenabled = true\ngh = \"/bin/gh\"\n[envsecrets-login]\nenabled = true\npassphrase_command = [\"pass\", \"/bin/gh\"]\n",
+        )
+        .unwrap();
+        let v = view(&path, &load(&path), &k());
+        let runs = commands_run(&load(&path).settings.unwrap(), None, &k());
+        assert_eq!(provider(&v, "github")["run"], "gh");
+        assert_eq!(
+            provider(&v, "github")["run_revision"],
+            json!(runs[0].revision)
+        );
+        assert_eq!(
+            provider(&v, "envsecrets-login")["run_revision"],
+            json!(runs[1].revision)
+        );
+        assert_eq!(
+            provider(&v, "envsecrets-login")["config"]["passphrase_command"],
+            KEEP,
+            "no argv in the view"
+        );
     }
 
     #[test]
     fn a_change_round_trips_and_keeps_the_other_providers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shed").join("delivery.toml");
-        let v = view(&path, &load(&path));
+        let v = view(&path, &load(&path), &k());
         assert_eq!(v["exists"], false);
         assert_eq!(provider(&v, "github")["configured"], false);
 
@@ -1063,7 +1299,7 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let v = view(&path, &load(&path));
+        let v = view(&path, &load(&path), &k());
         let gh = provider(&v, "github");
         assert_eq!(gh["enabled"], true);
         assert_eq!(gh["only"], json!({"servers": ["work"], "backends": ["vz"]}));
@@ -1080,7 +1316,7 @@ mod tests {
 
         // Null removes the table.
         set(&path, "github", &Value::Null).unwrap();
-        let v = view(&path, &load(&path));
+        let v = view(&path, &load(&path), &k());
         assert_eq!(provider(&v, "github")["configured"], false);
         assert_eq!(provider(&v, "files")["configured"], true);
     }
@@ -1094,7 +1330,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delivery.toml");
         set(&path, "github", &json!({"enabled": true})).unwrap();
-        let base = provider(&view(&path, &load(&path)), "github")["config"].clone();
+        let base = provider(&view(&path, &load(&path), &k()), "github")["config"].clone();
         assert_eq!(base["enabled"], true, "{base}");
         // Changed elsewhere after the form read it.
         set(&path, "github", &json!({"enabled": true, "gh": "/opt/gh"})).unwrap();
@@ -1112,10 +1348,10 @@ mod tests {
         assert_eq!(code, "conflict");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         // The table as it is now: written.
-        let now = provider(&view(&path, &load(&path)), "github")["config"].clone();
+        let now = provider(&view(&path, &load(&path), &k()), "github")["config"].clone();
         set_if(&path, "github", &json!({"enabled": false}), Some(&now)).unwrap();
         assert_eq!(
-            provider(&view(&path, &load(&path)), "github")["enabled"],
+            provider(&view(&path, &load(&path), &k()), "github")["enabled"],
             false
         );
         // Another provider changed meanwhile is not compared; null is "not set up".
@@ -1130,7 +1366,7 @@ mod tests {
         // No base: written whatever the table is.
         set_if(&path, "ssh-key", &Value::Null, None).unwrap();
         assert_eq!(
-            provider(&view(&path, &load(&path)), "ssh-key")["configured"],
+            provider(&view(&path, &load(&path), &k()), "ssh-key")["configured"],
             false
         );
     }
@@ -1181,7 +1417,7 @@ mod tests {
             &json!({"enabled": true, "passphrase_command": cmd}),
         )
         .unwrap();
-        let v = view(&path, &load(&path));
+        let v = view(&path, &load(&path), &k());
         assert!(!v.to_string().contains("SENTINEL"), "{v}");
         let p = provider(&v, "envsecrets-login");
         assert_eq!(p["config"]["passphrase_command"], KEEP);
@@ -1250,7 +1486,7 @@ mod tests {
                     scope.spawn(move || set(path, provider, config).unwrap());
                 }
             });
-            let v = view(&path, &load(&path));
+            let v = view(&path, &load(&path), &k());
             for (name, _) in &configs {
                 assert_eq!(provider(&v, name)["configured"], true, "{name}");
             }
@@ -1304,7 +1540,7 @@ mod tests {
                 1,
                 "kept for a write"
             );
-            let v = view(&path, &l);
+            let v = view(&path, &l, &k());
             assert_eq!(v["plugins_unsafe"], PLUGINS_UNSAFE);
             assert_eq!(v["providers"].as_array().unwrap().len(), 5);
         }
@@ -1434,7 +1670,7 @@ mod tests {
     }
 
     fn plugin_view_of(path: &Path, ds: &Descriptors) -> Value {
-        provider(&view_with(path, &load(path), ds), "vault").clone()
+        provider(&view_with(path, &load(path), ds, &k()), "vault").clone()
     }
 
     #[test]
@@ -1461,7 +1697,7 @@ mod tests {
         config["scope"] = json!("env only");
         config["mode"] = json!("b");
         config["only"] = json!({"servers": ["work"]});
-        set_with(&path, "vault", &config, Some(&base), Some(&rev), &ds).unwrap();
+        set_with(&path, "vault", &config, Some(&base), Some(&rev), &ds, &k()).unwrap();
         let s = load(&path).settings.unwrap();
         let p = &s.plugins["vault"];
         assert_eq!(p.command, ["~/bin/vault", "--x"]);
@@ -1488,6 +1724,7 @@ mod tests {
             Some(&v["config"]),
             Some(&rev),
             &ds,
+            &k(),
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
@@ -1558,7 +1795,7 @@ mod tests {
             (good.clone(), None, "conflict"),
         ];
         for (config, revision, code) in &cases {
-            let e = set_with(&path, "vault", config, None, *revision, &ds).unwrap_err();
+            let e = set_with(&path, "vault", config, None, *revision, &ds, &k()).unwrap_err();
             assert_eq!(e.0, *code, "{config}: {}", e.1);
             assert!(!e.1.contains("SENTINEL"), "{}", e.1);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
@@ -1571,18 +1808,19 @@ mod tests {
             Some(&json!({"enabled": false})),
             Some(&rev),
             &ds,
+            &k(),
         )
         .unwrap_err();
         assert_eq!(e.0, "conflict");
         // A name that is neither a built-in nor registered; the old catch-all is gone, so
         // `files` is untouched by any plugin's set.
         for name in ["nope", "Bad Name", "git-config"] {
-            let e = set_with(&path, name, &good, None, Some(&rev), &ds).unwrap_err();
+            let e = set_with(&path, name, &good, None, Some(&rev), &ds, &k()).unwrap_err();
             assert_eq!(e.0, "bad_request", "{name}");
         }
         // Off, nothing else changed: no descriptor and no revision needed, the config kept.
         let off = json!({"enabled": false});
-        set_with(&path, "vault", &off, None, None, &Descriptors::new()).unwrap();
+        set_with(&path, "vault", &off, None, None, &Descriptors::new(), &k()).unwrap();
         let s = load(&path).settings.unwrap();
         assert!(!s.plugins["vault"].enabled);
         assert_eq!(
@@ -1593,18 +1831,41 @@ mod tests {
             s.files.is_some() && !s.files.as_ref().unwrap().enabled,
             "files untouched"
         );
+        // Anything else needs the descriptor of the registration: with none (pending or
+        // failed), turning it on or rescoping it is refused even under the revision the
+        // view gave then.
+        let none = Descriptors::new();
+        let bare = provider(&view_with(&path, &load(&path), &none, &k()), "vault").clone();
+        let bare_rev = bare["revision"].as_str().unwrap().to_string();
+        for change in [
+            json!({"enabled": true}),
+            json!({"enabled": false, "only": {"servers": ["work"]}}),
+        ] {
+            let e = set_with(
+                &path,
+                "vault",
+                &change,
+                Some(&bare["config"]),
+                Some(&bare_rev),
+                &none,
+                &k(),
+            )
+            .unwrap_err();
+            assert_eq!(e.0, "not_described", "{change}");
+        }
+        assert!(!load(&path).settings.unwrap().plugins["vault"].enabled);
         // The form's own view with enabled false is a turn-off too.
         private(&path, &format!("[files]\nenabled = false\n{PLUGIN}"));
         let mut c = plugin_view_of(&path, &ds)["config"].clone();
         c["enabled"] = json!(false);
-        set_with(&path, "vault", &c, None, None, &ds).unwrap();
+        set_with(&path, "vault", &c, None, None, &ds, &k()).unwrap();
         // A command edited by hand since the form was drawn: its revision is stale.
         private(&path, &PLUGIN.replace("~/bin/vault", "~/bin/other"));
-        let e = set_with(&path, "vault", &good, None, Some(&rev), &ds).unwrap_err();
+        let e = set_with(&path, "vault", &good, None, Some(&rev), &ds, &k()).unwrap_err();
         assert_eq!(e.0, "conflict");
         // While plugins are off, no plugin is set.
         chmod(&path, 0o620);
-        let e = set_with(&path, "vault", &off, None, None, &ds).unwrap_err();
+        let e = set_with(&path, "vault", &off, None, None, &ds, &k()).unwrap_err();
         assert_eq!(e.0, "plugins_unsafe");
     }
 
@@ -1613,7 +1874,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delivery.toml");
         std::fs::write(&path, "[github\nSENTINEL").unwrap();
-        let v = view(&path, &load(&path));
+        let v = view(&path, &load(&path), &k());
         assert!(v["error"].as_str().unwrap().contains("not valid TOML"));
         assert!(!v.to_string().contains("SENTINEL"));
         let (code, _) = set(&path, "github", &json!({"enabled": true})).unwrap_err();
@@ -1663,7 +1924,7 @@ mod tests {
                 });
                 set(&path, d.name, &config)
                     .unwrap_or_else(|e| panic!("{} {}: {e:?}", d.name, f.key));
-                let v = view(&path, &load(&path));
+                let v = view(&path, &load(&path), &k());
                 let p = provider(&v, d.name);
                 let shown = p["config"].as_object().unwrap();
                 if f.write_only {

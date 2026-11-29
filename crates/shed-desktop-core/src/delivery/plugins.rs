@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+use shed_provision::FingerprintKey;
 use shed_provision_providers::plugin::{
     describe_plugin, DescribeError, PluginLimiter, PluginLog, PluginRun,
 };
@@ -62,6 +63,26 @@ pub struct PluginHost {
     log: Arc<FileLog>,
     cache: Mutex<BTreeMap<String, Entry>>,
     runs: std::sync::atomic::AtomicU64,
+    /// Held by a settings write from its reading of a plugin's descriptor to its commit,
+    /// and by a Reload while it drops one, so neither interleaves with the other.
+    commit: Mutex<()>,
+    /// What every digest that leaves the runtime is keyed with (revisions, a Check's
+    /// run labels): the machine's fingerprint key.
+    key: FingerprintKey,
+}
+
+/// A key of this process's own, for when the fingerprint key cannot be read: random,
+/// from the standard library's randomly seeded hasher, and never kept.
+pub fn process_key() -> FingerprintKey {
+    use std::hash::{BuildHasher, Hasher};
+    let state = std::collections::hash_map::RandomState::new();
+    let mut bytes = [0u8; 32];
+    for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut h = state.build_hasher();
+        h.write_usize(i);
+        chunk.copy_from_slice(&h.finish().to_le_bytes());
+    }
+    FingerprintKey::from_bytes(bytes)
 }
 
 impl std::fmt::Debug for PluginHost {
@@ -74,15 +95,23 @@ impl std::fmt::Debug for PluginHost {
 
 impl PluginHost {
     /// A host running plugins through `reader` (whose cancel, at the app's shutdown,
-    /// kills them too) and keeping their logs in `log_dir`.
-    pub fn new(reader: DiskReader, log_dir: PathBuf) -> Arc<PluginHost> {
+    /// kills them too), keeping their logs in `log_dir`, and keying every revision it
+    /// shows with `key` (the fingerprint key).
+    pub fn new(reader: DiskReader, log_dir: PathBuf, key: FingerprintKey) -> Arc<PluginHost> {
         Arc::new(PluginHost {
             reader,
             limiter: Arc::new(PluginLimiter::default()),
             log: Arc::new(FileLog::new(log_dir)),
             cache: Mutex::new(BTreeMap::new()),
             runs: std::sync::atomic::AtomicU64::new(0),
+            commit: Mutex::new(()),
+            key,
         })
+    }
+
+    /// The key every revision and run label this host's runtime shows is keyed with.
+    pub fn revision_key(&self) -> &FingerprintKey {
+        &self.key
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -126,6 +155,8 @@ impl PluginHost {
         let Some(p) = loaded.plugins().and_then(|ps| ps.get(name)) else {
             return false;
         };
+        // Not while a settings write is judging a change by the descriptor it drops.
+        let _commit = self.commit();
         let mut cache = self.cache();
         cache.remove(name);
         self.start(&mut cache, name, p, p.registration_revision(name));
@@ -167,6 +198,25 @@ impl PluginHost {
                 e.state = state;
             }
         });
+    }
+
+    /// The settings-write lock ([`Self::reload`] takes it too): a write holds it from
+    /// reading a descriptor to its commit.
+    pub fn commit(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The descriptor held for the plugin `name` registered as `p` now, when its
+    /// `describe` answered for this registration.
+    pub fn descriptor(
+        &self,
+        name: &str,
+        p: &PluginSettings,
+    ) -> Option<shed_provision::plugin::PluginDescriptor> {
+        match self.described(name, p) {
+            Some(Described::Ok(d)) => Some(d),
+            _ => None,
+        }
     }
 
     /// What is known of the plugin `name` registered as `p`: `None` when no `describe`
@@ -255,18 +305,18 @@ impl PluginHost {
                     let mut v = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
                     v["plugin"] = json!({
                         "state": "ok",
-                        "revision": plugin_revision(name, p, Some(d)),
+                        "revision": plugin_revision(name, p, Some(d), &self.key),
                     });
                     v
                 }
                 Described::Pending => placeholder(json!({
                     "state": "pending",
-                    "revision": plugin_revision(name, p, None),
+                    "revision": plugin_revision(name, p, None, &self.key),
                 })),
                 Described::Failed(e) => placeholder(json!({
                     "state": "failed",
                     "error": e.as_str(),
-                    "revision": plugin_revision(name, p, None),
+                    "revision": plugin_revision(name, p, None, &self.key),
                 })),
             };
             providers.push(entry);

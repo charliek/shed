@@ -8,7 +8,9 @@
  *     scope and where it lands in words, its form as a draft, what the form requires
  *     before the provider can be turned on, and the `delivery.toml` table a draft
  *     writes. A stored passphrase command never leaves the backend: the view sees the
- *     marker [COMMAND_KEPT] and sends it back to keep the command.
+ *     marker [COMMAND_KEPT] and sends it back to keep the command. A credential plugin
+ *     (plan 042 §4.4) is a row under the five, drawn from its own descriptor; the app
+ *     never shows its command or its environment.
  *  3. Check: what a Check sends (a shed, or a server with a backend and a repo), what
  *     it says before it runs, and its result in words with the details behind them.
  *  4. Recent deliveries: the answers this machine gave (`delivery.recent`), in words.
@@ -25,6 +27,23 @@ const obj = (v: unknown): Record<string, unknown> | null =>
   v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
 const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/** `rec[key]` when `rec` has it as its OWN property, else undefined: a provider or a
+ *  field may be named `constructor` or `toString`, which a plain lookup would find on
+ *  every object. */
+export function own<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(rec, key) ? rec[key] : undefined;
+}
+const has = (rec: object, key: string): boolean => Object.prototype.hasOwnProperty.call(rec, key);
+
+/** White space as the app's Rust core trims it (`str::trim`: Unicode White_Space,
+ *  U+0085 included, U+FEFF not), so what the view sends and what the app reads are
+ *  the same text. */
+const RUST_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+const RUST_TRIM = new RegExp(`^[${RUST_SPACE}]+|[${RUST_SPACE}]+$`, "g");
+export function rustTrim(s: string): string {
+  return s.replace(RUST_TRIM, "");
+}
 
 /** Control and Unicode format characters out of text that came from elsewhere. */
 export function clean(s: string): string {
@@ -463,6 +482,21 @@ export interface FieldDesc {
   write_only: boolean;
   entry: FieldDesc[];
   scoped: boolean;
+  /** The built-in `files` entries' `mode`: offered as the modes a machine may write
+   *  ([MACHINE_MODES]), not as described. No other field, a plugin's named `mode`
+   *  included. */
+  machineModes: boolean;
+}
+
+/** What is known of a credential plugin's `describe` (`delivery.describe`'s `plugin`):
+ *  `ok` (its form is its own), `pending` (still running: asked again) or `failed` (its
+ *  class, from a closed list). */
+export interface PluginState {
+  /** `unknown`: listed by the settings, but not by the descriptors this view holds
+   *  (registered since they were read); Reload reads it. */
+  state: "ok" | "pending" | "failed" | "unknown";
+  error: string | null;
+  revision: string | null;
 }
 
 export interface ProviderDesc {
@@ -471,9 +505,11 @@ export interface ProviderDesc {
   summary: string;
   lands: string;
   fields: FieldDesc[];
+  /** A credential plugin's describe state; null for the five built-ins. */
+  plugin: PluginState | null;
 }
 
-function readField(v: unknown): FieldDesc | null {
+function readField(v: unknown, modes = false): FieldDesc | null {
   const o = obj(v);
   const key = o && str(o.key);
   if (!o || !key) return null;
@@ -488,12 +524,23 @@ function readField(v: unknown): FieldDesc | null {
     default: typeof o.default === "boolean" || typeof o.default === "string" ? o.default : undefined,
     choices: strs(o.choices),
     write_only: o.write_only === true,
-    entry: Array.isArray(o.entry) ? o.entry.map(readField).filter((f): f is FieldDesc => f !== null) : [],
+    entry: Array.isArray(o.entry)
+      ? o.entry.map((e) => readField(e, modes)).filter((f): f is FieldDesc => f !== null)
+      : [],
     scoped: o.scoped === true,
+    machineModes: modes && key === "mode",
   };
 }
 
-/** `delivery.describe`'s providers, in the order they are asked. */
+function readPlugin(v: unknown): PluginState | null {
+  const o = obj(v);
+  if (!o) return null;
+  const state = o.state === "ok" || o.state === "failed" ? o.state : "pending";
+  return { state, error: str(o.error), revision: str(o.revision) };
+}
+
+/** `delivery.describe`'s providers, in the order they are asked: the five built-ins,
+ *  then each registered plugin in name order. */
 export function readDescriptors(raw: unknown): ProviderDesc[] {
   const o = obj(raw);
   const list = o && Array.isArray(o.providers) ? o.providers : [];
@@ -502,15 +549,52 @@ export function readDescriptors(raw: unknown): ProviderDesc[] {
       const d = obj(p);
       const name = d && str(d.name);
       if (!d || !name) return null;
+      const plugin = readPlugin(d.plugin);
+      // The machine modes are the built-in files provider's entries' alone.
+      const modes = plugin === null && name === "files";
       return {
         name,
         title: str(d.title) ?? name,
         summary: str(d.summary) ?? "",
         lands: str(d.lands) ?? "",
-        fields: Array.isArray(d.fields) ? d.fields.map(readField).filter((f): f is FieldDesc => f !== null) : [],
+        fields: Array.isArray(d.fields)
+          ? d.fields.map((f) => readField(f, modes)).filter((f): f is FieldDesc => f !== null)
+          : [],
+        plugin,
       };
     })
     .filter((d): d is ProviderDesc => d !== null);
+}
+
+/** The fixed words while plugins are off (`delivery.describe`'s and
+ *  `delivery.settings`'s `plugins_unsafe`), or null. Never the file's text. */
+export const PLUGINS_UNSAFE =
+  "Plugins are off: delivery.toml (or its directory) can be changed by another user. Run: chmod 600 ~/.config/shed/delivery.toml";
+export function pluginsUnsafeText(raw: unknown): string | null {
+  const o = obj(raw);
+  return o && typeof o.plugins_unsafe === "string" && o.plugins_unsafe !== "" ? PLUGINS_UNSAFE : null;
+}
+
+/** Whether any plugin's `describe` is still running: the view asks again every
+ *  [DESCRIBE_POLL_MS] while one is. */
+export function anyPending(descs: readonly ProviderDesc[]): boolean {
+  return descs.some((d) => d.plugin?.state === "pending");
+}
+export const DESCRIBE_POLL_MS = 1000;
+
+/** What the plugins' descriptors are now, as one key: when it moves (a describe
+ *  answered, a reload, a hand edit of a registration) the settings are read again, so
+ *  each plugin's form is drawn from the descriptor it now has. */
+export function pluginsKey(descs: readonly ProviderDesc[]): string {
+  return JSON.stringify(descs.filter((d) => d.plugin).map((d) => [d.name, d.plugin?.state, d.plugin?.revision]));
+}
+
+/** The words for a plugin's describe, under its row: none when it described itself. */
+export function pluginStateText(p: PluginState | null): string | null {
+  if (!p || p.state === "ok") return null;
+  if (p.state === "pending") return "Reading what this plugin needs…";
+  if (p.state === "unknown") return "This plugin was registered since this view was read. Reload it to see its form.";
+  return `This plugin could not describe itself (${p.error ?? "unknown"}).`;
 }
 
 const onMachine = (f: FieldDesc) => f.place === "machine" || f.place === "both";
@@ -541,14 +625,26 @@ export function fieldControl(f: FieldDesc): "text" | "switch" | "list" | "comman
   if (f.kind === "list" && f.write_only) return "command";
   if (f.kind === "list" && f.entry.length) return "entries";
   if (f.kind === "list") return "list";
-  if (f.choices.length || f.key === "mode") return "choice";
+  if (f.choices.length || f.machineModes) return "choice";
   return "text";
 }
 
-/** A choice field's options on a machine. */
+/** A choice field's options on a machine: a top-level choice with no value yet (one
+ *  that is not required and has no default) starts on an empty "not set" option. */
 export function choiceOptions(f: FieldDesc): { value: string; label: string }[] {
-  if (f.key === "mode") return MACHINE_MODES.map((m) => ({ value: m, label: MODE_LABEL[m] }));
+  if (f.machineModes) return MACHINE_MODES.map((m) => ({ value: m, label: MODE_LABEL[m] }));
   return f.choices.map((c) => ({ value: c, label: c }));
+}
+
+/** The options a top-level choice's Select draws: its choices, after an empty one
+ *  while the draft holds none (so an unset value is shown as unset, never as the first
+ *  choice). */
+export function selectOptions(f: FieldDesc, value: string): { value: string; label: string }[] {
+  const opts = choiceOptions(f).filter((o) => o.value !== "");
+  // An optional choice can always be put back to unset; a required one shows "Choose
+  // one" only until it is chosen.
+  if (!f.required) return [{ value: "", label: "Not set" }, ...opts];
+  return value === "" || !opts.some((o) => o.value === value) ? [{ value: "", label: "Choose one" }, ...opts] : opts;
 }
 
 /* ---- 2. What: scope ------------------------------------------------------------ */
@@ -690,7 +786,10 @@ export function draftFromConfig(d: ProviderDesc, config: Record<string, unknown>
         break;
       }
       default:
-        draft.text[f.key] = typeof c[f.key] === "string" ? (c[f.key] as string) : "";
+        // A text or a choice: the stored value, else the field's default.
+        draft.text[f.key] = has(c, f.key) && typeof c[f.key] === "string"
+          ? (c[f.key] as string)
+          : typeof f.default === "string" ? f.default : "";
     }
   }
   return draft;
@@ -748,9 +847,18 @@ export function configFromDraft(
           });
         break;
       }
-      default: {
-        const v = draft.text[f.key] ?? "";
+      case "choice": {
+        // An empty choice is unset: left out (the plugin applies its default).
+        const v = own(draft.text, f.key) ?? "";
         if (v !== "") out[f.key] = v;
+        break;
+      }
+      default: {
+        // A plugin's text is kept as typed, empty included (an empty value is one the
+        // plugin can be given, where leaving it out would bring its default back); a
+        // built-in's empty text is no setting and is left out.
+        const v = own(draft.text, f.key) ?? "";
+        if (v !== "" || d.plugin) out[f.key] = v;
       }
     }
   }
@@ -779,7 +887,9 @@ export function missing(d: ProviderDesc, draft: ProviderDraft): string[] {
   const out: string[] = [];
   for (const f of machineFields(d)) {
     const ctl = fieldControl(f);
-    if (ctl === "text" && f.required && (draft.text[f.key] ?? "") === "") out.push(`${f.title} is required.`);
+    if ((ctl === "text" || ctl === "choice") && f.required && (draft.text[f.key] ?? "") === "") {
+      out.push(`${f.title} is required.`);
+    }
     if (ctl === "entries") {
       draft.entries.forEach((e, i) => {
         for (const ef of entryFields(f)) {
@@ -846,9 +956,9 @@ function withList(d: ProviderDraft, name: string, next: string[]): ProviderDraft
 /** The form's changes, each a pure step: an unknown name changes nothing. */
 export const edit = {
   text: (d: ProviderDraft, key: string, v: string): ProviderDraft =>
-    key in d.text ? { ...d, text: { ...d.text, [key]: v } } : d,
+    has(d.text, key) ? { ...d, text: { ...d.text, [key]: v } } : d,
   bool: (d: ProviderDraft, key: string, v: boolean): ProviderDraft =>
-    key in d.bools ? { ...d, bools: { ...d.bools, [key]: v } } : d,
+    has(d.bools, key) ? { ...d, bools: { ...d.bools, [key]: v } } : d,
   entry: (d: ProviderDraft, name: string, i: number, v: string): ProviderDraft => {
     const list = listOf(d, name);
     if (!list || i < 0 || i >= list.length) return d;
@@ -867,7 +977,7 @@ export const edit = {
   /** One field of an entry (`from`, `to`, `base`, `mode`). */
   entryValue: (d: ProviderDraft, i: number, key: string, v: string): ProviderDraft => {
     const e = d.entries[i];
-    if (!e || !(key in e.values)) return d;
+    if (!e || !has(e.values, key)) return d;
     return { ...d, entries: d.entries.map((x, j) => (j === i ? { ...x, values: { ...x.values, [key]: v } } : x)) };
   },
   /** "Every server…" (true) or "Only these" (false). */
@@ -906,9 +1016,19 @@ export interface ProviderSetting {
   enabled: boolean;
   only: unknown;
   config: Record<string, unknown> | null;
+  /** A credential plugin's row (`plugin: true`): the revision its form is saved
+   *  against, the label a Check lists it under (`plugin:<name>:<registration
+   *  revision>`), and where its log is on this machine. */
+  plugin?: boolean;
+  revision?: string;
+  /** The command a Check runs for it (`gh`, `passphrase_command`, a plugin's
+   *  `plugin:<name>:<registration>`) and that command's keyed digest. */
+  run?: string;
+  run_revision?: string;
+  log?: string;
 }
 
-export type WhatAction = "setup" | "edit" | "turn_on" | "turn_off" | "remove";
+export type WhatAction = "setup" | "edit" | "turn_on" | "turn_off" | "remove" | "reload";
 
 export const ACTION_LABEL: Record<WhatAction, string> = {
   setup: "Set up",
@@ -916,6 +1036,7 @@ export const ACTION_LABEL: Record<WhatAction, string> = {
   turn_on: "Turn on",
   turn_off: "Turn off",
   remove: "Remove",
+  reload: "Reload",
 };
 
 /** One provider row, as the view draws it. */
@@ -929,6 +1050,11 @@ export type WhatView = {
   scope: string | null;
   missing: string[];
   actions: WhatAction[];
+  /** A credential plugin's row: its "plugin" tag, its describe in words (none once it
+   *  described itself) and its log's path on this machine. */
+  plugin: boolean;
+  pluginNote: string | null;
+  log: string | null;
 };
 
 /** Where a provider's items land, in words: the files' own targets, else the
@@ -949,6 +1075,7 @@ export function landsText(d: ProviderDesc, config: Record<string, unknown> | nul
  *  actions. A provider that is off and complete can be turned on as it is; one that
  *  is incomplete is set up through its form, which turns it on when it saves. */
 export function whatView(d: ProviderDesc, p: ProviderSetting | null): WhatView {
+  if (d.plugin) return pluginView(d, p);
   const configured = !!p?.configured;
   const config = configured ? (p?.config ?? {}) : null;
   const need = missing(d, draftFromConfig(d, config));
@@ -968,6 +1095,42 @@ export function whatView(d: ProviderDesc, p: ProviderSetting | null): WhatView {
     scope: configured ? scopeWords(p?.only) : null,
     missing: configured ? need : [],
     actions,
+    plugin: false,
+    pluginNote: null,
+    log: null,
+  };
+}
+
+/** A credential plugin's row: titled and described by its descriptor (by its name
+ *  while its `describe` is pending or failed), on or off, its scope, and its actions:
+ *  Set up (off) or Edit (on), Turn off (on), and Reload. Never Remove: a plugin is
+ *  registered and removed by editing `delivery.toml`. With no descriptor there is no
+ *  form to draw: only Turn off and Reload. */
+function pluginView(d: ProviderDesc, p: ProviderSetting | null): WhatView {
+  // A form is drawn only from the descriptor its settings row was drawn from.
+  const described = formable(d, p);
+  const config = p?.config ?? {};
+  const need = described ? missing(d, draftFromConfig(d, config)) : [];
+  const state = p?.enabled ? "on" : "off";
+  const actions: WhatAction[] = [];
+  if (described) actions.push(state === "on" ? "edit" : "setup");
+  if (state === "on") actions.push("turn_off");
+  actions.push("reload");
+  return {
+    name: d.name,
+    title: d.title,
+    summary: d.summary,
+    state,
+    stateText: state === "on" ? "On" : need.length ? "Off · not complete" : "Off",
+    lands: d.lands,
+    scope: p ? scopeWords(p.only) : null,
+    missing: p && state === "on" ? need : [],
+    actions,
+    plugin: true,
+    pluginNote: d.plugin?.state === "ok" && !described
+      ? "This plugin's registration changed since this view read it. Reload it to see its form."
+      : pluginStateText(d.plugin),
+    log: p && typeof p.log === "string" && p.log !== "" ? p.log : null,
   };
 }
 
@@ -985,6 +1148,13 @@ export function saveLabel(mode: "setup" | "edit", current: ProviderSetting | nul
 /** What Turn on and Turn off write: the provider's table as it is, `enabled` set. */
 export function switched(p: ProviderSetting, enabled: boolean): Record<string, unknown> {
   return { ...(p.config ?? {}), enabled };
+}
+
+/** The `delivery.set` a save or a switch sends beside the config: a plugin's
+ *  `revision`, as its row gave it (a registration or form changed since is refused
+ *  `conflict`); nothing for a built-in. */
+export function setRevision(p: ProviderSetting | null): string | undefined {
+  return p?.plugin && typeof p.revision === "string" ? p.revision : undefined;
 }
 
 /* ---- 3. Check ---------------------------------------------------------------- */
@@ -1016,36 +1186,218 @@ export function checkRequest(f: CheckForm):
   }
   if (!f.server) return { error: "Pick a server." };
   if (!(BACKENDS as readonly string[]).includes(f.backend)) return { error: "Pick a backend." };
-  const repo = f.repo.trim();
-  if (repo && !/^[^/\s]+\/[^/\s]+$/.test(repo)) return { error: "A repo is owner/name." };
+  // Trimmed and parsed as the app trims and parses it ([repoOwnerName]), so what is
+  // refused here is what the app would refuse, and what is sent is what it reads.
+  const repo = rustTrim(f.repo);
+  if (repo && repoOwnerName(repo) === null) return { error: "A repo is owner/name." };
   return { server: f.server, backend: f.backend, repo: repo || null };
 }
 
-/** The commands a Check runs on this machine, from the providers that are on: `gh`
- *  (GitHub) and `passphrase_command` (envsecrets, when one is set). `delivery.preview`
- *  computes the same list from the settings it reads, and refuses to run when it
- *  differs from the one the view showed (`settings_changed`). */
-export function checkRuns(providers: readonly ProviderSetting[]): string[] {
-  const on = (n: string) => providers.find((p) => p.name === n && p.configured && p.enabled);
-  const runs: string[] = [];
-  if (on("github")) runs.push("gh");
-  const env = on("envsecrets-login");
-  if (env && env.config?.passphrase_command === COMMAND_KEPT) runs.push("passphrase_command");
-  return runs;
+/** What a Check is of, for the plugins' `only` rules: the server, the shed's backend
+ *  and its repository's `owner/name` (null: none). Null when the Check names no server
+ *  (no shed picked, or no server): then no plugin runs. */
+export interface CheckAt {
+  server: string;
+  backend: string;
+  repo: string | null;
 }
+
+/** The `owner/name` a repository URL (or an `owner/name`) parses to, as the app parses
+ *  it (`shed_desktop_core::delivery::preview::repo_owner_name`, after any userinfo is
+ *  stripped): its last two path segments, the second without `.git`; null when it has
+ *  not exactly two. */
+export function repoOwnerName(url: string): string | null {
+  let rest: string;
+  const scheme = url.indexOf("://");
+  if (scheme >= 0) {
+    let after = url.slice(scheme + 3);
+    const slash = after.indexOf("/");
+    if (slash < 0) return null;
+    // `user[:password]@` comes off the authority first, as the app strips it.
+    const authority = after.slice(0, slash);
+    const at = authority.lastIndexOf("@");
+    after = (at >= 0 ? authority.slice(at + 1) : authority) + after.slice(slash);
+    rest = after.slice(after.indexOf("/") + 1);
+  } else {
+    const colon = url.indexOf(":");
+    rest = colon >= 0 ? url.slice(colon + 1) : url;
+  }
+  rest = rest.replace(/^\/+|\/+$/g, "");
+  if (rest.endsWith(".git")) rest = rest.slice(0, -4);
+  const parts = rest.split("/");
+  if (parts.length !== 2 || parts.some((p) => p === "") || /[?#@]/.test(rest)) return null;
+  return rest;
+}
+
+/** What a Check of `f` is of, for the plugins' `only` rules (`sheds`: the dashboard's,
+ *  for a picked shed's backend and repository), or null when it names no server. */
+export function checkAt(
+  f: CheckForm,
+  sheds: readonly { name: string; host: string; backend?: string | null; repo?: string | null }[],
+): CheckAt | null {
+  const req = checkRequest(f);
+  if ("error" in req) return null;
+  if (req.shed !== undefined) {
+    const s = sheds.find((x) => x.host === req.server && x.name === req.shed);
+    return { server: req.server, backend: s?.backend ?? "", repo: s?.repo ? repoOwnerName(s.repo) : null };
+  }
+  return { server: req.server, backend: req.backend, repo: req.repo ? repoOwnerName(req.repo) : null };
+}
+
+/** `*`-only globbing within one part of a repository pattern. */
+function glob(p: string, s: string): boolean {
+  let pi = 0;
+  let si = 0;
+  let star: [number, number] | null = null;
+  while (si < s.length) {
+    if (pi < p.length && p[pi] === "*") {
+      star = [pi, si];
+      pi += 1;
+    } else if (pi < p.length && p[pi] === s[si]) {
+      pi += 1;
+      si += 1;
+    } else if (star) {
+      pi = star[0] + 1;
+      si = star[1] + 1;
+      star = [star[0], star[1] + 1];
+    } else {
+      return false;
+    }
+  }
+  return p.slice(pi).split("").every((c) => c === "*");
+}
+
+/** Whether `name` (`owner/name`) matches the pattern `p`, part by part. */
+export function repoPatternMatches(p: string, name: string): boolean {
+  const pi = p.indexOf("/");
+  const ni = name.indexOf("/");
+  if (pi < 0 || ni < 0) return false;
+  return glob(p.slice(0, pi), name.slice(0, ni)) && glob(p.slice(pi + 1), name.slice(ni + 1));
+}
+
+/** Whether an `only` table lets a Check of `at` through, as the app's builder judges
+ *  it (`shed_provision::Only::matches`): every list given must pass; a repos list
+ *  refuses a shed with no repository. */
+export function onlyMatches(only: unknown, at: CheckAt): boolean {
+  const o = obj(only);
+  if (!o) return true;
+  if (Array.isArray(o.servers) && !strs(o.servers).includes(at.server)) return false;
+  if (Array.isArray(o.backends) && !strs(o.backends).includes(at.backend)) return false;
+  if (Array.isArray(o.repos)) {
+    if (!at.repo) return false;
+    const name = at.repo;
+    if (!strs(o.repos).some((p) => repoPatternMatches(p, name))) return false;
+  }
+  return true;
+}
+
+/** The providers whose commands a Check of `at` runs, in the app's order: GitHub's
+ *  `gh` and envsecrets' passphrase command when on (and, for a Check of `at`, let
+ *  through by their scope), then each plugin that is on and let through by its scope,
+ *  in name order (none when the Check names no server). Each carries the `run` label
+ *  and keyed `run_revision` `delivery.settings` gave it. */
+function commandsRun(providers: readonly ProviderSetting[], at: CheckAt | null): ProviderSetting[] {
+  const scoped = (p: ProviderSetting) => !at || onlyMatches(p.only, at);
+  const on = (n: string) => providers.find((p) => p.name === n && !p.plugin && p.configured && p.enabled);
+  const out: ProviderSetting[] = [];
+  const gh = on("github");
+  if (gh && scoped(gh)) out.push({ ...gh, run: "gh" });
+  const env = on("envsecrets-login");
+  if (env && env.config?.passphrase_command === COMMAND_KEPT && scoped(env)) out.push({ ...env, run: "passphrase_command" });
+  if (at) {
+    out.push(...providers
+      .filter((p) => p.plugin && p.enabled && typeof p.run === "string" && onlyMatches(p.only, at))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
+  }
+  return out;
+}
+
+/** The commands a Check runs on this machine, by label: `gh` (GitHub) and
+ *  `passphrase_command` (envsecrets, when one is set), each when on and, for a Check of
+ *  `at`, let through by its scope; then, for a Check of `at`, each plugin it runs
+ *  (`plugin:<name>:<registration>`, in name order: on, and let through by its scope).
+ *  `delivery.preview` computes the same list from the settings it reads, and refuses
+ *  to run when it differs from the one the view showed (`settings_changed`), as it does
+ *  when a command's revision differs ([checkRunRevisions]): so a command edited by
+ *  hand between the note and the run refuses the Check. */
+export function checkRuns(providers: readonly ProviderSetting[], at: CheckAt | null = null): string[] {
+  return commandsRun(providers, at).map((p) => p.run as string);
+}
+
+/** The keyed digests of the commands [checkRuns] lists, in its order (`run_revision`
+ *  of each row; empty when a row carries none). */
+export function checkRunRevisions(providers: readonly ProviderSetting[], at: CheckAt | null = null): string[] {
+  return commandsRun(providers, at).map((p) => (typeof p.run_revision === "string" ? p.run_revision : ""));
+}
+
+/** The plugins that are on and that a Check names no server for, so none runs: each is
+ *  listed as not run with [PICK_A_SERVER]. */
+export function checkNotRun(providers: readonly ProviderSetting[], at: CheckAt | null): string[] {
+  if (at) return [];
+  return providers.filter((p) => p.plugin && p.enabled).map((p) => p.name).sort();
+}
+export const PICK_A_SERVER = "Pick a server to check a plugin.";
 
 const RUN_WORDS: Record<string, string> = { gh: "gh", passphrase_command: "your passphrase command" };
 
-/** What Check says before it runs: the commands it runs on this machine. */
-export function checkNote(runs: readonly string[]): string {
-  return runs.length
-    ? `Check runs ${joinWords(runs.map((r) => RUN_WORDS[r] ?? r))} on this machine, as a delivery would, and reads the files the providers name. It sends nothing and shows no value.`
-    : "Check reads the files the providers name on this machine, as a delivery would. It runs no command, sends nothing and shows no value.";
+/** One command of a Check in words: a plugin's label as "the plugin <name>". */
+function runWords(r: string): string {
+  const m = /^plugin:([^:]+):/.exec(r);
+  return m ? `the plugin ${m[1]}` : (RUN_WORDS[r] ?? r);
 }
 
-/** Whether two lists of commands a Check runs are the same. */
+/** What Check says before it runs: the commands it runs on this machine, and each
+ *  plugin it cannot run without a server. */
+export function checkNote(runs: readonly string[], notRun: readonly string[] = []): string {
+  const base = runs.length
+    ? `Check runs ${joinWords(runs.map(runWords))} on this machine, as a delivery would, and reads the files the providers name. It sends nothing and shows no value.`
+    : "Check reads the files the providers name on this machine, as a delivery would. It runs no command, sends nothing and shows no value.";
+  return notRun.length
+    ? `${base} Not run: ${joinWords(notRun.map((n) => `the plugin ${n}`))}. ${PICK_A_SERVER}`
+    : base;
+}
+
+/** Whether two lists of commands a Check runs (labels, or their revisions) are the
+ *  same. */
 export function sameRuns(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/** Whether a form may be drawn for `d` over the settings row `p`: a built-in always;
+ *  a plugin only when it described itself and its descriptor is the one the row was
+ *  drawn from (the same revision), so a form never pairs one registration's fields with
+ *  another's revision. */
+export function formable(d: ProviderDesc, p: ProviderSetting | null): boolean {
+  if (!d.plugin) return true;
+  return d.plugin.state === "ok" && !!p && typeof p.revision === "string" && d.plugin.revision === p.revision;
+}
+
+/** The descriptors the view draws rows for: the built-ins, then each plugin the current
+ *  settings list (none while plugins are off, so a stale descriptor never offers Set
+ *  up), in their order. A plugin the descriptors this view holds do not have is drawn
+ *  as `unknown` (no form; Reload reads it): reconciling a read never starts a
+ *  `describe` on its own. */
+export function shownDescriptors(
+  descs: readonly ProviderDesc[],
+  providers: readonly ProviderSetting[],
+): ProviderDesc[] {
+  const out: ProviderDesc[] = descs.filter((d) => !d.plugin);
+  for (const p of providers.filter((x) => x.plugin)) {
+    out.push(descs.find((d) => d.plugin && d.name === p.name) ?? {
+      name: p.name, title: p.name, summary: "", lands: "", fields: [],
+      plugin: { state: "unknown", error: null, revision: null },
+    });
+  }
+  return out;
+}
+
+/** Whether an open form for `name` is still drawn from what the settings show now:
+ *  the same config (`base`, as JSON) and, for a plugin, the same revision. */
+export function formStillCurrent(
+  form: { base: string; revision: string | undefined },
+  current: ProviderSetting | null,
+): boolean {
+  return JSON.stringify(current?.config ?? null) === form.base && setRevision(current) === form.revision;
 }
 
 /** The fixed words for a Check that could not run, by its code (`delivery.preview`'s
@@ -1088,10 +1440,21 @@ export type CheckResult = {
   problems: string[];
   /** Providers whose scope left them out. */
   leftOut: string[];
+  /** Plugins not run (a Check with no server): each in words. */
+  notRun: string[];
+  /** Where to read why a plugin failed: each failed plugin's log on this machine, in
+   *  words (never what it printed). */
+  logs: string[];
 };
 
-/** A `delivery.preview` answer in words, with the details behind each item. */
-export function checkResult(raw: unknown, descs: readonly ProviderDesc[]): CheckResult {
+/** A `delivery.preview` answer in words, with the details behind each item. `providers`
+ *  (`delivery.settings`'s) gives each plugin's log path: a plugin that failed
+ *  (`command_failed`, `timed_out`) points at it. */
+export function checkResult(
+  raw: unknown,
+  descs: readonly ProviderDesc[],
+  providers: readonly ProviderSetting[] = [],
+): CheckResult {
   const o = obj(raw) ?? {};
   const pv = obj(o.preview) ?? {};
   const req = obj(o.request);
@@ -1126,7 +1489,16 @@ export function checkResult(raw: unknown, descs: readonly ProviderDesc[]): Check
   const leftOut = (Array.isArray(pv.providers) ? pv.providers : []).map(obj)
     .filter((p): p is Record<string, unknown> => p !== null && p.ran === false)
     .map((p) => title(str(p.provider) ?? ""));
-  return { about, items, problems, leftOut };
+  const notRun = (Array.isArray(o.not_run) ? o.not_run : []).map(obj)
+    .filter((p): p is Record<string, unknown> => p !== null && str(p.provider) !== null)
+    .map((p) => `The plugin ${str(p.provider)} was not run. ${PICK_A_SERVER}`);
+  const failed = new Set((Array.isArray(pv.problems) ? pv.problems : []).map(obj)
+    .filter((p): p is Record<string, unknown> => p !== null && (p.code === "command_failed" || p.code === "timed_out"))
+    .map((p) => str(p.provider) ?? ""));
+  const logs = providers
+    .filter((p) => p.plugin && failed.has(p.name) && typeof p.log === "string" && p.log !== "")
+    .map((p) => `The plugin ${p.name}'s log on this machine: ${p.log}`);
+  return { about, items, problems, leftOut, notRun, logs };
 }
 
 /* ---- 4. Recent deliveries ----------------------------------------------------- */

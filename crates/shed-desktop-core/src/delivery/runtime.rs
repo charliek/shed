@@ -332,12 +332,21 @@ impl DeliveryRuntime {
         service_check: Option<SourceCheck>,
     ) -> Arc<Self> {
         let key = super::key::load_or_create(&opts.key_path);
+        // The digests the view and a Check carry are keyed with the fingerprint key;
+        // without one (the answers fail too), with a key of this run's own.
+        let revisions = key
+            .clone()
+            .unwrap_or_else(|_| super::plugins::process_key());
         let answerer = Arc::new(SourceAnswerer {
             settings_path: opts.settings_path.clone(),
             reader: opts.reader.clone(),
             key,
             recent: Mutex::new(VecDeque::new()),
-            plugins: PluginHost::new(opts.reader.clone(), plugin_log_dir(&opts.key_path)),
+            plugins: PluginHost::new(
+                opts.reader.clone(),
+                plugin_log_dir(&opts.key_path),
+                revisions,
+            ),
         });
         let (stop, stop_rx) = watch::channel(false);
         let tasks = machine.as_ref().ok().map(|m| {
@@ -604,11 +613,25 @@ impl DeliveryRuntime {
     /// `delivery.settings`: the five providers and each registered plugin (its form
     /// drawn from the descriptor held now). Starts the `describe`s the cache lacks.
     pub fn settings(&self) -> Value {
+        self.settings_view(true)
+    }
+
+    /// [`Self::settings`], starting the `describe`s the cache lacks only with
+    /// `refresh`: a Check's guard reads the settings with none, so a command edited by
+    /// hand is never started (not even its `describe`) by the read that refuses it.
+    pub fn settings_view(&self, refresh: bool) -> Value {
         let path = &self.opts.settings_path;
         let loaded = settings_file::load(path);
         let host = &self.answerer.plugins;
-        host.refresh(&loaded);
-        settings_file::view_with(path, &loaded, &host.loaded_descriptors(&loaded))
+        if refresh {
+            host.refresh(&loaded);
+        }
+        settings_file::view_with(
+            path,
+            &loaded,
+            &host.loaded_descriptors(&loaded),
+            host.revision_key(),
+        )
     }
 
     /// `delivery.describe`, a runtime call that never waits for a plugin: the five
@@ -669,11 +692,21 @@ impl DeliveryRuntime {
         revision: Option<&str>,
     ) -> Result<Value, (String, String)> {
         let path = &self.opts.settings_path;
-        let descriptors = self
-            .answerer
-            .plugins
-            .loaded_descriptors(&settings_file::load(path));
-        settings_file::set_with(path, provider, config, base, revision, &descriptors)?;
+        let host = &self.answerer.plugins;
+        // Held through the write, so a Reload cannot drop the descriptor this change is
+        // judged by between the judgement and the commit; the descriptor is the one
+        // held for the registration as the write reads it, inside its lock.
+        let commit = host.commit();
+        settings_file::set_resolved(
+            path,
+            provider,
+            config,
+            base,
+            revision,
+            &|name, p| host.descriptor(name, p),
+            host.revision_key(),
+        )?;
+        drop(commit);
         Ok(self.settings())
     }
 
@@ -685,15 +718,27 @@ impl DeliveryRuntime {
     /// content.
     ///
     /// The answer carries `runs`, the commands the preview ran ([`settings_file::commands_run`]
-    /// of the settings it read). With `expect_runs` (what a person was told would run) a
-    /// preview whose settings would run anything else runs nothing and is refused
-    /// `settings_changed`.
+    /// of the settings it read), and `run_revisions`, each one's keyed digest. With
+    /// `expect_runs` (what a person was told would run) and `expect_revisions` (the
+    /// digests of those commands as the view read them) a preview whose settings would
+    /// run anything else, or another command under the same label, runs nothing and is
+    /// refused `settings_changed`.
     pub async fn preview(
         &self,
         server: &str,
         of: PreviewOf,
         expect_runs: Option<Vec<String>>,
+        expect_revisions: Option<Vec<String>>,
     ) -> Result<Value, (String, String)> {
+        // A guarded preview is held to both: labels alone would let another command run
+        // under an unchanged label.
+        if expect_runs.is_some() != expect_revisions.is_some() {
+            return Err((
+                "bad_request".to_string(),
+                "a guarded check sends both runs and run_revisions, an unguarded one neither"
+                    .to_string(),
+            ));
+        }
         let answerer = self.answerer.clone();
         let server = server.to_string();
         tokio::task::spawn_blocking(move || {
@@ -729,11 +774,16 @@ impl DeliveryRuntime {
                     false,
                 )),
             };
-            let runs = settings_file::commands_run(
+            let commands = settings_file::commands_run(
                 &settings,
                 target.as_ref().map(|(r, _)| (server.as_str(), r)),
+                answerer.plugins.revision_key(),
             );
-            if expect_runs.is_some_and(|want| want != runs) {
+            let runs: Vec<String> = commands.iter().map(|c| c.label.clone()).collect();
+            let run_revisions: Vec<String> = commands.iter().map(|c| c.revision.clone()).collect();
+            if expect_runs.is_some_and(|want| want != runs)
+                || expect_revisions.is_some_and(|want| want != run_revisions)
+            {
                 return Err((
                     "settings_changed".to_string(),
                     "the settings changed since the commands a check runs were shown".to_string(),
@@ -748,7 +798,8 @@ impl DeliveryRuntime {
                     .map(|(name, _)| json!({"provider": name, "why": PICK_A_SERVER}))
                     .collect();
                 return Ok(json!({
-                    "server": server, "shed": null, "runs": runs, "preview": p,
+                    "server": server, "shed": null, "runs": runs,
+                    "run_revisions": run_revisions, "preview": p,
                     "not_run": not_run, "plugins_unsafe": unsafe_words,
                 }));
             };
@@ -783,6 +834,7 @@ impl DeliveryRuntime {
                     "project_dir": request.shed.project_dir,
                 },
                 "runs": runs,
+                "run_revisions": run_revisions,
                 "preview": built.preview,
                 "plugins_unsafe": unsafe_words,
             }))
@@ -877,7 +929,11 @@ mod tests {
             reader: DiskReader::new(home, None),
             key: Ok(FingerprintKey::from_bytes([1; 32])),
             recent: Mutex::new(VecDeque::new()),
-            plugins: PluginHost::new(DiskReader::new(home, None), home.join("plugin-logs")),
+            plugins: PluginHost::new(
+                DiskReader::new(home, None),
+                home.join("plugin-logs"),
+                FingerprintKey::from_bytes([3; 32]),
+            ),
         }
     }
 
@@ -1007,7 +1063,11 @@ mod tests {
             reader: DiskReader::new(dir.path(), None),
             key: Ok(shed_provision::FingerprintKey::from_bytes([1; 32])),
             recent: Mutex::new(VecDeque::new()),
-            plugins: PluginHost::new(DiskReader::new(dir.path(), None), dir.path().join("logs")),
+            plugins: PluginHost::new(
+                DiskReader::new(dir.path(), None),
+                dir.path().join("logs"),
+                FingerprintKey::from_bytes([3; 32]),
+            ),
         };
         let mut r = request(None);
         r.deadline = shed_provision::format_time(shed_source::time::now_unix());
@@ -1138,7 +1198,7 @@ mod tests {
                 .collect()
         };
         let both = rt
-            .preview("mini", target("vz", Some("example/widgets")), None)
+            .preview("mini", target("vz", Some("example/widgets")), None, None)
             .await
             .unwrap();
         assert_eq!(names(&both), ["files..npmrc", "files..env"]);
@@ -1154,30 +1214,54 @@ mod tests {
         assert!(!both.to_string().contains("SENTINEL"), "{both}");
         // Another backend, another repository, no repository, another server.
         let home = rt
-            .preview("mini", target("remote", Some("example/widgets")), None)
+            .preview(
+                "mini",
+                target("remote", Some("example/widgets")),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(names(&home), ["files..env"]);
-        let none = rt.preview("mini", target("vz", None), None).await.unwrap();
+        let none = rt
+            .preview("mini", target("vz", None), None, None)
+            .await
+            .unwrap();
         assert_eq!(names(&none), ["files..npmrc"]);
         let other = rt
-            .preview("other", target("vz", Some("example/widgets")), None)
+            .preview("other", target("vz", Some("example/widgets")), None, None)
             .await
             .unwrap();
         assert!(names(&other).is_empty(), "{other}");
         // What it ran is in the answer; held to another list it runs nothing.
         assert_eq!(both["runs"], json!([]));
         let e = rt
-            .preview("mini", target("vz", None), Some(vec!["gh".into()]))
+            .preview(
+                "mini",
+                target("vz", None),
+                Some(vec!["gh".into()]),
+                Some(vec!["x".into()]),
+            )
             .await
             .unwrap_err();
         assert_eq!(e.0, "settings_changed");
-        rt.preview("mini", target("vz", None), Some(vec![]))
+        rt.preview("mini", target("vz", None), Some(vec![]), Some(vec![]))
             .await
             .unwrap();
+        // A guard is labels and revisions together, or neither.
+        for (runs, revisions) in [(Some(vec![]), None), (None, Some(vec![]))] {
+            let e = rt
+                .preview("mini", target("vz", None), runs, revisions)
+                .await
+                .unwrap_err();
+            assert_eq!(e.0, "bad_request");
+        }
         // A target the request cannot be drawn for is refused, not guessed.
         for (b, r) in [("docker", None), ("vz", Some("widgets"))] {
-            let e = rt.preview("mini", target(b, r), None).await.unwrap_err();
+            let e = rt
+                .preview("mini", target(b, r), None, None)
+                .await
+                .unwrap_err();
             assert_eq!(e.0, "bad_request", "{b} {r:?}");
         }
         rt.drain();

@@ -89,6 +89,9 @@ jobs:
               # the provision contract, which shed-provision's contract reader
               # test reads (plan 039 A5); the Go side runs on the `go` filter.
               - 'tests/provision-contract/**'
+              # the example credential plugins, which shed-provision's
+              # hello_plugin test runs (plan 042).
+              - 'examples/credential-plugins/**'
               # the craze pins (plan 025): a merged craze CI-test SHA and the
               # craze release the images bake, read by the craze-binaries
               # composite action and make check-craze-pin.
@@ -107,11 +110,14 @@ jobs:
               - 'desktop/scripts/bundle-tauri-mac.sh'
               - 'desktop/Makefile'
               - 'craze-pin.env'
+              # the example plugin the plugins harness module registers (plan 042)
+              - 'examples/credential-plugins/**'
             packaging:
               - 'desktop/packaging/**'
               - 'desktop/linux/**'
             harness:
               - 'desktop/tools/**'
+              - 'examples/credential-plugins/**'
               # the shedtest harness env
               - 'desktop/pyproject.toml'
               - 'desktop/uv.lock'

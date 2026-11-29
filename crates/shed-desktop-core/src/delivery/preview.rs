@@ -149,6 +149,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The Credentials view (`ui/src/lib/credentials.ts`, `repoOwnerName` and
+    /// `rustTrim`) parses a Check's repository by the same rules: the same cases are in
+    /// `ui/test/credentials.test.mjs` ("the same owner/name cases as the app").
+    #[test]
+    fn a_target_repository_parses_as_the_view_parses_it() {
+        let name = |r: &str| {
+            request_for_target("vz", Some(r), Reason::Create, "2999-01-01T00:00:00Z")
+                .ok()
+                .map(|q| q.repo_name().unwrap_or("").to_string())
+        };
+        for (input, want) in [
+            ("example/widgets", Some("example/widgets")),
+            ("\u{85}example/widgets.git\u{85}", Some("example/widgets")),
+            ("\u{feff}a/b", Some("\u{feff}a/b")),
+            ("https://ada:pw@git.example.test/a/b.git", Some("a/b")),
+            ("owner/.git", None),
+            ("owner/repo?x", None),
+            ("a/b/c", None),
+            ("widgets", None),
+        ] {
+            assert_eq!(name(input).as_deref(), want, "{input:?}");
+        }
+    }
+
     #[test]
     fn a_target_request_is_a_new_shed_with_its_repository() {
         let r = request_for_target(

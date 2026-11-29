@@ -64,8 +64,12 @@ fn write_settings(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
+fn test_key() -> shed_provision::FingerprintKey {
+    shed_provision::FingerprintKey::from_bytes([5; 32])
+}
+
 fn host(dir: &Path) -> Arc<PluginHost> {
-    PluginHost::new(DiskReader::new(dir, None), dir.join("logs"))
+    PluginHost::new(DiskReader::new(dir, None), dir.join("logs"), test_key())
 }
 
 #[test]
@@ -339,6 +343,7 @@ async fn a_plugins_secrets_stay_on_this_machine() {
                 repo: Some("example/widgets".into()),
             },
             None,
+            None,
         )
         .await
         .unwrap();
@@ -379,8 +384,9 @@ async fn a_check_names_its_plugins_and_refuses_a_changed_command() {
         backend: "vz".into(),
         repo: None,
     };
-    let first = rt.preview("work", target(), None).await.unwrap();
+    let first = rt.preview("work", target(), None, None).await.unwrap();
     let runs: Vec<String> = serde_json::from_value(first["runs"].clone()).unwrap();
+    let revisions: Vec<String> = serde_json::from_value(first["run_revisions"].clone()).unwrap();
     assert_eq!(runs.len(), 1);
     assert!(runs[0].starts_with("plugin:vault:"), "{runs:?}");
     let names: Vec<&str> = first["preview"]["items"]
@@ -390,17 +396,25 @@ async fn a_check_names_its_plugins_and_refuses_a_changed_command() {
         .map(|i| i["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["vault.token", "vault.npmrc"]);
-    rt.preview("work", target(), Some(runs.clone()))
-        .await
-        .unwrap();
+    rt.preview(
+        "work",
+        target(),
+        Some(runs.clone()),
+        Some(revisions.clone()),
+    )
+    .await
+    .unwrap();
     let other = program(dir.path(), "vault-new", DESCRIBE, PROVIDE, None);
     write_settings(&path, &settings_text(&other, true));
     let _ = std::fs::remove_file(dir.path().join("stdin.provide"));
-    let e = rt.preview("work", target(), Some(runs)).await.unwrap_err();
+    let e = rt
+        .preview("work", target(), Some(runs), Some(revisions))
+        .await
+        .unwrap_err();
     assert_eq!(e.0, "settings_changed");
     assert!(!dir.path().join("stdin.provide").exists(), "it ran");
     let all = rt
-        .preview("work", PreviewOf::Everything, None)
+        .preview("work", PreviewOf::Everything, None, None)
         .await
         .unwrap();
     assert_eq!(all["runs"], json!([]));
@@ -450,5 +464,59 @@ async fn unsafe_settings_run_no_plugin_and_the_builtins_still_answer() {
         rt.settings()["plugins_unsafe"],
         crate::delivery::settings_file::PLUGINS_UNSAFE
     );
+    rt.drain();
+}
+
+/// A settings write judges a plugin's change by the descriptor held for the
+/// registration it reads, inside its lock, and a Reload waits for the write's commit:
+/// a change under a registration whose `describe` was reloaded is `not_described`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_and_a_reload_do_not_interleave() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let p = program(dir.path(), "vault", DESCRIBE, PROVIDE, Some(&gate));
+    let path = dir.path().join("delivery.toml");
+    write_settings(&path, &settings_text(&p, false));
+    let rt = runtime(dir.path()).await;
+    rt.describe();
+    let host = rt.plugin_host().clone();
+    let loaded = load(&path);
+    let reg = loaded.plugins().unwrap()["vault"].clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.descriptor("vault", &reg).is_none() {
+        assert!(Instant::now() < deadline, "never described");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A Reload waits for a write holding the commit lock (and its describe then waits
+    // for the gate, so the registration stays undescribed).
+    std::fs::remove_file(&gate).unwrap();
+    let held = host.commit();
+    let (h2, l2) = (host.clone(), load(&path));
+    let reload = std::thread::spawn(move || h2.reload(&l2, "vault"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        host.descriptor("vault", &reg).is_some(),
+        "reloaded under a write"
+    );
+    drop(held);
+    assert!(reload.join().unwrap());
+    // The registration is pending again: only turning it off is taken.
+    let view = rt.settings_view(false);
+    let row = view["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "vault")
+        .unwrap()
+        .clone();
+    assert!(host.descriptor("vault", &reg).is_none());
+    let mut on = row["config"].clone();
+    on["enabled"] = json!(true);
+    let e = rt
+        .set_with_revision("vault", &on, None, row["revision"].as_str())
+        .unwrap_err();
+    assert_eq!(e.0, "not_described");
+    std::fs::write(&gate, "").unwrap();
     rt.drain();
 }
