@@ -33,7 +33,7 @@ While the account service answers, the app re-checks the server's sources docume
 
 ### What
 
-One row per provider, titled and described from the provider's own descriptor, showing where its items land, its scope in words, and whether it is set up. Actions are **Set up**, **Edit**, **Turn off** and **Remove**. **Set up** opens the form. A provider cannot be turned on until its required fields are filled, in the form and again where the settings are written.
+One row per provider, titled and described from the provider's own descriptor, showing where its items land, its scope in words, and whether it is set up. Actions are **Set up**, **Edit**, **Turn off** and **Remove**. Under the five providers sit the rows of any [credential plugins](#credential-plugins) you registered. **Set up** opens the form. A provider cannot be turned on until its required fields are filled, in the form and again where the settings are written.
 
 Scope is one of:
 
@@ -44,7 +44,7 @@ Backends are three ticks (`firecracker`, `vz`, `remote`) and repos are patterns 
 
 ### Check
 
-**Check** shows what a shed would get. Pick a shed from the list, or a server with a backend and a repo. Before it runs, it says which commands it will run (`gh`, and the passphrase command, when those providers are set up). Pressing it re-reads the settings first and runs nothing if the commands it would run differ from the warning shown (a change to a path or a scope does not stop it; it is checked with the settings as they are). Items are listed in words, with details on request; an error is one of a fixed set of messages. It never shows a value.
+**Check** shows what a shed would get. Pick a shed from the list, or a server with a backend (a repo is optional). Before it runs, it says which commands it will run (`gh`, the passphrase command, and "the plugin `<name>`" for each credential plugin that is on and in scope for the target, when those providers are set up). Pressing it re-reads the settings first and runs nothing (`settings_changed`) if that run list differs from the warning shown: a command added or removed (a provider or plugin turned on or off, or a scope edit that brings one into the list or takes it out), `gh`'s path or the passphrase command changed, or a plugin's `command`, `env` or `timeout_seconds` edited (each plugin carries a keyed revision of its registration). Any other change, such as a file path or a scope edit that leaves the list as it was, does not stop it; it is checked with the settings as they are. Items are listed in words, with details on request; an error is one of a fixed set of messages. It never shows a value.
 
 ### Recent deliveries
 
@@ -62,9 +62,13 @@ The last answers this machine gave: when, server, shed, items and problems. Name
 
 Other sign-ins (a cloud CLI's, a registry's) are not delivered by a provider of their own: sign in inside the shed, or deliver the login file with `files`. See [Credentials in a shed](../guides/credentials-in-a-shed.md), which also states the trade: a usable credential is inside the shed while it runs, and anything there can read it.
 
+## Credential plugins
+
+A plugin is a program you register by hand in `delivery.toml` as a `[plugins.<name>]` table; the app runs it for each delivery and delivers what it answers, with the same rules as any provider. Its row sits under the five, tagged **plugin**, with **Set up** or **Edit**, **Turn off** and **Reload** (never **Remove**: edit the file). A Check runs a plugin that is on, needs a server picked, and shares 60 seconds among its plugins. Every run is logged on this machine at `delivery/plugins/<name>.log` under the app's state directory; the log is the one place a plugin's own words go. Plugins are off, with fixed words in the view, while `delivery.toml` or `~/.config/shed` can be changed by another user. See [Credential plugins](credential-plugins.md) for registration and a walkthrough, and the [protocol reference](../reference/credential-plugins.md).
+
 ## delivery.toml
 
-Every table is optional, and a provider whose table is absent does not deliver. An unknown key is refused, so a misspelt key fails loudly. A setting that names a file takes an absolute path or one starting `~/`.
+Every table is optional, and a provider whose table is absent does not deliver. A `[plugins.<name>]` table registers a [credential plugin](credential-plugins.md#register-a-plugin). An unknown key is refused, so a misspelt key fails loudly. A setting that names a file takes an absolute path or one starting `~/`.
 
 ```toml
 [ssh-key]

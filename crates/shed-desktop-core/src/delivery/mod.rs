@@ -6,7 +6,9 @@
 //!   person's commands.
 //! * [`key`] — the fingerprint key in the state directory.
 //! * [`settings_file`] — `delivery.toml` read as a view and changed one provider at a
-//!   time.
+//!   time; plugins judged safe to run or not.
+//! * [`plugins`] — credential plugins: the descriptor cache and background `describe`,
+//!   the limit on plugin processes, each plugin's log on this machine.
 //! * [`preview`] — the request a shed's document would draw, for `delivery.preview`.
 //! * [`activity`] — the servers' activity feeds merged, for `activity.server_list`.
 //!
@@ -19,10 +21,12 @@ pub use shed_source as source;
 
 pub mod activity;
 pub mod key;
+pub mod plugins;
 pub mod preview;
 pub mod reader;
 pub mod runtime;
 pub mod settings_file;
 
+pub use plugins::PluginHost;
 pub use reader::DiskReader;
 pub use runtime::{DeliveryOptions, DeliveryRuntime, PreviewOf};

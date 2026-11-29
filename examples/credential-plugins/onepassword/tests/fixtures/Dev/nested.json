@@ -1,0 +1,14 @@
+{
+  "id": "q7nestedtagaaaaaaaaaaaaaaa",
+  "title": "nested tag",
+  "version": 1,
+  "vault": {"id": "devvaultidaaaaaaaaaaaaaaaa", "name": "Dev"},
+  "category": "PASSWORD",
+  "last_edited_by": "LASTEDITORAAAAAAAAAAAAAAAA",
+  "created_at": "2026-11-01T10:00:00Z",
+  "updated_at": "2026-11-01T10:00:00Z",
+  "tags": ["shed/archive"],
+  "fields": [
+    {"id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "env:NESTED_ONLY", "value": "nested-SENTINEL", "reference": "op://Dev/nested tag/env:NESTED_ONLY"}
+  ]
+}

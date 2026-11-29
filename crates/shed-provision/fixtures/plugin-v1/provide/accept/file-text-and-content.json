@@ -1,0 +1,1 @@
+{"version":1,"items":[{"name":"npmrc","kind":"file","base":"home","path":".npmrc","mode":"0600","text":"//registry.example.test/:_authToken=abc\n"},{"name":"cert","kind":"file","base":"project","path":"certs/dev.pem","content":"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg=="}]}

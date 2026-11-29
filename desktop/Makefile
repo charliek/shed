@@ -183,7 +183,7 @@ tauri-build-linux: tauri-ui-build  ## Render gate: Tauri e2e on ubuntu:24.04 + W
 	  shed-tauri-linux:latest \
 	  bash -lc 'set -e; mkdir -p /work; \
 	    tar -C /repo $(TAR_EXCLUDES) \
-	      -cf - crates desktop/tauri desktop/tools desktop/Resources desktop/pyproject.toml desktop/uv.lock | tar -C /work -xf -; \
+	      -cf - crates desktop/tauri desktop/tools desktop/Resources desktop/pyproject.toml desktop/uv.lock examples | tar -C /work -xf -; \
 	    cd /work/desktop && (cd tauri/src-tauri && cargo build --locked) && \
 	    xvfb-run -a --server-args="-screen 0 1400x900x24" \
 	      uv run --group test pytest tools/shedtest -q -p no:cacheprovider'
@@ -216,7 +216,8 @@ tauri-test-linux: tauri-ui-build  ## Tauri crate clippy + cargo test on ubuntu:2
 # <repo>/tests/machine-transport (CARGO_MANIFEST_DIR/../../tests/...), which is
 # /tests/machine-transport inside the container: mount it there, read-only.
 # shed-provision's contract reader reads <repo>/tests/provision-contract the
-# same way (plan 039), so it is mounted beside it.
+# same way (plan 039), so it is mounted beside it, as is <repo>/examples, whose
+# example credential plugin shed-provision's hello_plugin test runs (plan 042).
 # `test-support` is on the crates that export it (lane conformance, FakeRoost,
 # the craze recipe harness). shed-craze's recipe cells skip here without
 # SHED_CRAZE_BIN_DIR; CI's core-linux job requires them.
@@ -226,6 +227,7 @@ core-linux:  ## Build+test the shared crates on Linux in Docker (ubuntu:24.04; r
 	  -v "$(REPO_ROOT)/crates:/work:ro" \
 	  -v "$(REPO_ROOT)/tests/machine-transport:/tests/machine-transport:ro" \
 	  -v "$(REPO_ROOT)/tests/provision-contract:/tests/provision-contract:ro" \
+	  -v "$(REPO_ROOT)/examples:/examples:ro" \
 	  -v shed-core-linux-target:/target \
 	  -v shed-core-linux-cargo:/usr/local/cargo/registry \
 	  -e CARGO_TARGET_DIR=/target \

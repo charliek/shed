@@ -6,11 +6,16 @@
 
    1. Where (`sources.list`, `source.use`, `source.unbind`): who answers for you on each
       configured server. Refusals are worded from their code, never the server's text.
-   2. What (`delivery.describe`, `delivery.settings`, `delivery.set`): each provider's
-      row and its form. A stored passphrase command never reaches the page: the view
-      sees "set" and sends it back to keep it.
-   3. Check (`delivery.preview`): a shed from the list, or a server with a backend and a
-      repo; names, places, sizes and fingerprints, never a value.
+   2. What (`delivery.describe`, `delivery.settings`, `delivery.set`,
+      `delivery.plugin_reload`): each provider's row and its form, then each credential
+      plugin's (plan 042 §4.4), drawn from its own descriptor and asked again every
+      second while its `describe` runs. A stored passphrase command never reaches the
+      page: the view sees "set" and sends it back to keep it; a plugin's command and
+      environment never do.
+   3. Check (`delivery.check_plan`, `delivery.preview`): a shed from the list, or a
+      server with a backend and a repo; names, places, sizes and fingerprints, never a
+      value. What a Check of a shed runs is the app's plan, read from the shed's document
+      as its server sends it now, never the dashboard's listing.
    4. Recent deliveries (`delivery.recent`).
 
    Driven over IPC by `ui.navigate {pane: "credentials"}` and, in test mode, the doors
@@ -26,8 +31,8 @@ import { PageHead, RefreshHeadButton } from "@/components/primitives";
 import { Select, Segmented, Switch } from "@/components/dialog";
 import { Footnote, Section, prefsButton, prefsInput } from "@/components/prefsKit";
 import {
-  inTauri, answerFromHere, describeDelivery, fetchHosts, getDeliverySettings, listSources,
-  previewDelivery, recentDeliveries, reportCredentials, setDeliveryProvider, stopAnsweringFromHere,
+  inTauri, answerFromHere, checkPlan, describeDelivery, fetchHosts, getDeliverySettings, listSources,
+  previewDelivery, recentDeliveries, reloadDeliveryPlugin, reportCredentials, setDeliveryProvider, stopAnsweringFromHere,
   type DeliverySettings, type Shed,
 } from "@/lib/bridge";
 import {
@@ -36,12 +41,15 @@ import {
   type SourceReader, type SourcesState,
 } from "@/lib/sources";
 import {
-  ACTION_LABEL, BACKENDS, BACKEND_LABEL, EMPTY_CHECK, EVERY_SERVER, ONLY_THESE,
+  ACTION_LABEL, BACKENDS, BACKEND_LABEL, CHECK_PLAN_READING, DESCRIBE_POLL_MS, EMPTY_CHECK, RECENT_POLL_MS, EVERY_SERVER, ONLY_THESE,
+  checkBackendFor, readCheckPlan, samePlan,
+  anyPending, baseStored, doneBusy, isBusy, checkAt, checkNotRun, checkRunRevisions, formStillCurrent, formable, own, pluginsKey, pluginsUnsafeText,
+  selectOptions, setRevision, shownDescriptors,
   checkErrorText, checkNote, checkRequest, checkResult, checkRuns, sameRuns, choiceOptions, clean, configFromDraft, draftFromConfig, edit,
   configErrorText, entryFields, fieldControl, machineFields, missing, pausedErrorText, readDescriptors, recentRows,
   redactedConfig, refusalCode, refusalText, stopConfirmedAs, stopFoundMachine, stopOutcome, stopUnverifiedText, saveEnabled, saveLabel, serverTicks, shedPick, switched,
   whatView, whereRowOfMove, whereStatusOf, whereView,
-  type CheckForm, type CheckResult, type ProviderDesc, type ProviderDraft, type ProviderSetting,
+  type CheckForm, type CheckPlan, type CheckResult, type ProviderDesc, type ProviderDraft, type ProviderSetting,
   type RecentView, type ScopeAt, type ScopeDraft, type WhatAction, type WhereRow,
 } from "@/lib/credentials";
 
@@ -188,7 +196,19 @@ export function useCredentialSources(active: boolean, shown: number): Credential
 
 /* ---- the view ---------------------------------------------------------------- */
 
-type Form = { provider: string; mode: "setup" | "edit"; draft: ProviderDraft; base: string };
+/** An open form: what it was drawn from (`base`, the provider's config as JSON, and a
+ *  plugin's `revision`) is what its Save is held to. */
+/** What a Check of one shed runs (`delivery.check_plan`), or why it could not be read;
+ *  `loading` while a read is under way. */
+type PlanEntry = { plan: CheckPlan | null; error: string | null; loading: boolean };
+
+type Form = {
+  provider: string; mode: "setup" | "edit"; draft: ProviderDraft; base: string; revision: string | undefined;
+  /** A plugin's `stored` when the form was drawn: part of its base. */
+  baseStored: string[] | undefined;
+  /** The descriptor the form was drawn from, captured with the revision. */
+  desc: ProviderDesc;
+};
 
 export function CredentialsView({ sources, sheds, shown }: {
   sources: CredentialSources;
@@ -200,6 +220,8 @@ export function CredentialsView({ sources, sheds, shown }: {
   const root = useRef<HTMLDivElement>(null);
   const { src, settled, pausedError, configError } = sources;
   const [descs, setDescs] = useState<ProviderDesc[]>([]);
+  // `delivery.describe`'s `plugins_unsafe`: fixed words while plugins are off.
+  const [pluginsOff, setPluginsOff] = useState<string | null>(null);
   const [settings, setSettings] = useState<DeliverySettings | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
@@ -211,6 +233,16 @@ export function CredentialsView({ sources, sheds, shown }: {
   const [checkOut, setCheckOut] = useState<CheckResult | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [checkBusy, setCheckBusy] = useState(false);
+  // What a Check of the picked shed runs, as the app read it (`delivery.check_plan`,
+  // from the shed's document as its server sends it now): the note shows it and the
+  // Check is held to it. `loading` until the read for `pick` answers.
+  // Kept by shed (`server/shed`), so a read for one shed never lands on another's.
+  const [plans, setPlans] = useState<Record<string, PlanEntry>>({});
+  const planGen = useRef<Record<string, number>>({});
+  // The Check form as it is now, so a Check that ends after the person moved on shows
+  // nothing of it.
+  const checkNow = useRef(check);
+  checkNow.current = check;
   const [details, setDetails] = useState(false);
   const [recent, setRecent] = useState<RecentView[] | null>(null);
   const [recentError, setRecentError] = useState<string | null>(null);
@@ -227,7 +259,9 @@ export function CredentialsView({ sources, sheds, shown }: {
     const gen = ++loadGen.current;
     setNotices({});
     void describeDelivery().then((d) => {
-      if (gen === loadGen.current) setDescs(readDescriptors(d));
+      if (gen !== loadGen.current) return;
+      setDescs(readDescriptors(d));
+      setPluginsOff(pluginsUnsafeText(d));
     }, () => {});
     void getDeliverySettings().then(
       (s) => {
@@ -258,25 +292,119 @@ export function CredentialsView({ sources, sheds, shown }: {
   useEffect(() => {
     if (inTauri()) load();
   }, [load, shown]);
+  // Recent deliveries read again while the view is open, so an answer given meanwhile
+  // shows without leaving it.
+  useEffect(() => {
+    if (!inTauri()) return;
+    const t = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      const gen = loadGen.current;
+      void recentDeliveries().then((r) => {
+        if (gen !== loadGen.current) return;
+        const rows = recentRows(r);
+        setRecent((old) => (JSON.stringify(old) === JSON.stringify(rows) ? old : rows));
+        setRecentError(null);
+      }, () => {});
+    }, RECENT_POLL_MS);
+    return () => clearInterval(t);
+  }, []);
+  // Check by server shows, for the server picked, the backend picked for it, else the
+  // one its sheds agree on, else VZ: a choice never carries to another server.
+  const manualBackend = useRef<Record<string, string>>({});
+  useEffect(() => {
+    const b = checkBackendFor(check.server, sheds, manualBackend.current);
+    if (b !== check.backend) setCheck((c) => ({ ...c, backend: b }));
+  }, [sheds, check.server]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A plugin's `describe` still running: asked again every second until none is.
+  useEffect(() => {
+    if (!inTauri() || !anyPending(descs)) return;
+    const gen = loadGen.current;
+    const t = setTimeout(() => {
+      void describeDelivery().then((d) => {
+        if (gen !== loadGen.current) return;
+        setDescs(readDescriptors(d));
+        setPluginsOff(pluginsUnsafeText(d));
+      }, () => {});
+    }, DESCRIBE_POLL_MS);
+    return () => clearTimeout(t);
+  }, [descs]);
+  // A plugin's descriptor changed (described, reloaded, re-registered by hand): its row
+  // and form are drawn again from the settings as they are with it.
+  const plugins = pluginsKey(descs);
+  const seenPlugins = useRef(plugins);
+  useEffect(() => {
+    if (seenPlugins.current === plugins) return;
+    seenPlugins.current = plugins;
+    if (!inTauri()) return;
+    const gen = loadGen.current;
+    // The describe that moved them already started what it needed: this read starts none.
+    void getDeliverySettings({ refresh: false }).then((s) => {
+      if (gen === loadGen.current) setSettings(s);
+    }, () => {});
+  }, [plugins]);
+  // Reads what a Check of the shed `pick` runs, into that shed's entry alone; of the
+  // reads for one shed only the newest is kept. The plan, or the code of why it could
+  // not be read.
+  const readPlan = useCallback(async (pick: string, server: string, shed: string): Promise<CheckPlan> => {
+    const gen = (own(planGen.current, pick) ?? 0) + 1;
+    planGen.current = { ...planGen.current, [pick]: gen };
+    const newest = () => own(planGen.current, pick) === gen;
+    setPlans((p) => ({ ...p, [pick]: { plan: own(p, pick)?.plan ?? null, error: null, loading: true } }));
+    try {
+      const plan = readCheckPlan(await checkPlan(server, { shed }));
+      if (newest()) setPlans((p) => ({ ...p, [pick]: { plan, error: null, loading: false } }));
+      return plan;
+    } catch (e) {
+      if (newest()) setPlans((p) => ({ ...p, [pick]: { plan: null, error: refusalCode(e), loading: false } }));
+      throw e;
+    }
+  }, []);
+  // The picked shed's plan, read again whenever the pick or the settings change.
+  useEffect(() => {
+    if (!inTauri() || check.by !== "shed" || !settings) return;
+    const req = checkRequest(check);
+    if ("error" in req || req.shed === undefined) return;
+    readPlan(check.shed, req.server, req.shed).catch(() => {});
+  }, [check.by, check.shed, settings, readPlan]); // eslint-disable-line react-hooks/exhaustive-deps
   // Check's shed picker starts on the first shed listed.
   useEffect(() => {
     if (check.shed || !sheds.length) return;
     setCheck((c) => (c.shed ? c : { ...c, shed: shedPick(sheds[0].host, sheds[0].name) }));
   }, [sheds, check.shed]);
 
+  // The descriptors and the settings read again (after a refused save): both, so a form
+  // is drawn next from the registration and descriptor as they are now.
+  const refreshBoth = () => {
+    const gen = loadGen.current;
+    void describeDelivery().then((d) => {
+      if (gen !== loadGen.current) return;
+      setDescs(readDescriptors(d));
+      setPluginsOff(pluginsUnsafeText(d));
+    }, () => {});
+    void getDeliverySettings().then((x) => {
+      if (gen === loadGen.current) setSettings(x);
+    }, (x) => setLoadError(errText(x)));
+  };
   const providers = useMemo<ProviderSetting[]>(() => (settings?.providers ?? []) as ProviderSetting[], [settings]);
   const providerOf = (name: string) => providers.find((p) => p.name === name) ?? null;
+  // The plugin rows are the ones the current settings list (none while plugins are
+  // off); one the descriptors held do not have is drawn with no form until it is
+  // reloaded: reconciling a read (a Check's above all) never starts a `describe`.
+  const shownDescs = shownDescriptors(descs, providers);
   const rows = shownRows(src);
-  const descOf = (name: string) => descs.find((d) => d.name === name) ?? null;
+  const descOf = (name: string) => shownDescs.find((d) => d.name === name) ?? null;
 
   // A provider's table written: the answer is the file as written. With `base` (the
   // table as the form read it) a table changed since is refused `conflict`, unwritten:
   // the form is discarded, with the notice, and the settings read again.
-  const write = (name: string, config: Record<string, unknown> | null, then?: () => void, base?: string) => {
-    if (busy[name]) return;
+  const write = (
+    name: string, config: Record<string, unknown> | null, then?: () => void, base?: string,
+    revision: string | undefined = setRevision(providerOf(name)), stored?: string[],
+  ) => {
+    if (isBusy(busy, name)) return;
     setBusy((b) => ({ ...b, [name]: true }));
     setErrors((e) => ({ ...e, [name]: "" }));
-    void setDeliveryProvider(name, config, base)
+    void setDeliveryProvider(name, config, base, revision, stored)
       .then((s) => {
         setSettings(s);
         then?.();
@@ -285,20 +413,25 @@ export function CredentialsView({ sources, sheds, shown }: {
         if (refusalCode(e) === "conflict") {
           setForm((f) => (f?.provider === name ? null : f));
           setNotices((n) => ({ ...n, [name]: DISCARDED }));
-          void getDeliverySettings().then(setSettings, (x) => setLoadError(errText(x)));
+          refreshBoth();
           return;
         }
         setErrors((x) => ({ ...x, [name]: errText(e) }));
       })
-      .finally(() => setBusy((b) => ({ ...b, [name]: false })));
+      .finally(() => setBusy((b) => doneBusy(b, name)));
   };
   const act = (name: string, a: WhatAction) => {
     const d = descOf(name);
     const p = providerOf(name);
     if (!d) return;
     if (a === "setup" || a === "edit") {
+      // Only from the descriptor the row was drawn from, captured with its revision.
+      if (!formable(d, p)) return;
       const config = p?.configured ? (p.config ?? {}) : null;
-      setForm({ provider: name, mode: a, draft: draftFromConfig(d, config), base: JSON.stringify(p?.config ?? null) });
+      setForm({
+        provider: name, mode: a, draft: draftFromConfig(d, config, p?.stored), base: JSON.stringify(p?.config ?? null),
+        revision: setRevision(p), baseStored: baseStored(p), desc: d,
+      });
       setErrors((e) => ({ ...e, [name]: "" }));
       setNotices((n) => ({ ...n, [name]: "" }));
     } else if (a === "turn_on" || a === "turn_off") {
@@ -306,13 +439,26 @@ export function CredentialsView({ sources, sheds, shown }: {
     } else if (a === "remove") {
       if (form?.provider === name) setForm(null);
       write(name, null);
+    } else if (a === "reload") {
+      // The plugin described again: its row shows pending, then its descriptor.
+      if (isBusy(busy, name)) return;
+      if (form?.provider === name) setForm(null);
+      setBusy((b) => ({ ...b, [name]: true }));
+      setErrors((e) => ({ ...e, [name]: "" }));
+      void reloadDeliveryPlugin(name)
+        .then((d) => {
+          setDescs(readDescriptors(d));
+          setPluginsOff(pluginsUnsafeText(d));
+        })
+        .catch((e) => setErrors((x) => ({ ...x, [name]: errText(e) })))
+        .finally(() => setBusy((b) => doneBusy(b, name)));
     }
   };
   // A reload that finds the provider changed elsewhere discards the open form (and
   // says so): Save never writes over a change made elsewhere.
   useEffect(() => {
     if (!form || !settings) return;
-    if (JSON.stringify(providerOf(form.provider)?.config ?? null) === form.base) return;
+    if (formStillCurrent(form, providerOf(form.provider))) return;
     const name = form.provider;
     setForm(null);
     setNotices((n) => ({ ...n, [name]: DISCARDED }));
@@ -320,21 +466,32 @@ export function CredentialsView({ sources, sheds, shown }: {
   const ticksFor = (scope: ScopeDraft | null) => serverTicks(rows, scope);
   const save = () => {
     if (!form) return;
-    const d = descOf(form.provider);
-    if (!d || missing(d, form.draft).length) return;
+    // The descriptor the form was drawn from, never one read since.
+    const d = form.desc;
+    if (missing(d, form.draft).length) return;
     const name = form.provider;
+    // Held to what the form was drawn from: a plugin's registration or descriptor that
+    // changed since (its revision moved) discards the form instead of saving it.
+    if (!formStillCurrent(form, providerOf(name))) {
+      setForm(null);
+      setNotices((n) => ({ ...n, [name]: DISCARDED }));
+      refreshBoth();
+      return;
+    }
     const config = configFromDraft(d, form.draft, saveEnabled(form.mode, providerOf(name)), ticksFor(null));
-    write(name, config, () => setForm(null), form.base);
+    write(name, config, () => setForm(null), form.base, form.revision, form.baseStored);
   };
   const setDraft = (f: (d: ProviderDraft) => ProviderDraft) => {
     setForm((x) => (x ? { ...x, draft: f(x.draft) } : x));
-    if (form) setErrors((e) => (e[form.provider] ? { ...e, [form.provider]: "" } : e));
+    if (form) setErrors((e) => (own(e, form.provider) ? { ...e, [form.provider]: "" } : e));
   };
 
-  // Check runs under the warning the person read: the settings are read again first,
-  // and a change to what it would run shows the new warning instead of running; the
-  // preview itself is held to the same commands (`settings_changed`). Errors are fixed
-  // words by code.
+  // Check runs under the warning the person read: what it would run is read again first
+  // (for a shed, the app's plan from the shed's document as the server sends it now; for
+  // a server, backend and repo, the settings), and a change shows the new warning
+  // instead of running; the preview itself is held to the same commands
+  // (`settings_changed`, after which the plan is read again). Errors are fixed words by
+  // code.
   const runCheck = (f: CheckForm) => {
     setChecksStarted((n) => n + 1);
     const req = checkRequest(f);
@@ -344,25 +501,76 @@ export function CredentialsView({ sources, sheds, shown }: {
       setCheckError(req.error);
       return;
     }
-    const warned = checkRuns(providers);
+    const at = checkAt(f);
+    // The plan the note showed when Check was pressed.
+    const shedPlan = req.shed !== undefined ? (own(plans, f.shed)?.plan ?? null) : null;
+    // Whether the form still shows this Check: an outcome for another is not shown.
+    const current = () => JSON.stringify(checkNow.current) === JSON.stringify(f);
+    // A refused Check of a shed reads the rows again too (starting no `describe`), so
+    // the What section shows the settings the new note was drawn from.
+    const refreshRows = () => {
+      const gen = loadGen.current;
+      void getDeliverySettings({ refresh: false }).then((s) => {
+        if (gen === loadGen.current) setSettings(s);
+      }, () => {});
+    };
+    const warned = checkRuns(providers, at);
+    const warnedRevisions = checkRunRevisions(providers, at);
     setCheckBusy(true);
     setCheckError(null);
+    // The last Check's result is not this one's.
+    setCheckOut(null);
     void (async () => {
       try {
-        let fresh: DeliverySettings;
-        try {
-          fresh = await getDeliverySettings();
-        } catch {
-          throw { code: "settings_unreadable" };
+        let runs: string[];
+        let revisions: string[];
+        if (req.shed !== undefined) {
+          const now = await readPlan(f.shed, req.server, req.shed);
+          if (!shedPlan || !samePlan(shedPlan, now)) {
+            refreshRows();
+            throw { code: "settings_changed" };
+          }
+          ({ runs, revisions } = now);
+        } else {
+          let fresh: DeliverySettings;
+          try {
+            // A read that starts no plugin: a command edited by hand is not run (not even
+            // described) by the read that refuses the Check.
+            fresh = await getDeliverySettings({ refresh: false });
+          } catch {
+            throw { code: "settings_unreadable" };
+          }
+          setSettings(fresh);
+          const now = fresh.providers as ProviderSetting[];
+          runs = checkRuns(now, at);
+          revisions = checkRunRevisions(now, at);
+          if (!sameRuns(runs, warned) || !sameRuns(revisions, warnedRevisions)) throw { code: "settings_changed" };
         }
-        setSettings(fresh);
-        const runs = checkRuns(fresh.providers as ProviderSetting[]);
-        if (!sameRuns(runs, warned)) throw { code: "settings_changed" };
-        const p = await previewDelivery(req.server, req, runs);
-        setCheckOut(checkResult(p, descs));
+        let p: Record<string, unknown>;
+        try {
+          p = await previewDelivery(req.server, req, runs, revisions);
+        } catch (e) {
+          // Changed between the plan and the run: the note shows what runs now.
+          if (req.shed !== undefined && refusalCode(e) === "settings_changed") {
+            refreshRows();
+            await readPlan(f.shed, req.server, req.shed).catch(() => {});
+          }
+          throw e;
+        }
+        let shown: ProviderSetting[] = providers;
+        try {
+          const fresh = await getDeliverySettings({ refresh: false });
+          setSettings(fresh);
+          shown = fresh.providers as ProviderSetting[];
+        } catch {
+          // The result is drawn over the rows the view has.
+        }
+        if (current()) setCheckOut(checkResult(p, descs, shown));
       } catch (e) {
-        setCheckOut(null);
-        setCheckError(checkErrorText(refusalCode(e), req.server));
+        if (current()) {
+          setCheckOut(null);
+          setCheckError(checkErrorText(refusalCode(e), req.server));
+        }
       } finally {
         setCheckBusy(false);
       }
@@ -441,8 +649,8 @@ export function CredentialsView({ sources, sheds, shown }: {
 
   // Report what the view rendered, read back off its own nodes after the commit.
   const reportKey = JSON.stringify([
-    src, pausedError, configError, descs, settings, loadError, busy, errors, notices, form, hosts, check, checkOut, checkError,
-    checkBusy, details, recent, recentError, doorsReady, checksTaken, checksStarted,
+    src, pausedError, configError, descs, pluginsOff, settings, loadError, busy, errors, notices, form, hosts, check, checkOut, checkError,
+    checkBusy, plans, details, recent, recentError, doorsReady, checksTaken, checksStarted,
   ]);
   const lastReport = useRef("");
   useEffect(() => {
@@ -536,12 +744,18 @@ export function CredentialsView({ sources, sheds, shown }: {
         exists: settings?.exists ?? null,
         error: text("[data-delivery-settings-error]"),
         load_error: loadError,
+        plugins_unsafe: text("[data-delivery-plugins-unsafe]"),
         providers: Array.from(el.querySelectorAll<HTMLElement>("[data-delivery-provider]")).map((row) => {
           const name = row.dataset.deliveryProvider!;
           const p = providerOf(name);
           return {
             name,
             title: text("[data-what-title]", row),
+            plugin: !!row.querySelector("[data-what-plugin]"),
+            plugin_state: descOf(name)?.plugin?.state ?? null,
+            plugin_note: text("[data-what-plugin-note]", row),
+            log: text("[data-what-log]", row),
+            summary: text("[data-what-summary]", row),
             state: row.dataset.state ?? null,
             state_text: text("[data-what-state]", row),
             configured: p?.configured ?? false,
@@ -557,12 +771,12 @@ export function CredentialsView({ sources, sheds, shown }: {
             editing: !!row.querySelector("[data-delivery-editor]"),
             error: text("[data-delivery-error]", row),
             notice: text("[data-delivery-notice]", row),
-            busy: !!busy[name],
+            busy: isBusy(busy, name),
           };
         }),
         editor,
-        draft: form && descOf(form.provider)
-          ? redactedConfig(descOf(form.provider)!, form.draft, saveEnabled(form.mode, providerOf(form.provider)))
+        draft: form
+          ? redactedConfig(form.desc, form.draft, saveEnabled(form.mode, providerOf(form.provider)))
           : null,
       },
       check: {
@@ -584,6 +798,8 @@ export function CredentialsView({ sources, sheds, shown }: {
         items: Array.from(el.querySelectorAll<HTMLElement>("[data-check-item]")).map((r) => ({ name: r.dataset.checkItem, ...cells(r) })),
         problems: Array.from(el.querySelectorAll("[data-check-problem]")).map((p) => p.textContent),
         left_out: text("[data-check-left-out]"),
+        not_run: Array.from(el.querySelectorAll("[data-check-not-run]")).map((p) => p.textContent),
+        logs: Array.from(el.querySelectorAll("[data-check-log]")).map((p) => p.textContent),
         details,
         rendered: pv?.textContent ?? "",
       },
@@ -602,7 +818,23 @@ export function CredentialsView({ sources, sheds, shown }: {
   useEffect(() => () => reportCredentials(null), []);
 
   const fileError = settings?.error ?? null;
-  const note = checkNote(checkRuns(providers));
+  // The settings as read now say whether plugins are off (the describe that drew the
+  // rows may be older); with no settings yet, the describe says.
+  const unsafeWords = settings ? pluginsUnsafeText(settings) : pluginsOff;
+  const at = checkAt(check);
+  const shedReq = check.by === "shed" ? checkRequest(check) : null;
+  const shedPicked = !!shedReq && !("error" in shedReq);
+  const planHere = shedPicked ? (own(plans, check.shed) ?? null) : null;
+  // A shed's plan not read yet (or being read again): Check waits for it.
+  const planPending = shedPicked && (!planHere || planHere.loading);
+  const note = !shedPicked
+    ? checkNote(checkRuns(providers, at), checkNotRun(providers, at))
+    : planHere?.plan
+      ? checkNote(planHere.plan.runs, planHere.plan.notRun)
+      : planHere?.error && !planHere.loading
+        ? checkErrorText(planHere.error, shedReq && !("error" in shedReq) ? shedReq.server : "")
+        : CHECK_PLAN_READING;
+  const checkDisabled = checkBusy || !settings || (planPending && !planHere?.plan);
   const pausedWords = pausedErrorText(pausedError);
   const configWords = configErrorText(configError);
 
@@ -667,13 +899,18 @@ export function CredentialsView({ sources, sheds, shown }: {
             The settings are unavailable: {loadError}
           </div>
         )}
+        {unsafeWords && !fileError && (
+          <div className="px-3.5 py-2.5 text-[12px] font-medium" style={{ color: "var(--shed-warn-fg)" }} data-delivery-plugins-unsafe>
+            {unsafeWords}
+          </div>
+        )}
         {fileError && (
           <div className="px-3.5 py-2.5">
             <div className="text-[12px] font-medium text-shed-danger" data-delivery-settings-error>{fileError}</div>
             <div className="mt-1 text-[12px] text-shed-text-muted">Fix the file by hand; nothing here changes it until it reads.</div>
           </div>
         )}
-        {settings && !fileError && descs.map((d) => {
+        {settings && !fileError && shownDescs.map((d) => {
           const p = providerOf(d.name);
           const v = whatView(d, p);
           const open = form?.provider === d.name ? form : null;
@@ -683,6 +920,11 @@ export function CredentialsView({ sources, sheds, shown }: {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline gap-2">
                     <span className="text-[13px] font-medium text-shed-text" data-what-title>{v.title}</span>
+                    {v.plugin && (
+                      <span className="rounded-[5px] border border-shed-border px-1.5 text-[10.5px] font-medium text-shed-text-muted" data-what-plugin>
+                        plugin
+                      </span>
+                    )}
                     <span
                       className="text-[11.5px] font-semibold"
                       style={{ color: v.state === "on" ? "var(--shed-ok-fg)" : "var(--shed-text-muted)" }}
@@ -691,13 +933,26 @@ export function CredentialsView({ sources, sheds, shown }: {
                       {v.stateText}
                     </span>
                   </div>
-                  <div className="text-[12px] leading-snug text-shed-text-muted">{v.summary}</div>
-                  <div className="mt-0.5 text-[11.5px] text-shed-text-secondary">
-                    Lands in <span className="font-mono" data-what-lands>{v.lands}</span>
-                  </div>
+                  {v.summary && <div className="text-[12px] leading-snug text-shed-text-muted" data-what-summary>{v.summary}</div>}
+                  {v.pluginNote && (
+                    <div className="text-[12px] leading-snug" style={{ color: v.plugin && descOf(d.name)?.plugin?.state === "failed" ? "var(--shed-warn-fg)" : "var(--shed-text-muted)" }}
+                      data-what-plugin-note>
+                      {v.pluginNote}
+                    </div>
+                  )}
+                  {v.lands && (
+                    <div className="mt-0.5 text-[11.5px] text-shed-text-secondary">
+                      Lands in <span className="font-mono" data-what-lands>{v.lands}</span>
+                    </div>
+                  )}
                   {v.scope && (
                     <div className="mt-0.5 text-[11.5px] text-shed-text-secondary">
                       <span data-what-scope>{v.scope}</span>
+                    </div>
+                  )}
+                  {v.log && (
+                    <div className="mt-0.5 text-[11.5px] text-shed-text-muted">
+                      Its log on this machine: <span className="font-mono" data-what-log>{v.log}</span>
                     </div>
                   )}
                   {v.missing.length > 0 && !open && (
@@ -709,8 +964,8 @@ export function CredentialsView({ sources, sheds, shown }: {
                 {!open && (
                   <div className="flex flex-none items-center gap-1.5" data-what-actions>
                     {v.actions.map((a) => (
-                      <button key={a} type="button" className={prefsButton} disabled={!!busy[d.name]}
-                        style={{ opacity: busy[d.name] ? 0.5 : 1 }}
+                      <button key={a} type="button" className={prefsButton} disabled={isBusy(busy, d.name)}
+                        style={{ opacity: isBusy(busy, d.name) ? 0.5 : 1 }}
                         onClick={() => act(d.name, a)} data-delivery-button={a}>
                         {ACTION_LABEL[a]}
                       </button>
@@ -720,12 +975,12 @@ export function CredentialsView({ sources, sheds, shown }: {
               </div>
               {open && (
                 <ProviderForm
-                  desc={d}
+                  desc={open.desc}
                   form={open}
                   current={p}
                   ticksFor={ticksFor}
                   setDraft={setDraft}
-                  busy={!!busy[d.name]}
+                  busy={isBusy(busy, d.name)}
                   onSave={save}
                   onCancel={() => {
                     setForm(null);
@@ -733,11 +988,11 @@ export function CredentialsView({ sources, sheds, shown }: {
                   }}
                 />
               )}
-              {notices[d.name] && (
-                <div className="mt-1.5 text-[12px]" style={{ color: "var(--shed-warn-fg)" }} data-delivery-notice>{notices[d.name]}</div>
+              {own(notices, d.name) && (
+                <div className="mt-1.5 text-[12px]" style={{ color: "var(--shed-warn-fg)" }} data-delivery-notice>{own(notices, d.name)}</div>
               )}
-              {errors[d.name] && (
-                <div className="mt-1.5 text-[12px] font-medium text-shed-danger" data-delivery-error>{errors[d.name]}</div>
+              {own(errors, d.name) && (
+                <div className="mt-1.5 text-[12px] font-medium text-shed-danger" data-delivery-error>{own(errors, d.name)}</div>
               )}
             </div>
           );
@@ -796,7 +1051,10 @@ export function CredentialsView({ sources, sheds, shown }: {
                 <span className="w-[140px] flex-none" data-check-backend>
                   <Select
                     value={check.backend}
-                    onChange={(v) => setCheck((c) => ({ ...c, backend: v }))}
+                    onChange={(v) => {
+                      manualBackend.current = { ...manualBackend.current, [check.server]: v };
+                      setCheck((c) => ({ ...c, backend: v }));
+                    }}
                     options={BACKENDS.map((b) => ({ value: b, label: BACKEND_LABEL[b] }))}
                   />
                 </span>
@@ -812,8 +1070,8 @@ export function CredentialsView({ sources, sheds, shown }: {
             <button
               type="button"
               className={prefsButton}
-              disabled={checkBusy || !settings}
-              style={{ opacity: checkBusy || !settings ? 0.5 : 1 }}
+              disabled={checkDisabled}
+              style={{ opacity: checkDisabled ? 0.5 : 1 }}
               onClick={() => runCheck(check)}
               data-check-run
             >
@@ -861,6 +1119,16 @@ export function CredentialsView({ sources, sheds, shown }: {
               <div key={`p${i}`} className="border-t border-shed-border px-3.5 py-2 text-[12px] leading-snug"
                 style={{ color: "var(--shed-warn-fg)" }} data-check-problem>
                 {p}
+              </div>
+            ))}
+            {checkOut.logs.map((l) => (
+              <div key={l} className="border-t border-shed-border px-3.5 py-2 font-mono text-[11.5px] text-shed-text-muted" data-check-log>
+                {l}
+              </div>
+            ))}
+            {checkOut.notRun.map((n) => (
+              <div key={n} className="border-t border-shed-border px-3.5 py-2 text-[12px] text-shed-text-muted" data-check-not-run>
+                {n}
               </div>
             ))}
             {checkOut.leftOut.length > 0 && (
@@ -1191,6 +1459,18 @@ function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, o
                   <Plus size={13} /> Add a file
                 </button>
               </div>
+            </div>
+          );
+        }
+        if (ctl === "choice") {
+          const value = draft.text[f.key] ?? "";
+          return (
+            <div key={f.key}>
+              <span className={label}>{f.title}{f.required ? "" : " (optional)"}</span>
+              <span className="block w-[260px]" data-delivery-input={f.key}>
+                <Select value={value} onChange={(v) => set((d) => edit.text(d, f.key, v))} options={selectOptions(f, value)} />
+              </span>
+              {f.help && <span className="mt-0.5 block text-[11.5px] leading-snug text-shed-text-muted">{f.help}</span>}
             </div>
           );
         }

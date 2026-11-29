@@ -37,6 +37,10 @@ Each provider and each `files` entry accepts an `only` rule with `servers`, `bac
 
 A value delivered at stage 1 reaches the environment of commands and sessions started after the delivery. A process already running (a tmux server, a roost session, a craze hub) keeps the environment it started with.
 
+### Plugins: another source of items
+
+A program you register in `delivery.toml` can deliver files and environment variables of its own, from a vault or a company tool, beside the five providers. The app runs it on your machine for each delivery, as you, and delivers what it answers under the same rules (the targets and variables the contract refuses are refused, an item's name and path are visible to the server). A plugin is code you chose to run: scope it with `only.servers` like any provider, and read what it does with a secret. See [Credential plugins](../desktop/credential-plugins.md) and the [protocol](../reference/credential-plugins.md); the repository's `examples/credential-plugins/` holds a `hello` example and a 1Password one.
+
 ### The envsecrets login: use a read-only key
 
 The envsecrets login lets the shed read every project's secrets, and, if the Google credentials the config names can write to the bucket, change them. Make a **read-only** bucket key for sheds, point a separate envsecrets config at it, and deliver that config instead of the one you use at your desk. A shed that only needs to pull secrets then cannot alter or delete them.

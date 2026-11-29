@@ -43,17 +43,44 @@
 //! servers = ["work"]                  # the server's name in ~/.shed/config.yaml
 //! backends = ["remote"]               # "firecracker", "vz", "remote"
 //! repos = ["example/*"]               # owner/name, `*` within a part
+//!
+//! # A credential plugin: a program registered by hand (plan 042).
+//! [plugins.vault]
+//! enabled = true
+//! command = ["~/bin/shed-plugin-vault"]   # argv; the program is absolute or starts ~/
+//! timeout_seconds = 60                     # optional; 1 to 120, default 15
+//! only = { servers = ["work"] }            # optional; the same rules as any provider
+//!
+//! [plugins.vault.env]                      # optional; added to the app's environment
+//! VAULT_TOKEN_FILE = "/home/me/.config/vault/token"
+//!
+//! [plugins.vault.config]                   # the form's values; written by the app
+//! vault = "Dev"
+//! per_repo = true
 //! ```
 //!
 //! A setting that names a file takes an absolute path or one starting `~/`.
+//!
+//! A plugin's table name is its name and its items' provider:
+//! `[a-z0-9][a-z0-9_-]{0,30}`, none of the built-in providers' names nor
+//! `git-config`, `delivery` or `plugins`; at most 16. `command` is 1 to 16
+//! strings; `env` at most 32 variables (`[A-Z_][A-Z0-9_]{0,127}`, values up
+//! to 8,192 bytes); `config` at most 32 keys (`[a-z][a-z0-9_]{0,31}`), each a
+//! string of up to 1,024 bytes with no control character, or a boolean.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use shed_provision::{check_path, valid_repo_pattern, Backend, Base, Only};
+use shed_provision::plugin::{valid_config_text, valid_field_key, valid_plugin_name, ConfigValue};
+use shed_provision::{check_path, valid_repo_pattern, valid_variable, Backend, Base, Only};
 
 use crate::describe::{describe, Descriptor};
+use crate::plugin::{
+    PluginSettings, MAX_COMMAND, MAX_CONFIG, MAX_ENV, MAX_ENV_VALUE_BYTES, MAX_PLUGINS,
+    MAX_TIMEOUT_SECONDS,
+};
 use toml::de::{DeTable, DeValue};
 use toml::Spanned;
 
@@ -78,6 +105,8 @@ pub struct Settings {
     pub envsecrets_login: Option<EnvsecretsLoginSettings>,
     /// `[files]`
     pub files: Option<FilesSettings>,
+    /// `[plugins.<name>]`, by name.
+    pub plugins: BTreeMap<String, PluginSettings>,
 }
 
 /// `[ssh-key]`: one SSH key pair.
@@ -685,6 +714,169 @@ impl Walk<'_> {
     }
 }
 
+const EXPECT_PLUGIN_NAME: &str =
+    "a plugin name: [a-z0-9][a-z0-9_-]{0,30}, not a built-in provider's";
+
+impl Walk<'_> {
+    /// `[plugins]`: each `[plugins.<name>]`, by name. A key path names a
+    /// plugin only once its name has passed the name rule.
+    fn plugins(&self, v: &Value<'_>) -> Result<BTreeMap<String, PluginSettings>, SettingsError> {
+        let t = self.table(v, "plugins")?;
+        let mut out = BTreeMap::new();
+        for (k, pv) in t.iter() {
+            let name: &str = k.get_ref().as_ref();
+            if !valid_plugin_name(name) {
+                return Err(self.err(
+                    k.span(),
+                    Some("plugins"),
+                    SettingsProblem::InvalidValue,
+                    Some(EXPECT_PLUGIN_NAME),
+                ));
+            }
+            if out.len() >= MAX_PLUGINS {
+                return Err(self.err(
+                    k.span(),
+                    Some("plugins"),
+                    SettingsProblem::InvalidValue,
+                    Some("at most 16 plugins"),
+                ));
+            }
+            out.insert(name.to_string(), self.plugin(pv, name)?);
+        }
+        Ok(out)
+    }
+
+    fn plugin(&self, v: &Value<'_>, name: &str) -> Result<PluginSettings, SettingsError> {
+        let at = format!("plugins.{name}");
+        let (enabled, only) =
+            self.provider(v, &at, &["command", "timeout_seconds", "env", "config"])?;
+        let t = self.table(v, &at)?;
+        let key = |k: &str| format!("{at}.{k}");
+        let Some(c) = find(t, "command") else {
+            return Err(self.err(
+                v.span(),
+                Some(&key("command")),
+                SettingsProblem::MissingKey,
+                Some("a list starting with a program"),
+            ));
+        };
+        let argv = self.strings(c, &key("command"))?;
+        if argv.is_empty() || argv.len() > MAX_COMMAND {
+            return Err(self.err(
+                c.span(),
+                Some(&key("command")),
+                SettingsProblem::InvalidValue,
+                Some("1 to 16 strings, the program first"),
+            ));
+        }
+        let (program, span) = &argv[0];
+        if !(program.starts_with('/') || program.starts_with("~/")) {
+            return Err(self.err(
+                span.clone(),
+                Some(&format!("{at}.command[0]")),
+                SettingsProblem::InvalidValue,
+                Some(EXPECT_PATH),
+            ));
+        }
+        let timeout_seconds = match find(t, "timeout_seconds") {
+            None => None,
+            Some(n) => {
+                let k = key("timeout_seconds");
+                let DeValue::Integer(i) = n.get_ref() else {
+                    return Err(self.err(
+                        n.span(),
+                        Some(&k),
+                        SettingsProblem::WrongType,
+                        Some("an integer"),
+                    ));
+                };
+                match u64::from_str_radix(i.as_str(), i.radix()) {
+                    Ok(s) if (1..=MAX_TIMEOUT_SECONDS).contains(&s) => Some(s),
+                    _ => {
+                        return Err(self.err(
+                            n.span(),
+                            Some(&k),
+                            SettingsProblem::InvalidValue,
+                            Some("1 to 120"),
+                        ))
+                    }
+                }
+            }
+        };
+        let mut env = BTreeMap::new();
+        if let Some(e) = find(t, "env") {
+            let k = key("env");
+            let et = self.table(e, &k)?;
+            for (ek, ev) in et.iter() {
+                let var: &str = ek.get_ref().as_ref();
+                if env.len() >= MAX_ENV || !valid_variable(var) {
+                    return Err(self.err(
+                        ek.span(),
+                        Some(&k),
+                        SettingsProblem::InvalidValue,
+                        Some("at most 32 names of [A-Z_][A-Z0-9_]{0,127}"),
+                    ));
+                }
+                let value = self.string(ev, &k)?;
+                if value.len() > MAX_ENV_VALUE_BYTES {
+                    return Err(self.err(
+                        ev.span(),
+                        Some(&k),
+                        SettingsProblem::InvalidValue,
+                        Some("at most 8192 bytes"),
+                    ));
+                }
+                env.insert(var.to_string(), value);
+            }
+        }
+        let mut config = BTreeMap::new();
+        if let Some(cv) = find(t, "config") {
+            let k = key("config");
+            let ct = self.table(cv, &k)?;
+            for (ck, value) in ct.iter() {
+                let field: &str = ck.get_ref().as_ref();
+                if config.len() >= MAX_CONFIG || !valid_field_key(field) {
+                    return Err(self.err(
+                        ck.span(),
+                        Some(&k),
+                        SettingsProblem::InvalidValue,
+                        Some("at most 32 keys of [a-z][a-z0-9_]{0,31}"),
+                    ));
+                }
+                let value = match value.get_ref() {
+                    DeValue::Boolean(b) => ConfigValue::Switch(*b),
+                    DeValue::String(s) if valid_config_text(s) => ConfigValue::Text(s.to_string()),
+                    DeValue::String(_) => {
+                        return Err(self.err(
+                            value.span(),
+                            Some(&k),
+                            SettingsProblem::InvalidValue,
+                            Some("at most 1024 bytes with no control character"),
+                        ))
+                    }
+                    _ => {
+                        return Err(self.err(
+                            value.span(),
+                            Some(&k),
+                            SettingsProblem::WrongType,
+                            Some("a string, or true or false"),
+                        ))
+                    }
+                };
+                config.insert(field.to_string(), value);
+            }
+        }
+        Ok(PluginSettings {
+            enabled,
+            command: argv.into_iter().map(|(s, _)| s).collect(),
+            timeout_seconds,
+            only,
+            env,
+            config,
+        })
+    }
+}
+
 /// The value of `t`'s key `name`.
 fn find<'a, 'i>(t: &'a DeTable<'i>, name: &str) -> Option<&'a Value<'i>> {
     t.iter()
@@ -707,8 +899,9 @@ impl Settings {
             )
         })?;
         let root = doc.get_ref();
-        let providers: Vec<&str> = describe().iter().map(|d| d.name).collect();
-        w.keys(root, &providers)?;
+        let mut keys: Vec<&str> = describe().iter().map(|d| d.name).collect();
+        keys.push("plugins");
+        w.keys(root, &keys)?;
         Ok(Settings {
             ssh_key: find(root, "ssh-key").map(|v| w.ssh_key(v)).transpose()?,
             github: find(root, "github").map(|v| w.github(v)).transpose()?,
@@ -717,6 +910,10 @@ impl Settings {
                 .map(|v| w.envsecrets_login(v))
                 .transpose()?,
             files: find(root, "files").map(|v| w.files(v)).transpose()?,
+            plugins: find(root, "plugins")
+                .map(|v| w.plugins(v))
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 }
@@ -740,6 +937,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let s = Settings::parse(&example).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(s.plugins.len(), 1);
         assert!(s.ssh_key.as_ref().unwrap().sign_commits);
         assert_eq!(
             s.github.as_ref().unwrap().only.as_ref().unwrap().backends,
@@ -761,6 +959,174 @@ mod tests {
             .passphrase_file
             .is_some());
         assert_eq!(Settings::parse("").unwrap(), Settings::default());
+        let p = &s.plugins["vault"];
+        assert!(p.enabled);
+        assert_eq!(p.command, ["~/bin/shed-plugin-vault"]);
+        assert_eq!(p.timeout_seconds, Some(60));
+        assert_eq!(
+            p.only.as_ref().unwrap().servers,
+            Some(vec!["work".to_string()])
+        );
+        assert_eq!(
+            p.env["VAULT_TOKEN_FILE"],
+            "/home/me/.config/vault/token".to_string()
+        );
+        assert_eq!(p.config["vault"], ConfigValue::Text("Dev".into()));
+        assert_eq!(p.config["per_repo"], ConfigValue::Switch(true));
+    }
+
+    /// Each plugin key's refusal: located, and never repeating a value.
+    #[test]
+    fn plugin_errors_are_located_and_echo_no_value() {
+        use SettingsProblem::*;
+        let head = "[plugins.vault]\nenabled = true\ncommand = [\"/bin/v\"]\n";
+        let many_env: String = (0..33).map(|i| format!("V{i} = \"x\"\n")).collect();
+        let many_config: String = (0..33).map(|i| format!("k{i} = true\n")).collect();
+        let many_plugins: String = (0..17)
+            .map(|i| format!("[plugins.p{i}]\nenabled = true\ncommand = [\"/bin/p\"]\n"))
+            .collect();
+        let long_value = "S".repeat(8193);
+        let long_text = "S".repeat(1025);
+        let cases: Vec<(String, Option<&str>, SettingsProblem)> = vec![
+            (
+                "[plugins.Vault]\nenabled = true\ncommand = [\"/bin/v\"]\n".into(),
+                Some("plugins"),
+                InvalidValue,
+            ),
+            (
+                "[plugins.files]\nenabled = true\ncommand = [\"/bin/v\"]\n".into(),
+                Some("plugins"),
+                InvalidValue,
+            ),
+            (
+                "[plugins.\"a.b\"]\nenabled = true\ncommand = [\"/bin/v\"]\n".into(),
+                Some("plugins"),
+                InvalidValue,
+            ),
+            (
+                "[plugins.vault]\ncommand = [\"/bin/v\"]\n".into(),
+                Some("plugins.vault.enabled"),
+                MissingKey,
+            ),
+            (
+                "[plugins.vault]\nenabled = true\n".into(),
+                Some("plugins.vault.command"),
+                MissingKey,
+            ),
+            (
+                "[plugins.vault]\nenabled = true\ncommand = []\n".into(),
+                Some("plugins.vault.command"),
+                InvalidValue,
+            ),
+            (
+                "[plugins.vault]\nenabled = true\ncommand = [\"SENTINEL\"]\n".into(),
+                Some("plugins.vault.command[0]"),
+                InvalidValue,
+            ),
+            (
+                "[plugins.vault]\nenabled = true\ncommand = \"/bin/SENTINEL\"\n".into(),
+                Some("plugins.vault.command"),
+                WrongType,
+            ),
+            (
+                format!(
+                    "[plugins.vault]\nenabled = true\ncommand = [{}]\n",
+                    vec!["\"/bin/v\""; 17].join(",")
+                ),
+                Some("plugins.vault.command"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}timeout_seconds = 0\n"),
+                Some("plugins.vault.timeout_seconds"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}timeout_seconds = 121\n"),
+                Some("plugins.vault.timeout_seconds"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}timeout_seconds = \"SENTINEL\"\n"),
+                Some("plugins.vault.timeout_seconds"),
+                WrongType,
+            ),
+            (format!("{head}SENTINEL = 1\n"), None, UnknownKey),
+            (
+                format!("{head}[plugins.vault.env]\nlower = \"SENTINEL\"\n"),
+                Some("plugins.vault.env"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.env]\nA = 1\n"),
+                Some("plugins.vault.env"),
+                WrongType,
+            ),
+            (
+                format!("{head}[plugins.vault.env]\nA = \"{long_value}\"\n"),
+                Some("plugins.vault.env"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.env]\n{many_env}"),
+                Some("plugins.vault.env"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.config]\nBad = \"SENTINEL\"\n"),
+                Some("plugins.vault.config"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.config]\nk = \"a\\u0001SENTINEL\"\n"),
+                Some("plugins.vault.config"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.config]\nk = \"{long_text}\"\n"),
+                Some("plugins.vault.config"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.config]\nk = 424242424242\n"),
+                Some("plugins.vault.config"),
+                WrongType,
+            ),
+            (
+                format!("{head}[plugins.vault.config]\n{many_config}"),
+                Some("plugins.vault.config"),
+                InvalidValue,
+            ),
+            (
+                format!("{head}[plugins.vault.only]\nservers = []\n"),
+                Some("plugins.vault.only.servers"),
+                EmptyList,
+            ),
+            (many_plugins, Some("plugins"), InvalidValue),
+            (
+                "plugins = \"SENTINEL\"\n".into(),
+                Some("plugins"),
+                WrongType,
+            ),
+        ];
+        for (text, key, problem) in &cases {
+            let e = Settings::parse(text).unwrap_err();
+            assert_eq!(
+                (e.key.as_deref(), e.problem),
+                (*key, *problem),
+                "{text:?}: {e}"
+            );
+            assert!(e.line >= 1 && e.column >= 1);
+            let shown = format!("{e} {e:?}");
+            assert!(
+                !shown.contains("SENTINEL") && !shown.contains("424242") && !shown.contains("SSS"),
+                "{text:?}: {shown}"
+            );
+        }
+        // The first plugin name refused is located at its key.
+        let e = Settings::parse("[github]\nenabled = true\n\n[plugins.Bad]\nenabled = true\n")
+            .unwrap_err();
+        assert_eq!((e.line, e.column), (4, 10));
     }
 
     /// (text, line, column, key, problem)

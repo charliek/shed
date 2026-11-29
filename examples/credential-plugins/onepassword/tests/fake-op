@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""A fake 1Password CLI for the plugin's tests: `op item list` and `op item get`,
+answered from canned items, in the JSON shape 1Password's documentation gives
+(https://www.1password.dev/cli/item-template-json/, and `op item list` /
+`op item get` at https://www.1password.dev/cli/reference/management-commands/item/).
+
+It takes exactly the argument lists the plugin sends, and nothing else:
+
+    op item list --vault=<vault> --tags=<tag> --format=json
+    op item get <id> --vault=<vault> --format=json --reveal
+
+Environment:
+
+    FAKE_OP_DIR    the canned items: <dir>/<vault>/<id>.json, each as `op item get`
+                   prints it (with `tags`).
+    FAKE_OP_TOKEN  the service account token it accepts. OP_SERVICE_ACCOUNT_TOKEN
+                   must equal it, or it answers as op does when signed out.
+    FAKE_OP_LOG    optional: each call's arguments, and whether the token matched, as
+                   one JSON line.
+    FAKE_OP_SLEEP  optional: seconds to wait before answering.
+    FAKE_OP_LIST_NO_TAGS  optional, 1: `op item list` prints no `tags` member.
+    FAKE_OP_GET_NO_TAGS   optional, 1: `op item get` prints no `tags` member.
+    FAKE_OP_FLOOD  optional, 1: print 9 MiB on stdout before anything else; 2: first
+                   start a descendant that keeps stdout open, then print 9 MiB and
+                   stay alive.
+    FAKE_OP_STDERR_FLOOD  optional, 1: print 1 MiB on stderr, then fail.
+    FAKE_OP_PID_FILE      optional: where to write this process's pid, and (with
+                          FAKE_OP_FLOOD=2) the descendant's on a second line.
+
+Every failure it reports also echoes, on stderr, the token it was given and a field
+value (FAKE_OP_STDERR_SENTINEL): the plugin must never pass either on.
+
+`op item list` prints each matching item without its `fields` and `sections`, and
+matches a tag as 1Password does: the tag itself, or a tag nested under it (`tag/sub`).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+LIST_MEMBERS = ("id", "title", "tags", "version", "vault", "category", "last_edited_by", "created_at", "updated_at")
+
+
+# A field value that a careless plugin would copy from stderr into its answer.
+STDERR_SENTINEL = "FIELD-VALUE-SENTINEL-ON-STDERR"
+
+
+def error(message, status=1):
+    token = os.environ.get("OP_SERVICE_ACCOUNT_TOKEN", "")
+    print(
+        f"[ERROR] 2026/11/28 10:00:00 {message} (token {token}, value {STDERR_SENTINEL})",
+        file=sys.stderr,
+    )
+    sys.exit(status)
+
+
+def flag(args, name):
+    prefix = f"--{name}="
+    found = [a[len(prefix):] for a in args if a.startswith(prefix)]
+    return found[0] if len(found) == 1 else None
+
+
+def items(vault):
+    folder = os.path.join(os.environ["FAKE_OP_DIR"], vault)
+    if not os.path.isdir(folder):
+        error(f'"{vault}" isn\'t a vault in this account. Specify the vault with its ID or name.')
+    out = []
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".json"):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                out.append(json.load(f))
+    return out
+
+
+def main():
+    args = sys.argv[1:]
+    token_ok = os.environ.get("OP_SERVICE_ACCOUNT_TOKEN") == os.environ.get("FAKE_OP_TOKEN")
+    log = os.environ.get("FAKE_OP_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"args": args, "token_ok": token_ok}) + "\n")
+    pids = [os.getpid()]
+    if os.environ.get("FAKE_OP_FLOOD") == "2":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        pids.append(child.pid)
+    if os.environ.get("FAKE_OP_PID_FILE"):
+        with open(os.environ["FAKE_OP_PID_FILE"], "w", encoding="utf-8") as f:
+            f.write("\n".join(map(str, pids)) + "\n")
+    if os.environ.get("FAKE_OP_SLEEP"):
+        time.sleep(float(os.environ["FAKE_OP_SLEEP"]))
+    if os.environ.get("FAKE_OP_STDERR_FLOOD") == "1":
+        sys.stderr.write("x" * (1 << 20))
+        sys.stderr.flush()
+        error("something else went wrong")
+    if os.environ.get("FAKE_OP_FLOOD") == "2":
+        block = b"[" * (1 << 20)
+        try:
+            for _ in range(9):
+                sys.stdout.buffer.write(block)
+                sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            pass
+        time.sleep(60)
+        sys.exit(0)
+    if os.environ.get("FAKE_OP_FLOOD") == "1":
+        block = b"[" * (1 << 20)
+        try:
+            for _ in range(9):
+                sys.stdout.buffer.write(block)
+                sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            sys.exit(1)
+    if not token_ok:
+        error("You are not currently signed in. Please run `op signin --help` for instructions")
+    if args[:2] == ["item", "list"] and len(args) == 5 and "--format=json" in args:
+        vault, tag = flag(args, "vault"), flag(args, "tags")
+        if vault is None or tag is None:
+            error("unknown arguments", 2)
+        listed = [
+            {k: item[k] for k in LIST_MEMBERS if k in item and not (k == "tags" and os.environ.get("FAKE_OP_LIST_NO_TAGS") == "1")}
+            for item in items(vault)
+            if any(t == tag or t.startswith(tag + "/") for t in item.get("tags", []))
+        ]
+        print(json.dumps(listed, indent=2))
+        return
+    if (
+        args[:2] == ["item", "get"]
+        and len(args) == 6
+        and args[3:] == [f"--vault={flag(args, 'vault')}", "--format=json", "--reveal"]
+    ):
+        vault, item_id = flag(args, "vault"), args[2]
+        for item in items(vault):
+            if item["id"] == item_id:
+                if os.environ.get("FAKE_OP_GET_NO_TAGS") == "1":
+                    item.pop("tags", None)
+                print(json.dumps(item, indent=2))
+                return
+        error(f'"{item_id}" isn\'t an item in the "{vault}" vault. Specify the item with its UUID, name, or domain.')
+    error(f"unknown arguments: {args}", 2)
+
+
+if __name__ == "__main__":
+    main()

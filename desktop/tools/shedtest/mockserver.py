@@ -559,6 +559,10 @@ class MockShedServer:
         self.provisions: list[str] = []
         # Set: every `GET /api/sheds/{name}` is refused with this (status, code, message).
         self.shed_doc_refusal: tuple[int, str, str] | None = None
+        # Per shed name: members laid over `GET /api/sheds/{name}`'s document alone (the
+        # listing keeps the old row), as a shed deleted and created again under its name
+        # looks to a dashboard that has not listed it since.
+        self.shed_doc_patch: dict[str, dict] = {}
         # Armed (`hold_provisions`): each provision waits, after its progress, for
         # `release_provisions` (at most 30 s), so a cell can act while one is in flight.
         self._provision_gate: threading.Event | None = None
@@ -606,6 +610,7 @@ class MockShedServer:
             self.provision_record = DELIVERED_RECORD
             self.provisions = []
             self.shed_doc_refusal = None
+            self.shed_doc_patch = {}
             self.egress_enabled = True
             self.egress_default = []
             self.cloud_usage = None
@@ -1640,6 +1645,8 @@ class MockShedServer:
                 m = _SHED_DOC_RE.match(path)
                 if m:
                     doc = state.shed(unquote(m.group(1)))
+                    if doc is not None:
+                        doc.update(state.shed_doc_patch.get(doc["name"], {}))
                     refusal = state.shed_doc_refusal
                     if refusal is not None:
                         self._send(refusal[0], _api_error(refusal[1], refusal[2]))

@@ -1,0 +1,16 @@
+{
+  "id": "q7projectbaseaaaaaaaaaaaaa",
+  "title": "project path on a vault-wide item",
+  "version": 1,
+  "vault": {"id": "miscvaultidaaaaaaaaaaaaaa", "name": "Misc"},
+  "category": "SECURE_NOTE",
+  "last_edited_by": "LASTEDITORAAAAAAAAAAAAAAAA",
+  "created_at": "2026-11-04T10:00:00Z",
+  "updated_at": "2026-11-04T10:00:00Z",
+  "tags": ["shed"],
+  "fields": [
+    {"id": "projfileaaaaaaaaaaaaaaaaaa", "type": "STRING", "label": "file:project:.env", "value": "X=1\n", "reference": "op://Misc/project path on a vault-wide item/file:project:.env"},
+    {"id": "goodenvaaaaaaaaaaaaaaaaaaa", "type": "STRING", "label": "env:MISC_OK", "value": "misc-ok", "reference": "op://Misc/project path on a vault-wide item/env:MISC_OK"},
+    {"id": "emptyenvaaaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "env:NO_VALUE", "reference": "op://Misc/project path on a vault-wide item/env:NO_VALUE"}
+  ]
+}

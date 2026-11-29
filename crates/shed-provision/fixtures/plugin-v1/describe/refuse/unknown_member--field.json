@@ -1,0 +1,1 @@
+{"version":1,"title":"Vault","summary":"Seeds credentials from a vault.","lands":"Whatever the vault's tagged items name.","fields":[{"key":"t","kind":"text","title":"T","place":"machine"}]}

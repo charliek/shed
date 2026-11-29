@@ -1,0 +1,1 @@
+{"version":1,"title":"T","summary":"S","lands":"L","fields":[{"key":"a","kind":"text","title":"A"},{"key":"b","kind":"switch","title":"B"},{"key":"c","kind":"choice","title":"C","choices":["x"],"required":true}]}

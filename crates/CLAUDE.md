@@ -192,6 +192,29 @@ shedctl (no internal deps)
   through a unique temporary file), the preview of a shed (`preview`) and the servers'
   activity merged (`activity`); `retry_now` reopens a server's stream. Its drain, with
   the egress feed's, runs first in the shutdown's phase 0 (`Shutdown::set_source_drain`).
+- **Credential plugins** (plan 042 part B): a plugin is a program registered by hand in
+  `delivery.toml` (`[plugins.<name>]`). `shed-provision::plugin` is the pure protocol, version 1
+  (the two documents read strictly, the limits, the closed `RefuseClass` list, a parsed answer
+  made into a `Contribution`; no problem `detail` or stderr ever enters one); `Reader` gained
+  `run_captured` (stdin, env, a stderr tail, one deadline over a poll loop, a partial result on
+  failure), `check_program` (a regular file owned by the user or root, no group/other write) and
+  `run_checked` (both under one deadline: `DiskReader` checks and spawns on a helper thread the run
+  abandons at its deadline, never holding the child registry's lock across the spawn; a late child is
+  killed and reaped before the plugin's slot is let go).
+  `shed-provision-providers::plugin` holds `PluginSettings`, `PluginProvider` (an ordinary
+  `Provider`; no `Inputs`/`build` split), `describe_plugin` (5 s), the shared `PluginLimiter`
+  (4 at once) and the `PluginLog` seam. `shed-desktop-core`'s `delivery::plugins::PluginHost`
+  caches descriptors by registration revision (never on the delivery path; `describe_view` never
+  waits) and writes `<state>/delivery/plugins/<name>.log` (`0700`/`0600`, stderr tail 16 KiB);
+  `settings_file::load` turns plugins off (`plugins_unsafe`) when the file or its directory is not
+  the person's alone. **Every digest the view shows** (a plugin's `revision`, the registration in
+  a Check's `run` label, `run_revision`) is keyed with the fingerprint key, so none can check a
+  guess at an argument or env value. A save carries the revision it was drawn from; a Check
+  carries `runs` and `run_revisions` and a changed registration answers `settings_changed`.
+  Examples: `examples/credential-plugins/{hello,onepassword}`, each run by a crate test
+  (`crates/shed-provision/tests/{hello,onepassword}_plugin.rs`) that fails, never skips, without
+  `python3`. Docs: `docs/reference/credential-plugins.md`, `docs/desktop/credential-plugins.md`.
+
 - **The opencode adapter crate was removed in plan 038.** Craze is the only agent lane.
   An opencode roost tab still renders as a passive status row (`RcKind::Opencode`);
   interactive opencode sessions belong to the `roost` app.

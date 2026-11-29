@@ -48,6 +48,7 @@ use shed_source::tasks::SourceTasks;
 use shed_source::ServerTarget;
 use tokio::sync::watch;
 
+use super::plugins::PluginHost;
 use super::reader::DiskReader;
 use super::settings_file;
 
@@ -104,6 +105,37 @@ pub enum PreviewOf {
     },
 }
 
+/// The request a preview of `of` is answered for (and whether it names a shed), or none
+/// for a preview of everything.
+fn preview_target(
+    of: PreviewOf,
+    deadline: &str,
+) -> Result<Option<(shed_provision::Request, bool)>, (String, String)> {
+    Ok(match of {
+        PreviewOf::Everything => None,
+        PreviewOf::Shed(doc) => Some((
+            super::preview::request_for(&doc, Reason::Provision, deadline)
+                .map_err(|e| ("bad_shed".to_string(), e))?,
+            true,
+        )),
+        PreviewOf::Target { backend, repo } => Some((
+            super::preview::request_for_target(&backend, repo.as_deref(), Reason::Create, deadline)
+                .map_err(|e| ("bad_request".to_string(), e.to_string()))?,
+            false,
+        )),
+    })
+}
+
+/// The plugins that are on, by name: what a preview with no request lists as not run.
+fn not_run(settings: &shed_provision_providers::Settings) -> Vec<String> {
+    settings
+        .plugins
+        .iter()
+        .filter(|(_, p)| p.enabled)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// One answer, redacted.
 #[derive(Debug, Clone, Serialize)]
 pub struct Answered {
@@ -123,6 +155,21 @@ struct SourceAnswerer {
     reader: DiskReader,
     key: Result<FingerprintKey, String>,
     recent: Mutex<VecDeque<Answered>>,
+    plugins: Arc<PluginHost>,
+}
+
+/// How long a Check's plugins have, all together.
+pub const CHECK_PLUGIN_BUDGET: Duration = Duration::from_secs(60);
+
+/// Why a Check lists a plugin as not run when it has no request to give it.
+pub const PICK_A_SERVER: &str = "Pick a server to check a plugin.";
+
+/// The directory of the plugins' logs: `plugins` beside the fingerprint key
+/// (`<state>/delivery/plugins`).
+pub fn plugin_log_dir(key_path: &std::path::Path) -> PathBuf {
+    key_path
+        .parent()
+        .map_or_else(|| PathBuf::from("plugins"), |d| d.join("plugins"))
 }
 
 /// The instant an answer must be built by: the request's deadline (`deadline`, the
@@ -172,13 +219,15 @@ impl SourceAnswerer {
                 ))
             }
         };
-        let settings = match settings_file::load(&self.settings_path).settings {
+        let loaded = settings_file::load(&self.settings_path);
+        let settings = match loaded.usable() {
             Ok(s) => s,
             Err(e) => return empty(runtime_problem(&e)),
         };
         let now = shed_source::time::now_unix();
-        match shed_provision_providers::build_answer(
+        match shed_provision_providers::build_answer_with(
             &settings,
+            &self.plugins.opts(&settings),
             request,
             server,
             now,
@@ -186,7 +235,20 @@ impl SourceAnswerer {
             &self.reader,
             key,
         ) {
-            Ok(built) => (built.answer, built.preview.items),
+            Ok(mut built) => {
+                if loaded.plugins_unsafe {
+                    // Said first, so the cap on problems never drops it.
+                    built
+                        .answer
+                        .problems
+                        .insert(0, runtime_problem(settings_file::PLUGINS_UNSAFE));
+                    built
+                        .answer
+                        .problems
+                        .truncate(shed_provision::limits::MAX_PROBLEMS);
+                }
+                (built.answer, built.preview.items)
+            }
             // The builder exists to keep the rules; a refusal is a bug, said plainly.
             Err(_) => empty(runtime_problem(
                 "the answer broke the contract's rules and was not sent",
@@ -301,11 +363,21 @@ impl DeliveryRuntime {
         service_check: Option<SourceCheck>,
     ) -> Arc<Self> {
         let key = super::key::load_or_create(&opts.key_path);
+        // The digests the view and a Check carry are keyed with the fingerprint key;
+        // without one (the answers fail too), with a key of this run's own.
+        let revisions = key
+            .clone()
+            .unwrap_or_else(|_| super::plugins::process_key());
         let answerer = Arc::new(SourceAnswerer {
             settings_path: opts.settings_path.clone(),
             reader: opts.reader.clone(),
             key,
             recent: Mutex::new(VecDeque::new()),
+            plugins: PluginHost::new(
+                opts.reader.clone(),
+                plugin_log_dir(&opts.key_path),
+                revisions,
+            ),
         });
         let (stop, stop_rx) = watch::channel(false);
         let tasks = machine.as_ref().ok().map(|m| {
@@ -569,23 +641,117 @@ impl DeliveryRuntime {
         })
     }
 
-    /// `delivery.settings`.
+    /// `delivery.settings`: the five providers and each registered plugin (its form
+    /// drawn from the descriptor held now). Starts the `describe`s the cache lacks.
     pub fn settings(&self) -> Value {
+        self.settings_view(true)
+    }
+
+    /// [`Self::settings`], starting the `describe`s the cache lacks only with
+    /// `refresh`: a Check's guard reads the settings with none, so a command edited by
+    /// hand is never started (not even its `describe`) by the read that refuses it.
+    pub fn settings_view(&self, refresh: bool) -> Value {
         let path = &self.opts.settings_path;
-        settings_file::view(path, &settings_file::load(path))
+        let loaded = settings_file::load(path);
+        let host = &self.answerer.plugins;
+        if refresh {
+            host.refresh(&loaded);
+        }
+        settings_file::view_with(
+            path,
+            &loaded,
+            &host.loaded_descriptors(&loaded),
+            host.revision_key(),
+        )
+    }
+
+    /// `delivery.describe`, a runtime call that never waits for a plugin: the five
+    /// descriptors, then each registered plugin with `plugin: {state, error?,
+    /// revision?}` ([`PluginHost::describe_view`]). Blocking file I/O (it reads the
+    /// settings), but no plugin run.
+    pub fn describe(&self) -> Value {
+        let loaded = settings_file::load(&self.opts.settings_path);
+        self.answerer.plugins.describe_view(&loaded)
+    }
+
+    /// `delivery.plugin_reload`: drops the plugin `name`'s descriptor and starts its
+    /// `describe` again. Refused `bad_request` for a name the settings do not register
+    /// (or while plugins are off).
+    pub fn plugin_reload(&self, name: &str) -> Result<(), (String, String)> {
+        let loaded = settings_file::load(&self.opts.settings_path);
+        if self.answerer.plugins.reload(&loaded, name) {
+            Ok(())
+        } else {
+            Err((
+                "bad_request".to_string(),
+                "no plugin of that name is registered, or plugins are off".to_string(),
+            ))
+        }
+    }
+
+    /// The plugins' descriptor cache, limiter and log.
+    pub fn plugin_host(&self) -> &Arc<PluginHost> {
+        &self.answerer.plugins
+    }
+
+    /// Where the plugin `name`'s log is on this machine.
+    pub fn plugin_log_path(&self, name: &str) -> PathBuf {
+        self.answerer.plugins.log_path(name)
     }
 
     /// `delivery.set`: one provider's table replaced (or removed, with null); answers the
     /// new `delivery.settings` view. With `base` (the provider's `config` as the form
     /// read it) the table must still be that, or it is refused `conflict` unwritten
-    /// ([`settings_file::set_if`]).
+    /// ([`settings_file::set_if`]). A plugin needs its revision:
+    /// [`Self::set_with_revision`].
     pub fn set(
         &self,
         provider: &str,
         config: &Value,
         base: Option<&Value>,
     ) -> Result<Value, (String, String)> {
-        settings_file::set_if(&self.opts.settings_path, provider, config, base)?;
+        self.set_with_revision(provider, config, base, None)
+    }
+
+    /// [`Self::set`] for a built-in provider or a registered plugin, with the plugin's
+    /// `revision` as its view gave it ([`settings_file::set_with`]).
+    pub fn set_with_revision(
+        &self,
+        provider: &str,
+        config: &Value,
+        base: Option<&Value>,
+        revision: Option<&str>,
+    ) -> Result<Value, (String, String)> {
+        self.set_guarded(provider, config, base, None, revision)
+    }
+
+    /// [`Self::set_with_revision`], with a plugin's `stored` as the form was drawn from
+    /// it compared too ([`settings_file::set_resolved`]'s `base_stored`).
+    pub fn set_guarded(
+        &self,
+        provider: &str,
+        config: &Value,
+        base: Option<&Value>,
+        base_stored: Option<&[String]>,
+        revision: Option<&str>,
+    ) -> Result<Value, (String, String)> {
+        let path = &self.opts.settings_path;
+        let host = &self.answerer.plugins;
+        // Held through the write, so a Reload cannot drop the descriptor this change is
+        // judged by between the judgement and the commit; the descriptor is the one
+        // held for the registration as the write reads it, inside its lock.
+        let commit = host.commit();
+        settings_file::set_resolved(
+            path,
+            provider,
+            config,
+            base,
+            base_stored,
+            revision,
+            &|name, p| host.descriptor(name, p),
+            host.revision_key(),
+        )?;
+        drop(commit);
         Ok(self.settings())
     }
 
@@ -597,15 +763,27 @@ impl DeliveryRuntime {
     /// content.
     ///
     /// The answer carries `runs`, the commands the preview ran ([`settings_file::commands_run`]
-    /// of the settings it read). With `expect_runs` (what a person was told would run) a
-    /// preview whose settings would run anything else runs nothing and is refused
-    /// `settings_changed`.
+    /// of the settings it read), and `run_revisions`, each one's keyed digest. With
+    /// `expect_runs` (what a person was told would run) and `expect_revisions` (the
+    /// digests of those commands as the view read them) a preview whose settings would
+    /// run anything else, or another command under the same label, runs nothing and is
+    /// refused `settings_changed`.
     pub async fn preview(
         &self,
         server: &str,
         of: PreviewOf,
         expect_runs: Option<Vec<String>>,
+        expect_revisions: Option<Vec<String>>,
     ) -> Result<Value, (String, String)> {
+        // A guarded preview is held to both: labels alone would let another command run
+        // under an unchanged label.
+        if expect_runs.is_some() != expect_revisions.is_some() {
+            return Err((
+                "bad_request".to_string(),
+                "a guarded check sends both runs and run_revisions, an unguarded one neither"
+                    .to_string(),
+            ));
+        }
         let answerer = self.answerer.clone();
         let server = server.to_string();
         tokio::task::spawn_blocking(move || {
@@ -613,44 +791,57 @@ impl DeliveryRuntime {
                 .key
                 .clone()
                 .map_err(|e| ("key_unavailable".to_string(), e))?;
-            let settings = settings_file::load(&answerer.settings_path)
-                .settings
+            let loaded = settings_file::load(&answerer.settings_path);
+            let settings = loaded
+                .usable()
                 .map_err(|e| ("settings_unreadable".to_string(), e))?;
-            let runs = settings_file::commands_run(&settings);
-            if expect_runs.is_some_and(|want| want != runs) {
+            let unsafe_words = loaded.unsafe_words();
+            let now = shed_source::time::now_unix();
+            let deadline = shed_provision::format_time(now + 3600);
+            // The request first: which plugins the Check runs is judged against it, as
+            // the builder judges it. Everything has none to give a plugin: none runs,
+            // and each is listed as not run.
+            let target = preview_target(of, &deadline)?;
+            let commands = settings_file::commands_run(
+                &settings,
+                target.as_ref().map(|(r, _)| (server.as_str(), r)),
+                answerer.plugins.revision_key(),
+            );
+            let runs: Vec<String> = commands.iter().map(|c| c.label.clone()).collect();
+            let run_revisions: Vec<String> = commands.iter().map(|c| c.revision.clone()).collect();
+            if expect_runs.is_some_and(|want| want != runs)
+                || expect_revisions.is_some_and(|want| want != run_revisions)
+            {
                 return Err((
                     "settings_changed".to_string(),
                     "the settings changed since the commands a check runs were shown".to_string(),
                 ));
             }
-            let now = shed_source::time::now_unix();
-            let deadline = shed_provision::format_time(now + 3600);
-            let (request, named) = match of {
-                PreviewOf::Everything => {
-                    let p =
-                        shed_provision_providers::preview(&settings, now, &answerer.reader, &key);
-                    return Ok(json!({"server": server, "shed": null, "runs": runs, "preview": p}));
-                }
-                PreviewOf::Shed(doc) => (
-                    super::preview::request_for(&doc, Reason::Provision, &deadline)
-                        .map_err(|e| ("bad_shed".to_string(), e))?,
-                    true,
-                ),
-                PreviewOf::Target { backend, repo } => (
-                    super::preview::request_for_target(
-                        &backend,
-                        repo.as_deref(),
-                        Reason::Create,
-                        &deadline,
-                    )
-                    .map_err(|e| ("bad_request".to_string(), e.to_string()))?,
-                    false,
-                ),
+            let Some((request, named)) = target else {
+                let p = shed_provision_providers::preview(&settings, now, &answerer.reader, &key);
+                let not_run: Vec<Value> = not_run(&settings)
+                    .into_iter()
+                    .map(|name| json!({"provider": name, "why": PICK_A_SERVER}))
+                    .collect();
+                return Ok(json!({
+                    "server": server, "shed": null, "runs": runs,
+                    "run_revisions": run_revisions, "preview": p,
+                    "not_run": not_run, "plugins_unsafe": unsafe_words,
+                }));
             };
             // A preview is asked for by a person and bounded by each command's own
-            // timeout, as before: it has no budget.
-            let built = shed_provision_providers::build_answer(
+            // timeout, as before: it has no budget. Its plugins share one of
+            // CHECK_PLUGIN_BUDGET, are told it is a Check, and are given its end as
+            // their deadline.
+            let mut opts = answerer.plugins.opts(&settings);
+            opts.check = true;
+            opts.budget = Some(std::time::Instant::now() + CHECK_PLUGIN_BUDGET);
+            opts.deadline = Some(shed_provision::format_time(
+                now + CHECK_PLUGIN_BUDGET.as_secs() as i64,
+            ));
+            let built = shed_provision_providers::build_answer_with(
                 &settings,
+                &opts,
                 &request,
                 &server,
                 now,
@@ -669,7 +860,52 @@ impl DeliveryRuntime {
                     "project_dir": request.shed.project_dir,
                 },
                 "runs": runs,
+                "run_revisions": run_revisions,
                 "preview": built.preview,
+                "plugins_unsafe": unsafe_words,
+            }))
+        })
+        .await
+        .map_err(|e| ("preview_failed".to_string(), e.to_string()))?
+    }
+
+    /// `delivery.check_plan`: what a [`Self::preview`] of `of` would run, from the
+    /// settings as they read now and the shed document `of` carries (the server's, read
+    /// for this call), without running, describing or reading anything else: `runs`
+    /// and `run_revisions` (what a guarded preview is then held to), and `not_run`, the
+    /// plugins that are on and that a preview with no request lists as not run. The view
+    /// shows this list in Check's note, and reads it again when the guard refuses.
+    pub async fn check_plan(&self, server: &str, of: PreviewOf) -> Result<Value, (String, String)> {
+        let answerer = self.answerer.clone();
+        let server = server.to_string();
+        tokio::task::spawn_blocking(move || {
+            let loaded = settings_file::load(&answerer.settings_path);
+            let settings = loaded
+                .usable()
+                .map_err(|e| ("settings_unreadable".to_string(), e))?;
+            let now = shed_source::time::now_unix();
+            let deadline = shed_provision::format_time(now + 3600);
+            let target = preview_target(of, &deadline)?;
+            let commands = settings_file::commands_run(
+                &settings,
+                target.as_ref().map(|(r, _)| (server.as_str(), r)),
+                answerer.plugins.revision_key(),
+            );
+            let shed = match &target {
+                Some((r, true)) => json!(r.shed.name),
+                _ => Value::Null,
+            };
+            let not_run = if target.is_none() {
+                not_run(&settings)
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "server": server,
+                "shed": shed,
+                "runs": commands.iter().map(|c| c.label.clone()).collect::<Vec<_>>(),
+                "run_revisions": commands.iter().map(|c| c.revision.clone()).collect::<Vec<_>>(),
+                "not_run": not_run,
             }))
         })
         .await
@@ -698,6 +934,12 @@ impl DeliveryRuntime {
             None => true,
         }
     }
+}
+
+/// The answerer `rt`'s streams call, for tests that answer a request directly.
+#[cfg(test)]
+pub(crate) fn tests_answering(rt: &DeliveryRuntime) -> impl Answerer {
+    Answering(rt.answerer.clone())
 }
 
 /// The servers to hold a stream on: the shed CLI config's, redirected in test mode.
@@ -756,6 +998,11 @@ mod tests {
             reader: DiskReader::new(home, None),
             key: Ok(FingerprintKey::from_bytes([1; 32])),
             recent: Mutex::new(VecDeque::new()),
+            plugins: PluginHost::new(
+                DiskReader::new(home, None),
+                home.join("plugin-logs"),
+                FingerprintKey::from_bytes([3; 32]),
+            ),
         }
     }
 
@@ -885,6 +1132,11 @@ mod tests {
             reader: DiskReader::new(dir.path(), None),
             key: Ok(shed_provision::FingerprintKey::from_bytes([1; 32])),
             recent: Mutex::new(VecDeque::new()),
+            plugins: PluginHost::new(
+                DiskReader::new(dir.path(), None),
+                dir.path().join("logs"),
+                FingerprintKey::from_bytes([3; 32]),
+            ),
         };
         let mut r = request(None);
         r.deadline = shed_provision::format_time(shed_source::time::now_unix());
@@ -1015,7 +1267,7 @@ mod tests {
                 .collect()
         };
         let both = rt
-            .preview("mini", target("vz", Some("example/widgets")), None)
+            .preview("mini", target("vz", Some("example/widgets")), None, None)
             .await
             .unwrap();
         assert_eq!(names(&both), ["files..npmrc", "files..env"]);
@@ -1031,32 +1283,142 @@ mod tests {
         assert!(!both.to_string().contains("SENTINEL"), "{both}");
         // Another backend, another repository, no repository, another server.
         let home = rt
-            .preview("mini", target("remote", Some("example/widgets")), None)
+            .preview(
+                "mini",
+                target("remote", Some("example/widgets")),
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(names(&home), ["files..env"]);
-        let none = rt.preview("mini", target("vz", None), None).await.unwrap();
+        let none = rt
+            .preview("mini", target("vz", None), None, None)
+            .await
+            .unwrap();
         assert_eq!(names(&none), ["files..npmrc"]);
         let other = rt
-            .preview("other", target("vz", Some("example/widgets")), None)
+            .preview("other", target("vz", Some("example/widgets")), None, None)
             .await
             .unwrap();
         assert!(names(&other).is_empty(), "{other}");
         // What it ran is in the answer; held to another list it runs nothing.
         assert_eq!(both["runs"], json!([]));
         let e = rt
-            .preview("mini", target("vz", None), Some(vec!["gh".into()]))
+            .preview(
+                "mini",
+                target("vz", None),
+                Some(vec!["gh".into()]),
+                Some(vec!["x".into()]),
+            )
             .await
             .unwrap_err();
         assert_eq!(e.0, "settings_changed");
-        rt.preview("mini", target("vz", None), Some(vec![]))
+        rt.preview("mini", target("vz", None), Some(vec![]), Some(vec![]))
             .await
             .unwrap();
+        // A guard is labels and revisions together, or neither.
+        for (runs, revisions) in [(Some(vec![]), None), (None, Some(vec![]))] {
+            let e = rt
+                .preview("mini", target("vz", None), runs, revisions)
+                .await
+                .unwrap_err();
+            assert_eq!(e.0, "bad_request");
+        }
         // A target the request cannot be drawn for is refused, not guessed.
         for (b, r) in [("docker", None), ("vz", Some("widgets"))] {
-            let e = rt.preview("mini", target(b, r), None).await.unwrap_err();
+            let e = rt
+                .preview("mini", target(b, r), None, None)
+                .await
+                .unwrap_err();
             assert_eq!(e.0, "bad_request", "{b} {r:?}");
         }
+        rt.drain();
+    }
+
+    /// `delivery.check_plan`: what a Check would run, judged against the shed document
+    /// it is given (a shed recreated under the same name with another repository is
+    /// judged as it is now), from the settings as they read now, with nothing run.
+    #[tokio::test]
+    async fn a_check_plan_lists_what_a_check_runs_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ran.log");
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\necho ran >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings_path = dir.path().join("delivery.toml");
+        std::fs::write(
+            &settings_path,
+            format!(
+                "[github]\nenabled = true\ngh = \"{}\"\nonly = {{ repos = [\"example/widgets\"] }}\n\
+                 [plugins.vault]\nenabled = true\ncommand = [\"{}\"]\n",
+                gh.display(),
+                gh.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let opts = DeliveryOptions {
+            shed_config_path: PathBuf::new(),
+            settings_path,
+            key_path: dir.path().join("key"),
+            known_hosts: String::new(),
+            mock_base_url: None,
+            unreachable_hosts: Default::default(),
+            reader: DiskReader::new(dir.path(), None),
+            rescan: RESCAN,
+            service_recheck: shed_source::delivery::SERVICE_RECHECK,
+            paused_path: dir.path().join("paused.json"),
+        };
+        let machine = MachineIdentity {
+            id: "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b".into(),
+            name: "ada laptop".into(),
+        };
+        let rt = tokio::task::spawn_blocking(move || {
+            DeliveryRuntime::start(&tokio::runtime::Handle::current(), opts, Ok(machine), None)
+        })
+        .await
+        .unwrap();
+        let doc =
+            |repo: &str| PreviewOf::Shed(json!({"name": "widgets", "backend": "vz", "repo": repo}));
+        let plan = rt
+            .check_plan("mini", doc("git@git.example.test:example/widgets.git"))
+            .await
+            .unwrap();
+        let runs = plan["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{plan}");
+        assert_eq!(runs[0], "gh");
+        assert!(
+            runs[1].as_str().unwrap().starts_with("plugin:vault:"),
+            "{plan}"
+        );
+        assert_eq!(plan["run_revisions"].as_array().unwrap().len(), 2);
+        assert_eq!(plan["shed"], "widgets");
+        assert_eq!(plan["not_run"], json!([]));
+        // The same name, recreated with another repository: gh's scope leaves it out.
+        let other = rt
+            .check_plan("mini", doc("git@git.example.test:example/other.git"))
+            .await
+            .unwrap();
+        assert_eq!(other["runs"].as_array().unwrap().len(), 1, "{other}");
+        assert_eq!(other["runs"][0], plan["runs"][1]);
+        // The plan is what a guarded preview is held to.
+        let e = rt
+            .preview(
+                "mini",
+                doc("git@git.example.test:example/other.git"),
+                serde_json::from_value(plan["runs"].clone()).unwrap(),
+                serde_json::from_value(plan["run_revisions"].clone()).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, "settings_changed");
+        // Everything: no request, so the plugin is not run.
+        let all = rt.check_plan("", PreviewOf::Everything).await.unwrap();
+        assert_eq!(all["runs"], json!(["gh"]));
+        assert_eq!(all["not_run"], json!(["vault"]));
+        assert_eq!(all["shed"], Value::Null);
+        assert!(!log.exists(), "a plan ran a command");
         rt.drain();
     }
 

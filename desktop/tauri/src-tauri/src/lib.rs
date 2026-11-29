@@ -985,10 +985,21 @@ fn delivery_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     Ok(delivery_runtime(&app)?.status())
 }
 
-/// `delivery.describe`.
+/// `delivery.describe`: never waits for a plugin.
 #[tauri::command]
-fn delivery_describe() -> serde_json::Value {
-    delivery::describe()
+fn delivery_describe(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    Ok(delivery::describe(&*delivery_runtime(&app)?))
+}
+
+/// `delivery.plugin_reload`: a plugin described again. The error is `{code, message}`.
+#[tauri::command]
+fn delivery_plugin_reload(
+    app: tauri::AppHandle,
+    name: String,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let rt = delivery_runtime(&app)
+        .map_err(|m| serde_json::json!({ "code": "unavailable", "message": m }))?;
+    delivery::plugin_reload(&rt, &name).map_err(coded_refusal)
 }
 
 /// `delivery.recent`.
@@ -999,19 +1010,32 @@ fn delivery_recent(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
 
 /// `delivery.settings`.
 #[tauri::command]
-fn delivery_settings(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    Ok(delivery_runtime(&app)?.settings())
+fn delivery_settings(
+    app: tauri::AppHandle,
+    env: tauri::State<'_, Env>,
+    refresh: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    // `refresh: false`: the Check's guard, which starts no `describe`.
+    Ok(delivery::settings(
+        &*delivery_runtime(&app)?,
+        &env.delivery_settings_path,
+        refresh.unwrap_or(true),
+    ))
 }
 
 /// `delivery.set`. `base` is the provider's `config` as the form read it, as JSON text
 /// (text, so a provider not set up, `"null"`, is told from no base at all); a table
-/// changed since is refused `conflict`. The error is `{code, message}`.
+/// changed since is refused `conflict`. `revision` is a plugin's, as its row gave it.
+/// The error is `{code, message}`.
 #[tauri::command]
 fn delivery_set(
     app: tauri::AppHandle,
+    env: tauri::State<'_, Env>,
     provider: String,
     config: serde_json::Value,
     base: Option<String>,
+    base_stored: Option<Vec<String>>,
+    revision: Option<String>,
 ) -> Result<serde_json::Value, serde_json::Value> {
     let rt = delivery_runtime(&app)
         .map_err(|m| serde_json::json!({ "code": "unavailable", "message": m }))?;
@@ -1028,20 +1052,32 @@ fn delivery_set(
             )))
         }
     };
-    delivery::set(&rt, &provider, &config, base.as_ref()).map_err(coded_refusal)
+    delivery::set(
+        &rt,
+        &env.delivery_settings_path,
+        &provider,
+        &config,
+        base.as_ref(),
+        base_stored.as_deref(),
+        revision.as_deref(),
+    )
+    .map_err(coded_refusal)
 }
 
 /// `delivery.preview` (the Credentials view's Check). The error is `{code, message}`;
 /// the view words it from the code alone.
 #[tauri::command]
+// A command's arguments are the page's call's members, one each.
+#[allow(clippy::too_many_arguments)]
 async fn delivery_preview(
     app: tauri::AppHandle,
     backend: tauri::State<'_, Arc<Backend>>,
-    server: String,
+    server: Option<String>,
     shed: Option<String>,
     vm_backend: Option<String>,
     repo: Option<String>,
     runs: Option<Vec<String>>,
+    run_revisions: Option<Vec<String>>,
 ) -> Result<serde_json::Value, serde_json::Value> {
     let rt = delivery_runtime(&app)
         .map_err(|m| serde_json::json!({ "code": "unavailable", "message": m }))?;
@@ -1050,10 +1086,45 @@ async fn delivery_preview(
         backend: vm_backend.as_deref().filter(|s| !s.is_empty()),
         repo: repo.as_deref().filter(|s| !s.is_empty()),
         expect_runs: runs,
+        expect_revisions: run_revisions,
     };
-    delivery::preview(&rt, &resolver(&app, &backend), &server, p)
-        .await
-        .map_err(coded_refusal)
+    delivery::preview(
+        &rt,
+        &resolver(&app, &backend),
+        server.as_deref().filter(|s| !s.is_empty()),
+        p,
+    )
+    .await
+    .map_err(coded_refusal)
+}
+
+/// `delivery.check_plan` (what the Credentials view's Check of a shed runs, read before
+/// it runs). The error is `{code, message}`; the view words it from the code alone.
+#[tauri::command]
+async fn delivery_check_plan(
+    app: tauri::AppHandle,
+    backend: tauri::State<'_, Arc<Backend>>,
+    server: Option<String>,
+    shed: Option<String>,
+    vm_backend: Option<String>,
+    repo: Option<String>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let rt = delivery_runtime(&app)
+        .map_err(|m| serde_json::json!({ "code": "unavailable", "message": m }))?;
+    let p = delivery::PreviewParams {
+        shed: shed.as_deref().filter(|s| !s.is_empty()),
+        backend: vm_backend.as_deref().filter(|s| !s.is_empty()),
+        repo: repo.as_deref().filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
+    delivery::check_plan(
+        &rt,
+        &resolver(&app, &backend),
+        server.as_deref().filter(|s| !s.is_empty()),
+        p,
+    )
+    .await
+    .map_err(coded_refusal)
 }
 
 /// `shed.delivery`.
@@ -1319,10 +1390,12 @@ pub fn run() {
             source_unbind,
             delivery_status,
             delivery_describe,
+            delivery_plugin_reload,
             delivery_recent,
             delivery_settings,
             delivery_set,
             delivery_preview,
+            delivery_check_plan,
             shed_delivery,
             shed_provision,
             activity_server_list,

@@ -1,10 +1,12 @@
 //! What a named shed would be delivered (`delivery.preview`): the request its server
 //! would send, rebuilt from the shed document as the server builds it
-//! (`internal/config/delivery_record.go`: `DeliveryRequestShed`, `repoOwnerName`), and
+//! (`internal/config/delivery_record.go`: `DeliveryRequestShed`, `repoOwnerName`, and
+//! its bounds on the repository's URL and owner/name), and
 //! the answer the providers would give, shown redacted: names, targets, stages, sizes,
 //! fingerprints and problems, never a value.
 
 use serde_json::Value;
+use shed_provision::limits::{MAX_REPO_NAME_BYTES, MAX_URL_BYTES};
 use shed_provision::{Backend, Reason, Request, RequestRepo, RequestShed};
 
 /// The shed user's home, which the server never sends as a project directory.
@@ -32,17 +34,43 @@ pub fn repo_owner_name(url: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
-/// A URL with any `user[:password]@` removed from its authority.
+/// A URL with its userinfo removed as the server removes it
+/// (`internal/remote/provider/spec.go`: `StripRepoUserinfo`): the whole `user[:password]@`
+/// from a URL with a scheme, except that on `ssh`, `git+ssh` and `ssh+git` (any case) the
+/// login is kept and only a password goes. A value with no scheme, or no `@` in its
+/// authority, is as it was.
 fn strip_userinfo(url: &str) -> String {
-    if let Some((scheme, after)) = url.split_once("://") {
-        let (authority, path) = match after.find('/') {
-            Some(i) => (&after[..i], &after[i..]),
-            None => (after, ""),
-        };
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        return format!("{scheme}://{host}{path}");
+    let Some((scheme, after)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = match after.find('/') {
+        Some(i) => (&after[..i], &after[i..]),
+        None => (after, ""),
+    };
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    let login = userinfo.split(':').next().unwrap_or("");
+    let ssh = ["ssh", "git+ssh", "ssh+git"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s));
+    if ssh && !login.is_empty() {
+        format!("{scheme}://{login}@{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}")
     }
-    url.to_string()
+}
+
+/// The repository a request carries for `url` (already stripped of its userinfo), as
+/// the server bounds it (`DeliveryRequestShed`): none when the URL is over
+/// [`MAX_URL_BYTES`], and no owner/name when that is over [`MAX_REPO_NAME_BYTES`] (or the
+/// URL does not parse to one). Both are counted in bytes.
+pub fn bounded_repo(url: String) -> Option<RequestRepo> {
+    if url.is_empty() || url.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let name = repo_owner_name(&url).filter(|n| n.len() <= MAX_REPO_NAME_BYTES);
+    Some(RequestRepo { url, name })
 }
 
 fn text<'a>(doc: &'a Value, key: &str) -> Option<&'a str> {
@@ -58,13 +86,7 @@ pub fn request_for(doc: &Value, reason: Reason, deadline: &str) -> Result<Reques
         .and_then(Backend::from_name)
         .ok_or("the shed document names no backend delivery knows")?;
     let landing = text(doc, "landing_dir").unwrap_or("");
-    let repo = text(doc, "repo").map(|url| {
-        let url = strip_userinfo(url);
-        RequestRepo {
-            name: repo_owner_name(&url),
-            url,
-        }
-    });
+    let repo = text(doc, "repo").and_then(|url| bounded_repo(strip_userinfo(url)));
     let local_dir = doc
         .get("project_mounts")
         .and_then(Value::as_array)
@@ -113,21 +135,17 @@ pub fn request_for_target(
 ) -> Result<Request, String> {
     let backend =
         Backend::from_name(backend).ok_or("the backend is one of firecracker, vz and remote")?;
-    let repo = match repo.map(str::trim).filter(|r| !r.is_empty()) {
-        None => None,
+    // The project directory is where the server clones the repository, whatever the
+    // request may carry of it: the server leaves a URL or an owner/name over its bound
+    // out of the request ([`bounded_repo`]), not out of the shed.
+    let (repo, project_dir) = match repo.map(str::trim).filter(|r| !r.is_empty()) {
+        None => (None, None),
         Some(r) => {
             let name = repo_owner_name(r).ok_or("the repository is an owner/name")?;
-            Some(RequestRepo {
-                url: strip_userinfo(r),
-                name: Some(name),
-            })
+            let dir = name.rsplit('/').next().map(|n| format!("{HOME}/{n}"));
+            (bounded_repo(strip_userinfo(r)), dir)
         }
     };
-    let project_dir = repo
-        .as_ref()
-        .and_then(|r| r.name.as_deref())
-        .and_then(|n| n.rsplit('/').next())
-        .map(|n| format!("{HOME}/{n}"));
     Ok(Request {
         id: PREVIEW_REQUEST_ID.to_string(),
         reason,
@@ -148,6 +166,77 @@ pub fn request_for_target(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The Credentials view (`ui/src/lib/credentials.ts`, `repoOwnerName` and
+    /// `rustTrim`) parses a Check's repository by the same rules: the same cases are in
+    /// `ui/test/credentials.test.mjs` ("the same owner/name cases as the app").
+    #[test]
+    fn a_target_repository_parses_as_the_view_parses_it() {
+        let name = |r: &str| {
+            request_for_target("vz", Some(r), Reason::Create, "2999-01-01T00:00:00Z")
+                .ok()
+                .map(|q| q.repo_name().unwrap_or("").to_string())
+        };
+        for (input, want) in [
+            ("example/widgets", Some("example/widgets")),
+            ("\u{85}example/widgets.git\u{85}", Some("example/widgets")),
+            ("\u{feff}a/b", Some("\u{feff}a/b")),
+            ("https://ada:pw@git.example.test/a/b.git", Some("a/b")),
+            ("owner/.git", None),
+            ("owner/repo?x", None),
+            ("a/b/c", None),
+            ("widgets", None),
+        ] {
+            assert_eq!(name(input).as_deref(), want, "{input:?}");
+        }
+    }
+
+    /// The server's bounds on the repository, counted in bytes after the userinfo is
+    /// stripped: the shared cases (`crates/fixtures/delivery/check-bounds.json`), which
+    /// the Credentials view's tests hold its own Check to as well.
+    #[test]
+    fn the_repository_is_bounded_as_the_server_bounds_it() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../fixtures/delivery/check-bounds.json"))
+                .unwrap();
+        let part = |v: &Value| {
+            v[0].as_str()
+                .unwrap()
+                .repeat(v[1].as_u64().unwrap() as usize)
+        };
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 14);
+        for c in cases {
+            let login = if c.get("login").is_some() {
+                format!(
+                    "{}{}",
+                    part(&c["login"]),
+                    c["after_login"].as_str().unwrap()
+                )
+            } else {
+                String::new()
+            };
+            let url = format!(
+                "{}{login}{}/{}{}",
+                c["prefix"].as_str().unwrap(),
+                part(&c["owner"]),
+                part(&c["name"]),
+                c["suffix"].as_str().unwrap()
+            );
+            let (repo, named) = (c["repo"].as_bool().unwrap(), c["named"].as_bool().unwrap());
+            let what = format!("{} bytes: {c}", url.len());
+            let doc = json!({"name": "a", "backend": "vz", "repo": url});
+            let from_doc = request_for(&doc, Reason::Provision, "x").unwrap();
+            let target = request_for_target("vz", Some(&url), Reason::Create, "x").unwrap();
+            for r in [from_doc, target] {
+                assert_eq!(r.shed.repo.is_some(), repo, "{what}");
+                assert_eq!(r.repo_name().is_some(), named, "{what}");
+                if let Some(repo) = &r.shed.repo {
+                    assert!(!repo.url.contains("secret"), "{what}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_target_request_is_a_new_shed_with_its_repository() {
@@ -209,10 +298,28 @@ mod tests {
         ] {
             assert_eq!(repo_owner_name(url).as_deref(), want, "{url}");
         }
-        assert_eq!(
-            strip_userinfo("https://ada:pw@git.example.test/a/b"),
-            "https://git.example.test/a/b"
-        );
+        for (url, want) in [
+            (
+                "https://ada:pw@git.example.test/a/b",
+                "https://git.example.test/a/b",
+            ),
+            (
+                "ssh://ada:pw@git.example.test/a/b",
+                "ssh://ada@git.example.test/a/b",
+            ),
+            (
+                "GIT+SSH://ada@git.example.test/a/b",
+                "GIT+SSH://ada@git.example.test/a/b",
+            ),
+            (
+                "ssh+git://:pw@git.example.test/a/b",
+                "ssh+git://git.example.test/a/b",
+            ),
+            ("ssh://git.example.test/a/b", "ssh://git.example.test/a/b"),
+            ("git@git.example.test:a/b", "git@git.example.test:a/b"),
+        ] {
+            assert_eq!(strip_userinfo(url), want, "{url}");
+        }
     }
 
     #[test]

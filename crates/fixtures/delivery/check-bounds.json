@@ -1,0 +1,221 @@
+{
+  "about": "The server's bounds on a delivery request's repository (internal/config/delivery_record.go: DeliveryRequestShed, with delivery.MaxURLBytes 2048 and delivery.MaxRepoNameBytes 255, both counted in UTF-8 bytes after the userinfo is stripped as provider.StripRepoUserinfo strips it: the login kept on ssh, git+ssh and ssh+git): a URL over its bound leaves the repository out; an owner/name over its bound leaves the name out. Each case's URL is prefix + login + after_login (when the case has a login) + owner + '/' + name + suffix, where owner and name are [text, count] (text repeated count times). `repo`: the request carries the repository; `named`: it carries its owner/name. Read by the server's tests (internal/config, through DeliveryRequestShed), shed-desktop-core (delivery::preview) and the Credentials view's tests (desktop/tauri/ui/test/credentials.test.mjs).",
+  "cases": [
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "a",
+        127
+      ],
+      "name": [
+        "b",
+        127
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": true
+    },
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "a",
+        127
+      ],
+      "name": [
+        "b",
+        128
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": false
+    },
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "a",
+        130
+      ],
+      "name": [
+        "b",
+        130
+      ],
+      "suffix": ".git",
+      "repo": true,
+      "named": false
+    },
+    {
+      "prefix": "git@git.example.test:",
+      "owner": [
+        "é",
+        64
+      ],
+      "name": [
+        "b",
+        126
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": true
+    },
+    {
+      "prefix": "git@git.example.test:",
+      "owner": [
+        "é",
+        64
+      ],
+      "name": [
+        "b",
+        127
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": false
+    },
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        2021
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": false
+    },
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        2022
+      ],
+      "suffix": "",
+      "repo": false,
+      "named": false
+    },
+    {
+      "prefix": "https://ada:secret@git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        2021
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": false
+    },
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "é",
+        1
+      ],
+      "name": [
+        "b",
+        2020
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": false
+    },
+    {
+      "prefix": "https://git.example.test/",
+      "owner": [
+        "é",
+        1
+      ],
+      "name": [
+        "b",
+        2021
+      ],
+      "suffix": "",
+      "repo": false,
+      "named": false
+    },
+    {
+      "prefix": "ssh://",
+      "login": [
+        "l",
+        2022
+      ],
+      "after_login": ":secret@git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        1
+      ],
+      "suffix": "",
+      "repo": false,
+      "named": false
+    },
+    {
+      "prefix": "ssh://",
+      "login": [
+        "l",
+        2021
+      ],
+      "after_login": ":secret@git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        1
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": true
+    },
+    {
+      "prefix": "Git+SSH://",
+      "login": [
+        "l",
+        2018
+      ],
+      "after_login": "@git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        1
+      ],
+      "suffix": "",
+      "repo": false,
+      "named": false
+    },
+    {
+      "prefix": "https://",
+      "login": [
+        "l",
+        2022
+      ],
+      "after_login": ":secret@git.example.test/",
+      "owner": [
+        "a",
+        1
+      ],
+      "name": [
+        "b",
+        1
+      ],
+      "suffix": "",
+      "repo": true,
+      "named": true
+    }
+  ]
+}

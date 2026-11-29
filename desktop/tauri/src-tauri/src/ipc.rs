@@ -1261,11 +1261,27 @@ impl Handler {
                 Ok(crate::source::list(&servers, rt.as_deref()).await)
             }
             "source.unbind" => self.source_unbind(params).await,
-            "delivery.describe" => Ok(crate::delivery::describe()),
+            "delivery.describe" => Ok(crate::delivery::describe(&*self.delivery_rt()?)),
+            "delivery.plugin_reload" => {
+                let name = req_str(params, "name")?;
+                crate::delivery::plugin_reload(&*self.delivery_rt()?, name)
+            }
             "delivery.recent" => Ok(crate::delivery::recent(&*self.delivery_rt()?)),
             // -- provisioning by delivery (plan 039 A6; `crate::delivery`) --
             "delivery.status" => Ok(self.delivery_rt()?.status()),
-            "delivery.settings" => Ok(self.delivery_rt()?.settings()),
+            "delivery.settings" => {
+                // `refresh: false`: the Check's guard, which starts no `describe`.
+                let refresh = match params.get("refresh") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(err("bad_request", "'refresh' must be a bool")),
+                };
+                Ok(crate::delivery::settings(
+                    &*self.delivery_rt()?,
+                    &self.env.delivery_settings_path,
+                    refresh,
+                ))
+            }
             "delivery.set" => {
                 let provider = req_str(params, "provider")?;
                 let config = params
@@ -1273,10 +1289,46 @@ impl Handler {
                     .ok_or_else(|| err("bad_request", "missing 'config' (null removes)"))?;
                 // `base` absent: no compare; present (null included): compare-and-swap.
                 let base = params.get("base");
-                crate::delivery::set(&*self.delivery_rt()?, provider, config, base)
+                // A plugin's revision, as its row gave it.
+                let revision = opt_str(params, "revision")?;
+                // A plugin's `stored`, as the form was drawn from it: part of the base.
+                let base_stored = match params.get("base_stored") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(serde_json::from_value::<Vec<String>>(v.clone()).map_err(
+                        |_| err("bad_request", "'base_stored' must be a list of strings"),
+                    )?),
+                };
+                crate::delivery::set(
+                    &*self.delivery_rt()?,
+                    &self.env.delivery_settings_path,
+                    provider,
+                    config,
+                    base,
+                    base_stored.as_deref(),
+                    revision,
+                )
+            }
+            "delivery.check_plan" => {
+                // What a `delivery.preview` of the same params would run; none runs.
+                let server = opt_str(params, "server")?.filter(|s| !s.is_empty());
+                if params.get("runs").is_some() || params.get("run_revisions").is_some() {
+                    return Err(err(
+                        "bad_request",
+                        "a check plan takes no runs or run_revisions",
+                    ));
+                }
+                let p = crate::delivery::PreviewParams {
+                    shed: opt_str(params, "shed")?,
+                    backend: opt_str(params, "backend")?,
+                    repo: opt_str(params, "repo")?,
+                    ..Default::default()
+                };
+                crate::delivery::check_plan(&*self.delivery_rt()?, &self.resolver(), server, p)
+                    .await
             }
             "delivery.preview" => {
-                let server = req_str(params, "server")?;
+                // None only for a preview of everything (no shed, backend or repo).
+                let server = opt_str(params, "server")?.filter(|s| !s.is_empty());
                 let p = crate::delivery::PreviewParams {
                     shed: opt_str(params, "shed")?,
                     backend: opt_str(params, "backend")?,
@@ -1288,6 +1340,12 @@ impl Handler {
                                 |_| err("bad_request", "'runs' must be a list of strings"),
                             )?)
                         }
+                    },
+                    expect_revisions: match params.get("run_revisions") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(serde_json::from_value::<Vec<String>>(v.clone()).map_err(
+                            |_| err("bad_request", "'run_revisions' must be a list of strings"),
+                        )?),
                     },
                 };
                 crate::delivery::preview(&*self.delivery_rt()?, &self.resolver(), server, p).await
@@ -1321,7 +1379,9 @@ impl Handler {
             | "ui.type_delivery_field"
             | "ui.fill_check"
             | "ui.press_check" => {
-                let (event, payload) = crate::delivery::ui_door(self.env.test_mode, op, params)?;
+                let plugins = crate::delivery::registered_plugins(&self.env.delivery_settings_path);
+                let (event, payload) =
+                    crate::delivery::ui_door_with(self.env.test_mode, op, params, &plugins)?;
                 if op == "ui.show_shed_delivery" {
                     present_main_window(&self.app);
                 }
