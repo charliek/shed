@@ -1224,8 +1224,17 @@ mod tests {
             Ok(stat) => stat
                 .rsplit_once(") ")
                 .is_some_and(|(_, rest)| !rest.starts_with('Z')),
-            // No /proc (macOS): it answered signal 0.
-            Err(_) => !cfg!(target_os = "linux"),
+            // No /proc (macOS): a zombie still answers signal 0, so ask `ps` for its state.
+            Err(_) if !cfg!(target_os = "linux") => std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| {
+                    let state = String::from_utf8_lossy(&o.stdout);
+                    let state = state.trim();
+                    !state.is_empty() && !state.starts_with('Z')
+                })
+                .unwrap_or(true),
+            Err(_) => false,
         }
     }
 
