@@ -1,0 +1,17 @@
+{
+  "id": "q7widgetsrepoaaaaaaaaaaaaa",
+  "title": "widgets",
+  "version": 2,
+  "vault": {"id": "devvaultidaaaaaaaaaaaaaaaa", "name": "Dev"},
+  "category": "SECURE_NOTE",
+  "last_edited_by": "LASTEDITORAAAAAAAAAAAAAAAA",
+  "created_at": "2026-11-02T10:00:00Z",
+  "updated_at": "2026-11-02T10:00:00Z",
+  "tags": ["shed:example/widgets"],
+  "fields": [
+    {"id": "notesPlain", "type": "STRING", "purpose": "NOTES", "label": "notesPlain", "value": "not delivered", "reference": "op://Dev/widgets/notesPlain"},
+    {"id": "widgetskeyaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "env:WIDGETS_KEY", "value": "widgets-SENTINEL-VALUE-2", "reference": "op://Dev/widgets/env:WIDGETS_KEY"},
+    {"id": "widgetsenvaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "file:project:.env.local", "value": "WIDGETS_DB=postgres://db.example.test/widgets\n", "reference": "op://Dev/widgets/file:project:.env.local"},
+    {"id": "widgetscfgaaaaaaaaaaaaaaaa", "type": "STRING", "label": "file:.config/widgets/config.toml", "value": "endpoint = \"https://api.example.test\"\n", "reference": "op://Dev/widgets/file:.config/widgets/config.toml"}
+  ]
+}

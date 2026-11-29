@@ -1,0 +1,14 @@
+{
+  "id": "q7otherrepoaaaaaaaaaaaaaaa",
+  "title": "gadgets",
+  "version": 1,
+  "vault": {"id": "devvaultidaaaaaaaaaaaaaaaa", "name": "Dev"},
+  "category": "SECURE_NOTE",
+  "last_edited_by": "LASTEDITORAAAAAAAAAAAAAAAA",
+  "created_at": "2026-11-02T10:00:00Z",
+  "updated_at": "2026-11-02T10:00:00Z",
+  "tags": ["shed:example/gadgets"],
+  "fields": [
+    {"id": "gadgetskeyaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "env:GADGETS_KEY", "value": "gadgets-SENTINEL", "reference": "op://Dev/gadgets/env:GADGETS_KEY"}
+  ]
+}

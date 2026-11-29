@@ -1,0 +1,16 @@
+{
+  "id": "q7refusedmixaaaaaaaaaaaaaa",
+  "title": "mixed",
+  "version": 1,
+  "vault": {"id": "refusedvaultaaaaaaaaaaaaaa", "name": "Refused"},
+  "category": "SECURE_NOTE",
+  "last_edited_by": "LASTEDITORAAAAAAAAAAAAAAAA",
+  "created_at": "2026-11-03T10:00:00Z",
+  "updated_at": "2026-11-03T10:00:00Z",
+  "tags": ["shed"],
+  "fields": [
+    {"id": "apitokenaaaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "env:API_TOKEN", "value": "api-SENTINEL-VALUE-3", "reference": "op://Refused/mixed/env:API_TOKEN"},
+    {"id": "authkeysaaaaaaaaaaaaaaaaaa", "type": "STRING", "label": "file:.ssh/authorized_keys", "value": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKE refused@example.test\n", "reference": "op://Refused/mixed/file:.ssh/authorized_keys"},
+    {"id": "toolcfgaaaaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "file:.config/tool/token", "value": "tool-SENTINEL-VALUE-4", "reference": "op://Refused/mixed/file:.config/tool/token"}
+  ]
+}

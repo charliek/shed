@@ -1,0 +1,15 @@
+{
+  "id": "q7unicodecafeaaaaaaaaaaaaa",
+  "title": "café",
+  "version": 1,
+  "vault": {"id": "unicodevaultaaaaaaaaaaaaa", "name": "Unicode"},
+  "category": "SECURE_NOTE",
+  "last_edited_by": "LASTEDITORAAAAAAAAAAAAAAAA",
+  "created_at": "2026-11-05T10:00:00Z",
+  "updated_at": "2026-11-05T10:00:00Z",
+  "tags": ["shed"],
+  "fields": [
+    {"id": "cafeaaaaaaaaaaaaaaaaaaaaaa", "type": "CONCEALED", "label": "env:CAFE", "value": "café", "reference": "op://Unicode/café/env:CAFE"},
+    {"id": "naiveaaaaaaaaaaaaaaaaaaaaa", "type": "STRING", "label": "file:.config/naïve/note", "value": "naïve ✓\n", "reference": "op://Unicode/café/file:.config/naïve/note"}
+  ]
+}

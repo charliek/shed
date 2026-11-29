@@ -138,6 +138,15 @@ A person's bound machine is `this_machine`/`other_machine` with `fallback: "serv
 "Stop answering from here" is one unbind and no pause. IPC for it: `sources.list`, `source.unbind`,
 `delivery.describe`, `delivery.recent`, `credentials.dump`, `sidebar.dump`, `ui.fill_check`,
 `ui.press_check`, `ui.press_source_unbind` (the Preferences provisioning doors and the `source_status` command are gone).
+Credential plugins add rows to that view (plan 042 part B): `delivery.describe` lists each registered
+plugin after the five with `plugin: {state, error?, revision}` (`ok`, `pending` or `failed`; the view asks
+again every second while one is pending), and `delivery.plugin_reload {name}` drops its descriptor and
+describes it again. A plugin row has **Set up/Edit**, **Turn off** and **Reload**, never Remove; a form is
+saved against the keyed `revision` it was drawn from, and `ui/src/lib/credentials.ts` holds every word. Plugins
+are off while `delivery.toml` or its directory is not the person's alone (`plugins_unsafe`). A Check reads
+`delivery.settings` with `refresh: false` so the read that refuses it never starts a command edited by hand.
+The harness cell is `tools/shedtest/test_tauri_plugins.py` (the `hello` example; it fails, never skips,
+without `python3`). Docs: `docs/desktop/credential-plugins.md`.
 The egress decision feed (`src/egress.rs`, `shed_desktop_core::egress`) is the other
 long-lived consumer: `egress.recent` / `egress.status` / `egress.server_profiles`. Both
 drain first at shutdown (`Shutdown::set_source_drain`).
