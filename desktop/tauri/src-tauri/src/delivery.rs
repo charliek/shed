@@ -9,8 +9,9 @@
 //! | `delivery.plugin_reload` | `name` | drops a plugin's descriptor and describes it again; the new `delivery.describe` |
 //! | `delivery.recent` | — | `{recent}`: the answers this machine gave, newest first, redacted |
 //! | `delivery.settings` | — | `delivery.toml` as `{path, exists, error, plugins_unsafe, providers}`, a plugin's row with its `revision`, its Check `run` label and its `log` path |
-//! | `delivery.set` | `provider`, `config` (object, or null to remove), `base`?, `revision`? (a plugin's) | the new settings view |
+//! | `delivery.set` | `provider`, `config` (object, or null to remove), `base`?, `base_stored`?, `revision`? (a plugin's) | the new settings view |
 //! | `delivery.preview` | `server`, `shed`? or `backend` and `repo`?, `runs`? | what that shed (or a new shed on that backend with that repo) would get, redacted |
+//! | `delivery.check_plan` | as `delivery.preview`, no `runs` | what that preview would run (`runs`, `run_revisions`, `not_run`), from the settings and the shed document as they read now; runs nothing |
 //! | `shed.delivery` | `server`, `shed` | the shed document's delivery record, and the shed's effective egress |
 //! | `shed.provision` | `server`, `shed` | the provision's progress and its outcome |
 //! | `activity.server_list` | `limit`?, `cursor`?, `shed`? | the servers' activity, merged newest first |
@@ -288,12 +289,14 @@ pub fn recent(rt: &DeliveryRuntime) -> Value {
 /// A registered plugin takes the same flat shape and its `revision` as its row gave it
 /// (a registration or form changed since is `conflict`); its `command`, `env` and
 /// `timeout_seconds` can never be set here. Answers [`settings`].
+#[allow(clippy::too_many_arguments)]
 pub fn set(
     rt: &DeliveryRuntime,
     path: &Path,
     provider: &str,
     config: &Value,
     base: Option<&Value>,
+    base_stored: Option<&[String]>,
     revision: Option<&str>,
 ) -> Result<Value, OpError> {
     if !config.is_object() && !config.is_null() {
@@ -302,7 +305,7 @@ pub fn set(
     if base.is_some_and(|b| !b.is_object() && !b.is_null()) {
         return Err(bad("base is an object, or null for a provider not set up"));
     }
-    rt.set_with_revision(provider, config, base, revision)?;
+    rt.set_guarded(provider, config, base, base_stored, revision)?;
     Ok(settings(rt, path, true))
 }
 
@@ -357,6 +360,37 @@ pub async fn preview(
     server: Option<&str>,
     p: PreviewParams<'_>,
 ) -> Result<Value, OpError> {
+    let of = preview_of(servers, server, &p).await?;
+    rt.preview(server.unwrap_or(""), of, p.expect_runs, p.expect_revisions)
+        .await
+}
+
+/// `delivery.check_plan`: what a `delivery.preview` of the same shed or target would
+/// run (`runs`, `run_revisions`, and `not_run` for a preview of everything), from the
+/// settings as they read now and, for a shed, its document as the server sends it now,
+/// without running anything. The view's Check shows this list for a picked shed and
+/// holds the Check to it; a guard it refused reads it again. A guard sent with it is
+/// refused: a plan is what a guard is drawn from.
+pub async fn check_plan(
+    rt: &DeliveryRuntime,
+    servers: &crate::source::Resolver,
+    server: Option<&str>,
+    p: PreviewParams<'_>,
+) -> Result<Value, OpError> {
+    if p.expect_runs.is_some() || p.expect_revisions.is_some() {
+        return Err(bad("a check plan takes no runs or run_revisions"));
+    }
+    let of = preview_of(servers, server, &p).await?;
+    rt.check_plan(server.unwrap_or(""), of).await
+}
+
+/// What a preview (or a check plan) of `p` is of: the shed's document read from
+/// `server` for a named shed, a target, or everything (see [`preview`]).
+async fn preview_of(
+    servers: &crate::source::Resolver,
+    server: Option<&str>,
+    p: &PreviewParams<'_>,
+) -> Result<PreviewOf, OpError> {
     let everything = p.shed.is_none() && p.backend.is_none() && p.repo.is_none();
     let c = match server {
         Some(name) => Some(servers.client(name).await?),
@@ -367,7 +401,7 @@ pub async fn preview(
             ))
         }
     };
-    let of = match (p.shed, p.backend) {
+    Ok(match (p.shed, p.backend) {
         (Some(_), Some(_)) => return Err(bad("name a shed, or a backend and a repo, not both")),
         (Some(name), None) => {
             if p.repo.is_some() {
@@ -387,9 +421,7 @@ pub async fn preview(
         },
         (None, None) if p.repo.is_some() => return Err(bad("a repo needs a backend")),
         (None, None) => PreviewOf::Everything,
-    };
-    rt.preview(server.unwrap_or(""), of, p.expect_runs, p.expect_revisions)
-        .await
+    })
 }
 
 /// `shed.delivery`: the delivery record of the shed's document (null for a server
@@ -1284,19 +1316,19 @@ mod tests {
         ] {
             let mut c = config.clone();
             c[k] = v;
-            let e = set(&rt, &path, "hello", &c, Some(&base), Some(&rev)).unwrap_err();
+            let e = set(&rt, &path, "hello", &c, Some(&base), None, Some(&rev)).unwrap_err();
             assert_eq!(e.0, "bad_request", "{k}");
         }
         let mut c = config.clone();
         c["color"] = json!("green");
         assert_eq!(
-            set(&rt, &path, "hello", &c, Some(&base), Some(&rev))
+            set(&rt, &path, "hello", &c, Some(&base), None, Some(&rev))
                 .unwrap_err()
                 .0,
             "bad_request"
         );
         assert_eq!(
-            set(&rt, &path, "hello", &Value::Null, None, Some(&rev))
+            set(&rt, &path, "hello", &Value::Null, None, None, Some(&rev))
                 .unwrap_err()
                 .0,
             "bad_request"
@@ -1321,6 +1353,7 @@ mod tests {
             "hello",
             &json!({"enabled": true}),
             Some(&bare["config"]),
+            None,
             bare["revision"].as_str(),
         )
         .unwrap_err();
@@ -1329,12 +1362,20 @@ mod tests {
         config["enabled"] = json!(true);
         config["greeting"] = json!("howdy");
         assert_eq!(
-            set(&rt, &path, "hello", &config, Some(&base), Some("stale"))
-                .unwrap_err()
-                .0,
+            set(
+                &rt,
+                &path,
+                "hello",
+                &config,
+                Some(&base),
+                None,
+                Some("stale")
+            )
+            .unwrap_err()
+            .0,
             "conflict"
         );
-        let s = set(&rt, &path, "hello", &config, Some(&base), Some(&rev)).unwrap();
+        let s = set(&rt, &path, "hello", &config, Some(&base), None, Some(&rev)).unwrap();
         assert_eq!(row(&s)["config"], config);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[plugins.hello.config]"), "{text}");
@@ -1344,7 +1385,16 @@ mod tests {
         );
         assert!(text.contains("greeting = \"howdy\""), "{text}");
         // A set for a built-in keeps the plugin's table.
-        set(&rt, &path, "github", &json!({"enabled": false}), None, None).unwrap();
+        set(
+            &rt,
+            &path,
+            "github",
+            &json!({"enabled": false}),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert!(std::fs::read_to_string(&path)
             .unwrap()
             .contains("[plugins.hello.config]"));

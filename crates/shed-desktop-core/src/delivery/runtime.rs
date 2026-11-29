@@ -105,6 +105,37 @@ pub enum PreviewOf {
     },
 }
 
+/// The request a preview of `of` is answered for (and whether it names a shed), or none
+/// for a preview of everything.
+fn preview_target(
+    of: PreviewOf,
+    deadline: &str,
+) -> Result<Option<(shed_provision::Request, bool)>, (String, String)> {
+    Ok(match of {
+        PreviewOf::Everything => None,
+        PreviewOf::Shed(doc) => Some((
+            super::preview::request_for(&doc, Reason::Provision, deadline)
+                .map_err(|e| ("bad_shed".to_string(), e))?,
+            true,
+        )),
+        PreviewOf::Target { backend, repo } => Some((
+            super::preview::request_for_target(&backend, repo.as_deref(), Reason::Create, deadline)
+                .map_err(|e| ("bad_request".to_string(), e.to_string()))?,
+            false,
+        )),
+    })
+}
+
+/// The plugins that are on, by name: what a preview with no request lists as not run.
+fn not_run(settings: &shed_provision_providers::Settings) -> Vec<String> {
+    settings
+        .plugins
+        .iter()
+        .filter(|(_, p)| p.enabled)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// One answer, redacted.
 #[derive(Debug, Clone, Serialize)]
 pub struct Answered {
@@ -691,6 +722,19 @@ impl DeliveryRuntime {
         base: Option<&Value>,
         revision: Option<&str>,
     ) -> Result<Value, (String, String)> {
+        self.set_guarded(provider, config, base, None, revision)
+    }
+
+    /// [`Self::set_with_revision`], with a plugin's `stored` as the form was drawn from
+    /// it compared too ([`settings_file::set_resolved`]'s `base_stored`).
+    pub fn set_guarded(
+        &self,
+        provider: &str,
+        config: &Value,
+        base: Option<&Value>,
+        base_stored: Option<&[String]>,
+        revision: Option<&str>,
+    ) -> Result<Value, (String, String)> {
         let path = &self.opts.settings_path;
         let host = &self.answerer.plugins;
         // Held through the write, so a Reload cannot drop the descriptor this change is
@@ -702,6 +746,7 @@ impl DeliveryRuntime {
             provider,
             config,
             base,
+            base_stored,
             revision,
             &|name, p| host.descriptor(name, p),
             host.revision_key(),
@@ -756,24 +801,7 @@ impl DeliveryRuntime {
             // The request first: which plugins the Check runs is judged against it, as
             // the builder judges it. Everything has none to give a plugin: none runs,
             // and each is listed as not run.
-            let target = match of {
-                PreviewOf::Everything => None,
-                PreviewOf::Shed(doc) => Some((
-                    super::preview::request_for(&doc, Reason::Provision, &deadline)
-                        .map_err(|e| ("bad_shed".to_string(), e))?,
-                    true,
-                )),
-                PreviewOf::Target { backend, repo } => Some((
-                    super::preview::request_for_target(
-                        &backend,
-                        repo.as_deref(),
-                        Reason::Create,
-                        &deadline,
-                    )
-                    .map_err(|e| ("bad_request".to_string(), e.to_string()))?,
-                    false,
-                )),
-            };
+            let target = preview_target(of, &deadline)?;
             let commands = settings_file::commands_run(
                 &settings,
                 target.as_ref().map(|(r, _)| (server.as_str(), r)),
@@ -791,11 +819,9 @@ impl DeliveryRuntime {
             }
             let Some((request, named)) = target else {
                 let p = shed_provision_providers::preview(&settings, now, &answerer.reader, &key);
-                let not_run: Vec<Value> = settings
-                    .plugins
-                    .iter()
-                    .filter(|(_, p)| p.enabled)
-                    .map(|(name, _)| json!({"provider": name, "why": PICK_A_SERVER}))
+                let not_run: Vec<Value> = not_run(&settings)
+                    .into_iter()
+                    .map(|name| json!({"provider": name, "why": PICK_A_SERVER}))
                     .collect();
                 return Ok(json!({
                     "server": server, "shed": null, "runs": runs,
@@ -837,6 +863,49 @@ impl DeliveryRuntime {
                 "run_revisions": run_revisions,
                 "preview": built.preview,
                 "plugins_unsafe": unsafe_words,
+            }))
+        })
+        .await
+        .map_err(|e| ("preview_failed".to_string(), e.to_string()))?
+    }
+
+    /// `delivery.check_plan`: what a [`Self::preview`] of `of` would run, from the
+    /// settings as they read now and the shed document `of` carries (the server's, read
+    /// for this call), without running, describing or reading anything else: `runs`
+    /// and `run_revisions` (what a guarded preview is then held to), and `not_run`, the
+    /// plugins that are on and that a preview with no request lists as not run. The view
+    /// shows this list in Check's note, and reads it again when the guard refuses.
+    pub async fn check_plan(&self, server: &str, of: PreviewOf) -> Result<Value, (String, String)> {
+        let answerer = self.answerer.clone();
+        let server = server.to_string();
+        tokio::task::spawn_blocking(move || {
+            let loaded = settings_file::load(&answerer.settings_path);
+            let settings = loaded
+                .usable()
+                .map_err(|e| ("settings_unreadable".to_string(), e))?;
+            let now = shed_source::time::now_unix();
+            let deadline = shed_provision::format_time(now + 3600);
+            let target = preview_target(of, &deadline)?;
+            let commands = settings_file::commands_run(
+                &settings,
+                target.as_ref().map(|(r, _)| (server.as_str(), r)),
+                answerer.plugins.revision_key(),
+            );
+            let shed = match &target {
+                Some((r, true)) => json!(r.shed.name),
+                _ => Value::Null,
+            };
+            let not_run = if target.is_none() {
+                not_run(&settings)
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "server": server,
+                "shed": shed,
+                "runs": commands.iter().map(|c| c.label.clone()).collect::<Vec<_>>(),
+                "run_revisions": commands.iter().map(|c| c.revision.clone()).collect::<Vec<_>>(),
+                "not_run": not_run,
             }))
         })
         .await
@@ -1264,6 +1333,92 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e.0, "bad_request", "{b} {r:?}");
         }
+        rt.drain();
+    }
+
+    /// `delivery.check_plan`: what a Check would run, judged against the shed document
+    /// it is given (a shed recreated under the same name with another repository is
+    /// judged as it is now), from the settings as they read now, with nothing run.
+    #[tokio::test]
+    async fn a_check_plan_lists_what_a_check_runs_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ran.log");
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\necho ran >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let settings_path = dir.path().join("delivery.toml");
+        std::fs::write(
+            &settings_path,
+            format!(
+                "[github]\nenabled = true\ngh = \"{}\"\nonly = {{ repos = [\"example/widgets\"] }}\n\
+                 [plugins.vault]\nenabled = true\ncommand = [\"{}\"]\n",
+                gh.display(),
+                gh.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let opts = DeliveryOptions {
+            shed_config_path: PathBuf::new(),
+            settings_path,
+            key_path: dir.path().join("key"),
+            known_hosts: String::new(),
+            mock_base_url: None,
+            unreachable_hosts: Default::default(),
+            reader: DiskReader::new(dir.path(), None),
+            rescan: RESCAN,
+            service_recheck: shed_source::delivery::SERVICE_RECHECK,
+            paused_path: dir.path().join("paused.json"),
+        };
+        let machine = MachineIdentity {
+            id: "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b".into(),
+            name: "ada laptop".into(),
+        };
+        let rt = tokio::task::spawn_blocking(move || {
+            DeliveryRuntime::start(&tokio::runtime::Handle::current(), opts, Ok(machine), None)
+        })
+        .await
+        .unwrap();
+        let doc =
+            |repo: &str| PreviewOf::Shed(json!({"name": "widgets", "backend": "vz", "repo": repo}));
+        let plan = rt
+            .check_plan("mini", doc("git@git.example.test:example/widgets.git"))
+            .await
+            .unwrap();
+        let runs = plan["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{plan}");
+        assert_eq!(runs[0], "gh");
+        assert!(
+            runs[1].as_str().unwrap().starts_with("plugin:vault:"),
+            "{plan}"
+        );
+        assert_eq!(plan["run_revisions"].as_array().unwrap().len(), 2);
+        assert_eq!(plan["shed"], "widgets");
+        assert_eq!(plan["not_run"], json!([]));
+        // The same name, recreated with another repository: gh's scope leaves it out.
+        let other = rt
+            .check_plan("mini", doc("git@git.example.test:example/other.git"))
+            .await
+            .unwrap();
+        assert_eq!(other["runs"].as_array().unwrap().len(), 1, "{other}");
+        assert_eq!(other["runs"][0], plan["runs"][1]);
+        // The plan is what a guarded preview is held to.
+        let e = rt
+            .preview(
+                "mini",
+                doc("git@git.example.test:example/other.git"),
+                serde_json::from_value(plan["runs"].clone()).unwrap(),
+                serde_json::from_value(plan["run_revisions"].clone()).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.0, "settings_changed");
+        // Everything: no request, so the plugin is not run.
+        let all = rt.check_plan("", PreviewOf::Everything).await.unwrap();
+        assert_eq!(all["runs"], json!(["gh"]));
+        assert_eq!(all["not_run"], json!(["vault"]));
+        assert_eq!(all["shed"], Value::Null);
+        assert!(!log.exists(), "a plan ran a command");
         rt.drain();
     }
 

@@ -144,7 +144,9 @@ again every second while one is pending), and `delivery.plugin_reload {name}` dr
 describes it again. A plugin row has **Set up/Edit**, **Turn off** and **Reload**, never Remove; a form is
 saved against the keyed `revision` it was drawn from, and `ui/src/lib/credentials.ts` holds every word. Plugins
 are off while `delivery.toml` or its directory is not the person's alone (`plugins_unsafe`). A Check reads
-`delivery.settings` with `refresh: false` so the read that refuses it never starts a command edited by hand.
+`delivery.settings` with `refresh: false` so the read that refuses it never starts a command edited by hand; a
+Check of a shed shows and is held to `delivery.check_plan` (the run list from the shed's document as its server
+sends it now), never the dashboard's listing.
 The harness cell is `tools/shedtest/test_tauri_plugins.py` (the `hello` example; it fails, never skips,
 without `python3`). Docs: `docs/desktop/credential-plugins.md`.
 The egress decision feed (`src/egress.rs`, `shed_desktop_core::egress`) is the other

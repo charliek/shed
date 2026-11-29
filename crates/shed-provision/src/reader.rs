@@ -72,6 +72,10 @@ pub struct Command {
     pub args: Vec<String>,
     /// How long it may run before the reader kills it.
     pub timeout: Duration,
+    /// An absolute end the caller fixed beforehand (a plugin's run): the reader holds
+    /// the run to it as well as to [`Command::timeout`] from its call, whichever comes
+    /// first, so time spent between fixing it and the call is not given back.
+    pub deadline: Option<std::time::Instant>,
     /// The most bytes of stdout the reader takes, and of stderr too unless
     /// [`Command::max_stderr`] is set.
     pub max_output: usize,
@@ -141,6 +145,7 @@ impl Command {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
             timeout: Command::DEFAULT_TIMEOUT,
+            deadline: None,
             max_output: Command::DEFAULT_MAX_OUTPUT,
             stdin: None,
             env: Vec::new(),
@@ -158,6 +163,12 @@ impl Command {
     /// This command under `timeout`.
     pub fn with_timeout(mut self, timeout: Duration) -> Command {
         self.timeout = timeout;
+        self
+    }
+
+    /// This command held to the absolute `deadline` too ([`Command::deadline`]).
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Command {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -198,6 +209,7 @@ impl fmt::Debug for Command {
             .field("program", &program)
             .field("args", &self.args.len())
             .field("timeout", &self.timeout)
+            .field("deadline", &self.deadline)
             .field("max_output", &self.max_output)
             .field("stdin", &self.stdin.as_ref().map(Vec::len))
             .field(
@@ -351,6 +363,20 @@ pub trait Reader {
     fn check_program(&self, program: &Path) -> Result<(), ReadError> {
         let _ = program;
         Err(ReadError::Denied)
+    }
+
+    /// Holds [`Command::program`] (absolute) to [`Reader::check_program`]
+    /// and, when it passes, runs the command as [`Reader::run_captured`]
+    /// does: one deadline, [`Command::timeout`] from the call or
+    /// [`Command::deadline`] when that is sooner, bounds the check, the start
+    /// and the run together, so a check or a start that
+    /// does not finish in time is a timeout (`Ok`, with
+    /// [`RunError::TimedOut`]). A program refused by the check is `Err`,
+    /// and nothing is run. The default checks, then runs, unbounded by the
+    /// deadline until the run starts; a reader of a real disk overrides it.
+    fn run_checked(&self, command: &Command) -> Result<Captured, ReadError> {
+        self.check_program(Path::new(&command.program))?;
+        Ok(self.run_captured(command))
     }
 
     /// `path` with a leading `~` or `~/` put under [`Reader::home`]; any

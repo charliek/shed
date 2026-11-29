@@ -197,7 +197,10 @@ shedctl (no internal deps)
   (the two documents read strictly, the limits, the closed `RefuseClass` list, a parsed answer
   made into a `Contribution`; no problem `detail` or stderr ever enters one); `Reader` gained
   `run_captured` (stdin, env, a stderr tail, one deadline over a poll loop, a partial result on
-  failure) and `check_program` (a regular file owned by the user or root, no group/other write).
+  failure), `check_program` (a regular file owned by the user or root, no group/other write) and
+  `run_checked` (both under one deadline: `DiskReader` checks and spawns on a helper thread the run
+  abandons at its deadline, never holding the child registry's lock across the spawn; a late child is
+  killed and reaped before the plugin's slot is let go).
   `shed-provision-providers::plugin` holds `PluginSettings`, `PluginProvider` (an ordinary
   `Provider`; no `Inputs`/`build` split), `describe_plugin` (5 s), the shared `PluginLimiter`
   (4 at once) and the `PluginLog` seam. `shed-desktop-core`'s `delivery::plugins::PluginHost`

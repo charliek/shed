@@ -22,7 +22,8 @@
 //! - Credential plugins' protocol (version 1): [`plugin`], the documents a
 //!   plugin's program is given and answers, read strictly, and an answer
 //!   made into a [`Contribution`]. Running one is a [`Reader`]'s
-//!   ([`Reader::run_captured`], [`Reader::check_program`]).
+//!   ([`Reader::run_checked`]: [`Reader::check_program`] then
+//!   [`Reader::run_captured`] under one deadline).
 //!
 //! It depends on no workspace crate and has no file or process access of
 //! its own: providers read through a [`Reader`] the caller gives them. The

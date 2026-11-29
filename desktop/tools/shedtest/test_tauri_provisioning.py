@@ -734,8 +734,9 @@ def test_a_passphrase_command_is_never_shown_and_is_kept(r):
     assert _stored(r)["envsecrets-login"]["passphrase_command"] == ["printf", "SENTINEL-CMD-0002, b", ""]
     assert "SENTINEL-CMD" not in json.dumps(c.credentials_dump())
     # Check says it will run the command, and the command's words never reach it.
-    note = _cred(c)["check"]["note"]
-    assert note.startswith("Check runs gh and your passphrase command on this machine"), note
+    c.wait_until(lambda: (_check(c).get("note") or "").startswith(
+        "Check runs gh and your passphrase command on this machine"),
+        timeout=15, what="the note naming the passphrase command")
     # Cleared, for a passphrase file instead (the two are one or the other).
     _edit(c, "envsecrets-login")
     _press(c, "envsecrets-login", "clear:passphrase_command")
@@ -841,8 +842,9 @@ def test_check_from_a_shed_renders_items_and_no_value(r):
     _view(c)
     c.wait_until(lambda: _check(c).get("shed") == "mock/widgets", timeout=20,
                  what="the shed picker filled from the sheds list")
-    note = _check(c)["note"]
-    assert note.startswith("Check runs gh on this machine"), note
+    # The note is what the app's plan for the shed says it runs.
+    c.wait_until(lambda: (_check(c).get("note") or "").startswith("Check runs gh on this machine"),
+                 timeout=20, what="the note from the shed's plan")
     pv = _run(c, shed="widgets", details=True)
     assert pv["about"] == "widgets on mock · VZ · example/widgets" and pv["error"] is None, pv
     assert pv["shed"] == "mock/widgets" and pv["by"] == "shed", pv
@@ -865,11 +867,10 @@ def test_check_from_a_shed_renders_items_and_no_value(r):
     # A rule that leaves a provider out: it is named, and its items are gone.
     c.call("delivery.set", {"provider": "github", "config": {
         "enabled": True, "gh": str(r.home / "bin" / "gh"), "only": {"backends": ["remote"]}}})
-    # The scope changed behind the note (which named gh): this Check would not run gh
-    # now, so the first press is refused and shows the new note; the next one runs.
+    # Picking another shed reads its plan from the settings as they are now: the note
+    # no longer names gh, and the Check runs under it.
     pv = _run(c, shed="folio")
-    assert pv["error"].startswith("The settings changed since this view read them"), pv
-    pv = _press_check(c)
+    assert pv["error"] is None and not pv["note"].startswith("Check runs gh"), pv
     assert pv["left_out"] == "Left out by their scope: GitHub", pv
     assert "github" not in {i["name"] for i in pv["items"]}
     # A shed the server will not send is fixed words by code: never the server's.
@@ -912,6 +913,43 @@ def test_check_never_runs_under_a_stale_warning(r):
     assert e.value.code == "settings_changed", e.value
     with pytest.raises(ShedError) as e:
         c.call("delivery.preview", {"server": SERVER, "shed": "widgets", "runs": ["gh"]})
+    assert e.value.code == "bad_request", e.value
+
+
+def test_a_shed_recreated_with_another_repo_is_checked_as_it_is_now(r):
+    """A shed deleted and created again under its name with another repository, before
+    the dashboard lists it again: Check's note and its guard come from the shed's
+    document as the server sends it now (`delivery.check_plan`), never the listing. The
+    press reads the plan again, shows the new one and runs nothing; the next press runs
+    under it."""
+    c = r.client
+    c.call("delivery.set", {"provider": "github", "config": {
+        "enabled": True, "gh": str(r.home / "bin" / "gh"), "only": {"repos": ["example/widgets"]}}})
+    _view(c)
+    _fill(c, "by", "shed")
+    _fill(c, "shed", f"{SERVER}/widgets")
+    c.wait_until(lambda: (_check(c).get("note") or "").startswith("Check runs gh on this machine"),
+                 timeout=20, what="the note naming gh for example/widgets")
+    plan = c.call("delivery.check_plan", {"server": SERVER, "shed": "widgets"})
+    assert plan["runs"] == ["gh"] and plan["shed"] == "widgets" and plan["not_run"] == [], plan
+    r.mock.shed_doc_patch = {"widgets": {"repo": "git@git.example.test:example/other.git"}}
+    assert c.call("delivery.check_plan", {"server": SERVER, "shed": "widgets"})["runs"] == []
+    before = _gh_runs(r)
+    pv = _press_check(c)
+    # The view may read the plan again before the press (any settings read does): then
+    # the note already says what runs and the Check runs under it. Otherwise the press
+    # reads it, refuses, and shows the new note. Either way gh never runs.
+    if pv["error"] is not None:
+        assert pv["error"].startswith("The settings changed since this view read them"), pv
+        assert "runs no command" in pv["note"], pv
+        assert _gh_runs(r) == before, "gh ran under a note the shed no longer matches"
+        pv = _press_check(c)
+    assert pv["error"] is None and "runs no command" in pv["note"], pv
+    assert pv["left_out"] == "Left out by their scope: GitHub", pv
+    assert _gh_runs(r) == before
+    # The plan takes no guard of its own.
+    with pytest.raises(ShedError) as e:
+        c.call("delivery.check_plan", {"server": SERVER, "shed": "widgets", "runs": []})
     assert e.value.code == "bad_request", e.value
 
 
@@ -1000,3 +1038,29 @@ def test_recent_deliveries_list_the_answers_with_no_value(r):
     assert where["kind"] == "this_machine", where
     _shot(c, "recent.png", "credentials-recent")
     _shot(c, "where-this-machine.png", "credentials-where")
+
+
+def test_recent_deliveries_refresh_while_the_view_stays_open(r):
+    """An answer given while the Credentials view stays open shows in Recent deliveries
+    without leaving the view (it reads them again while it is open)."""
+    c = r.client
+    c.source_use(SERVER)
+    c.wait_until(lambda: next((s for s in c.call("delivery.status")["servers"]
+                               if s["server"] == SERVER), {}).get("state") == "connected",
+                 timeout=30, what="the stream connected")
+    _view(c)
+
+    def keys() -> list[str]:
+        return [row.get("key") for row in ((_cred(c).get("recent") or {}).get("rows") or [])]
+
+    c.wait_until(lambda: (_cred(c).get("recent") or {}).get("rows") is not None
+                 or (_cred(c).get("recent") or {}).get("empty") is not None,
+                 timeout=15, what="Recent deliveries read")
+    before = keys()
+    req = r.mock.push_delivery_request(shed="widgets", repo="example/widgets", backend="vz")
+    r.mock.await_delivery_answer(req["id"], timeout=30)
+    # No navigation: the open view picks it up on its own.
+    c.wait_until(lambda: keys()[:1] == [req["id"]], timeout=15,
+                 what="the new answer listed in the open view")
+    assert keys()[1:] == before, (keys(), before)
+    _no_value(json.dumps(c.credentials_dump()), r.key_lines)

@@ -9,7 +9,7 @@
 //! (with the crate's own JSON reader), the limits, the closed list of
 //! [`RefuseClass`]es, and the mapping of a parsed answer to items and
 //! problems. Running the program is a [`Reader`](crate::Reader)'s
-//! ([`Reader::run_captured`](crate::Reader::run_captured)).
+//! ([`Reader::run_checked`](crate::Reader::run_checked)).
 //!
 //! **What leaves the machine.** From an answer: each item (its name made
 //! `<plugin>.<name>`) and each problem's **code**, with words this module

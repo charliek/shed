@@ -283,6 +283,19 @@ pub fn plugin_config(p: &PluginSettings, d: Option<&PluginDescriptor>) -> Map<St
     m
 }
 
+/// The described fields `p` stores a value for (in the descriptor's order): the rest of
+/// `config`'s field keys are the descriptor's defaults. A form sends back only these and
+/// the fields the person changed, so a save that changes nothing else (its scope, say)
+/// leaves `[plugins.<name>.config]` as it was.
+pub fn plugin_stored(p: &PluginSettings, d: Option<&PluginDescriptor>) -> Vec<String> {
+    d.map(|d| d.fields.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| p.config.get(&f.key).is_some_and(|v| f.accepts(v)))
+        .map(|f| f.key.clone())
+        .collect()
+}
+
 /// `parts`' digest keyed with `key` under `kind`: what crosses IPC in place of an
 /// unkeyed digest of a registration or a command, which anyone holding it could test a
 /// guessed argument or value against.
@@ -334,6 +347,7 @@ fn plugin_view(
         "enabled": p.enabled,
         "only": only_json(p.only.as_ref()),
         "config": plugin_config(p, d),
+        "stored": plugin_stored(p, d),
         "revision": plugin_revision(name, p, d, key),
         "run": plugin_run_label(name, p, key),
         "run_revision": registration_key(name, p, key),
@@ -545,6 +559,7 @@ pub fn set_with(
         provider,
         config,
         base,
+        None,
         revision,
         &|name, _| descriptors.get(name).cloned(),
         key,
@@ -554,12 +569,17 @@ pub fn set_with(
 /// [`set_with`], the plugin's descriptor resolved by `descriptor_of` from its
 /// registration as this write reads it, inside the write's lock: a registration whose
 /// `describe` has not answered (pending, failed, or reloaded meanwhile) has none, and
-/// only turning it off is taken.
+/// only turning it off is taken. For a plugin, `base_stored` is the row's `stored` as
+/// the form was drawn from it ([`plugin_stored`]): part of the base, compared in the
+/// same lock, so a value stored or removed by hand since (which the shown `config` may
+/// not tell, a default standing in for an absent value) is a `conflict` too.
+#[allow(clippy::too_many_arguments)]
 pub fn set_resolved(
     path: &Path,
     provider: &str,
     config: &Value,
     base: Option<&Value>,
+    base_stored: Option<&[String]>,
     revision: Option<&str>,
     descriptor_of: &dyn Fn(&str, &PluginSettings) -> Option<PluginDescriptor>,
     key: &FingerprintKey,
@@ -609,7 +629,7 @@ pub fn set_resolved(
             &mut settings,
             provider,
             config,
-            base,
+            (base, base_stored),
             revision,
             described.as_ref(),
             key,
@@ -717,7 +737,7 @@ fn change_plugin(
     settings: &mut Settings,
     name: &str,
     config: &Value,
-    base: Option<&Value>,
+    (base, base_stored): (Option<&Value>, Option<&[String]>),
     revision: Option<&str>,
     d: Option<&PluginDescriptor>,
     key: &FingerprintKey,
@@ -733,18 +753,13 @@ fn change_plugin(
         _ => return Err(bad("config is not an object or null")),
     };
     let now = plugin_config(&stored, d);
-    if base.is_some_and(|b| *b != Value::Object(now.clone())) {
+    if base.is_some_and(|b| *b != Value::Object(now.clone()))
+        || base_stored.is_some_and(|b| b != plugin_stored(&stored, d).as_slice())
+    {
         return Err((
             "conflict".to_string(),
             format!("{name} changed since it was read; nothing was written: read it again"),
         ));
-    }
-    for k in o.keys() {
-        if k != "enabled" && k != "only" && d.and_then(|d| d.field(k)).is_none() {
-            return Err(bad(format!(
-                "{name}: a key that is neither enabled, only nor one of the plugin's fields"
-            )));
-        }
     }
     let Some(Value::Bool(enabled)) = o.get("enabled") else {
         return Err(bad(format!("{name}.enabled: true or false is required")));
@@ -758,6 +773,9 @@ fn change_plugin(
     let mut next = stored.clone();
     next.enabled = *enabled;
     if !only_off {
+        // The revision before the fields: a form drawn from another registration or
+        // descriptor is stale (`conflict`, which the view discards and reads again),
+        // never judged field by field against the current one.
         if revision != Some(plugin_revision(name, &stored, d, key).as_str()) {
             return Err((
                 "conflict".to_string(),
@@ -765,6 +783,13 @@ fn change_plugin(
                     "{name}'s registration or form changed since it was read; nothing was written: read it again"
                 ),
             ));
+        }
+        for k in o.keys() {
+            if k != "enabled" && k != "only" && d.and_then(|d| d.field(k)).is_none() {
+                return Err(bad(format!(
+                    "{name}: a key that is neither enabled, only nor one of the plugin's fields"
+                )));
+            }
         }
         // Anything but turning it off needs the descriptor of the registration it is for:
         // with none (its `describe` pending or failed) no field can be judged, and the
@@ -782,13 +807,18 @@ fn change_plugin(
             Some(v) => plugin_only(name, v)?,
         };
         {
-            // A required text or choice left out or empty is `incomplete`, judged
-            // before a choice's values: an empty choice is not a wrong one.
+            // A required text or choice whose effective value is empty is `incomplete`,
+            // judged before a choice's values: an empty choice is not a wrong one. A
+            // field left out is stored as absent and its effective value is the
+            // descriptor's default (the form sends every stored field, so one it leaves
+            // out has none stored), which the plugin is not given and applies itself.
             if next.enabled {
                 let empty = d.fields.iter().find(|f| {
                     f.required
                         && match o.get(&f.key) {
-                            None => true,
+                            None => {
+                                !matches!(&f.default, Some(ConfigValue::Text(t)) if !t.is_empty())
+                            }
                             Some(Value::String(s)) => s.is_empty(),
                             Some(_) => false,
                         }
@@ -1867,6 +1897,192 @@ mod tests {
         chmod(&path, 0o620);
         let e = set_with(&path, "vault", &off, None, None, &ds, &k()).unwrap_err();
         assert_eq!(e.0, "plugins_unsafe");
+    }
+
+    /// A form drawn from one registration and saved after its command was edited by
+    /// hand, with no descriptor for the new one yet: the base (`{enabled: false}` both
+    /// times) still matches, and the form's field is one the app cannot judge now. The
+    /// revision is compared first, so it is a `conflict` (the view discards the form and
+    /// reads again), never a `bad_request` that leaves the stale form open.
+    #[test]
+    fn a_stale_form_is_a_conflict_before_its_fields_are_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        let text = "[plugins.vault]\nenabled = false\ncommand = [\"~/bin/vault\"]\n";
+        private(&path, text);
+        let d = shed_provision::plugin::parse_describe(
+            "vault",
+            br#"{"version":1,"title":"Vault","summary":"S","lands":"L","fields":[
+                {"key":"vault","kind":"text","title":"Vault","required":true}]}"#,
+            &shed_provision::plugin::VERSIONS,
+        )
+        .unwrap();
+        let ds: Descriptors = [("vault".to_string(), d)].into_iter().collect();
+        let v = plugin_view_of(&path, &ds);
+        assert_eq!(v["config"], json!({"enabled": false}));
+        let rev = v["revision"].as_str().unwrap().to_string();
+        let base = v["config"].clone();
+        // The command edited by hand: a new registration the app has not described.
+        private(&path, &text.replace("~/bin/vault", "~/bin/other"));
+        let before = std::fs::read_to_string(&path).unwrap();
+        let none = Descriptors::new();
+        let now = provider(&view_with(&path, &load(&path), &none, &k()), "vault").clone();
+        assert_eq!(now["config"], base, "the base still matches");
+        for form in [
+            json!({"enabled": true, "vault": "Dev"}),
+            json!({"enabled": false, "vault": "Dev"}),
+        ] {
+            let e =
+                set_with(&path, "vault", &form, Some(&base), Some(&rev), &none, &k()).unwrap_err();
+            assert_eq!(e.0, "conflict", "{form}: {}", e.1);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        // An unknown key under the current revision is still a bad request.
+        let cur = now["revision"].as_str().unwrap().to_string();
+        let e = set_with(
+            &path,
+            "vault",
+            &json!({"enabled": true, "vault": "Dev"}),
+            Some(&base),
+            Some(&cur),
+            &none,
+            &k(),
+        )
+        .unwrap_err();
+        assert_eq!(e.0, "bad_request", "{}", e.1);
+    }
+
+    /// A save that changes only the scope, sent as the form sends it (the stored fields
+    /// and the ones the person changed, never a default or an empty value nobody typed),
+    /// leaves `[plugins.<name>.config]` exactly as it was.
+    #[test]
+    fn a_scope_only_save_leaves_the_plugin_config_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        private(
+            &path,
+            "[plugins.vault]\nenabled = true\ncommand = [\"~/bin/vault\"]\n\
+             [plugins.vault.config]\nvault = \"Dev\"\nmode = \"a\"\n",
+        );
+        let ds: Descriptors = [("vault".to_string(), descriptor())].into_iter().collect();
+        let v = plugin_view_of(&path, &ds);
+        assert_eq!(v["stored"], json!(["vault", "mode"]));
+        // The defaults are shown, and are not stored.
+        assert_eq!(v["config"]["tag"], "shed");
+        let before = load(&path).settings.unwrap().plugins["vault"]
+            .config
+            .clone();
+        let form =
+            json!({"enabled": true, "vault": "Dev", "mode": "a", "only": {"servers": ["work"]}});
+        let rev = v["revision"].as_str().unwrap().to_string();
+        set_with(
+            &path,
+            "vault",
+            &form,
+            Some(&v["config"]),
+            Some(&rev),
+            &ds,
+            &k(),
+        )
+        .unwrap();
+        let s = load(&path).settings.unwrap();
+        assert_eq!(s.plugins["vault"].config, before);
+        assert_eq!(
+            s.plugins["vault"].only.as_ref().unwrap().servers,
+            Some(vec!["work".into()])
+        );
+        assert_eq!(
+            plugin_view_of(&path, &ds)["stored"],
+            json!(["vault", "mode"])
+        );
+    }
+
+    /// A value stored by hand while a form is open that leaves the shown `config` as it
+    /// was (here a switch set to its default): the form's `stored` is part of its base,
+    /// so its save is a `conflict` and cannot drop the edit; without one it is taken.
+    #[test]
+    fn a_presence_only_edit_is_a_conflict_through_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        let text = "[plugins.vault]\nenabled = true\ncommand = [\"~/bin/vault\"]\n\
+                    [plugins.vault.config]\nvault = \"Dev\"\nmode = \"a\"\n";
+        private(&path, text);
+        let ds: Descriptors = [("vault".to_string(), descriptor())].into_iter().collect();
+        let v = plugin_view_of(&path, &ds);
+        let stored: Vec<String> = serde_json::from_value(v["stored"].clone()).unwrap();
+        let rev = v["revision"].as_str().unwrap().to_string();
+        // By hand: per_repo = false, its default, so `config` reads the same.
+        private(&path, &format!("{text}per_repo = false\n"));
+        let edited = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(plugin_view_of(&path, &ds)["config"], v["config"]);
+        let form =
+            json!({"enabled": true, "vault": "Dev", "mode": "a", "only": {"servers": ["work"]}});
+        let set = |base_stored: Option<&[String]>| {
+            set_resolved(
+                &path,
+                "vault",
+                &form,
+                Some(&v["config"]),
+                base_stored,
+                Some(&rev),
+                &|name, _| ds.get(name).cloned(),
+                &k(),
+            )
+        };
+        let e = set(Some(&stored)).unwrap_err();
+        assert_eq!(e.0, "conflict", "{}", e.1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        // The form drawn again carries the new `stored`, and saves.
+        let now: Vec<String> =
+            serde_json::from_value(plugin_view_of(&path, &ds)["stored"].clone()).unwrap();
+        assert_eq!(now, ["vault", "per_repo", "mode"]);
+        set(Some(&now)).unwrap();
+    }
+
+    /// A required field with a default and nothing stored: its effective value is the
+    /// default, so an enabled plugin's scope-only save (which leaves it out) is taken and
+    /// leaves it absent; one that empties it is `incomplete`.
+    #[test]
+    fn a_required_default_is_its_effective_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        private(
+            &path,
+            "[plugins.vault]\nenabled = true\ncommand = [\"~/bin/vault\"]\n",
+        );
+        let d = shed_provision::plugin::parse_describe(
+            "vault",
+            br#"{"version":1,"title":"Vault","summary":"S","lands":"L","fields":[
+                {"key":"vault","kind":"text","title":"Vault","required":true,"default":"Dev"}]}"#,
+            &shed_provision::plugin::VERSIONS,
+        )
+        .unwrap();
+        let ds: Descriptors = [("vault".to_string(), d)].into_iter().collect();
+        let v = plugin_view_of(&path, &ds);
+        assert_eq!(v["stored"], json!([]));
+        assert_eq!(v["config"]["vault"], "Dev");
+        let rev = v["revision"].as_str().unwrap().to_string();
+        let scope = json!({"enabled": true, "only": {"servers": ["work"]}});
+        set_with(
+            &path,
+            "vault",
+            &scope,
+            Some(&v["config"]),
+            Some(&rev),
+            &ds,
+            &k(),
+        )
+        .unwrap();
+        let s = load(&path).settings.unwrap();
+        assert!(
+            s.plugins["vault"].config.is_empty(),
+            "the default was stored"
+        );
+        let v = plugin_view_of(&path, &ds);
+        let rev = v["revision"].as_str().unwrap().to_string();
+        let empty = json!({"enabled": true, "vault": ""});
+        let e = set_with(&path, "vault", &empty, None, Some(&rev), &ds, &k()).unwrap_err();
+        assert_eq!(e.0, "incomplete");
     }
 
     #[test]

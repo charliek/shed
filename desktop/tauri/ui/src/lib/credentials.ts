@@ -581,6 +581,9 @@ export function anyPending(descs: readonly ProviderDesc[]): boolean {
   return descs.some((d) => d.plugin?.state === "pending");
 }
 export const DESCRIBE_POLL_MS = 1000;
+/** How often the open view reads Recent deliveries again (`delivery.recent`, a read of
+ *  the app's own memory): an answer given while the view is open shows within it. */
+export const RECENT_POLL_MS = 2000;
 
 /** What the plugins' descriptors are now, as one key: when it moves (a describe
  *  answered, a reload, a hand edit of a registration) the settings are read again, so
@@ -749,16 +752,28 @@ export interface ProviderDraft {
   /** The list-of-entries field's key (`file`), and its entries. */
   entriesKey: string | null;
   entries: EntryDraft[];
+  /** A plugin's fields whose value a save sends: the ones stored now (the row's
+   *  `stored`) and the ones the person changed. Any other is shown with its default
+   *  (or empty) and left out of the save, so the plugin is never given a value nobody
+   *  chose. Unused for a built-in. */
+  present: Record<string, boolean>;
 }
 
-/** A provider's draft from its `delivery.settings` config (null: not set up). */
-export function draftFromConfig(d: ProviderDesc, config: Record<string, unknown> | null): ProviderDraft {
+/** A provider's draft from its `delivery.settings` config (null: not set up). For a
+ *  plugin, `stored` is its row's `stored` (the fields it stores a value for; without it,
+ *  every field the config shows). */
+export function draftFromConfig(
+  d: ProviderDesc,
+  config: Record<string, unknown> | null,
+  stored?: readonly string[] | null,
+): ProviderDraft {
   const c = config ?? {};
   const draft: ProviderDraft = {
     text: {}, bools: {}, lists: {}, command: null, commandStored: false,
-    scope: scopeOf(c.only), entriesKey: null, entries: [],
+    scope: scopeOf(c.only), entriesKey: null, entries: [], present: {},
   };
   for (const f of machineFields(d)) {
+    if (d.plugin) draft.present[f.key] = stored ? stored.includes(f.key) : has(c, f.key);
     switch (fieldControl(f)) {
       case "switch":
         draft.bools[f.key] = typeof c[f.key] === "boolean" ? (c[f.key] as boolean) : f.default === true;
@@ -818,6 +833,10 @@ export function configFromDraft(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { enabled };
   for (const f of machineFields(d)) {
+    // A plugin's field is sent when it is stored or was changed (an explicit empty text
+    // or `false` included); otherwise it is left out, as it was (a required one's
+    // effective value is then its default, which the app judges it by).
+    if (d.plugin && !own(draft.present, f.key)) continue;
     switch (fieldControl(f)) {
       case "switch":
         out[f.key] = draft.bools[f.key] === true;
@@ -956,9 +975,9 @@ function withList(d: ProviderDraft, name: string, next: string[]): ProviderDraft
 /** The form's changes, each a pure step: an unknown name changes nothing. */
 export const edit = {
   text: (d: ProviderDraft, key: string, v: string): ProviderDraft =>
-    has(d.text, key) ? { ...d, text: { ...d.text, [key]: v } } : d,
+    has(d.text, key) ? { ...d, text: { ...d.text, [key]: v }, present: { ...d.present, [key]: true } } : d,
   bool: (d: ProviderDraft, key: string, v: boolean): ProviderDraft =>
-    has(d.bools, key) ? { ...d, bools: { ...d.bools, [key]: v } } : d,
+    has(d.bools, key) ? { ...d, bools: { ...d.bools, [key]: v }, present: { ...d.present, [key]: true } } : d,
   entry: (d: ProviderDraft, name: string, i: number, v: string): ProviderDraft => {
     const list = listOf(d, name);
     if (!list || i < 0 || i >= list.length) return d;
@@ -1026,6 +1045,8 @@ export interface ProviderSetting {
   run?: string;
   run_revision?: string;
   log?: string;
+  /** A plugin's fields with a stored value (the rest of `config`'s are defaults). */
+  stored?: string[];
 }
 
 export type WhatAction = "setup" | "edit" | "turn_on" | "turn_off" | "remove" | "reload";
@@ -1229,20 +1250,101 @@ export function repoOwnerName(url: string): string | null {
   return rest;
 }
 
-/** What a Check of `f` is of, for the plugins' `only` rules (`sheds`: the dashboard's,
- *  for a picked shed's backend and repository), or null when it names no server. */
-export function checkAt(
-  f: CheckForm,
-  sheds: readonly { name: string; host: string; backend?: string | null; repo?: string | null }[],
-): CheckAt | null {
-  const req = checkRequest(f);
-  if ("error" in req) return null;
-  if (req.shed !== undefined) {
-    const s = sheds.find((x) => x.host === req.server && x.name === req.shed);
-    return { server: req.server, backend: s?.backend ?? "", repo: s?.repo ? repoOwnerName(s.repo) : null };
-  }
-  return { server: req.server, backend: req.backend, repo: req.repo ? repoOwnerName(req.repo) : null };
+/** The server's bounds on a delivery request's repository
+ *  (`internal/config/delivery_record.go`: `DeliveryRequestShed`), in UTF-8 bytes. */
+export const MAX_URL_BYTES = 2048;
+export const MAX_REPO_NAME_BYTES = 255;
+
+const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+
+/** A URL with its userinfo removed as the server removes it (`StripRepoUserinfo`) and
+ *  the app does (`shed_desktop_core::delivery::preview::strip_userinfo`): the whole
+ *  `user[:password]@`, except that on `ssh`, `git+ssh` and `ssh+git` (any case) the login
+ *  is kept and only a password goes. No scheme, or no `@`: as it was. */
+export function stripUserinfo(url: string): string {
+  const i = url.indexOf("://");
+  if (i < 0) return url;
+  const scheme = url.slice(0, i);
+  const after = url.slice(i + 3);
+  const slash = after.indexOf("/");
+  const authority = slash >= 0 ? after.slice(0, slash) : after;
+  const path = slash >= 0 ? after.slice(slash) : "";
+  const at = authority.lastIndexOf("@");
+  if (at < 0) return url;
+  const host = authority.slice(at + 1);
+  const login = authority.slice(0, at).split(":")[0];
+  const ssh = ["ssh", "git+ssh", "ssh+git"].includes(scheme.toLowerCase());
+  return `${scheme}://${ssh && login ? `${login}@` : ""}${host}${path}`;
 }
+
+/** The repository a delivery request carries for `url`, bounded as the server bounds it
+ *  and as the app bounds a Check's request (`preview::bounded_repo`): none when the URL
+ *  (stripped of its userinfo) is over [MAX_URL_BYTES]; no `name` when its owner/name is
+ *  over [MAX_REPO_NAME_BYTES] (or it parses to none). The shared cases are
+ *  `crates/fixtures/delivery/check-bounds.json`. */
+export function requestRepo(url: string): { url: string; name: string | null } | null {
+  const stripped = stripUserinfo(url);
+  if (!stripped || utf8Bytes(stripped) > MAX_URL_BYTES) return null;
+  const name = repoOwnerName(stripped);
+  return { url: stripped, name: name !== null && utf8Bytes(name) <= MAX_REPO_NAME_BYTES ? name : null };
+}
+
+/** The backend a Check by server starts on for `server`: the one every shed listed for
+ *  it runs on (the dashboard's sheds), when they all agree on one Check knows; null
+ *  when it lists none, or more than one. */
+export function serverBackend(
+  sheds: readonly { host: string; backend?: string | null }[],
+  server: string,
+): string | null {
+  const seen = new Set(sheds.filter((s) => s.host === server).map((s) => s.backend ?? ""));
+  if (seen.size !== 1) return null;
+  const [b] = [...seen];
+  return (BACKENDS as readonly string[]).includes(b) ? b : null;
+}
+
+/** The backend Check by server shows for `server`: the one the person picked for that
+ *  server (`manual`, by server), else the one its sheds agree on ([serverBackend]), else
+ *  [EMPTY_CHECK]'s (VZ). A choice made for one server never carries to another. */
+export function checkBackendFor(
+  server: string,
+  sheds: readonly { host: string; backend?: string | null }[],
+  manual: Readonly<Record<string, string>>,
+): string {
+  return own(manual, server) ?? serverBackend(sheds, server) ?? EMPTY_CHECK.backend;
+}
+
+/** What a Check by server, backend and repository is of, for the scopes, or null when it
+ *  names no server or is a Check of a shed: a shed's run list is the app's
+ *  (`delivery.check_plan`, from its document as the server sends it now), never drawn
+ *  from a listing here. */
+export function checkAt(f: CheckForm): CheckAt | null {
+  if (f.by === "shed") return null;
+  const req = checkRequest(f);
+  if ("error" in req || req.shed !== undefined) return null;
+  return { server: req.server, backend: req.backend, repo: req.repo ? (requestRepo(req.repo)?.name ?? null) : null };
+}
+
+/** What `delivery.check_plan` said a Check of a shed runs: the labels and revisions it is
+ *  then held to, and (for a plan with no request) the plugins it cannot run. */
+export interface CheckPlan {
+  runs: string[];
+  revisions: string[];
+  notRun: string[];
+}
+
+/** `delivery.check_plan`'s answer read defensively (a malformed one is an empty plan). */
+export function readCheckPlan(raw: unknown): CheckPlan {
+  const o = obj(raw) ?? {};
+  return { runs: strs(o.runs), revisions: strs(o.run_revisions), notRun: strs(o.not_run) };
+}
+
+/** Whether two plans name the same commands, labels and revisions. */
+export function samePlan(a: CheckPlan, b: CheckPlan): boolean {
+  return sameRuns(a.runs, b.runs) && sameRuns(a.revisions, b.revisions);
+}
+
+/** Check's note while the app reads what a Check of the picked shed runs. */
+export const CHECK_PLAN_READING = "Reading what Check runs for this shed…";
 
 /** `*`-only globbing within one part of a repository pattern. */
 function glob(p: string, s: string): boolean {
@@ -1392,12 +1494,20 @@ export function shownDescriptors(
 }
 
 /** Whether an open form for `name` is still drawn from what the settings show now:
- *  the same config (`base`, as JSON) and, for a plugin, the same revision. */
+ *  the same config (`base`, as JSON) and, for a plugin, the same revision and the same
+ *  `stored` (a value stored or removed by hand that the shown config does not tell). */
 export function formStillCurrent(
-  form: { base: string; revision: string | undefined },
+  form: { base: string; revision: string | undefined; baseStored?: readonly string[] },
   current: ProviderSetting | null,
 ): boolean {
-  return JSON.stringify(current?.config ?? null) === form.base && setRevision(current) === form.revision;
+  return JSON.stringify(current?.config ?? null) === form.base && setRevision(current) === form.revision
+    && JSON.stringify(form.baseStored ?? null) === JSON.stringify(baseStored(current) ?? null);
+}
+
+/** A plugin row's `stored` as a save's base carries it (`delivery.set`'s `base_stored`);
+ *  nothing for a built-in. */
+export function baseStored(p: ProviderSetting | null): string[] | undefined {
+  return p?.plugin && Array.isArray(p.stored) ? [...p.stored] : undefined;
 }
 
 /** The fixed words for a Check that could not run, by its code (`delivery.preview`'s

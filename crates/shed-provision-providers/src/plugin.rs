@@ -7,7 +7,8 @@
 //! the app knows which server is asking (a delivery, or a Check with a
 //! server picked); never past what is left of its call's budget; at most
 //! [`PluginLimiter::MAX`] at once when the host shares a [`PluginLimiter`];
-//! and only once its program has passed [`Reader::check_program`]. Its
+//! and only once its program has passed [`Reader::check_program`], checked
+//! and started within the run's deadline ([`Reader::run_checked`]). Its
 //! problems reach an answer as codes with the app's words
 //! ([`shed_provision::plugin::reported`]); its own words (a problem's
 //! `detail`) and its stderr go to the host's [`PluginLog`] and nowhere else.
@@ -16,7 +17,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -331,19 +331,11 @@ impl PluginProvider {
     }
 }
 
-/// Why a program may not be run, as a run outcome, or `None` when it may.
-fn program_refusal(reader: &dyn Reader, program: &Path) -> Option<RunOutcome> {
-    if !program.is_absolute() {
-        return Some(RunOutcome::Unsafe);
-    }
-    match reader.check_program(program) {
-        Ok(()) => None,
-        Err(ReadError::NotFound) => Some(RunOutcome::NotFound),
-        Err(_) => Some(RunOutcome::Unsafe),
-    }
-}
-
 /// The command running `settings`' program with `verb`, or why it may not.
+/// The program is `~/`-expanded and must be absolute and round-trip as text
+/// (a path that is not UTF-8 after the expansion is refused), so the path
+/// the reader checks is the path it starts. It is not checked here: the
+/// reader checks it within the run's deadline ([`Reader::run_checked`]).
 fn plugin_command(
     settings: &PluginSettings,
     reader: &dyn Reader,
@@ -351,11 +343,15 @@ fn plugin_command(
 ) -> Result<Command, RunOutcome> {
     let program = settings.command.first().ok_or(RunOutcome::Unsafe)?;
     let path = reader.expand(program);
-    if let Some(r) = program_refusal(reader, &path) {
-        return Err(r);
+    if !path.is_absolute() {
+        return Err(RunOutcome::Unsafe);
     }
+    let program = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| RunOutcome::Unsafe)?;
     let mut c = Command::new(
-        path.to_string_lossy().into_owned(),
+        program,
         settings
             .command
             .iter()
@@ -368,6 +364,17 @@ fn plugin_command(
         c = c.with_env(k, v);
     }
     Ok(c)
+}
+
+/// Checks and runs `command` through `reader`: how it ended (a refused
+/// program as [`RunOutcome::NotFound`] or [`RunOutcome::Unsafe`], with
+/// nothing run) and what it wrote.
+fn run_plugin(reader: &dyn Reader, command: &Command) -> (RunOutcome, Vec<u8>, Vec<u8>) {
+    match reader.run_checked(command) {
+        Ok(run) => (outcome_of(run.status), run.stdout, run.stderr),
+        Err(ReadError::NotFound) => (RunOutcome::NotFound, Vec::new(), Vec::new()),
+        Err(_) => (RunOutcome::Unsafe, Vec::new(), Vec::new()),
+    }
 }
 
 /// `command` holding `permit` (a process slot) until its process is gone: the reader
@@ -460,13 +467,17 @@ impl Provider for PluginProvider {
                 ..Contribution::default()
             }
         };
+        // One absolute deadline, from here: the slot wait, the program's check, its
+        // start and its run all spend it.
+        let start = Instant::now();
+        let own = start.checked_add(self.settings.timeout());
+        let until = [ctx.budget, self.opts.budget, own]
+            .into_iter()
+            .flatten()
+            .min();
         let command = match plugin_command(&self.settings, reader, Verb::Provide) {
             Ok(c) => c,
             Err(o) => return fail(o, &[]),
-        };
-        let until = match (ctx.budget, self.opts.budget) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
         };
         let permit = match self.opts.limiter.as_ref().map(|l| l.acquire(until)) {
             Some(None) => return fail(RunOutcome::TimedOut, &[]),
@@ -474,7 +485,7 @@ impl Provider for PluginProvider {
         };
         let timeout = match until.map(|u| u.saturating_duration_since(Instant::now())) {
             Some(d) if d.is_zero() => return fail(RunOutcome::TimedOut, &[]),
-            Some(d) => d.min(self.settings.timeout()),
+            Some(d) => d,
             None => self.settings.timeout(),
         };
         let version = self
@@ -492,35 +503,38 @@ impl Provider for PluginProvider {
             request,
             deadline,
         );
-        let command = held(
-            command
-                .with_timeout(timeout)
-                .with_max_output(PROVIDE_MAX_BYTES)
-                .with_stdin(stdin),
-            permit,
-        );
-        let run = reader.run_captured(&command);
+        let mut command = command
+            .with_timeout(timeout)
+            .with_max_output(PROVIDE_MAX_BYTES)
+            .with_stdin(stdin);
+        // The absolute end, carried as it is: time spent building the document is not
+        // given back to the run.
+        if let Some(u) = until {
+            command = command.with_deadline(u);
+        }
+        let command = held(command, permit);
+        let (outcome, stdout, stderr) = run_plugin(reader, &command);
         // The slot bounds processes: the answer is read and logged without it. A
-        // reader that returned before its process was gone keeps the slot until it is.
+        // reader that returned before its process was gone (or before a late start
+        // was killed) keeps the slot until it is.
         drop(command);
-        let outcome = outcome_of(run.status);
         // stdout past its bound is the document over its bound: refused `too_large`,
         // its bytes discarded.
         let parsed = match outcome {
             RunOutcome::OutputTooLarge => Err(RefuseClass::TooLarge),
-            RunOutcome::Exited(0) => parse_provide(&run.stdout, version),
-            _ => return fail(outcome, &run.stderr),
+            RunOutcome::Exited(0) => parse_provide(&stdout, version),
+            _ => return fail(outcome, &stderr),
         };
         match parsed {
             Err(class) => {
-                log(outcome, Some(class), &[], &run.stderr);
+                log(outcome, Some(class), &[], &stderr);
                 Contribution {
                     problems: vec![refused(name, class)],
                     ..Contribution::default()
                 }
             }
             Ok(answer) => {
-                log(outcome, None, &answer.details(), &run.stderr);
+                log(outcome, None, &answer.details(), &stderr);
                 answer.into_contribution(name)
             }
         }
@@ -580,6 +594,9 @@ pub fn describe_plugin(
             },
         );
     };
+    // The describe's time starts now: waiting for a slot, the program's check and
+    // its start spend it.
+    let deadline = Instant::now() + DESCRIBE_TIMEOUT;
     let command = match plugin_command(settings, reader, Verb::Describe) {
         Ok(c) => c,
         Err(o) => {
@@ -587,8 +604,6 @@ pub fn describe_plugin(
             return Err(DescribeError::Run(o));
         }
     };
-    // The describe's time starts now: waiting for a slot spends it.
-    let deadline = Instant::now() + DESCRIBE_TIMEOUT;
     let timed_out = || {
         record(RunOutcome::TimedOut, None, &[]);
         Err(DescribeError::Run(RunOutcome::TimedOut))
@@ -604,28 +619,28 @@ pub fn describe_plugin(
     let command = held(
         command
             .with_timeout(left)
+            .with_deadline(deadline)
             .with_max_output(DESCRIBE_MAX_BYTES)
             .with_stdin(describe_request(&VERSIONS)),
         permit,
     );
-    let run = reader.run_captured(&command);
+    let (outcome, stdout, stderr) = run_plugin(reader, &command);
     drop(command);
-    let outcome = outcome_of(run.status);
     let parsed = match outcome {
         RunOutcome::OutputTooLarge => Err(RefuseClass::TooLarge),
-        RunOutcome::Exited(0) => parse_describe(name, &run.stdout, &VERSIONS),
+        RunOutcome::Exited(0) => parse_describe(name, &stdout, &VERSIONS),
         _ => {
-            record(outcome, None, &run.stderr);
+            record(outcome, None, &stderr);
             return Err(DescribeError::Run(outcome));
         }
     };
     match parsed {
         Ok(d) => {
-            record(outcome, None, &run.stderr);
+            record(outcome, None, &stderr);
             Ok(d)
         }
         Err(c) => {
-            record(outcome, Some(c), &run.stderr);
+            record(outcome, Some(c), &stderr);
             Err(DescribeError::Refused(c))
         }
     }

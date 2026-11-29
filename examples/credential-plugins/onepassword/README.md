@@ -101,7 +101,7 @@ exactly). An item whose `tags` cannot be read is left out with an `unreadable` p
 |---|---|
 | `OP_SERVICE_ACCOUNT_TOKEN` | The service account token. When set, it is used. |
 | `OP_SERVICE_ACCOUNT_TOKEN_FILE` | A file holding the token, read when `OP_SERVICE_ACCOUNT_TOKEN` is not set. A `~/` at its start is your home directory (the plugin expands it; the app passes the value as written). |
-| `OP_BIN` | The `op` program. Without it, `op` is looked up on the `PATH` the app was started with. |
+| `OP_BIN` | The `op` program: an absolute path, a path with a slash (made absolute), or a bare name looked up on the `PATH`. Without it, `op` is looked up on the `PATH` the app was started with. A `PATH` lookup searches only its absolute entries: an empty or relative entry, which the working directory would resolve, is skipped. |
 
 Set them in the plugin's `env` table. The token is handed to `op` in its environment and
 nowhere else: it is never printed and never passed as an argument.
@@ -145,8 +145,8 @@ every plugin) can end the whole run sooner: the app then stops the plugin and re
 the run (its time limit, or the app shutting down) `op` and anything it started end too.
 Each call's cutoff is fixed before `op` starts; at the cutoff, or when `op` prints more
 than 8 MiB on stdout, the plugin kills `op` and waits a quarter of a second at most. Its
-stderr is kept up to 16 KiB. An `OP_BIN` is resolved once to an absolute path (a bare
-name on the `PATH`, never in the working directory), and that path is checked and run. `op` gets no stdin, so it cannot prompt. The token file is opened
+stderr is kept up to 16 KiB. `op` is resolved once to an absolute path (`OP_BIN`, or `op`; a
+bare name on the `PATH`'s absolute entries only, never in the working directory), and that path is checked and run. `op` gets no stdin, so it cannot prompt. The token file is opened
 non-blocking and must be a regular file.
 
 The JSON shapes it reads are from 1Password's documentation:

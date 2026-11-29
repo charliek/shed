@@ -119,7 +119,9 @@ fn the_provide_document_for_a_delivery_and_a_check() {
         )]
     );
     assert_eq!(ran[0].max_stderr, Some(MAX_STDERR));
-    assert_eq!(ran[0].timeout, DEFAULT_TIMEOUT);
+    // Its own time starts at the call: the run is given what is left of it.
+    assert!(ran[0].timeout <= DEFAULT_TIMEOUT);
+    assert!(ran[0].timeout > DEFAULT_TIMEOUT - Duration::from_secs(1));
     let doc = stdin_of(&r);
     assert_eq!(
         doc,
@@ -654,5 +656,51 @@ fn a_registration_revision_follows_argv_env_and_timeout() {
     assert!(
         !shown.contains("profile") && !shown.contains("token"),
         "{shown}"
+    );
+}
+
+/// A reader whose home is not UTF-8, and that fails the test if anything is
+/// checked or run.
+struct OddHome(std::path::PathBuf);
+
+impl Reader for OddHome {
+    fn home(&self) -> &Path {
+        &self.0
+    }
+    fn read_file(&self, _: &Path, _: usize) -> Result<FileData, ReadError> {
+        Err(ReadError::NotFound)
+    }
+    fn run(&self, _: &shed_provision::Command) -> Result<CommandOutput, RunError> {
+        panic!("a program ran");
+    }
+    fn check_program(&self, _: &Path) -> Result<(), ReadError> {
+        panic!("a program was checked");
+    }
+    fn run_captured(&self, _: &shed_provision::Command) -> Captured {
+        panic!("a program ran");
+    }
+}
+
+/// A `~/` program under a home that is not UTF-8 cannot be named to the
+/// reader as the same path it would be checked at: it is refused as an
+/// unsafe program, never checked at one path and started at another.
+#[test]
+fn a_program_path_that_is_not_text_is_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/\xffada"));
+    let r = OddHome(home);
+    let s = settings("[plugins.vault]\nenabled = true\ncommand = [\"~/bin/shed-plugin-vault\"]\n");
+    let p = &s.plugins["vault"];
+    let log = Kept::default();
+    assert_eq!(
+        describe_plugin("vault", p, &r, None, &log),
+        Err(DescribeError::Run(RunOutcome::Unsafe))
+    );
+    let b = build_answer(&s, &widgets(), "work", NOW, None, &r, &key()).unwrap();
+    assert_eq!(b.answer.problems.len(), 1);
+    assert_eq!(b.answer.problems[0].code, ProblemCode::MissingInput);
+    assert_eq!(
+        b.answer.problems[0].message,
+        "The plugin vault was not run: its program must be a file only you (or root) can change."
     );
 }

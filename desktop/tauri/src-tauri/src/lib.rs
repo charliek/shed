@@ -1034,6 +1034,7 @@ fn delivery_set(
     provider: String,
     config: serde_json::Value,
     base: Option<String>,
+    base_stored: Option<Vec<String>>,
     revision: Option<String>,
 ) -> Result<serde_json::Value, serde_json::Value> {
     let rt = delivery_runtime(&app)
@@ -1057,6 +1058,7 @@ fn delivery_set(
         &provider,
         &config,
         base.as_ref(),
+        base_stored.as_deref(),
         revision.as_deref(),
     )
     .map_err(coded_refusal)
@@ -1087,6 +1089,35 @@ async fn delivery_preview(
         expect_revisions: run_revisions,
     };
     delivery::preview(
+        &rt,
+        &resolver(&app, &backend),
+        server.as_deref().filter(|s| !s.is_empty()),
+        p,
+    )
+    .await
+    .map_err(coded_refusal)
+}
+
+/// `delivery.check_plan` (what the Credentials view's Check of a shed runs, read before
+/// it runs). The error is `{code, message}`; the view words it from the code alone.
+#[tauri::command]
+async fn delivery_check_plan(
+    app: tauri::AppHandle,
+    backend: tauri::State<'_, Arc<Backend>>,
+    server: Option<String>,
+    shed: Option<String>,
+    vm_backend: Option<String>,
+    repo: Option<String>,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let rt = delivery_runtime(&app)
+        .map_err(|m| serde_json::json!({ "code": "unavailable", "message": m }))?;
+    let p = delivery::PreviewParams {
+        shed: shed.as_deref().filter(|s| !s.is_empty()),
+        backend: vm_backend.as_deref().filter(|s| !s.is_empty()),
+        repo: repo.as_deref().filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
+    delivery::check_plan(
         &rt,
         &resolver(&app, &backend),
         server.as_deref().filter(|s| !s.is_empty()),
@@ -1364,6 +1395,7 @@ pub fn run() {
             delivery_settings,
             delivery_set,
             delivery_preview,
+            delivery_check_plan,
             shed_delivery,
             shed_provision,
             activity_server_list,

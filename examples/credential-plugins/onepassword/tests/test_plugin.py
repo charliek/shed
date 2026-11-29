@@ -428,6 +428,50 @@ class Plugin(unittest.TestCase):
         finally:
             os.chdir(cwd)
 
+    def test_a_relative_path_entry_is_never_searched(self):
+        """A relative (or empty) PATH entry is resolved by the working directory: it is
+        skipped, for OP_BIN's bare name and for the default `op` alike, and what is found
+        on an absolute entry is an absolute path."""
+        tests_dir = os.path.dirname(FAKE_OP)
+        here = os.path.dirname(tests_dir)
+        python_only = os.path.join(self.tmp.name, "pybin")
+        os.mkdir(python_only)
+        os.symlink(sys.executable, os.path.join(python_only, "python3"))
+        rel = os.path.join(self.tmp.name, "rel")
+        os.mkdir(rel)
+        os.symlink(FAKE_OP, os.path.join(rel, "op"))
+        cases = [
+            ({"OP_BIN": "fake-op", "PATH": "tests" + os.pathsep + python_only}, here),
+            ({"OP_BIN": "fake-op", "PATH": os.pathsep + python_only}, tests_dir),
+            ({"OP_BIN": None, "PATH": "rel" + os.pathsep + python_only}, self.tmp.name),
+            ({"OP_BIN": None, "PATH": "." + os.pathsep + python_only}, rel),
+        ]
+        for changes, cwd in cases:
+            env = self.env(**changes)
+            items, problems, _ = self.provide({"vault": "Dev"}, env=env, cwd=cwd)
+            self.assertEqual((items, set(problems)), ({}, {"missing_input"}), changes)
+        self.assertEqual(self.op_calls(), [])
+        plugin = load_plugin()
+        cwd = os.getcwd()
+        try:
+            os.chdir(here)
+            with unittest.mock.patch.dict(os.environ, {"OP_BIN": "fake-op", "PATH": "tests"}):
+                with self.assertRaises(plugin.Stop):
+                    plugin.find_op()
+            os.chdir(self.tmp.name)
+            with unittest.mock.patch.dict(os.environ, {"PATH": "rel"}):
+                os.environ.pop("OP_BIN", None)
+                with self.assertRaises(plugin.Stop):
+                    plugin.find_op()
+            # The same program on an absolute entry: found, as an absolute path.
+            with unittest.mock.patch.dict(os.environ, {"PATH": "rel" + os.pathsep + rel}):
+                os.environ.pop("OP_BIN", None)
+                found = plugin.find_op()
+                self.assertTrue(os.path.isabs(found), found)
+                self.assertEqual(found, os.path.join(rel, "op"))
+        finally:
+            os.chdir(cwd)
+
     def test_the_token_from_the_environment(self):
         env = self.env(OP_SERVICE_ACCOUNT_TOKEN=TOKEN, OP_SERVICE_ACCOUNT_TOKEN_FILE=None)
         items, problems, _ = self.provide({"vault": "Dev"}, env=env)

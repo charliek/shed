@@ -111,7 +111,7 @@ Request:
 | Member | Present | Meaning |
 |---|---|---|
 | `version` | always | The version `describe` chose, or `1` when the app holds no descriptor for this registration. |
-| `config` | always | The stored `[plugins.<name>.config]` as it is: strings and booleans. It may be empty, and a key may be absent: apply your own default. It may hold a key the form no longer shows (it is kept). |
+| `config` | always | The stored `[plugins.<name>.config]` as it is: strings and booleans. It may be empty, and a key may be absent: apply your own default. The app stores a field only when a person sets it in the form: a save keeps the stored fields, so an empty string or `false` is a value someone chose, never one the form filled in. A required field left at the default the form shows is not stored; the app judges it by that default, and you apply it yourself. It may hold a key the form no longer shows, until the next save from the app. |
 | `server` | always | The server's name in your shed config. The one member the app vouches for. A plugin is never run without one. |
 | `check` | only on a Check, as `true` | You pressed **Check**: nothing will be written to a shed. |
 | `reason` | always | The request's: `create`, `provision`, `start` or `refresh`. On a Check, `provision` for a named shed, `create` for a server, backend and repository. |
@@ -226,7 +226,7 @@ It never sends or shows a problem's `detail`, the program's standard error, or a
 
 ## The program check
 
-Before each run, the app expands a leading `~/` and requires the program to be an absolute path to a **regular file** owned by you or by root, with **no group or other write bit**. A symbolic link is followed and the file it leads to is judged. Otherwise the run is not started and the problem is `missing_input` (the program was not found, or fails the check), with the fixed words above.
+Before each run, the app expands a leading `~/` and requires the program to be an absolute path to a **regular file** owned by you or by root, with **no group or other write bit**. A symbolic link is followed and the file it leads to is judged. Otherwise the run is not started and the problem is `missing_input` (the program was not found, or fails the check), with the fixed words above. A path that is not valid UTF-8 once `~/` is expanded (a home directory whose name is not) is refused the same way, so the path checked is always the path started. The check and the start count against the run's time: a program on a mount that does not answer is `timed_out` at the run's deadline, and anything it starts late is stopped before its process slot is given back.
 
 | What is wrong | Fix |
 |---|---|

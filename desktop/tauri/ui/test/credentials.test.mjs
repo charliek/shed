@@ -6,6 +6,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import {
+  CHECK_PLAN_READING,
+  baseStored,
+  checkBackendFor,
+  RECENT_POLL_MS,
+  serverBackend,
+  MAX_REPO_NAME_BYTES,
+  MAX_URL_BYTES,
+  readCheckPlan,
+  requestRepo,
+  samePlan,
+  stripUserinfo,
   COMMAND_KEPT,
   EMPTY_CHECK,
   checkErrorText,
@@ -678,12 +689,14 @@ test("a plugin's draft takes the text and choice defaults, and the required rule
   assert.deepEqual(d.text, { greeting: "hello", color: "blue", mode: "", size: "" });
   assert.deepEqual(d.bools, { loud: false });
   assert.deepEqual(missing(PD.hello, d), []);
-  // A plugin's empty text is kept (its default would come back if it were left out);
-  // an unset optional choice is left out.
-  assert.deepEqual(configFromDraft(PD.hello, d, true), { enabled: true, greeting: "hello", loud: false, color: "blue", mode: "" });
+  // Nothing stored and nothing changed: nothing goes but `enabled`, never an empty text
+  // or a false nobody chose, nor a default (the app judges a required field by it).
+  assert.deepEqual(configFromDraft(PD.hello, d, true), { enabled: true });
+  // A plugin's empty text, typed, is kept (its default would come back if it were left
+  // out); an unset optional choice is left out.
   const cleared = edit.text(draftFromConfig(PD.hello, { enabled: true, size: "m", mode: "x" }), "size", "");
   assert.deepEqual(configFromDraft(PD.hello, edit.text(cleared, "mode", ""), true),
-    { enabled: true, greeting: "hello", loud: false, color: "blue", mode: "" });
+    { enabled: true, mode: "" });
   // A built-in's empty text is still no setting.
   assert.equal("gh" in configFromDraft(D.github, draftFromConfig(D.github, { enabled: true, gh: "" }), true), false);
   const empty = edit.text(edit.text(d, "greeting", ""), "color", "");
@@ -736,14 +749,56 @@ test("Check lists the plugins it runs after the built-ins, in name order, by the
   assert.deepEqual(checkNotRun(providers, null), ["alpha", "repo", "vzonly", "zeta"]);
   assert.deepEqual(checkNotRun(providers, at), []);
   assert.match(checkNote(["gh"], ["hello"]), /Not run: the plugin hello\. Pick a server to check a plugin\.$/);
-  // What a Check is of, for the scopes: a picked shed's backend and repository.
-  const sheds = [{ name: "widgets", host: "work", backend: "vz", repo: "https://ada:pw@git.example.test/example/widgets.git" }];
-  assert.deepEqual(checkAt({ ...EMPTY_CHECK, by: "shed", shed: "work/widgets" }, sheds),
-    { server: "work", backend: "vz", repo: "example/widgets" });
-  assert.deepEqual(checkAt({ ...EMPTY_CHECK, by: "target", server: "work", backend: "remote", repo: "a/b.git" }, sheds),
+  // What a Check by server, backend and repo is of, for the scopes. A Check of a shed
+  // is the app's plan (`delivery.check_plan`), never drawn here.
+  assert.deepEqual(checkAt({ ...EMPTY_CHECK, by: "target", server: "work", backend: "remote", repo: "a/b.git" }),
     { server: "work", backend: "remote", repo: "a/b" });
-  assert.equal(checkAt({ ...EMPTY_CHECK, by: "target", server: "" }, sheds), null);
-  assert.equal(checkAt({ ...EMPTY_CHECK, by: "shed", shed: "" }, sheds), null);
+  assert.equal(checkAt({ ...EMPTY_CHECK, by: "target", server: "" }), null);
+  assert.equal(checkAt({ ...EMPTY_CHECK, by: "shed", shed: "work/widgets" }), null);
+  assert.equal(checkAt({ ...EMPTY_CHECK, by: "shed", shed: "" }), null);
+});
+
+test("a shed's plan is read defensively and compared label and revision", () => {
+  const plan = readCheckPlan({ runs: ["gh", "plugin:a:r"], run_revisions: ["g1", "r1"], not_run: [], shed: "w" });
+  assert.deepEqual(plan, { runs: ["gh", "plugin:a:r"], revisions: ["g1", "r1"], notRun: [] });
+  assert.deepEqual(readCheckPlan(null), { runs: [], revisions: [], notRun: [] });
+  assert.deepEqual(readCheckPlan({ runs: [1, "gh"], run_revisions: "x" }), { runs: ["gh"], revisions: [], notRun: [] });
+  assert.equal(samePlan(plan, { ...plan }), true);
+  assert.equal(samePlan(plan, { ...plan, revisions: ["g2", "r1"] }), false);
+  assert.equal(samePlan(plan, { ...plan, runs: ["plugin:a:r"] }), false);
+  assert.equal(CHECK_PLAN_READING, "Reading what Check runs for this shed…");
+});
+
+test("a Check's repository is bounded as the server bounds it (crates/fixtures/delivery/check-bounds.json)", () => {
+  const fixture = JSON.parse(readFileSync(new URL("../../../../crates/fixtures/delivery/check-bounds.json", import.meta.url), "utf8"));
+  assert.ok(fixture.cases.length >= 14);
+  for (const c of fixture.cases) {
+    const part = ([text, n]) => text.repeat(n);
+    const owner = part(c.owner);
+    const login = c.login ? `${part(c.login)}${c.after_login}` : "";
+    const url = `${c.prefix}${login}${owner}/${part(c.name)}${c.suffix}`;
+    const what = `${new TextEncoder().encode(url).length} bytes: ${c.prefix}…${c.suffix}`;
+    const r = requestRepo(url);
+    assert.equal(r !== null, c.repo, what);
+    assert.equal(r?.name != null, c.named, what);
+    if (r) assert.ok(!r.url.includes("secret"), what);
+    // What a target Check is of: its repository's owner/name, or none.
+    const f = { ...EMPTY_CHECK, by: "target", server: "work", backend: "vz", repo: url };
+    assert.ok(!("error" in checkRequest(f)), what);
+    assert.equal(checkAt(f).repo !== null, c.repo && c.named, what);
+  }
+  // A repo-scoped rule: in Check exactly when the server would keep the name.
+  const long = `https://git.example.test/${"a".repeat(130)}/${"b".repeat(130)}`;
+  const at = checkAt({ ...EMPTY_CHECK, by: "target", server: "work", backend: "vz", repo: long });
+  assert.equal(onlyMatches({ repos: ["*/*"] }, at), false);
+  assert.equal(stripUserinfo("https://ada:pw@git.example.test/a/b"), "https://git.example.test/a/b");
+  assert.equal(stripUserinfo("git@git.example.test:a/b"), "git@git.example.test:a/b");
+  assert.equal(stripUserinfo("ssh://ada:pw@git.example.test/a/b"), "ssh://ada@git.example.test/a/b");
+  assert.equal(stripUserinfo("GIT+SSH://ada@git.example.test/a/b"), "GIT+SSH://ada@git.example.test/a/b");
+  assert.equal(stripUserinfo("ssh+git://:pw@git.example.test/a/b"), "ssh+git://git.example.test/a/b");
+  assert.equal(stripUserinfo("ssh://git.example.test/a/b"), "ssh://git.example.test/a/b");
+  assert.equal(MAX_URL_BYTES, 2048);
+  assert.equal(MAX_REPO_NAME_BYTES, 255);
 });
 
 test("the repository and scope rules are the app's", () => {
@@ -795,7 +850,7 @@ test("the same owner/name cases as the app (preview.rs a_target_repository_parse
   const at = (repo) => {
     const f = { ...EMPTY_CHECK, by: "target", server: "work", backend: "vz", repo };
     const r = checkRequest(f);
-    return "error" in r ? null : checkAt(f, []).repo;
+    return "error" in r ? null : checkAt(f).repo;
   };
   for (const [input, want] of [
     ["example/widgets", "example/widgets"],
@@ -812,7 +867,7 @@ test("the same owner/name cases as the app (preview.rs a_target_repository_parse
 test("a target repository is trimmed as the app trims it (U+0085 included)", () => {
   const f = { ...EMPTY_CHECK, by: "target", server: "work", backend: "vz", repo: "\u0085example/widgets.git\u0085" };
   assert.deepEqual(checkRequest(f), { server: "work", backend: "vz", repo: "example/widgets.git" });
-  assert.deepEqual(checkAt(f, []), { server: "work", backend: "vz", repo: "example/widgets" });
+  assert.deepEqual(checkAt(f), { server: "work", backend: "vz", repo: "example/widgets" });
   assert.equal(rustTrim("\u00a0\u3000 a/b \u2029"), "a/b");
   // U+FEFF is not white space to the app: kept, and part of the owner as the app reads it.
   assert.equal(rustTrim("\ufeffa/b"), "\ufeffa/b");
@@ -865,4 +920,81 @@ test("plugin rows follow the current settings; a form is held to what it was dra
   assert.equal(formStillCurrent(form, { ...p, revision: "r2" }), false);
   assert.equal(formStillCurrent({ base: JSON.stringify({ enabled: true }), revision: undefined },
     { name: "github", configured: true, enabled: true, only: null, config: { enabled: true } }), true);
+});
+
+test("a plugin's save sends only the fields that are stored or were changed", () => {
+  const FLAGS = {
+    name: "flags", title: "Flags", summary: "S", lands: "L",
+    fields: [
+      { key: "note", kind: "text", title: "Note", help: "", required: false, place: "machine" },
+      { key: "flag", kind: "switch", title: "Flag", help: "", required: false, place: "machine" },
+      { key: "tag", kind: "text", title: "Tag", help: "", required: false, place: "machine", default: "shed" },
+      { key: "vault", kind: "text", title: "Vault", help: "", required: true, place: "machine" },
+    ],
+    plugin: { state: "ok", revision: "r1" },
+  };
+  const d = withPlugins(FLAGS).find((x) => x.name === "flags");
+  // The row as `delivery.settings` shows it: `vault` stored, `tag` its default, the
+  // rest absent.
+  const row = prow("flags", { enabled: true, vault: "Dev", tag: "shed" }, { stored: ["vault"] });
+  let draft = draftFromConfig(d, row.config, row.stored);
+  // A scope-only save: the stored field alone, never "" or false for what nobody set,
+  // and not the default either.
+  draft = edit.every(draft, null, false);
+  draft = edit.server(draft, null, "work", true);
+  assert.deepEqual(configFromDraft(d, draft, true), { enabled: true, vault: "Dev", only: { servers: ["work"] } });
+  // An explicit empty text and an explicit false are kept.
+  let typed = edit.text(draft, "note", "x");
+  typed = edit.text(typed, "note", "");
+  typed = edit.bool(typed, "flag", false);
+  typed = edit.text(typed, "tag", "shed");
+  assert.deepEqual(configFromDraft(d, typed, true),
+    { enabled: true, vault: "Dev", note: "", flag: false, tag: "shed", only: { servers: ["work"] } });
+  // A required field shown from its default and not stored stays absent, on or off: its
+  // effective value is the default, which the app judges it by.
+  const fresh = draftFromConfig(d, { enabled: false, vault: "Dev" }, []);
+  assert.deepEqual(configFromDraft(d, fresh, true), { enabled: true });
+  assert.deepEqual(configFromDraft(d, fresh, false), { enabled: false });
+  // A save is held to the `stored` it was drawn from as well as to the config.
+  const form = { base: JSON.stringify(row.config), revision: "r1", baseStored: baseStored(row) };
+  assert.deepEqual(form.baseStored, ["vault"]);
+  assert.equal(formStillCurrent(form, row), true);
+  assert.equal(formStillCurrent(form, { ...row, stored: ["vault", "flag"] }), false);
+  assert.equal(baseStored({ ...row, plugin: undefined }), undefined);
+  // A built-in's draft is unchanged by this.
+  assert.deepEqual(configFromDraft(D.github, draftFromConfig(D.github, { enabled: true, gh: "gh" }), true),
+    { enabled: true, gh: "gh" });
+});
+
+test("Check by server starts on the backend that server's sheds agree on", () => {
+  const sheds = [
+    { name: "a", host: "work", backend: "firecracker" },
+    { name: "b", host: "work", backend: "firecracker" },
+    { name: "c", host: "home", backend: "vz" },
+    { name: "d", host: "home", backend: "firecracker" },
+    { name: "e", host: "odd", backend: "docker" },
+    { name: "f", host: "bare" },
+  ];
+  assert.equal(serverBackend(sheds, "work"), "firecracker");
+  assert.equal(serverBackend(sheds, "home"), null, "mixed: the picker keeps its own");
+  assert.equal(serverBackend(sheds, "odd"), null, "a backend Check does not know");
+  assert.equal(serverBackend(sheds, "bare"), null);
+  assert.equal(serverBackend(sheds, "none"), null, "no sheds listed");
+  assert.equal(serverBackend([{ name: "r", host: "cloud", backend: "remote" }], "cloud"), "remote");
+  assert.ok(RECENT_POLL_MS > 0 && RECENT_POLL_MS <= 5000);
+});
+
+test("Check by server's backend: the one picked for that server, else the sheds', else VZ", () => {
+  const sheds = [
+    { name: "a", host: "work", backend: "firecracker" },
+    { name: "c", host: "home", backend: "vz" },
+    { name: "d", host: "home", backend: "firecracker" },
+  ];
+  assert.equal(checkBackendFor("work", sheds, {}), "firecracker");
+  assert.equal(checkBackendFor("home", sheds, {}), "vz", "mixed: VZ, never the last server's");
+  assert.equal(checkBackendFor("none", sheds, {}), EMPTY_CHECK.backend);
+  const manual = { work: "remote" };
+  assert.equal(checkBackendFor("work", sheds, manual), "remote");
+  assert.equal(checkBackendFor("home", sheds, manual), "vz", "a choice stays with its server");
+  assert.equal(checkBackendFor("constructor", sheds, {}), "vz");
 });

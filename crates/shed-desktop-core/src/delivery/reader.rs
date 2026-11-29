@@ -16,7 +16,10 @@
 //!   past the deadline) once the program exits,
 //!   and returns what it read whatever the outcome. `check_program` holds the program
 //!   to a regular file owned by the person or root that its group and others cannot
-//!   write; the check and the spawn are two steps, and an interpreter is not checked.
+//!   write; `run_checked` makes the check and the start on a helper thread under the
+//!   run's one deadline (a program on a mount that does not answer cannot hold the
+//!   run), never holding the shared registry's lock across the spawn. The check and
+//!   the spawn are still two steps on the same path, and an interpreter is not checked.
 //! * **Cancellation.** Every running command's process group is registered with the
 //!   reader's [`Children`] (shared by its clones). [`DiskReader::cancel`] (the app's
 //!   shutdown) refuses every later command, kills every registered group, and waits,
@@ -50,6 +53,10 @@ pub struct Children {
 struct ChildState {
     cancelled: bool,
     running: HashSet<libc::pid_t>,
+    /// Plugin spawns under way (a supervised start's `spawn` has not returned): a
+    /// cancel waits for them too, and the process each makes is registered as the
+    /// spawn ends, under this lock, so a cancel sees it pending or running.
+    pending: usize,
 }
 
 impl Children {
@@ -63,7 +70,13 @@ impl Children {
     }
 
     /// Refuses every later command, kills every running command's process group, and
-    /// waits up to `bound` until each has been reaped; `true` when all were.
+    /// waits up to `bound` until each has been reaped, and until every plugin spawn
+    /// under way has ended and what it made has been killed and reaped (its helper does
+    /// that once it sees the cancel); `true` when all were.
+    ///
+    /// The residual: a spawn still blocked past `bound` (a program on a mount that does
+    /// not answer) is not waited for; should it make a process after the app has
+    /// exited, nothing is left to kill it.
     pub fn cancel(&self, bound: Duration) -> bool {
         let mut st = self.lock();
         st.cancelled = true;
@@ -74,9 +87,9 @@ impl Children {
         }
         let (st, _) = self
             .reaped
-            .wait_timeout_while(st, bound, |st| !st.running.is_empty())
+            .wait_timeout_while(st, bound, |st| !st.running.is_empty() || st.pending > 0)
             .unwrap_or_else(|e| e.into_inner());
-        st.running.is_empty()
+        st.running.is_empty() && st.pending == 0
     }
 
     /// How many commands are running.
@@ -231,21 +244,7 @@ impl DiskReader {
 
     /// Where `program` is: an absolute path as it is, a bare name on the `PATH`.
     fn locate(&self, program: &str) -> Option<PathBuf> {
-        if program.is_empty() {
-            return None;
-        }
-        let p = Path::new(program);
-        if p.is_absolute() {
-            return Some(p.to_path_buf());
-        }
-        if program.contains('/') {
-            return None;
-        }
-        let path = self.path.as_ref()?;
-        std::env::split_paths(path)
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(program))
-            .find(|c| is_executable(c))
+        locate_on(self.path.as_ref(), program)
     }
 }
 
@@ -355,32 +354,23 @@ impl Reader for DiskReader {
     /// group or out of it, cannot hold the run. An exit at or after the deadline is a
     /// timeout. What was read is returned whatever the outcome.
     fn run_captured(&self, command: &Command) -> Captured {
-        let failed = |status| Captured {
-            status: Err(status),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        };
-        let spawn = |program: &Path| {
-            let mut c = std::process::Command::new(program);
-            c.args(&command.args)
-                .stdin(if command.stdin.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0);
-            for (k, v) in &command.env {
-                c.env(k, v);
-            }
-            c.spawn()
-        };
-        let (child, pid, deadline) = match self.start(command, spawn, std::thread::sleep) {
-            Ok(s) => s,
-            Err(e) => return failed(e),
-        };
-        self.serve(command, child, pid, deadline)
+        let check: Option<ProgramCheck> = None;
+        self.supervise(command, check, plugin_spawn(command), std::thread::sleep)
+            .unwrap_or_else(|_| failed(RunError::Failed))
+    }
+
+    /// [`Self::run_captured`], the program first held to [`Reader::check_program`]:
+    /// the check and the start are made on a helper thread the run can abandon at its
+    /// deadline (see [`Self::supervise`]).
+    fn run_checked(&self, command: &Command) -> Result<Captured, ReadError> {
+        let reader = self.clone();
+        let check = move |p: &Path| reader.check_program(p);
+        self.supervise(
+            command,
+            Some(check),
+            plugin_spawn(command),
+            std::thread::sleep,
+        )
     }
 
     fn check_program(&self, program: &Path) -> Result<(), ReadError> {
@@ -393,6 +383,68 @@ impl Reader for DiskReader {
         }
         Ok(())
     }
+}
+
+/// A run that ended before it started, with nothing read.
+fn failed(status: RunError) -> Captured {
+    Captured {
+        status: Err(status),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    }
+}
+
+/// How a plugin's program is started: its argv, a stdin pipe when it is given one, its
+/// `env` over the app's, in a process group of its own. Owned, so a helper thread can
+/// run it.
+fn plugin_spawn(
+    command: &Command,
+) -> impl FnMut(&Path) -> std::io::Result<std::process::Child> + Send + 'static {
+    let args = command.args.clone();
+    let env = command.env.clone();
+    let stdin = command.stdin.is_some();
+    move |program: &Path| {
+        let mut c = std::process::Command::new(program);
+        c.args(&args)
+            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        for (k, v) in &env {
+            c.env(k, v);
+        }
+        c.spawn()
+    }
+}
+
+/// A program check with nothing captured: what a run with no check passes.
+type ProgramCheck = fn(&Path) -> Result<(), ReadError>;
+
+/// Why a supervised start gave no process.
+enum StartError {
+    /// The program's check refused it.
+    Refused(ReadError),
+    /// It was not started.
+    Run(RunError),
+}
+
+/// Where `program` is, on `path` (a `PATH` value): an absolute path as it is, a bare
+/// name on the `PATH`'s absolute entries, anything else nowhere.
+fn locate_on(path: Option<&OsString>, program: &str) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    let p = Path::new(program);
+    if p.is_absolute() {
+        return Some(p.to_path_buf());
+    }
+    if program.contains('/') {
+        return None;
+    }
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|c| is_executable(c))
 }
 
 /// How long [`DiskReader`]'s `run_captured` reads what is left on the pipes once the
@@ -685,6 +737,167 @@ impl DiskReader {
             status: result,
             stdout: out,
             stderr: err,
+        }
+    }
+
+    /// A plugin's run ([`Reader::run_captured`], and with `check` [`Reader::run_checked`])
+    /// under one absolute deadline: [`Command::timeout`] from the call, or
+    /// [`Command::deadline`] when that is sooner. The program's lookup, its `check` and
+    /// its `spawn` (a busy text file retried with `sleep` between attempts) are made on a
+    /// helper thread, so the run returns at its deadline even when one of them blocks (a
+    /// program on a mount that does not answer). The helper looks at the cancel before
+    /// the check and before each spawn, counts each spawn as pending in the registry, and
+    /// registers the process it makes as the spawn ends, under the registry's lock: the
+    /// shared lock is never held across a spawn. It then offers the process to the run
+    /// under a lock of their own (`gave_up`), which the run takes only briefly and never
+    /// while the helper waits for the registry: a run whose deadline passed, or a
+    /// cancelled reader, leaves the process with the helper, which kills and reaps it.
+    /// The helper keeps the command's [`Command::hold`] (a plugin's process slot) until
+    /// it ends. A result the helper reached at or after the deadline is a timeout, what
+    /// it says otherwise; a refused check reached in time is `Err`.
+    fn supervise<C, S, Z>(
+        &self,
+        command: &Command,
+        check: Option<C>,
+        mut spawn: S,
+        mut sleep: Z,
+    ) -> Result<Captured, ReadError>
+    where
+        C: FnOnce(&Path) -> Result<(), ReadError> + Send + 'static,
+        S: FnMut(&Path) -> std::io::Result<std::process::Child> + Send + 'static,
+        Z: FnMut(Duration) + Send + 'static,
+    {
+        let start = std::time::Instant::now();
+        // A timeout too large to add is no practical bound: a far instant, not a panic.
+        let by_timeout = start
+            .checked_add(command.timeout)
+            .unwrap_or_else(|| start + Duration::from_secs(30 * 365 * 86_400));
+        let deadline = command.deadline.map_or(by_timeout, |d| d.min(by_timeout));
+        if self.children.is_cancelled() {
+            return Ok(failed(RunError::Failed));
+        }
+        type Started = Result<(std::process::Child, libc::pid_t), StartError>;
+        // Each result with the instant the helper reached it.
+        let (tx, rx) = mpsc::channel::<(Started, std::time::Instant)>();
+        // Whether the run stopped waiting: set under this lock, which the helper holds
+        // only while it hands a registered process over, so the process is either the
+        // run's or the helper's to kill.
+        let gave_up: Arc<Mutex<bool>> = Arc::default();
+        {
+            let gave_up = gave_up.clone();
+            let children = self.children.clone();
+            let path = self.path.clone();
+            let program = command.program.clone();
+            let hold = command.hold.clone();
+            std::thread::spawn(move || {
+                // Kept until this thread ends: past any late process's reap.
+                let _hold = hold;
+                let past = || std::time::Instant::now() >= deadline;
+                let send = |r: Started| {
+                    let _ = tx.send((r, std::time::Instant::now()));
+                };
+                let run_error = |e: RunError| Err(StartError::Run(e));
+                if children.is_cancelled() {
+                    return send(run_error(RunError::Failed));
+                }
+                let Some(program) = locate_on(path.as_ref(), &program) else {
+                    return send(run_error(RunError::NotFound));
+                };
+                if let Some(check) = check {
+                    if let Err(e) = check(&program) {
+                        return send(Err(StartError::Refused(e)));
+                    }
+                }
+                // ETXTBSY: the program was just written and another thread's fork still
+                // holds its write descriptor until that child execs. It clears within
+                // moments.
+                let mut retries = 0;
+                let (spawned, cancelled) = loop {
+                    if past() {
+                        return send(run_error(RunError::TimedOut));
+                    }
+                    {
+                        let mut registry = children.lock();
+                        if registry.cancelled {
+                            drop(registry);
+                            return send(run_error(RunError::Failed));
+                        }
+                        registry.pending += 1;
+                    }
+                    let r = spawn(&program);
+                    let mut registry = children.lock();
+                    registry.pending -= 1;
+                    if let Ok(c) = &r {
+                        registry.running.insert(c.id() as libc::pid_t);
+                    }
+                    let cancelled = registry.cancelled;
+                    drop(registry);
+                    children.reaped.notify_all();
+                    match r {
+                        Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && retries < 50 => {
+                            retries += 1;
+                            let left =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            sleep(Duration::from_millis(20).min(left));
+                        }
+                        r => break (r, cancelled),
+                    }
+                };
+                let child = match spawned {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return send(run_error(match e.kind() {
+                            std::io::ErrorKind::NotFound => RunError::NotFound,
+                            _ => RunError::Failed,
+                        }))
+                    }
+                };
+                let pid = child.id() as libc::pid_t;
+                if !cancelled && !past() {
+                    let gave_up = gave_up.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*gave_up {
+                        let _ = tx.send((Ok((child, pid)), std::time::Instant::now()));
+                        return;
+                    }
+                }
+                // Registered, and for no one (the reader cancelled, or the run gone or
+                // past its deadline): killed and reaped here. Only this thread holds it, so
+                // only its own `finish` reaps it and no id is reused under a signal.
+                kill_unreaped(pid);
+                wait_exit_unreaped(pid);
+                children.finish(pid, None);
+                drop(child);
+                send(run_error(if children.is_cancelled() {
+                    RunError::Failed
+                } else {
+                    RunError::TimedOut
+                }));
+            });
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let got = match rx.recv_timeout(left) {
+            Ok(r) => Some(r),
+            // The helper ended without a word (it cannot): not run.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some((
+                Err(StartError::Run(RunError::Failed)),
+                std::time::Instant::now(),
+            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *gave_up.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                // Handed over just before the run gave up: it is registered and served
+                // (past its deadline, so killed at once).
+                rx.try_recv().ok()
+            }
+        };
+        let cancelled = self.children.is_cancelled();
+        match got {
+            Some((Ok((child, pid)), _)) => Ok(self.serve(command, child, pid, deadline)),
+            Some((Err(_), _)) | None if cancelled => Ok(failed(RunError::Failed)),
+            // Reached at or after the deadline: a timeout, whatever it was.
+            Some((Err(_), at)) if at >= deadline => Ok(failed(RunError::TimedOut)),
+            Some((Err(StartError::Refused(e)), _)) => Err(e),
+            Some((Err(StartError::Run(e)), _)) => Ok(failed(e)),
+            None => Ok(failed(RunError::TimedOut)),
         }
     }
 
@@ -1499,6 +1712,386 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "the leader lives");
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        /// Something a test command holds: `true` in `dropped` once it is let go of.
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        /// A gate a seam waits at until the test opens it.
+        #[derive(Clone, Default)]
+        struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+        impl Gate {
+            fn wait(&self) {
+                let (m, c) = &*self.0;
+                let mut open = m.lock().unwrap();
+                while !*open {
+                    open = c.wait(open).unwrap();
+                }
+            }
+
+            fn open(&self) {
+                let (m, c) = &*self.0;
+                *m.lock().unwrap() = true;
+                c.notify_all();
+            }
+        }
+
+        /// Waits (bounded) until `f` holds.
+        fn until(what: &str, f: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !f() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// A spawn seam that starts the real program (one that sleeps), after `before`,
+        /// and records its pid.
+        fn recording_spawn(
+            c: &Command,
+            before: impl Fn() + Send + 'static,
+            pid: Arc<Mutex<Option<i32>>>,
+        ) -> impl FnMut(&Path) -> std::io::Result<std::process::Child> + Send + 'static {
+            let mut spawn = plugin_spawn(c);
+            move |p: &Path| {
+                before();
+                let child = spawn(p)?;
+                *pid.lock().unwrap() = Some(child.id() as i32);
+                Ok(child)
+            }
+        }
+
+        /// A check that blocks (a program on a mount that does not answer) does not hold
+        /// the run past its deadline. When the check later passes, the program that
+        /// starts for no one is killed and reaped, and only then is the slot (the
+        /// command's hold) let go of.
+        #[test]
+        fn a_check_that_blocks_ends_at_the_deadline_and_a_late_start_is_killed() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let r = reader(dir.path());
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c = command(&p)
+                .with_timeout(Duration::from_millis(300))
+                .with_hold(Flag(dropped.clone()));
+            let gate = Gate::default();
+            let check = {
+                let gate = gate.clone();
+                move |_: &Path| {
+                    gate.wait();
+                    Ok(())
+                }
+            };
+            let pid = Arc::new(Mutex::new(None));
+            let spawn = recording_spawn(&c, || {}, pid.clone());
+            let started = std::time::Instant::now();
+            let out = r
+                .supervise(&c, Some(check), spawn, std::thread::sleep)
+                .unwrap();
+            let took = started.elapsed();
+            assert_eq!(out.status, Err(RunError::TimedOut), "{out:?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            drop(c);
+            assert!(
+                !dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "the slot went back while the check still ran"
+            );
+            gate.open();
+            until("the slot never came back", || {
+                dropped.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            // Past its deadline, so the check passing starts nothing; had it started,
+            // it is gone by now.
+            if let Some(pid) = *pid.lock().unwrap() {
+                assert!(!alive(pid), "a late process was left behind");
+            }
+            assert_eq!(r.children().running(), 0);
+        }
+
+        /// A spawn that blocks does not hold the run past its deadline, and does not
+        /// hold the shared registry: a built-in command runs meanwhile. The process it
+        /// starts late is killed and reaped before the slot is given back.
+        #[test]
+        fn a_spawn_that_blocks_holds_neither_the_run_nor_the_registry() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let echo = script(dir.path(), "echoer", "echo ok");
+            let r = reader(dir.path());
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c = command(&p)
+                .with_timeout(Duration::from_millis(1500))
+                .with_hold(Flag(dropped.clone()));
+            let gate = Gate::default();
+            let entered = Gate::default();
+            let pid = Arc::new(Mutex::new(None));
+            let spawn = {
+                let (gate, entered) = (gate.clone(), entered.clone());
+                recording_spawn(
+                    &c,
+                    move || {
+                        entered.open();
+                        gate.wait();
+                    },
+                    pid.clone(),
+                )
+            };
+            let runner = {
+                let r = r.clone();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    let check = |p: &Path| {
+                        std::fs::metadata(p)
+                            .map(|_| ())
+                            .map_err(|_| ReadError::NotFound)
+                    };
+                    let out = r.supervise(&c, Some(check), spawn, std::thread::sleep);
+                    (out, started.elapsed())
+                })
+            };
+            entered.wait();
+            let started = std::time::Instant::now();
+            let builtin = r
+                .run(&Command::new(echo.to_str().unwrap(), Vec::<String>::new()))
+                .unwrap();
+            assert_eq!(builtin.stdout, b"ok\n");
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let (out, took) = runner.join().unwrap();
+            assert_eq!(out.unwrap().status, Err(RunError::TimedOut));
+            assert!(took < Duration::from_secs(4), "{took:?}");
+            assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+            gate.open();
+            until("the slot never came back", || {
+                dropped.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            let pid = pid.lock().unwrap().expect("it started late");
+            assert!(!alive(pid), "the late process was left behind");
+            assert_eq!(r.children().running(), 0);
+        }
+
+        /// A cancel (the app's shutdown) while a spawn blocks: the process that starts
+        /// afterwards is killed and reaped, never registered, and the run is not a result.
+        #[test]
+        fn a_process_started_after_a_cancel_is_killed() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let r = reader(dir.path());
+            let c = command(&p);
+            let gate = Gate::default();
+            let entered = Gate::default();
+            let pid = Arc::new(Mutex::new(None));
+            let spawn = {
+                let (gate, entered) = (gate.clone(), entered.clone());
+                recording_spawn(
+                    &c,
+                    move || {
+                        entered.open();
+                        gate.wait();
+                    },
+                    pid.clone(),
+                )
+            };
+            let runner = {
+                let r = r.clone();
+                std::thread::spawn(move || {
+                    let check: Option<ProgramCheck> = None;
+                    r.supervise(&c, check, spawn, std::thread::sleep)
+                })
+            };
+            entered.wait();
+            // The drain waits, within its bound, for the spawn under way, and returns
+            // only once what it made is killed and reaped.
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let drain = {
+                let (r, done) = (r.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let all = r.cancel(Duration::from_secs(20));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    all
+                })
+            };
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "the drain did not wait for the spawn under way"
+            );
+            gate.open();
+            assert!(drain.join().unwrap(), "the drain ended within its bound");
+            let pid = pid.lock().unwrap().expect("it started");
+            assert!(!alive(pid), "the drain returned with the process alive");
+            assert_eq!(r.children().running(), 0);
+            let out = runner.join().unwrap().unwrap();
+            assert_eq!(out.status, Err(RunError::Failed));
+        }
+
+        /// A cancel while the program's check runs: no spawn is attempted afterwards.
+        #[test]
+        fn a_cancel_during_the_check_starts_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let r = reader(dir.path());
+            let c = command(&p);
+            let gate = Gate::default();
+            let entered = Gate::default();
+            let check = {
+                let (gate, entered) = (gate.clone(), entered.clone());
+                move |_: &Path| {
+                    entered.open();
+                    gate.wait();
+                    Ok(())
+                }
+            };
+            let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let spawn = {
+                let spawns = spawns.clone();
+                let mut real = plugin_spawn(&c);
+                move |p: &Path| {
+                    spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    real(p)
+                }
+            };
+            let runner = {
+                let r = r.clone();
+                std::thread::spawn(move || r.supervise(&c, Some(check), spawn, std::thread::sleep))
+            };
+            entered.wait();
+            assert!(r.cancel(Duration::from_secs(1)));
+            gate.open();
+            let out = runner.join().unwrap().unwrap();
+            assert_eq!(out.status, Err(RunError::Failed));
+            assert_eq!(spawns.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        /// A plugin whose process is made while a built-in's spawn holds the shared
+        /// registry: the plugin's run returns at its deadline (it never waits behind the
+        /// registry), and its helper, once it can register the process, kills and reaps
+        /// it before the slot is given back.
+        #[test]
+        fn a_builtin_spawn_holding_the_registry_does_not_hold_a_plugin() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let echo = script(dir.path(), "echoer", "echo ok");
+            let r = reader(dir.path());
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c = command(&p)
+                .with_timeout(Duration::from_millis(600))
+                .with_hold(Flag(dropped.clone()));
+            let builtin_gate = Gate::default();
+            let builtin_in = Gate::default();
+            let builtin = {
+                let (r, gate, entered) = (r.clone(), builtin_gate.clone(), builtin_in.clone());
+                let echo = echo.clone();
+                Mutex::new(Some(move || {
+                    let cmd = Command::new(echo.to_str().unwrap(), Vec::<String>::new());
+                    std::thread::spawn(move || {
+                        r.run_spawning(
+                            &cmd,
+                            |prog: &Path| {
+                                entered.open();
+                                gate.wait();
+                                std::process::Command::new(prog)
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::piped())
+                                    .stderr(Stdio::piped())
+                                    .process_group(0)
+                                    .spawn()
+                            },
+                            std::thread::sleep,
+                        )
+                    })
+                }))
+            };
+            let builtin_thread = Arc::new(Mutex::new(None));
+            let pid = Arc::new(Mutex::new(None));
+            // The plugin's spawn first starts the built-in, which takes the registry
+            // inside its own spawn, then makes the plugin's process: its registration
+            // waits behind the built-in.
+            let spawn = {
+                let (builtin_in, builtin_thread) = (builtin_in.clone(), builtin_thread.clone());
+                recording_spawn(
+                    &c,
+                    move || {
+                        if let Some(start) = builtin.lock().unwrap().take() {
+                            *builtin_thread.lock().unwrap() = Some(start());
+                        }
+                        builtin_in.wait();
+                    },
+                    pid.clone(),
+                )
+            };
+            let started = std::time::Instant::now();
+            let check: Option<ProgramCheck> = None;
+            let out = r.supervise(&c, check, spawn, std::thread::sleep).unwrap();
+            let took = started.elapsed();
+            assert_eq!(out.status, Err(RunError::TimedOut), "{out:?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            drop(c);
+            assert!(
+                !dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "the slot went back before the late process was reaped"
+            );
+            builtin_gate.open();
+            let builtin = builtin_thread
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the built-in ran");
+            assert_eq!(builtin.join().unwrap().unwrap().stdout, b"ok\n");
+            until("the slot never came back", || {
+                dropped.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            let pid = pid.lock().unwrap().expect("the plugin's process was made");
+            assert!(!alive(pid), "the late process was left behind");
+            assert_eq!(r.children().running(), 0);
+        }
+
+        /// The absolute deadline a command carries holds the run even when its timeout,
+        /// counted from the call, would be later.
+        #[test]
+        fn the_absolute_deadline_is_kept() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "sleeper", "exec sleep 30");
+            let r = reader(dir.path());
+            let c = command(&p)
+                .with_timeout(Duration::from_secs(30))
+                .with_deadline(std::time::Instant::now() - Duration::from_millis(1));
+            let started = std::time::Instant::now();
+            let out = r.run_checked(&c).unwrap();
+            assert_eq!(out.status, Err(RunError::TimedOut), "{out:?}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+            // A check refused only after the deadline is a timeout, not a refusal.
+            let c = command(&p).with_timeout(Duration::from_millis(200));
+            let check = |_: &Path| {
+                std::thread::sleep(Duration::from_millis(400));
+                Err(ReadError::Denied)
+            };
+            let out = r
+                .supervise(&c, Some(check), plugin_spawn(&c), std::thread::sleep)
+                .unwrap();
+            assert_eq!(out.status, Err(RunError::TimedOut), "{out:?}");
+        }
+
+        /// `run_checked` refuses a program its check refuses, running nothing, and runs
+        /// one that passes.
+        #[test]
+        fn run_checked_checks_then_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = script(dir.path(), "plugin", "echo ok");
+            let r = reader(dir.path());
+            let out = r.run_checked(&command(&p)).unwrap();
+            assert_eq!((out.status, out.stdout), (Ok(Some(0)), b"ok\n".to_vec()));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(r.run_checked(&command(&p)), Err(ReadError::Denied));
+            assert_eq!(
+                r.run_checked(&command(&dir.path().join("absent"))),
+                Err(ReadError::NotFound)
+            );
         }
 
         #[test]

@@ -336,6 +336,29 @@ def test_check_lists_the_plugin_and_refuses_a_command_changed_since(r):
     assert e.value.code == "bad_request"
 
 
+def test_a_refused_shed_check_reads_the_rows_again(r):
+    """A plugin added by hand behind a shed Check's note: the Check is refused, the note
+    shows the new plan, and the What rows are read again too (without describing it), so
+    the new plugin's row is there at once."""
+    c = r.client
+    _write(r.settings, _settings(enabled=True, config={"greeting": GREETING}))
+    _view(c)
+    _fill(c, "by", "shed")
+    _fill(c, "shed", f"{SERVER}/widgets")
+    c.wait_until(lambda: (_check(c).get("note") or "").startswith("Check runs the plugin hello"),
+                 timeout=20, what="the shed's note naming hello")
+    _write(r.settings, _settings(enabled=True, config={"greeting": GREETING},
+                                 command="~/bin/shed-plugin-hello-counted")
+           + '\n[plugins.newcomer]\nenabled = true\ncommand = ["~/bin/shed-plugin-hello-counted"]\n')
+    pv = _press_check(c)
+    assert pv["error"].startswith("The settings changed since this view read them"), pv
+    c.wait_until(lambda: "the plugin newcomer" in (_check(c).get("note") or ""), timeout=15,
+                 what="the new plan in the note")
+    c.wait_until(lambda: any(p["name"] == "newcomer" for p in _what(c).get("providers", [])),
+                 timeout=15, what="the new plugin's row, read with the refusal")
+    assert _runs(r) == [], "the refused Check, or the reads around it, ran a plugin"
+
+
 def test_a_plugin_named_constructor_is_an_ordinary_plugin(r):
     c = r.client
     _write(r.settings, _settings(extra='\n[plugins.constructor]\nenabled = false\ncommand = ["~/bin/shed-plugin-hello"]\n'))

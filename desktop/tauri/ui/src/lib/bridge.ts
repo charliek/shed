@@ -764,9 +764,12 @@ export function setDeliveryProvider(
   config: Record<string, unknown> | null,
   base?: string,
   revision?: string,
+  baseStored?: readonly string[],
 ): Promise<DeliverySettings> {
   const args: Record<string, unknown> = { provider, config };
   if (base !== undefined) args.base = base;
+  // A plugin's `stored` as the form was drawn from it: part of the base.
+  if (baseStored !== undefined) args.baseStored = baseStored;
   // A plugin's revision, as its row gave it: a registration or form changed since is
   // refused `{code: "conflict"}`.
   if (revision !== undefined) args.revision = revision;
@@ -788,6 +791,18 @@ export function previewDelivery(
   return "shed" in of
     ? invokeStrict("delivery_preview", { server, shed: of.shed, runs, runRevisions })
     : invokeStrict("delivery_preview", { server, vmBackend: of.backend, repo: of.repo, runs, runRevisions });
+}
+
+/** `delivery.check_plan`: what a Check of `of` on `server` would run (`runs`,
+ *  `run_revisions`, `not_run`), from the settings and the shed's document as they read
+ *  now. Runs nothing. THROWS `{code, message}`. */
+export function checkPlan(
+  server: string,
+  of: { shed: string } | { backend: string; repo: string | null },
+): Promise<Record<string, unknown>> {
+  return "shed" in of
+    ? invokeStrict("delivery_check_plan", { server, shed: of.shed })
+    : invokeStrict("delivery_check_plan", { server, vmBackend: of.backend, repo: of.repo });
 }
 
 /** `delivery.describe`: each provider's descriptor (title, summary, where it lands,
