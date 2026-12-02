@@ -1,8 +1,8 @@
 # Egress control and credentials at the gate
 
-Status: discovery (2026-12-01). No product code has been written. This page
-records what exists, what four hands-on spikes found, and the direction they
-support. The measurements and rule text are in
+Status: discovery (2026-12-01), with the [decisions](#decisions) recorded on
+2026-12-02. No product code has been written. This page records what exists,
+what four hands-on spikes found, and the direction they support. The measurements and rule text are in
 [Egress spikes](egress-spikes.md). Related issues:
 [#205](https://github.com/charliek/shed/issues/205) (bypass-resistant
 enforcement), [#203](https://github.com/charliek/shed/issues/203) (user-mode
@@ -116,6 +116,21 @@ One network setting per shed replaces the two settings of today.
 
 A backend that cannot enforce a mode refuses it. It never accepts the mode
 and enforces less.
+
+Three points the names do not carry:
+
+- **`isolated` filters by address, never by name.** It reads no rule set. It
+  stops a shed reaching the host, the LAN, other sheds and private services,
+  and leaves the whole public internet open.
+- **`gated` is the mode that reads rule sets.** Credential swap is not a mode.
+  It is something the gate does, in a gated shed, for a host that has a
+  credential bound to it. A gated shed with no bound credential is filtered
+  and nothing is swapped.
+- **Sessions work in every mode, `none` included.** A console, exec or SSH
+  session reaches the guest through the server (over vsock on Firecracker and
+  VZ, over the server's inbound link on cloud), never through the guest's
+  outbound network. A shed in `none` cannot clone, install packages or call a
+  model.
 
 ## Firecracker
 
@@ -232,6 +247,20 @@ inside the machine's own operating system is a boundary.
 
 The recommendation is B. The gate knows which shed is calling from its source
 address, so per-shed and per-user rules need no per-machine provisioning.
+
+Decided on 2026-12-02:
+
+- **The cloud fence and the cloud gate belong to the account service**, behind
+  the compute contract. Shed names no cloud. An account service may sit on one
+  cloud or another, and the modes it can enforce may differ between them. It
+  states which modes it enforces, and a server offers only those.
+- **The gate is optional for a deployment.** A deployment with no gate offers
+  `open` and `isolated` and refuses `gated`. The first cloud step is therefore
+  the [private-address rule](#a-first-step-that-needs-no-gate), which costs
+  nothing to run and answers the most common need: a cloud shed that reaches
+  the internet and nothing inside the cloud network.
+- **Option C is not pursued.** It matches addresses, and its price buys no
+  credential swap.
 
 What the cloud spike found, on Google Compute Engine:
 
@@ -422,6 +451,18 @@ network:
 A user picks among the sets a server offers. On a locked server a user cannot
 pick a looser mode. No layer computes an intersection.
 
+Defaults, decided on 2026-12-02:
+
+| Server | People | Service clients | Set by |
+|---|---|---|---|
+| Firecracker and VZ | `open` | `isolated`, as today | The operator, in `server.yaml` |
+| Remote | `isolated` | `gated` | The account service's administrator |
+
+A service client may ask for another mode among those its administrator
+allows. Where a deployment has no gate, `gated` is not offered, so its
+administrator sets a mode the deployment enforces. Nothing falls back to a
+weaker mode by itself.
+
 ### Where the format travels
 
 | Carrier | Content |
@@ -461,25 +502,31 @@ Still true:
 | Step | Work | Done when |
 |---|---|---|
 | 1 | Spikes and the rule format | This page. |
-| 2 | The gate and the Firecracker fence | The bypass suite passes on Firecracker, and open sheds show no change in create time or throughput. |
+| 2 | The gate and the Firecracker fence. The old proxy, egress profiles and the expression rules are removed in the same step, with nothing kept for compatibility. | The bypass suite passes on Firecracker, and open sheds show no change in create time or throughput. |
 | 3 | The VZ fence | The bypass suite passes on VZ, and open sheds stay on vmnet NAT with no helper. |
 | 4 | Credentials at the gate | An agent in a gated shed pushes to a private repository and calls a model, and a search of the guest finds no real token. |
-| 5 | Cloud: the private-address rule, then the gate | The bypass suite passes against a real machine. |
+| 5 | Cloud, in the account service: the private-address rule, then the gate as an option per deployment. The private-address rule depends on nothing above and can be done at any time. | The bypass suite passes against a real machine. |
 | 6 | Rules from the account service | A rule set published once is enforced on all three backends. |
 
-## Open decisions
+## Decisions
 
-| # | Question | Recommendation |
+Recorded on 2026-12-02.
+
+| # | Question | Decision |
 |---|---|---|
-| D1 | One network setting or two | One, with four modes. |
-| D2 | Firecracker fence | nftables on Firecracker, the user-mode stack on VZ only. |
-| D3 | VZ before its fence exists | Refuse restricted modes. |
-| D4 | Cloud option | B, the cloud firewall plus a shared gate. |
-| D5 | Where the cloud gate runs | Beside the machines, run by the account service. |
+| D1 | One network setting or two | One, with four modes: `open`, `isolated`, `gated`, `none`. |
+| D2 | Firecracker fence | nftables on Firecracker, the user-mode stack on VZ only. The speed difference justifies two fences. |
+| D3 | VZ before its fence exists | Restricted modes are refused on VZ until step 3. Revisit the VZ fence's speed once the other steps are in place. |
+| D4 | Cloud option | Per deployment. The private-address rule first, giving `isolated`. The firewall plus a shared gate (B) is the design for `gated`, and a deployment may run without it. Cloud-native host-name rules (C) are not pursued. |
+| D5 | Where the cloud work lives | In the account service, behind the compute contract, with the gate beside the machines. Shed supports an account service on any cloud, and the modes offered may differ between clouds. |
 | D6 | How much TLS the gate terminates | Only hosts with a bound credential or a path or method rule. |
-| D7 | Rule language | Plain lists. No expression language. |
-| D8 | Default for a new shed | Set per server and lockable. `gated` for service clients, `open` for people. |
-| D9 | Order | Firecracker, VZ, credentials, cloud, service rules. |
+| D7 | Rule language | Plain lists. The old proxy and its expression rules are removed entirely. |
+| D8 | Default for a new shed | Local servers: `open`. Remote servers: set by the account service's administrator, `gated` for service clients and `isolated` for people, and a service client may choose among the modes it is allowed. |
+| D9 | Order | Firecracker, VZ, credentials, cloud, service rules. The rule format must serve local and cloud alike, on more than one cloud. |
+
+Two things still to confirm. D8 keeps today's `isolated` default for service
+clients on local servers, which the answer of 2026-12-02 did not address. And
+no cloud other than Google Compute Engine has been examined.
 
 ## Prior art
 
