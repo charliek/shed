@@ -120,6 +120,8 @@ nav = [
     { "Proxy Integration" = "discovery/proxy_integration_design.md" },
     { "Runtime Optimization Backlog" = "discovery/runtime-optimization-backlog.md" },
     { "craze in shed" = "discovery/craze-lane.md" },
+    { "Egress & Credentials at the Gate" = "discovery/egress-and-credentials.md" },
+    { "Egress Spikes" = "discovery/egress-spikes.md" },
   ] },
   { "Development" = [
     { "Setup" = "development/setup.md" },
