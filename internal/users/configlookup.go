@@ -17,6 +17,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 const (
@@ -1270,7 +1271,7 @@ func (l *ConfigLookup) writeCache(login string, data []byte) error {
 	if l.cacheDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(l.cacheDir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(l.cacheDir, 0o700); err != nil {
 		return err
 	}
 	return os.WriteFile(l.cachePath(login), data, 0o600)

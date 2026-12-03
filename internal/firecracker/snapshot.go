@@ -16,6 +16,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/systemprune"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/charliek/shed/internal/vmimage/clone"
@@ -94,7 +95,7 @@ func writeSnapshotFile(snapshotsDir string, snap *config.Snapshot, durable bool)
 	}
 
 	dir := SnapshotDir(snapshotsDir, snap.Name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("failed to create snapshot directory: %w", err)
 	}
 
@@ -240,7 +241,7 @@ func (c *Client) CreateSnapshot(ctx context.Context, req config.SnapshotCreateRe
 	}
 
 	dir := SnapshotDir(c.cfg.SnapshotsDir, req.Name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create snapshot directory: %w", err)
 	}
 

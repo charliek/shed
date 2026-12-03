@@ -233,7 +233,8 @@ def test_a_gated_shed_shows_built_in_and_server_sets_with_their_entries(r: Rig):
     assert sets["models"]["origin"] == "built in"
     assert sets["staging"]["origin"] == "defined on the server"
     assert [e["host"] for e in sets["models"]["entries"]] == [
-        "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"]
+        "api.anthropic.com", "platform.claude.com", "api.openai.com", "auth.openai.com",
+        "api2.cursor.sh", "models.opencode.ai"]
     assert sets["staging"]["entries"] == [
         {"host": "api.staging.example.test", "ports": None},
         {"host": "*.cdn.example.test", "ports": None},

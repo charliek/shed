@@ -21,6 +21,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -98,10 +99,9 @@ func (vm *VM) Start(ctx context.Context) error {
 		return fmt.Errorf("stat upper at %s: %w", vm.meta.RootfsPath, err)
 	}
 
-	// Ensure socket directory exists
 	socketDir := vm.cfg.SocketDir
-	if err := os.MkdirAll(socketDir, 0755); err != nil {
-		return fmt.Errorf("failed to create socket directory: %w", err)
+	if err := ensureSocketDir(socketDir); err != nil {
+		return err
 	}
 
 	// Socket path for this VM
@@ -650,4 +650,15 @@ func generateMACAddress(cid uint32) string {
 	// Use a locally administered MAC address (second hex digit is 2, 6, A, or E)
 	// Format: 02:FC:00:00:XX:XX where XX:XX is derived from CID
 	return fmt.Sprintf("02:FC:00:00:%02X:%02X", (cid>>8)&0xFF, cid&0xFF)
+}
+
+// ensureSocketDir makes socket_dir and its missing parents. They are on the
+// way to the gate's control-socket directory, so with a gate configured
+// they are made 0755 exactly, whatever the umask (gatepath): an open shed
+// started first under umask 077 must not leave the gate's way closed.
+func ensureSocketDir(dir string) error {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("failed to create socket directory: %w", err)
+	}
+	return nil
 }

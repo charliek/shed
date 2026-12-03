@@ -357,16 +357,37 @@ type RuleSet struct {
 // builtinRuleSets are the starter sets (plan 043 Q3), embedded in the
 // binary. An operator's set of the same name replaces one whole.
 //
-// PLACEHOLDER contents: each list is a minimal, plausible start, to be
-// replaced from recorded audit runs (plan 043 §5.4) before release.
+// Built from a recorded audit run (plan 043 §5.4): one full-image shed,
+// gated in audit mode on an empty set, cloning, installing with apt, npm,
+// pip, go and cargo, pulling a container image, and starting each coding
+// agent in the image as far as its sign-in. Every host here was seen
+// exactly, so no entry is a wildcard; an entry without ports allows 80 and
+// 443. Four were not seen but are added on purpose: ports.ubuntu.com (the
+// arm64 mirror; the audit host was amd64), and ghcr.io, its blob host
+// pkg-containers.githubusercontent.com and production.cloudflare.docker.com
+// (registry hosts the run's single Docker Hub pull did not reach).
+//
+// Left out: ab.chatgpt.com (an experiments and feature-flag endpoint, which
+// looks like telemetry and was not needed to reach sign-in); an image's own
+// third-party apt sources (an operator adds them in their own set);
+// tuf-repo-cdn.sigstore.dev (a download's attestation check, not needed to
+// install); codeload.github.com and objects.githubusercontent.com (not seen).
+// The agents were not signed in, so what they call after sign-in is not
+// here.
 var builtinRuleSets = map[string][]policy.Entry{
 	"github": {
 		{Host: "github.com"},
 		{Host: "github.com", Ports: []int{22}},
-		{Host: "*.github.com"},
-		{Host: "*.githubusercontent.com"},
+		{Host: "api.github.com"},
+		{Host: "raw.githubusercontent.com"},
+		{Host: "release-assets.githubusercontent.com"},
 	},
 	"packages": {
+		{Host: "archive.ubuntu.com"},
+		{Host: "security.ubuntu.com"},
+		{Host: "ports.ubuntu.com"},
+		{Host: "download.docker.com"},
+		{Host: "cli.github.com"},
 		{Host: "registry.npmjs.org"},
 		{Host: "pypi.org"},
 		{Host: "files.pythonhosted.org"},
@@ -374,22 +395,27 @@ var builtinRuleSets = map[string][]policy.Entry{
 		{Host: "sum.golang.org"},
 		{Host: "index.crates.io"},
 		{Host: "static.crates.io"},
-		{Host: "deb.debian.org"},
-		{Host: "archive.ubuntu.com"},
-		{Host: "security.ubuntu.com"},
-		{Host: "ports.ubuntu.com"},
+		{Host: "nodejs.org"},
+		{Host: "dl.google.com"},
+		{Host: "static.rust-lang.org"},
+		{Host: "sh.rustup.rs"},
+		{Host: "mise-versions.jdx.dev"},
 	},
 	"containers": {
 		{Host: "registry-1.docker.io"},
 		{Host: "auth.docker.io"},
+		{Host: "production.cloudfront.docker.com"},
 		{Host: "production.cloudflare.docker.com"},
 		{Host: "ghcr.io"},
 		{Host: "pkg-containers.githubusercontent.com"},
 	},
 	"models": {
 		{Host: "api.anthropic.com"},
+		{Host: "platform.claude.com"},
 		{Host: "api.openai.com"},
-		{Host: "generativelanguage.googleapis.com"},
+		{Host: "auth.openai.com"},
+		{Host: "api2.cursor.sh"},
+		{Host: "models.opencode.ai"},
 	},
 }
 

@@ -584,7 +584,9 @@ func TestRemovedOverrideFailsClosed(t *testing.T) {
 	if !slices.Equal(r.Missing, []string{"github", "staging"}) || !slices.Equal(r.Policy.Sets, []string{"packages"}) {
 		t.Errorf("override removed: missing %v sets %v", r.Missing, r.Policy.Sets)
 	}
-	if slices.ContainsFunc(r.Policy.Allow, func(e policy.Entry) bool { return strings.Contains(e.Host, "github") }) {
+	if slices.ContainsFunc(r.Policy.Allow, func(e policy.Entry) bool {
+		return slices.ContainsFunc(builtinRuleSets["github"], func(g policy.Entry) bool { return g.Host == e.Host })
+	}) {
 		t.Errorf("the built-in github came back: %v", r.Policy.Allow)
 	}
 

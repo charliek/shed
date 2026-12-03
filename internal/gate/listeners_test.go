@@ -286,15 +286,17 @@ func TestTCPListener(t *testing.T) {
 			}
 			e.clock.Advance(c.advance)
 			e.setOrigDst(c.dst)
-			conn := e.connect(e.g.Addrs().TCP)
 			if c.reason != "" {
-				expectReset(t, conn)
+				// The gate may reset before the dial returns: expectResetAt
+				// takes a reset at connect too.
+				e.expectResetAt(e.g.Addrs().TCP, nil)
 				e.sink.wait(t, c.reason, isDecision(ProtoTCP, VerdictDeny, c.reason))
 				if d := e.dialLog(); len(d) != 0 {
 					t.Fatalf("dialled %v", d)
 				}
 				return
 			}
+			conn := e.connect(e.g.Addrs().TCP)
 			if _, err := io.WriteString(conn, "ping"); err != nil {
 				t.Fatal(err)
 			}
@@ -329,8 +331,8 @@ func TestTCPRefusesTheDedicatedPorts(t *testing.T) {
 				t.Fatalf("resolve: %v %v", m, err)
 			}
 			e.setOrigDst(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.3"), port))
-			conn := e.connect(e.g.Addrs().TCP)
 			if port == 5432 {
+				conn := e.connect(e.g.Addrs().TCP)
 				if _, err := io.WriteString(conn, "ping"); err != nil {
 					t.Fatal(err)
 				}
@@ -341,7 +343,7 @@ func TestTCPRefusesTheDedicatedPorts(t *testing.T) {
 				}
 				return
 			}
-			expectReset(t, conn)
+			e.expectResetAt(e.g.Addrs().TCP, nil)
 			r := e.sink.wait(t, "wrong listener", isDecision(ProtoTCP, VerdictDeny, ReasonWrongListener))
 			if r.Port != int(port) {
 				t.Fatalf("decision %+v", r)
@@ -355,15 +357,57 @@ func TestTCPRefusesTheDedicatedPorts(t *testing.T) {
 
 func TestTCPNeedsAnExactHostRule(t *testing.T) {
 	e := newEnv(t)
-	// A web rule for the name: the resolver answers it but remembers
-	// nothing, and nothing admits another port.
+	// A web rule for the name: the resolver answers it, nothing admits
+	// another port, and the refusal names the allowed name whose rule does
+	// not list the port (not_in_rules, not not_resolved: live finding, an
+	// allowed name on an unlisted port read as "not looked up").
 	e.load(entry("db.example.test"))
 	if _, err := e.query("udp", "db.example.test", dns.TypeA); err != nil {
 		t.Fatal(err)
 	}
 	e.setOrigDst(netip.MustParseAddrPort("127.0.0.3:5432"))
 	e.expectResetAt(e.g.Addrs().TCP, nil)
-	e.sink.wait(t, "not resolved", isDecision(ProtoTCP, VerdictDeny, ReasonNotResolved))
+	r := e.sink.wait(t, "not in rules", isDecision(ProtoTCP, VerdictDeny, ReasonNotInRules))
+	if r.Host != "db.example.test" || r.Port != 5432 {
+		t.Fatalf("decision %+v", r)
+	}
+	if d := e.dialLog(); len(d) != 0 {
+		t.Fatalf("dialled %v", d)
+	}
+}
+
+// The reason memory follows the rules: an address resolved for a name the
+// shed is no longer allowed is not_resolved again, and an address never
+// resolved is not_resolved throughout.
+func TestTCPReasonForAnUnlistedPortFollowsTheRules(t *testing.T) {
+	e := newEnv(t)
+	e.load(entry("db.example.test"), entry("api.example.test"))
+	if _, err := e.query("udp", "db.example.test", dns.TypeA); err != nil {
+		t.Fatal(err)
+	}
+	e.setOrigDst(netip.MustParseAddrPort("127.0.0.4:5432"))
+	e.expectResetAt(e.g.Addrs().TCP, nil)
+	r := e.sink.wait(t, "never resolved", isDecision(ProtoTCP, VerdictDeny, ReasonNotResolved))
+	if r.Host != "" || r.Address != "127.0.0.4:5432" {
+		t.Fatalf("decision %+v", r)
+	}
+	// The name's rule goes: its address is forgotten with it.
+	e.load(entry("api.example.test"))
+	e.setOrigDst(netip.MustParseAddrPort("127.0.0.3:5432"))
+	e.expectResetAt(e.g.Addrs().TCP, nil)
+	removed := isDecision(ProtoTCP, VerdictDeny, ReasonNotResolved)
+	r = e.sink.wait(t, "rule removed", func(r Record) bool { return removed(r) && r.Address == "127.0.0.3:5432" })
+	if r.Host != "" {
+		t.Fatalf("decision %+v", r)
+	}
+	for _, r := range e.sink.all() {
+		if r.Event == EventDecision && r.Reason == ReasonNotInRules {
+			t.Fatalf("a not_in_rules decision after the rule went: %+v", r)
+		}
+	}
+	if d := e.dialLog(); len(d) != 0 {
+		t.Fatalf("dialled %v", d)
+	}
 }
 
 func TestTCPMemoryLifetimeBounds(t *testing.T) {
@@ -392,11 +436,11 @@ func TestTCPMemoryLifetimeBounds(t *testing.T) {
 			}
 			e.clock.Advance(c.advance)
 			e.setOrigDst(netip.MustParseAddrPort("127.0.0.3:5432"))
-			conn := e.connect(e.g.Addrs().TCP)
 			if !c.allowed {
-				expectReset(t, conn)
+				e.expectResetAt(e.g.Addrs().TCP, nil)
 				return
 			}
+			conn := e.connect(e.g.Addrs().TCP)
 			if _, err := io.WriteString(conn, "ok"); err != nil {
 				t.Fatal(err)
 			}
@@ -406,5 +450,46 @@ func TestTCPMemoryLifetimeBounds(t *testing.T) {
 				t.Fatalf("echo: %v", err)
 			}
 		})
+	}
+}
+
+// A connection the guest closes (or resets) before sending a byte decided
+// nothing: it is a close line with nothing carried, never a refusal
+// decision (live finding 3: clients racing connections made false
+// not_tls refusals). One that sent bytes that are not TLS or HTTP is still
+// refused as such (TestTLSRefusals, TestHTTPNotHTTPIsReset).
+func TestAConnectionClosedBeforeAnyByteIsNotARefusal(t *testing.T) {
+	for _, l := range []struct {
+		proto string
+		port  int
+	}{{ProtoTLS, 443}, {ProtoHTTP, 80}} {
+		for _, how := range []string{"close", "reset"} {
+			t.Run(l.proto+" "+how, func(t *testing.T) {
+				e := newEnv(t)
+				e.load(entry("api.example.test"))
+				addr := e.g.Addrs().TLS
+				if l.proto == ProtoHTTP {
+					addr = e.g.Addrs().HTTP
+				}
+				conn := e.connect(addr)
+				if how == "reset" {
+					_ = conn.SetLinger(0)
+				}
+				_ = conn.Close()
+				r := e.sink.wait(t, "the close line", func(r Record) bool { return r.Event == EventClose && r.Protocol == l.proto })
+				if r.Reason != ReasonClosed || r.Verdict != VerdictDeny || r.Port != l.port || r.Host != "" ||
+					r.BytesUp == nil || *r.BytesUp != 0 || r.BytesDown == nil || *r.BytesDown != 0 || r.Shed != alpha.Name {
+					t.Errorf("close line %+v", r)
+				}
+				for _, r := range e.sink.all() {
+					if r.Event == EventDecision {
+						t.Errorf("a decision line for a connection that sent nothing: %+v", r)
+					}
+				}
+				if d := e.dialLog(); len(d) != 0 {
+					t.Fatalf("dialled %v", d)
+				}
+			})
+		}
 	}
 }

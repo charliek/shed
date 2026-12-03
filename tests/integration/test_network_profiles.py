@@ -290,7 +290,8 @@ def test_feature_and_profiles(admin, fc_server_dev, sheds):
     status, info = admin.request("GET", "/api/info")
     assert status == 200 and "network_profiles" in info["features"], info
     assert "network_modes" in info["features"], info
-    assert info.get("network_modes") == ["open", "isolated", "none"], info
+    # The Firecracker backend enforces all four modes (plan 043 added gated).
+    assert info.get("network_modes") == ["open", "isolated", "gated", "none"], info
     assert shed_json(fc_server_dev, sheds["iso"])["network_profile"] == "isolated"
     assert shed_json(fc_server_dev, sheds["open"])["network_profile"] == "open"
     assert shed_json(fc_server_dev, sheds["iso"])["isolation"] == "firewall"

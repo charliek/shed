@@ -230,6 +230,10 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 		s := byKey[key]
 		return s != nil && (s.pol.Audit || s.pol.RemembersName(host))
 	})
+	g.seen.prune(func(key, host string) bool {
+		s := byKey[key]
+		return s != nil && s.pol.NameAllowed(host)
+	})
 	g.mu.Unlock()
 
 	for _, t := range kills {

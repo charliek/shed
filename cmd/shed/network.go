@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -558,15 +559,24 @@ func logField(s string, width int) string {
 // saw, for a line with no name), as one bounded column.
 func networkLogDestination(l config.NetworkLogLine) string {
 	host := l.Host
-	if host == "" {
-		host = l.Address
-	}
-	if host == "" {
-		return "-"
-	}
 	port := ""
 	if l.Port > 0 {
 		port = ":" + strconv.Itoa(l.Port)
+	}
+	if host == "" {
+		host = l.Address
+		// The gate writes the address it dialled with its port
+		// (addr:port, [v6]:port): printed as it is, the port not added
+		// a second time.
+		if ap, err := netip.ParseAddrPort(host); err == nil {
+			host, port = ap.Addr().String(), ":"+strconv.Itoa(int(ap.Port()))
+			if ap.Addr().Is6() {
+				host = "[" + host + "]"
+			}
+		}
+	}
+	if host == "" {
+		return "-"
 	}
 	return logField(host, networkLogDestWidth-len(port)) + port
 }

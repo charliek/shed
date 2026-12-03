@@ -71,7 +71,9 @@ const (
 	// ReasonTimeout: no server name or request head within the limit.
 	ReasonTimeout = "timeout"
 	// ReasonNotResolved: a connection on another port to an address the
-	// gate did not resolve for the shed (or no longer holds as valid).
+	// gate did not resolve for any of the shed's allowed names (or no
+	// longer holds as valid). An address resolved for an allowed name
+	// whose rule does not list the port is not_in_rules.
 	ReasonNotResolved = "not_resolved"
 	// ReasonNoAddress: the name has no usable address.
 	ReasonNoAddress = "no_address"

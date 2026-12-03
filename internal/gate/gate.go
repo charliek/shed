@@ -22,11 +22,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -189,7 +191,12 @@ type Gate struct {
 	guard *guard
 	res   *resolver
 	mem   *memory
-	aud   *auditor
+	// seen holds the addresses answered for the shed's other allowed
+	// names (those mem does not hold): it admits nothing, and only lets
+	// the TCP listener's refusal say not_in_rules for an allowed name on
+	// a port its rule does not list, instead of not_resolved.
+	seen *memory
+	aud  *auditor
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -283,6 +290,7 @@ func New(cfg Config) (*Gate, error) {
 		logf:       logf,
 		guard:      newGuard(&cfg, now),
 		mem:        newMemory(),
+		seen:       newMemory(),
 		aud:        &auditor{sink: sink, logf: logf, now: now},
 		sheds:      map[netip.Addr]*shed{},
 		conns:      map[*tracked]struct{}{},
@@ -562,6 +570,21 @@ func (g *Gate) auditConn(s *shed, src netip.Addr, proto, verdict, reason, host s
 		stamp(&r, &s.ident)
 	}
 	g.aud.write(r)
+}
+
+// abandoned reports whether a connection ended before the guest sent a
+// byte: it closed or reset it with nothing read (read is the count). Such a
+// connection asked for nothing, so nothing was decided.
+func abandoned(err error, read int64) bool {
+	return read == 0 && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET))
+}
+
+// auditAbandoned records a connection the guest closed before sending a
+// byte (a client racing several connections closes the losers so) as a
+// close line with nothing carried, not as a decision: the refusal views,
+// which read decision lines only, do not count it as a refusal.
+func (g *Gate) auditAbandoned(s *shed, src netip.Addr, proto string, port int, start time.Time) {
+	g.auditClose(s, src, proto, VerdictDeny, "", port, netip.AddrPort{}, 0, 0, start, false)
 }
 
 // auditClose writes a close line for a carried connection.

@@ -386,6 +386,7 @@ class LocalServer:
         add_dirs: Optional[list[str]] = None,
         from_snapshot: Optional[str] = None,
         timeout: int = 180,
+        network: Optional[str] = None,
     ) -> ShedHandle:
         """Create a shed and return a handle.
 
@@ -409,6 +410,8 @@ class LocalServer:
             cmd += ["--add-dir", d]
         if from_snapshot is not None:
             cmd += ["--from-snapshot", from_snapshot]
+        if network is not None:
+            cmd += ["--network", network]
 
         offset = self._log_offset()
         r = subprocess.run(cmd, capture_output=True, env=self.env, text=True, timeout=timeout)

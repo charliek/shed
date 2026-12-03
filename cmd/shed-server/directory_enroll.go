@@ -21,6 +21,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/charliek/shed/internal/directory"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 var directoryEnrollName string
@@ -269,7 +270,7 @@ func enrolName(flag string, set bool) (string, error) {
 func ensureOwnStateDir(dir string) error {
 	fi, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := gatepath.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("state dir %s: %w", dir, err)
 		}
 		fi, err = os.Stat(dir)

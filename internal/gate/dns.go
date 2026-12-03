@@ -35,6 +35,10 @@ import (
 //     removed. When nothing is left the answer is NOERROR with no records.
 //   - AAAA, HTTPS, SVCB and every other type of a covered name: NOERROR,
 //     no records (no IPv6, no ECH configs, no alternative endpoints).
+//   - The asking shed's own name (its guest's hostname): A is the shed's own
+//     address, every other type NOERROR with no records; no audit line, and
+//     nothing is asked upstream. Only the shed's own: another shed's name is
+//     any other name.
 //
 // A DNS-over-TCP connection is admitted at accept like any other: it counts
 // toward the shed's connection cap, is bound to the incarnation that opened
@@ -160,6 +164,19 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 		return packDNS(req, resp, udp)
 	}
 
+	// The guest's own hostname (sudo and boot services look it up, and an
+	// image's /etc/hosts does not carry it): answered here, from the shed's
+	// own record, so it is neither refused in the log nor sent upstream.
+	if g.ownName(s, src, name) {
+		if q.Qtype == dns.TypeA {
+			resp.Answer = append(resp.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ownNameTTL},
+				A:   net.IP(src.AsSlice()),
+			})
+		}
+		return packDNS(req, resp, udp)
+	}
+
 	// Decide against the current state; an A lookup is registered first so
 	// that a SetState that takes the name away cancels it.
 	lctx, cancel := context.WithTimeout(ctx, 2*g.lim.UpstreamDNSTimeout)
@@ -212,6 +229,29 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 	return packDNS(req, resp, udp)
 }
 
+// ownNameTTL is the lifetime of the answer to a shed's own name.
+const ownNameTTL = 60
+
+// ownName reports whether name is the host name of the shed at src: its
+// shed name, which the image's first boot gives the guest as its hostname
+// (with no domain, and the guest's resolv.conf names no search domain, so
+// the bare name is all it asks). It holds only while s is still the
+// incarnation at src; the comparison ignores case (name is lower case
+// already).
+//
+// The checks are claimQuery's: the gate not closed, s still the incarnation
+// at src, and its current policy loaded (a refused policy closes the shed,
+// own name included).
+func (g *Gate) ownName(s *shed, src netip.Addr, name string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.sheds[src]
+	if g.closed.Load() || cur == nil || cur.key != s.key || cur.pol == nil {
+		return false
+	}
+	return cur.ident.Name != "" && strings.EqualFold(cur.ident.Name, name)
+}
+
 // claimQuery decides a query for name against the shed at src now, which
 // must still be s's incarnation (cur nil: it is not, and the query gets no
 // answer). For an allowed A query it registers the lookup (t), admitted for
@@ -238,7 +278,9 @@ func (g *Gate) claimQuery(s *shed, src netip.Addr, name string, isA bool, cancel
 // rules want name mapped back from its addresses (an exact-host port rule,
 // or audit mode), it remembers them for the shed's incarnation: the check
 // is the incarnation and its current rules, not which state object it was
-// claimed under, so an unrelated SetState in between changes nothing.
+// claimed under, so an unrelated SetState in between changes nothing. The
+// addresses of the shed's other allowed names go to seen, which admits
+// nothing and only names the refusal's reason.
 func (g *Gate) commitQuery(t *tracked, name string, addrs []netip.Addr, exp, now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -251,8 +293,13 @@ func (g *Gate) commitQuery(t *tracked, name string, addrs []netip.Addr, exp, now
 	if cur == nil || cur.key != t.key || cur.pol == nil {
 		return false
 	}
-	if len(addrs) > 0 && (cur.pol.Audit || cur.pol.RemembersName(name)) {
-		g.mem.remember(t.key, name, addrs, exp, now)
+	if len(addrs) > 0 {
+		switch {
+		case cur.pol.Audit || cur.pol.RemembersName(name):
+			g.mem.remember(t.key, name, addrs, exp, now)
+		case cur.pol.NameAllowed(name):
+			g.seen.remember(t.key, name, addrs, exp, now)
+		}
 	}
 	return true
 }

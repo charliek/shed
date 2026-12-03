@@ -33,6 +33,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/netip"
 	"os"
@@ -51,6 +52,7 @@ import (
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/channel"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // InstanceEnv is the environment variable that carries the instance token
@@ -1022,6 +1024,11 @@ func (s *Supervisor) failLocked(reason string) {
 	if len(s.desired) > 0 || wasOpen {
 		s.logf("ERROR: gate: %s; gated sheds are closed until the gate holds the server's state again", reason)
 		s.cfg.OnClosed(reason)
+	} else {
+		// No gated shed runs (the first create failed to start the gate):
+		// the reason is logged all the same, not only answered to the
+		// caller.
+		s.logf("ERROR: gate: %s", reason)
 	}
 	if s.g != nil {
 		s.g.failed = true
@@ -1274,34 +1281,10 @@ func lookupUser(name string) (uint32, uint32, error) {
 	return uint32(uid), uint32(gid), nil
 }
 
-// gateDir makes dir (and its parents) and gives it to the gate's user, mode
-// 0700. A dir that exists as anything but a directory is refused.
-func gateDir(dir string, uid, gid uint32) error {
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-		return err
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
-	}
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != uid || st.Gid != gid {
-		if err := os.Lchown(dir, int(uid), int(gid)); err != nil {
-			return err
-		}
-	}
-	return os.Chmod(dir, 0o700)
-}
-
 // openGateLog opens the gate's log for appending, rotating it once when it
 // is large.
 func openGateLog(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
 	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogBytes {
@@ -1321,17 +1304,33 @@ func spawnGate(ctx context.Context, s *Supervisor, uid, gid uint32, token string
 		return nil, unavailable("the shed-gate program is not at %s (install it beside shed-server)", cfg.Binary)
 	}
 	var cred *syscall.Credential
+	// groups are the groups the gate will hold besides gid.
+	var groups []uint32
 	switch euid := os.Geteuid(); {
 	case euid == 0:
 		cred = &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}
 	case uint32(euid) == uid:
-		// Already the gate's user (tests, a server run unprivileged).
+		// Already the gate's user (tests, a server run unprivileged): it
+		// keeps this process's groups.
+		if gs, err := os.Getgroups(); err == nil {
+			for _, g := range gs {
+				groups = append(groups, uint32(g))
+			}
+		}
 	default:
 		return nil, unavailable("this server runs as uid %d and cannot start the gate as %s (uid %d)", euid, cfg.User, uid)
 	}
 	for _, d := range []string{filepath.Dir(cfg.SocketPath), filepath.Dir(cfg.AuditPath)} {
-		if err := gateDir(d, uid, gid); err != nil {
+		// The way to d and d itself, made where missing; nothing that
+		// exists is changed (an existing d of the wrong owner or mode is
+		// an error naming it and the fix).
+		if err := gatepath.PrepareGateDir(d, uid, gid); err != nil {
 			return nil, unavailable("prepare %s: %v", d, err)
+		}
+		// The preflight: a gate that cannot reach its directory would only
+		// fail inside its own start-up.
+		if err := checkReach(cfg.User, d, uid, gid, groups); err != nil {
+			return nil, unavailable("cannot start: %v", err)
 		}
 	}
 	logFile, err := openGateLog(cfg.LogPath)
@@ -1339,6 +1338,9 @@ func spawnGate(ctx context.Context, s *Supervisor, uid, gid uint32, token string
 		return nil, unavailable("open its log: %v", err)
 	}
 	defer logFile.Close()
+	// Where this start's output begins in the log, to quote it if the gate
+	// exits without reporting.
+	logStart, _ := logFile.Seek(0, io.SeekEnd)
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		return nil, unavailable("%v", err)
@@ -1399,17 +1401,49 @@ func spawnGate(ctx context.Context, s *Supervisor, uid, gid uint32, token string
 		if l == "" {
 			select {
 			case <-exited:
-				return child, unavailable("shed-gate exited at start (see %s)", cfg.LogPath)
+				return child, unavailable("shed-gate exited at start%s (see %s)", quoteLogTail(cfg.LogPath, logStart), cfg.LogPath)
 			case <-t.C:
-				return child, unavailable("shed-gate closed its ready descriptor without reporting (see %s)", cfg.LogPath)
+				return child, unavailable("shed-gate closed its ready descriptor without reporting%s (see %s)", quoteLogTail(cfg.LogPath, logStart), cfg.LogPath)
 			}
 		}
 		return child, unavailable("shed-gate did not start: %s", strings.TrimPrefix(l, "error: "))
 	case <-t.C:
-		return child, unavailable("shed-gate did not report ready within %s (see %s)", cfg.StartTimeout, cfg.LogPath)
+		return child, unavailable("shed-gate did not report ready within %s%s (see %s)", cfg.StartTimeout, quoteLogTail(cfg.LogPath, logStart), cfg.LogPath)
 	case <-ctx.Done():
 		return child, unavailable("start interrupted: %v", ctx.Err())
 	}
+}
+
+// maxQuotedLog bounds what quoteLogTail quotes of the gate's output.
+const maxQuotedLog = 400
+
+// quoteLogTail is the last line the gate wrote to its log at or after
+// offset, as ": <line>" for an error message, or "" when it wrote none.
+func quoteLogTail(path string, offset int64) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size()-offset > 64<<10 {
+		offset = fi.Size() - 64<<10
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 64<<10))
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	last := strings.TrimSpace(lines[len(lines)-1])
+	if last == "" {
+		return ""
+	}
+	if len(last) > maxQuotedLog {
+		last = last[:maxQuotedLog] + "..."
+	}
+	return ": " + strconv.Quote(last)
 }
 
 // StopServersGate stops a server's gate for a teardown (the server not

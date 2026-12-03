@@ -1,6 +1,9 @@
 package gate
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -200,5 +203,99 @@ func TestDNSOwnQueriesNotGuarded(t *testing.T) {
 	}
 	if len(m.Answer) != 0 {
 		t.Fatalf("a loopback answer was passed on: %v", m.Answer)
+	}
+}
+
+// A shed's own name (its guest's hostname, live finding 6) is answered with
+// its own address, with no audit line and nothing asked upstream; another
+// shed's name is any other name, and never gets that shed's address.
+func TestDNSAnswersTheShedsOwnName(t *testing.T) {
+	other := netip.MustParseAddr("127.0.0.9")
+	beta := ShedIdentity{Name: "beta", CreatedAt: t0}
+	for _, audit := range []bool{false, true} {
+		for _, network := range []string{"udp", "tcp"} {
+			t.Run(fmt.Sprintf("%s audit=%v", network, audit), func(t *testing.T) {
+				e := newEnv(t)
+				e.setState(map[netip.Addr]ShedState{
+					loopback: {Identity: alpha, Policy: polJSON(t, audit, entry("api.example.test"))},
+					other:    {Identity: beta, Policy: polJSON(t, audit, entry("api.example.test"))},
+				})
+				for _, qname := range []string{"alpha", "Alpha"} {
+					m, err := e.query(network, qname, dns.TypeA)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if m.Rcode != dns.RcodeSuccess || !slices.Equal(aAddrs(m), []string{loopback.String()}) || m.Answer[0].Header().Name != dns.Fqdn(qname) {
+						t.Fatalf("%s A: %v", qname, m)
+					}
+				}
+				for _, qt := range []uint16{dns.TypeAAAA, dns.TypeHTTPS, dns.TypeMX} {
+					m, err := e.query(network, "alpha", qt)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if m.Rcode != dns.RcodeSuccess || len(m.Answer) != 0 {
+						t.Fatalf("%s: %v", dns.TypeToString[qt], m)
+					}
+				}
+				// Shed beta's name, asked by alpha: not beta's address.
+				m, err := e.query(network, "beta", dns.TypeA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(aAddrs(m), other.String()) {
+					t.Fatalf("alpha learned beta's address: %v", m)
+				}
+				if !audit && m.Rcode != dns.RcodeRefused {
+					t.Fatalf("beta's name from alpha: %s, want REFUSED", dns.RcodeToString[m.Rcode])
+				}
+				e.sink.wait(t, "beta's name decided", func(r Record) bool { return r.Protocol == ProtoDNS && r.Host == "beta" })
+				for _, r := range e.sink.all() {
+					if r.Host == "alpha" {
+						t.Errorf("an audit line for the shed's own name: %+v", r)
+					}
+				}
+				if e.dns.queried("alpha.") || e.dns.queried("alpha") {
+					t.Error("the shed's own name was asked upstream")
+				}
+			})
+		}
+	}
+}
+
+// The own-name answer holds only while the shed's current policy is loaded:
+// a query that passed the first lookup, then met a SetState that refused the
+// same incarnation's policy, or a closed gate, gets no answer at all (B7
+// review 15).
+func TestDNSOwnNameNotAnsweredAfterThePolicyIsRefused(t *testing.T) {
+	e := newEnv(t)
+	e.setState(map[netip.Addr]ShedState{loopback: {Identity: alpha, Policy: polJSON(t, false, entry("api.example.test"))}})
+	e.g.mu.Lock()
+	before := e.g.sheds[loopback]
+	e.g.mu.Unlock()
+	if before == nil || before.pol == nil {
+		t.Fatal("alpha not loaded")
+	}
+	req := new(dns.Msg)
+	req.SetQuestion("alpha.", dns.TypeA)
+	msg, err := req.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := e.g.answer(context.Background(), before, loopback, msg, true); out == nil {
+		t.Fatal("no answer while the policy is loaded")
+	}
+	// The same incarnation, its policy now refused.
+	res := e.setState(map[netip.Addr]ShedState{loopback: {Identity: alpha, Policy: json.RawMessage(`{"version":99}`)}})
+	if res.Sheds[loopback].State != ShedRefused {
+		t.Fatalf("state %+v, want refused", res.Sheds[loopback])
+	}
+	if out := e.g.answer(context.Background(), before, loopback, msg, true); out != nil {
+		m := new(dns.Msg)
+		_ = m.Unpack(out)
+		t.Fatalf("answered after the policy was refused: %v", m)
+	}
+	if e.g.ownName(before, loopback, "alpha") {
+		t.Error("ownName holds for a refused policy")
 	}
 }

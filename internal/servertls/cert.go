@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // certValidity is the lifetime of a generated certificate. The cert is pinned
@@ -293,7 +295,7 @@ func generate(certPath, keyPath string, dnsNames []string, ips []net.IP) (tls.Ce
 // persist writes the cert and key PEM files, creating the parent directory.
 func persist(certPath, keyPath string, der []byte, priv *ecdsa.PrivateKey) error {
 	if dir := filepath.Dir(certPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if err := gatepath.MkdirAll(dir, 0700); err != nil {
 			return fmt.Errorf("create cert dir: %w", err)
 		}
 	}

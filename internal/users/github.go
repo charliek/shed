@@ -27,6 +27,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // A GitHub login is followed by its numeric account id, not by its name. A
@@ -895,7 +896,7 @@ const pinLockSuffix = ".lock"
 // a state directory never write over each other's pins.
 func lockPinStore(path string) (func(), error) {
 	lockPath := path + pinLockSuffix
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
@@ -920,7 +921,7 @@ func lockPinStore(path string) (func(), error) {
 // durable. Callers treat both as "not written".
 func writeFileDurable(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")

@@ -15,13 +15,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/firecracker"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // httpClient is used for all downloads, with a 5-minute timeout to prevent hangs.
@@ -172,6 +175,15 @@ func setupGate(bridgeName string) error {
 		fmt.Printf("Created the gate's system user %s\n", name)
 	} else {
 		fmt.Printf("Gate user: %s (exists)\n", name)
+	}
+	// The server's own directories on the way to the gate's: an
+	// owner-only one an earlier server made is given others' search
+	// permission here, by this explicit operator step (the server itself
+	// never changes an existing directory).
+	if err == nil && cfg.DefaultBackend == config.BackendFirecracker {
+		for _, line := range openGateWay(ownGateWayDirs(cfg), uint32(os.Geteuid())) {
+			fmt.Println(line)
+		}
 	}
 	if err != nil {
 		fmt.Printf("Skipping the gate's input accept: no readable server config (%v)\n", err)
@@ -505,4 +517,61 @@ func copyFile(src, dst string, perm os.FileMode) error {
 		return err
 	}
 	return out.Sync()
+}
+
+// ownGateWayDirs are the directories the config names as this server's own
+// (state_dir, socket_dir and the instance directory) that lie on the way to
+// its gate's directories. Never a parent of them: a directory the config
+// does not name may be an operator's, whatever its path or owner.
+func ownGateWayDirs(cfg *config.ServerConfig) []string {
+	fc := cfg.Firecracker
+	if fc == nil {
+		fc = config.DefaultFirecrackerConfig()
+	}
+	configureGatePath(cfg)
+	var out []string
+	for _, d := range []string{serverStateDir(cfg), fc.SocketDir, fc.InstanceDir} {
+		if d == "" {
+			continue
+		}
+		d = filepath.Clean(d)
+		if gatepath.OnPath(d) && !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// openGateWay gives each of dirs that is a directory (not a link) owned by
+// root or by server (the server's user) and closed to others (no search
+// bit for others) others' search permission, through a descriptor opened
+// without following a link, and says what it changed. Anything else is
+// left as it is.
+func openGateWay(dirs []string, server uint32) []string {
+	var lines []string
+	for _, d := range dirs {
+		fd, err := unix.Open(d, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			unix.Close(fd)
+			continue
+		}
+		perm := os.FileMode(st.Mode).Perm()
+		if (st.Uid != 0 && st.Uid != server) || perm&0o001 != 0 {
+			unix.Close(fd)
+			continue
+		}
+		next := perm | 0o011
+		err = unix.Fchmod(fd, uint32(next))
+		unix.Close(fd)
+		if err != nil {
+			lines = append(lines, fmt.Sprintf("Warning: could not give others search permission on %s: %v", d, err))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("Gate: %s was mode %04o; made it %04o so the gate's user can pass through it (others may pass, not list)", d, perm, next))
+	}
+	return lines
 }

@@ -220,7 +220,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("models", true), ("staging", false)]
         );
-        assert_eq!(s.rule_sets[0].allow.len(), 3);
+        assert_eq!(s.rule_sets[0].allow.len(), 6);
         assert!(s.rule_sets[0].allow.iter().all(|e| e.ports.is_empty()));
         assert_eq!(s.rule_sets[1], staging());
         assert_eq!(s.missing_rule_sets, ["old"]);

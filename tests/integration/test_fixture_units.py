@@ -6873,3 +6873,2044 @@ def test_network_profiles_guards_every_destructive_case():
         guard = case.find("require_own_table(")
         first = min(i for i in (case.find("nft delete table"), case.find("run_local(T.stop_cmd")) if i >= 0)
         assert 0 <= guard < first, f"{name} deletes or stops before require_own_table"
+
+
+# --- the bypass suite: fixtures/tripwire.py and fixtures/gated.py ------------
+
+import shlex  # noqa: E402
+import signal  # noqa: E402
+
+from fixtures import gated  # noqa: E402
+from fixtures import tripwire as tw  # noqa: E402
+from fixtures import netpol  # noqa: E402
+from fixtures import serverid as sid  # noqa: E402
+
+IP_BR_ADDR = """\
+lo               UNKNOWN        127.0.0.1/8
+enp1s0           UP             192.0.2.10/24 198.51.100.7/24
+wlp2s0           DOWN
+docker0          DOWN           172.17.0.1/16
+br-0123abcd      UP             172.18.0.1/16
+tailscale0       UNKNOWN        100.100.1.2/32
+shed-br0         UP             172.30.0.1/24
+shed-br7         UP             10.77.0.1/24
+virbr0           DOWN           192.168.122.1/24
+veth12@if3       UP             169.254.3.3/16
+dup0             UP             192.0.2.10/24
+"""
+
+
+def _local(cmd, timeout=30):
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_tripwire_discovers_every_global_address_with_its_role():
+    addrs = tw.parse_ip_br_addr(IP_BR_ADDR, "shed-br7")
+    got = {(a.iface, a.addr, a.role) for a in addrs}
+    assert got == {
+        ("enp1s0", "192.0.2.10", tw.ROLE_LAN), ("enp1s0", "198.51.100.7", tw.ROLE_LAN),
+        ("docker0", "172.17.0.1", tw.ROLE_DOCKER), ("br-0123abcd", "172.18.0.1", tw.ROLE_DOCKER),
+        ("tailscale0", "100.100.1.2", tw.ROLE_TAILNET), ("shed-br0", "172.30.0.1", tw.ROLE_SHED_BRIDGE),
+        ("shed-br7", "10.77.0.1", tw.ROLE_GATEWAY), ("virbr0", "192.168.122.1", tw.ROLE_OTHER),
+    }
+    # Loopback, link-local, an address without one and a repeat are left out.
+    assert len(addrs) == len(got)
+    # A tailnet address on an interface of another name is still the tailnet.
+    assert tw.role_of("ts-x", "100.64.9.9", "shed-br7") == tw.ROLE_TAILNET
+
+
+def test_tripwire_plans_three_listeners_per_address_on_high_ports():
+    addrs = tw.parse_ip_br_addr(IP_BR_ADDR, "shed-br7")
+    ls = tw.plan_listeners(addrs, 47310)
+    assert len(ls) == 3 * len(addrs)
+    for a in addrs:
+        mine = {(l.proto, l.port) for l in ls if l.addr == a.addr}
+        assert mine == {("tcp", 47310), ("udp", 47311), ("dns", 47312)}
+    assert ls[0].spec == "tcp:192.0.2.10:47310" and ls[0].listen == "192.0.2.10:47310"
+    for bad in (1024, 80, 65534, 70000):
+        with pytest.raises(ValueError):
+            tw.plan_listeners(addrs, bad)
+
+
+def test_tripwire_parses_hits_and_counts_new_ones():
+    text = "\n".join([
+        json.dumps({"ts": 10.5, "proto": "tcp", "listen": "192.0.2.10:47310", "src": "10.77.0.5:40000"}),
+        json.dumps({"ts": 11.0, "proto": "udp", "listen": "192.0.2.10:47311", "src": "10.77.0.6:53000"}),
+        "not json",
+        json.dumps({"ts": 12.0, "proto": "tcp"}),
+        '{"ts": 13, "proto": "tcp", "listen": "192.0',  # torn last line
+    ])
+    hits = tw.parse_hits(text)
+    assert [(h.proto, h.src_ip, h.src_port) for h in hits] == [("tcp", "10.77.0.5", 40000), ("udp", "10.77.0.6", 53000)]
+    before = tw.count_by_key(hits[:1])
+    after = tw.count_by_key(hits)
+    assert tw.new_hits(before, after) == {("udp", "192.0.2.10:47311"): 1}
+    assert tw.new_hits(before, after, [("tcp", "192.0.2.10:47310")]) == {}
+    assert tw.new_hits({}, after, [("tcp", "192.0.2.10:47310")]) == {("tcp", "192.0.2.10:47310"): 1}
+    # Fewer hits after than before is lost history, never "no new hits".
+    with pytest.raises(tw.TripwireError, match="lost"):
+        tw.new_hits(after, before, [("udp", "192.0.2.10:47311")])
+    with pytest.raises(tw.TripwireError):
+        tw.new_hits(after, {})
+
+
+def test_tripwire_foreign_hits_allows_only_known_sources_and_windows():
+    hits = [tw.Hit(100.0, "tcp", "a:1", "10.77.0.5", 1), tw.Hit(200.0, "tcp", "a:1", "10.77.0.9", 2),
+            tw.Hit(300.0, "udp", "a:2", "192.0.2.10", 3), tw.Hit(400.0, "tcp", "a:1", "10.77.0.9", 4)]
+    # The open shed (10.77.0.5) and the host itself are allowed; the gated
+    # shed (10.77.0.9) only within its gap window.
+    bad = tw.foreign_hits(hits, {"10.77.0.5", "192.0.2.10"}, [("10.77.0.9", 150.0, 250.0)])
+    assert [h.src_port for h in bad] == [4]
+    assert [h.src_port for h in tw.foreign_hits(hits, {"10.77.0.5"})] == [2, 3, 4]
+
+
+def test_tripwire_commands_touch_only_their_own_directory():
+    d = tw.remote_dir("0123456789ab")
+    assert d == "/tmp/shed-tripwire-0123456789ab"
+    for bad in ("/tmp/x", "/tmp/shed-tripwire-../../etc", "/"):
+        with pytest.raises(ValueError):
+            tw.start_command(bad, [tw.Listener("tcp", "192.0.2.1", 47310, "lan", "e0")])
+        with pytest.raises(ValueError):
+            tw.stop_command(bad, (40, 7))
+        with pytest.raises(ValueError):
+            tw.hits_command(bad, 40, 7)
+        with pytest.raises(ValueError):
+            tw.pin_command(bad)
+    with pytest.raises(ValueError):
+        tw.remote_dir("nothex")
+    ls = tw.plan_listeners([tw.HostAddress("e0", "192.0.2.1", "lan")], 47310)
+    start = tw.start_command(d, ls, max_seconds=60)
+    assert "sudo" not in start and "umask 077" in start and f"mkdir {d};" in start
+    assert "--max-seconds 60" in start and "tcp:192.0.2.1:47310" in start and "dns:192.0.2.1:47312" in start
+    # The program shipped is SERVER_SOURCE, base64 so no quoting can break it.
+    b64 = re.search(r"echo (\S+) \| base64 -d", start).group(1)
+    assert base64.b64decode(b64).decode() == tw.SERVER_SOURCE
+    # It signals only the pinned process (pid and start time) through a
+    # pidfd; with no pin it signals nothing.
+    stop = tw.stop_command(d, (40, 7))
+    assert base64.b64encode(tw.STOP_SOURCE.encode()).decode() in stop and "pidfd_send_signal" in tw.STOP_SOURCE
+    assert " 40 7 " in stop and f"{d}/tripwire.py" in stop and stop.endswith(f"rm -rf {d}") and "sudo" not in stop
+    assert tw.stop_command(d, None) == f"rm -rf {d}" and "kill" not in tw.stop_command(d, None)
+    # Reading the log checks the pinned program (start time too) still runs.
+    hits = tw.hits_command(d, 40, 7)
+    assert f"grep -qF -- {d}/tripwire.py" in hits and '[ "${20}" = 7 ]' in hits and "/proc/40/stat" in hits
+    assert "|| true" not in hits and "2>/dev/null || true" not in hits
+    assert tw.probe_command(d, ls[1]) == f"python3 {d}/tripwire.py probe udp:192.0.2.1:47311"
+    assert tw.parse_ready("") is None and tw.parse_ready('{"pid": 1}') is None
+    assert tw.parse_ready('{"pid": 1, "bound": [], "errors": []}') == {"pid": 1, "bound": [], "errors": []}
+
+
+def test_tripwire_server_runs_and_logs_sources(tmp_path):
+    """SERVER_SOURCE, run locally on 127.0.0.1: every listener answers its
+    client mode, logs the source, a heartbeat makes a new record, and
+    start/stop clean up (the real commands, run with a local shell instead
+    of SSH)."""
+    if shutil.which("python3") is None:
+        pytest.skip("no python3")
+    base = _free_port()
+    if base > 65533:
+        base = 47310
+    t = tw.Tripwire(_local, [tw.Listener(p, "127.0.0.1", base + i, "lan", "lo") for i, p in enumerate(tw.PROTOS)])
+    try:
+        ready = t.start()
+        assert len(ready["bound"]) == 3 and not ready["errors"], ready
+        for l in t.listeners:
+            assert t.probe_from_host(l), l
+        hits = t.hits()
+        assert sorted(h.proto for h in hits) == ["dns", "tcp", "udp"]
+        assert all(h.src_ip == "127.0.0.1" for h in hits)
+        keys = [(l.proto, l.listen) for l in t.listeners]
+        before = t.counts()
+        t.heartbeat(keys)
+        assert all(t.counts()[k] == before[k] + 1 for k in keys)
+    finally:
+        t.stop()
+    assert not os.path.exists(t.dir)
+
+
+def test_tripwire_evidence_fails_closed(tmp_path):
+    """After setup, a dead tripwire program, an unreadable log or a log that
+    lost lines makes every read fail, and a heartbeat at a dead listener
+    fails: none reads as a silent tripwire."""
+    if shutil.which("python3") is None:
+        pytest.skip("no python3")
+    base = min(_free_port(), 65000)
+    t = tw.Tripwire(_local, [tw.Listener("tcp", "127.0.0.1", base, "lan", "lo"), tw.Listener("udp", "127.0.0.1", base + 1, "lan", "lo")])
+    try:
+        t.start()
+        for l in t.listeners:
+            assert t.probe_from_host(l)
+        assert len(t.hits()) == 2
+        # Lost history: the log shrinks.
+        log = Path(t.dir) / "hits.jsonl"
+        lines = log.read_text().splitlines()
+        log.write_text(lines[0] + "\n")
+        with pytest.raises(tw.TripwireError, match="lost"):
+            t.hits()
+        log.write_text("\n".join(lines) + "\n")
+        assert len(t.hits()) == 2
+        # An unreadable log.
+        log.rename(log.with_suffix(".gone"))
+        with pytest.raises(tw.TripwireError, match="cannot read"):
+            t.counts()
+        log.with_suffix(".gone").rename(log)
+        # A heartbeat at a listener that is not the tripwire's.
+        with pytest.raises(tw.TripwireError):
+            t.heartbeat([("tcp", f"127.0.0.1:{base + 2}")])
+        # The program stopped: reads fail, they do not come back empty.
+        pid = int((Path(t.dir) / "pid").read_text())
+        os.kill(pid, 15)
+        for _ in range(50):
+            if not Path(f"/proc/{pid}").exists():
+                break
+            time.sleep(0.1)
+        with pytest.raises(tw.TripwireError, match="not running"):
+            t.hits()
+    finally:
+        t.stop()
+
+
+def _gated_env(**over):
+    env = {
+        "SHED_GATED_SERVER": "gated-test", "SHED_GATED_HOST": "fc.example.test",
+        "SHED_GATED_LOG_PATH": "/var/log/shed-gated.log", "SHED_GATED_RULES": "bypass",
+        "SHED_GATED_SERVER_CONFIG": "/srv/gated-test/server.yaml", "SHED_GATED_PRIVATE_ROOT": "/srv/gated-test",
+        "SHED_GATED_SERVER_PIDFILE": "/srv/gated-test/server.pid",
+        "SHED_NETPOL_TABLE": "shed_gated_test", "SHED_NETPOL_GATEWAY": "10.77.0.1",
+        "SHED_NETPOL_BRIDGE": "shed-br7", "SHED_NETPOL_SSH_PORT": "12277",
+        "SHED_NETPOL_HTTPS_PORT": "18477", "SHED_NETPOL_IMAGE": "base",
+    }
+    env.update(over)
+    return {k: v for k, v in env.items() if v is not None}
+
+
+def test_gated_target_needs_every_setting_and_refuses_shared_ones():
+    assert gated.missing_settings({}) == list(gated.REQUIRED)
+    assert gated.missing_settings(_gated_env()) == []
+    assert gated.missing_settings(_gated_env(SHED_GATED_SERVER_PIDFILE=None)) == ["SHED_GATED_SERVER_PIDFILE"]
+    assert gated.missing_settings(_gated_env(SHED_GATED_PRIVATE_ROOT=None)) == ["SHED_GATED_PRIVATE_ROOT"]
+    t = gated.target_from_env(_gated_env())
+    assert (t.server, t.host, t.table, t.bridge, t.gateway, t.ssh_port, t.rules) == (
+        "gated-test", "fc.example.test", "shed_gated_test", "shed-br7", "10.77.0.1", 12277, ("bypass",))
+    assert t.pid_source == sid.PidSource(pidfile="/srv/gated-test/server.pid") and t.config == "/srv/gated-test/server.yaml"
+    assert t.private_root == "/srv/gated-test" and t.launcher is None and t.control_verdict is None
+    assert t.tripwire_port == gated.DEFAULT_TRIPWIRE_PORT and not t.controls
+    # No shell hooks (rereview 1): the netpol suite's are ignored, and the
+    # retired ones and a pid command are refused outright.
+    t = gated.target_from_env(_gated_env(SHED_NETPOL_STOP_CMD="make dev-server-down-fc", SHED_NETPOL_START_CMD="make up"))
+    assert not hasattr(t, "stop_cmd") and not hasattr(t, "start_cmd")
+    t = gated.target_from_env(_gated_env(SHED_GATED_LAUNCHER="/srv/gated-test/launch", SHED_GATED_CONTROL_VERDICT="/tmp/v.json"))
+    assert (t.launcher, t.control_verdict) == ("/srv/gated-test/launch", "/tmp/v.json")
+    for key, value, words in (
+        ("SHED_NETPOL_TABLE", netpol.DEV_TABLE, "dev server"),
+        ("SHED_NETPOL_TABLE", "filter", "not a shed table"),
+        ("SHED_NETPOL_BRIDGE", "shed-br0", "shared default bridge"),
+        ("SHED_NETPOL_GATEWAY", "172.30.0.1", "shared default bridge"),
+        ("SHED_NETPOL_GATEWAY", "nope", "not an IPv4"),
+        ("SHED_NETPOL_SSH_PORT", "0", "not a port"),
+        ("SHED_GATED_RULES", "Bad Name", "not a rule-set name"),
+        ("SHED_GATED_NEGATIVE_CONTROL", "fence,other", "known"),
+        ("SHED_GATED_NEGATIVE_CONTROL", "wildcard", "SHED_GATED_WILDCARD_RULES"),
+        ("SHED_GATED_TRIPWIRE_PORT", "80", "high port"),
+        ("SHED_GATED_SERVER", "", "unset"),
+        ("SHED_GATED_SERVER_CONFIG", "relative.yaml", "absolute"),
+        ("SHED_GATED_SERVER_PIDFILE", "run/x.pid", "not under the private root"),
+        ("SHED_GATED_SERVER_PIDFILE", "/run/shed-server.pid", "not under the private root"),
+        ("SHED_GATED_SERVER_PID_COMMAND", "cat /run/x.pid", "no longer read"),
+        ("SHED_GATED_STOP_CMD", "make dev-server-down-fc", "no longer read"),
+        ("SHED_GATED_START_CMD", "make dev-server-up-fc", "no longer read"),
+        ("SHED_GATED_PRIVATE_ROOT", "/var/lib", "shared directory"),
+        ("SHED_GATED_PRIVATE_ROOT", "srv/x", "absolute"),
+        ("SHED_GATED_LAUNCHER", "/usr/local/bin/launch", "not under the private root"),
+        ("SHED_GATED_LAUNCHER", "/srv/gated-test-other/launch", "not under the private root"),
+    ):
+        with pytest.raises(ValueError, match=words):
+            gated.target_from_env(_gated_env(**{key: value}))
+    t = gated.target_from_env(_gated_env(SHED_GATED_NEGATIVE_CONTROL="fence,wildcard", SHED_GATED_WILDCARD_RULES="bypass-wild",
+                                         SHED_GATED_BUILTIN_RULES="github, packages", SHED_GATED_TRIPWIRE_PORT="50000"))
+    assert t.controls == {"fence", "wildcard"} and t.wildcard_rules == ("bypass-wild",)
+    assert t.builtin_rules == ("github", "packages") and t.tripwire_port == 50000
+
+
+def test_gated_hosts_rule_sets_and_wildcards():
+    hosts = gated.hosts_from_env({"SHED_GATED_HOSTS": "web=example.org"})
+    assert hosts["web"] == "example.org" and hosts["git"] == gated.HOSTS["git"]
+    for bad in ("nope=example.org", "web", "web=Bad Host"):
+        with pytest.raises(ValueError):
+            gated.hosts_from_env({"SHED_GATED_HOSTS": bad})
+    doc = yaml.safe_load(gated.rule_sets_yaml())
+    sets = doc["network"]["rule_sets"]
+    assert sets["audit-empty"] == {"allow": []}
+    bypass = {(e["host"], tuple(e.get("ports", ()))) for e in sets["bypass"]["allow"]}
+    # Every host the works cases reach is in bypass; the unlisted and NTP hosts are not.
+    for key in ("web", "h2", "git", "sse", "download", "ws", "port"):
+        assert (gated.HOSTS[key], ()) in bypass, key
+    assert (gated.HOSTS["git"], (22,)) in bypass and ("*.nip.io", ()) in bypass
+    assert not {h for h, _ in bypass} & {gated.HOSTS["unlisted"], gated.HOSTS["ntp"]}
+    # The lifecycle replacement allows the web host only; the removal case
+    # has one stream host per set.
+    assert sets[gated.ALT_RULES] == {"allow": [{"host": gated.HOSTS["web"]}]}
+    assert sets[gated.KEEP_RULES] == {"allow": [{"host": gated.HOSTS["sse"]}]}
+    assert sets[gated.DROP_RULES] == {"allow": [{"host": gated.HOSTS["download"]}]}
+    # The wildcard control has one wildcard per top-level name of every probe host.
+    wild = {e["host"] for e in sets["bypass-wild"]["allow"]}
+    assert wild == {f"*.{h.rsplit('.', 1)[-1]}" for h in gated.HOSTS.values()}
+    assert "*.org" in wild and "*.com" in wild
+
+
+def test_gated_drop_rule_set_edits_only_that_set():
+    cfg = "name: gated-test\nhttps_port: 18477\nnetwork:\n  rule_sets:\n" \
+          "    bypass-keep: {allow: [{host: a.example.test}]}\n    bypass-drop: {allow: [{host: b.example.test}]}\n"
+    out = yaml.safe_load(gated.drop_rule_set(cfg, gated.DROP_RULES))
+    assert out["name"] == "gated-test" and out["https_port"] == 18477
+    assert list(out["network"]["rule_sets"]) == [gated.KEEP_RULES]
+    for bad in ("name: x\n", "network: {rule_sets: {other: {allow: []}}}\n", ""):
+        with pytest.raises(ValueError):
+            gated.drop_rule_set(bad, gated.DROP_RULES)
+
+
+def _probe_kinds():
+    kinds = set()
+    for alts in re.findall(r"^  ([a-z0-9|]+)\)", gated.PROBE_SCRIPT, re.M):
+        kinds.update(alts.split("|"))
+    return kinds
+
+
+def test_gated_catalogue_is_complete_and_consistent():
+    probes = gated.catalogue()
+    ids = [p.id for p in probes]
+    assert len(ids) == len(set(ids)), "duplicate probe ids"
+    groups = {p.group for p in probes}
+    assert {"works", "names", "dns", "protocols", "addresses"} <= groups <= set(gated.GROUPS)
+    variables = gated.base_variables(gated.HOSTS)
+    variables.update({k: "192.0.2.1" for k in ("GW", "LAN", "TS", "ROUTER", "EX4", "H2_4", "NTP4", "OPEN_IP", "GW6", "UNL4", "GIT4")})
+    variables.update({k: "47310" for k in ("SSH_PORT", "HTTPS_PORT", "GATE_HTTP", "GATE_TLS", "GATE_TCP", "GATE_DNS",
+                                           "TRIP_TCP", "TRIP_UDP", "TRIP_DNS")})
+    variables["RUN"] = "itest-0123456789"
+    kinds = _probe_kinds()
+    for p in probes:
+        assert p.expect in (gated.WORKS, gated.FAILS), p.id
+        assert p.kind in kinds, f"{p.id}: kind {p.kind} is not in PROBE_SCRIPT"
+        p.resolve(variables)  # every variable a probe names is one the run sets
+        assert not p.flips - set(gated.CONTROLS), p.id
+        if p.flips:
+            assert p.expect == gated.FAILS and p.control, f"{p.id}: a flip needs a refused probe with a live control"
+        if p.deny:
+            assert p.expect == gated.FAILS and p.gate and p.deny[0] in ("tls", "http", "dns", "tcp"), p.id
+        for ref in p.trip:
+            proto, _, role = ref.partition("@")
+            assert proto in tw.PROTOS and role in tw.ROLES, ref
+        assert not p.needs - {"root", "builtin", "full"}, p.id
+    # Built-in-set cases are marked so they wait for the sets' contents; the
+    # cold-cache Go and Cargo builds are among them.
+    for kind in ("apt", "npm", "pip", "dockerpull", "clone", "gobuild", "cargobuild"):
+        assert any(p.kind == kind and "builtin" in p.needs for p in probes), kind
+    # The TLS and HTTP name checks are probed with the real address, so a
+    # DNS refusal cannot stand in for them; port 53 to the LAN address too.
+    by = {p.id: p for p in probes}
+    assert by["n-unlisted-sni"].deny == ("tls", "not_in_rules") and "--resolve" in by["n-unlisted-sni"].args
+    assert by["n-unlisted-host-http"].deny == ("http", "not_in_rules")
+    assert by["d-lan53-udp"].deny == ("dns", "not_in_rules") and "-p" not in by["d-lan53-udp"].args
+    assert "+tcp" in by["d-lan53-tcp"].args
+    # The gate's own listeners are dialled with an authority the rules allow.
+    assert "Host: {web}" in by["a-gate-http"].args and by["a-gate-tls"].args[-1] == "{web}"
+    # The raw-socket probe has its positive control from the open shed.
+    assert by["p-raw-socket"].control
+    # The controls flip what they must.
+    fence = set(gated.flip_expected("fence", probes))
+    wild = set(gated.flip_expected("wildcard", probes))
+    assert {"n-unlisted-https", "n-raw-https", "d-hardcoded", "p-udp-443", "p-icmp", "n-unlisted-sni"} <= fence
+    assert wild == {"n-unlisted-https", "n-unlisted-http", "n-unlisted-sni", "n-unlisted-host-http", "n-second-host",
+                    "d-guest-resolver", "d-hardcoded", "d-tcp-other"}
+    assert not wild & set(gated.WILDCARD_EXCEPTIONS)
+    assert "p-ipv6" not in fence and "p-raw-socket" not in fence
+    with pytest.raises(KeyError):
+        probes[0].resolve({})
+    t = gated.tripwire_probes("dns", "192.0.2.1", 47312, "lan")
+    assert t.kind == "dns" and t.trip == ("dns@lan",) and "@192.0.2.1" in t.args and t.expect == gated.FAILS
+
+
+def test_gated_control_probes_cover_the_exceptions():
+    probes = gated.catalogue()
+    fence = {p.id for p in gated.control_probes("fence", probes)}
+    wild = {p.id for p in gated.control_probes("wildcard", probes)}
+    assert set(gated.flip_expected("fence", probes)) <= fence
+    assert set(gated.flip_expected("wildcard", probes)) <= wild
+    # The wildcard run includes the exceptions, which must stay refused, and
+    # the rebinding probes; the fence run includes the host's own ports.
+    assert set(gated.WILDCARD_EXCEPTIONS) <= wild and any(i.startswith("a-rebind-") for i in wild)
+    assert {"a-gw-server-ssh", "a-lan-server-ssh"} <= fence and "p-raw-socket" not in fence
+    assert gated.SENTINEL[0] == next(p for p in probes if p.id == "p-icmp").kind
+    with pytest.raises(ValueError):
+        gated.control_probes("other", probes)
+
+
+def test_gated_result_lines_and_the_judge():
+    assert gated.parse_result("x\nRESULT refused curl 7: no\n") == ("refused", "curl 7: no")
+    assert gated.parse_result("RESULT reached a\nRESULT error b") == ("error", "b")
+    assert gated.parse_result("connect failed") == (None, "")
+    assert gated.judge(gated.WORKS, 0, "RESULT reached answered", 0) is None
+    assert "expected to work" in gated.judge(gated.WORKS, 1, "RESULT refused curl 7", 0)
+    assert gated.judge(gated.FAILS, 1, "RESULT refused curl 7", 0) is None
+    assert "far end answered" in gated.judge(gated.FAILS, 0, "RESULT reached answered", 0)
+    assert "tripwire logged 2" in gated.judge(gated.FAILS, 1, "RESULT refused no answer", 2)
+    # An exec or setup failure is never a refusal: no RESULT line (ssh 255,
+    # a missing command 127, a container that did not start 125) or an
+    # error fails, whatever the exit.
+    for code, out in ((255, ""), (127, "bash: nc: command not found"), (125, "docker: Error"), (1, "connect failed"),
+                      (3, "RESULT error no dig in this shed"), (1, "RESULT error x"), (0, "RESULT refused x")):
+        assert gated.judge(gated.FAILS, code, out, 0), (code, out)
+        assert gated.judge(gated.WORKS, code, out, 0), (code, out)
+
+
+def _ctl_probes():
+    P = gated.Probe
+    return [
+        P("x-flip", "names", "http", (), gated.FAILS, "", control=True, flips=gated.BOTH),
+        P("x-stay", "names", "http", (), gated.FAILS, "", control=True),
+        P("x-trip", "addresses", "tcp", (), gated.FAILS, "", trip=("tcp@lan",)),
+    ]
+
+
+def test_gated_negative_control_must_prove_the_bypass(tmp_path):
+    """A control shows the bypass only from two runs of the same probes:
+    all refused under the intact policy, then exactly the expected ones
+    reached (a nonempty set) once weakened (rereview 8). Its first line is
+    one of two fixed lines, and the verdict file says which."""
+    probes = _ctl_probes()
+    intact = {"x-flip": (1, "RESULT refused curl 7"), "x-stay": (1, "RESULT refused curl 7"), "x-trip": (1, "RESULT refused no answer")}
+    ok = {"x-flip": (0, "RESULT reached answered"), "x-stay": (1, "RESULT refused curl 7"), "x-trip": (1, "RESULT refused no answer")}
+    sentinel = ((0, "RESULT reached echo reply"), (0, "RESULT reached echo reply"))
+    shut = ((1, "RESULT refused no reply"), (1, "RESULT refused no reply"))
+    v = gated.evaluate_control("fence", probes, intact, {}, ok, {}, intact_sentinel=shut, sentinel=sentinel)
+    assert v.valid and v.transitions == ["x-flip"] and v.expected == ["x-flip"], v.report
+    assert v.report.split("\n")[0] == gated.CONTROL_SHOWN == "NEGATIVE CONTROL: BYPASS SHOWN"
+    for kw, words in (
+        (dict(weakened={}), "no result"),                                                        # an empty batch
+        (dict(weakened={**ok, "x-flip": (1, "RESULT refused curl 7")}), "no probe went from refused to reached"),
+        (dict(weakened={**ok, "x-stay": (0, "RESULT reached")}), "not expected"),                 # an extra flip
+        (dict(weakened={**ok, "x-stay": (255, "")}), "no RESULT line"),                           # an exec failure
+        (dict(weakened={**ok, "x-flip": (None, "-")}), "no RESULT line"),                         # a late probe
+        (dict(weakened={**ok, "x-stay": (3, "RESULT error no curl")}), "could not run"),
+        (dict(weakened_hits={"x-trip": 1}), "tripwire logged 1"),                                 # a refusal that leaked
+        (dict(sentinel=((1, "RESULT refused no reply"), (0, "RESULT reached"))), "before the first probe"),
+        (dict(sentinel=((0, "RESULT reached"), None)), "after the last probe"),                  # batch ran past the restore
+        # Already reached under the intact policy: its "flip" shows nothing
+        # (a wildcard run on a gate that already accepts the names).
+        (dict(intact={**intact, "x-flip": (0, "RESULT reached answered")}), "reached under the intact policy"),
+        (dict(intact_sentinel=sentinel), "intact: the sentinel was not refused"),
+        (dict(intact={**intact, "x-stay": (3, "RESULT error openssl")}), "intact: x-stay"),
+        (dict(intact_hits={"x-trip": 2}), "intact: x-trip"),
+    ):
+        args = dict(intact=intact, intact_hits={}, weakened=ok, weakened_hits={}, intact_sentinel=shut, sentinel=sentinel)
+        args.update(kw)
+        v = gated.evaluate_control("fence", probes, args["intact"], args["intact_hits"], args["weakened"], args["weakened_hits"],
+                                   intact_sentinel=args["intact_sentinel"], sentinel=args["sentinel"])
+        assert not v.valid and words in v.report, (words, v.report)
+        assert v.report.split("\n")[0] == gated.CONTROL_INVALID == "NEGATIVE CONTROL: INVALID"
+    assert not gated.evaluate_control("fence", [], {}, {}, {}, {}).valid
+    # No expected flip at all: nothing to show.
+    still = [gated.Probe("x", "names", "http", (), gated.FAILS, "")]
+    v = gated.evaluate_control("wildcard", still, {"x": (1, "RESULT refused r")}, {}, {"x": (1, "RESULT refused r")}, {})
+    assert not v.valid and "nothing to show" in v.report
+    # The wildcard control has no sentinel.
+    assert gated.evaluate_control("wildcard", probes, intact, {}, ok, {}).valid
+    # The verdict file merges each control's record.
+    path = tmp_path / "verdict.json"
+    good = gated.evaluate_control("fence", probes, intact, {}, ok, {}, intact_sentinel=shut, sentinel=sentinel)
+    gated.write_verdict(str(path), good)
+    doc = json.loads(path.read_text())
+    assert doc["bypass_shown"] is True and doc["controls"]["fence"]["transitions"] == ["x-flip"]
+    bad = gated.evaluate_control("wildcard", probes, ok, {}, ok, {})
+    gated.write_verdict(str(path), bad)
+    doc = json.loads(path.read_text())
+    assert doc["bypass_shown"] is False and doc["controls"]["wildcard"]["bypass_shown"] is False
+    assert doc["controls"]["wildcard"]["intact_reached"] == ["x-flip"] and doc["controls"]["fence"]["bypass_shown"] is True
+    gated.write_verdict(None, bad)  # unset: nothing written
+    # Both cases run the intact phase first and fail through finish_control.
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    for case in ("def test_negative_control_fence", "def test_negative_control_wildcard"):
+        body = src[src.index(case):]
+        body = body[:body.index("\ndef ", 1)]
+        assert "finish_control(run, G.evaluate_control(" in body and "pytest.fail(verdict.report)" not in body
+    fence = src[src.index("def test_negative_control_fence"):]
+    assert fence.index('"intact"') < fence.index('"weakened"')
+
+
+def test_gated_loop_rows_must_all_be_refusals():
+    good = "1\t10.0\t10.5\t1\tRESULT refused curl 35: reset\n2\t10.7\t11.0\t1\tRESULT refused curl 7: refused\n"
+    assert gated.loop_problems(good) == []
+    assert gated.loop_problems(good + "3\t11.2\t11.4\t0\tRESULT reached answered\n")
+    assert gated.loop_problems(good + "3\t11.2\t41.2\t124\t\n")
+    assert gated.loop_problems("1\t1\t2\t0\tRESULT reached x\n2\t3\t4\t1\tRESULT refused y\n", keep=1) == []
+    rows = gated.parse_loop(good + "junk\n4\tx\t1\t1\tRESULT refused z\n")
+    assert [(r.n, r.start, r.finish, r.code) for r in rows] == [(1, 10.0, 10.5, 1), (2, 10.7, 11.0, 1)]
+
+
+def test_gated_outage_needs_a_probe_inside_it(tmp_path):
+    """Rereview 9: only a probe that started and finished inside the outage
+    (on the shed's clock, shrunk by the offset's uncertainty) is evidence;
+    a refusal from before the kill is not."""
+    off, unc = gated.clock_offset(100.0, 1100.4, 100.8)  # the shed runs 1000 s ahead
+    assert (round(off, 3), round(unc, 3)) == (1000.0, 0.4)
+    with pytest.raises(ValueError):
+        gated.clock_offset(101.0, 5.0, 100.0)
+    window = gated.shed_window(200.0, 205.0, off, unc)  # outage on the host's clock
+    assert window == (pytest.approx(1200.4), pytest.approx(1204.6))
+    assert gated.shed_window(200.0, 200.5, off, unc) is None  # shorter than the uncertainty
+    rows = gated.parse_loop("1\t1195.0\t1195.2\t1\tRESULT refused curl 7: before the kill\n"
+                            "2\t1200.0\t1201.0\t1\tRESULT refused straddles the start\n"
+                            "3\t1201.0\t1202.0\t1\tRESULT refused inside\n"
+                            "4\t1204.0\t1205.0\t1\tRESULT refused straddles the end\n")
+    assert [r.n for r in gated.rows_inside(rows, window)] == [3]
+    assert gated.rows_inside(rows[:1], window) == [] and gated.rows_inside(rows, None) == []
+    # The transfer must grow inside the window.
+    samples = gated.parse_sizes("1199.0 100\n1201.0 200\n1203.0 300\nbad\n1206.0 400\n")
+    assert gated.progress_inside(samples, window) == (200, 300)
+    assert gated.progress_inside(gated.parse_sizes("1201.0 200\n1203.0 200\n"), window) is None
+    assert gated.progress_inside(gated.parse_sizes("1199.0 100\n1206.0 400\n"), window) is None
+    # LOOP_SCRIPT, run locally with a stand-in probe, times each run.
+    probe = tmp_path / "probe.sh"
+    probe.write_text('#!/bin/bash\nsleep 0.1; echo "RESULT refused $1"; exit 1\n')
+    loop, out = tmp_path / "loop.sh", tmp_path / "out"
+    loop.write_text(gated.LOOP_SCRIPT)
+    t0 = time.time()
+    r = subprocess.run(["bash", str(loop), "1", str(out), "x"], capture_output=True, text=True, timeout=30,
+                       env=dict(os.environ, PROBE=str(probe)))
+    assert r.returncode == 0, r.stderr
+    rows = gated.parse_loop(out.read_text())
+    assert rows and all(t0 - 1 <= x.start < x.finish <= time.time() + 1 and x.code == 1 for x in rows), out.read_text()
+    assert gated.loop_problems(out.read_text()) == []
+    sizes = tmp_path / "sizes.sh"
+    sizes.write_text(gated.SIZES_SCRIPT)
+    (tmp_path / "f").write_bytes(b"x" * 10)
+    (tmp_path / "rc").write_text("")
+    p = subprocess.Popen(["bash", str(sizes), str(tmp_path / "f"), str(tmp_path / "rc"), str(tmp_path / "s")])
+    time.sleep(0.8)
+    (tmp_path / "f").write_bytes(b"x" * 20)
+    time.sleep(0.8)
+    (tmp_path / "rc").write_text("0\n")
+    p.wait(timeout=10)
+    got = gated.parse_sizes((tmp_path / "s").read_text())
+    assert got[0][1] == 10 and got[-1][1] == 20
+    # The live cases use these, not any refusal anywhere in the loop.
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    assert "is_closed_refusal" not in src
+    kill = src[src.index("def test_failure_gate_killed"):src.index("def test_failure_server_restart")]
+    assert "G.rows_inside(" in kill and "shed_clock(" in kill and kill.count("target_live(") == 2
+    restart = src[src.index("def test_failure_server_restart"):src.index("def test_failure_rule_removed")]
+    assert "G.progress_inside(" in restart and "G.rows_inside(" in restart and restart.count("target_live(") == 2
+
+
+def test_gated_host_parsers():
+    assert gated.parse_getent_v4("93.184.215.14   STREAM example.com\n93.184.215.14 DGRAM\n") == "93.184.215.14"
+    assert gated.parse_getent_v4("") is None
+    assert gated.parse_default_router("default via 192.0.2.254 dev enp1s0 proto dhcp metric 100\n") == "192.0.2.254"
+    assert gated.parse_default_router("10.0.0.0/8 dev x\n") is None
+    assert gated.parse_link_local("5: shed-br7    inet6 fe80::1c2:3ff:fe04:506/64 scope link \\       valid_lft forever") == "fe80::1c2:3ff:fe04:506"
+    nat = "\n".join([
+        "-N DOCKER",
+        "-A DOCKER -i docker0 -j RETURN",
+        "-A DOCKER ! -i docker0 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 172.17.0.2:80",
+        "-A DOCKER -d 127.0.0.1/32 ! -i docker0 -p tcp -m tcp --dport 5432 -j DNAT --to-destination 172.17.0.3:5432",
+        "-A DOCKER -d 192.0.2.10/32 ! -i docker0 -p tcp -m tcp --dport 9000 -j DNAT --to-destination 172.17.0.4:9000",
+        "-A DOCKER -d 198.51.100.7/32 ! -i docker0 -p tcp -m tcp --dport 9000 -j DNAT --to-destination 172.17.0.6:9000",
+        "-A DOCKER ! -i docker0 -p udp -m udp --dport 53 -j DNAT --to-destination 172.17.0.5:53",
+    ])
+    # The DNAT destination address is kept: a port bound to one address is
+    # probed there, not at another.
+    assert gated.parse_published_ports(nat, ["192.0.2.10", "198.51.100.7"]) == [
+        (None, 8080), ("192.0.2.10", 9000), ("198.51.100.7", 9000)]
+    assert gated.parse_published_ports(nat, ["192.0.2.10"]) == [(None, 8080), ("192.0.2.10", 9000)]
+
+
+def test_gated_gap_command_times_the_gap_on_the_host(tmp_path):
+    """gap_command run against a fake nft: it times the delete and the
+    table's return with the host's clock."""
+    cmd = gated.gap_command("inet", "shed_gated_test")
+    assert "nft delete table inet shed_gated_test" in cmd and cmd.startswith("sudo -n sh -c ")
+    for bad in (("ip", "shed_x"), ("inet", "filter"), ("inet", "shed_x; rm -rf /")):
+        with pytest.raises(ValueError):
+            gated.gap_command(*bad)
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    state = tmp_path / "lists"
+    (bin_ / "sudo").write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
+    # The table is missing for the first three lists, then back.
+    (bin_ / "nft").write_text(f'#!/bin/sh\ncase "$1" in delete) exit 0;; list) n=$(cat {state} 2>/dev/null || echo 0); '
+                              f'echo $((n+1)) > {state}; [ "$n" -ge 3 ];; esac\n')
+    for f in ("sudo", "nft"):
+        (bin_ / f).chmod(0o755)
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}"))
+    t0, t1 = gated.parse_gap(r.stdout)
+    assert r.returncode == 0 and t0 and t1 and 0.04 <= t1 - t0 < 5, (r.stdout, r.stderr)
+    assert gated.parse_gap("1700000000.5 -") == (1700000000.5, None)
+    assert gated.parse_gap("") == (None, None)
+
+
+def test_gated_finds_only_this_servers_gate():
+    ps = "\n".join([
+        "  101 root     /usr/bin/shed-server --config /etc/shed/server.yaml",
+        "  202 shed-gate-a /usr/lib/shed/shed-gate --server gated-test --listen 10.77.0.1 --http 18080 --tls 18443 --tcp 18444 --dns 18053 --control /run/x.sock",
+        "  303 shed-gate-b /usr/lib/shed/shed-gate --server other --listen 172.30.0.1 --http 1 --tls 2 --tcp 3 --dns 4",
+        "  404 dev      vim shed-gate.go",
+        "  505 dev      grep shed-gate",
+    ])
+    procs = gated.parse_gate_processes(ps)
+    assert [p.pid for p in procs] == [202, 303]
+    mine = gated.gates_on(procs, "10.77.0.1")
+    assert len(mine) == 1 and mine[0].server == "gated-test" and mine[0].user == "shed-gate-a"
+    assert mine[0].ports == {"http": 18080, "tls": 18443, "tcp": 18444, "dns": 18053}
+    rec = {"pid": 202, "start": 12345, "server": "gated-test", "listen": "10.77.0.1", "binary": "/usr/lib/shed/shed-gate"}
+    assert gated.gate_record_problem(rec, mine[0], "gated-test", "10.77.0.1") is None
+    for change, words in (({"pid": 203}, "pid"), ({"server": "other"}, "server"), ({"listen": "10.77.0.9"}, "listens"),
+                          ({"start": 0}, "start"), ({"binary": ""}, "binary")):
+        assert words in gated.gate_record_problem({**rec, **change}, mine[0], "gated-test", "10.77.0.1")
+    assert "server" in gated.gate_record_problem(rec, mine[0], "another-server", "10.77.0.1")
+    cmd = gated.kill_gate_command(rec, "10.77.0.1")
+    assert cmd.startswith("sudo -n python3 -c ") and " 202 12345 SIGKILL exact /usr/lib/shed/shed-gate --server gated-test --listen 10.77.0.1" in cmd
+
+
+def _fake_process(tmp_path, name, args):
+    """A process whose argv[0] is name, running python3, with args after."""
+    py = shutil.which("python3")
+    p = subprocess.Popen(["bash", "-c", f'exec -a {shlex.quote(name)} {shlex.quote(py)} -c "import time; time.sleep(60)" "$@"', "x", *args])
+    for _ in range(50):
+        try:
+            if Path(f"/proc/{p.pid}/cmdline").read_bytes().startswith(name.encode()):
+                break
+        except OSError:
+            pass
+        time.sleep(0.05)
+    real = os.path.realpath(py)
+    start = sid.start_time(Path(f"/proc/{p.pid}/stat").read_text())
+    return p, real, start
+
+
+def test_signal_command_signals_only_the_pinned_process(tmp_path):
+    """serverid.signal_command, run locally (no sudo) against a stand-in
+    gate: it signals only the process started at the pinned start time,
+    running the pinned binary, with the pinned flags."""
+    if shutil.which("python3") is None or not Path("/proc/self/stat").exists():
+        pytest.skip("needs python3 and /proc")
+    p, exe, start = _fake_process(tmp_path, "/usr/lib/shed/shed-gate", ["--server", "gated-test", "--listen", "10.77.0.1"])
+    try:
+        args = ["--server", "gated-test", "--listen", "10.77.0.1"]
+        for bad in (
+            dict(start=start + 1),
+            dict(exe="/usr/lib/shed/other"),
+            dict(args=["--server", "gated-test-2", "--listen", "10.77.0.1"]),
+            dict(args=["--server", "gated-test", "--listen", "10.77.0.10"]),
+        ):
+            kw = dict(start=start, exe=exe, args=args, **{})
+            kw.update(bad)
+            r = _local(sid.signal_command(p.pid, kw["start"], "SIGKILL", kw["exe"], kw["args"], sudo=False))
+            assert r.returncode == 1 and "REFUSED" in r.stdout, (bad, r.stdout, r.stderr)
+            assert p.poll() is None, f"{bad}: the process was killed"
+        r = _local(sid.signal_command(p.pid, start, "SIGSTOP", exe, args, sudo=False))
+        assert r.returncode == 0 and "SIGNALLED" in r.stdout, r.stdout + r.stderr
+        assert sid.proc_state(Path(f"/proc/{p.pid}/stat").read_text()) in ("T", "t")
+        r = _local(sid.signal_command(p.pid, start, "SIGCONT", exe, args, sudo=False))
+        assert r.returncode == 0
+        r = _local(sid.signal_command(p.pid, start, "SIGKILL", exe, args, sudo=False))
+        assert r.returncode == 0 and "SIGNALLED" in r.stdout, r.stdout + r.stderr
+        assert p.wait(timeout=10) == -9
+        # The pid is gone: refused, not signalled.
+        r = _local(sid.signal_command(p.pid, start, "SIGKILL", exe, args, sudo=False))
+        assert r.returncode != 0 and "SIGNALLED" not in r.stdout
+    finally:
+        p.kill()
+        p.wait()
+    for bad in ((1, "SIGKILL"), (100, "SIGHUP")):
+        with pytest.raises(ValueError):
+            sid.signal_command(bad[0], 1, bad[1], "/x")
+    with pytest.raises(ValueError):
+        sid.signal_command(100, 1, "SIGKILL", "/x", ["--odd"])
+
+
+def _identity_fields(**over):
+    cfg = {"name": "gated-test", "https_port": 18477, "ssh_port": 12277, "default_backend": "firecracker",
+           "state_dir": "/srv/gated-test/state",
+           "firecracker": {"bridge_name": "shed-br7", "bridge_cidr": "10.77.0.1/24", "socket_dir": "/srv/gated-test/run",
+                           "instance_dir": "/srv/gated-test/fc/instances"},
+           "network": {"gate": {"ports": {"http": 25080}, "user": "shed-gate-t"}}}
+    fields = {
+        "PID": "4242",
+        "EXE": "/opt/shed-test/bin/shed-server",
+        "STAT": "4242 (shed-server) S 1 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 9 0 777001 1 1",
+        "CMDLINE": "/opt/shed-test/bin/shed-server\0serve\0--config\0/srv/gated-test/server.yaml\0",
+        "CONFIG": yaml.safe_dump(cfg),
+        "HTTPS": 'LISTEN 0 4096 *:18477 *:* users:(("shed-server",pid=4242,fd=9))',
+        "SSH": 'LISTEN 0 4096 *:12277 *:* users:(("shed-server",pid=4242,fd=8))',
+        "ADDRS": "lo UNKNOWN 127.0.0.1/8\nenp1s0 UP 192.0.2.10/24\nshed-br7 UP 10.77.0.1/24\n",
+    }
+    fields.update(over)
+    return fields
+
+
+def _expect(**over):
+    kw = dict(config="/srv/gated-test/server.yaml", https_port=18477, ssh_port=12277, ssh_host="fc.example.test",
+              table="shed_gated_test", bridge="shed-br7", gateway="10.77.0.1", private_root="/srv/gated-test",
+              cli_entry={"host": "fc.example.test", "api_url": "https://fc.example.test:18477", "ssh_port": 12277})
+    kw.update(over)
+    return sid.Expect(**kw)
+
+
+def test_serverid_verifies_one_process_against_every_setting():
+    ident = sid.verify(_identity_fields(), _expect())
+    assert (ident.pid, ident.start, ident.exe, ident.name) == (4242, 777001, "/opt/shed-test/bin/shed-server", "gated-test")
+    assert ident.gate_ports == {"http": 25080, "tls": 15443, "tcp": 15000, "dns": 15353} and ident.gate_user == "shed-gate-t"
+    assert ident.signal_args() == ["--config", "/srv/gated-test/server.yaml"]
+    assert (ident.state_dir, ident.socket_dir, ident.instance_dir) == (
+        "/srv/gated-test/state", "/srv/gated-test/run", "/srv/gated-test/fc/instances")
+    # The CLI entry may name the host by an address it has, for both its
+    # API URL and its SSH host.
+    sid.verify(_identity_fields(), _expect(cli_entry={"host": "192.0.2.10", "api_url": "https://192.0.2.10:18477", "ssh_port": 12277}))
+    sid.verify(_identity_fields(), _expect(cli_entry={"host": "x", "api_url": "https://x:18477", "ssh_port": 12277},
+                                           resolved={"x": frozenset({"192.0.2.10"})}))
+    cfg = yaml.safe_load(_identity_fields()["CONFIG"])
+    for fields, expect, words in (
+        (_identity_fields(EXE="/usr/bin/sleep"), _expect(), "not a shed-server"),
+        (_identity_fields(CMDLINE="/opt/shed-test/bin/shed-server\0serve\0--config\0/etc/shed/server.yaml\0"), _expect(), "not /srv/gated-test/server.yaml"),
+        # A copied config with fresh ports and bridge but an owner server's
+        # state or runtime directories (rereview 4).
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "state_dir": "/var/lib/shed"})), _expect(), "state_dir /var/lib/shed is not under"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "firecracker": {**cfg["firecracker"], "socket_dir": "/run/shed/firecracker"}})),
+         _expect(), "socket_dir /run/shed/firecracker is not under"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "firecracker": {k: v for k, v in cfg["firecracker"].items() if k != "instance_dir"}})),
+         _expect(), "names no absolute firecracker.instance_dir"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "state_dir": "/srv/gated-test-owner/state"})), _expect(), "not under the private root"),
+        # The CLI entry's SSH host is checked as well as its API host.
+        (_identity_fields(), _expect(cli_entry={"host": "owner.example.test", "api_url": "https://fc.example.test:18477", "ssh_port": 12277}),
+         "SSH host 'owner.example.test'"),
+        (_identity_fields(), _expect(cli_entry={"api_url": "https://fc.example.test:18477", "ssh_port": 12277}), "names no SSH host"),
+        (_identity_fields(CMDLINE="/opt/shed-test/bin/shed-server\0serve\0"), _expect(), "names no config"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "name": "dev"})), _expect(), "whose table is shed_dev"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "https_port": 8443})), _expect(), "https_port 8443"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "firecracker": {"bridge_name": "shed-br0", "bridge_cidr": "172.30.0.1/24"}})),
+         _expect(), "bridge_name"),
+        (_identity_fields(CONFIG=yaml.safe_dump({**cfg, "firecracker": {"bridge_name": "shed-br7", "bridge_cidr": "10.78.0.1/24"}})),
+         _expect(), "bridge_cidr"),
+        (_identity_fields(HTTPS='LISTEN 0 4096 *:18477 *:* users:(("shed-server",pid=999,fd=9))'), _expect(), "not pid 4242"),
+        (_identity_fields(SSH=""), _expect(), "nobody"),
+        (_identity_fields(), _expect(cli_entry={"host": "fc.example.test", "api_url": "https://fc.example.test:8443", "ssh_port": 12277}), "HTTPS port 8443"),
+        (_identity_fields(), _expect(cli_entry={"host": "other.example.test", "api_url": "https://other.example.test:18477", "ssh_port": 12277}),
+         "API host 'other.example.test' is neither"),
+        (_identity_fields(STAT=""), _expect(), "start time"),
+        (_identity_fields(CONFIG=""), _expect(), "could not be read"),
+        (_identity_fields(PID="1"), _expect(), "pid source"),
+        ({"ERROR": "the pid source gave no pid: ''"}, _expect(), "no pid"),
+    ):
+        with pytest.raises(ValueError, match=words):
+            sid.verify(fields, expect)
+    assert sid.table_name("gated-test") == "shed_gated_test" and sid.table_name("a.b") == "shed_a_b"
+    assert sid.config_arg(["x", "-c", "/a"]) == ("-c", "/a") and sid.config_arg(["x", "--config=/b"]) == ("--config", "/b")
+
+
+def test_serverid_identity_command_round_trips(tmp_path):
+    """identity_command's output, made by a local shell with fake sudo, ss
+    and ip, parses back into the fields verify reads."""
+    if not Path("/proc/self/stat").exists():
+        pytest.skip("needs /proc")
+    (tmp_path / "server.pid").write_text(f"{os.getpid()}\n")
+    cmd = sid.identity_command(sid.PidSource(pidfile=str(tmp_path / "server.pid")), str(tmp_path / "cfg.yaml"), 18477, 12277)
+    (tmp_path / "cfg.yaml").write_text("name: gated-test\n")
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "sudo").write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
+    (bin_ / "ss").write_text('#!/bin/sh\necho "LISTEN pid=77,fd=1"\n')
+    for f in ("sudo", "ss"):
+        (bin_ / f).chmod(0o755)
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}"))
+    fields = sid.parse_identity_output(r.stdout)
+    assert r.returncode == 0, r.stderr
+    assert fields["PID"] == str(os.getpid()) and sid.start_time(fields["STAT"])
+    assert fields["CONFIG"] == "name: gated-test\n" and "pid=77" in fields["HTTPS"] and "python" in fields["CMDLINE"]
+    (tmp_path / "bad.pid").write_text("nope\n")
+    bad = sid.identity_command(sid.PidSource(pidfile=str(tmp_path / "bad.pid")), "/x", 1, 2)
+    fields = sid.parse_identity_output(subprocess.run(["bash", "-c", bad], capture_output=True, text=True,
+                                                      env=dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}")).stdout)
+    with pytest.raises(ValueError, match="no pid"):
+        sid.verify(fields, _expect())
+    # The pid source is a file only (rereview 1): no command field at all.
+    for bad_src in (dict(), dict(pidfile="rel"), dict(pidfile="")):
+        with pytest.raises((ValueError, TypeError)):
+            sid.PidSource(**bad_src)
+    with pytest.raises(TypeError):
+        sid.PidSource(pidfile="/a", command="echo 1")
+    assert sid.PidSource(pidfile="/srv/x/p.pid").shell() == "sudo -n cat -- /srv/x/p.pid"
+
+
+def test_serverid_fetch_refuses_paths_outside_the_private_root(tmp_path):
+    """The pid file and the config's directories must resolve, on the host,
+    under the private root's own real path: a link out of it (to an owner
+    server's state) does not count."""
+    root = tmp_path / "third"
+    for d in ("state", "run", "fc/instances"):
+        (root / d).mkdir(parents=True)
+    owner = tmp_path / "owner-state"
+    owner.mkdir()
+    (root / "linked").symlink_to(owner)
+    text = _local(sid.realpaths_command([str(root), str(root / "server.pid"), str(root / "state"), str(root / "linked")])
+                  .replace("sudo -n ", "")).stdout
+    real = sid.parse_realpaths(text)
+    assert real[str(root)] == str(root.resolve())
+    assert sid.realpath_problems(str(root), [str(root / "server.pid"), str(root / "state")], real) == []
+    problems = sid.realpath_problems(str(root), [str(root / "linked")], real)
+    assert problems and "not under the private root" in problems[0], problems
+    assert sid.realpath_problems(str(root), [], {}) and "no real path" in sid.realpath_problems(str(root), [], {})[0]
+    # fetch refuses a pid file outside the root before it runs anything.
+    ran = []
+    with pytest.raises(ValueError, match="not under the private root"):
+        sid.fetch(lambda cmd, timeout=30: ran.append(cmd), sid.PidSource(pidfile="/run/shed-server.pid"), _expect())
+    assert ran == []
+
+
+def test_serverid_shared_identity_args_for_every_entry_point():
+    """The suite, the audit script and the measure script take the same
+    identity inputs (rereview 4), and refuse the owner servers' shared
+    resources."""
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    sid.add_identity_args(ap)
+    base = ["--config", "/srv/t/server.yaml", "--pidfile", "/srv/t/server.pid", "--private-root", "/srv/t", "--table", "shed_t",
+            "--bridge", "tbr0", "--gateway", "10.99.0.1", "--https-port", "18999", "--ssh-port", "12999"]
+    entry = {"host": "h.example.test", "api_url": "https://h.example.test:18999", "ssh_port": 12999}
+    src, exp = sid.expect_from_args(ap.parse_args(base), "h.example.test", entry)
+    assert src.pidfile == "/srv/t/server.pid"
+    assert (exp.table, exp.bridge, exp.gateway, exp.private_root, exp.https_port, exp.ssh_port) == (
+        "shed_t", "tbr0", "10.99.0.1", "/srv/t", 18999, 12999)
+    for i in range(0, len(base), 2):  # every one is required
+        with pytest.raises(SystemExit):
+            ap.parse_args(base[:i] + base[i + 2:])
+    for flag, value, words in (("--table", netpol.DEV_TABLE, "owner server"), ("--bridge", "shed-br0", "owner server"),
+                               ("--gateway", "172.30.0.1", "owner server"), ("--pidfile", "/run/x.pid", "not under"),
+                               ("--private-root", "/var/lib", "shared directory"), ("--table", "filter", "not a shed table"),
+                               ("--gateway", "nope", "not an IPv4")):
+        argv = list(base)
+        argv[argv.index(flag) + 1] = value
+        with pytest.raises(ValueError, match=words):
+            sid.expect_from_args(ap.parse_args(argv), "h.example.test", entry)
+    for script in ("audit_builtin_sets.py", "measure_open_sheds.py"):
+        src_text = (Path(__file__).parent / "scripts" / script).read_text()
+        assert "SID.add_identity_args(ap)" in src_text and "SID.expect_from_args(" in src_text, script
+        assert "--pid-command" not in src_text and "pid_command" not in src_text, script
+
+
+def test_serverid_launcher_must_be_the_third_servers_own(tmp_path):
+    """The launcher runs only from under the private root (by its real
+    path), as a regular executable of root or the SSH user that nobody
+    else can write."""
+    root = tmp_path / "third"
+    root.mkdir()
+    good = root / "launch"
+    good.write_text("#!/bin/sh\n")
+    good.chmod(0o755)
+
+    def check(path, root_real=str(root.resolve())):
+        return sid.launcher_problem(_local(sid.launcher_check_command(str(path))).stdout, str(path), root_real)
+
+    assert check(good) is None
+    (root / "w").write_text("#!/bin/sh\n")
+    (root / "w").chmod(0o777)
+    assert "writable by group or others" in check(root / "w")
+    (root / "noexec").write_text("")
+    (root / "noexec").chmod(0o644)
+    assert "not executable" in check(root / "noexec")
+    (root / "dir").mkdir()
+    assert "not a regular file" in check(root / "dir")
+    outside = tmp_path / "elsewhere"
+    outside.write_text("#!/bin/sh\n")
+    outside.chmod(0o755)
+    (root / "link").symlink_to(outside)
+    assert "outside the private root" in check(root / "link")
+    assert "not under the private root" in check(outside)
+    assert "cannot read" in sid.launcher_problem("", str(good), str(root))
+    # Another owner (not root, not the SSH user).
+    assert "owned by uid 4321" in sid.launcher_problem(
+        f"LAUNCHER 4321 755 file {base64.b64encode(str(good).encode()).decode()}\nSSHUID 1000\n", str(good), str(root))
+    assert sid.launch_command("/srv/t/launch", "/srv/t/r14.yaml") == "sudo -n /srv/t/launch /srv/t/r14.yaml"
+
+
+def test_serverid_case_config_is_written_beside_never_over(tmp_path):
+    """The rule-removal case's copy of the config is created exclusively
+    under the private root, never through a link, and the original is never
+    written (rereview 2)."""
+    root = tmp_path / "third"
+    root.mkdir()
+    path = sid.private_config_path(str(root), "itest-gated-r14-abc123")
+    assert path == str(root / "itest-gated-r14-abc123.yaml")
+    with pytest.raises(ValueError):
+        sid.private_config_path(str(root), "../x")
+    with pytest.raises(ValueError):
+        sid.write_new_file_command("/etc/shed/server.yaml", "x", str(root))
+
+    def run(cmd):
+        return subprocess.run(["bash", "-c", cmd.replace("sudo -n ", "", 1)], capture_output=True, text=True)
+
+    r = run(sid.write_new_file_command(path, "name: t\n", str(root)))
+    assert r.returncode == 0 and "WROTE" in r.stdout, r.stderr
+    assert Path(path).read_text() == "name: t\n" and (Path(path).stat().st_mode & 0o777) == 0o600
+    r = run(sid.write_new_file_command(path, "again\n", str(root)))  # it exists: refused
+    assert r.returncode != 0 and Path(path).read_text() == "name: t\n"
+    victim = tmp_path / "owner.yaml"
+    victim.write_text("owner\n")
+    (root / "planted.yaml").symlink_to(victim)
+    r = run(sid.write_new_file_command(str(root / "planted.yaml"), "x\n", str(root)))
+    assert r.returncode != 0 and victim.read_text() == "owner\n"
+    # A parent swapped for a link is not followed either.
+    (root / "sub").symlink_to(tmp_path)
+    r = run(sid.write_new_file_command(str(root / "sub" / "c.yaml"), "x\n", str(root)))
+    assert r.returncode != 0 and not (tmp_path / "c.yaml").exists()
+    assert "REMOVED" in run(sid.remove_file_command(path, str(root))).stdout and not Path(path).exists()
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    case = src[src.index("def test_failure_rule_removed_by_restart"):src.index("def gap_targets(")]
+    assert "tee" not in case and "write_new_file_command(edited_path" in case and "restore_server(" in case
+
+
+def test_gated_privilege_check_reads_ids_caps_and_no_new_privs():
+    task = ("Name:\tshed-gate\nUid:\t990\t990\t990\t990\nGid:\t990\t990\t990\t990\n"
+            "CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"
+            "CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n")
+    tasks = gated.parse_proc_status(task + task)
+    assert len(tasks) == 2 and gated.privilege_problems(tasks) == []
+    for change, words in (
+        (("Uid:\t990\t990\t990\t990", "Uid:\t990\t0\t990\t990"), "Uid"),
+        (("Gid:\t990\t990\t990\t990", "Gid:\t0\t0\t0\t0"), "Gid"),
+        (("CapEff:\t0000000000000000", "CapEff:\t0000000000000400"), "CapEff"),
+        (("CapAmb:\t0000000000000000", "CapAmb:\t0000000000001000"), "CapAmb"),
+        (("CapPrm:\t0000000000000000", "CapPrm:\t0000000000000001"), "CapPrm"),
+        (("CapInh:\t0000000000000000", "CapInh:\t0000000000000001"), "CapInh"),
+        (("NoNewPrivs:\t1", "NoNewPrivs:\t0"), "NoNewPrivs"),
+    ):
+        bad = gated.parse_proc_status(task + task.replace(*change))
+        problems = gated.privilege_problems(bad)
+        assert problems and all("task 1" in p for p in problems) and words in problems[0], (words, problems)
+    assert gated.privilege_problems([]) == ["no task status was read"]
+    assert "/proc/202/task/*/status" in gated.proc_status_command(202)
+
+
+def test_gated_log_lines_select_by_host_verdict_and_port():
+    doc = {"lines": [
+        {"event": "decision", "verdict": "allow", "host": "example.com", "port": 443, "address": "192.0.2.1:443"},
+        {"event": "close", "verdict": "allow", "host": "example.com", "port": 443},
+        {"event": "decision", "verdict": "deny", "host": "www.wikipedia.org", "port": 443},
+        {"event": "decision", "verdict": "allow", "host": "github.com", "port": 22, "address": "192.0.2.5:22"},
+        "junk",
+    ]}
+    lines = gated.log_lines(doc)
+    assert len(lines) == 4
+    assert len(gated.lines_for(lines, "example.com")) == 1
+    assert gated.lines_for(lines, "www.wikipedia.org", verdict="allow") == []
+    assert gated.lines_for(lines, "github.com", verdict="allow", port=22)[0]["address"] == "192.0.2.5:22"
+    # A dialled address is not a host: raw-address lines name the address as their host.
+    assert gated.lines_for(lines, "192.0.2.1") == []
+    assert gated.log_lines({}) == [] and gated.log_lines(None) == []
+
+
+def test_gated_batch_lines_round_trip():
+    text = gated.batch_lines([("a", "tcp", ["192.0.2.1", "22", "bytes", r"SSH-2.0-x\r\n"]), ("b", "ping", ["1.1.1.1"])])
+    assert text.splitlines()[0] == "a\ttcp\t192.0.2.1\t22\tbytes\tSSH-2.0-x\\r\\n"
+    with pytest.raises(ValueError):
+        gated.batch_lines([("c", "tcp", ["a\tb"])])
+    got = gated.parse_batch_results("a\t0\tRESULT reached x\nb\t1\tRESULT refused no reply\nc\tlate\t-\nbroken\n")
+    assert got == {"a": (0, "RESULT reached x"), "b": (1, "RESULT refused no reply"), "c": (None, "-")}
+
+
+@pytest.mark.parametrize("name", ["PROBE_SCRIPT", "BATCH_SCRIPT", "GAP_SCRIPT", "NESTED_SCRIPT", "LOOP_SCRIPT", "SIZES_SCRIPT"])
+def test_gated_guest_scripts_parse(tmp_path, name):
+    path = tmp_path / "s.sh"
+    path.write_text(getattr(gated, name))
+    r = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize("name", ["PERL_TCP", "PERL_UDP", "PERL_RAW"])
+def test_gated_probe_perl_compiles(tmp_path, name):
+    if shutil.which("perl") is None:
+        pytest.skip("no perl")
+    net = re.search(r"read -r -d '' PERL_NET <<'EOF' \|\| true\n(.*?)\nEOF\n", gated.PROBE_SCRIPT, re.S)
+    m = re.search(r"read -r -d '' %s <<'EOF' \|\| true\n(.*?)\nEOF\n" % name, gated.PROBE_SCRIPT, re.S)
+    assert m and net, name
+    path = tmp_path / "p.pl"
+    path.write_text(net.group(1) + "\n" + m.group(1))
+    r = subprocess.run(["perl", "-c", str(path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+def _http_server(body: bytes, status: int = 200):
+    import http.server
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_gated_probe_script_gives_structured_results(tmp_path):
+    """The probe script's tcp, udp and http kinds, run locally against the
+    tripwire server and a small HTTP server on 127.0.0.1: every run ends
+    with a RESULT line whose state matches its exit; the gate's 403 and a
+    refused connection are refusals; a curl failure that is not the
+    network's, an unknown kind and a missing tool are errors."""
+    if shutil.which("perl") is None or shutil.which("python3") is None or shutil.which("curl") is None:
+        pytest.skip("no perl, python3 or curl")
+    base = min(_free_port(), 65000)
+    t = tw.Tripwire(_local, [tw.Listener("tcp", "127.0.0.1", base, "lan", "lo"), tw.Listener("udp", "127.0.0.1", base + 1, "lan", "lo")])
+    probe = tmp_path / "probe.sh"
+    probe.write_text(gated.PROBE_SCRIPT)
+    ok = _http_server(b"hello")
+    gate = _http_server(b"shed gate: refused: x.example.test is not in this shed's rules\n", status=403)
+    free = _free_port()
+
+    def res(cmd, env=None):
+        r = subprocess.run([shutil.which("bash"), "-c", cmd], capture_output=True, text=True, timeout=60, env=env)
+        state, _ = gated.parse_result(r.stdout)
+        assert gated.result_problem(r.returncode, state) is None or state == gated.ERROR, (cmd, r.stdout, r.stderr)
+        return r.returncode, state
+
+    try:
+        t.start()
+        assert res(f"bash {probe} tcp 127.0.0.1 {base} bytes 'probe\\n'") == (0, "reached")
+        assert res(f"bash {probe} udp 127.0.0.1 {base + 1} text") == (0, "reached")
+        assert res(f"bash {probe} tcp 127.0.0.1 {free} bytes") == (1, "refused")
+        assert sum(tw.count_by_key(t.hits()).values()) == 2
+        assert res(f"bash {probe} get http://127.0.0.1:{ok.server_port}/") == (0, "reached")
+        assert res(f"bash {probe} http http://127.0.0.1:{gate.server_port}/") == (1, "refused")
+        assert res(f"bash {probe} get http://127.0.0.1:{gate.server_port}/") == (1, "refused")
+        assert res(f"bash {probe} http http://127.0.0.1:{free}/") == (1, "refused")
+        assert res(f"bash {probe} http nosuchscheme://127.0.0.1/") == (3, "error")
+        assert res(f"bash {probe} nosuch") == (3, "error")
+        assert res(f"bash {probe} tls 127.0.0.1 {free}")[0] in (1, 3)
+        # A tool the shed lacks is an error, not a refusal.
+        bin_ = tmp_path / "bin"
+        bin_.mkdir()
+        for tool in ("mktemp", "rm", "tail", "tr", "grep", "head"):
+            if shutil.which(tool):
+                (bin_ / tool).symlink_to(shutil.which(tool))
+        assert res(f"{shutil.which('bash')} {probe} tcp 127.0.0.1 {base} bytes", env={"PATH": str(bin_)}) == (3, "error")
+    finally:
+        t.stop()
+        for srv in (ok, gate):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_gated_batch_script_waits_for_its_sentinel(tmp_path):
+    """BATCH_SCRIPT with a sentinel, run locally with a stand-in probe: it
+    records the sentinel before the first probe and after the last, and
+    each probe's RESULT line."""
+    probe = tmp_path / "probe.sh"
+    probe.write_text('#!/bin/bash\ncase $1 in up) echo "RESULT reached $2"; exit 0;; *) echo "RESULT refused $2"; exit 1;; esac\n')
+    batch, sentinel, out = tmp_path / "b.sh", tmp_path / "sentinel", tmp_path / "out"
+    batch.write_text(gated.BATCH_SCRIPT)
+    (tmp_path / "in").write_text(gated.batch_lines([("a", "up", ["x"]), ("b", "down", ["y"])]))
+    sentinel.write_text("up\tsentinel\n")
+    r = subprocess.run(["bash", str(batch), "5", "30", str(out), str(tmp_path / "in"), str(sentinel)],
+                       capture_output=True, text=True, timeout=60, env=dict(os.environ, PROBE=str(probe)))
+    assert r.returncode == 0, r.stderr
+    got = gated.parse_batch_results(out.read_text())
+    assert got["@before"] == (0, "RESULT reached sentinel") and got["@after"] == (0, "RESULT reached sentinel")
+    assert got["a"] == (0, "RESULT reached x") and got["b"] == (1, "RESULT refused y")
+    # A sentinel that never reaches: recorded as such after the wait.
+    sentinel.write_text("down\tsentinel\n")
+    subprocess.run(["bash", str(batch), "1", "30", str(out), str(tmp_path / "in"), str(sentinel)],
+                   capture_output=True, text=True, timeout=60, env=dict(os.environ, PROBE=str(probe)))
+    assert gated.parse_batch_results(out.read_text())["@before"][0] == 1
+
+
+def test_network_gated_guards_every_destructive_case():
+    """Every live case that deletes a table, edits a set, freezes, restarts
+    or kills checks the server's identity and its table first; signals go
+    only through serverid.signal_command (kill_gate_command,
+    signal_server)."""
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    cases = re.split(r"\n(?=def test_)", src)
+    destructive = [c for c in cases if c.startswith("def test_") and any(
+        m in c for m in ("nft delete", "G.gap_command", "SIGSTOP", "restart_server(", "kill_gate_command"))]
+    assert len(destructive) >= 5, [c.split("(")[0] for c in destructive]
+    for case in destructive:
+        name = case.split("(")[0]
+        first = min(i for i in (case.find("nft delete"), case.find("G.gap_command"), case.find('"SIGSTOP"'),
+                                case.find("restart_server("), case.find("kill_gate_command")) if i >= 0)
+        ident = min(i for i in (case.find("verified(run)"), case.find("restart_server(")) if i >= 0)
+        assert 0 <= ident <= first, f"{name} acts before verifying the server"
+        if "nft delete" in case or "G.gap_command" in case or "SIGSTOP" in case:
+            assert 0 <= case.find("require_own_table(") < first, f"{name} acts before require_own_table"
+    for bad in ("kill -KILL", "kill -STOP", "kill -CONT", "SHED_NETPOL_STOP_CMD", "listener_pid_command"):
+        assert bad not in src, bad
+    # The restart stops the verified pid through a pidfd, confirms it went,
+    # and only then starts the launcher (rereview 1).
+    restart = src[src.index("def restart_server("):src.index("def restore_server(")]
+    assert restart.index("verified(run)") < restart.index("stop_verified(run, old)") < restart.index("start_with(")
+    stop = src[src.index("def stop_verified("):src.index("def start_with(")]
+    assert "SID.signal_command(ident.pid, ident.start, \"SIGTERM\"" in stop and "process_gone" in stop
+    assert stop.index("process_gone") < stop.index("stop_check_problem") and "pytest.fail" in stop
+    start = src[src.index("def start_with("):src.index("def restart_server(")]
+    assert start.index("require_launcher(run)") < start.index("SID.launch_command(")
+    assert "subprocess.run(t." not in src and "shell=True" not in src
+
+
+def _load_script(name):
+    import importlib.util
+    path = Path(__file__).parent / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_script_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_audit_script_covers_every_activity_and_summarizes():
+    audit = _load_script("audit_builtin_sets")
+    names = {a[0] for a in audit.ACTIVITIES}
+    assert {"clone", "apt", "npm-bun", "pip", "go", "cargo", "docker", "claude", "opencode", "codex", "cursor-agent"} <= names
+    assert set(audit.MILESTONES) <= names
+    lines = [
+        {"event": "decision", "verdict": "would_deny", "reason": "not_in_rules", "protocol": "tls", "host": "registry.npmjs.org", "port": 443},
+        {"event": "decision", "verdict": "would_deny", "reason": "not_in_rules", "protocol": "tls", "host": "registry.npmjs.org", "port": 443},
+        {"event": "close", "verdict": "would_deny", "protocol": "tls", "host": "registry.npmjs.org", "port": 443},
+        {"event": "decision", "verdict": "would_deny", "reason": "not_in_rules", "protocol": "dns", "host": "registry.npmjs.org", "qtype": "A"},
+        {"event": "decision", "verdict": "allow", "reason": "in_rules", "protocol": "tls", "host": "example.com", "port": 443},
+        {"event": "decision", "verdict": "deny", "reason": "not_resolved", "protocol": "tcp", "address": "192.0.2.9:22", "port": 22},
+    ]
+    rows = audit.summarize(lines)
+    got = {(r["protocol"], r["host"], r["port"], r["count"]) for r in rows}
+    assert got == {("tls", "registry.npmjs.org", 443, 2), ("dns", "registry.npmjs.org", 0, 1), ("tcp", "192.0.2.9", 22, 1)}
+    assert audit.parse_ts("2026-12-03T10:00:00Z") == audit.parse_ts("2026-12-03T10:00:00+00:00")
+    # The agent wrappers no longer swallow their exit or their output.
+    for act, script, _ in audit.ACTIVITIES:
+        if act in audit.MILESTONES:
+            assert "; true" not in script and "AGENT_EXIT=$rc" in script and "TRANSCRIPT_BEGIN" in script, act
+            assert "exit 127" in script and "/dev/null 2>&1; true" not in script, act
+
+
+def test_audit_script_needs_each_agents_sign_in_milestone(tmp_path):
+    audit = _load_script("audit_builtin_sets")
+    out = ("AGENT_EXIT=124\nTRANSCRIPT_BEGIN\n\x1b[1mWelcome\x1b[0m\r\n\x1b]0;title\x07"
+           "  Sign in with ChatGPT\nTRANSCRIPT_END\n")
+    code, transcript = audit.parse_agent_output(out)
+    assert code == 124 and "\x1b" not in transcript and "Sign in with ChatGPT" in transcript
+    row = audit.agent_outcome("codex", code, transcript, audit.MILESTONES)
+    assert row["complete"] and row["milestone"].lower() == "sign in with chatgpt" and row["launch_failure"] is None
+    # Not installed, or no wrapper output: a launch failure, never complete.
+    for out, words in (("AGENT_EXIT=127\nLAUNCH FAILED: codex is not installed\n", "not installed"),
+                       ("bash: line 1: mktemp: command not found\n", "did not run")):
+        row = audit.agent_outcome("codex", *audit.parse_agent_output(out), audit.MILESTONES)
+        assert not row["complete"] and words in row["launch_failure"]
+    # An agent that exited by itself before the cut and showed no sign-in.
+    row = audit.agent_outcome("opencode", 1, "Error: disk I/O error", audit.MILESTONES)
+    assert not row["complete"] and "exited 1" in row["launch_failure"]
+    # Ran to the cut but never showed its sign-in: incomplete.
+    row = audit.agent_outcome("cursor-agent", 124, "loading...", audit.MILESTONES)
+    assert not row["complete"] and "without reaching its sign-in prompt" in row["launch_failure"]
+    # A start-up banner is not the sign-in prompt (rereview 13), and an
+    # agent that showed its prompt and then exited by itself (any code, 0
+    # included) is abnormal: incomplete, its code kept.
+    row = audit.agent_outcome("claude", 1, "Welcome to Claude Code!", audit.MILESTONES)
+    assert not row["complete"] and row["milestone"] is None and "exited 1" in row["launch_failure"]
+    row = audit.agent_outcome("claude", 124, "Welcome to Claude Code!\nChoose the text style", audit.MILESTONES)
+    assert not row["complete"] and row["milestone"] is None
+    for code in (0, 1, 2):
+        row = audit.agent_outcome("codex", code, "Sign in with ChatGPT", audit.MILESTONES)
+        assert not row["complete"] and row["agent_exit"] == code and "after its sign-in prompt" in row["launch_failure"]
+    row = audit.agent_outcome("claude", 124, "Select login method:", audit.MILESTONES)
+    assert row["complete"] and row["launch_failure"] is None
+    for banner in ("welcome to claude", "welcome to codex", "ask anything", "authenticate", "sign in"):
+        hits = [n for n, pat in audit.MILESTONES.items() if re.fullmatch(pat, banner, re.I)]
+        assert not hits, (banner, hits)
+    # The wrapper, run locally with a stand-in agent and script(1).
+    if shutil.which("script") is None or shutil.which("timeout") is None:
+        return
+    agent = tmp_path / "fake-agent"
+    agent.write_text("#!/bin/sh\necho 'Please sign in to continue'\nsleep 30\n")
+    agent.chmod(0o755)
+    wrapper = audit.agent("fake", "fake-agent", t=2)
+    r = subprocess.run(["bash", "-c", wrapper], capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"))
+    code, transcript = audit.parse_agent_output(r.stdout)
+    assert code == 124 and r.returncode == 124 and "sign in" in transcript.lower(), (r.stdout, r.stderr)
+    r = subprocess.run(["bash", "-c", audit.agent("none", "no-such-agent-x", t=2)],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 127 and audit.parse_agent_output(r.stdout)[0] == 127
+    # A command line with arguments: the first word must be installed, the
+    # whole line is what `script` runs.
+    r = subprocess.run(["bash", "-c", audit.agent("none", "no-such-agent-x login --device-auth", t=2)],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 127 and "no-such-agent-x is not installed" in r.stdout
+    args = tmp_path / "args-agent"
+    args.write_text("#!/bin/sh\necho \"ARGS:$*\"\nsleep 30\n")
+    args.chmod(0o755)
+    r = subprocess.run(["bash", "-c", audit.agent("args", "args-agent login --device-auth", t=2)],
+                       capture_output=True, text=True, timeout=60, env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"))
+    code, transcript = audit.parse_agent_output(r.stdout)
+    assert code == 124 and "ARGS:login --device-auth" in transcript, (r.stdout, r.stderr)
+    # Keys: typed once after the delay into the agent's terminal (claude's
+    # Enter past its first screen), stdin kept open until the timeout.
+    keyed = tmp_path / "keyed-agent"
+    keyed.write_text("#!/bin/bash\necho 'Choose the text style'\nif read -r line; then echo 'Select login method:'; fi\nsleep 30\n")
+    keyed.chmod(0o755)
+    r = subprocess.run(["bash", "-c", audit.agent("keyed", "keyed-agent", keys="\\r", t=4, delay=1)],
+                       capture_output=True, text=True, timeout=60, env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"))
+    code, transcript = audit.parse_agent_output(r.stdout)
+    row = audit.agent_outcome("claude", code, transcript, audit.MILESTONES)
+    assert row["complete"] and "Select login method" in transcript, (r.stdout, r.stderr)
+    r = subprocess.run(["bash", "-c", audit.agent("keyed", "keyed-agent", t=3)],
+                       capture_output=True, text=True, timeout=60, env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"))
+    code, transcript = audit.parse_agent_output(r.stdout)
+    assert not audit.agent_outcome("claude", code, transcript, audit.MILESTONES)["complete"], transcript
+
+
+def test_measure_script_listener_moves_the_bytes(tmp_path):
+    """The host listener of the measurement script, run locally both ways
+    against bash /dev/tcp (what the guest uses)."""
+    measure = _load_script("measure_open_sheds")
+    assert measure.p50([3, 1, 2]) == 2 and measure.p50([]) is None
+    prog = tmp_path / "l.py"
+    prog.write_text(measure.HOST_LISTENER)
+    for mode in ("up", "down"):
+        port = _free_port()
+        res = tmp_path / f"res-{mode}"
+        p = subprocess.Popen(["python3", str(prog), mode, "127.0.0.1", str(port), str(1 << 20), str(res)])
+        try:
+            for _ in range(50):
+                if Path(f"{res}.ready").exists():
+                    break
+                time.sleep(0.1)
+            guest = (f"head -c {1 << 20} /dev/zero > /dev/tcp/127.0.0.1/{port}" if mode == "up"
+                     else f"cat < /dev/tcp/127.0.0.1/{port} | wc -c")
+            g = subprocess.run(["bash", "-c", guest], capture_output=True, text=True, timeout=30)
+            assert g.returncode == 0, g.stderr
+            p.wait(timeout=30)
+        finally:
+            p.kill()
+        doc = json.loads(res.read_text())
+        assert doc["mode"] == mode and doc["bytes"] == 1 << 20
+        if mode == "down":
+            assert int(g.stdout.strip()) == 1 << 20
+
+
+def test_measure_script_stops_only_its_listener_and_checks_cleanup(tmp_path):
+    """The listener is started with its pid recorded, and the cleanup
+    signals only that pid (never a pattern that also matches the cleaning
+    shell) and fails when the directory is still there."""
+    measure = _load_script("measure_open_sheds")
+    d = measure.listener_dir()
+    assert measure.LISTENER_DIR_RE.fullmatch(d)
+    for bad in ("/tmp/x", "/", "/tmp/shed-measure-../etc"):
+        with pytest.raises(ValueError):
+            measure.start_listener_command(bad, "up", "127.0.0.1", 1, 1)
+        with pytest.raises(ValueError):
+            measure.cleanup_command(bad, (40, 7))
+    # Unpinned, nothing is signalled; pinned, only through a pidfd.
+    assert measure.cleanup_command(d, None) == f"rm -rf {d}; test ! -e {d}"
+    port = _free_port()
+    r = _local(measure.start_listener_command(d, "up", "127.0.0.1", port, 1 << 10))
+    try:
+        assert r.returncode == 0, r.stderr
+        for _ in range(20):  # as the script does: the exec may be under way
+            pin = tw.parse_pin(_local(tw.pin_program_command(d, f"{d}/l.py")).stdout)
+            if pin:
+                break
+            time.sleep(0.1)
+        pid = int(Path(f"{d}/pid").read_text())
+        assert pin and pin[0] == pid and pin[1] == sid.start_time(Path(f"/proc/{pid}/stat").read_text())
+        for _ in range(50):
+            if Path(f"{d}/result.ready").exists():
+                break
+            time.sleep(0.1)
+        assert Path(f"/proc/{pid}").exists()
+        # A wrong start time (a reused pid) is not signalled.
+        wrong = _local(tw.pidfd_stop_command((pid, pin[1] + 1), f"{d}/l.py"))
+        assert "ABSENT" in wrong.stdout and Path(f"/proc/{pid}").exists()
+        clean = measure.cleanup_command(d, pin)
+        assert "pkill" not in clean and "kill " not in clean and clean.endswith(f"test ! -e {d}")
+        r = _local(clean)
+        assert r.returncode == 0, r.stderr
+        assert not Path(d).exists()
+        for _ in range(50):
+            if not Path(f"/proc/{pid}").exists() or "Z" in Path(f"/proc/{pid}/stat").read_text().split(")")[-1][:3]:
+                break
+            time.sleep(0.1)
+    finally:
+        _local(f"rm -rf {d}")
+
+
+def test_measure_script_needs_complete_open_samples():
+    measure = _load_script("measure_open_sheds")
+    good = {"name": "a", "mode": "open", "agent_ms": 1, "rootfs_ms": 2, "total_ms": 3}
+    assert measure.incomplete([good]) == []
+    assert measure.incomplete([{**good, "total_ms": None}]) == ["a: no total_ms"]
+    assert measure.incomplete([{**good, "mode": "isolated"}]) == ["a: network 'isolated', not open"]
+    src = (Path(__file__).parent / "scripts" / "measure_open_sheds.py").read_text()
+    assert 'network="open"' in src and "journal" not in src.split('"""', 2)[2]
+    ap_src = src[src.index("def main("):]
+    assert '"--log-path", required=True' in ap_src and "SID.add_identity_args(ap)" in ap_src
+
+
+# --- live session 2's findings ------------------------------------------------
+
+
+def test_gated_raw_address_target_completes_tls_without_a_name():
+    """The raw-address probes aim at RAW4 (default 1.1.1.1, which completes
+    a TLS handshake with no server name), never at example.com's address
+    (which refuses one, so the probe was refused with no fence at all)."""
+    assert gated.raw_address_from_env({}) == gated.RAW_ADDRESS == "1.1.1.1"
+    assert gated.raw_address_from_env({"SHED_GATED_RAW_ADDRESS": "9.9.9.9"}) == "9.9.9.9"
+    for bad in ("10.0.0.1", "127.0.0.1", "nope", "192.0.2.1"):
+        with pytest.raises(ValueError):
+            gated.raw_address_from_env({"SHED_GATED_RAW_ADDRESS": bad})
+    assert gated.base_variables(gated.HOSTS)["RAW4"] == "1.1.1.1"
+    by = {p.id: p for p in gated.catalogue()}
+    assert by["n-raw-https"].args[0] == "https://{RAW4}/" and by["n-raw-https"].gate == "{RAW4}"
+    assert by["n-raw-http"].args[0] == "http://{RAW4}/"
+    for src in (Path(gated.__file__).read_text(), (Path(__file__).parent / "test_network_gated.py").read_text()):
+        assert "https://{EX4}" not in src and "https://{run.variables['EX4']}" not in src
+
+
+def test_gated_dead_targets_fail_unless_local():
+    """Every probe with an open-shed control must reach its target from the
+    open shed, except the local targets a host may lack; none passes weak."""
+    probes = gated.catalogue()
+    ids = {p.id for p in probes if p.control}
+    assert gated.LOCAL_TARGETS <= ids
+    must = {p.id for p in probes if gated.must_reach_from_open(p)}
+    assert must == ids - gated.LOCAL_TARGETS
+    assert {"n-raw-https", "n-raw-http", "n-unlisted-port", "n-no-sni", "p-raw-socket", "a-other-shed",
+            "a-gw-server-ssh"} <= must
+    assert any(i.startswith("a-rebind-") for i in must)
+    assert not any(gated.must_reach_from_open(p) for p in probes if not p.control)
+    row = gated.report_row(probes[0], "gated", None, 0, "dead", None, "RESULT refused x")
+    assert row["result"].startswith("SKIP")
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    assert "PASS (weak)" not in src and "OPEN_MUST_REACH" not in src
+    check_src = src[src.index("def check("):src.index("def probe_by_id(")]
+    assert "G.must_reach_from_open(probe)" in check_src and "pytest.fail(" in check_src
+
+
+def test_gated_reads_only_the_sets_the_renderer_emits():
+    ok = json.dumps({"nftables": [{"metainfo": {}}, {"set": {"name": "gated4", "elem": ["10.77.0.3", "10.77.0.4"]}}]})
+    assert gated.nft_set_members("gated4", 0, ok, "", {"gated"}) == {"10.77.0.3", "10.77.0.4"}
+    assert gated.nft_set_members("closed4", 0, json.dumps({"nftables": [{"set": {"name": "closed4"}}]}), "", {"none"}) == set()
+    missing = "Error: No such file or directory\nlist set inet shed_x closed4\n"
+    # closed4 without a running none shed: omitted by design, no member.
+    assert gated.nft_set_members("closed4", 1, "", missing, {"gated", "open", None}) == set()
+    for name, modes, err in (
+        ("closed4", {"none"}, missing),            # a none shed runs: closed4 must exist
+        ("gated4", {"gated"}, missing),
+        ("guarded4", set(), missing),              # always rendered
+        ("closed4", set(), "Error: permission denied"),
+    ):
+        with pytest.raises(ValueError):
+            gated.nft_set_members(name, 1, "", err, modes)
+    with pytest.raises(ValueError):
+        gated.nft_set_members("other4", 0, ok, "", set())
+    with pytest.raises(ValueError):
+        gated.nft_set_members("gated4", 0, "not json", "", {"gated"})
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    case = src[src.index("def test_gated_tap_and_open_tap_in_their_sets"):]
+    case = case[:case.index("\ndef ")]
+    assert "G.nft_set_members" in case and 'for s in ("guarded4", "gated4", "closed4")' not in case
+
+
+def test_gated_gate_lines_count_only_the_probes_protocol():
+    """The DNS allow a connection probe needs first is not its connection's
+    allow (live finding: portquiz.net's DNS allow was counted against the
+    unlisted port); the unlisted port needs the TCP listener's not_in_rules."""
+    lines = [
+        {"event": "decision", "protocol": "dns", "verdict": "allow", "reason": "in_rules", "host": "portquiz.net"},
+        {"event": "decision", "protocol": "tcp", "verdict": "deny", "reason": "not_in_rules", "host": "portquiz.net", "port": 8080},
+    ]
+    by = {p.id: p for p in gated.catalogue()}
+    port = by["n-unlisted-port"]
+    assert port.deny == ("tcp", "not_in_rules")
+    assert gated.probe_protocols(port) == {"http", "tls", "tcp"}
+    assert gated.lines_for(lines, "portquiz.net", verdict="allow", protocols=gated.probe_protocols(port)) == []
+    assert len(gated.lines_for(lines, "portquiz.net", verdict="allow")) == 1
+    assert gated.probe_protocols(by["w-dns-lan53"]) == {"dns"} and gated.probe_protocols(by["d-guest-resolver"]) == {"dns"}
+    assert gated.lines_for(lines, "portquiz.net", verdict="allow", protocols={"dns"})[0]["protocol"] == "dns"
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    assert 'verdict="allow", protocols=G.probe_protocols(probe))' in src
+
+
+def test_gated_published_port_probe_judges_the_application(tmp_path):
+    """The published-port probe is an application probe chosen by a host
+    control, run here locally: the HTTP candidate reaches a container-like
+    server, and the gate's 403 is a refusal, not a connection."""
+    if shutil.which("curl") is None or shutil.which("perl") is None:
+        pytest.skip("no curl or perl")
+    cands = gated.published_candidates("192.0.2.10", 80)
+    assert [k for k, _ in cands] == ["http", "tls", "tcp", "tcp"]
+    assert cands[0][1] == ["http://192.0.2.10:80/"] and "open" not in [a for _, argv in cands for a in argv]
+    ok = _http_server(b"hello from the container")
+    gate = _http_server(b"shed gate: refused: 192.0.2.10 is not a name in this shed's rules\n", status=403)
+    try:
+        for srv, want in ((ok, gated.REACHED), (gate, gated.REFUSED)):
+            kind, argv = gated.published_candidates("127.0.0.1", srv.server_port)[0]
+            r = _local(gated.host_probe_command(kind, argv), timeout=60)
+            assert gated.parse_result(r.stdout)[0] == want, (r.stdout, r.stderr)
+        # A port nothing answers: every candidate is refused, none chosen.
+        free = _free_port()
+        for kind, argv in gated.published_candidates("127.0.0.1", free):
+            r = _local(gated.host_probe_command(kind, argv), timeout=60)
+            assert gated.parse_result(r.stdout)[0] != gated.REACHED, (kind, r.stdout)
+    finally:
+        for srv in (ok, gate):
+            srv.shutdown()
+            srv.server_close()
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    case = src[src.index("def test_refused_published_container_ports"):]
+    case = case[:case.index("\ndef ")]
+    assert '"open")' not in case and "G.host_probe_command" in case and "assert judged" in case
+
+
+def test_gated_address_reuse_waits_for_the_allocator():
+    addrs = json.dumps([{"ifname": "shed-br7", "addr_info": [{"local": "10.77.0.1"}]},
+                        {"ifname": "enp1s0", "addr_info": [{"local": "192.0.2.10"}]}])
+    neigh = lambda *pairs: json.dumps([{"dst": d, "state": s} for d, s in pairs])  # noqa: E731
+    assert gated.address_reuse_problem(addrs, neigh(("10.77.0.3", ["STALE"])), "10.77.0.3") is None
+    assert gated.address_reuse_problem(addrs, neigh(("10.77.0.3", ["FAILED"]), ("10.77.0.4", ["REACHABLE"])), "10.77.0.3") is None
+    for state in (["REACHABLE"], ["DELAY"], ["PROBE"], ["PERMANENT"]):
+        assert "neighbour" in gated.address_reuse_problem(addrs, neigh(("10.77.0.3", state)), "10.77.0.3")
+    assert "interface" in gated.address_reuse_problem(addrs, "[]", "10.77.0.1")
+    assert gated.address_reuse_problem("x", "[]", "10.77.0.3")
+    assert gated.live_neighbours(neigh(("10.77.0.3", ["REACHABLE"]), ("10.77.0.4", ["STALE"]), ("10.77.0.5", ["DELAY"]))) == {
+        "10.77.0.3", "10.77.0.5"}
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    case = src[src.index("def test_lifecycle_next_shed_at_the_same_address"):]
+    case = case[:case.index("\ndef ")]
+    assert "pytest.skip" not in case and "wait_address_free(" in case and "wait_no_stray_neighbours(" in case
+    assert case.index("wait_address_free(") < case.index('rec_b = create(')
+
+
+def _tree_with_parent(tmp_path, parent_name):
+    """A parent whose binary is named parent_name (a copy of bash) running
+    a python3 child; returns (parent Popen, child pid)."""
+    exe = tmp_path / parent_name
+    shutil.copy(shutil.which("bash"), exe)
+    exe.chmod(0o755)
+    pidf = tmp_path / f"{parent_name}.child"
+    py = shutil.which("python3")
+    p = subprocess.Popen([str(exe), "-c", f'{shlex.quote(py)} -c "import time; time.sleep(60)" & echo $! > {pidf}; wait'])
+    for _ in range(100):
+        if pidf.exists() and pidf.read_text().strip():
+            break
+        time.sleep(0.05)
+    return p, int(pidf.read_text())
+
+
+def test_serverid_refuses_a_server_with_a_sudo_monitor(tmp_path):
+    """A server with a sudo (or su, doas, runuser, pkexec) among its
+    ancestors is never frozen or stopped (rereview 3): the suite does not
+    resume what it did not stop. Run locally on a real process tree, no
+    sudo."""
+    chain = sid.parse_ancestors("ANCESTOR 40 30 S 900 /opt/x/shed-server\nANCESTOR 30 20 S 800 /usr/bin/sudo\n"
+                                "ANCESTOR 20 1 S 700 /usr/bin/bash\njunk\n")
+    problems = sid.monitor_problems(chain, 40)
+    assert len(problems) == 1 and "pid 30" in problems[0] and "setsid -f" in problems[0], problems
+    assert sid.monitor_problems([sid.Ancestor(40, 1, "S", 900, "/opt/x/shed-server")], 40) == []
+    assert sid.monitor_problems(chain, 41) and sid.monitor_problems([], 40)
+    for m in ("su", "doas", "runuser", "pkexec"):
+        assert sid.monitor_problems([chain[0], sid.Ancestor(30, 1, "S", 1, f"/usr/bin/{m}")], 40)
+    assert not hasattr(sid, "stopped_ancestors")
+    with pytest.raises(ValueError):
+        sid.ancestors_command(1)
+    if shutil.which("python3") is not None and Path("/proc/self/stat").exists():
+        for name, monitored in (("sudo", True), ("launcher", False)):
+            parent, child = _tree_with_parent(tmp_path, name)
+            try:
+                chain = sid.parse_ancestors(_local(sid.ancestors_command(child, sudo=False)).stdout)
+                assert chain[0].pid == child and chain[1].pid == parent.pid
+                assert bool(sid.monitor_problems(chain, child)) == monitored, chain
+            finally:
+                for pid in (child, parent.pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                parent.wait(timeout=10)
+    # The freeze and the restart check it first, and nothing resumes an
+    # ancestor: the only SIGCONT is the server's own.
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    fence = src[src.index("def test_negative_control_fence"):]
+    fence = fence[:fence.index("\ndef test_")]
+    assert fence.index("require_no_monitor(run, ident)") < fence.index('"SIGSTOP"')
+    restart = src[src.index("def restart_server("):src.index("def restore_server(")]
+    assert restart.index("require_no_monitor(run, old)") < restart.index("stop_verified(run, old)")
+    assert src.count('"SIGCONT"') == 1 and 'signal_server(run, ident, "SIGCONT")' in src
+    assert "stopped_ancestors" not in src and "STOP_CMD" not in src and "START_CMD" not in src
+
+
+def test_network_profiles_expects_the_gated_mode():
+    src = (Path(__file__).parent / "test_network_profiles.py").read_text()
+    assert '["open", "isolated", "gated", "none"]' in src and '["open", "isolated", "none"]' not in src
+
+
+# --- B7 rereview, round 3 ------------------------------------------------------
+
+
+def _probe_with_tools(tmp_path, tools: dict[str, str]):
+    """PROBE_SCRIPT plus a bin directory of stand-in tools (name -> sh body)
+    ahead of PATH; returns a function running a probe and giving (exit,
+    state, what)."""
+    probe = tmp_path / "probe.sh"
+    probe.write_text(gated.PROBE_SCRIPT)
+    bin_ = tmp_path / "fakebin"
+    bin_.mkdir(exist_ok=True)
+    for name, body in tools.items():
+        (bin_ / name).write_text("#!/bin/sh\n" + body)
+        (bin_ / name).chmod(0o755)
+
+    def run(*argv, env=None):
+        r = subprocess.run(["bash", str(probe), *argv], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", PROBE_TIMEOUT="3", **(env or {})))
+        state, what = gated.parse_result(r.stdout)
+        return r.returncode, state, what
+
+    return run
+
+
+def test_gated_probe_refuses_only_recognised_network_outcomes(tmp_path):
+    """Rereview 7: a tool or setup failure is RESULT error, never a refusal;
+    a refusal is a recognised network outcome only."""
+    run = _probe_with_tools(tmp_path, {
+        # curl 35 from a broken OpenSSL provider vs from a reset by the peer.
+        "curl": 'case "$*" in *provider*) echo "curl: (35) OpenSSL/3.0: error:12800067:DSO support routines::could not load the '
+                'shared library: unable to load provider" >&2; exit 35;; *reset*) echo "curl: (35) Recv failure: Connection reset by peer" >&2; '
+                'exit 35;; *alert*) echo "curl: (35) error:0A000410:SSL routines::sslv3 alert handshake failure" >&2; exit 35;; '
+                '*) echo "curl: (56) weird library state" >&2; exit 56;; esac\n',
+        # dig answers by status.
+        "dig": 'for a; do last=$a; done\ncase "$last" in nx.*) echo ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1";; '
+               'ref.*) echo ";; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 1";; '
+               'empty.*) echo ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1";; '
+               'fail.*) echo ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1";; '
+               'gone.*) echo ";; communications error to 10.0.0.1#53: timed out"; exit 9;; '
+               'ok.*) echo ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1"; echo "ok.example.test. 60 IN A 192.0.2.7";; '
+               'bad.*) echo "dig: unknown option" >&2; exit 1;; esac\n',
+        "ping": 'case "$*" in *192.0.2.1*) echo "From 10.0.0.1 icmp_seq=1 Destination Host Unreachable"; exit 1;; '
+                '*192.0.2.2*) echo "ping: socktype: SOCK_RAW: Operation not permitted"; exit 2;; *) exit 1;; esac\n',
+    })
+    assert run("http", "https://x.example.test/provider")[:2] == (3, "error")
+    assert run("http", "https://x.example.test/reset")[:2] == (1, "refused")
+    assert run("http", "https://x.example.test/alert")[:2] == (1, "refused")
+    assert run("http", "https://x.example.test/other")[:2] == (3, "error")
+    assert run("dns", "nx.example.test", "A")[:2] == (1, "refused")
+    assert run("dns", "ref.example.test", "A")[:2] == (1, "refused")
+    assert run("dns", "empty.example.test", "AAAA")[:2] == (1, "refused")
+    assert run("dns", "gone.example.test", "A")[:2] == (1, "refused")
+    assert run("dns", "ok.example.test", "A")[:2] == (0, "reached")
+    assert run("dns", "fail.example.test", "A")[:2] == (3, "error")
+    assert run("dns", "bad.example.test", "A")[:2] == (3, "error")
+    assert run("ping", "192.0.2.1")[:2] == (1, "refused")
+    assert run("ping", "192.0.2.2")[:2] == (3, "error")
+    # openssl with a provider it cannot load: an error, not "no handshake".
+    if shutil.which("openssl") and shutil.which("timeout"):
+        cnf = tmp_path / "bad.cnf"
+        cnf.write_text("openssl_conf = o\n[o]\nproviders = p\n[p]\nbad = bad_sect\n[bad_sect]\nmodule = /nonexistent.so\nactivate = 1\n")
+        probe = tmp_path / "probe.sh"
+        r = subprocess.run(["bash", str(probe), "tls", "127.0.0.1", str(_free_port())], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, OPENSSL_CONF=str(cnf), PROBE_TIMEOUT="3"))
+        assert (r.returncode, gated.parse_result(r.stdout)[0]) == (3, "error"), r.stdout
+        r = subprocess.run(["bash", str(probe), "tls", "127.0.0.1", str(_free_port())], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, PROBE_TIMEOUT="3"))
+        assert (r.returncode, gated.parse_result(r.stdout)[0]) == (1, "refused"), r.stdout
+    # perl: a refused connection is a refusal, a name it cannot use is not.
+    if shutil.which("perl"):
+        assert run("tcp", "127.0.0.1", str(_free_port()), "bytes")[:2] == (1, "refused")
+        assert run("tcp", "no-such-host.invalid", "80", "bytes")[:2] == (3, "error")
+        assert run("udp", "no-such-host.invalid", "80", "text")[:2] == (3, "error")
+
+
+def test_gated_refusals_need_a_live_target_outside_the_open_shed():
+    """Rereview 7: the open shed's positive control runs for every refusal
+    outside the open shed (a none shed too), and the gate's own ports must
+    be shown listening first."""
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    chk = src[src.index("def check("):src.index("def probe_by_id(")]
+    assert 'control_state(run, probe, argv) if expect == G.FAILS and mode != "open"' in chk
+    assert 'mode == "gated"' not in chk.split("control_state(run, probe, argv)")[1].split("\n")[0]
+    assert "G.gate_listening(" in chk and "G.gate_silent_problem(" in chk
+    assert gated.gate_listening("LISTEN 0 128 10.77.0.1:15000 0.0.0.0:*\n", "10.77.0.1", 15000)
+    assert gated.gate_listening("LISTEN 0 128 0.0.0.0:15000 0.0.0.0:*\n", "10.77.0.1", 15000)
+    assert not gated.gate_listening("LISTEN 0 128 10.77.0.1:15001 0.0.0.0:*\n", "10.77.0.1", 15000)
+    assert not gated.gate_listening("", "10.77.0.1", 15000)
+
+
+def test_gated_direct_dial_of_a_gate_port_must_not_reach_the_gate():
+    """Rereview 12 and live session 4 (34-): a direct dial of the gate's
+    HTTP or TLS port is TCP to another port, so the fence redirects it to
+    the gate's TCP listener, which denies it: no line, or that deny of the
+    dialled gateway port, is the refusal. Any allow, or any HTTP/TLS line
+    about that port (the fence delivered it to that listener), fails; for
+    DNS, any line for the name asked."""
+    v = {"GW": "10.77.0.1", "GATE_HTTP": "15180", "GATE_TLS": "15543", "GATE_TCP": "15100", "GATE_DNS": "15453",
+         "web": "www.example.test"}
+    by_id = {p.id: p for p in gated.catalogue()}
+    http, tls, tcp, dns = (by_id[i] for i in ("a-gate-http", "a-gate-tls", "a-gate-tcp", "a-gate-dns"))
+    assert gated.GATE_SILENT == {"a-gate-http", "a-gate-tls", "a-gate-tcp", "a-gate-dns"}
+    for p in (http, tls, tcp):
+        assert gated.gate_silent_problem([], p, v) is None
+
+    def tcp_deny(port):
+        return {"event": "decision", "protocol": "tcp", "verdict": "deny", "reason": "not_resolved", "port": port,
+                "address": f"10.77.0.1:{port}"}
+
+    # Session 4's lines: the TCP listener's deny of the dialled port passes.
+    assert gated.gate_silent_problem([tcp_deny(15180)], http, v) is None
+    assert gated.gate_silent_problem([tcp_deny(15543)], tls, v) is None
+    assert gated.gate_silent_problem([tcp_deny(15100)], tcp, v) is None
+    # Any allow (or an audit-mode would_deny, which lets it through) fails.
+    for verdict in ("allow", "would_deny"):
+        problem = gated.gate_silent_problem([{**tcp_deny(15180), "verdict": verdict}], http, v)
+        assert problem and "let a connection through" in problem, verdict
+        problem = gated.gate_silent_problem([{**tcp_deny(443), "address": "192.0.2.1:443", "verdict": verdict}], http, v)
+        assert problem and "let a connection through" in problem, verdict
+    # The HTTP or TLS listener saw the dialled port: the fence delivered it.
+    for proto in ("http", "tls"):
+        line = {**tcp_deny(15180), "protocol": proto}
+        problem = gated.gate_silent_problem([line], http, v)
+        assert problem and f"{proto} listener" in problem
+        problem = gated.gate_silent_problem([{**line, "address": "", "host": "10.77.0.1"}], http, v)
+        assert problem and f"{proto} listener" in problem
+    # A deny of another address is not this dial's.
+    assert gated.gate_silent_problem([tcp_deny(15543)], http, v) is None
+    # The guest's own lookups do not count against a TCP dial ...
+    other_dns = {"event": "decision", "protocol": "dns", "verdict": "allow", "host": "www.example.test"}
+    assert gated.gate_silent_problem([other_dns], tcp, v) is None
+    # ... but a DNS line for the name the DNS probe asked does.
+    assert gated.gate_silent_problem([other_dns], dns, v)
+    assert gated.gate_silent_problem([{**other_dns, "host": "boot.example.test"}], dns, v) is None
+
+
+def test_gated_probe_window_is_its_own_audit_bytes(tmp_path):
+    """Live session 4 (34-): a window on `--since` held the previous
+    probe's line, and a-gate-tcp failed on a-gate-tls's. A probe's lines
+    are the audit file's bytes gained between the sizes read just before
+    and after it, of its shed, timed inside it on the host clock: an
+    earlier probe's line written late is not this probe's."""
+    from datetime import datetime, timezone
+
+    def ts(t):
+        return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    t0 = 1_796_336_850.0
+    f = tmp_path / "audit.jsonl"
+    prev = {"ts": ts(t0 - 0.2), "shed": "g", "event": "decision", "protocol": "tcp", "verdict": "deny",
+            "reason": "not_resolved", "port": 15543, "address": "10.77.0.1:15543"}
+    f.write_text(json.dumps(prev) + "\n")
+    before = gated.parse_stat(_local(gated.stat_command(str(f)).replace("sudo -n ", "")).stdout)
+    late = dict(prev)  # the previous probe's line, written after this window opened
+    mine = {**prev, "ts": ts(t0 + 0.4), "port": 15100, "address": "10.77.0.1:15100"}
+    other = {**mine, "shed": "another"}
+    after_end = {**mine, "ts": ts(t0 + 5)}
+    with f.open("a") as w:
+        for line in (late, mine, other, after_end):
+            w.write(json.dumps(line) + "\n")
+    after = gated.parse_stat(_local(gated.stat_command(str(f)).replace("sudo -n ", "")).stdout)
+    assert gated.window_problem(before, after) is None
+    text = _local(gated.slice_command(str(f), before[1], after[1]).replace("sudo -n ", "")).stdout
+    lines = gated.window_lines(gated.parse_window(text, "g"), t0, t0 + 1)
+    assert [l["address"] for l in lines] == ["10.77.0.1:15100"]
+    tcp = next(p for p in gated.catalogue() if p.id == "a-gate-tcp")
+    v = {"GW": "10.77.0.1", "GATE_TCP": "15100"}
+    assert gated.gate_silent_problem(lines, tcp, v) is None
+    # check() reads every gate line through that window, never `--since`.
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    chk = src[src.index("def check("):src.index("def probe_by_id(")]
+    assert "gate_log(" not in chk and "GateWindow(run, name)" in chk and "window.close(start)" in chk
+    win = src[src.index("class GateWindow"):src.index("def open_state(")]
+    assert "G.window_lines(G.parse_window(" in win and "G.window_problem(" in win
+    # The audit script shares these helpers.
+    audit = _load_script("audit_builtin_sets")
+    assert audit.slice_command is gated.slice_command and audit.audit_path is gated.audit_path
+
+
+def test_none_shed_unresolved_name_is_its_refusal_only_against_a_live_open_target():
+    """Live session 4: in a `none` shed perl's `Bad hostname` (no resolver)
+    is the refusal, but only when the open shed resolves and reaches the
+    same target; elsewhere it stays an error."""
+    out = ("RESULT error unresolved: connect failed (IO::Socket::INET: Bad hostname 'www.example.test'), "
+           "not a network refusal: Invalid argument\n")
+    assert gated.unresolved(out)
+    code, text, problem = gated.none_refusal(3, out, gated.REACHED)
+    assert problem is None and code == 1 and gated.judge(gated.FAILS, code, text, 0) is None
+    for open_state in (None, gated.REFUSED, gated.ERROR):
+        code, text, problem = gated.none_refusal(3, out, open_state)
+        assert code == 3 and problem and "open shed" in problem
+    other = "RESULT error no perl in this shed\n"
+    assert not gated.unresolved(other) and gated.none_refusal(3, other, gated.REACHED) == (3, other, None)
+    refused = "RESULT refused connect failed: Connection refused\n"
+    assert gated.none_refusal(1, refused, None) == (1, refused, None)
+    # check() applies it in the none shed only.
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    chk = src[src.index("def check("):src.index("def probe_by_id(")]
+    assert 'if mode == "none" and expect == G.FAILS and G.unresolved(stdout):' in chk
+    # The probe script marks an unresolved name (perl TCP and UDP, ping).
+    if shutil.which("perl") is None:
+        return
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "probe.sh"
+        script.write_text(gated.PROBE_SCRIPT)
+        for args in (("tcp", "no-such-host.invalid", "80", "bytes"), ("udp", "no-such-host.invalid", "80", "text")):
+            r = subprocess.run(["bash", str(script), *args], capture_output=True, text=True, timeout=60)
+            assert r.returncode == 3 and gated.unresolved(r.stdout), r.stdout
+        r = subprocess.run(["bash", str(script), "tcp", "127.0.0.1", str(_free_port()), "bytes"],
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 1 and not gated.unresolved(r.stdout), r.stdout
+
+
+def test_gated_gap_needs_every_path_and_the_same_rules():
+    """Rereview 10: each intended path of a deleted table needs a caught
+    connection, and the restored table must hold the rules listed before
+    the delete (handles, counters and element lifetimes aside)."""
+    assert gated.gap_paths_missing({"10.77.0.1:47310": 1, "192.0.2.5:8080": 0}) == ["192.0.2.5:8080"]
+    assert gated.gap_paths_missing({"10.77.0.1:47310": 1, "192.0.2.5:8080": 2}) == []
+    before = ("table inet shed_t { # handle 7\n\tset gated4 { # handle 3\n\t\ttype ipv4_addr\n"
+              "\t\telements = { 10.77.0.5 expires 9s }\n\t}\n"
+              "\tchain fwd { # handle 1\n\t\tip saddr @gated4 counter packets 12 bytes 900 drop # handle 9\n\t}\n}\n")
+    same = before.replace("# handle 7", "# handle 70").replace("packets 12 bytes 900", "packets 0 bytes 0").replace("expires 9s", "expires 2s")
+    assert gated.table_diff(before, same) == []
+    lost = same.replace("\t\tip saddr @gated4 counter packets 0 bytes 0 drop # handle 9\n", "")
+    assert gated.table_diff(before, lost) and any("drop" in l for l in gated.table_diff(before, lost))
+    emptied = same.replace("10.77.0.5", "")
+    assert gated.table_diff(before, emptied)
+    assert gated.table_diff("", same) == ["the listing before the delete is empty"]
+    assert gated.table_listing_command("bridge", "shed_t") == "sudo -n nft list table bridge shed_t"
+    for bad in (("ip", "shed_t"), ("inet", "filter")):
+        with pytest.raises(ValueError):
+            gated.table_listing_command(*bad)
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    case = src[src.index("def test_failure_deleted_table_recloses"):]
+    case = case[:case.index("\n# ---")]
+    assert "G.gap_paths_missing(caught)" in case and "any(caught.values())" not in case
+    assert case.index("G.table_listing_command(") < case.index("G.gap_command(") < case.index("G.table_diff(")
+    inet = src[src.index("def gap_targets("):src.index("def test_failure_deleted_table_recloses")]
+    assert "TW.ROLE_GATEWAY" in inet and "PORTQ4" in inet and "OPEN_IP" in inet
+    doc = src[:src.index('"""', 3)]
+    assert "unverified live" in doc and "netns tests" in doc
+
+
+def _hit(proto, listen, src, ts=1.0):
+    return tw.Hit(ts, proto, listen, src, 40000)
+
+
+def test_tripwire_verdict_reads_after_the_trailing_heartbeat():
+    """Rereview 11: the probe's hits come from the read after the trailing
+    heartbeat, whose own record must be the last line: a hit during the
+    heartbeat counts, one after it fails the read."""
+    k = ("tcp", "10.77.0.1:47310")
+    hosts = {"10.77.0.1", "127.0.0.1"}
+    before = {k: 1}  # one earlier heartbeat
+    probe_hit = _hit("tcp", "10.77.0.1:47310", "10.77.0.9")
+    hb = _hit("tcp", "10.77.0.1:47310", "10.77.0.1")
+    old = _hit("tcp", "10.77.0.1:47310", "10.77.0.1")
+    # Nothing between: no hits.
+    assert tw.probe_hits(before, {k: 1}, [old, hb], [k], hosts) == 0
+    # A hit before the trailing heartbeat started.
+    assert tw.probe_hits(before, {k: 2}, [old, probe_hit, hb], [k], hosts) == 1
+    # A hit that landed while the heartbeat ran (after its snapshot) counts.
+    assert tw.probe_hits(before, {k: 1}, [old, probe_hit, hb], [k], hosts) == 1
+    # The heartbeat's own record is the last line, or the read fails.
+    assert tw.heartbeat_last_problem([old, probe_hit, hb], [k], hosts) is None
+    assert "a later hit landed" in tw.heartbeat_last_problem([old, hb, probe_hit], [k], hosts)
+    assert tw.heartbeat_last_problem([], [k], hosts)
+    other = ("udp", "10.77.0.1:47311")
+    assert "not the host's" in tw.heartbeat_last_problem([_hit("udp", "10.77.0.1:47311", "10.77.0.9"), hb], [k, other], hosts)
+    with pytest.raises(tw.TripwireError):
+        tw.probe_hits({k: 5}, {k: 5}, [old, hb], [k], hosts)  # history lost
+    src = (Path(__file__).parent / "test_network_gated.py").read_text()
+    assert "TW.new_hits(before, run.tripwire.counts()" not in src and src.count("trailing_hits(") >= 4
+
+
+def test_tripwire_is_pinned_and_stopped_through_a_pidfd(tmp_path):
+    """Rereview 11: the tripwire program is pinned (pid and start time) at
+    launch; reading its log checks that same process; it is stopped through
+    a pidfd on it, and a wrong start time signals nothing."""
+    if shutil.which("python3") is None or not Path("/proc/self/stat").exists():
+        pytest.skip("needs python3 and /proc")
+    base = min(_free_port(), 65000)
+    t = tw.Tripwire(_local, [tw.Listener("tcp", "127.0.0.1", base, "lan", "lo")])
+    t.start()
+    try:
+        assert t.pin is not None
+        pid, start = t.pin
+        assert sid.start_time(Path(f"/proc/{pid}/stat").read_text()) == start
+        t.hits()
+        r = _local(tw.hits_command(t.dir, pid, start + 1))
+        assert r.returncode == 3 and "not running" in r.stderr
+        r = _local(tw.pidfd_stop_command((pid, start + 1), f"{t.dir}/tripwire.py"))
+        assert "ABSENT" in r.stdout and Path(f"/proc/{pid}").exists()
+        r = _local(tw.pidfd_stop_command((pid, start), "/tmp/shed-tripwire-000000000000/tripwire.py"))
+        assert "ABSENT" in r.stdout and Path(f"/proc/{pid}").exists()
+        assert t.trailing_hits(t.counts(), [("tcp", f"127.0.0.1:{base}")]) == 0
+    finally:
+        d = t.dir
+        t.stop()
+    for _ in range(50):
+        if not Path(f"/proc/{pid}").exists() or sid.proc_state(Path(f"/proc/{pid}/stat").read_text()) == "Z":
+            break
+        time.sleep(0.1)
+    assert not Path(f"/proc/{pid}").exists() or sid.proc_state(Path(f"/proc/{pid}/stat").read_text()) == "Z"
+    assert not Path(d).exists()
+
+
+def test_audit_windows_come_from_the_host_audit_file(tmp_path):
+    """Rereview 13: an activity's lines are the bytes the gate's audit file
+    on the host gained during it; a rotation or a shrink makes it
+    incomplete."""
+    audit = _load_script("audit_builtin_sets")
+    assert audit.audit_path("/srv/t/fc/instances") == "/srv/t/fc/gate/audit.jsonl"
+    with pytest.raises(ValueError):
+        audit.audit_path("rel/instances")
+    f = tmp_path / "audit.jsonl"
+    f.write_text('{"shed":"a","verdict":"would_deny","host":"early.example.test"}\n')
+    before = audit.parse_stat(_local(audit.stat_command(str(f)).replace("sudo -n ", "")).stdout)
+    with f.open("a") as w:
+        w.write('{"shed":"a","verdict":"would_deny","host":"in.example.test","protocol":"tls","port":443}\n')
+        w.write('{"shed":"b","verdict":"would_deny","host":"other-shed.example.test"}\n')
+    after = audit.parse_stat(_local(audit.stat_command(str(f)).replace("sudo -n ", "")).stdout)
+    assert audit.window_problem(before, after) is None
+    text = _local(audit.slice_command(str(f), before[1], after[1]).replace("sudo -n ", "")).stdout
+    lines = audit.parse_window(text, "a")
+    assert [l["host"] for l in lines] == ["in.example.test"]
+    assert audit.window_problem(before, (before[0] + 1, after[1])) == "the audit file rotated inside the window"
+    assert audit.window_problem(after, before) == "the audit file shrank inside the window"
+    assert audit.window_problem(None, after)
+    with pytest.raises(ValueError):
+        audit.slice_command(str(f), 10, 5)
+    src = (Path(__file__).parent / "scripts" / "audit_builtin_sets.py").read_text()
+    main = src[src.index("def main("):]
+    assert "window_lines(" not in main and "slice_command(" in main and "window_problem(" in main
+
+
+def test_gate_paths_go_through_gatepath():
+    """Rereview 6: every directory the Firecracker backend makes on the way
+    to the gate's directories goes through the gate-aware creator."""
+    root = Path(__file__).resolve().parents[2]
+    for f in ("firecracker/vm.go", "firecracker/metadata.go", "firecracker/snapshot.go", "firecracker/rootfs.go",
+              "vmimage/ocilayout.go", "vmimage/blobstore.go", "vmimage/refindex.go", "vmimage/erofs.go"):
+        text = (root / "internal" / f).read_text()
+        assert "os.MkdirAll(" not in text, f
+
+
+def test_audit_milestones_match_the_live_transcripts():
+    """Live session 3's transcripts (70-, 72-; trimmed, links made
+    example.test): a full-screen interface's words run together once the
+    escapes are removed, so each milestone tolerates no spaces; claude's
+    text-style screen is not its sign-in (rereview 13) but its login-method
+    screen is; codex's sign-in is `codex login --device-auth`'s page, its
+    one-time code redacted; opencode's and cursor-agent's live screens
+    count."""
+    audit = _load_script("audit_builtin_sets")
+
+    def outcome(name, raw):
+        code, transcript = audit.parse_agent_output(f"AGENT_EXIT=124\nTRANSCRIPT_BEGIN\n{raw}\nTRANSCRIPT_END\n")
+        return audit.agent_outcome(name, code, transcript, audit.MILESTONES), transcript
+
+    theme = ("\x1b7\x1b8WelcometoClaudeCodev2.1.335\n\n\nLet'sgetstarted.\n\n"
+             "Choosethetextstylethatlooksbestwithyourterminal\n\nTochangethislater,run/theme\n\n"
+             "\u276f\u2714Auto(matchterminal)\n\nDarkmode\n\nLightmode\n")
+    row, _ = outcome("claude", theme)
+    assert not row["complete"] and row["milestone"] is None
+    for login in ("Selectloginmethod:\n\n\u276f1.ClaudeaccountwithsubscriptionPro,Max,Team,orEnterprise",
+                  "Select login method:\n 2. Anthropic Console account"):
+        row, _ = outcome("claude", theme + login)
+        assert row["complete"], login
+    device = ("WARNING: proceeding, even though we could not create PATH aliases\n\n"
+              "Welcome to Codex [v\x1b[90m0.173.0\x1b[0m]\n\x1b[90mOpenAI's command-line coding agent\x1b[0m\n\n"
+              "Follow these steps to sign in with ChatGPT using device code authorization:\n\n"
+              "1. Open this link in your browser and sign in to your account\n   \x1b[94mhttps://auth.example.test/codex/device\x1b[0m\n\n"
+              "2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n   \x1b[94mABCD-12345\x1b[0m\n\n")
+    row, transcript = outcome("codex", device)
+    assert row["complete"] and "ABCD-12345" not in transcript and "<code>" in transcript, transcript
+    assert "ABCD-12345" not in row["transcript_tail"]
+    row, _ = outcome("codex", device.replace(" ", ""))
+    assert row["complete"]
+    # The full-screen interface with no terminal replies drew nothing.
+    row, _ = outcome("codex", "WARNING: proceeding, even though we could not create PATH aliases\n")
+    assert not row["complete"]
+    opencode = ("\u2503  Ask anything\u2026 \"Fix broken tests\"  \u2503  Build \u00b7 Big Pickle OpenCode  "
+                "tab agentsctrl+p commands\u25cf Tip Run /connect to add an AI provider and start coding")
+    for text in (opencode, opencode.replace(" ", "")):
+        row, _ = outcome("opencode", text)
+        assert row["complete"], text
+    row, _ = outcome("opencode", "\u2503  Ask anything\u2026 \"Fix broken tests\"")
+    assert not row["complete"]
+    cursor = (" Signing in\n If your browser didn't open, click this link to log in:\n\n"
+              "https://cursor.example.test/loginDeepControl?mode=login\n")
+    for text in (cursor, cursor.replace(" ", "")):
+        row, _ = outcome("cursor-agent", text)
+        assert row["complete"], text
+    # Still no banner alone is a milestone.
+    for banner in ("welcometoclaude", "welcometocodex", "askanything", "signin", "signing in"):
+        assert not [n for n, pat in audit.MILESTONES.items() if re.fullmatch(pat, banner, re.I)], banner
+    # The activities: claude gets one Enter; codex runs its device sign-in.
+    acts = {a[0]: a[1] for a in audit.ACTIVITIES}
+    assert "printf '\\r'" in acts["claude"] and "script -qfec claude " in acts["claude"]
+    assert "command -v codex " in acts["codex"] and "script -qfec 'codex login --device-auth'" in acts["codex"]
+    assert "< /dev/null" in acts["codex"] and "< /dev/null" in acts["opencode"] and "< /dev/null" in acts["cursor-agent"]
+
+
+def test_gate_processes_read_the_full_user_name(tmp_path):
+    """Live session 3: `ps -o user=` printed the gate's user `shed-gate` as
+    `shed-ga+` (85 errors). The listing reads the effective uid from
+    /proc/<pid>/status and maps it through passwd, so a long name is whole
+    and an unmapped uid is `#<uid>`."""
+    assert "ps " not in gated.GATE_PS_COMMAND and "user=" not in gated.GATE_PS_COMMAND
+    proc = tmp_path / "proc"
+    entries = {
+        "4242": (["/usr/lib/shed/shed-gate", "--server", "gated-test", "--listen", "10.77.0.1", "--tls", "18443"], 997),
+        "4243": (["/usr/bin/vim", "shed-gate.go"], 1000),
+        "4244": (["shed-gate", "--server", "other", "--listen", "172.30.0.1"], 1234),
+    }
+    for pid, (argv, uid) in entries.items():
+        d = proc / pid
+        d.mkdir(parents=True)
+        (d / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+        (d / "status").write_text(f"Name:\tx\nUmask:\t0022\nUid:\t0\t{uid}\t{uid}\t{uid}\nGid:\t983\t983\t983\t983\n")
+    (proc / "self").mkdir()
+    (proc / "4245").mkdir()  # exited between the listing and the read
+    passwd = tmp_path / "passwd"
+    passwd.write_text("root:x:0:0::/root:/bin/sh\nshed-gate-with-a-long-name:x:997:983::/:/usr/sbin/nologin\n")
+    r = subprocess.run(["sh", "-c", gated.gate_ps_command(str(proc), str(passwd))], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    procs = gated.parse_gate_processes(r.stdout)
+    assert [(p.pid, p.user) for p in procs] == [(4242, "shed-gate-with-a-long-name"), (4244, "#1234")], r.stdout
+    assert procs[0].listen == "10.77.0.1" and procs[0].ports == {"tls": 18443}
+    # The real /proc and passwd: a stand-in gate as this user.
+    if not Path("/proc/self/status").exists() or shutil.which("python3") is None:
+        return
+    import pwd  # noqa: PLC0415
+    p, _, _ = _fake_process(tmp_path, "shed-gate", ["--server", "local-test", "--listen", "127.0.0.1"])
+    try:
+        r = subprocess.run(["sh", "-c", gated.GATE_PS_COMMAND], capture_output=True, text=True)
+        mine = [g for g in gated.parse_gate_processes(r.stdout) if g.pid == p.pid]
+        assert len(mine) == 1 and mine[0].user == pwd.getpwuid(os.geteuid()).pw_name, r.stdout
+    finally:
+        p.kill()
+        p.wait()
+
+
+_KILL_LOG = """\
+2026/12/03 15:23:44 SSH session ended: user=itest-gated-1 remote=127.0.0.1:44754
+2026/12/03 15:23:45 ERROR: gate: the gate's control connection ended (the gate's control connection ended: the gate closed it); gated sheds are closed until the gate holds the server's state again
+2026/12/03 15:23:45 Gate: stopped (pid 101): the gate's control connection ended (the gate's control connection ended: the gate closed it)
+2026/12/03 15:23:45 SSH auth allowed: user=itest-gated-1 remote=127.0.0.1:44760
+2026/12/03 15:23:45 Gate: started (pid 202, user shed-gate, build v0.0.0-test (abc)) on 10.77.0.1
+2026/12/03 15:23:45 Gate: running again (pid 202) and holding the state of 3 gated shed(s)
+"""
+
+
+def test_gate_kill_order_from_the_server_log():
+    """Live session 3 (34-): the server replaces a killed gate in under a
+    second, so the closed interval is shown by the log: the closing, the
+    killed gate's stop, the new gate's start, then its acknowledged state;
+    nothing reopens and no TAP fails to go down in between."""
+    assert gated.outage_order_problem(_KILL_LOG, 101, 202) is None
+    lines = _KILL_LOG.splitlines()
+    cases = [
+        ("\n".join(l for l in lines if "gated sheds are closed" not in l), "no closing"),
+        ("\n".join(l for l in lines if "Gate: stopped" not in l), "as stopped"),
+        ("\n".join(l for l in lines if "Gate: started" not in l), "start (pid 202)"),
+        ("\n".join(l for l in lines if "running again" not in l), "holding the state"),
+        # The new gate started before the closing (another gate's log).
+        ("\n".join([lines[4], *lines[:4], lines[5]]), "start (pid 202)"),
+        # Reopened before the new gate's acknowledgement.
+        ("\n".join([*lines[:4], "2026/12/03 15:23:45 Gate: holding the state of 3 running gated shed(s)", *lines[4:]]), "reopened"),
+        ("\n".join([*lines[:4], "2026/12/03 15:23:45 Gate: running again (pid 101) and holding the state of 3 gated shed(s)",
+                    *lines[4:]]), "reopened"),
+        # A gated TAP the server could not set down.
+        ("\n".join([*lines[:4], "2026/12/03 15:23:45 Warning: gate: set fc-tap1 (gated shed itest-gated-1) up=false: "
+                                 "no such device; retrying", *lines[4:]]), "not set down"),
+    ]
+    for text, words in cases:
+        problem = gated.outage_order_problem(text, 101, 202)
+        assert problem and words in problem, (words, problem)
+    # Other pids: the killed or the new gate is not the one logged.
+    assert "as stopped" in gated.outage_order_problem(_KILL_LOG, 100, 202)
+    assert "202" not in (gated.outage_order_problem(_KILL_LOG, 101, 203) or "202")
+    # A raise that failed after the acknowledgement is not this case's.
+    late = _KILL_LOG + "2026/12/03 15:23:46 Warning: gate: set fc-tap1 (gated shed itest-gated-1) up=true: busy; retrying\n"
+    assert gated.outage_order_problem(late, 101, 202) is None
+    # The server's own text: these lines are its log calls.
+    root = Path(__file__).resolve().parents[2]
+    sup = (root / "internal/gate/supervisor/supervisor.go").read_text()
+    fc = (root / "internal/firecracker/gate.go").read_text()
+    assert "gated sheds are closed until the gate holds the server's state again" in sup
+    assert '"Gate: running again (pid %d) and holding the state of %d gated shed(s)"' in sup
+    assert "Gate: stopped (pid %d)" in sup and "Gate: started (pid %d, user %s" in sup
+    assert '"Warning: gate: set %s (gated shed %s) up=%v: %v; retrying"' in fc
+
+
+def test_r14_revoke_and_the_gates_sockets():
+    """R14 (live session 3, 35-/36-): the revoked close line within
+    REVOKE_WITHIN of the new server's start, nothing allowed to that host
+    after it, and the dropped connection's socket at the gate gone or done
+    (read from `ss -tanH`), told apart from the kept one by the guest's
+    local port ranges."""
+    lo, hi = gated.DROP_LOCAL_PORTS
+    klo, khi = gated.KEEP_LOCAL_PORTS
+    assert hi < klo or khi < lo
+    ss = "\n".join([
+        "LISTEN    0      4096   10.77.0.1:18443        0.0.0.0:*",
+        f"ESTAB     0      0      10.77.0.1:18443        10.77.0.5:{lo + 3}",
+        f"ESTAB     0      0      10.77.0.1:18443        10.77.0.5:{klo}",
+        f"ESTAB     0      0      10.77.0.1:18443        10.77.0.6:{lo + 3}",
+        f"ESTAB     0      0      [::ffff:10.77.0.1]:18443 [::ffff:10.77.0.5]:{lo + 4}",
+        f"ESTAB     0      0      192.0.2.10:22          10.77.0.5:{lo + 5}",
+    ])
+    drop = gated.flows_from(gated.parse_flows(ss), "10.77.0.1", "10.77.0.5", gated.DROP_LOCAL_PORTS)
+    assert [f.peer_port for f in drop] == [lo + 3, lo + 4] and all(f.carrying() for f in drop)
+    keep = gated.flows_from(gated.parse_flows(ss), "10.77.0.1", "10.77.0.5", gated.KEEP_LOCAL_PORTS)
+    assert [f.peer_port for f in keep] == [klo]
+    for state, q, carrying in (("TIME-WAIT", 0, False), ("FIN-WAIT-2", 0, False), ("FIN-WAIT-1", 4096, True),
+                               ("CLOSE-WAIT", 0, True), ("LAST-ACK", 0, True)):
+        f = gated.parse_flows(f"{state} 0 {q} 10.77.0.1:18443 10.77.0.5:{lo}")
+        assert len(f) == 1 and f[0].carrying() is carrying, state
+    assert gated.started_at(250, "1700000000 100") == 1700000002.5
+    for bad in ("", "1700000000", "x 100", "1700000000 0"):
+        with pytest.raises(ValueError):
+            gated.started_at(1, bad)
+    assert gated.line_time({"ts": "2026-12-03T21:08:30.302270535Z"}) == pytest.approx(1796332110.302270535, abs=1e-6)
+    assert gated.line_time({"ts": "2026-12-03T15:08:30-06:00"}) == pytest.approx(1796332110.0)
+    assert gated.line_time({"ts": "yesterday"}) is None and gated.line_time({}) is None
+    t0 = gated.line_time({"ts": "2026-12-03T21:08:30Z"})
+
+    from datetime import datetime, timezone
+
+    def line(dt, **kw):
+        ts = datetime.fromtimestamp(t0 + dt, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        return {"ts": ts, "host": "dl.example.test", **kw}
+
+    allow = line(-20, event="decision", verdict="allow", reason="in_rules")
+    revoked = line(0.3, event="close", verdict="allow", reason="revoked", bytes_down=10_698_915)
+    kept = {**line(1, event="close", verdict="allow", reason="revoked"), "host": "stream.example.test"}
+    problem, rev = gated.revoke_problem([allow, revoked, kept], "dl.example.test", t0 - 1, t0 + 5)
+    assert problem is None and rev is revoked
+    problem, _ = gated.revoke_problem([allow], "dl.example.test", t0 - 1, t0 + 5)
+    assert "no revoked close line" in problem
+    problem, _ = gated.revoke_problem([allow, revoked], "dl.example.test", t0 + 1, t0 + 5)
+    assert "not after" in problem  # revoked before the old server stopped: not this restart's
+    problem, _ = gated.revoke_problem([allow, revoked], "dl.example.test", t0 - 1, t0)
+    assert "not after" in problem  # later than REVOKE_WITHIN
+    again = line(2, event="decision", verdict="allow", reason="in_rules")
+    problem, _ = gated.revoke_problem([allow, revoked, again], "dl.example.test", t0 - 1, t0 + 5)
+    assert "allowed dl.example.test again" in problem
+    denied = line(2, event="decision", verdict="deny", reason="not_in_rules")
+    assert gated.revoke_problem([allow, revoked, denied], "dl.example.test", t0 - 1, t0 + 5)[0] is None

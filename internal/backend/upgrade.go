@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // UpgradeUser is a configured user as the start-up pass needs one.
@@ -657,7 +658,7 @@ func (u *UsersUpgrade) write(m usersUpgradeMarker) error {
 // written, synced and renamed over path, and the directory is synced.
 func writeFileDurable(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")

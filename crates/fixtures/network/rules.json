@@ -14,6 +14,9 @@
           "host": "auth.docker.io"
         },
         {
+          "host": "production.cloudfront.docker.com"
+        },
+        {
           "host": "production.cloudflare.docker.com"
         },
         {
@@ -43,10 +46,13 @@
           ]
         },
         {
-          "host": "*.github.com"
+          "host": "api.github.com"
         },
         {
-          "host": "*.githubusercontent.com"
+          "host": "raw.githubusercontent.com"
+        },
+        {
+          "host": "release-assets.githubusercontent.com"
         }
       ],
       "built_in": true,
@@ -58,10 +64,19 @@
           "host": "api.anthropic.com"
         },
         {
+          "host": "platform.claude.com"
+        },
+        {
           "host": "api.openai.com"
         },
         {
-          "host": "generativelanguage.googleapis.com"
+          "host": "auth.openai.com"
+        },
+        {
+          "host": "api2.cursor.sh"
+        },
+        {
+          "host": "models.opencode.ai"
         }
       ],
       "built_in": true,
@@ -69,6 +84,21 @@
     },
     {
       "allow": [
+        {
+          "host": "archive.ubuntu.com"
+        },
+        {
+          "host": "security.ubuntu.com"
+        },
+        {
+          "host": "ports.ubuntu.com"
+        },
+        {
+          "host": "download.docker.com"
+        },
+        {
+          "host": "cli.github.com"
+        },
         {
           "host": "registry.npmjs.org"
         },
@@ -91,16 +121,19 @@
           "host": "static.crates.io"
         },
         {
-          "host": "deb.debian.org"
+          "host": "nodejs.org"
         },
         {
-          "host": "archive.ubuntu.com"
+          "host": "dl.google.com"
         },
         {
-          "host": "security.ubuntu.com"
+          "host": "static.rust-lang.org"
         },
         {
-          "host": "ports.ubuntu.com"
+          "host": "sh.rustup.rs"
+        },
+        {
+          "host": "mise-versions.jdx.dev"
         }
       ],
       "built_in": true,

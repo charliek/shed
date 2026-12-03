@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // recordVersion is the record file's format.
@@ -73,7 +74,7 @@ func writeRecord(path string, r *Record) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".gate-record-*")
@@ -115,7 +116,7 @@ func markerPath(recordPath string) string { return recordPath + ".unresolved" }
 // writeMarker writes the mark (its text says why, for an operator).
 func writeMarker(recordPath, why string) error {
 	path := markerPath(recordPath)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(path, []byte(why+"\n"), 0o600)

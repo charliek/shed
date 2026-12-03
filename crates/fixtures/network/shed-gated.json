@@ -15,10 +15,19 @@
           "host": "api.anthropic.com"
         },
         {
+          "host": "platform.claude.com"
+        },
+        {
           "host": "api.openai.com"
         },
         {
-          "host": "generativelanguage.googleapis.com"
+          "host": "auth.openai.com"
+        },
+        {
+          "host": "api2.cursor.sh"
+        },
+        {
+          "host": "models.opencode.ai"
         }
       ],
       "built_in": true,

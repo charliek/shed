@@ -223,6 +223,9 @@ func TestRenderNetworkLog(t *testing.T) {
 		// An authority padded to put a false reason under REASON: quoted,
 		// and cut to its column.
 		config.NetworkLogLine{Event: config.NetworkEventDecision, Verdict: "deny", Reason: "bad_authority", Protocol: "http", Host: "a.example.test   not_in_rules                                                    x", Port: 80},
+		// The gate writes a dialled address with its port: the port is
+		// printed once (live finding 4).
+		config.NetworkLogLine{Event: config.NetworkEventDecision, Verdict: "deny", Reason: "not_resolved", Protocol: "tcp", Address: "198.51.100.7:8443", Port: 8443},
 	)
 	var buf bytes.Buffer
 	renderNetworkLog(&buf, lines, true)
@@ -244,6 +247,9 @@ func TestRenderNetworkLog(t *testing.T) {
 	}
 	if strings.ContainsRune(out, 0x1b) {
 		t.Error("a raw escape reached the terminal")
+	}
+	if !strings.Contains(out, "198.51.100.7:8443 ") || strings.Contains(out, "8443:8443") {
+		t.Errorf("the dialled address's port is not printed once:\n%s", out)
 	}
 }
 

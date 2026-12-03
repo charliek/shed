@@ -14,6 +14,7 @@ import (
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // MetadataVersion is the current metadata schema version.
@@ -252,7 +253,7 @@ func (m *Metadata) save(instanceDir string, durable bool) error {
 	}
 
 	dir := InstanceDir(instanceDir, m.Name)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create instance directory: %w", err)
 	}
 

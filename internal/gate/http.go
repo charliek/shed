@@ -46,6 +46,8 @@ type httpSession struct {
 	act   *activity
 	ctx   context.Context // the session's; revocation cancels it
 	leg   *httpLeg
+	// opened is when the guest's connection was accepted.
+	opened time.Time
 }
 
 // httpLeg is the session's upstream connection to one authority. It is
@@ -92,8 +94,9 @@ func (g *Gate) handleHTTP(a *accepted) {
 	guest := newMetered(raw, g.lim.StreamIdleTimeout, act)
 	h := &httpSession{
 		g: g, s: s, src: src, raw: raw, guest: guest, act: act, ctx: ctx,
-		br: bufio.NewReaderSize(guest, maxHead),
-		gw: bufio.NewWriterSize(guest, 32<<10),
+		br:     bufio.NewReaderSize(guest, maxHead),
+		gw:     bufio.NewWriterSize(guest, 32<<10),
+		opened: g.now(),
 	}
 	defer h.closeLeg()
 	h.serve()
@@ -118,6 +121,10 @@ func (h *httpSession) serve() {
 		switch {
 		case errors.Is(err, errObsFold):
 			h.refuse(h.s, ReasonBadRequest, "", 0, "folded header lines")
+			return
+		case err != nil && abandoned(err, h.guest.rd.Load()):
+			g.auditAbandoned(h.s, h.src, ProtoHTTP, 80, h.opened)
+			reset(h.raw)
 			return
 		case err != nil:
 			reason := ReasonNotHTTP

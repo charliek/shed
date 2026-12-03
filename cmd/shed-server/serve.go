@@ -25,6 +25,7 @@ import (
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/firecracker"
+	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider/service"
 	"github.com/charliek/shed/internal/servertls"
@@ -261,7 +262,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	stateDir := serverStateDir(cfg)
 	var dirRuntime *directory.Runtime
 	if cfg.DirectoryConfigured() {
-		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		if err := gatepath.MkdirAll(stateDir, 0o700); err != nil {
 			return fmt.Errorf("state dir %s: %w", stateDir, err)
 		}
 		rt, err := newDirectoryUsers(cfg, stateDir)
@@ -496,7 +497,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// server and the mtls API ask it. GitHub-seeded keys are cached next to
 	// the host key. Fails closed (returns an error) when mode=enforce but no
 	// keys resolved.
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(stateDir, 0o700); err != nil {
 		return fmt.Errorf("state dir %s: %w", stateDir, err)
 	}
 	log.Printf("State dir: %s", stateDir)
@@ -1338,7 +1339,7 @@ func openAuditLog(cfg *config.ServerConfig, dir string, logf func(format string,
 // create, is created first, owner-only as the store makes it.
 func openRemoteAuditLog(cfg *config.ServerConfig, dir string, logf func(format string, args ...any)) (*audit.Log, error) {
 	if cfg.AuditEnabled() {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := gatepath.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("remote backend: state directory %s: %w", dir, err)
 		}
 	}
@@ -1402,8 +1403,32 @@ func configWatchPath() string {
 
 // loadConfig loads the server configuration from the specified path or default locations.
 func loadConfig() (*config.ServerConfig, error) {
+	var cfg *config.ServerConfig
+	var err error
 	if configPath != "" {
-		return config.LoadServerConfigFromPath(configPath)
+		cfg, err = config.LoadServerConfigFromPath(configPath)
+	} else {
+		cfg, err = config.LoadServerConfig()
 	}
-	return config.LoadServerConfig()
+	if err == nil {
+		configureGatePath(cfg)
+	}
+	return cfg, err
+}
+
+// configureGatePath records the way to a Firecracker server's gate
+// directories (internal/gatepath), so every directory this process makes on
+// it is 0711 rather than owner-only; existing directories are never
+// changed. Other backends have no gate and make their directories as
+// before.
+func configureGatePath(cfg *config.ServerConfig) {
+	if cfg == nil || cfg.DefaultBackend != config.BackendFirecracker {
+		gatepath.Configure()
+		return
+	}
+	fc := cfg.Firecracker
+	if fc == nil {
+		fc = config.DefaultFirecrackerConfig()
+	}
+	gatepath.Configure(gatepath.GateDirs(fc.SocketDir, fc.InstanceDir)...)
 }

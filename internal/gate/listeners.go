@@ -82,11 +82,17 @@ func (g *Gate) handleTLS(a *accepted) {
 	defer p.cancel()
 	defer g.release(t)
 
+	opened := g.now()
 	act := newActivity()
 	guest := newMetered(raw, g.lim.StreamIdleTimeout, act)
 	guest.setFixed(time.Now().Add(g.lim.HeadTimeout))
 	sni, hello, err := readClientHello(guest)
 	guest.setFixed(time.Time{})
+	if err != nil && abandoned(err, guest.rd.Load()) {
+		g.auditAbandoned(s, src, ProtoTLS, port, opened)
+		reset(raw)
+		return
+	}
 	if err != nil {
 		reason := ReasonNotTLS
 		switch {
@@ -161,7 +167,10 @@ func dedicatedPort(port int) bool { return port == 53 || port == 80 || port == 4
 // It admits the original destination only when the gate itself resolved
 // one of the shed's exact-host names to that address (still within the
 // record's lifetime) and a current rule for that name lists the port (R4).
-// It admits an address and a port: the bytes are not inspected.
+// It admits an address and a port: the bytes are not inspected. A refusal
+// says not_in_rules when the address was resolved for one of the shed's
+// allowed names whose rule does not list the port, and not_resolved when it
+// was resolved for none.
 func (g *Gate) handleTCP(a *accepted) {
 	raw, src, s, t, p, ctx := a.raw, a.src, a.s, a.t, a.p, a.ctx
 	defer p.cancel()
@@ -189,6 +198,9 @@ func (g *Gate) handleTCP(a *accepted) {
 			}
 		}
 		if len(names) == 0 {
+			if seen := g.seen.names(cur.key, dst.Addr(), now); len(seen) > 0 {
+				return seen[0], VerdictDeny, ReasonNotInRules
+			}
 			return "", VerdictDeny, ReasonNotResolved
 		}
 		if cur.pol.Audit {

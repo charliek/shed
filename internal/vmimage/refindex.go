@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // PullPolicy controls how EnsureImage reconciles a configured Docker ref
@@ -101,7 +103,7 @@ func RefIndexPut(imagesDir, ref, digest string) error {
 		return fmt.Errorf("RefIndexPut: imagesDir, ref, and digest are required")
 	}
 	dir := filepath.Join(imagesDir, refIndexSubdir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating ref-index dir: %w", err)
 	}
 	data, err := json.Marshal(refIndexEntry{Ref: ref, Digest: digest})

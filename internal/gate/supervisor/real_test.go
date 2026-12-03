@@ -113,6 +113,7 @@ type realWorld struct {
 	server string
 	ports  gate.Ports
 	logs   chan string
+	seen   []string
 }
 
 func newRealWorld(t *testing.T) *realWorld {

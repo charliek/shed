@@ -27,6 +27,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 const (
@@ -40,16 +42,16 @@ func EnsureOCILayout(imagesDir string) error {
 	if imagesDir == "" {
 		return errors.New("imagesDir is empty")
 	}
-	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(imagesDir, 0o755); err != nil {
 		return fmt.Errorf("creating images dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(imagesDir, blobsDir, algorithmDir), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Join(imagesDir, blobsDir, algorithmDir), 0o755); err != nil {
 		return fmt.Errorf("creating blobs dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(imagesDir, "cache", algorithmDir), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Join(imagesDir, "cache", algorithmDir), 0o755); err != nil {
 		return fmt.Errorf("creating cache dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(imagesDir, tagsDir), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Join(imagesDir, tagsDir), 0o755); err != nil {
 		return fmt.Errorf("creating tags dir: %w", err)
 	}
 
@@ -171,7 +173,7 @@ func WriteBlobFromFile(imagesDir, srcPath string, consume bool) (digest, blobPat
 
 	// Stage first under a non-content-addressed temp name.
 	algoDir := filepath.Join(imagesDir, blobsDir, algorithmDir)
-	if err := os.MkdirAll(algoDir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(algoDir, 0o755); err != nil {
 		return "", "", fmt.Errorf("creating blobs dir: %w", err)
 	}
 	tmpFile, err := os.CreateTemp(algoDir, ".staging-*.tmp")
@@ -456,7 +458,7 @@ func DigestReader(r io.Reader) (string, int64, error) {
 // atomicWriteFile writes data to path atomically via tmp + rename.
 func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
