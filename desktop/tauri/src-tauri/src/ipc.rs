@@ -342,11 +342,10 @@ fn craze_create_door(
 /// ITS OWN "Use this machine" button for `host` (`[data-source-use]`) and clicks it, so
 /// the press runs the button's handler and honours its disabled state exactly as a
 /// pointer would; a host with no enabled button is a press that lands nowhere.
-/// The gate on plan 039 PR B's harness ops — `activity.dump`, `shed_egress.dump`,
+/// The gate on plan 039 PR B's harness ops — `activity.dump`,
 /// `ui.press_activity_older`, `ui.scroll_to`, `ui.scrolled`: **TEST-MODE ONLY**, the
 /// `ui.report_history` rule. They exist so the harness can read what the Activity pane
-/// and a shed's egress section rendered, and drive what a pointer does; a shipped app
-/// answers `not_enabled`.
+/// rendered, and drive what a pointer does; a shipped app answers `not_enabled`.
 fn test_mode_door(env: &Env, op: &str) -> Result<(), (String, String)> {
     if !env.test_mode {
         return Err(err("not_enabled", format!("{op} requires test mode")));
@@ -1092,7 +1091,6 @@ impl Handler {
             }
             "sheds.list" => {
                 let reachability = refresh_hosts(&self.backend, self.runtime.hosts()).await;
-                self.observe_egress(&reachability);
                 Ok(sheds_payload(&reachability))
             }
             "sheds.refresh" => self.sheds_refresh().await,
@@ -1149,47 +1147,6 @@ impl Handler {
             "create.cancel" => self.create_cancel(params),
             "system.df" => Ok(json!({ "usage": self.backend.system_df().await })),
             "hosts.auth" => Ok(self.hosts_auth()),
-            "egress.profiles" => Ok(self.egress_dump()),
-            // A shed's egress lives on its detail (plan 039 B4): `egress.show` opens
-            // that detail exactly as `ui.show_shed_delivery` does, and
-            // `shed_egress.dump` reads what its egress section rendered.
-            "egress.show" => {
-                let (event, payload) =
-                    crate::delivery::ui_door(self.env.test_mode, "ui.show_shed_delivery", params)?;
-                present_main_window(&self.app);
-                let _ = self.app.emit(event, payload);
-                Ok(json!({}))
-            }
-            "shed_egress.dump" => {
-                test_mode_door(&self.env, op)?;
-                Ok(json!({
-                    "detail": self.ui_get("shed_egress").unwrap_or(Value::Null),
-                }))
-            }
-            // -- the egress decision feed (plan 039 PR B; `crate::egress`) --
-            "egress.recent" => {
-                let feed = self.egress_feed()?;
-                crate::egress::recent(
-                    &feed,
-                    params.get("server").and_then(Value::as_str).unwrap_or(""),
-                    params.get("shed").and_then(Value::as_str).unwrap_or(""),
-                    params
-                        .get("created_at")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    params
-                        .get("blocks")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                )
-            }
-            "egress.status" => {
-                let feed = self.egress_feed()?;
-                Ok(crate::egress::status(&feed))
-            }
-            "egress.server_profiles" => {
-                Ok(json!({ "hosts": self.backend.egress_profiles().await }))
-            }
             "terminal.preview" => self.terminal_preview(params),
             "terminal.open" => self.terminal_open(params),
             "terminal.presets" => Ok(self.terminal_presets()),
@@ -1371,7 +1328,7 @@ impl Handler {
                 crate::delivery::activity(&self.backend, limit, cursor, shed).await
             }
             // The provisioning UI's doors (plan 039 A7; the Credentials view's since plan
-            // 040 §3.9) — see [`crate::delivery::ui_door`] for which are TEST-MODE ONLY.
+            // 040 §3.9) — see [`crate::delivery::ui_door_with`] for which are TEST-MODE ONLY.
             "ui.show_shed_delivery"
             | "ui.close_shed_delivery"
             | "ui.press_deliver_again"
@@ -1639,7 +1596,6 @@ impl Handler {
         let _ = self.app.emit("refresh", json!({ "token": token }));
         if !has_frontend {
             let reachability = refresh_hosts(&self.backend, self.runtime.hosts()).await;
-            self.observe_egress(&reachability);
             return Ok(sheds_payload(&reachability));
         }
         let deadline = Instant::now() + REFRESH_WAIT;
@@ -2331,24 +2287,6 @@ impl Handler {
         json!({ "sessions": sessions, "empty": empty })
     }
 
-    // -- egress profiles: the System pane's UI truth --------------------------
-
-    /// `egress.profiles` → the server-wide egress profiles the System pane rendered
-    /// (UI truth, like `agents.dump`): `{profiles, errors}`. The pane reports them only
-    /// while mounted, so off System this answers `null` rather than a stale snapshot.
-    fn egress_dump(&self) -> Value {
-        let on_system = self
-            .ui_get("pane")
-            .and_then(|p| p.as_str().map(|s| s == "system"))
-            .unwrap_or(false);
-        let egress = if on_system {
-            self.ui_get("egress").unwrap_or(Value::Null)
-        } else {
-            Value::Null
-        };
-        json!({ "egress": egress })
-    }
-
     /// `loginitem.set {enabled}` → enable/disable launch-at-login (the Preferences
     /// "General" toggle's driver). Guarded to an in-memory cell under the macOS
     /// harness; a real hermetic `auto-launch` write on Linux/production.
@@ -2390,21 +2328,6 @@ impl Handler {
             })
             .unwrap_or_default();
         json!({ "hosts": hosts })
-    }
-
-    /// A listing drops the egress decisions of the sheds it no longer has.
-    fn observe_egress(&self, r: &Reachability) {
-        if let Ok(feed) = self.egress_feed() {
-            feed.observe(r);
-        }
-    }
-
-    /// The egress decision feed (plan 039 PR B), or `not_ready` before setup has made it.
-    fn egress_feed(&self) -> Result<Arc<shed_desktop_core::egress::EgressFeed>, (String, String)> {
-        self.app
-            .try_state::<Arc<shed_desktop_core::egress::EgressFeed>>()
-            .map(|s| Arc::clone(&s))
-            .ok_or_else(|| err("not_ready", "the egress feed has not started"))
     }
 
     /// The source runtime (plan 039), or `not_ready` before setup has made it.
@@ -3658,13 +3581,12 @@ mod tests {
     /// **Plan 039 PR B's harness ops are test-mode only**: outside test mode each
     /// answers `not_enabled` naming itself; in test mode each passes the gate.
     #[test]
-    fn the_activity_and_egress_harness_ops_are_test_mode_only() {
+    fn the_activity_harness_ops_are_test_mode_only() {
         let mut prod = env(None);
         prod.test_mode = false;
         let test = env(None);
         for op in [
             "activity.dump",
-            "shed_egress.dump",
             "ui.press_activity_older",
             "ui.scroll_to",
             "ui.scrolled",

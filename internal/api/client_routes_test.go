@@ -63,14 +63,6 @@ var clientForbiddenList = []string{
 	"POST /api/snapshots",
 	"GET /api/snapshots/{name}",
 	"DELETE /api/snapshots/{name}",
-	"GET /api/egress/stream",
-	"GET /api/egress/profiles",
-	"GET /api/egress/profiles/{name}",
-	"PUT /api/egress/profiles/{name}",
-	"DELETE /api/egress/profiles/{name}",
-	"GET /api/egress/{name}",
-	"POST /api/egress/{name}",
-	"DELETE /api/egress/{name}",
 	"POST /api/users/refresh",
 	"GET /api/users/status",
 	"GET /api/sources",
@@ -647,7 +639,7 @@ func TestClientCreateSetsOwnerAndMounts(t *testing.T) {
 	// Forged owner/ResolvedMounts keys are ignored: the owner is the client
 	// and the selection is its server_mounts.
 	r := do(router, client, "POST", "/api/sheds",
-		`{"name":"nocturn-a","image":"itest","cpus":4,"memory_mb":8192,"owner":"someone","Owner":"someone","ResolvedMounts":{"mode":"all"},"egress":["off"],"repo":"https://github.com/x/y","no_provision":true}`)
+		`{"name":"nocturn-a","image":"itest","cpus":4,"memory_mb":8192,"owner":"someone","Owner":"someone","ResolvedMounts":{"mode":"all"},"repo":"https://github.com/x/y","no_provision":true}`)
 	if r.code != http.StatusCreated {
 		t.Fatalf("create = %d %s", r.code, r.body)
 	}

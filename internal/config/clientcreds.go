@@ -153,8 +153,8 @@ func RemoveServerCredentials(name string) error { return clientCredStore().Remov
 // before any bytes are written, so a key is never briefly world-readable.
 //
 // It is this package's single atomic writer — the client config saver
-// (client.go) and the egress user-profile store (egress_userstore.go) share the
-// credential store's implementation rather than keeping a second, weaker copy.
+// (client.go) shares the credential store's implementation rather than keeping
+// a second, weaker copy.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return creds.AtomicWriteFile(path, data, perm)
 }

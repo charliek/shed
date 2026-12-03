@@ -6,8 +6,8 @@ targets:
   server:
     kind: cli
     # Component `server` (manifest .claude-plugin/plugin.json):
-    # .goreleaser.server.yaml builds ./cmd/shed, shed-server,
-    # shed-egress-proxy and shed-agent from go.mod into the tap's shed
+    # .goreleaser.server.yaml builds ./cmd/shed, shed-server and
+    # shed-agent from go.mod into the tap's shed
     # formula and the shed-server deb (apt-charliek); publish-images.yaml also
     # pushes the shed-vz and shed-fc guest images to ghcr on the same tag.
     released: { tag_pattern: '^v\d+\.\d+\.\d+$', homebrew: shed }

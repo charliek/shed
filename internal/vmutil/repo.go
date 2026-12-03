@@ -23,8 +23,8 @@ var errInvalidRepoURL = errors.New("invalid repository URL")
 // ~/.ssh/known_hosts is seeded first so OpenSSH can verify the remote host
 // key. Built-in defaults cover GitHub; extras come from
 // ServerConfig.Git.ExtraKnownHosts.
-// extraEnv (e.g. egress proxy variables) is appended to the git environment so
-// the clone is routed through (and audited by) anything those vars configure.
+// extraEnv is appended to the git environment (the remote backend sets
+// GIT_TERMINAL_PROMPT=0 there; the local backends pass nil).
 //
 // It shows no status line: the clone step that calls it (every backend's,
 // at create and under provision) says "Cloning repository..." once, before

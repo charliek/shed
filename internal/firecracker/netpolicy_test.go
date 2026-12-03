@@ -4,8 +4,11 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -17,42 +20,159 @@ import (
 	"github.com/charliek/shed/internal/netpolicy"
 )
 
+// The tests run every watch check themselves: the loop StartNetworkPolicy
+// starts never ticks during one.
+func init() { networkPolicyFastInterval = time.Hour }
+
 type nftExit struct{}
 
 func (nftExit) Error() string { return "exit status 1" }
 func (nftExit) ExitCode() int { return 1 }
 
 // fakeNFT stands in for nft: it records every call, keeps whether this
-// server's tables are "installed", and can fail applies or be missing.
+// server's tables are "installed" (and the script that installed them), can
+// fail applies, hang, or be missing, and answers the table listings from
+// that state.
 type fakeNFT struct {
 	mu        sync.Mutex
 	calls     []string
 	scripts   []string
 	installed bool
 	applyErr  error
+	listErr   error
 	missing   bool
+	script    string
+	tamper    map[string]string // family -> listing replacing the real one
+	hang      bool              // every call blocks until its context ends
+	// listFailsAfterApply: every listing fails once something was applied.
+	listFailsAfterApply bool
+	// edits are the held set edits run (not applies: the tables stay).
+	edits []string
+	// applyHang: every apply (-f of a rule set) blocks until its context
+	// ends.
+	applyHang bool
+	// absent: families whose table is gone from the listings (the other
+	// stays).
+	absent map[string]bool
+}
+
+// fakeEditSets applies a set edit ("flush set <family> <t> <set>" and "add
+// element <family> <t> <set> { ... }" lines) to the tables of text, as the
+// kernel would: each named set's elements are replaced.
+func fakeEditSets(text, edit string) string {
+	type key struct{ family, name string }
+	elems := map[key]string{}
+	var order []key
+	for _, line := range strings.Split(strings.TrimSpace(edit), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) >= 5 && f[0] == "flush" && f[1] == "set":
+			k := key{f[2], f[4]}
+			order = append(order, k)
+			elems[k] = ""
+		case len(f) >= 6 && f[0] == "add" && f[1] == "element":
+			i := strings.Index(line, "{")
+			elems[key{f[2], f[4]}] = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line[i+1:]), "}"))
+		}
+	}
+	for _, k := range order {
+		i := strings.Index(text, "table "+k.family+" ")
+		if i < 0 {
+			continue
+		}
+		start := strings.Index(text[i:], "\tset "+k.name+" {\n")
+		if start < 0 {
+			continue
+		}
+		start += i
+		end := strings.Index(text[start:], "\n\t}\n")
+		if end < 0 {
+			continue
+		}
+		end += start
+		var kept []string
+		for _, l := range strings.Split(text[start:end], "\n") {
+			if !strings.Contains(l, "elements = {") {
+				kept = append(kept, l)
+			}
+		}
+		block := strings.Join(kept, "\n")
+		if elems[k] != "" {
+			block += "\n\t\telements = { " + elems[k] + " }"
+		}
+		text = text[:start] + block + text[end:]
+	}
+	return text
 }
 
 func (f *fakeNFT) Available() bool { return !f.missing }
 
-func (f *fakeNFT) Run(_ context.Context, stdin string, args ...string) ([]byte, error) {
+// fakeTableText is family's table in script.
+func fakeTableText(script, family string) string {
+	i := strings.Index(script, "\ntable "+family+" ")
+	if i < 0 {
+		return ""
+	}
+	rest := script[i+1:]
+	if j := strings.Index(rest, "\n\n"); j >= 0 {
+		rest = rest[:j+1]
+	}
+	return rest
+}
+
+func (f *fakeNFT) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, strings.Join(args, " "))
+	hang := f.hang || (f.applyHang && len(args) > 0 && args[0] == "-f" && !strings.HasPrefix(stdin, "flush set "))
+	f.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, nftExit{}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, strings.Join(args, " "))
 	if f.missing {
 		return nil, exec.ErrNotFound
 	}
-	if args[0] == "list" {
-		if f.installed {
-			return nil, nil
+	if len(args) > 1 && args[1] == "list" {
+		if f.listErr != nil {
+			return nil, f.listErr
 		}
-		return nil, nftExit{}
+		if f.listFailsAfterApply && len(f.scripts) > 0 {
+			return nil, errors.New("cannot run")
+		}
+		if !f.installed || f.absent[args[3]] {
+			return []byte("Error: No such file or directory"), nftExit{}
+		}
+		if t, ok := f.tamper[args[3]]; ok {
+			return []byte(t), nil
+		}
+		if text := fakeTableText(f.script, args[3]); text != "" {
+			return []byte(text), nil
+		}
+		return []byte("table " + args[3]), nil
 	}
 	if f.applyErr != nil {
 		return nil, f.applyErr
 	}
+	if strings.HasPrefix(stdin, "flush set ") {
+		// A held Manager's reset of the granting sets: the kept tables
+		// stay, with those sets' elements replaced.
+		f.edits = append(f.edits, stdin)
+		f.script = fakeEditSets(f.script, stdin)
+		for family, t := range f.tamper {
+			f.tamper[family] = fakeEditSets(t, stdin)
+		}
+		return nil, nil
+	}
 	f.scripts = append(f.scripts, stdin)
 	f.installed = strings.Contains(stdin, "{")
+	f.tamper = nil
+	if f.installed {
+		f.script = stdin
+	} else {
+		f.script = ""
+	}
 	return nil, nil
 }
 
@@ -77,6 +197,17 @@ func (f *fakeNFT) callCount() int {
 func withFakeNetpol(c *Client, def netpolicy.Profile) (*fakeNFT, *[]string) {
 	f := &fakeNFT{}
 	c.netpol = netpolicy.NewManager(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1"}, f, def)
+	// An empty process table: no VM of this server runs unless a test
+	// says so (fakeVM).
+	// Beside the test's instance directory (inside the test's temporary
+	// directory, so it goes with it); a Client with no configuration never
+	// reads it.
+	if c.cfg != nil {
+		c.procRoot = c.cfg.InstanceDir + ".proc"
+		if err := os.MkdirAll(c.procRoot, 0o755); err != nil {
+			panic(err)
+		}
+	}
 	var links []string
 	var mu sync.Mutex
 	c.setLinkState = func(name string, up bool) error {
@@ -155,8 +286,15 @@ func TestNetpolResolveProfileDefaultsToServer(t *testing.T) {
 	if p, err := c.resolveNetworkProfile("open"); err != nil || p != netpolicy.Open {
 		t.Errorf("explicit open = %q, %v", p, err)
 	}
-	if _, err := c.resolveNetworkProfile("none"); !errors.Is(err, config.ErrInvalidShedRequestSentinel) {
+	if p, err := c.resolveNetworkProfile("none"); err != nil || p != netpolicy.None {
+		t.Errorf("none = %q, %v", p, err)
+	}
+	if _, err := c.resolveNetworkProfile("proxy-only"); !errors.Is(err, config.ErrInvalidShedRequestSentinel) {
 		t.Errorf("unknown = %v", err)
+	}
+	// gated is known and refused (422): nothing renders the gate yet.
+	if _, err := c.resolveNetworkProfile("gated"); !errors.Is(err, config.ErrNetworkProfileUnsupportedSentinel) {
+		t.Errorf("gated = %v, want the unsupported sentinel", err)
 	}
 }
 
@@ -189,7 +327,7 @@ func TestNetpolDeleteRemovesEntry(t *testing.T) {
 	}
 }
 
-func TestNetpolHostAllowFollows9PAndEgress(t *testing.T) {
+func TestNetpolHostAllowFollows9P(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
 	f, _ := withFakeNetpol(c, netpolicy.Open)
 	meta := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
@@ -197,7 +335,7 @@ func TestNetpolHostAllowFollows9PAndEgress(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := c.startP9Server("iso", "127.0.0.1", t.TempDir(), "/home/shed/x", false)
+	srv, err := c.startP9Server("iso", "127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/x", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,27 +344,17 @@ func TestNetpolHostAllowFollows9PAndEgress(t *testing.T) {
 		t.Errorf("9P port %s not allowed:\n%s", port, f.last(t))
 	}
 
-	c.syncEgressPort("iso", 40123)
-	if !strings.Contains(f.last(t), "172.30.0.2 . 40123") || !strings.Contains(f.last(t), "172.30.0.2 . "+port) {
-		t.Errorf("egress port not added beside the 9P port:\n%s", f.last(t))
-	}
-
 	c.stopP9Servers("iso")
-	if strings.Contains(f.last(t), "172.30.0.2 . "+port) || !strings.Contains(f.last(t), "172.30.0.2 . 40123") {
-		t.Errorf("closing the 9P servers should drop only their ports:\n%s", f.last(t))
-	}
-	c.syncEgressPort("iso", 0)
-	if strings.Contains(f.last(t), "40123") {
-		t.Error("cleared egress port still allowed")
+	if strings.Contains(f.last(t), "172.30.0.2 . "+port) {
+		t.Errorf("closing the 9P servers should drop their ports:\n%s", f.last(t))
 	}
 
-	// An open shed's 9P servers and egress port never reach nft.
+	// An open shed's 9P servers never reach nft.
 	n := f.callCount()
-	srv2, err := c.startP9Server("open", "127.0.0.1", t.TempDir(), "/home/shed/y", false)
+	srv2, err := c.startP9Server("open", "127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/y", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.syncEgressPort("open", 40124)
 	c.stopP9Servers("open")
 	_ = srv2
 	if f.callCount() != n {
@@ -236,7 +364,7 @@ func TestNetpolHostAllowFollows9PAndEgress(t *testing.T) {
 	// When the allowance cannot be applied, the 9P server is not left open
 	// for a mount that would fail anyway.
 	f.applyErr = errors.New("exit status 1")
-	if _, err := c.startP9Server("iso", "127.0.0.1", t.TempDir(), "/home/shed/z", false); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+	if _, err := c.startP9Server("iso", "127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/z", false); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Errorf("startP9Server with failing nft = %v", err)
 	}
 	if len(c.p9Ports("iso")) != 0 {
@@ -249,10 +377,6 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 	f, _ := withFakeNetpol(c, netpolicy.Open)
 	writeNetInstance(t, cfg.InstanceDir, "run-iso", config.StatusRunning, "isolated", 0)
 	stopped := writeNetInstance(t, cfg.InstanceDir, "stop-iso", config.StatusStopped, "isolated", 1)
-	stopped.EgressPort = 40555
-	if err := stopped.Save(cfg.InstanceDir); err != nil {
-		t.Fatal(err)
-	}
 	writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 2)
 	writeNetInstance(t, cfg.InstanceDir, "legacy", config.StatusStopped, "", 3)
 
@@ -260,7 +384,7 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
 	script := f.last(t)
-	for _, want := range []string{"172.30.0.2", "172.30.0.3", "172.30.0.3 . 40555", `"fc-tap-1"`} {
+	for _, want := range []string{"172.30.0.2", "172.30.0.3", `"fc-tap-1"`} {
 		if !strings.Contains(script, want) {
 			t.Errorf("rebuild lacks %q", want)
 		}
@@ -276,6 +400,58 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 	legacy, _ := LoadMetadata(cfg.InstanceDir, "legacy")
 	if got := metadataToShed(legacy).NetworkProfile; got != "open" {
 		t.Errorf("legacy Shed.NetworkProfile = %q, want open", got)
+	}
+}
+
+// A record written by a release with the egress proxy still carries its
+// egress_profiles, egress_port and egress_token. The rebuild at startup reads
+// such an isolated shed like any other: its TAP and IP are fenced, and the
+// old proxy port is not put in host_allow.
+func TestNetpolServeStartRebuildsALegacyEgressRecord(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "old-iso", config.StatusStopped, "isolated", 0)
+
+	path := MetadataPath(cfg.InstanceDir, "old-iso")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["egress_profiles"] = []string{"github"}
+	record["egress_port"] = 40555
+	record["egress_token"] = "legacy-egress-token"
+	if data, err = json.Marshal(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if !c.netpol.IsGuarded("old-iso") {
+		t.Fatal("the legacy isolated shed is not guarded after the rebuild")
+	}
+	script := f.last(t)
+	for _, want := range []string{`"fc-tap-0"`, "172.30.0.2"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("rebuild lacks %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "40555") {
+		t.Errorf("the removed egress port reached host_allow:\n%s", script)
+	}
+	meta, err := LoadMetadata(cfg.InstanceDir, "old-iso")
+	if err != nil {
+		t.Fatalf("load the legacy record: %v", err)
+	}
+	if got := metadataToShed(meta).NetworkProfile; got != "isolated" {
+		t.Errorf("Shed.NetworkProfile = %q, want isolated", got)
 	}
 }
 
@@ -459,6 +635,60 @@ func TestNetpolRestartRestoresDownTAPs(t *testing.T) {
 	}
 }
 
+// A healthy start never sets a TAP down, whether this server's tables were
+// removed while it was stopped (`shed-server network teardown`), are still
+// in place from the process before, or are an older rule set: the rebuild
+// replaces them in one nft transaction and only raises the guarded TAPs
+// (setting an up link up changes nothing). Nor do the watch ticks after it.
+// Only a failure sets a TAP down.
+func TestNetpolHealthyStartSetsNoTAPDown(t *testing.T) {
+	for _, before := range []string{"absent", "kept", "older"} {
+		t.Run("tables "+before, func(t *testing.T) {
+			c, cfg := newP9TeardownClient(t)
+			f, links := withFakeNetpol(c, netpolicy.Open)
+			writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+			writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 1)
+			writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 2)
+			sheds, _, problem := c.networkPolicySheds(false)
+			if problem != "" || len(sheds) != 2 {
+				t.Fatalf("sheds = %v, %q", sheds, problem)
+			}
+			switch before {
+			case "absent":
+				sheds = nil
+			case "older":
+				sheds = sheds[:1]
+			}
+			if sheds != nil {
+				// What the process before left in the kernel.
+				script, err := netpolicy.Render(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1"}, sheds)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.installed, f.script = true, script
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.StartNetworkPolicy(ctx)
+			if !f.installed || !c.netpol.Verified() {
+				t.Fatal("tables not installed and verified")
+			}
+			for i := 0; i < 3; i++ {
+				c.checkNetworkPolicy(ctx)
+			}
+			for _, l := range *links {
+				if strings.HasSuffix(l, " down") {
+					t.Errorf("a healthy start set a TAP down: links = %v", *links)
+					break
+				}
+			}
+			if got := strings.Join(*links, ","); got != "fc-tap-0 up,fc-tap-1 up" && got != "fc-tap-1 up,fc-tap-0 up" {
+				t.Errorf("links = %q, want each guarded TAP raised once", got)
+			}
+		})
+	}
+}
+
 // A raise that fails (other than for a TAP that does not exist) keeps the
 // cut-off pending, so the next check retries it instead of treating the TAPs
 // as restored.
@@ -506,7 +736,7 @@ func TestNetpolLoopStopsWithContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		c.networkPolicyLoop(ctx, time.Millisecond)
+		c.networkPolicyLoop(ctx, time.Millisecond, time.Millisecond)
 		close(done)
 	}()
 	time.Sleep(5 * time.Millisecond)
@@ -516,4 +746,1117 @@ func TestNetpolLoopStopsWithContext(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("loop did not stop")
 	}
+}
+
+// none is a guarded shed in closed4; a stored gated shed (a rollback from a
+// later build) is fenced the same way, never as isolated or open.
+func TestNetpolNoneAndStoredGatedAreClosed(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 0)
+	writeNetInstance(t, cfg.InstanceDir, "later", config.StatusStopped, "gated", 1)
+	writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	script := f.last(t)
+	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3, 172.30.0.2 }") {
+		t.Errorf("closed4 should hold the none and the gated shed only:\n%s", script)
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-2 up,fc-tap-1 up,fc-tap-0 up" {
+		t.Errorf("links = %q", got)
+	}
+	if !c.netpol.FastWatch() {
+		t.Error("a closed shed should make the watch fast")
+	}
+	meta, _ := LoadMetadata(cfg.InstanceDir, "vault")
+	if got := metadataToShed(meta).NetworkProfile; got != "none" {
+		t.Errorf("Shed.NetworkProfile = %q, want none", got)
+	}
+}
+
+// The fast watch compares contents, not only presence: a flushed chain (the
+// table still there) is reapplied; and an nft that does not answer sets the
+// guarded TAPs down within the fast limit.
+func TestNetpolFastWatchRepairsChangesAndCutsOffOnHang(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 0)
+	loopCtx, stopLoop := context.WithCancel(context.Background())
+	c.StartNetworkPolicy(loopCtx)
+	stopLoop() // this test runs every check itself
+	ctx := context.Background()
+	applied := len(f.scripts)
+	*links = nil
+
+	c.checkNetworkPolicy(ctx)
+	if len(f.scripts) != applied {
+		t.Fatal("an unchanged rule set was reapplied")
+	}
+
+	// Something flushed the forward chain: both tables exist, the content
+	// differs.
+	f.mu.Lock()
+	f.tamper = map[string]string{"inet": strings.Replace(fakeTableText(f.script, "inet"), "ip daddr @closed4 drop", "", 1)}
+	f.mu.Unlock()
+	c.checkNetworkPolicy(ctx)
+	if len(f.scripts) != applied+1 {
+		t.Fatal("a changed table was not reapplied")
+	}
+	if len(*links) != 0 {
+		t.Errorf("links = %v after a good repair", *links)
+	}
+
+	// nft hangs: the check gives up within the fast limit, and the TAP goes
+	// down.
+	f.mu.Lock()
+	f.hang = true
+	f.mu.Unlock()
+	start := time.Now()
+	c.checkNetworkPolicy(ctx)
+	if d := time.Since(start); d > 2*netpolicy.FastCheckLimit+time.Second {
+		t.Errorf("the check took %s", d)
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Errorf("links = %q, want the TAP down", got)
+	}
+	f.mu.Lock()
+	f.hang = false
+	f.mu.Unlock()
+	c.checkNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-0 up" {
+		t.Errorf("links = %q, want the TAP back up", got)
+	}
+}
+
+// writeCorruptInstance writes a shed directory whose metadata cannot be read.
+// keepTables makes the fake hold the tables a previous process applied for
+// sheds (not applied through c, so no apply is counted).
+func keepTables(t *testing.T, f *fakeNFT, sheds ...netpolicy.Shed) {
+	t.Helper()
+	script, err := netpolicy.Render(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1"}, sheds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.installed, f.script = true, script
+}
+
+func writeCorruptInstance(t *testing.T, dir, name string) {
+	t.Helper()
+	path := MetadataPath(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func nftApplies(f *fakeNFT) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if c == "-f -" {
+			n++
+		}
+	}
+	return n - len(f.edits)
+}
+
+// R18: a shed listing that fails applies nothing (the old tables stay as
+// they are, never emptied) and holds the rules: a guarded create is refused
+// with the enforcement sentinel (503); an open create is not.
+func TestNetpolFailedListingAppliesNothingAndHolds(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	f.installed = true // the previous process's tables
+	// The instance directory is a file: listing it fails.
+	if err := os.RemoveAll(cfg.InstanceDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.InstanceDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if n := nftApplies(f); n != 0 {
+		t.Fatalf("%d applies after a failed listing", n)
+	}
+	if !f.installed {
+		t.Fatal("the tables were removed")
+	}
+	if c.netpol.Held() == "" {
+		t.Fatal("not held")
+	}
+	if len(*links) != 0 {
+		t.Errorf("links = %v", *links)
+	}
+	err := c.guardNewShed(ctx, "iso", netpolicy.Isolated, "fc-tap-5", 605, "172.30.0.7", backend.NewCleanup())
+	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "could not be listed") {
+		t.Errorf("guarded create while held = %v, want the sentinel naming the reason", err)
+	}
+	if err := c.guardNewShed(ctx, "open", netpolicy.Open, "fc-tap-6", 606, "172.30.0.8", backend.NewCleanup()); err != nil {
+		t.Errorf("open create while held = %v", err)
+	}
+	// The watch retries and still applies nothing.
+	c.checkNetworkPolicy(ctx)
+	if n := nftApplies(f); n != 0 || !f.installed {
+		t.Errorf("%d applies by the watch while held (installed %v)", n, f.installed)
+	}
+}
+
+// R18: unreadable metadata with this server's tables present keeps the
+// tables, sets down the TAP of the VM no readable record explains (and only
+// it), refuses every change that would re-render the rules, and the hold
+// ends once the metadata reads again.
+func TestNetpolUnreadableMetadataWithTablesPresentHolds(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 2)
+	// The previous process's tables: "lost" (fc-tap-1, metadata now
+	// unreadable, its VM running) and iso are in them.
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	fakeVM(t, c, 4100, 900, "", "iso", "fc-tap-0")
+	fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+	fakeVM(t, c, 4102, 902, "", "open", "fc-tap-2")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if n := nftApplies(f); n != 0 || !f.installed {
+		t.Fatalf("%d applies, installed %v: the tables were not kept", n, f.installed)
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-1 down" {
+		t.Fatalf("links = %q, want only the TAP of the VM no record explains down", got)
+	}
+	if held := c.netpol.Held(); !strings.Contains(held, "lost") {
+		t.Fatalf("held = %q, want it to name the unreadable shed", held)
+	}
+	if !c.netpol.FastWatch() {
+		t.Error("held should make the watch fast")
+	}
+
+	// Every change that would re-render the rules is refused.
+	if err := c.ensureGuardedForStart(ctx, iso); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("guarded start while held = %v", err)
+	}
+	if err := c.netpol.SetP9Ports(ctx, "iso", []uint16{41001}); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("9P change while held = %v", err)
+	}
+	if err := c.DeleteShed(ctx, "iso"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("guarded delete while held = %v", err)
+	}
+	if _, err := LoadMetadata(cfg.InstanceDir, "iso"); err != nil {
+		t.Errorf("the refused delete removed the shed: %v", err)
+	}
+	if n := nftApplies(f); n != 0 {
+		t.Fatalf("%d applies while held", n)
+	}
+
+	// The tables are untouched: the watch changes nothing but setting the
+	// orphan's TAP down again.
+	*links = nil
+	c.checkNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-1 down" || nftApplies(f) != 0 {
+		t.Errorf("a quiet held check: links %q, %d applies", got, nftApplies(f))
+	}
+
+	// The tables change while held: every held TAP goes down (the readable
+	// guarded shed's, and the orphan's still).
+	f.mu.Lock()
+	f.tamper = map[string]string{"inet": "table inet shed_test {\n}\n"}
+	f.mu.Unlock()
+	*links = nil
+	c.checkNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-1 down" {
+		t.Errorf("links = %q, want every held TAP down", got)
+	}
+	if nftApplies(f) != 0 {
+		t.Error("reapplied while held")
+	}
+
+	// The metadata reads again while the kept tables are still changed:
+	// the tick first checks the held tables and sets the held TAPs down
+	// (the readable guarded shed's; the orphan's is down already), then the
+	// whole state is applied, and the guarded TAPs come up only once it
+	// verifies.
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	*links = nil
+	tickUntilReleased(t, c)
+	script := f.last(t)
+	for _, want := range []string{"172.30.0.2", "172.30.0.3", "@closed4"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("rebuild lacks %q:\n%s", want, script)
+		}
+	}
+	got := strings.Join(*links, ",")
+	if !strings.HasPrefix(got, "fc-tap-0 down,") || !strings.HasSuffix(got, ",fc-tap-0 up,fc-tap-1 up") || strings.Count(got, " up") != 2 {
+		t.Errorf("links = %q, want the held TAPs down first and the guarded TAPs up last", got)
+	}
+	if err := c.DeleteShed(ctx, "iso"); err != nil {
+		t.Errorf("delete after the hold: %v", err)
+	}
+}
+
+// R18: with the tables absent at start (lost while the server was down) the
+// readable guarded sheds' rules are applied and the rules stay held.
+func TestNetpolUnreadableMetadataWithTablesAbsentAppliesReadable(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if n := nftApplies(f); n != 1 {
+		t.Fatalf("%d applies, want the readable rules applied once", n)
+	}
+	if !strings.Contains(f.last(t), "172.30.0.2") {
+		t.Errorf("readable shed not applied:\n%s", f.last(t))
+	}
+	if c.netpol.Held() == "" {
+		t.Error("not held")
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-0 up" {
+		t.Errorf("links = %q", got)
+	}
+	// The applied tables are watched while held: deleted, every held TAP
+	// goes down and nothing is reapplied from the partial state.
+	f.installed = false
+	*links = nil
+	c.checkNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Errorf("links = %q", got)
+	}
+	if n := nftApplies(f); n != 1 {
+		t.Errorf("%d applies: reapplied while held", n)
+	}
+}
+
+// A kept table that lacks part of a readable guarded shed's rules (here an
+// element of guarded4) cannot vouch for it: its TAP goes down at the hold,
+// beside the orphan's, and the tables are still kept.
+func TestNetpolHeldKeptTablesMissingAShedsRulesSetItDown(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	other := writeNetInstance(t, cfg.InstanceDir, "other", config.StatusRunning, "isolated", 2)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(other, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+	inet := fakeTableText(f.script, "inet")
+	tampered := strings.Replace(inet, "elements = { 172.30.0.2, 172.30.0.3, 172.30.0.4 }", "elements = { 172.30.0.3, 172.30.0.4 }", 1)
+	if tampered == inet {
+		t.Fatalf("fixture: guarded4 not found in\n%s", inet)
+	}
+	f.tamper = map[string]string{"inet": tampered}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if n := nftApplies(f); n != 0 || !f.installed {
+		t.Fatalf("%d applies, installed %v: the tables were not kept", n, f.installed)
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-1 down,fc-tap-0 down" {
+		t.Errorf("links = %q, want the orphan's TAP and the unverified shed's down (and not the verified one)", got)
+	}
+}
+
+// A hold whose readable rules were applied but could not be listed and
+// verified afterwards raises nothing, and the held check keeps the TAPs down
+// (it has no reference to compare the kernel with).
+func TestNetpolHeldApplyThatCannotBeVerifiedRaisesNothing(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	f.listFailsAfterApply = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if n := nftApplies(f); n != 1 {
+		t.Fatalf("%d applies, want the readable rules applied once", n)
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Errorf("links = %q, want the readable guarded TAP down", got)
+	}
+	// The listing works again; still no reference was recorded, so the
+	// held check cannot vouch for the TAP.
+	f.mu.Lock()
+	f.listFailsAfterApply = false
+	f.mu.Unlock()
+	*links = nil
+	c.checkNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Errorf("links = %q, want the held TAP kept down", got)
+	}
+	if c.netpol.Held() == "" {
+		t.Error("the hold ended without a complete rebuild")
+	}
+}
+
+// Ending a hold rebuilds the whole state from the metadata; a running
+// guarded shed's registered 9P servers keep their ports allowed.
+func TestNetpolHoldEndKeeps9PPorts(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	srv := registerShedP9Server(t, c, "iso")
+	port := srv.Addr()[strings.LastIndex(srv.Addr(), ":")+1:]
+	entry := networkPolicyShed(iso, netpolicy.Isolated)
+	entry.P9Ports = c.p9Ports("iso")
+	keepTables(t, f, entry, networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if c.netpol.Held() == "" {
+		t.Fatal("not held")
+	}
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	tickUntilReleased(t, c)
+	if !strings.Contains(f.last(t), "172.30.0.2 . "+port) {
+		t.Errorf("the rebuild dropped iso's 9P port %s:\n%s", port, f.last(t))
+	}
+}
+
+// A metadata scan that stalls does not stall the watch: the held tables are
+// still checked (and the TAPs set down when they go), no second scan starts
+// while one runs, and the scan's result ends the hold once it comes.
+func TestNetpolStalledHeldScanDoesNotBlockTheCheck(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if c.netpol.Held() == "" {
+		t.Fatal("not held")
+	}
+
+	release := make(chan struct{})
+	var mu sync.Mutex
+	started := 0
+	c.netpolSt.beforeScan = func() {
+		mu.Lock()
+		started++
+		mu.Unlock()
+		<-release
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	// The tables go while the scan is stalled: the check still runs.
+	f.mu.Lock()
+	f.installed = false
+	f.mu.Unlock()
+	*links = nil
+	start := time.Now()
+	c.checkNetworkPolicy(ctx)
+	if d := time.Since(start); d > heldScanWait+netpolicy.FastCheckLimit {
+		t.Errorf("the tick took %s", d)
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-1 down" {
+		t.Errorf("links = %q, want every held TAP down", got)
+	}
+	c.checkNetworkPolicy(ctx)
+	mu.Lock()
+	n := started
+	mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d scans started, want one in flight", n)
+	}
+	// The metadata reads again and the stalled scan goes on: its result
+	// is taken by a later tick and the hold ends.
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	close(release)
+	tickUntilReleased(t, c)
+	mu.Lock()
+	n = started
+	mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d scans started, want the stalled one only", n)
+	}
+}
+
+// At start, rules that applied but could not be listed and verified raise
+// nothing; the watch raises the TAPs once it can verify the tables.
+func TestNetpolStartRaisesOnlyVerifiedTables(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	f.listFailsAfterApply = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Errorf("links = %q, want the TAP down until the tables are verified", got)
+	}
+	f.mu.Lock()
+	f.listFailsAfterApply = false
+	f.mu.Unlock()
+	*links = nil
+	c.checkNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-0 up" {
+		t.Errorf("links = %q, want the TAP up once verified", got)
+	}
+}
+
+// An orphan's TAP, set down while held because no readable record explained
+// its VM, comes back up when its record reads again and is open.
+func TestNetpolHoldEndRaisesAnOpenShedsTAP(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "isolated", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.Isolated))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if got := strings.Join(*links, ","); got != "fc-tap-1 down" {
+		t.Fatalf("links = %q", got)
+	}
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "open", 1)
+	*links = nil
+	tickUntilReleased(t, c)
+	if got := strings.Join(*links, ","); !strings.HasSuffix(got, "fc-tap-0 up,fc-tap-1 up") || strings.Count(got, " up") != 2 || strings.Contains(got, "fc-tap-0 down") {
+		t.Errorf("links = %q, want the guarded TAP and the open shed's up last", got)
+	}
+}
+
+// tickUntilReleased runs watch ticks until the hold ends, at most 20: a tick
+// whose metadata scan has not finished within heldScanWait leaves the hold
+// for a later tick.
+func tickUntilReleased(t *testing.T, c *Client) {
+	t.Helper()
+	for i := 0; i < 20 && c.netpol.Held() != ""; i++ {
+		c.checkNetworkPolicy(context.Background())
+	}
+	if c.netpol.Held() != "" {
+		t.Fatal("still held after 20 ticks with every shed readable")
+	}
+}
+
+// flakyLinks makes c's link changes fail for the named "tap up|down" until
+// its count runs out, recording every attempt.
+func flakyLinks(c *Client, fails map[string]int) *[]string {
+	var mu sync.Mutex
+	var calls []string
+	c.setLinkState = func(name string, up bool) error {
+		mu.Lock()
+		defer mu.Unlock()
+		op := name + " down"
+		if up {
+			op = name + " up"
+		}
+		calls = append(calls, op)
+		if fails[op] > 0 {
+			fails[op]--
+			return errors.New("resource busy")
+		}
+		return nil
+	}
+	return &calls
+}
+
+// A held TAP whose quarantine fails (here a readable shed the kept tables
+// cannot vouch for) is retried on every held tick until it is down; one
+// already set down is not touched again by the retry.
+func TestNetpolFailedQuarantineIsRetriedWhileHeld(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	other := writeNetInstance(t, cfg.InstanceDir, "other", config.StatusRunning, "isolated", 2)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(other, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	inet := fakeTableText(f.script, "inet")
+	tampered := strings.Replace(inet, "elements = { 172.30.0.2, 172.30.0.3, 172.30.0.4 }", "elements = { 172.30.0.3, 172.30.0.4 }", 1)
+	if tampered == inet {
+		t.Fatalf("fixture: guarded4 not found in\n%s", inet)
+	}
+	f.tamper = map[string]string{"inet": tampered}
+	calls := flakyLinks(c, map[string]int{"fc-tap-0 down": 2})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if got := strings.Join(*calls, ","); got != "fc-tap-0 down" {
+		t.Fatalf("calls = %q", got)
+	}
+	*calls = nil
+	c.checkNetworkPolicy(ctx) // the retry fails again
+	c.checkNetworkPolicy(ctx) // and now succeeds
+	c.checkNetworkPolicy(ctx) // nothing left to retry
+	if got := strings.Join(*calls, ","); got != "fc-tap-0 down,fc-tap-0 down" {
+		t.Errorf("calls = %q, want only the failed TAP retried, until it is down", got)
+	}
+}
+
+// When the hold ends, an open shed's TAP set down while held comes back up
+// even when the rebuild fails, a raise that fails is retried on later ticks,
+// and a TAP whose shed was recreated meanwhile is left alone.
+func TestNetpolOpenTAPRecovery(t *testing.T) {
+	setup := func(t *testing.T) (*Client, *config.FirecrackerConfig, *fakeNFT) {
+		c, cfg := newP9TeardownClient(t)
+		f, _ := withFakeNetpol(c, netpolicy.Open)
+		iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+		lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "isolated", 1)
+		keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.Isolated))
+		writeCorruptInstance(t, cfg.InstanceDir, "lost")
+		fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+		return c, cfg, f
+	}
+	t.Run("the rebuild fails", func(t *testing.T) {
+		c, cfg, f := setup(t)
+		calls := flakyLinks(c, nil)
+		c.StartNetworkPolicy(context.Background())
+		writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "open", 1)
+		f.mu.Lock()
+		f.applyErr = errors.New("exit status 1")
+		f.mu.Unlock()
+		*calls = nil
+		// A held rebuild that fails keeps the rules held, as any failed
+		// repair: every TAP they protect goes down, and nothing comes up.
+		for i := 0; i < 3; i++ {
+			c.checkNetworkPolicy(context.Background())
+		}
+		if c.netpol.Held() == "" {
+			t.Fatal("the hold ended although the rebuild failed")
+		}
+		if got := strings.Join(*calls, ","); strings.Contains(got, " up") || !strings.Contains(got, "fc-tap-0 down") {
+			t.Errorf("calls = %q, want the guarded TAP down and nothing up", got)
+		}
+		// Once it applies, the hold ends: the guarded TAP and the open
+		// shed's come up.
+		f.mu.Lock()
+		f.applyErr = nil
+		f.mu.Unlock()
+		*calls = nil
+		tickUntilReleased(t, c)
+		if got := strings.Join(*calls, ","); !strings.HasSuffix(got, "fc-tap-0 up,fc-tap-1 up") || strings.Count(got, " up") != 2 {
+			t.Errorf("calls = %q, want the guarded TAP and the open one up last", got)
+		}
+	})
+	t.Run("the raise fails at first", func(t *testing.T) {
+		c, cfg, _ := setup(t)
+		calls := flakyLinks(c, map[string]int{"fc-tap-1 up": 1})
+		c.StartNetworkPolicy(context.Background())
+		writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "open", 1)
+		tickUntilReleased(t, c)
+		*calls = nil
+		c.checkNetworkPolicy(context.Background())
+		c.checkNetworkPolicy(context.Background())
+		if got := strings.Join(*calls, ","); got != "fc-tap-1 up" {
+			t.Errorf("calls = %q, want the failed raise retried once and then left", got)
+		}
+	})
+	t.Run("the shed was recreated", func(t *testing.T) {
+		c, cfg, _ := setup(t)
+		calls := flakyLinks(c, map[string]int{"fc-tap-1 up": 1})
+		c.StartNetworkPolicy(context.Background())
+		writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "open", 1)
+		tickUntilReleased(t, c)
+		// Deleted and created again (another incarnation) before the
+		// retry: its TAP is not touched.
+		meta := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "open", 1)
+		meta.CreatedAt = meta.CreatedAt.Add(time.Hour)
+		if err := meta.Save(cfg.InstanceDir); err != nil {
+			t.Fatal(err)
+		}
+		*calls = nil
+		c.checkNetworkPolicy(context.Background())
+		if len(*calls) != 0 {
+			t.Errorf("calls = %v, want the recreated shed's TAP left alone", *calls)
+		}
+	})
+}
+
+// A held recovery whose apply succeeds but whose tables cannot then be
+// listed and verified is a failed recovery: the rules stay held and the
+// guarded TAPs stay down. Once the listing works, the hold ends and the TAPs
+// come up.
+func TestNetpolHoldEndRaisesOnlyVerifiedTables(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	c.StartNetworkPolicy(context.Background())
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	f.mu.Lock()
+	f.listFailsAfterApply = true
+	f.mu.Unlock()
+	*links = nil
+	for i := 0; i < 10; i++ {
+		c.checkNetworkPolicy(context.Background())
+	}
+	if nftApplies(f) == 0 {
+		t.Fatal("no recovery was tried")
+	}
+	if c.netpol.Held() == "" {
+		t.Fatal("the hold ended although the rebuilt tables could not be listed")
+	}
+	if got := strings.Join(*links, ","); strings.Contains(got, " up") || !strings.Contains(got, "fc-tap-0 down") {
+		t.Errorf("links = %q, want the guarded TAPs kept down until the rebuilt tables verify", got)
+	}
+	f.mu.Lock()
+	f.listFailsAfterApply = false
+	f.mu.Unlock()
+	*links = nil
+	tickUntilReleased(t, c)
+	if got := strings.Join(*links, ","); !strings.HasSuffix(got, "fc-tap-0 up,fc-tap-1 up") {
+		t.Errorf("links = %q, want them up once verified", got)
+	}
+}
+
+// Process ownership (findings 2 and 3 of the re-review): a VM process of
+// this server that no readable record explains holds the rules, keeps the
+// tables and has its TAP set down; the server keeps it apart from the tables
+// until the process exits or its record reads again. Another server's VM is
+// never one, whatever its TAP is called, and a TAP with no VM process holds
+// nothing.
+func TestNetpolLostMetadataWithItsVMAliveHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lose removes the shed's record as a lost file would.
+		lose func(t *testing.T, dir string)
+	}{
+		{"directory gone", func(t *testing.T, dir string) { _ = os.RemoveAll(InstanceDir(dir, "lost")) }},
+		{"metadata file gone", func(t *testing.T, dir string) { _ = os.Remove(MetadataPath(dir, "lost")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			c, cfg := newP9TeardownClient(t)
+			f, links := withFakeNetpol(c, netpolicy.Open)
+			iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+			lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+			keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+			tc.lose(t, cfg.InstanceDir)
+			fakeVM(t, c, 4100, 900, "", "iso", "fc-tap-0")
+			orphan := fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.StartNetworkPolicy(ctx)
+
+			// An orphan VM of this server: held, the tables kept, its TAP
+			// (and only it) down, and logged.
+			held := c.netpol.Held()
+			if !strings.Contains(held, "pid 4101") || !strings.Contains(held, "fc-tap-1") {
+				t.Fatalf("held = %q, want it to name the orphan VM", held)
+			}
+			if n := nftApplies(f); n != 0 || !f.installed {
+				t.Fatalf("%d applies, installed %v: the tables were not kept", n, f.installed)
+			}
+			if got := strings.Join(*links, ","); got != "fc-tap-1 down" {
+				t.Errorf("links = %q, want only the orphan's TAP down", got)
+			}
+			if !strings.Contains(logs.String(), "no readable record explains it") {
+				t.Errorf("not logged:\n%s", logs.String())
+			}
+
+			// The tables are deleted while held (a firewall reload): still
+			// held, the orphan's TAP set down again on every tick.
+			f.mu.Lock()
+			f.installed, f.script = false, ""
+			f.mu.Unlock()
+			for i := 0; i < 3; i++ {
+				*links = nil
+				c.checkNetworkPolicy(ctx)
+				if !strings.Contains(strings.Join(*links, ","), "fc-tap-1 down") {
+					t.Errorf("tick %d: links = %q, want the orphan's TAP set down", i, strings.Join(*links, ","))
+				}
+				if c.netpol.Held() == "" {
+					t.Fatalf("tick %d: the hold ended with the orphan still running", i)
+				}
+			}
+			if n := strings.Count(logs.String(), "have no readable record; their TAPs stay down"); n > 1 {
+				t.Errorf("the held tick logged it %d times", n)
+			}
+
+			// A pid reused by another process (another start time) is not
+			// the orphan: it has exited, and the hold ends; the rebuild
+			// no longer names its shed.
+			killFakeVM(t, c, orphan.pid)
+			fakeProc(t, c.procRootDir(), orphan.pid, 99999, []string{"/bin/sleep", "1000"}, "")
+			*links = nil
+			tickUntilReleased(t, c)
+			script := f.last(t)
+			if strings.Contains(script, "172.30.0.3") || !strings.Contains(script, "172.30.0.2") {
+				t.Errorf("rebuild after the orphan exited:\n%s", script)
+			}
+			if got := strings.Join(*links, ","); strings.Contains(got, "fc-tap-1 up") {
+				t.Errorf("links = %q: the orphan's TAP came up", got)
+			}
+		})
+	}
+
+	// The orphan's record reads again: it is explained, and the hold ends
+	// with its rules in the rebuild.
+	t.Run("record reads again", func(t *testing.T) {
+		c, cfg := newP9TeardownClient(t)
+		f, _ := withFakeNetpol(c, netpolicy.Open)
+		iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+		lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+		keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+		_ = os.Remove(MetadataPath(cfg.InstanceDir, "lost"))
+		fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.StartNetworkPolicy(ctx)
+		if c.netpol.Held() == "" {
+			t.Fatal("not held")
+		}
+		writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+		tickUntilReleased(t, c)
+		if script := f.last(t); !strings.Contains(script, "172.30.0.3") {
+			t.Errorf("the rebuild dropped the shed whose record reads again:\n%s", script)
+		}
+	})
+
+	// A sibling server's VM, with a TAP name that collides with a stale
+	// entry of this server's tables: no hold, no set-down.
+	t.Run("sibling server's VM", func(t *testing.T) {
+		c, cfg := newP9TeardownClient(t)
+		f, links := withFakeNetpol(c, netpolicy.Open)
+		iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+		gone := writeNetInstance(t, cfg.InstanceDir, "gone", config.StatusRunning, "none", 1)
+		keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(gone, netpolicy.None))
+		_ = os.RemoveAll(InstanceDir(cfg.InstanceDir, "gone"))
+		fakeVM(t, c, 4100, 900, "", "iso", "fc-tap-0")
+		fakeVM(t, c, 5101, 901, filepath.Join(t.TempDir(), "other-server"), "gone", "fc-tap-1")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.StartNetworkPolicy(ctx)
+		if c.netpol.Held() != "" {
+			t.Errorf("held = %q for another server's VM", c.netpol.Held())
+		}
+		if strings.Contains(strings.Join(*links, ","), "fc-tap-1") {
+			t.Errorf("links = %q: another server's TAP was touched", strings.Join(*links, ","))
+		}
+		if script := f.last(t); strings.Contains(script, "172.30.0.3") {
+			t.Errorf("the rebuild kept the stale entry:\n%s", script)
+		}
+	})
+
+	// A TAP with no VM process (a create interrupted before its VM started,
+	// or a deleted shed's stale entry): no hold; the rebuild drops it.
+	t.Run("TAP with no process", func(t *testing.T) {
+		c, cfg := newP9TeardownClient(t)
+		f, links := withFakeNetpol(c, netpolicy.Open)
+		iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+		gone := writeNetInstance(t, cfg.InstanceDir, "gone", config.StatusRunning, "none", 1)
+		keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(gone, netpolicy.None))
+		_ = os.RemoveAll(InstanceDir(cfg.InstanceDir, "gone"))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.StartNetworkPolicy(ctx)
+		if c.netpol.Held() != "" {
+			t.Errorf("held = %q for a TAP with no process", c.netpol.Held())
+		}
+		if strings.Contains(strings.Join(*links, ","), "fc-tap-1") {
+			t.Errorf("links = %q", strings.Join(*links, ","))
+		}
+		if script := f.last(t); strings.Contains(script, "172.30.0.3") {
+			t.Errorf("the rebuild kept the stale entry:\n%s", script)
+		}
+	})
+
+	// A VM whose record names another TAP than the one it holds is not
+	// explained by it.
+	t.Run("record names another TAP", func(t *testing.T) {
+		c, cfg := newP9TeardownClient(t)
+		_, links := withFakeNetpol(c, netpolicy.Open)
+		writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+		fakeVM(t, c, 4100, 900, "", "iso", "fc-tap-5")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.StartNetworkPolicy(ctx)
+		if !strings.Contains(c.netpol.Held(), "fc-tap-5") {
+			t.Errorf("held = %q", c.netpol.Held())
+		}
+		if got := strings.Join(*links, ","); !strings.Contains(got, "fc-tap-5 down") {
+			t.Errorf("links = %q", got)
+		}
+	})
+
+	// /proc cannot be read at all: held (fail closed), and logged.
+	t.Run("process table unreadable", func(t *testing.T) {
+		logs := captureLog(t)
+		c, cfg := newP9TeardownClient(t)
+		_, _ = withFakeNetpol(c, netpolicy.Open)
+		writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+		c.procRoot = filepath.Join(t.TempDir(), "no-proc")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c.StartNetworkPolicy(ctx)
+		if !strings.Contains(c.netpol.Held(), "VM processes could not be read") {
+			t.Errorf("held = %q, want held", c.netpol.Held())
+		}
+		if !strings.Contains(logs.String(), "fail closed") {
+			t.Errorf("not logged:\n%s", logs.String())
+		}
+		// The watch keeps it held while /proc stays unreadable, and ends
+		// the hold once it reads.
+		for i := 0; i < 3; i++ {
+			c.checkNetworkPolicy(ctx)
+		}
+		if c.netpol.Held() == "" {
+			t.Fatal("the hold ended with /proc unreadable")
+		}
+		if n := strings.Count(logs.String(), "cannot read this server's VM processes"); n != 1 {
+			t.Errorf("logged %d times", n)
+		}
+		c.procRoot = t.TempDir()
+		tickUntilReleased(t, c)
+	})
+}
+
+// The watch's held rebuild is bounded by the watch's repair limit, not the
+// ordinary apply's: an apply that stalls gives up within the limit, the
+// rules stay held, and their TAPs go down; the next tick tries again.
+func TestNetpolStalledHeldRebuildIsBounded(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if c.netpol.Held() == "" {
+		t.Fatal("not held")
+	}
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	f.mu.Lock()
+	f.applyHang = true
+	f.mu.Unlock()
+	*links = nil
+	// The first tick may only start the metadata scan; the tick that takes
+	// its result runs the rebuild, which stalls.
+	var slowest time.Duration
+	for i := 0; i < 5 && nftHangs(f) == 0; i++ {
+		start := time.Now()
+		c.checkNetworkPolicy(ctx)
+		slowest = max(slowest, time.Since(start))
+	}
+	if nftHangs(f) == 0 {
+		t.Fatal("no held rebuild was tried")
+	}
+	if limit := heldScanWait + 3*netpolicy.FastCheckLimit; slowest > limit {
+		t.Errorf("a tick took %s with the apply stalled, want under %s", slowest, limit)
+	}
+	if c.netpol.Held() == "" {
+		t.Fatal("the hold ended although the rebuild stalled")
+	}
+	if got := strings.Join(*links, ","); !strings.Contains(got, "fc-tap-0 down") || !strings.Contains(got, "fc-tap-1 down") || strings.Contains(got, " up") {
+		t.Errorf("links = %q, want every held TAP down and nothing up", got)
+	}
+	// A guarded start while a recovery is stalled is refused at once with
+	// the enforcement error (503), not queued behind it.
+	hangs := nftHangs(f)
+	tick := make(chan struct{})
+	go func() {
+		c.checkNetworkPolicy(ctx)
+		close(tick)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); nftHangs(f) == hangs && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if nftHangs(f) == hangs {
+		t.Fatal("the next recovery never started")
+	}
+	newShed := writeNetInstance(t, cfg.InstanceDir, "new", config.StatusStopped, "isolated", 3)
+	start := time.Now()
+	err := c.ensureGuardedForStart(ctx, newShed)
+	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("guarded start during a stalled recovery = %v, want the enforcement error (503)", err)
+	}
+	if took := time.Since(start); took > netpolicy.FastCheckLimit/2 {
+		t.Errorf("the refusal waited %s", took)
+	}
+	<-tick
+	if c.netpol.Held() == "" {
+		t.Fatal("the hold ended although the recovery stalled")
+	}
+	_ = os.RemoveAll(InstanceDir(cfg.InstanceDir, "new"))
+	f.mu.Lock()
+	f.applyHang = false
+	f.mu.Unlock()
+	*links = nil
+	tickUntilReleased(t, c)
+	if got := strings.Join(*links, ","); !strings.HasSuffix(got, "fc-tap-0 up,fc-tap-1 up") {
+		t.Errorf("links = %q, want the TAPs up once the rebuild applied", got)
+	}
+}
+
+// nftHangs counts the applies that reached the fake while it hung them.
+func nftHangs(f *fakeNFT) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.applyHang {
+		return 0
+	}
+	n := 0
+	for _, c := range f.calls {
+		if c == "-f -" {
+			n++
+		}
+	}
+	return n - len(f.edits)
+}
+
+// The watch's timer runs at the slow interval on a server with no closed
+// shed (open sheds only, or isolated ones), and at the fast one from the
+// moment a closed shed exists until it is gone.
+func TestNetpolWatchWakesSlowlyWithoutAClosedShed(t *testing.T) {
+	const fast, slow = 5 * time.Millisecond, 250 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		profile string
+	}{
+		{"open only", "open"},
+		{"isolated only", "isolated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cfg := newP9TeardownClient(t)
+			withFakeNetpol(c, netpolicy.Open)
+			meta := writeNetInstance(t, cfg.InstanceDir, "a", config.StatusRunning, tc.profile, 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.StartNetworkPolicy(ctx) // its own loop ticks hourly in tests
+			var wakes atomicCounter
+			c.netpolSt.onWake = wakes.add
+			loopCtx, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() {
+				c.networkPolicyLoop(loopCtx, fast, slow)
+				close(done)
+			}()
+			defer func() {
+				stop()
+				<-done
+			}()
+			time.Sleep(600 * time.Millisecond)
+			if n := wakes.get(); n > 4 {
+				t.Errorf("%d wakes in 600ms, want the slow interval (%s): at most 4", n, slow)
+			}
+			// A none shed: the watch goes fast at once.
+			before := wakes.get()
+			none := writeNetInstance(t, cfg.InstanceDir, "v", config.StatusRunning, "none", 1)
+			if err := c.ensureGuardedForStart(ctx, none); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			if n := wakes.get() - before; n < 10 {
+				t.Errorf("%d wakes in 200ms with a none shed, want the fast interval (%s)", n, fast)
+			}
+			// Gone again: back to slow.
+			if err := c.netpol.Remove(ctx, "v"); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond) // the tick in flight
+			before = wakes.get()
+			time.Sleep(400 * time.Millisecond)
+			if n := wakes.get() - before; n > 3 {
+				t.Errorf("%d wakes in 400ms after the none shed went, want the slow interval", n)
+			}
+			_ = meta
+		})
+	}
+}
+
+// Re-review finding 9: every wake of the slow timer runs the check, the
+// first included (its ticker starts just before the loop records its last
+// check, so an elapsed-time test would skip it and leave a lost table for a
+// second interval). A table lost right after start is repaired at the first
+// slow wake.
+func TestNetpolFirstSlowWakeRepairsAMissingTable(t *testing.T) {
+	const fast, slow = 5 * time.Millisecond, 300 * time.Millisecond
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "a", config.StatusRunning, "isolated", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx) // its own loop ticks hourly in tests
+	if !f.installed {
+		t.Fatal("not installed")
+	}
+	before := nftApplies(f)
+	f.mu.Lock()
+	f.installed, f.script = false, ""
+	f.mu.Unlock()
+	var wakes atomicCounter
+	c.netpolSt.onWake = wakes.add
+	loopCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		c.networkPolicyLoop(loopCtx, fast, slow)
+		close(done)
+	}()
+	defer func() {
+		stop()
+		<-done
+	}()
+	deadline := time.Now().Add(slow + time.Second)
+	for wakes.get() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if wakes.get() == 0 {
+		t.Fatal("the loop never woke")
+	}
+	// Well before a second slow wake.
+	deadline = time.Now().Add(slow / 2)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		installed := f.installed
+		f.mu.Unlock()
+		if installed {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.mu.Lock()
+	installed := f.installed
+	f.mu.Unlock()
+	if !installed || nftApplies(f) <= before || wakes.get() != 1 {
+		t.Errorf("after the first slow wake: installed %v, %d applies (was %d), %d wakes", installed, nftApplies(f), before, wakes.get())
+	}
+}
+
+type atomicCounter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (a *atomicCounter) add() {
+	a.mu.Lock()
+	a.n++
+	a.mu.Unlock()
+}
+
+func (a *atomicCounter) get() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.n
 }

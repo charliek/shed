@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -90,7 +91,12 @@ func (b *recBackend) act(ctx context.Context, op, name string) error {
 	return nil
 }
 
-func (b *recBackend) Type() Type   { return TypeFirecracker }
+func (b *recBackend) Type() Type { return TypeFirecracker }
+
+// SupportsNetworkProfile answers as the Firecracker backend does.
+func (b *recBackend) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
 func (b *recBackend) Close() error { b.record(context.Background(), "Close"); return nil }
 
 func (b *recBackend) CreateShed(ctx context.Context, req config.CreateShedRequest) (*config.Shed, error) {
@@ -276,15 +282,6 @@ func (b *recBackend) DeleteSnapshot(ctx context.Context, name string) error {
 	}
 	b.record(ctx, "DeleteSnapshot")
 	return nil
-}
-
-// The egress capability.
-func (b *recBackend) SetShedEgress(ctx context.Context, name string, _ []string) (*config.Shed, error) {
-	return nil, b.act(ctx, "SetShedEgress", name)
-}
-
-func (b *recBackend) ClearShedEgress(ctx context.Context, name string) (*config.Shed, error) {
-	return nil, b.act(ctx, "ClearShedEgress", name)
 }
 
 // The provision capability: admission records the act (with the context
@@ -564,26 +561,6 @@ func TestGuardDeleteAndRecreateBetweenLookupAndAction(t *testing.T) {
 			}
 		})
 	}
-	// The egress capability, which also acts.
-	for _, op := range []string{"SetShedEgress", "ClearShedEgress"} {
-		b, g := fixture()
-		g.SetBeforeAct(func(_, shed string) {
-			b.put(config.Shed{Name: "box", User: "bob", CreatedAt: t0.Add(time.Minute)})
-		})
-		ec, ok := AsEgressController(g)
-		if !ok {
-			t.Fatal("the guard hides the egress capability")
-		}
-		var err error
-		if op == "SetShedEgress" {
-			_, err = ec.SetShedEgress(as(alice), "box", []string{"base"})
-		} else {
-			_, err = ec.ClearShedEgress(as(alice), "box")
-		}
-		if !errors.Is(err, config.ErrShedNotFoundSentinel) || len(b.acted()) != 0 {
-			t.Errorf("%s across a recreate: %v, calls %v", op, err, b.acted())
-		}
-	}
 }
 
 // TestGuardOwnershipChangeBetweenLookupAndAction: the shed keeps its
@@ -612,22 +589,6 @@ func TestGuardOwnershipChangeBetweenLookupAndAction(t *testing.T) {
 				t.Errorf("%s acted on a shed that is no longer alice's: %v", name, got)
 			}
 		})
-	}
-	for _, op := range []string{"SetShedEgress", "ClearShedEgress"} {
-		b, g := fixture()
-		g.SetBeforeAct(func(_, _ string) {
-			b.put(config.Shed{Name: "box", User: config.UserUnresolved, CreatedAt: t0})
-		})
-		ec, _ := AsEgressController(g)
-		var err error
-		if op == "SetShedEgress" {
-			_, err = ec.SetShedEgress(as(alice), "box", []string{"base"})
-		} else {
-			_, err = ec.ClearShedEgress(as(alice), "box")
-		}
-		if !errors.Is(err, config.ErrShedNotFoundSentinel) || len(b.acted()) != 0 {
-			t.Errorf("%s after box became unresolved: %v, calls %v", op, err, b.acted())
-		}
 	}
 }
 
@@ -982,9 +943,6 @@ func TestGuardKeepsOptionalInterfaces(t *testing.T) {
 	}
 	if !SupportsNetworkProfile(NewGuard(rep), config.NetworkProfileIsolated) || SupportsNetworkProfile(NewGuard(rep), config.NetworkProfileOpen) {
 		t.Error("network profiles not read through the guard")
-	}
-	if _, ok := AsEgressController(NewGuard(rep)); !ok {
-		t.Error("the egress capability is hidden by the guard")
 	}
 	if Guarded(NewGuard(plain)) == nil || Guarded(nil) != nil {
 		t.Error("Guarded")

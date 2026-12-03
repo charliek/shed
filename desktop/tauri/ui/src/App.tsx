@@ -36,7 +36,6 @@ import {
 import { RoostLine, RoostConsentDialog, Toast } from "@/components/RoostBootstrap";
 import { DeliveryBadge, ShedDeliveryDetail, provisionRunOf, useShedDelivery, type ShedDeliveryState } from "@/components/ShedDelivery";
 import { readDelivery } from "@/lib/delivery";
-import { ShedEgressDetail } from "@/components/ShedEgress";
 import {
   CloudDeleteConfirm, CloudUsageLine, deleteFailureWords, ShedCloudDetail, shedIncarnation, useCloudExtends, useCloudUsage,
   useReportCloudUsage, type CloudExtends,
@@ -47,7 +46,6 @@ import {
   EMPTY_FEED, actorText, appendPage, deliveryText, errorText, outcomeTone, readPage,
   type ActivityFeed,
 } from "@/lib/activity";
-import { profileSummary } from "@/lib/egress";
 import {
   roostBootstrap, roostPreview, roostProgressSteps, roostToastFor, roostDumpRow,
   reportShedRoost, renderedText, useRoostBoard,
@@ -56,14 +54,13 @@ import {
 import {
   useUiBridge, shedAction, deleteShedStrict, fetchSystemDf, fetchHostRows, openTerminal,
   createStart, createStatus, createCancel, fetchHosts,
-  fetchEgressProfiles, reportEgress, reportCreateSheet, inTauri, listServerActivity, reportActivity, reportScrolled,
+  reportCreateSheet, inTauri, listServerActivity, reportActivity, reportScrolled,
   openPreferences, setAppearanceState,
   sessionKey, reportAgents, useRcSessions,
   crazeCreate, crazeOpenTerminal, crazeReopen, crazeSaved, laneFailure,
   shedsEmptyState, hostFailureFor,
   type Pane, type Shed, type HostDiskUsage, type HostFailure,
   type Modal, type CreateProgress,
-  type HostEgressProfiles,
   type RcSession, type RcState,
   type MachineStatus, type AgentsLoad, type ShedCrazeEntry,
   agentsEmptyState,
@@ -434,7 +431,7 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                 const busy = isBusy(s);
                 const dotColor = running ? "var(--shed-ok)" : busy ? "var(--shed-attention)" : "var(--shed-text-muted)";
                 const delivery = readDelivery(s.delivery);
-                // The row's detail: its delivery (when it has a record) and its egress.
+                // The row's detail: a cloud shed's machine, and its delivery (when it has a record).
                 const detailShown = dlv.open?.server === s.host && dlv.open?.shed === s.name;
                 const toggleDetail = () => dlv.setOpen(detailShown ? null : { server: s.host, shed: s.name });
                 return (
@@ -450,7 +447,7 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                         {s.image && <ImageChip>{s.image}</ImageChip>}
                         {delivery ? (
                           <DeliveryBadge rec={delivery} open={detailShown} onToggle={toggleDetail} />
-                        ) : (
+                        ) : cloud && (
                           <button
                             type="button"
                             onClick={toggleDetail}
@@ -527,12 +524,8 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                       )}
                     </div>
                   </div>
-                  {/* The egress section leads: it is short, and the delivery's item
-                      table below it can be long. Keyed by the incarnation: a shed
-                      created again under its name is another shed, and starts with
-                      none of the old one's blocks. */}
-                  {/* A cloud row's detail leads with its machine and Extend; it has no
-                      egress section (a remote server has no egress control). */}
+                  {/* A cloud row's detail leads with its machine and Extend. Keyed by the
+                      incarnation: a shed created again under its name is another shed. */}
                   {detailShown && cloud && (
                     <ShedCloudDetail
                       key={`${s.host}/${s.name}/${s.created_at ?? ""}`}
@@ -541,9 +534,6 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                       run={cloudExtends.runOf(s)}
                       onExtend={(hours) => cloudExtends.extend(s, hours, refresh)}
                     />
-                  )}
-                  {detailShown && !cloud && (
-                    <ShedEgressDetail key={`${s.host}/${s.name}/${s.created_at ?? ""}`} shed={s} />
                   )}
                   {detailShown && delivery && (
                     <ShedDeliveryDetail
@@ -1067,130 +1057,15 @@ function ActivityPane() {
 }
 
 /* ---- System pane ---------------------------------------------------------- */
-/** The config|user source badge of an egress profile (user = accent tint, config = neutral). */
-function SourceBadge({ source }: { source: string }) {
-  const user = source === "user";
-  return (
-    <span
-      className="flex-none rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold leading-none"
-      style={{
-        background: user ? "var(--shed-accent-subtle)" : "var(--shed-inset)",
-        color: user ? "var(--shed-accent)" : "var(--shed-text-secondary)",
-      }}
-    >
-      {source}
-    </span>
-  );
-}
-
-/** Every server's egress profiles (config baseline and user-managed), view-only: they
- *  are managed with `shed egress profile`. A server that could not list them (egress
- *  not enabled, unreachable) says so in its own row. */
-function EgressProfilesSection({ hosts, loaded }: { hosts: HostEgressProfiles[]; loaded: boolean }) {
-  const root = useRef<HTMLDivElement>(null);
-  const key = JSON.stringify([hosts, loaded]);
-  // Report what was RENDERED, read back off the section's own nodes after the commit,
-  // so a field the pane does not show cannot pass as shown.
-  useEffect(() => {
-    const el = root.current;
-    if (!loaded || !el) return;
-    const text = (n: Element, f: string) => n.querySelector(`[data-field="${f}"]`)?.textContent ?? null;
-    const items = (n: Element, f: string) =>
-      Array.from(n.querySelectorAll(`[data-field="${f}"] [data-item]`)).map((i) => i.textContent ?? "");
-    reportEgress({
-      profiles: Array.from(el.querySelectorAll<HTMLElement>("[data-egress-profile]")).map((n) => ({
-        host: n.dataset.egressHost ?? "",
-        name: text(n, "name") ?? "",
-        source: text(n, "source") ?? "",
-        mode: text(n, "mode"),
-        allow: items(n, "allow"),
-        deny: items(n, "deny"),
-        rule: text(n, "rule"),
-      })),
-      errors: Array.from(el.querySelectorAll<HTMLElement>("[data-egress-host-error]")).map((n) => ({
-        host: n.dataset.egressHostError ?? "",
-        error: n.textContent ?? "",
-      })),
-    });
-  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportEgress(null), []);
-  return (
-    <div ref={root} className="mt-7" data-system-egress data-scroll-anchor="system-egress">
-      <div className="mb-3 pl-0.5 font-mono text-[11px] font-semibold uppercase leading-none tracking-[.09em] text-shed-text-muted">Egress profiles</div>
-      {!loaded ? (
-        <div className="px-1 py-4 text-[13px] text-shed-text-muted">Loading egress profiles…</div>
-      ) : hosts.length === 0 ? (
-        <div className="px-1 py-4 text-[13px] text-shed-text-muted">No servers are configured.</div>
-      ) : (
-        <div className="flex flex-col gap-3">
-          {hosts.map((h) => (
-            <div key={h.host} className={cn(cardCls, "px-[19px] py-[15px]")} data-egress-host={h.host}>
-              <div className="mb-2 text-[14px] font-semibold text-shed-text">{h.host}</div>
-              {h.error ? (
-                <div className="break-words font-mono text-[12px] leading-relaxed" style={{ color: "var(--shed-danger)" }} data-egress-host-error={h.host}>{h.error}</div>
-              ) : h.profiles.length === 0 ? (
-                <div className="text-[12.5px] text-shed-text-muted">No egress profiles. Define them in the server config or with `shed egress profile set`.</div>
-              ) : (
-                <div className="flex flex-col gap-2.5">
-                  {h.profiles.map((p) => (
-                    <div key={`${p.source}/${p.name}`} data-egress-profile={`${h.host}/${p.name}`} data-egress-host={h.host}>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13.5px] font-semibold text-shed-text" data-field="name">{p.name}</span>
-                        <span data-field="source" className="contents"><SourceBadge source={p.source} /></span>
-                        <span className="font-mono text-[11px] text-shed-text-muted">{profileSummary(p.profile)}</span>
-                      </div>
-                      {p.profile.mode && (
-                        <div className="mt-0.5 font-mono text-[12px] leading-relaxed text-shed-text-secondary">
-                          <span className="text-shed-text-muted">mode </span>
-                          <span data-field="mode">{p.profile.mode}</span>
-                        </div>
-                      )}
-                      {(["allow", "deny"] as const).map((k) =>
-                        (p.profile[k] ?? []).length ? (
-                          <div key={k} className="mt-0.5 font-mono text-[12px] leading-relaxed text-shed-text-secondary">
-                            <span className="text-shed-text-muted">{k} </span>
-                            <span data-field={k}>
-                              {(p.profile[k] ?? []).map((item, i) => (
-                                <span key={i}>{i > 0 && ", "}<span data-item>{item}</span></span>
-                              ))}
-                            </span>
-                          </div>
-                        ) : null,
-                      )}
-                      {p.profile.rule && (
-                        <div className="mt-0.5 break-words font-mono text-[12px] leading-relaxed text-shed-text-secondary">
-                          <span className="text-shed-text-muted">rule </span>
-                          <span data-field="rule">{p.profile.rule}</span>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function SystemPane({ sheds }: { sheds: Shed[] }) {
   const [rows, setRows] = useState<HostDiskUsage[]>([]);
   // Generation guard (as in useUiBridge's fetchSheds): a slower earlier Refresh
   // can't resolve last and overwrite a newer fetch with stale rows.
-  const [egress, setEgress] = useState<HostEgressProfiles[]>([]);
-  const [egressLoaded, setEgressLoaded] = useState(false);
   const gen = useRef(0);
   const load = useCallback(() => {
     const g = ++gen.current;
     void fetchSystemDf().then((r) => {
       if (g === gen.current) setRows(r);
-    });
-    void fetchEgressProfiles().then((r) => {
-      if (g !== gen.current) return;
-      setEgress(r);
-      setEgressLoaded(true);
     });
   }, []);
   useEffect(() => load(), [load]);
@@ -1204,7 +1079,7 @@ function SystemPane({ sheds }: { sheds: Shed[] }) {
     <div>
       <PageHead
         title="System"
-        sub="Disk usage per server (images, sheds, snapshots, orphans), and each server's egress profiles."
+        sub="Disk usage per server (images, sheds, snapshots, orphans)."
         right={<HeadAction icon={RefreshCw} label="Refresh" color="var(--shed-accent)" onClick={load} />}
       />
       <div className="flex flex-col gap-3">
@@ -1243,7 +1118,6 @@ function SystemPane({ sheds }: { sheds: Shed[] }) {
           );
         })}
       </div>
-      <EgressProfilesSection hosts={egress} loaded={egressLoaded} />
     </div>
   );
 }

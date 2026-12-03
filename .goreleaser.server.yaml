@@ -67,23 +67,6 @@ builds:
       post:
         - ./scripts/release/macos-server-app.sh "{{ .Path }}" "{{ .Os }}" "{{ .Arch }}" "{{ .Version }}"
 
-  - id: shed-egress-proxy
-    binary: shed-egress-proxy
-    main: ./cmd/shed-egress-proxy
-    env:
-      - CGO_ENABLED=0
-    goos:
-      - linux
-      - darwin
-    goarch:
-      - amd64
-      - arm64
-    ldflags:
-      - -s -w
-      - -X github.com/charliek/shed/internal/version.Version={{.Version}}
-      - -X github.com/charliek/shed/internal/version.GitCommit={{.ShortCommit}}
-      - -X github.com/charliek/shed/internal/version.BuildDate={{.Date}}
-
   - id: shed-agent
     binary: shed-agent
     main: ./cmd/shed-agent
@@ -132,7 +115,6 @@ archives:
     ids:
       - shed
       - shed-server
-      - shed-egress-proxy
     formats:
       - tar.gz
     name_template: "shed-homebrew_{{ .Os }}_{{ .Arch }}"
@@ -175,7 +157,6 @@ brews:
       else
         bin.install "shed-server"
       end
-      bin.install "shed-egress-proxy"
       (etc/"shed").mkpath
       unless (etc/"shed/server.yaml").exist?
         if OS.mac?
@@ -376,7 +357,6 @@ nfpms:
     ids:
       - shed
       - shed-server
-      - shed-egress-proxy
     # v0.5.2 moved mkfs.erofs into the publisher-side
     # shed-build-tools container. Hosts no longer need erofs-utils
     # — the rootfs erofs ships as a content-addressed OCI blob.

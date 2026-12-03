@@ -36,8 +36,7 @@ Client (`shed`) commands only. Server operation (`shed-server setup/serve/instal
 | `--cpus <n>` / `--memory <MB>` | Resource overrides |
 | `--upper-size <size>` | Size of the per-shed writable upper layer, e.g. `5G`, `20G` (default: server config) |
 | `--mounts <all\|none\|a,b>` | Server mounts (the server config's `mounts:`, e.g. `claude`, `gh`) the shed gets; default `all`. `none` or a list needs a server that supports mount selection |
-| `--network <open\|isolated>` | Network profile, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds; Firecracker servers only |
-| `--egress <profiles\|off>` | Egress-control profiles, comma-separated (server must have egress enabled) |
+| `--network <open\|isolated\|gated\|none>` | Network mode, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds (Firecracker and remote servers); `none` = no network at all (Firecracker only; sessions still work over vsock); `gated` is reserved and refused by every server for now |
 | `--sync-profile <name>` | Profile to sync after create (default `default`) |
 | `--no-sync` / `--no-provision` | Skip sync / skip provisioning hooks |
 | `--timeout <dur>` | Create timeout, e.g. `30s`, `5m`, `30m` (default `10m`) |
@@ -60,7 +59,7 @@ shed create untrusted --repo https://github.com/someone/tool.git --mounts none -
 
 `shed list -v` shows `OWNER` (a service client, or `-`), `USER` (the person the
 shed belongs to, when a listed shed has one), `MOUNTS` (`all`, `none` or names)
-and `NETWORK` (`open`/`isolated`) columns.
+and `NETWORK` (`open`/`isolated`/`none`) columns.
 
 On a server with users you see only your own sheds (an admin sees all, and may
 stop and delete but not enter others'). A user who is not an admin is refused

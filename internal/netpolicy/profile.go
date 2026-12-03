@@ -21,7 +21,8 @@ import (
 	"github.com/charliek/shed/internal/config"
 )
 
-// Profile is a shed's network profile.
+// Profile is a shed's network mode (the wire and the metadata keep the word
+// "profile").
 type Profile string
 
 const (
@@ -30,20 +31,38 @@ const (
 	// Isolated gives the guest the internet and nothing else, and guards its
 	// address against spoofing (a "guarded" shed).
 	Isolated Profile = config.NetworkProfileIsolated
+	// Gated will let the guest reach only the hosts in its rule sets,
+	// through the gate. This build renders no gate, so a stored gated shed
+	// (only possible after a rollback from a later build) is fenced as None:
+	// stricter, never looser.
+	Gated Profile = config.NetworkProfileGated
+	// None gives the guest no network: a guarded shed whose address is also
+	// in closed4, so nothing is forwarded to or from it and the host accepts
+	// only its own host_allow ports (9P).
+	None Profile = config.NetworkProfileNone
 )
 
-// Parse returns the profile called s; "" is Open.
+// Parse returns the mode called s; "" is Open.
 func Parse(s string) (Profile, error) {
 	switch s {
 	case "", config.NetworkProfileOpen:
 		return Open, nil
 	case config.NetworkProfileIsolated:
 		return Isolated, nil
+	case config.NetworkProfileGated:
+		return Gated, nil
+	case config.NetworkProfileNone:
+		return None, nil
 	default:
-		return "", fmt.Errorf("unknown network profile %q (must be %s or %s)", s, Open, Isolated)
+		return "", fmt.Errorf("unknown network mode %q (must be %s)", s, config.NetworkProfileChoices())
 	}
 }
 
-// Guarded reports whether a shed with profile p needs rules (any profile
-// other than open).
+// Guarded reports whether a shed with mode p needs rules (any mode other
+// than open).
 func (p Profile) Guarded() bool { return p != Open && p != "" }
+
+// Closed reports whether a shed with mode p is in closed4: none, and gated
+// until the gate is rendered. No rule accepts a packet of a closed shed
+// because its connection is established.
+func (p Profile) Closed() bool { return p == None || p == Gated }

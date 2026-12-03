@@ -30,21 +30,6 @@ import (
 // It wraps a *Client and carries the per-create resolved values
 // (cpus / memory / upper-size) inside `vzPreFlight` so subsequent
 // hooks don't re-derive them.
-// vzEgressGateway / vzEgressSubnet are the macOS vmnet shared-mode defaults the
-// guest reaches the host on. vmnet does not expose these per-shed, so we assume
-// the default subnet; a non-default vmnet config would need a config override
-// (the proxy bind fails loudly if the gateway IP is wrong — never silently).
-const (
-	vzEgressGateway = "192.168.64.1"
-	vzEgressSubnet  = "192.168.64.0/24"
-)
-
-// egressGatewaySubnet returns the gateway IP + subnet CIDR the guest reaches the
-// host (proxy) on. For VZ these are the vmnet shared-mode defaults.
-func (c *Client) egressGatewaySubnet() (gateway, subnet string) {
-	return vzEgressGateway, vzEgressSubnet
-}
-
 type vzCreator struct {
 	c *Client
 }
@@ -396,9 +381,8 @@ func (b *vzCreator) FinalizeStartedVM(ctx context.Context, metaRaw orchestrator.
 		return nil
 	})
 	// SetupCredentials, later in the sequence, opens the shed's message
-	// channel; a failure after it (egress setup) must not leave the channel
-	// behind for the next shed created under this name. A no-op when no
-	// channel was opened.
+	// channel; a failure after it must not leave the channel behind for the
+	// next shed created under this name. A no-op when no channel was opened.
 	cleanup.Register("stop message channel", func() error {
 		b.c.credMgr.StopListener(shedName)
 		return nil
@@ -433,38 +417,6 @@ func (b *vzCreator) SetupCredentials(ctx context.Context, req config.CreateShedR
 	b.c.credMgr.SetupCredentials(ctx, agent, req.Name, dirCreds, b.c.mountVirtioFSCredential, vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
 }
 
-// ConfigureEgressProxy opens this shed's egress proxy listener and injects the
-// proxy env when egress control is enabled and profiles resolve to a non-empty
-// policy. Failable: a configure/inject error aborts the create (the listener
-// teardown is registered on cleanup). No-op when egress is disabled or off for
-// this shed.
-func (b *vzCreator) ConfigureEgressProxy(ctx context.Context, req config.CreateShedRequest, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle, cleanup *backend.Cleanup) error {
-	if b.c.egressMgr == nil {
-		return nil
-	}
-	specs, err := b.c.serverCfg.Egress.ResolveProfiles(req.Egress, b.c.userProfiles())
-	if err != nil {
-		return fmt.Errorf("egress: resolve profiles: %w", err)
-	}
-	if len(specs) == 0 {
-		return nil // egress off for this shed
-	}
-	meta := metaRaw.(*vzMetaHandle).meta
-	agent := b.c.newAgentClient(meta.Name)
-	gateway, subnet := b.c.egressGatewaySubnet()
-	port, token, _, err := vmutil.SetupEgress(ctx, b.c.egressMgr, agent, meta.Name, meta.CreatedAt, meta.EgressPort, meta.EgressToken, gateway, subnet, specs, cleanup)
-	if err != nil {
-		return fmt.Errorf("egress: %w", err)
-	}
-	meta.EgressProfiles = req.Egress
-	meta.EgressPort = port
-	meta.EgressToken = token
-	if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
-		return fmt.Errorf("egress: save metadata: %w", err)
-	}
-	return nil
-}
-
 // ResetGeneration is the new shed's reset generation (orchestrator).
 func (b *vzCreator) ResetGeneration(metaRaw orchestrator.MetadataHandle) uint64 {
 	return metaRaw.(*vzMetaHandle).meta.ResetGen
@@ -476,13 +428,13 @@ func (b *vzCreator) DeliveryService() *delivery.Service { return b.c.deliverySvc
 // CloneRepo is the clone step: `git clone` inside the guest unless something
 // already stands at the project directory. A failure is a sanitized warning
 // and the create still completes.
-func (b *vzCreator) CloneRepo(ctx context.Context, req config.CreateShedRequest, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle, env []string) delivery.Step {
+func (b *vzCreator) CloneRepo(ctx context.Context, req config.CreateShedRequest, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) delivery.Step {
 	meta := metaRaw.(*vzMetaHandle).meta
 	agent := b.c.newAgentClient(meta.Name)
 	backend.Phase(ctx, "repo")
 	backend.Status(ctx, "Cloning repository...")
 	return vmutil.CloneStep(ctx, agent, req.Repo, func(ctx context.Context) error {
-		return vmutil.CloneRepo(ctx, agent, b.c.serverCfg, req.Repo, req.ServerEnvWithheld(meta.Owner), env)
+		return vmutil.CloneRepo(ctx, agent, b.c.serverCfg, req.Repo, req.ServerEnvWithheld(meta.Owner), nil)
 	})
 }
 
@@ -602,9 +554,8 @@ func (b *vzStarter) PersistRunningState(_ context.Context, metaRaw orchestrator.
 		return nil
 	})
 	// SetupCredentials, later in the sequence, opens the shed's message
-	// channel; a failure after it (egress setup) must not leave the channel
-	// behind for the next shed created under this name. A no-op when no
-	// channel was opened.
+	// channel; a failure after it must not leave the channel behind for the
+	// next shed created under this name. A no-op when no channel was opened.
 	cleanup.Register("stop message channel", func() error {
 		b.c.credMgr.StopListener(shedName)
 		return nil
@@ -658,43 +609,6 @@ func (b *vzStarter) SetupCredentials(ctx context.Context, metaRaw orchestrator.M
 	dirCreds := vmutil.SelectMounts(b.c.serverCfg, meta.MountSelection)
 	agent := b.c.newAgentClient(meta.Name)
 	b.c.credMgr.SetupCredentials(ctx, agent, meta.Name, dirCreds, b.c.mountVirtioFSCredential, vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
-}
-
-// ConfigureEgressProxy re-opens this shed's egress proxy listener on the
-// per-shed port persisted at create time and re-injects the proxy env.
-// Failable + unwinds via cleanup. No-op when egress is disabled or was off for
-// this shed.
-func (b *vzStarter) ConfigureEgressProxy(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle, cleanup *backend.Cleanup) error {
-	if b.c.egressMgr == nil {
-		return nil
-	}
-	meta := metaRaw.(*vzMetaHandle).meta
-	if meta.EgressPort == 0 && len(meta.EgressProfiles) == 0 {
-		return nil // egress was off for this shed
-	}
-	specs, err := b.c.serverCfg.Egress.ResolveProfiles(meta.EgressProfiles, b.c.userProfiles())
-	if err != nil {
-		return fmt.Errorf("egress: resolve profiles: %w", err)
-	}
-	if len(specs) == 0 {
-		return nil
-	}
-	agent := b.c.newAgentClient(meta.Name)
-	gateway, subnet := b.c.egressGatewaySubnet()
-	port, token, _, err := vmutil.SetupEgress(ctx, b.c.egressMgr, agent, meta.Name, meta.CreatedAt, meta.EgressPort, meta.EgressToken, gateway, subnet, specs, cleanup)
-	if err != nil {
-		return fmt.Errorf("egress: %w", err)
-	}
-	// Persist a port/token freshly allocated on start (e.g. after `egress set`
-	// on a stopped shed left EgressPort=0) so it stays stable across restarts.
-	if port != meta.EgressPort || token != meta.EgressToken {
-		meta.EgressPort = port
-		meta.EgressToken = token
-		if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
-			return fmt.Errorf("egress: save metadata: %w", err)
-		}
-	}
-	return nil
 }
 
 // RunStartupHook runs ONLY the `startup` hook from provision.yaml

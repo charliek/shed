@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +35,15 @@ func (remoteLike) WaitSettled(context.Context, string) (*config.Shed, error) {
 }
 
 func (r remoteLike) SupportsNetworkProfile(profile string) bool { return r.profiles[profile] }
+
+// fcLike answers for its network modes as the Firecracker backend does.
+type fcLike struct{ typedBackend }
+
+func (fcLike) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
+
+func newFCLike() fcLike { return fcLike{typedBackend{typ: TypeFirecracker}} }
 
 func newRemoteLike() remoteLike {
 	return remoteLike{
@@ -68,12 +78,20 @@ func TestSupportsNetworkProfile(t *testing.T) {
 		want    bool
 	}{
 		{"nil backend", nil, config.NetworkProfileOpen, false},
-		{"firecracker open", typedBackend{typ: TypeFirecracker}, config.NetworkProfileOpen, true},
-		{"firecracker isolated", typedBackend{typ: TypeFirecracker}, config.NetworkProfileIsolated, true},
+		{"firecracker open", newFCLike(), config.NetworkProfileOpen, true},
+		{"firecracker isolated", newFCLike(), config.NetworkProfileIsolated, true},
+		{"firecracker none", newFCLike(), config.NetworkProfileNone, true},
+		{"firecracker gated (not yet)", newFCLike(), config.NetworkProfileGated, false},
+		{"guarded firecracker none", NewGuard(newFCLike()), config.NetworkProfileNone, true},
+		{"firecracker type without the interface offers open alone", typedBackend{typ: TypeFirecracker}, config.NetworkProfileIsolated, false},
 		{"vz open", typedBackend{typ: TypeVZ}, config.NetworkProfileOpen, true},
 		{"vz isolated", typedBackend{typ: TypeVZ}, config.NetworkProfileIsolated, false},
+		{"vz none", typedBackend{typ: TypeVZ}, config.NetworkProfileNone, false},
 		{"remote open", newRemoteLike(), config.NetworkProfileOpen, true},
 		{"remote isolated", newRemoteLike(), config.NetworkProfileIsolated, true},
+		{"remote none", newRemoteLike(), config.NetworkProfileNone, false},
+		{"remote gated", newRemoteLike(), config.NetworkProfileGated, false},
+		{"not a mode, even if the backend says yes", remoteLike{typedBackend: typedBackend{typ: TypeRemote}, profiles: map[string]bool{"proxy-only": true}}, "proxy-only", false},
 		{"remote type without the interface", typedBackend{typ: TypeRemote}, config.NetworkProfileIsolated, false},
 		{"the interface decides, not the type", openOnly, config.NetworkProfileIsolated, false},
 	}
@@ -86,8 +104,27 @@ func TestSupportsNetworkProfile(t *testing.T) {
 	}
 }
 
+func TestNetworkModes(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		backend Backend
+		want    []string
+	}{
+		{"nil backend", nil, nil},
+		{"firecracker", NewGuard(newFCLike()), []string{"open", "isolated", "none"}},
+		{"vz", typedBackend{typ: TypeVZ}, []string{"open"}},
+		{"remote", newRemoteLike(), []string{"open", "isolated"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NetworkModes(tt.backend); !slices.Equal(got, tt.want) {
+				t.Errorf("NetworkModes = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCapabilitiesOf(t *testing.T) {
-	local := Capabilities{Mounts: true, Snapshots: true, Reset: true, ImageManagement: true, EgressProfiles: true, GuestArch: runtime.GOARCH}
+	local := Capabilities{Mounts: true, Snapshots: true, Reset: true, ImageManagement: true, GuestArch: runtime.GOARCH}
 	fc := local
 	fc.Isolation = IsolationFirewall
 	tests := []struct {
@@ -96,14 +133,14 @@ func TestCapabilitiesOf(t *testing.T) {
 		want    Capabilities
 	}{
 		{"nil backend", nil, Capabilities{}},
-		{"firecracker", typedBackend{typ: TypeFirecracker}, fc},
+		{"firecracker", newFCLike(), fc},
 		{"vz", typedBackend{typ: TypeVZ}, local},
 		{"remote", newRemoteLike(), Capabilities{AsyncLifecycle: true, Isolation: IsolationTopology}},
 		{"guarded remote", NewGuard(newRemoteLike()), Capabilities{AsyncLifecycle: true, Isolation: IsolationTopology}},
 		// A Guard around a Guard is seen through all the way down: still the
 		// remote's capabilities, never a local guest architecture.
 		{"doubly guarded remote", NewGuard(NewGuard(newRemoteLike())), Capabilities{AsyncLifecycle: true, Isolation: IsolationTopology}},
-		{"doubly guarded firecracker", NewGuard(NewGuard(typedBackend{typ: TypeFirecracker})), fc},
+		{"doubly guarded firecracker", NewGuard(NewGuard(newFCLike())), fc},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

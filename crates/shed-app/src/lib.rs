@@ -11,9 +11,9 @@ pub mod timefmt;
 
 pub use auth_modes::{AuthModeRegistry, AuthModeState};
 pub use backend::{
-    source_error_class, source_error_words, Backend, HostDiskUsage, HostEgressProfiles,
-    HostFailure, HostFailureKind, HostSource, RcTarget, Reachability, SourceMachineRow,
-    SourceServiceRow, SOURCE_ERROR_CLASSES, SOURCE_SERVICE_URL_MAX_BYTES,
+    source_error_class, source_error_words, Backend, HostDiskUsage, HostFailure, HostFailureKind,
+    HostSource, RcTarget, Reachability, SourceMachineRow, SourceServiceRow, SOURCE_ERROR_CLASSES,
+    SOURCE_SERVICE_URL_MAX_BYTES,
 };
 pub use cloud::{
     cloud_row, refusal_words, unresolved_extend_words, usage_words, CloudActions, CloudCaps,

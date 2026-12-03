@@ -33,8 +33,8 @@ opencode adapter crate was removed in plan 038; craze is the only lane):
 - **`shed-app`** — the UI-free shed client (`Backend`, `AuthModeRegistry`).
   It has no features. It does not link `roost-ipc` or `shed-lane`.
 - **`shed-desktop-core`** — the toolkit-free shed-only runtime (`ShedId`,
-  `ShedHosts`, `ShedCraze`, `ShedLanes`, shutdown, the delivery runtime, the egress
-  feed and the control-certificate mint). The Tauri shell is a thin
+  `ShedHosts`, `ShedCraze`, `ShedLanes`, shutdown, the delivery runtime
+  and the control-certificate mint). The Tauri shell is a thin
   adapter over it. No `tauri`, no `iced`, no direct `roost-ipc`.
 - **`shed-craze`** — the craze agent-lane adapter. Depends on `shed-lane` only.
 - **`shedctl`** — a headless client for the desktop app's IPC socket, shipped in

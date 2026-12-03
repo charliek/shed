@@ -87,8 +87,8 @@ func spawnTunnelDaemon(shedName string, ports []tunnels.PortMapping) error {
 	cmd.ExtraFiles = []*os.File{readyW}
 	cmd.Env = append(os.Environ(), readyFDEnv+"=3")
 	// New session: detach from the controlling terminal so closing it (SIGHUP)
-	// doesn't kill the tunnel. Deliberately no Pdeathsig — unlike the egress
-	// proxy, this child must outlive its parent.
+	// doesn't kill the tunnel. Deliberately no Pdeathsig: this child must
+	// outlive its parent.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := cmd.Start(); err != nil {

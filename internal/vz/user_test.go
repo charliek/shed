@@ -14,7 +14,6 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -479,88 +478,5 @@ func TestGetShedStaleSaveSparesARestartOnTheSamePID(t *testing.T) {
 	}
 	if onDisk.User != "alice" || !onDisk.CreatedAt.Equal(meta.CreatedAt) {
 		t.Errorf("the restarted shed: user %q created %v, want alice and %v", onDisk.User, onDisk.CreatedAt, meta.CreatedAt)
-	}
-}
-
-// newTestEgressManager is an egress manager over an in-process proxy, so the
-// egress set and clear paths run with no proxy binary.
-func newTestEgressManager(t *testing.T) *egress.Manager {
-	t.Helper()
-	sockDir, err := os.MkdirTemp("", "egress")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sock := filepath.Join(sockDir, "control.sock")
-	ln, err := egress.ListenControl(sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	proxy := egress.NewProxyServer()
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func() { _ = proxy.Serve(conn) }()
-		}
-	}()
-	// The manager supervises a child; `true` stands in for the proxy binary
-	// and exits at once, while the control socket is served above.
-	mgr, err := egress.StartManager(sock, "true", 41000, 41009, nil)
-	if err != nil {
-		t.Fatalf("StartManager: %v", err)
-	}
-	t.Cleanup(func() { _ = mgr.Close() })
-	return mgr
-}
-
-// Egress set and clear hold the shed's lock and end with a read of the shed.
-// When that read finds the recorded VM gone it records the shed stopped under
-// the lock the operation holds, so a snapshot made straight after is not
-// refused as a snapshot of a running shed.
-func TestEgressOnADeadShedRecordsItStopped(t *testing.T) {
-	for _, op := range []string{"clear", "set off"} {
-		t.Run(op, func(t *testing.T) {
-			dir := t.TempDir()
-			c := newUserTestClient(t, dir)
-			c.cfg.SocketDir = t.TempDir()
-			c.serverCfg = &config.ServerConfig{}
-			c.SetEgressManager(newTestEgressManager(t))
-			ctx := context.Background()
-			const name = "mine"
-			saveUserTestShed(t, dir, name, func(m *Metadata) {
-				m.User = "alice"
-				m.Status = config.StatusRunning
-				m.PID = deadVfkitPID(t)
-				m.EgressProfiles = []string{"open"}
-			})
-
-			var shed *config.Shed
-			var err error
-			if op == "clear" {
-				shed, err = c.ClearShedEgress(ctx, name)
-			} else {
-				shed, err = c.SetShedEgress(ctx, name, []string{"off"})
-			}
-			if err != nil {
-				t.Fatalf("egress %s: %v", op, err)
-			}
-			if shed.Status != config.StatusStopped {
-				t.Errorf("egress %s reports status %q, want stopped", op, shed.Status)
-			}
-			if onDisk, err := LoadMetadata(dir, name); err != nil || onDisk.Status != config.StatusStopped || onDisk.PID != 0 {
-				t.Errorf("after egress %s: %+v, %v; want recorded stopped with no pid", op, onDisk, err)
-			}
-			snap, err := c.CreateSnapshot(ctx, config.SnapshotCreateRequest{Name: "snap", SourceShed: name})
-			if err != nil {
-				t.Fatalf("CreateSnapshot straight after egress %s: %v", op, err)
-			}
-			if snap.User != "alice" {
-				t.Errorf("snapshot user %q, want alice", snap.User)
-			}
-		})
 	}
 }

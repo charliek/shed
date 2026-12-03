@@ -124,7 +124,7 @@ A user who is not an admin is refused, with `403 FORBIDDEN` (`admin only:
 | Server mounts | `shed create --mounts <names>`; for a user who is not an admin the default gives none |
 | Images other than the server default or an `image_aliases` name | `shed create --image` |
 | The image store | `shed image pull`, `tag`, `push`, `rm`, `prune` |
-| `shed system prune` and egress profile changes | |
+| `shed system prune` | |
 
 The server's `env_file` variables reach only an admin's `repo` clone; a user
 who is not an admin is not refused, the clone runs without them. `shed system

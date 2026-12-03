@@ -410,9 +410,10 @@ func (b *Backend) Capabilities() backend.Capabilities { return backend.RemoteCap
 // "isolated" means isolation by network topology: no route between sheds and
 // no private route to the server host. Outbound traffic is not filtered, so a
 // shed still reaches any public address, a public port of the server host
-// included; no egress rule exists or is checked. It is refused when the
+// included; no outbound rule exists or is checked. It is refused when the
 // config accepts a firewall rule open to more than the server (mode any, or
-// acknowledged wide ranges).
+// acknowledged wide ranges). gated and none are never offered: no outbound
+// fence exists on a cloud machine.
 func (b *Backend) SupportsNetworkProfile(profile string) bool {
 	switch profile {
 	case config.NetworkProfileOpen:

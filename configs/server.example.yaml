@@ -79,7 +79,7 @@ env_file: ~/.shed/env
 #         name_prefix: "nocturn-"    # required
 #         max_sheds: 4               # required
 #         max_age: 30h               # required: older owned sheds are deleted
-#         network: isolated          # default isolated; must be open on vz
+#         network: isolated          # default isolated; open | isolated | none (gated is refused for now); must be open on vz
 #         server_mounts: []          # default: no server mounts
 #         images: []                 # default: only the default image
 #         caps: {cpus: 4, memory_mb: 8192}
@@ -126,7 +126,7 @@ env_file: ~/.shed/env
 #   max_timeout: 1h
 #   max_concurrent_per_shed: 8
 
-# --- Audit log (audit.jsonl next to egress-audit.jsonl) ---
+# --- Audit log (audit.jsonl) ---
 # On by default in mtls mode (it records shed lifecycle and credential
 # delivery events and feeds GET /api/activity); `enabled: false` turns that
 # default off. Always on when auth.clients is set. exec_argv: "" logs argv[0] and the
@@ -143,13 +143,16 @@ env_file: ~/.shed/env
 # delivery:
 #   timeout: 30s
 
-# --- Network profiles (isolated is Firecracker only) ---
-# isolated: the internet and nothing else (not the host, other sheds, the
-# LAN, the tailnet or cloud metadata). Needs the nft binary and shed-server
-# running as root (the deb's unit does); vz supports only open. Per shed:
-# `shed create --network isolated`. See docs/reference/security.md#network-profiles
+# --- Network modes (isolated and none are Firecracker only; see docs/reference/network.md) ---
+# open: no restrictions. isolated: the internet and nothing else (not the
+# host, other sheds, the LAN, the tailnet or cloud metadata). none: no
+# outbound network at all. gated (only the hosts in its rule sets) is
+# refused for now: no backend enforces it. isolated and none need the nft
+# binary and shed-server running as root (the deb's unit does); vz supports
+# only open. Per shed: `shed create --network isolated`.
+# See docs/reference/security.md#network-profiles
 # network:
-#   default_profile: open      # open | isolated
+#   default_profile: open      # open | isolated | none
 #   allow_cidrs: []            # IPv4 ranges isolated sheds may still reach (forwarded only)
 
 # Terminal configuration (optional)
@@ -215,45 +218,3 @@ log_level: info
 #   # version (see "Images and the server version" above).
 #   pull_policy: missing   # missing (default) | always | never
 #   images_dir: /var/lib/shed/firecracker/images
-
-# --- Egress control (opt-in; Level-1 cooperative HTTP(S)_PROXY) ---
-# Off by default. Set enabled: true to start a shed-egress-proxy child; sheds
-# then opt in with `--egress <profiles>`. default: [] means existing sheds are
-# unaffected. Level 1 is cooperative, NOT a security boundary — see
-# docs/reference/egress.md for the policy language and the bypass inventory.
-# The profiles below are starter examples (real-world sandbox allowlists), not
-# guaranteed-complete safe defaults; run a shed in `audit` first, then tighten.
-# Compose per shed, e.g. `shed create web --egress github,package-registries`.
-egress:
-  enabled: false
-  port_range: "20000-30000"
-  default: []
-  profiles:
-    audit: { mode: audit }                 # allow + log everything (guards still deny)
-
-    ai-agents:                             # Anthropic + OpenAI API & telemetry
-      allow: [api.anthropic.com, statsig.anthropic.com, statsig.com, sentry.io,
-              api.openai.com, auth.openai.com, chatgpt.com]
-
-    github:                                # clone + API + actions + GHCR (apex AND wildcard)
-      allow: [github.com, api.github.com, codeload.github.com,
-              objects.githubusercontent.com, raw.githubusercontent.com,
-              "*.actions.githubusercontent.com", pkg-containers.githubusercontent.com,
-              ghcr.io]
-
-    package-registries:                    # npm, PyPI, Go, Rust, RubyGems, Maven
-      allow: [registry.npmjs.org, pypi.org, files.pythonhosted.org,
-              proxy.golang.org, sum.golang.org, index.golang.org,
-              crates.io, index.crates.io, static.crates.io,
-              rubygems.org, index.rubygems.org,
-              repo.maven.apache.org, repo1.maven.org]
-
-    os-updates:                            # Debian/Ubuntu apt (ports.ubuntu.com = Apple-Silicon arm64)
-      allow: [deb.debian.org, security.debian.org, archive.ubuntu.com,
-              security.ubuntu.com, ports.ubuntu.com, keyserver.ubuntu.com]
-
-    containers:                            # Docker Hub + GHCR + Quay + MCR
-      allow: [registry-1.docker.io, auth.docker.io,
-              production.cloudflare.docker.com, production.cloudfront.docker.com,
-              ghcr.io, pkg-containers.githubusercontent.com,
-              quay.io, cdn.quay.io, mcr.microsoft.com]

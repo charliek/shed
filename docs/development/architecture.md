@@ -231,7 +231,7 @@ VZ backend (macOS Apple Silicon only): VM lifecycle via vfkit subprocess, NAT ne
 
 ### `internal/netpolicy`
 
-The `isolated` network profile on Firecracker: renders this server's two nftables tables (`bridge` and `inet shed_<name>`) from the guarded sheds' TAP, MAC and IP, applies them with `nft -f -` in one transaction, and tracks the desired state so the backend's 30 s check can reapply them. It never touches the bridge, the NAT rules or another table.
+The `isolated` and `none` network modes on Firecracker: renders this server's two nftables tables (`bridge` and `inet shed_<name>`) from the guarded sheds' TAP, MAC and IP, applies them with `nft -f -` in one transaction, and tracks the desired state so the backend's table watch (every second while a `none` shed exists, 30 s otherwise) can reapply them. It never touches the bridge, the NAT rules or another table.
 
 ### `internal/audit`
 
@@ -306,4 +306,3 @@ A shed a service client owns has one more exit: once it is older than the client
 | `{state_dir}/` | Identity material: `host_key`, `tls_cert.pem`/`tls_key.pem`, the mtls client CA (`ca_cert.pem`/`ca_key.pem`) and `github_keys/`. `state_dir` defaults to `/etc/shed` as root and `~/.shed` otherwise |
 | `~/.shed/env` (`env_file`) | Variables passed to the in-VM `git clone` of `repo` (never for a service client's sheds) |
 | `<instance_dir parent>/audit.jsonl` | Audit log: service-client requests, HTTPS execs, reaps, and a person's `ssh` and `connect` entries into a service client's shed (`/var/lib/shed/firecracker/audit.jsonl` by default) |
-| `<instance_dir parent>/egress-audit.jsonl` | Egress-proxy decisions, when egress is enabled |

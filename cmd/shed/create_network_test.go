@@ -21,7 +21,9 @@ func TestParseNetworkFlag(t *testing.T) {
 		{"open", true, "open", false},
 		{" isolated ", true, "isolated", false},
 		{"", true, "", true},
-		{"none", true, "", true},
+		{"none", true, "none", false},
+		{"gated", true, "gated", false},
+		{"proxy-only", true, "", true},
 		{"Isolated", true, "", true},
 	} {
 		got, err := parseNetworkFlag(tt.value, tt.changed)
@@ -29,7 +31,7 @@ func TestParseNetworkFlag(t *testing.T) {
 			t.Errorf("parseNetworkFlag(%q, %v) = %q, %v", tt.value, tt.changed, got, err)
 		}
 	}
-	if config.FeatureNetworkProfiles != api.FeatureNetworkProfiles {
+	if config.FeatureNetworkProfiles != api.FeatureNetworkProfiles || config.FeatureNetworkModes != api.FeatureNetworkModes {
 		t.Error("the CLI's feature token differs from the server's")
 	}
 }
@@ -74,6 +76,33 @@ func TestCreateNetworkSentWithFeature(t *testing.T) {
 	}
 }
 
+// gated and none need a server that knows four modes: an older one is
+// refused by the CLI itself, naming the token, and nothing is sent.
+func TestCreateNetworkNoneAndGatedRefusedWithoutModes(t *testing.T) {
+	for _, mode := range []string{"none", "gated"} {
+		f := newFakeCreateServer(t, []string{"overview", "network_profiles"})
+		err := runCreateNetwork(t, f, mode)
+		if err == nil || !strings.Contains(err.Error(), "--network "+mode) || !strings.Contains(err.Error(), "network_modes") {
+			t.Errorf("%s: err = %v, want a refusal naming the flag and network_modes", mode, err)
+		}
+		if len(f.creates) != 0 {
+			t.Errorf("%s: the create was sent anyway: %v", mode, f.creates)
+		}
+	}
+}
+
+// A server with network_modes gets every mode as asked; it refuses what its
+// backend cannot enforce itself (422).
+func TestCreateNetworkSentWithModes(t *testing.T) {
+	for _, mode := range []string{"none", "gated", "isolated", "open"} {
+		f := newFakeCreateServer(t, []string{"overview", "network_modes"})
+		_ = runCreateNetwork(t, f, mode)
+		if len(f.creates) != 1 || !strings.Contains(f.creates[0], `"network":"`+mode+`"`) {
+			t.Errorf("%s: creates = %v", mode, f.creates)
+		}
+	}
+}
+
 // --network open against a server without profiles sends nothing: such a
 // server creates an open shed anyway.
 func TestCreateNetworkOpenWithoutFeature(t *testing.T) {
@@ -89,6 +118,7 @@ func TestListRendersNetwork(t *testing.T) {
 	sheds := []listedShed{
 		{server: "srv", shed: config.Shed{Name: "iso", Status: config.StatusStopped, CreatedAt: created, NetworkProfile: "isolated"}},
 		{server: "srv", shed: config.Shed{Name: "open", Status: config.StatusStopped, CreatedAt: created, NetworkProfile: "open"}},
+		{server: "srv", shed: config.Shed{Name: "closed", Status: config.StatusStopped, CreatedAt: created, NetworkProfile: "none"}},
 		{server: "srv", shed: config.Shed{Name: "old-server", Status: config.StatusStopped, CreatedAt: created}},
 	}
 	var buf bytes.Buffer
@@ -104,7 +134,7 @@ func TestListRendersNetwork(t *testing.T) {
 	if col < 0 {
 		t.Fatalf("no NETWORK column in %q", lines[0])
 	}
-	want := map[string]string{"iso": "isolated", "open": "open", "old-server": "-"}
+	want := map[string]string{"iso": "isolated", "open": "open", "closed": "none", "old-server": "-"}
 	for _, l := range lines[1:] {
 		f := strings.Fields(l)
 		if f[col] != want[f[0]] {

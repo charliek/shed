@@ -17,7 +17,7 @@ Firecracker microVMs on Linux or Apple Virtualization VMs on macOS Apple Silicon
 - **VM backends** — Firecracker microVMs (Linux) or Apple VZ (macOS Apple Silicon).
 - **Hardened sheds** — `--mounts none` keeps host directories out of a shed's mounts, and on
   Firecracker `--network isolated` lets it reach the internet and nothing else, enforced by
-  nftables on the host. Use both: on Firecracker an `open` shed with no mounts can still reach
+  nftables on the host (`--network none` removes the network entirely). Use both: on Firecracker an `open` shed with no mounts can still reach
   another running shed's 9P export on the bridge.
 - **Orchestrator API** — mTLS service clients that create, run commands in
   (`POST /api/sheds/{name}/exec`) and delete only their own sheds, within a policy.

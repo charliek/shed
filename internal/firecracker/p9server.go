@@ -38,6 +38,17 @@ type P9Server struct {
 	hostPath  string // path on host being shared
 	mountPath string // target path inside guest
 	readOnly  bool
+	// peer is the only address a connection is accepted from: the shed's
+	// own guest address. The network rules allow each guarded shed only
+	// its own 9P ports, but a port is the kernel's to reuse: after a
+	// restart the rules can still name a port this server's listener has
+	// since been given for another shed, and an open shed's traffic to the
+	// gateway is not filtered at all. Refusing every other peer here keeps
+	// a shed's host directory its own whatever the rules say.
+	peer net.IP
+	// refusedFrom are the peers already logged as refused (each is logged
+	// once); guarded by mu.
+	refusedFrom map[string]bool
 
 	// serveConn serves one connection until it ends: server.Handle in
 	// production. A field only so a test can make it panic.
@@ -67,13 +78,18 @@ type P9Server struct {
 }
 
 // NewP9Server creates a 9P server that shares hostPath over TCP. The listener
-// binds to bridgeIP on a dynamically assigned port. The server is created but
+// binds to bridgeIP on a dynamically assigned port and accepts connections
+// from peerIP (the shed's guest address) only. The server is created but
 // not yet serving; call Start to begin accepting connections.
 //
 // When targetUID and targetGID are both 0, the server uses localfs directly
 // (passthrough mode). Otherwise, it wraps the attacher with UID/GID remapping
 // so that files created by the guest are Lchown'd to the target user.
-func NewP9Server(bridgeIP, hostPath, mountPath string, readOnly bool, targetUID, targetGID int) (*P9Server, error) {
+func NewP9Server(bridgeIP, peerIP, hostPath, mountPath string, readOnly bool, targetUID, targetGID int) (*P9Server, error) {
+	peer := net.ParseIP(peerIP)
+	if peer == nil {
+		return nil, fmt.Errorf("9P server for %s: the guest address %q is not an IP address", hostPath, peerIP)
+	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(bridgeIP, "0"))
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", bridgeIP, err)
@@ -97,6 +113,8 @@ func NewP9Server(bridgeIP, hostPath, mountPath string, readOnly bool, targetUID,
 		hostPath:     hostPath,
 		mountPath:    mountPath,
 		readOnly:     readOnly,
+		peer:         peer,
+		refusedFrom:  make(map[string]bool),
 		serveConn:    func(conn net.Conn) { _ = srv.Handle(conn, conn) },
 		drainTimeout: defaultP9DrainTimeout,
 		done:         make(chan struct{}),
@@ -132,6 +150,10 @@ func (s *P9Server) acceptLoop() {
 			// Listener was closed; stop accepting.
 			return
 		}
+		if !s.fromPeer(conn) {
+			_ = conn.Close()
+			continue
+		}
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -145,6 +167,36 @@ func (s *P9Server) acceptLoop() {
 		go s.handle(conn)
 	}
 }
+
+// fromPeer reports whether conn comes from the shed's own guest address, and
+// logs the first refusal of each other source.
+func (s *P9Server) fromPeer(conn net.Conn) bool {
+	var from net.IP
+	if a, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		from = a.IP
+	}
+	if from != nil && from.Equal(s.peer) {
+		return true
+	}
+	src := "unknown"
+	if from != nil {
+		src = from.String()
+	}
+	s.mu.Lock()
+	first := !s.refusedFrom[src] && len(s.refusedFrom) < maxP9RefusalsLogged
+	if first {
+		s.refusedFrom[src] = true
+	}
+	s.mu.Unlock()
+	if first {
+		log.Printf("Warning: 9P server for %s: refused a connection from %s (it serves %s only)", s.hostPath, src, s.peer)
+	}
+	return false
+}
+
+// maxP9RefusalsLogged bounds the sources one server logs a refusal of (each
+// once); refusals from further sources are not logged.
+const maxP9RefusalsLogged = 64
 
 // handle serves one connection until it ends, then untracks it. Deferred in
 // reverse: recover, close the conn, untrack it under mu, and only then signal

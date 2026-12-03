@@ -35,8 +35,6 @@ var recordRoutes = []string{
 	"POST /api/sheds/{name}/extend",
 	"POST /api/sheds/{name}/reset",
 	"POST /api/sheds/{name}/provision",
-	"POST /api/egress/{name}",
-	"DELETE /api/egress/{name}",
 	"GET /api/overview",
 }
 
@@ -64,12 +62,6 @@ var notRecordRoutes = []string{
 	"POST /api/snapshots",
 	"GET /api/snapshots/{name}",
 	"DELETE /api/snapshots/{name}",
-	"GET /api/egress/stream",
-	"GET /api/egress/profiles",
-	"GET /api/egress/profiles/{name}",
-	"PUT /api/egress/profiles/{name}",
-	"DELETE /api/egress/profiles/{name}",
-	"GET /api/egress/{name}", // an egress status, not a record
 	"POST /api/users/refresh",
 	"GET /api/users/status",
 	"GET /api/sources",
@@ -271,12 +263,6 @@ func TestShedRecordRoutesCarryIsolation(t *testing.T) {
 			checkRecords(t, "provision (JSON)", recordsOf(t, "provision (JSON)", asRoot(http.MethodPost, "/api/sheds/rbox/provision", "")), runtime.GOARCH, stored)
 			resp := asRoot(http.MethodPost, "/api/sheds/rbox/provision", "", "Accept", "text/event-stream")
 			checkRecords(t, "provision (stream)", recordsOf(t, "provision (stream)", resp), runtime.GOARCH, stored)
-		},
-		"POST /api/egress/{name}": func(t *testing.T) {
-			checkRecords(t, "egress set", recordsOf(t, "egress set", asRoot(http.MethodPost, "/api/egress/rbox", `{"profiles":["off"]}`)), runtime.GOARCH, stored)
-		},
-		"DELETE /api/egress/{name}": func(t *testing.T) {
-			checkRecords(t, "egress off", recordsOf(t, "egress off", asRoot(http.MethodDelete, "/api/egress/rbox", "")), runtime.GOARCH, stored)
 		},
 		"GET /api/overview": func(t *testing.T) {
 			checkRecords(t, "overview", recordsOf(t, "overview", asRoot(http.MethodGet, "/api/overview", "")), runtime.GOARCH, stored)

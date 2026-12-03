@@ -195,17 +195,6 @@ type BackendCreator interface {
 	// `vmutil.CredentialManager.SetupCredentials`).
 	SetupCredentials(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle)
 
-	// ConfigureEgressProxy opens (or reuses) this shed's egress-filtering
-	// proxy listener and injects the proxy environment into the persistent
-	// upper, when egress control is enabled in the server config. Unlike
-	// the best-effort credential/clone/provision hooks this is FAILABLE: a
-	// configuration failure aborts the create and unwinds (the hook
-	// registers its listener teardown on `cleanup`, so a failure inside the
-	// hook tears the listener back down). A no-op returning nil when egress
-	// is disabled. Runs AFTER SetupCredentials and BEFORE CloneRepo so the
-	// clone is itself routed through (and audited by) the proxy.
-	ConfigureEgressProxy(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle, cleanup *backend.Cleanup) error
-
 	// DeliveryService is the delivery service the create's steps ask
 	// (nil: none, every delivery not applicable).
 	DeliveryService() *delivery.Service
@@ -215,12 +204,7 @@ type BackendCreator interface {
 	// clones `req.Repo` into ~/<name> unless something already stands
 	// there. It returns the step's result for the record; a failure is
 	// logged and warned about, and the create continues.
-	//
-	// env is the egress proxy environment the clone runs with besides the
-	// server's own, rebuilt from the shed's metadata as the step in hand read
-	// it (LocalShed.CloneEnv): an egress set or cleared since the create's
-	// own proxy setup is the one the clone gets.
-	CloneRepo(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle, env []string) delivery.Step
+	CloneRepo(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle) delivery.Step
 
 	// ResetGeneration is the shed's reset generation as persisted with the
 	// metadata (0 for a new shed): `shed reset` bumps it, and a delivery
@@ -296,9 +280,6 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 	}
 
 	b.SetupCredentials(ctx, req, meta, vm)
-	if err := b.ConfigureEgressProxy(ctx, req, meta, vm, cleanup); err != nil {
-		return nil, nil, err
-	}
 
 	cleanup.Commit()
 	shed := b.ToShedResult(meta)
@@ -313,8 +294,8 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 		// the create's lock: the shed's id, creation time and reset
 		// generation, and the record BuildAndPersistMetadata saved.
 		base: runBase{id: shed.ID, createdAt: shed.CreatedAt, gen: b.ResetGeneration(meta), rec: delivery.NewRecord()},
-		clone: func(ctx context.Context, ls *LocalShed) delivery.Step {
-			return b.CloneRepo(ctx, req, meta, vm, ls.CloneEnv)
+		clone: func(ctx context.Context, _ *LocalShed) delivery.Step {
+			return b.CloneRepo(ctx, req, meta, vm)
 		},
 		hooks: func(ctx context.Context, install bool, startup func(delivery.Step, bool) bool) (delivery.Step, bool) {
 			return b.RunProvisioning(ctx, req, meta, vm, install, startup)

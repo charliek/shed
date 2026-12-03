@@ -11,7 +11,7 @@ import (
 
 // requireShedName is the one check of a shed name taken from a request path:
 // the router installs it on every route of the subtrees whose {name} is a
-// shed (/api/sheds/{name}/... and /api/egress/{name}), so it runs before the
+// shed (/api/sheds/{name}/...), so it runs before the
 // route's own checks and handler and before anything asks the backend. It is
 // installed with With rather than Use, so it runs only once chi has matched
 // a route: an unrouted method or path below {name} answers as it did.

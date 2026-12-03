@@ -134,6 +134,42 @@ func TestAssignUserRunningShedMovesTheBusRoute(t *testing.T) {
 	}
 }
 
+// Assigning a shed whose recorded VM is gone ends with a read of the shed
+// under the lock the assignment holds; that read records the shed stopped and
+// drops the dead pid, so a snapshot made straight after is not refused as a
+// snapshot of a running shed.
+func TestAssignUserOnADeadShedRecordsItStopped(t *testing.T) {
+	dir := t.TempDir()
+	c := newUserTestClient(t, dir)
+	c.cfg.SocketDir = t.TempDir()
+	c.serverCfg = &config.ServerConfig{}
+	ctx := context.Background()
+	const name = "mine"
+	legacyVZShed(t, dir, name, func(m *Metadata) {
+		m.Status = config.StatusRunning
+		m.PID = deadVfkitPID(t)
+	})
+
+	shed, err := c.AssignUser(ctx, name, config.AssignShedRequest{User: "bob"})
+	if err != nil {
+		t.Fatalf("assign: %v", err)
+	}
+	if shed.User != "bob" || shed.Status != config.StatusStopped {
+		t.Errorf("assign returned user %q status %q, want bob and stopped", shed.User, shed.Status)
+	}
+	onDisk, err := LoadMetadata(dir, name)
+	if err != nil || onDisk.User != "bob" || onDisk.Status != config.StatusStopped || onDisk.PID != 0 {
+		t.Fatalf("after the assignment: %+v, %v; want bob's, recorded stopped with no pid", onDisk, err)
+	}
+	snap, err := c.CreateSnapshot(ctx, config.SnapshotCreateRequest{Name: "snap", SourceShed: name})
+	if err != nil {
+		t.Fatalf("CreateSnapshot straight after the assignment: %v", err)
+	}
+	if snap.User != "bob" {
+		t.Errorf("snapshot user %q, want bob", snap.User)
+	}
+}
+
 // Each refusal leaves the record as it was: a shed that belongs to someone,
 // one that carries host directories, a shed made before mount selection
 // existed (no selection stored, reported {mode: all}), and one that selects

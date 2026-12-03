@@ -49,28 +49,39 @@ func IsAsync(b Backend) (AsyncLifecycle, bool) {
 	return a, ok
 }
 
-// NetworkProfiles is implemented by a backend that decides for itself which
-// network profiles it offers. A backend without it is asked through
-// SupportsNetworkProfile's built-in rule.
+// NetworkProfiles is implemented by every backend: it says which network
+// modes it enforces. A backend without it offers "open" alone.
 type NetworkProfiles interface {
-	// SupportsNetworkProfile reports whether a shed may be created with
-	// profile (config.NetworkProfileOpen or NetworkProfileIsolated).
+	// SupportsNetworkProfile reports whether a shed may be created with the
+	// network mode profile (one of config.NetworkProfiles).
 	SupportsNetworkProfile(profile string) bool
 }
 
-// SupportsNetworkProfile reports whether b can give a shed the network
-// profile. A backend that implements NetworkProfiles answers for itself.
-// Otherwise every backend offers "open" and only Firecracker offers more,
-// which is the rule the API applied before this interface existed.
+// SupportsNetworkProfile reports whether b can give a shed the network mode
+// profile: the backend's own answer (NetworkProfiles), seeing through a
+// Guard. A backend that does not answer offers "open" alone; a name that is
+// not a mode is never supported.
 func SupportsNetworkProfile(b Backend, profile string) bool {
-	if b == nil {
+	if b == nil || !config.ValidNetworkProfile(profile) {
 		return false
 	}
 	b = unwrap(b)
 	if np, ok := b.(NetworkProfiles); ok {
 		return np.SupportsNetworkProfile(profile)
 	}
-	return profile == config.NetworkProfileOpen || b.Type() == TypeFirecracker
+	return profile == config.NetworkProfileOpen
+}
+
+// NetworkModes are the network modes b enforces, in the order of
+// config.NetworkProfiles (/api/info's network_modes).
+func NetworkModes(b Backend) []string {
+	var out []string
+	for _, p := range config.NetworkProfiles {
+		if SupportsNetworkProfile(b, p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // Isolation kinds (Capabilities.Isolation, /api/info "isolation", and a shed
@@ -78,30 +89,37 @@ func SupportsNetworkProfile(b Backend, profile string) bool {
 const (
 	// IsolationNone: no isolation is in force for the shed. Only a shed
 	// record carries it (IsolationOf); a backend's Capabilities.Isolation is
-	// empty, not "none", when it offers only "open".
+	// empty, not "none", when it offers only "open". (Not to be confused
+	// with the network mode "none", whose shed reports "firewall".)
 	IsolationNone = "none"
-	// IsolationFirewall: the isolated profile is enforced by firewall rules
-	// the server installs on its own host.
+	// IsolationFirewall: a restricted mode (isolated, gated or none) is
+	// enforced by firewall rules the server installs on its own host.
 	IsolationFirewall = "firewall"
 	// IsolationTopology: the isolated profile holds because the network
 	// gives a shed no route to another shed or to the server host.
 	IsolationTopology = "topology"
 )
 
-// IsolationOf is the isolation a shed with the stored network profile has on
-// a backend with caps: IsolationNone for "open" (or a stored value written
-// before profiles existed), and for "isolated" the backend's kind. It fails
-// closed: an isolated shed on a backend with no isolation kind, an isolation
-// kind this build does not know, or a profile it does not know is
-// IsolationNone, never the profile's name, so a client that requires
-// isolation refuses the shed.
+// IsolationOf is the isolation a shed with the stored network mode has on a
+// backend with caps: IsolationNone for "open" (or a stored value written
+// before modes existed); for "isolated" the backend's kind; for "gated" and
+// "none" "firewall" when the backend's kind is firewall (their fences are
+// firewall rules; a topology alone does not hold them). It fails closed: a
+// restricted shed on a backend with no isolation kind, an isolation kind
+// this build does not know, or a mode it does not know is IsolationNone,
+// never the mode's name, so a client that requires isolation refuses the
+// shed.
 func IsolationOf(caps Capabilities, profile string) string {
-	if config.EffectiveNetworkProfile(profile) != config.NetworkProfileIsolated {
-		return IsolationNone
-	}
-	switch caps.Isolation {
-	case IsolationFirewall, IsolationTopology:
-		return caps.Isolation
+	switch config.EffectiveNetworkProfile(profile) {
+	case config.NetworkProfileIsolated:
+		switch caps.Isolation {
+		case IsolationFirewall, IsolationTopology:
+			return caps.Isolation
+		}
+	case config.NetworkProfileGated, config.NetworkProfileNone:
+		if caps.Isolation == IsolationFirewall {
+			return IsolationFirewall
+		}
 	}
 	return IsolationNone
 }
@@ -120,9 +138,6 @@ type Capabilities struct {
 	Reset bool
 	// ImageManagement: image inspect, tag, pull, push, delete and prune.
 	ImageManagement bool
-	// EgressProfiles: egress profiles on create and the egress write
-	// routes.
-	EgressProfiles bool
 	// AsyncLifecycle mirrors IsAsync, for callers that only report it.
 	AsyncLifecycle bool
 	// Isolation is how the isolated network profile is provided: one of the
@@ -155,9 +170,7 @@ func ReportedCapabilities(b Backend) (Capabilities, bool) {
 }
 
 // CapabilitiesOf returns what b offers. A backend that does not implement
-// CapabilityReporter is a local VM backend and offers every feature (egress
-// profiles still depend on the server's egress config and on the backend
-// implementing the egress methods, which the API checks as before).
+// CapabilityReporter is a local VM backend and offers every feature.
 func CapabilitiesOf(b Backend) Capabilities {
 	if b == nil {
 		return Capabilities{}
@@ -171,7 +184,6 @@ func CapabilitiesOf(b Backend) Capabilities {
 		Snapshots:       true,
 		Reset:           true,
 		ImageManagement: true,
-		EgressProfiles:  true,
 		// A local VM runs on the host's own CPU.
 		GuestArch: runtime.GOARCH,
 	}
@@ -183,7 +195,7 @@ func CapabilitiesOf(b Backend) Capabilities {
 }
 
 // RemoteCapabilities is what the remote backend reports: no host mounts,
-// snapshots, reset, image management or egress profiles; an asynchronous
+// snapshots, reset or image management; an asynchronous
 // lifecycle; isolation by network topology. No GuestArch: each shed's size
 // has its own, which its record carries.
 func RemoteCapabilities() Capabilities {

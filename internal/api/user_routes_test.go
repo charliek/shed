@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -19,7 +18,6 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/source"
 	"github.com/charliek/shed/internal/users"
@@ -240,20 +238,6 @@ func (b *userFakeBackend) DialService(ctx context.Context, name string, _ uint16
 	return nil, config.ErrShedNotRunningSentinel
 }
 
-func (b *userFakeBackend) SetShedEgress(ctx context.Context, name string, _ []string) (*config.Shed, error) {
-	if err := b.act(ctx, "egress-set", name); err != nil {
-		return nil, err
-	}
-	return b.GetShed(ctx, name)
-}
-
-func (b *userFakeBackend) ClearShedEgress(ctx context.Context, name string) (*config.Shed, error) {
-	if err := b.act(ctx, "egress-clear", name); err != nil {
-		return nil, err
-	}
-	return b.GetShed(ctx, name)
-}
-
 func (b *userFakeBackend) InspectImage(ctx context.Context, _ string) (config.ImageInspectResponse, error) {
 	return config.ImageInspectResponse{}, b.act(ctx, "inspect", "")
 }
@@ -310,8 +294,7 @@ func (b *userFakeBackend) DeleteSnapshot(ctx context.Context, name string) error
 	return backend.CheckSnapshot(ctx, name, &config.Snapshot{Name: name, User: "alice"})
 }
 
-// usersTestServer is an mtls server with the three users, egress on (so the
-// egress routes reach the guard) and an image alias.
+// usersTestServer is an mtls server with the three users and an image alias.
 func usersTestServer(t *testing.T, b backend.Backend) (*Server, http.Handler) {
 	t.Helper()
 	cfg := &config.ServerConfig{
@@ -322,7 +305,6 @@ func usersTestServer(t *testing.T, b backend.Backend) (*Server, http.Handler) {
 			ImageAliases: map[string]string{"itest": "ghcr.io/x/itest:v1"},
 		},
 		Mounts: map[string]config.MountConfig{"gh": {Source: "/srv/gh", Target: "/home/shed/.config/gh"}},
-		Egress: &config.EgressConfig{Enabled: true},
 		Auth:   &config.AuthConfig{Mode: config.AuthModeMTLS},
 	}
 	reg := plugin.NewRegistry()
@@ -330,17 +312,6 @@ func usersTestServer(t *testing.T, b backend.Backend) (*Server, http.Handler) {
 	s.SetUserLookup(userLookup())
 	pinBus(s)
 	s.SetDelivery(delivery.NewService(reg, 10*time.Second))
-	store, err := config.OpenUserProfileStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.SetEgressUserStore(store)
-	audit, err := egress.OpenAuditLog(filepath.Join(t.TempDir(), "egress.jsonl"), 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = audit.Close() })
-	s.SetEgressAudit(audit)
 	return s, s.Router()
 }
 
@@ -349,15 +320,15 @@ func doAs(h http.Handler, fp, method, path, body string) apiResp {
 }
 
 // doRouteAs is doAs for one route of the walk, with a credentials
-// certificate on the credential bus. The egress stream and a bus
-// subscription do not end on their own, so they are served on a context that
+// certificate on the credential bus. A bus subscription and the delivery
+// stream do not end on their own, so they are served on a context that
 // ends shortly.
 func doRouteAs(h http.Handler, fp, route, method, path, body string) apiResp {
 	scope := "control"
 	if strings.HasPrefix(userRouteClasses[route], "bus") || strings.HasPrefix(userRouteClasses[route], "delivery") {
 		scope = "credentials"
 	}
-	if route != "GET /api/egress/stream" && route != "GET /api/plugins/listeners/{namespace}/messages" && route != "GET /api/delivery/requests" {
+	if route != "GET /api/plugins/listeners/{namespace}/messages" && route != "GET /api/delivery/requests" {
 		return do(h, testClientCert(fp, scope, time.Hour), method, path, body)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -414,14 +385,6 @@ var userRouteClasses = map[string]string{
 	"POST /api/snapshots":                             "source:enter",
 	"GET /api/snapshots/{name}":                       "snapshot:view",
 	"DELETE /api/snapshots/{name}":                    "snapshot:manage",
-	"GET /api/egress/stream":                          "any",
-	"GET /api/egress/profiles":                        "any",
-	"GET /api/egress/profiles/{name}":                 "any",
-	"PUT /api/egress/profiles/{name}":                 "admin",
-	"DELETE /api/egress/profiles/{name}":              "admin",
-	"GET /api/egress/{name}":                          "shed:view",
-	"POST /api/egress/{name}":                         "shed:enter",
-	"DELETE /api/egress/{name}":                       "shed:enter",
 	"POST /api/users/refresh":                         "admin",
 	"GET /api/users/status":                           "admin",
 	"GET /api/sources":                                "pin:list",
@@ -457,17 +420,13 @@ func routeRequest(route string) (method, path, body string) {
 	if strings.HasPrefix(pattern, "/api/snapshots/") {
 		name = "snap"
 	}
-	if strings.HasPrefix(pattern, "/api/egress/profiles/") || strings.HasPrefix(pattern, "/api/images/") {
+	if strings.HasPrefix(pattern, "/api/images/") {
 		name = "mine"
 	}
 	path = strings.NewReplacer("{name}", name, "{namespace}", "ssh-agent", "{port}", "22", "{session}", "main").Replace(pattern)
 	switch route {
 	case "POST /api/sheds/{name}/exec":
 		body = `{"argv":["true"]}`
-	case "POST /api/egress/{name}":
-		body = `{"profiles":["off"]}`
-	case "PUT /api/egress/profiles/{name}":
-		body = `{"allow":["example.com"]}`
 	case "POST /api/snapshots":
 		body = `{"name":"s2","source_shed":"box"}`
 	case "POST /api/sheds":
@@ -515,14 +474,6 @@ var userRouteAllowed = map[string]int{
 	"POST /api/snapshots":                             http.StatusCreated,
 	"GET /api/snapshots/{name}":                       http.StatusOK,
 	"DELETE /api/snapshots/{name}":                    http.StatusNoContent,
-	"GET /api/egress/stream":                          http.StatusOK,
-	"GET /api/egress/profiles":                        http.StatusOK,
-	"GET /api/egress/profiles/{name}":                 http.StatusOK,
-	"PUT /api/egress/profiles/{name}":                 http.StatusOK,
-	"DELETE /api/egress/profiles/{name}":              http.StatusOK,
-	"GET /api/egress/{name}":                          http.StatusOK,
-	"POST /api/egress/{name}":                         http.StatusOK,
-	"DELETE /api/egress/{name}":                       http.StatusOK,
 	"POST /api/users/refresh":                         http.StatusOK,
 	"GET /api/users/status":                           http.StatusOK,
 	"GET /api/sources":                                http.StatusOK,
@@ -564,13 +515,6 @@ var userRouteAllowed = map[string]int{
 func TestUserRouteWalk(t *testing.T) {
 	be := newUserFakeBackend()
 	s, router := usersTestServer(t, be)
-	// The profile routes act on the profile "mine": it exists before every
-	// request (a DELETE of it by the admin is put back).
-	seed := func() {
-		if err := s.egressStore.Put("mine", config.EgressProfile{Allow: []string{"example.com"}}); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	walked := walkedRoutes(t, s.mux)
 	walkedSet := map[string]bool{}
@@ -633,7 +577,6 @@ func TestUserRouteWalk(t *testing.T) {
 		}
 
 		be.reset()
-		seed()
 		bob := doRouteAs(router, bobFP, route, method, path, body)
 		switch kind {
 		case "shed", "source":
@@ -658,7 +601,6 @@ func TestUserRouteWalk(t *testing.T) {
 		}
 
 		be.reset()
-		seed()
 		root := doRouteAs(router, rootFP, route, method, path, body)
 		switch {
 		case (kind == "shed" || kind == "source") && action == "enter":
@@ -673,7 +615,6 @@ func TestUserRouteWalk(t *testing.T) {
 		}
 
 		be.reset()
-		seed()
 		alice := doRouteAs(router, aliceFP, route, method, path, body)
 		switch kind {
 		case "admin":
@@ -1140,68 +1081,5 @@ func TestViewersSeeNoRepoCredentials(t *testing.T) {
 			!strings.Contains(string(alice.body), box.LandingDir) {
 			t.Errorf("alice %s %s = %d %s, want her repo and landing directory as stored", rt.method, rt.path, alice.code, alice.body)
 		}
-	}
-}
-
-// staleListBackend lists the sheds as they were a moment ago, while lookups
-// see them as they are now: a listing taken just before a shed was deleted
-// and made again under its name.
-type staleListBackend struct {
-	*userFakeBackend
-	listed []config.Shed
-}
-
-func (b staleListBackend) ListSheds(context.Context) ([]config.Shed, error) {
-	return append([]config.Shed(nil), b.listed...), nil
-}
-
-// TestProfileRePushPinsTheListedShed: the re-push after a profile edit acts
-// on the sheds its listing found. A shed deleted and made again under the
-// name (bob's, with its own profiles) between the listing and the push is
-// refused, not given alice's old selection.
-func TestProfileRePushPinsTheListedShed(t *testing.T) {
-	be := newUserFakeBackend()
-	alicesBox := be.sheds["box"]
-	alicesBox.EgressProfiles = []string{"shared"}
-	bobsBox := config.Shed{Name: "box", User: "bob", Status: config.StatusRunning, CreatedAt: alicesBox.CreatedAt.Add(time.Minute), EgressProfiles: []string{"bobs"}}
-	be.sheds["box"] = bobsBox
-	s, _ := usersTestServer(t, staleListBackend{userFakeBackend: be, listed: []config.Shed{alicesBox}})
-
-	warnings := s.rePushProfile("shared")
-	if got := be.actedSnapshot(); len(got) != 0 {
-		t.Fatalf("the re-push changed bob's shed, made after the listing: %v", got)
-	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "not found") {
-		t.Errorf("re-push warnings %v, want box not found", warnings)
-	}
-
-	// The listed shed itself is pushed.
-	be.sheds["box"] = alicesBox
-	if warnings := s.rePushProfile("shared"); len(warnings) != 0 {
-		t.Errorf("re-push of the listed shed: %v", warnings)
-	}
-	if got := be.actedSnapshot(); len(got) != 1 || got[0] != "egress-set box" {
-		t.Errorf("re-push of the listed shed acted %v", got)
-	}
-}
-
-// TestProfileRePushContinuesPastAReplacedShed: a refused shed is a warning, and
-// the re-push goes on to the next shed the listing found.
-func TestProfileRePushContinuesPastAReplacedShed(t *testing.T) {
-	be := newUserFakeBackend()
-	alicesBox := be.sheds["box"]
-	alicesBox.EgressProfiles = []string{"shared"}
-	be.sheds["box"] = config.Shed{Name: "box", User: "bob", Status: config.StatusRunning, CreatedAt: alicesBox.CreatedAt.Add(time.Minute), EgressProfiles: []string{"bobs"}}
-	next := config.Shed{Name: "next", User: "alice", Status: config.StatusRunning, CreatedAt: alicesBox.CreatedAt, EgressProfiles: []string{"shared"}}
-	be.sheds["next"] = next
-	// The replaced shed is listed first.
-	s, _ := usersTestServer(t, staleListBackend{userFakeBackend: be, listed: []config.Shed{alicesBox, next}})
-
-	warnings := s.rePushProfile("shared")
-	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "box: ") || !strings.Contains(warnings[0], "not found") {
-		t.Errorf("re-push warnings %v, want only box not found", warnings)
-	}
-	if got := be.actedSnapshot(); len(got) != 1 || got[0] != "egress-set next" {
-		t.Errorf("re-push acted %v, want the next shed pushed", got)
 	}
 }

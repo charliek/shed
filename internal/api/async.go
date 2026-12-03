@@ -39,9 +39,6 @@ func createFieldRefusal(caps backend.Capabilities, req *config.CreateShedRequest
 	if !caps.Snapshots && req.FromSnapshot != "" {
 		return "from_snapshot"
 	}
-	if !caps.EgressProfiles && asksForEgress(req.Egress) {
-		return "egress"
-	}
 	return ""
 }
 
@@ -50,7 +47,7 @@ func createFieldRefusal(caps backend.Capabilities, req *config.CreateShedRequest
 // below never fire for it.
 func (s *Server) capabilities() backend.Capabilities {
 	if s.backend == nil {
-		return backend.Capabilities{Mounts: true, Snapshots: true, Reset: true, ImageManagement: true, EgressProfiles: true}
+		return backend.Capabilities{Mounts: true, Snapshots: true, Reset: true, ImageManagement: true}
 	}
 	return backend.CapabilitiesOf(s.backend)
 }
@@ -80,7 +77,6 @@ func (s *Server) requireCapability(what string, has func(backend.Capabilities) b
 func capSnapshots(c backend.Capabilities) bool       { return c.Snapshots }
 func capReset(c backend.Capabilities) bool           { return c.Reset }
 func capImageManagement(c backend.Capabilities) bool { return c.ImageManagement }
-func capEgressProfiles(c backend.Capabilities) bool  { return c.EgressProfiles }
 
 // errSettledNotRunning is returned for a create whose job settled in a state
 // other than running.
@@ -188,10 +184,4 @@ func (s *Server) deleteAndWait(ctx context.Context, jobCtx context.Context, al b
 		return err
 	}
 	return nil
-}
-
-// asksForEgress reports whether an egress selection asks for any profile:
-// nothing and exactly ["off"] ask for none.
-func asksForEgress(egress []string) bool {
-	return len(egress) > 1 || (len(egress) == 1 && egress[0] != "off")
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/version"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/go-chi/chi/v5"
@@ -47,6 +46,10 @@ func (s *Server) handleGetInfo(w http.ResponseWriter, r *http.Request) {
 	// isolation kind; Firecracker and VZ answer exactly as before.
 	if caps, ok := backend.ReportedCapabilities(s.backend); ok {
 		info.Isolation = caps.Isolation
+	}
+	// The modes travel with their token and only with it.
+	if slices.Contains(info.Features, FeatureNetworkModes) {
+		info.NetworkModes = backend.NetworkModes(s.backend)
 	}
 	info.GuestArch = s.guestArch()
 	// Client-CA visibility, mtls only. Reaching /api/info in mtls mode already
@@ -127,8 +130,20 @@ func (s *Server) handleListSheds(w http.ResponseWriter, r *http.Request) {
 // POST /api/sheds
 // If the client sends Accept: text/event-stream, progress is streamed as SSE.
 func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
+	var raw json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidShedName, "invalid request body: "+err.Error())
+		return
+	}
+	// The decoder ignores members it does not know, so a request that asks
+	// for something this server removed would otherwise get a shed without
+	// it, and its caller would never learn.
+	if msg := removedCreateMember(raw); msg != "" {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidRequest, msg)
+		return
+	}
 	var req config.CreateShedRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidShedName, "invalid request body: "+err.Error())
 		return
 	}
@@ -198,6 +213,12 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	// the server's filesystem), and before the SSE branch, so a refusal is
 	// always a plain 403.
 	if caller.IsClient() {
+		// A mode it names explicitly must be one this server can give
+		// before it is compared with the client's pinned mode: an unknown
+		// mode is a 400 and an unsupported one a 422, never a 403.
+		if req.Network != "" && !s.networkModeOK(w, req.Network) {
+			return
+		}
 		if rule := s.clientCreateRefusal(caller, &req); rule != "" {
 			writePolicyViolation(w, caller, rule)
 			return
@@ -392,6 +413,23 @@ func newProgressSink(r *http.Request, ch chan<- backend.ProgressEvent) backend.P
 	}
 }
 
+// removedCreateMember returns the refusal for a create request body that
+// carries a member this server removed, or "" when it carries none. Members
+// are matched as encoding/json matches a struct field (case-insensitively),
+// since that is how an older server read them.
+func removedCreateMember(raw json.RawMessage) string {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) != nil {
+		return "" // not an object: the decode into the request reports it
+	}
+	for k := range members {
+		if strings.EqualFold(k, "egress") {
+			return fmt.Sprintf("%s: egress profiles were removed; a shed's network is set by its network mode (network: %s)", k, config.NetworkProfileChoices())
+		}
+	}
+	return ""
+}
+
 // handleCreateShedSSE streams create progress as Server-Sent Events.
 func (s *Server) handleCreateShedSSE(w http.ResponseWriter, r *http.Request, req config.CreateShedRequest) {
 	timer := s.createTimer(req)
@@ -517,175 +555,6 @@ func (s *Server) handleGetShed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, shed)
-}
-
-// handleEgressShow returns a shed's egress status: effective profiles, assigned
-// listener port, the resolved profile definitions, and recent decisions.
-// GET /api/egress/{name}
-func (s *Server) handleEgressShow(w http.ResponseWriter, r *http.Request) {
-	name := chi.URLParam(r, "name")
-	shed, err := s.backend.GetShed(r.Context(), name)
-	if err != nil {
-		writeBackendError(w, r.Context(), err)
-		return
-	}
-
-	status := config.EgressStatus{
-		Shed:     name,
-		Enabled:  s.cfg.Egress != nil && s.cfg.Egress.Enabled,
-		Profiles: shed.EgressProfiles,
-		Port:     shed.EgressPort,
-	}
-	// A shed created with the server default has no explicit profiles but does
-	// have a listener — show the effective default selection.
-	if len(status.Profiles) == 0 && shed.EgressPort != 0 && s.cfg.Egress != nil {
-		status.Profiles = s.cfg.Egress.Default
-	}
-	if s.cfg.Egress != nil {
-		status.Rules = map[string]config.EgressProfile{}
-		for _, p := range status.Profiles {
-			if def, ok := s.cfg.Egress.Profiles[p]; ok {
-				status.Rules[p] = def // config wins on a name collision
-			} else if def, ok := s.egressStore.Get(p); ok { // nil-safe; runtime user profile
-				status.Rules[p] = def
-			}
-		}
-	}
-	if s.egressAudit != nil {
-		status.Recent = recentForShed(s.egressAudit.Recent(name, 0), shed, 50)
-	}
-	writeJSON(w, http.StatusOK, status)
-}
-
-// recentForShed returns up to limit of recs (oldest first) that belong to
-// shed's incarnation and not to an earlier shed of the same name: a record
-// stamped with an incarnation must carry shed's creation time, and one with
-// none (written before records carried it) must not be older than shed.
-func recentForShed(recs []egress.AuditRecord, shed *config.Shed, limit int) []egress.AuditRecord {
-	out := recs[:0] // recs is the caller's own copy: filter it in place
-	for _, rec := range recs {
-		if !rec.ShedCreatedAt.IsZero() {
-			if !rec.ShedCreatedAt.Equal(shed.CreatedAt) {
-				continue
-			}
-		} else if rec.Time.Before(shed.CreatedAt) {
-			continue
-		}
-		out = append(out, rec)
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out
-}
-
-// handleEgressSet applies a profile selection to a shed (live on a running one).
-// POST /api/egress/{name}  body: {"profiles":["base","github"]}
-func (s *Server) handleEgressSet(w http.ResponseWriter, r *http.Request) {
-	name := chi.URLParam(r, "name")
-	ec, ok := backend.AsEgressController(s.backend)
-	if !ok {
-		writeError(w, http.StatusNotImplemented, config.ErrBackendError, "egress control is not supported by this backend")
-		return
-	}
-	var req config.EgressSetRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, config.ErrInvalidRequest, "invalid request body")
-		return
-	}
-	shed, err := ec.SetShedEgress(r.Context(), name, req.Profiles)
-	if err != nil {
-		writeBackendError(w, r.Context(), err)
-		return
-	}
-	writeJSON(w, http.StatusOK, shed)
-}
-
-// handleEgressStream streams egress decisions as Server-Sent Events for the
-// desktop app's broker. GET /api/egress/stream
-//
-// In mtls mode this route accepts a control OR credentials certificate (the
-// broker holds credentials; a control certificate may tail it) — see
-// authMiddleware. It is per user: an admin (and the implicit user of a server
-// with no user list) sees every shed's decisions; any other user sees only
-// those of their own sheds (egressRecordVisible).
-func (s *Server) handleEgressStream(w http.ResponseWriter, r *http.Request) {
-	if s.egressAudit == nil {
-		writeError(w, http.StatusNotImplemented, config.ErrBackendError, "egress control is not enabled")
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, config.ErrBackendError, "streaming not supported")
-		return
-	}
-
-	caller := callerFrom(r.Context())
-	events := make(chan egress.AuditRecord, 256)
-	unsub := s.egressAudit.Subscribe(func(rec egress.AuditRecord) {
-		if !s.egressRecordVisible(caller, rec) {
-			return
-		}
-		select {
-		case events <- rec:
-		default: // drop on overflow; never block the data path
-		}
-	})
-	defer unsub()
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case rec := <-events:
-			writeSSEEvent(w, "egress", rec)
-			flusher.Flush()
-		}
-	}
-}
-
-// egressRecordVisible reports whether caller may see rec on the egress
-// stream. An admin, and the implicit user, see every record. Any other user
-// sees a record only when the shed incarnation it came from (its name and
-// creation time, which every live record carries) is connected now and
-// belongs to them; it is decided afresh for every record and never cached by
-// shed name, so a shed deleted and created again under its name by another
-// user shows that user's records to that user only. A record of a service
-// client's shed, of a shed with no user, of an unresolved one, or of an
-// incarnation that is not connected reaches admins only. A service client
-// sees nothing.
-func (s *Server) egressRecordVisible(caller Caller, rec egress.AuditRecord) bool {
-	if caller.IsAdmin() {
-		return true
-	}
-	if caller.Kind != CallerUser || caller.User == "" || s.bridge == nil {
-		return false
-	}
-	user, ok := s.bridge.IncarnationUser(rec.Shed, rec.ShedCreatedAt)
-	return ok && user == caller.User
-}
-
-// handleEgressOff turns egress off for a shed.
-// DELETE /api/egress/{name}
-func (s *Server) handleEgressOff(w http.ResponseWriter, r *http.Request) {
-	name := chi.URLParam(r, "name")
-	ec, ok := backend.AsEgressController(s.backend)
-	if !ok {
-		writeError(w, http.StatusNotImplemented, config.ErrBackendError, "egress control is not supported by this backend")
-		return
-	}
-	shed, err := ec.ClearShedEgress(r.Context(), name)
-	if err != nil {
-		writeBackendError(w, r.Context(), err)
-		return
-	}
 	writeJSON(w, http.StatusOK, shed)
 }
 

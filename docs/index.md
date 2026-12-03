@@ -10,7 +10,7 @@ Shed is a lightweight tool for managing persistent, VM-based development environ
 - **IDE Integration** - Native Cursor/VS Code support via SSH Remote
 - **AI-Ready** - Pre-configured for Claude Code and OpenCode workflows
 - **VM Backends** - Firecracker microVMs (Linux) or Apple VZ virtual machines (macOS Apple Silicon)
-- **Hardened Sheds** - `--mounts none` keeps host directories out of a shed's mounts, and on Firecracker `--network isolated` lets it reach the internet and nothing else, enforced by nftables on the host. Use both: on Firecracker an `open` shed with no mounts can still reach another running shed's 9P export
+- **Hardened Sheds** - `--mounts none` keeps host directories out of a shed's mounts, and on Firecracker `--network isolated` lets it reach the internet and nothing else, enforced by nftables on the host (`--network none` removes the network entirely). Use both: on Firecracker an `open` shed with no mounts can still reach another running shed's 9P export
 - **Orchestrator API** - mTLS service clients that create, run commands in (`POST /api/sheds/{name}/exec`) and delete only their own sheds, within a policy
 
 ## Architecture
@@ -80,7 +80,7 @@ flowchart LR
 - **Local by default.** The server binds loopback and runs in `open` mode, which is loopback only.
 - **`mtls` for anything networked.** It enforces pinned TLS, a client certificate on every request and an SSH key allowlist. See [Security Configuration](guides/security-configuration.md).
 - **Users.** With `auth.users` each person's keys are listed under their name, each user reaches only their own sheds, and an admin may also list, stop and delete anyone's. See the [Multi-user server guide](guides/multi-user-server.md).
-- **Per-shed hardening.** `shed create --mounts none` keeps the server's host directories out of a shed's mounts, and `--network isolated` (Firecracker) limits it to the internet; use both, since on Firecracker an `open` shed can still reach another shed's 9P export. See [Mount selection](reference/security.md#mount-selection) and [Network profiles](reference/security.md#network-profiles).
+- **Per-shed hardening.** `shed create --mounts none` keeps the server's host directories out of a shed's mounts, and `--network isolated` (Firecracker) limits it to the internet and `--network none` gives it no network; use both, since on Firecracker an `open` shed can still reach another shed's 9P export. See [Mount selection](reference/security.md#mount-selection) and [Network](reference/network.md).
 - **Service clients for orchestrators.** In `mtls` mode a CI system or agent runner can get a certificate that reaches only its own sheds. See [Service clients](reference/security.md#service-clients).
 
 Users separate people who trust the host and its admins; a service client is a narrow identity. Neither is isolation between hostile tenants, so shed is **not suitable for multi-tenant use** by parties that do not trust each other. The full model is in [Security](reference/security.md).

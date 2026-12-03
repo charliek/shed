@@ -91,6 +91,15 @@ tests they would have run, not the whole session.
 | `SHED_PROVISION_REF`   | `bin/test/shed-provision-ref`                      | The provision contract's reference source, which `test_delivery.py` runs as the itest users' machine (`make provision-ref` builds it). |
 | `SHED_DELIVERY_REFUSE_ALL` | _unset_                                         | `1` sends every live-runnable refuse fixture of the provision contract in `test_delivery.py`'s refusal case, instead of one per rule. |
 | `SHED_DELIVERY_OLD_IMAGE` | _unset_                                          | An image alias that boots a published image (an agent below protocol 2), so `test_delivery.py`'s `image_too_old` case runs on a backend `SHED_IMAGE_HAS_DELIVERY` lists. Without it the case runs only where that gate is unset. |
+| `SHED_NETPOL_TABLE` | `shed_mini3_dev` | `test_network_profiles.py`: the nft table name (`shed_<name>`) of the Firecracker server under test. Naming another server's table without `SHED_NETPOL_STOP_CMD` and `SHED_NETPOL_START_CMD` skips the stop/start case instead of falling back to the dev server's `-fc` make targets. |
+| `SHED_NETPOL_GATEWAY` | `172.30.0.1` | `test_network_profiles.py`: the server's bridge gateway address. |
+| `SHED_NETPOL_BRIDGE` | `shed-br0` | `test_network_profiles.py`: the server's bridge; it and every `shed-br*` bridge are left out of the LAN-address pick. |
+| `SHED_NETPOL_SPOOF_IP` | `172.30.0.250` | `test_network_profiles.py`: an address on the server's bridge range that no shed holds (the spoofing case). |
+| `SHED_NETPOL_SSH_PORT` | `12222` | `test_network_profiles.py`: the server's SSH port, probed on the gateway and the host's addresses. |
+| `SHED_NETPOL_HTTPS_PORT` | `18443` | `test_network_profiles.py`: the server's HTTPS port, probed on the gateway. |
+| `SHED_NETPOL_IMAGE` | `itest` | `test_network_profiles.py`: the image alias its sheds are created from. |
+| `SHED_NETPOL_STOP_CMD` | `make -C <repo> dev-server-down-fc` (only with the default table) | `test_network_profiles.py`: a local shell command that stops the server under test (its tables must go, nothing else). The test gives it `SHED_NETPOL_SERVER_PID`, the pid listening on `SHED_NETPOL_HTTPS_PORT` on the server's host: the command should stop that process only. The test fails unless that pid is gone afterwards and every other shed-server process there still runs, and skips the case when no single shed-server listens on that port. |
+| `SHED_NETPOL_START_CMD` | `make -C <repo> dev-server-up-fc` (only with the default table) | `test_network_profiles.py`: a local shell command that starts the server under test again. The bin, config and log paths come from `SHED_FC_DEV_BIN_PATH`, `SHED_FC_DEV_CONFIG` and `SHED_FC_DEV_LOG_PATH`. |
 | `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test with the same directory config, state and ports (the standard `dev-server-restart-fc` uploads the committed config instead), for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
@@ -1026,14 +1035,13 @@ Two remote-only modules:
   past `max_running` is refused with `SERVER_LIMIT_REACHED` and leaves no shed.
   Two VMs with the default limit of 2.
 - `test_remote_refusals.py`: a create asking for `local_dir`, `add_dirs`,
-  `mounts`, `from_snapshot` or `egress` is 422 `FEATURE_UNSUPPORTED`; the
-  snapshot, reset, image-pull and egress-set routes are 501
-  `FEATURE_UNSUPPORTED`. Talks to the API over pinned mTLS (the CLI refuses
-  these flags itself) and creates no VM.
+  `mounts` or `from_snapshot` is 422 `FEATURE_UNSUPPORTED`; the snapshot,
+  reset and image-pull routes are 501 `FEATURE_UNSUPPORTED`. Talks to the
+  API over pinned mTLS (the CLI refuses these flags itself) and creates no
+  VM.
 
-Snapshot, reset and egress-profile behaviour has no `shed_server` case to
-skip: those modules use the vz/fc dev fixtures and never reach a remote
-server.
+Snapshot and reset behaviour has no `shed_server` case to skip: those
+modules use the vz/fc dev fixtures and never reach a remote server.
 
 Since plan 041 a remote server's machines come from the account service,
 and its local admins (the developer's own entry, `dev`) create none: a
@@ -1161,6 +1169,19 @@ make test-integration-dev-fc \
 The rule set behind `test_network_profiles.py` is proven first, as root in
 network namespaces, by `make test-netns-remote` (see
 `docs/development/testing.md`).
+
+`test_none_deleted_table_recloses_and_gap_connections_die` deletes a `none`
+shed's inet table by hand up to three times and always asserts that the watch
+puts it back in time. Its second half, that a connection the guest opened
+while the table was gone is dead after the repair, needs a probe to connect
+inside the gap. With only the inet table gone, the bridge table still filters
+what reaches the shed's port, so a probe's connection normally cannot open at
+all; the watch also repairs a table in about one second. When no gap lets
+every target's probe connect in the same attempt, the case skips that
+assertion (saying so) instead of failing. The network-namespace test
+(`TestNetnsNoneMode`, run by `make test-netns-remote`) proves the gap case
+every time: it deletes both tables and opens the connection itself while they
+are gone.
 
 ## Known-skipped tests
 

@@ -5,20 +5,13 @@ app over two mock servers and one that is down:
 * **Activity** — every configured server's own feed (`GET /api/activity`), merged
   newest first, paged with its cursor ("Load older"), and a server that could not be
   read named above the list;
-* a **shed's detail** — its delivery and its egress: its EFFECTIVE profiles, read from
-  the mock's `GET /api/egress/{name}` (a shed created without `--egress` shows the
-  server's default, marked as such; "not restricted" only when none applies) and
-  its recent blocks, the `deny` decisions pushed through the mock's
-  `/api/egress/stream` for THAT incarnation (`shed_created_at`), re-read on
-  `egress-changed`; a shed created again under its name shows none of the old
-  incarnation's blocks;
-* **System** — every server's egress profiles.
+* a **shed's detail** — its delivery, for the shed of the server it was opened on; a
+  shed created again under its name shows its own record, none of the old
+  incarnation's; a shed with no delivery record has no delivery detail.
 
 One self-managed app per module, over its own throwaway HOME, with two PRIVATE mocks:
-`mock` and `mock2` (the per-server mock URL, `hermetic.mock_url`), both streaming
-egress decisions (built with `egress_events=[]`, so the app's feed holds a stream
-instead of resting on a `501`), and `down`, pointed at a closed port. The server
-decides what a user may see; the app shows what it sent.
+`mock` and `mock2` (the per-server mock URL, `hermetic.mock_url`), and `down`, pointed
+at a closed port. The server decides what a user may see; the app shows what it sent.
 
 `SHED_VIEW_SHOTS=<dir>` keeps the screenshots (Linux; the capture is TCC-gated on
 macOS, where the cells still run and only the capture is skipped).
@@ -49,11 +42,23 @@ SHOTS = os.environ.get("SHED_VIEW_SHOTS")
 FIRST = "2026-11-20T09:00:00Z"
 SECOND = "2026-11-23T11:00:00Z"
 
+#: The contract's `records/accept/not-delivered-source-offline.json` record: the second
+#: incarnation's, so its detail can be told from the first's.
+NOT_DELIVERED_RECORD = {
+    "state": "not_delivered",
+    "steps": {"stage1": {"state": "failed", "reason": "source_offline"},
+              "clone": {"state": "failed", "reason": "clone_failed"},
+              "stage2": {"state": "owed"}, "install": {"state": "owed"}},
+    "last": {"at": "2026-11-23T10:00:00Z", "reason": "create", "outcome": "no_answer",
+             "source": {"kind": "machine", "machine_id": "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b",
+                        "machine_name": "ada-laptop"},
+             "failure": {"reason": "source_offline"}},
+}
+
 MOCK_SHEDS = [
     {"name": "hello-world", "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu", "status": "running",
      "backend": "firecracker", "cpus": 2, "memory_mb": 4096, "image": "full",
-     "created_at": FIRST, "delivery": DELIVERED_RECORD, "egress_profiles": ["default"],
-     "egress_port": 20001},
+     "created_at": FIRST, "delivery": DELIVERED_RECORD},
     {"name": "callbell", "status": "stopped", "backend": "vz", "created_at": "2026-11-19T08:00:00Z"},
 ]
 MOCK2_SHEDS = [
@@ -98,9 +103,6 @@ class Rig:
     mock2: MockShedServer
 
     def reset(self) -> None:
-        for m in (self.mock, self.mock2):
-            with m._lock:
-                m.egress_enabled, m.egress_default = True, []
         self.mock.set_sheds([dict(s) for s in MOCK_SHEDS])
         self.mock2.set_sheds([dict(s) for s in MOCK2_SHEDS])
         with self.mock._lock:
@@ -118,7 +120,7 @@ def rig():
     cfg = ui._SUBPROC["tauri"]
     if not cfg.binary.exists():
         raise RuntimeError(f"tauri binary not found at {cfg.binary}; build it first (make tauri-build).")
-    mock, mock2 = MockShedServer(egress_events=[]), MockShedServer(egress_events=[])
+    mock, mock2 = MockShedServer(), MockShedServer()
     mock.set_sheds([dict(s) for s in MOCK_SHEDS])
     mock2.set_sheds([dict(s) for s in MOCK2_SHEDS])
     mock.start()
@@ -139,12 +141,6 @@ def rig():
         try:
             client.wait_until(lambda: client.current_pane() is not None, timeout=30,
                               what="frontend ready")
-            client.wait_until(
-                lambda: {s["server"]: s["state"] for s in client.egress_status()}.get("mock")
-                == "connected"
-                and {s["server"]: s["state"] for s in client.egress_status()}.get("mock2")
-                == "connected",
-                timeout=30, what="both egress streams connected")
             client.set_appearance("light")
             yield Rig(client, mock, mock2)
         finally:
@@ -191,13 +187,6 @@ def _scroll(c: TauriClient, anchor: str) -> None:
 def _go(c: TauriClient, pane: str) -> None:
     c.navigate(pane)
     c.wait_until(lambda: c.current_pane() == pane, timeout=15, what=f"pane={pane}")
-
-
-def _decision(shed: str, created: str, host: str, verdict: str, *, port: int = 443,
-              reason: str = "default-deny") -> dict:
-    return {"ts": "2026-11-23T10:15:00Z", "shed": shed, "shed_created_at": created,
-            "host": host, "port": port, "protocol": "https", "verdict": verdict,
-            "reason": reason}
 
 
 # ---------------------------------------------------------------------------
@@ -311,130 +300,59 @@ def test_an_empty_page_with_a_cursor_still_offers_load_older(r: Rig):
 
 
 # ---------------------------------------------------------------------------
-# A shed's detail: delivery and egress
+# A shed's detail: its delivery
 # ---------------------------------------------------------------------------
 
-def _egress(c: TauriClient) -> dict:
-    return c.shed_egress_dump() or {}
+def _delivery(c: TauriClient) -> dict:
+    return c.call("shed_delivery.dump").get("detail") or {}
 
 
-def test_shed_detail_shows_delivery_and_recent_blocks(r: Rig):
-    """`egress.show` opens hello-world's detail on the Sheds pane: its delivery, its
-    egress profile, and its recent blocks. A `deny` decision pushed on the egress
-    stream for this incarnation appears (newest first, `host:port` and the reason); an
-    `allow` one does not, nor one for another incarnation or another shed."""
+def test_shed_detail_shows_the_sheds_delivery(r: Rig):
+    """`ui.show_shed_delivery` opens hello-world's detail on the Sheds pane: the
+    delivery record `mock` sent for it, every item, for that server and shed."""
     c = r.c
-    c.egress_show(server="mock", shed="hello-world")
+    c.call("ui.show_shed_delivery", {"server": "mock", "shed": "hello-world"})
     c.wait_until(lambda: c.current_pane() == "sheds", timeout=15, what="pane=sheds")
-    c.wait_until(lambda: _egress(c).get("profiles") == "Egress profile: default (audit)",
-                 timeout=20, what="the egress profile")
-    c.wait_until(lambda: (c.call("shed_delivery.dump").get("detail") or {}).get("state") == "delivered",
-                 timeout=20, what="the delivery detail beside it")
-    assert _egress(c)["blocks"] == [], _egress(c)
-    r.mock.push_egress(_decision("hello-world", FIRST, "evil.example.test", "deny"))
-    r.mock.push_egress(_decision("hello-world", FIRST, "ok.example.test", "allow", reason="allowed"))
-    r.mock.push_egress(_decision("hello-world", "2026-01-01T00:00:00Z", "stale.example.test", "deny"))
-    r.mock.push_egress(_decision("callbell", "2026-11-19T08:00:00Z", "other.example.test", "deny"))
-    r.mock.push_egress(_decision("hello-world", FIRST, "198.51.100.7", "deny", port=22,
-                                 reason="not-allowed"))
-    c.wait_until(lambda: len(_egress(c).get("blocks") or []) == 2, timeout=20,
-                 what="the two blocks of this incarnation")
-    blocks = _egress(c)["blocks"]
-    assert [b["target"] for b in blocks] == ["198.51.100.7:22", "evil.example.test:443"], blocks
-    assert [b["reason"] for b in blocks] == ["not-allowed", "default-deny"], blocks
-    # The op agrees: this incarnation's blocks, and its allowed decision is kept apart.
-    recent = c.egress_recent("mock", "hello-world", FIRST)
-    assert {e["verdict"] for e in recent} == {"allow", "deny"} and len(recent) == 3, recent
-    assert len(c.egress_recent("mock", "hello-world", FIRST, blocks=True)) == 2
+    c.wait_until(lambda: _delivery(c).get("state") == "delivered", timeout=20,
+                 what="hello-world's delivery detail")
+    d = _delivery(c)
+    assert (d["server"], d["shed"]) == ("mock", "hello-world"), d
+    assert len(d["items"]) == len(DELIVERED_RECORD["items"]), d
     _scroll(c, "shed:mock/hello-world")
-    _shot(c, "b4-shed-detail-delivery-and-blocks.png")
+    _shot(c, "b4-shed-detail-delivery.png")
 
 
-def test_a_reused_shed_name_shows_none_of_the_old_blocks(r: Rig):
-    """hello-world deleted and created again (a new `created_at`) is another shed:
-    its detail shows no blocks though the old incarnation had some, until one is
-    pushed for the new one."""
+def test_a_reused_shed_name_shows_none_of_the_old_delivery(r: Rig):
+    """hello-world deleted and created again (a new `created_at`, its own record) is
+    another shed: its detail shows the new record, none of the old incarnation's
+    delivered items."""
     c = r.c
-    r.mock.push_egress(_decision("hello-world", FIRST, "old.example.test", "deny"))
-    c.wait_until(lambda: len(c.egress_recent("mock", "hello-world", FIRST, blocks=True)) >= 1,
-                 timeout=20, what="a block for the first incarnation")
+    c.call("ui.show_shed_delivery", {"server": "mock", "shed": "hello-world"})
+    c.wait_until(lambda: _delivery(c).get("state") == "delivered", timeout=20,
+                 what="the first incarnation's delivery")
+    c.call("ui.close_shed_delivery")
+    c.wait_until(lambda: not _delivery(c), timeout=10, what="the detail closed")
     sheds = [dict(s) for s in MOCK_SHEDS]
     sheds[0]["created_at"] = SECOND
+    sheds[0]["delivery"] = NOT_DELIVERED_RECORD
     r.mock.set_sheds(sheds)
     c.sheds_refresh()
-    c.egress_show(server="mock", shed="hello-world")
-    c.wait_until(lambda: _egress(c).get("created_at") == SECOND and _egress(c).get("blocks") == [],
-                 timeout=20, what="the new incarnation's detail, with no blocks")
-    assert "No blocked connections" in (_egress(c).get("note") or ""), _egress(c)
-    assert c.egress_recent("mock", "hello-world", SECOND, blocks=True) == []
-    r.mock.push_egress(_decision("hello-world", SECOND, "new.example.test", "deny"))
-    c.wait_until(lambda: [b["target"] for b in _egress(c).get("blocks") or []] ==
-                 ["new.example.test:443"], timeout=20, what="the new incarnation's block")
+    c.call("ui.show_shed_delivery", {"server": "mock", "shed": "hello-world"})
+    c.wait_until(lambda: _delivery(c).get("state") == "not_delivered", timeout=20,
+                 what="the new incarnation's delivery")
+    d = _delivery(c)
+    assert d["items"] == [], d
+    assert "ssh-key" not in d["rendered"], d
 
 
-def test_a_shed_without_a_delivery_record_opens_its_egress_detail(r: Rig):
-    """api-box (on mock2, no delivery record) has a details toggle instead of a
-    delivery badge; its detail shows its egress alone: no profile assigned."""
+def test_a_shed_without_a_delivery_record_has_no_delivery_detail(r: Rig):
+    """api-box (on mock2, no delivery record) has no delivery badge, and opening its
+    row's detail closes another shed's and shows no delivery."""
     c = r.c
-    c.egress_show(server="mock2", shed="api-box")
-    c.wait_until(lambda: _egress(c).get("shed") == "api-box"
-                 and _egress(c).get("profiles") == "Egress profile: none (egress is not restricted)",
-                 timeout=20, what="api-box's egress detail")
-    assert c.call("shed_delivery.dump").get("detail") is None
+    c.call("ui.show_shed_delivery", {"server": "mock", "shed": "hello-world"})
+    c.wait_until(lambda: _delivery(c).get("shed") == "hello-world", timeout=20,
+                 what="hello-world's delivery detail")
+    c.call("ui.show_shed_delivery", {"server": "mock2", "shed": "api-box"})
+    c.wait_until(lambda: not _delivery(c), timeout=10, what="no delivery detail")
     rows = {(x["host"], x["name"]): x for x in c.dashboard_dump()["rows"]}
     assert rows[("mock2", "api-box")]["delivery_badge"] is None
-
-
-def test_a_shed_on_the_server_default_shows_the_default_profile(r: Rig):
-    """A shed created without `--egress` on a server whose `egress.default` is
-    `[default]` has no explicit selection in its document, yet runs behind the
-    default profile: its detail shows that profile, marked as the server's default,
-    never "not restricted". The same shed on a server with egress control off is
-    unrestricted, and says why."""
-    c = r.c
-    with r.mock._lock:
-        r.mock.egress_default = ["default"]
-    inherits = {"name": "inherits", "status": "running", "backend": "firecracker",
-                "created_at": "2026-11-22T08:00:00Z", "egress_port": 20003}
-    r.mock.set_sheds([dict(s) for s in MOCK_SHEDS] + [inherits])
-    c.sheds_refresh()
-    assert "egress_profiles" not in (r.mock.shed("inherits") or {})
-    c.egress_show(server="mock", shed="inherits")
-    c.wait_until(lambda: _egress(c).get("shed") == "inherits"
-                 and _egress(c).get("profiles")
-                 == "Egress profile: default (audit), the server's default",
-                 timeout=20, what="the inherited default profile")
-    assert "not restricted" not in _egress(c)["rendered"], _egress(c)
-    _scroll(c, "shed:mock/inherits")
-    _shot(c, "b4-shed-detail-server-default-egress.png")
-
-    with r.mock._lock:
-        r.mock.egress_enabled = False
-    c.call("ui.close_shed_delivery")
-    c.wait_until(lambda: not _egress(c), timeout=10, what="the detail closed")
-    c.egress_show(server="mock", shed="inherits")
-    c.wait_until(lambda: _egress(c).get("profiles")
-                 == "Egress profile: none (egress control is off on this server)",
-                 timeout=20, what="egress control off on the server")
-
-
-# ---------------------------------------------------------------------------
-# System
-# ---------------------------------------------------------------------------
-
-def test_system_shows_every_servers_egress_profiles(r: Rig):
-    """The System pane lists each server's egress profiles, and the server it could
-    not reach as an error row."""
-    c = r.c
-    _go(c, "system")
-    c.wait_until(lambda: len((c.egress_dump() or {}).get("profiles") or []) == 4,
-                 timeout=20, what="both servers' profiles")
-    d = c.egress_dump()
-    assert {(p["host"], p["name"]) for p in d["profiles"]} == {
-        ("mock", "default"), ("mock", "custom"), ("mock2", "default"), ("mock2", "custom")}, d
-    assert [e["host"] for e in d["errors"]] == ["down"], d["errors"]
-    rules = {(p["host"], p["name"]): p["rule"] for p in d["profiles"]}
-    assert rules[("mock2", "custom")] == 'request.host.endsWith(".example.test")', rules
-    assert rules[("mock", "default")] is None
-    _scroll(c, "system-egress")
-    _shot(c, "b4-system-profiles.png")

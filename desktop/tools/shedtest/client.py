@@ -193,7 +193,7 @@ class _RcOps:
 
 class TauriClient(_RcOps, IPCClient):
     """The Tauri client's op surface: the `IPCClient` core ops + the RC/Agents ops
-    (`_RcOps`, B2) + the UI, source, delivery, activity and egress ops."""
+    (`_RcOps`, B2) + the UI, source, delivery and activity ops."""
 
     def screenshot(self, scale: int = 1) -> tuple[bytes, int, int]:
         r = self.call("app.screenshot", {"scale": scale})
@@ -366,37 +366,6 @@ class TauriClient(_RcOps, IPCClient):
     def system_df(self) -> list[dict]:
         """Per-host disk usage (`[HostDiskUsage]`); each row has host/usage/error."""
         return self.call("system.df")["usage"]
-
-    def egress_dump(self) -> dict | None:
-        """The System pane's rendered egress profiles (`egress.profiles` UI truth,
-        like agents_dump): `{profiles, errors}` — or None unless the UI is on the
-        System pane and it has reported."""
-        return self.call("egress.profiles").get("egress")
-
-    def egress_show(self, server: str, shed: str) -> None:
-        """Open `shed`'s detail on the Sheds pane (its delivery and its egress): the
-        `egress.show` op, an alias of `ui.show_shed_delivery`."""
-        self.call("egress.show", {"server": server, "shed": shed})
-
-    def shed_egress_dump(self) -> dict | None:
-        """What the open shed detail's egress section rendered (`shed_egress.dump`):
-        `{server, shed, created_at, profiles, blocks, note, error, rendered}`, or None
-        when no detail is open."""
-        return self.call("shed_egress.dump").get("detail")
-
-    def egress_recent(self, server: str, shed: str, created_at: str,
-                      blocks: bool = False) -> list[dict]:
-        """A shed incarnation's kept egress decisions, newest first (`egress.recent`)."""
-        return self.call("egress.recent", {"server": server, "shed": shed,
-                                           "created_at": created_at, "blocks": blocks})["events"]
-
-    def egress_status(self) -> list[dict]:
-        """Each server's egress stream consumer (`egress.status`)."""
-        return self.call("egress.status")["servers"]
-
-    def egress_server_profiles(self) -> list[dict]:
-        """Each server's egress profiles, or its error (`egress.server_profiles`)."""
-        return self.call("egress.server_profiles")["hosts"]
 
     def activity_server_list(self, limit: int | None = None, cursor: str | None = None,
                              shed: str | None = None) -> dict:

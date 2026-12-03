@@ -43,6 +43,13 @@ const (
 	// and the isolated profile (a Firecracker server). An older server
 	// ignores the field, so a client must not ask for isolation without it.
 	FeatureNetworkProfiles = config.FeatureNetworkProfiles
+	// FeatureNetworkModes signals that the create request's "network" and
+	// the record's "network_profile" take four values (open, isolated,
+	// gated, none) and that GET /api/info carries "network_modes", the modes
+	// this server enforces. A client must not ask for gated or none without
+	// it: an older server does not know them. Advertised by every server of
+	// this build with a backend.
+	FeatureNetworkModes = config.FeatureNetworkModes
 	// FeatureSourceBinding signals the credential bus pin: one machine per
 	// user answers credential requests, every subscribe and respond must
 	// carry X-Shed-Machine-Id and X-Shed-Machine-Name, and the refusals are
@@ -79,6 +86,9 @@ func (s *Server) serverFeatures() []string {
 	}
 	if s.backend != nil && backend.SupportsNetworkProfile(s.backend, config.NetworkProfileIsolated) {
 		features = append(features, FeatureNetworkProfiles)
+	}
+	if s.backend != nil {
+		features = append(features, FeatureNetworkModes)
 	}
 	if _, ok := backend.IsAsync(s.backend); ok {
 		features = append(features, FeatureAsyncLifecycle)

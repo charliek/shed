@@ -26,9 +26,8 @@ import (
 // The enforced branch consults one authorization table (authorizeScope): the
 // credential bus (/api/plugins/*) and the delivery transport
 // (/api/delivery/*) require credentials scope; the Connect
-// tunnel (/api/sheds/*/connect/*) and the egress audit stream
-// (GET /api/egress/stream) accept control or credentials; everything else
-// requires control. So a leaked control credential can't reach the bus, and a
+// tunnel (/api/sheds/*/connect/*) accepts control or credentials; everything
+// else requires control. So a leaked control credential can't reach the bus, and a
 // credentials credential can't manage the fleet.
 //
 // mtls has no unauthenticated exemptions at all, /api/info included. It does
@@ -86,8 +85,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // when its credential expires or is revoked mid-flight. Two route families are
 // long-lived enough for that to be observable:
 //
-//   - SSE streams — the create/pull progress feeds, the plugin bus, the egress
-//     audit stream. Each keeps emitting until the client or the server closes it.
+//   - SSE streams — the create/pull progress feeds, the plugin bus. Each keeps
+//     emitting until the client or the server closes it.
 //
 //   - The Connect tunnel (/api/sheds/{name}/connect/{port}). It is the stronger
 //     case, and worth naming rather than leaving implied: handleConnect hijacks
@@ -157,7 +156,7 @@ func (s *Server) certAuthMiddleware(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "client certificate is not authorized")
 			return
 		}
-		if detail, ok := authorizeScope(r.Method, r.URL.Path, certScope(leaf)); !ok {
+		if detail, ok := authorizeScope(r.URL.Path, certScope(leaf)); !ok {
 			writeError(w, http.StatusForbidden, "FORBIDDEN", detail)
 			return
 		}
@@ -229,7 +228,7 @@ func closeIdentityBoundConnection(w http.ResponseWriter, r *http.Request) {
 // authorizeScope is the scope table the mtls branch consults. It returns
 // ok=false plus the client-facing detail when scope may not reach this route.
 // The scope semantics are a property of the route, not of the credential.
-func authorizeScope(method, path, scope string) (detail string, ok bool) {
+func authorizeScope(path, scope string) (detail string, ok bool) {
 	switch {
 	case isCredentialBusPath(path) || isDeliveryPath(path):
 		// The credential bus and the delivery transport: a source's own
@@ -237,13 +236,10 @@ func authorizeScope(method, path, scope string) (detail string, ok bool) {
 		if scope != authtoken.ScopeCredentials {
 			return "credentials scope required", false
 		}
-	case isConnectRoute(path) || isEgressStreamPath(method, path):
-		// Neither is the credential bus. The Connect tunnel is a data-plane
+	case isConnectRoute(path):
+		// Not the credential bus: the Connect tunnel is a data-plane
 		// port-forward (`shed forward` uses control; a credentials
-		// certificate is admitted as well); the egress stream is audit
-		// metadata, filtered to the caller's own sheds unless the caller is an
-		// admin (the desktop app's broker subscribes with credentials; a
-		// control credential may tail it too). Both accept either scope.
+		// certificate is admitted as well). It accepts either scope.
 		if scope != authtoken.ScopeControl && scope != authtoken.ScopeCredentials {
 			return "control or credentials scope required", false
 		}
@@ -330,15 +326,4 @@ func isConnectRoute(path string) bool {
 	}
 	parts := strings.Split(rest, "/")
 	return len(parts) == 3 && parts[1] == "connect" && parts[0] != "" && parts[2] != ""
-}
-
-// isEgressStreamPath reports whether r targets the egress audit SSE stream
-// (GET /api/egress/stream, filtered per user), consumed by the desktop app's broker (credentials) and
-// tailable by the CLI (control). It is method-scoped to GET on purpose: the
-// sibling POST/DELETE /api/egress/{name} mutators (handleEgressSet/Off) are
-// control-only, so a shed named "stream" must not let a credentials credential
-// onto POST/DELETE /api/egress/stream. Only this exact GET is dual-scope; every
-// other /api/egress/* route (profiles, per-shed show/set/off) stays control-only.
-func isEgressStreamPath(method, path string) bool {
-	return method == http.MethodGet && path == "/api/egress/stream"
 }

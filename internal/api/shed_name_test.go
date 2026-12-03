@@ -84,12 +84,6 @@ func (b *foldingBackend) Exec(ctx context.Context, name string, opts backend.Exe
 func (b *foldingBackend) DialService(ctx context.Context, name string, port uint16) (net.Conn, error) {
 	return b.userFakeBackend.DialService(ctx, b.fold("dial", name), port)
 }
-func (b *foldingBackend) SetShedEgress(ctx context.Context, name string, profiles []string) (*config.Shed, error) {
-	return b.userFakeBackend.SetShedEgress(ctx, b.fold("egress-set", name), profiles)
-}
-func (b *foldingBackend) ClearShedEgress(ctx context.Context, name string) (*config.Shed, error) {
-	return b.userFakeBackend.ClearShedEgress(ctx, b.fold("egress-clear", name))
-}
 func (b *foldingBackend) GetSnapshot(ctx context.Context, name string) (*config.Snapshot, error) {
 	return b.userFakeBackend.GetSnapshot(ctx, b.fold("get-snapshot", name))
 }
@@ -111,8 +105,6 @@ func (b *foldingBackend) CreateSnapshot(ctx context.Context, req config.Snapshot
 //	           INVALID_SNAPSHOT_NAME (unchanged by this check)
 //	image      an image tag or digest, resolved by the image store: not a
 //	           shed name (admin only for anything but a read)
-//	profile    an egress profile, from the config or the profile store: never
-//	           a backend lookup
 //	namespace  a credential-bus namespace: never a backend lookup
 //	request    a delivery request id: looked up in the pending-request
 //	           table (as 32 hex digits), never a backend lookup
@@ -124,12 +116,6 @@ var pathParamRoutes = map[string]string{
 	"DELETE /api/images/{name}":                       "image",
 	"GET /api/snapshots/{name}":                       "snapshot",
 	"DELETE /api/snapshots/{name}":                    "snapshot",
-	"GET /api/egress/profiles/{name}":                 "profile",
-	"PUT /api/egress/profiles/{name}":                 "profile",
-	"DELETE /api/egress/profiles/{name}":              "profile",
-	"GET /api/egress/{name}":                          "shed",
-	"POST /api/egress/{name}":                         "shed",
-	"DELETE /api/egress/{name}":                       "shed",
 	"GET /api/plugins/listeners/{namespace}/messages": "namespace",
 	"POST /api/plugins/listeners/{namespace}/respond": "namespace",
 	"POST /api/delivery/requests/{id}":                "request",
@@ -207,8 +193,8 @@ func TestShedNameRouteWalk(t *testing.T) {
 			t.Errorf("classified route %s is not registered (stale list)", route)
 		}
 	}
-	if len(shedRoutes) != 15 {
-		t.Errorf("found %d shed routes, want 15: %v", len(shedRoutes), shedRoutes)
+	if len(shedRoutes) != 12 {
+		t.Errorf("found %d shed routes, want 12: %v", len(shedRoutes), shedRoutes)
 	}
 
 	for _, route := range shedRoutes {
@@ -261,7 +247,7 @@ func TestShedNameEmptySegment(t *testing.T) {
 		{"GET /api/sheds/{name}/sessions", "/api/sheds//sessions"},
 		{"DELETE /api/sheds/{name}/sessions/{session}", "/api/sheds//sessions/main"},
 		{"GET /api/sheds/{name}/connect/{port}", "/api/sheds//connect/22"},
-		{"GET /api/egress/{name}", "/api/egress//"},
+		{"GET /api/sheds/{name}", "/api/sheds//"},
 		{"DELETE /api/sheds/{name}", "/api/sheds//"},
 	} {
 		be.resetCalls()
@@ -312,7 +298,6 @@ func TestShedNameUnroutedUnchanged(t *testing.T) {
 	for _, tc := range []struct{ method, valid, invalid string }{
 		{http.MethodPut, "/api/sheds/nosuch", "/api/sheds/Git"},
 		{http.MethodGet, "/api/sheds/nosuch/bogus", "/api/sheds/Git/bogus"},
-		{http.MethodPut, "/api/egress/nosuch", "/api/egress/Git"},
 	} {
 		v := doAs(router, aliceFP, tc.method, tc.valid, "")
 		i := doAs(router, aliceFP, tc.method, tc.invalid, "")

@@ -83,7 +83,7 @@ log_level: info
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `name` | string | `shed-server` | Server identifier. Also names this server's nftables tables for the [`isolated` profile](#network-profiles) (`bridge`/`inet shed_<name>`, every character outside `[A-Za-z0-9_]` as `_`), so two servers on one host need names that still differ after that. |
+| `name` | string | `shed-server` | Server identifier. Also names this server's nftables tables for the [network modes](#network-modes) (`bridge`/`inet shed_<name>`, every character outside `[A-Za-z0-9_]` as `_`), so two servers on one host need names that still differ after that. |
 | `http_port` | int | `8080` | Plain-HTTP API port. **Required in open mode; optional in mtls mode** (mtls serves no plain HTTP, so it is omitted from `/api/info` and the written client config entry). |
 | `ssh_port` | int | `2222` | SSH server port |
 | `bind_address` | string | `127.0.0.1` | Interface every listener (HTTP, HTTPS, SSH) binds to. **Defaults to loopback in every mode** — shed is local-first. In mtls mode set a specific IP (LAN/tailnet), `0.0.0.0` or `*` (all IPv4), or `::` (all interfaces) to face the network. **An open-mode server is loopback only**: a non-loopback bind fails config load (the old `allow_insecure_exposure` acknowledgment was removed in v0.10.0 and is itself refused). |
@@ -101,7 +101,7 @@ log_level: info
 | `exec` | object | - | Limits for the HTTPS exec endpoint (see [HTTPS exec](#https-exec)) |
 | `audit` | object | - | The audit log (see [Audit log](#audit-log)) |
 | `delivery` | object | - | Credential delivery (`delivery.timeout`, default `30s`; see [Credential delivery](delivery.md#configuration)) |
-| `network` | object | - | Network profiles (see [Network profiles](#network-profiles)) |
+| `network` | object | - | Network modes (see [Network modes](#network-modes)) |
 
 **Note:** Only VM backends are supported. Firecracker is available on Linux. VZ is available on macOS Apple Silicon (arm64). The `detect` backend auto-selects based on platform.
 
@@ -218,7 +218,7 @@ auth:
 | `auth.users.<name>` | object | - | One user. The name matches `^[a-z][a-z0-9-]{0,62}$` and may not also be an `auth.clients` name. It is recorded on the user's sheds and snapshots. |
 | `auth.users.<name>.github` | string | - | A GitHub login whose published keys are this user's, pinned to its numeric account id at the first fetch (see [Security › GitHub logins are pinned](security.md#github-logins-are-pinned-to-their-account-id)). A login belongs to one user (compared without case). |
 | `auth.users.<name>.github_id` | int | - | The account id the login must name. Needs `github`. When set it wins over the pin the server stored, which is how to follow an account that was deleted and created again on purpose. |
-| `auth.users.<name>.admin` | bool | `false` | An admin may list, stop and delete any shed (and enter a service client's), and use what the host shares: host directories, server mounts, images that are not the default or an alias, the image store, `system prune`, egress profile changes. `true` or `false` only, unquoted. |
+| `auth.users.<name>.admin` | bool | `false` | An admin may list, stop and delete any shed (and enter a service client's), and use what the host shares: host directories, server mounts, images that are not the default or an alias, the image store, `system prune`. `true` or `false` only, unquoted. |
 | `auth.users.<name>.keys` | list | `[]` | Keys listed by hand (a phone, a CI key, a key not on GitHub). |
 | `auth.users.<name>.keys[].key` | string | required | One OpenSSH public key line, with no `authorized_keys` options (`from=`, `command=` and the like are refused) and nothing after it. An SSH certificate is refused: list the public key itself. A key may appear once in the whole list. |
 | `auth.users.<name>.keys[].label` | string | required | Names the key in logs and as the mover of a credential source. Unique per user. |
@@ -376,7 +376,7 @@ auth:
 | `auth.clients.<name>.policy.name_prefix` | string | required | Every shed the client creates must start with it. Lowercase letters, digits and hyphens, starting with a letter. |
 | `auth.clients.<name>.policy.max_sheds` | int | required, at least 1 | The most sheds the client may own at once, running or stopped (creates in flight count). |
 | `auth.clients.<name>.policy.max_age` | duration | required, positive | How old an owned shed may get. The server stops and deletes an owned shed once it is older than this (checked at start, then every 60 s). |
-| `auth.clients.<name>.policy.network` | string | `isolated` | The network profile every shed of this client gets (`open` or `isolated`); a create that asks for another is refused. On a VZ server it must be set to `open` explicitly. |
+| `auth.clients.<name>.policy.network` | string | `isolated` | The [network mode](network.md) every shed of this client gets (`open`, `isolated`, `gated` or `none`; `gated` is refused for now); a create that asks for another is refused. On a VZ server it must be set to `open` explicitly. |
 | `auth.clients.<name>.policy.server_mounts` | list | `[]` (none) | Names from the top-level `mounts:` the client's sheds may get. A create that omits `mounts` gets exactly these. Each name must exist in `mounts`. |
 | `auth.clients.<name>.policy.images` | list | `[]` | `image_aliases` keys of the active backend the client may ask for. Empty: only the server's `default_image`. Each must be an alias. |
 | `auth.clients.<name>.policy.caps.cpus` / `caps.memory_mb` | int | `0` (no cap) | Per-shed resource caps, compared after the backend's defaults are applied. |
@@ -411,8 +411,7 @@ bounds are far past any real need; they keep the exec route's arithmetic in rang
 
 ### Audit log
 
-shed-server can keep a JSON Lines audit log, `audit.jsonl`, next to
-`egress-audit.jsonl` in the parent of the backend's `instance_dir`
+shed-server can keep a JSON Lines audit log, `audit.jsonl`, in the parent of the backend's `instance_dir`
 (`/var/lib/shed/firecracker/audit.jsonl` with the Firecracker defaults,
 `~/Library/Application Support/shed/vz/audit.jsonl` with the VZ defaults; on
 the remote backend it is `audit.jsonl` in `remote.state_dir`, `remote` under the
@@ -451,7 +450,7 @@ the server stops (on a signal, or after one of its listeners fails), it
 first refuses new entries into a client's sheds, before it waits on
 anything; then it shuts every listener down together and waits, within its
 30-second shutdown bound, for the entries it had already admitted to write
-their lines (a request that never ends, such as the egress stream, does not
+their lines (a request that never ends, such as a credential or delivery stream, does not
 hold the other listeners open or use up their wait); only then does it close
 the log. A person's HTTPS exec into a client's shed is not covered by these
 gates and this wait: its `exec.end` line is written when the exec ends, so one
@@ -667,55 +666,35 @@ server instead of drifting on upgrade.
     build the token has nothing to resolve to, so set concrete refs (or leave them
     unset and pass `--image` on each `create`).
 
-## Egress Control
+## Network modes
 
-Opt-in, audit-first egress filtering (off unless `enabled: true`). A bad glob or
-CEL rule fails server start. See [Egress Control](egress.md) for the full model,
-the policy language, and the (important) honest security posture.
-
-```yaml
-egress:
-  enabled: true
-  port_range: "20000-30000"   # per-shed listener allocation (default)
-  default: []                 # profiles for sheds created without --egress ([] = none)
-  profiles:
-    github:   { allow: ["*.github.com", "github.com"] }
-    internal: { rule: 'host.endsWith(".corp.internal") && port == 443' }
-```
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `enabled` | `false` | Master switch. When off, the proxy child is never started and sheds get no egress control. |
-| `port_range` | `20000-30000` | Per-shed listener port allocation range. |
-| `default` | `[]` | Profiles applied to sheds created without `--egress`. `[]`/absent = no egress for those sheds. |
-| `profiles` | `{}` | Named policy fragments (`allow`/`deny` globs, `mode: audit`, or a CEL `rule`). Names `off`/`none`/`default` are reserved. |
-
-## Network profiles
-
-Each shed has a network profile, fixed at create: `open` (today's network, the
-default) or `isolated` (the internet and nothing else: not the host, other
-sheds, private, CGNAT/tailnet, link-local or multicast ranges, and no IPv6).
-`isolated` is enforced by nftables tables shed-server owns, and is available on
-Firecracker only. See [Security › Network profiles](security.md#network-profiles)
-for what it guarantees and its limits.
+Each shed has a network mode, fixed at create: `open` (no restrictions, the
+default), `isolated` (the internet and nothing else: not the host, other
+sheds, private, CGNAT/tailnet, link-local or multicast ranges, and no IPv6),
+`gated` (only the hosts in its rule sets; not enforced by any backend yet, so
+refused) or `none` (no outbound network; Firecracker only). Firecracker holds
+`isolated` and `none` with nftables tables shed-server owns. See
+[Network](network.md) for the backends, refusals and how the rules are kept, and
+[Security › Network profiles](security.md#network-profiles) for what `isolated`
+guarantees and its limits.
 
 ```yaml
 network:
-  default_profile: open        # open (default) | isolated
+  default_profile: open        # open (default) | isolated | none (gated is refused for now)
   allow_cidrs: []              # IPv4 ranges isolated sheds may still reach
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `network.default_profile` | string | `open` | The profile a create that names none gets (`shed create` without `--network`). `isolated` requires the Firecracker backend; a VZ server refuses it at load. |
+| `network.default_profile` | string | `open` | The mode a create that names none gets (`shed create` without `--network`): `open`, `isolated` or `none`. A mode the backend does not enforce (`isolated` or `none` on VZ, `none` on a remote server, `gated` anywhere) is refused at load. |
 | `network.allow_cidrs` | list | `[]` | IPv4 CIDRs an isolated shed may reach although they fall in a blocked range (a LAN registry, say). Forwarded traffic only: they never open the host itself or other sheds. |
 
-Unknown keys under `network:` are refused at load. A server with no isolated
+Unknown keys under `network:` are refused at load. A server with no `isolated` or `none`
 sheds and an `open` default installs no rules and needs no `nft` binary; one
-that needs them (an isolated shed exists, or the default is `isolated`) needs
+that needs them (an `isolated` or `none` shed exists, or the default is one of them) needs
 `nft` on its `PATH` (tested with nftables 1.0.9), run with the server's own
 privileges, so the server must be allowed to change nftables (the deb
-package's unit runs it as root). If it cannot install them, an isolated shed
+package's unit runs it as root). If it cannot install them, an `isolated` or `none` shed
 is refused (`503 NETWORK_ENFORCEMENT_UNAVAILABLE`), never run unguarded. A service client's
 sheds use its `policy.network` instead of the default.
 

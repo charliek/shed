@@ -80,7 +80,6 @@ var (
 	createMemory       int
 	createLocalDir     string
 	createAddDirs      []string
-	createEgress       []string
 	createFromSnapshot string
 	createUpperSize    string
 	createMounts       string
@@ -102,10 +101,9 @@ func init() {
 	createCmd.Flags().IntVar(&createMemory, "memory", 0, "Memory in MB (on a remote server: the smallest configured size that fits)")
 	createCmd.Flags().StringVar(&createLocalDir, "local-dir", "", "Mount a host directory under the home directory (at ~/<name>) and land there; mutually exclusive with --repo")
 	createCmd.Flags().StringArrayVar(&createAddDirs, "add-dir", nil, "Mount an additional host directory under the home directory (repeatable; requires --local-dir)")
-	createCmd.Flags().StringSliceVar(&createEgress, "egress", nil, "Egress profiles to apply (comma-separated, e.g. base,github; 'off' to disable; default: server default)")
 	createCmd.Flags().StringVar(&createFromSnapshot, "from-snapshot", "", "Spawn from a snapshot's rootfs (mutually exclusive with --image and --repo)")
 	createCmd.Flags().StringVar(&createUpperSize, "upper-size", "", "Logical size of the per-shed writable upper layer (e.g. 5G, 20G; default: server config)")
-	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network profile: open (today's network) or isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers). Default: the server's network.default_profile")
+	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network mode: open (today's network), isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers), none (no network at all; Firecracker) or gated (not enforced by any server yet). Default: the server's network.default_profile")
 	createCmd.Flags().StringVar(&createMounts, "mounts", "", "Server mounts the shed gets: all (the default), none, or a comma-separated list of mount names (needs a server that supports mount selection)")
 
 	startCmd.Flags().DurationVar(&startTimeout, "timeout", 0, "Timeout for start operation (default: from config or 10m)")
@@ -250,7 +248,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	if resolvedBackend == config.BackendRemote {
-		if err := remoteCreateRefusal(createLocalDir, createAddDirs, createFromSnapshot, createEgress, mounts); err != nil {
+		if err := remoteCreateRefusal(createLocalDir, createAddDirs, createFromSnapshot, mounts); err != nil {
 			return err
 		}
 	}
@@ -277,7 +275,6 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		MemoryMB:       createMemory,
 		LocalDir:       createLocalDir,
 		AddDirs:        createAddDirs,
-		Egress:         createEgress,
 		FromSnapshot:   createFromSnapshot,
 		UpperSizeBytes: upperSizeBytes,
 		Mounts:         mounts,
@@ -378,30 +375,45 @@ func parseMountsFlag(value string, changed bool) (*[]string, error) {
 }
 
 // parseNetworkFlag checks `shed create --network`: "" when the flag is not
-// given (the server's default), else open or isolated.
+// given (the server's default), else one of the four network modes.
 func parseNetworkFlag(value string, changed bool) (string, error) {
 	if !changed {
 		return "", nil
 	}
 	v := strings.TrimSpace(value)
 	if !config.ValidNetworkProfile(v) {
-		return "", fmt.Errorf("--network must be %s or %s (got %q)", config.NetworkProfileOpen, config.NetworkProfileIsolated, value)
+		return "", fmt.Errorf("--network must be %s (got %q)", config.NetworkProfileChoices(), value)
 	}
 	return v, nil
 }
 
-// networkForServer decides what to send for --network. A server that does
-// not advertise network_profiles ignores the field and creates an open shed,
-// so isolated is refused there (never a silent downgrade); open is what such a
-// server does anyway, so it is simply not sent.
+// networkForServer decides what to send for --network. A server that
+// advertises network_modes knows all four modes and refuses one it cannot
+// enforce itself (422), so the mode is sent as given. An older server does
+// not know gated or none, so they are refused here; one that does not
+// advertise network_profiles either ignores the field and creates an open
+// shed, so isolated is refused there too (never a silent downgrade). open is
+// what such a server does anyway, so it is simply not sent.
 func networkForServer(info *config.ServerInfo, serverName, network string) (string, error) {
-	if network == "" || info.HasFeature(config.FeatureNetworkProfiles) {
+	if network == "" || info.HasFeature(config.FeatureNetworkModes) {
 		return network, nil
 	}
-	if network == config.NetworkProfileOpen {
+	switch network {
+	case config.NetworkProfileOpen:
+		if info.HasFeature(config.FeatureNetworkProfiles) {
+			return network, nil
+		}
 		return "", nil
+	case config.NetworkProfileIsolated:
+		if err := requireServerFeature(info, serverName, config.FeatureNetworkProfiles, "--network "+network); err != nil {
+			return "", err
+		}
+		return network, nil
 	}
-	return "", requireServerFeature(info, serverName, config.FeatureNetworkProfiles, "--network "+network)
+	if err := requireServerFeature(info, serverName, config.FeatureNetworkModes, "--network "+network); err != nil {
+		return "", err
+	}
+	return network, nil
 }
 
 // formatNetworkProfile renders a shed's network profile for `shed list`; "-"

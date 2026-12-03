@@ -18,7 +18,6 @@ import (
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/lockmap"
 	"github.com/charliek/shed/internal/netpolicy"
 	"github.com/charliek/shed/internal/plugin"
@@ -72,14 +71,6 @@ type Client struct {
 	// shed's lifecycle lock: a provision's next step gives way to it.
 	halting lockmap.Flags
 
-	// egressMgr drives the optional egress-control proxy. nil ⇒ egress
-	// disabled, in which case the ConfigureEgressProxy hook is a no-op.
-	egressMgr *egress.Manager
-
-	// egressUserStore is the runtime user-profile store; nil ⇒ config profiles
-	// only. Merged into resolution via userProfiles().
-	egressUserStore *config.UserProfileStore
-
 	// procCmdline reads the given PID's command line. Overridden in tests so
 	// the resume liveness predicate can be exercised against synthetic
 	// processes (vanished PIDs, reused PIDs, wedged reads).
@@ -92,6 +83,9 @@ type Client struct {
 	netpolSt netpolState
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
+	// procRoot is where the network policy reads this server's VM processes
+	// from ("" is /proc; tests give a fake process table).
+	procRoot string
 
 	// beforeStaleSave, when set, runs in GetShed between finding a shed's
 	// recorded VMM gone and the save that records it stopped (tests: it
@@ -108,17 +102,6 @@ type Client struct {
 // SetDelivery attaches the delivery service, called by shed-server at
 // startup. nil leaves every delivery not applicable.
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
-
-// SetEgressManager attaches the egress-control proxy manager, called by
-// shed-server at startup when egress is enabled. nil leaves egress off.
-func (c *Client) SetEgressManager(m *egress.Manager) { c.egressMgr = m }
-
-// SetEgressUserStore attaches the runtime user-profile store (mirrors
-// SetEgressManager). nil ⇒ config profiles only.
-func (c *Client) SetEgressUserStore(s *config.UserProfileStore) { c.egressUserStore = s }
-
-// userProfiles snapshots the user-profile store for resolution (nil-safe).
-func (c *Client) userProfiles() map[string]config.EgressProfile { return c.egressUserStore.List() }
 
 // NewClient creates a new Firecracker client.
 func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, bridge *plugin.Bridge) (*Client, error) {
@@ -541,11 +524,12 @@ func resolvePathOwner(hostPath string) (uid, gid int) {
 	return uid, gid
 }
 
-// startP9Server creates, starts, and registers a P9 server for a VM.
+// startP9Server creates, starts, and registers a P9 server for a VM whose
+// guest address is guestIP (the only peer the server accepts).
 // It resolves the target UID/GID from the host path's owner for remapping.
-func (c *Client) startP9Server(name, bridgeIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
+func (c *Client) startP9Server(name, bridgeIP, guestIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
 	targetUID, targetGID := resolvePathOwner(hostPath)
-	srv, err := NewP9Server(bridgeIP, hostPath, mountPath, readOnly, targetUID, targetGID)
+	srv, err := NewP9Server(bridgeIP, guestIP, hostPath, mountPath, readOnly, targetUID, targetGID)
 	if err != nil {
 		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
 	}
@@ -565,6 +549,27 @@ func (c *Client) startP9Server(name, bridgeIP, hostPath, mountPath string, readO
 	}
 
 	return srv, nil
+}
+
+// guestIP returns the shed's guest address: the one reserved for it, or its
+// metadata's.
+func (c *Client) guestIP(name string) (string, error) {
+	c.mu.Lock()
+	for ip, n := range c.usedIPs {
+		if n == name {
+			c.mu.Unlock()
+			return ip, nil
+		}
+	}
+	c.mu.Unlock()
+	meta, err := LoadMetadata(c.cfg.InstanceDir, name)
+	if err != nil {
+		return "", fmt.Errorf("the guest address of %s: %w", name, err)
+	}
+	if meta.IPAddress == "" {
+		return "", fmt.Errorf("the guest address of %s is not recorded", name)
+	}
+	return meta.IPAddress, nil
 }
 
 // removeP9Server drops one server from a shed's registered set (the caller
@@ -677,7 +682,11 @@ func (c *Client) mount9PInGuestWithRetry(ctx context.Context, agent *vmutil.Agen
 func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 	return func(ctx context.Context, agent *vmutil.AgentClient, credName string, mount config.MountConfig) error {
 		bridgeIP := c.netMgr.Gateway()
-		srv, err := c.startP9Server(shedName, bridgeIP, mount.Source, mount.Target, mount.ReadOnly)
+		guestIP, err := c.guestIP(shedName)
+		if err != nil {
+			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
+		}
+		srv, err := c.startP9Server(shedName, bridgeIP, guestIP, mount.Source, mount.Target, mount.ReadOnly)
 		if err != nil {
 			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
 		}
@@ -693,97 +702,6 @@ func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 
 		return nil
 	}
-}
-
-// egressGatewaySubnet returns the gateway IP + subnet CIDR the guest reaches the
-// host (proxy) on. For FC these come from the bridge network manager.
-func (c *Client) egressGatewaySubnet() (gateway, subnet string) {
-	return c.netMgr.Gateway(), c.cfg.BridgeCIDR
-}
-
-// SetShedEgress applies a new egress profile selection to a shed. On a running
-// shed the listener is re-pushed and the guest env re-injected live; on a
-// stopped shed it persists and applies on next start. A selection that resolves
-// to nothing (e.g. "off") clears egress.
-func (c *Client) SetShedEgress(ctx context.Context, name string, profiles []string) (*config.Shed, error) {
-	if c.egressMgr == nil {
-		return nil, fmt.Errorf("egress control is not enabled on this server")
-	}
-	defer c.acquireCreateLock(name)()
-
-	meta, err := LoadMetadata(c.cfg.InstanceDir, name)
-	if err != nil {
-		if errors.Is(err, ErrInstanceNotFound) {
-			return nil, fmt.Errorf("%w: %s", config.ErrShedNotFoundSentinel, name)
-		}
-		return nil, err
-	}
-	// Checked under the per-shed lock, against the shed being changed.
-	if err := checkIdentity(ctx, name, meta); err != nil {
-		return nil, err
-	}
-
-	specs, err := c.serverCfg.Egress.ResolveProfiles(profiles, c.userProfiles())
-	if err != nil {
-		return nil, fmt.Errorf("egress: resolve profiles: %w", err)
-	}
-	if len(specs) == 0 {
-		return c.clearShedEgressLocked(ctx, meta)
-	}
-
-	if meta.Status == config.StatusRunning {
-		gateway, subnet := c.egressGatewaySubnet()
-		agent := c.newAgentClient(name)
-		port, token, err := vmutil.ApplyEgressLive(ctx, c.egressMgr, agent, name, meta.CreatedAt, meta.EgressPort, meta.EgressToken, gateway, subnet, specs)
-		if err != nil {
-			return nil, fmt.Errorf("egress: apply: %w", err)
-		}
-		meta.EgressPort = port
-		meta.EgressToken = token
-	}
-	meta.EgressProfiles = profiles
-	if err := meta.Save(c.cfg.InstanceDir); err != nil {
-		return nil, fmt.Errorf("egress: save metadata: %w", err)
-	}
-	c.syncEgressPort(name, meta.EgressPort)
-	return c.getShedLocked(ctx, name)
-}
-
-// ClearShedEgress turns egress off for a shed (live on a running shed).
-func (c *Client) ClearShedEgress(ctx context.Context, name string) (*config.Shed, error) {
-	if c.egressMgr == nil {
-		return nil, fmt.Errorf("egress control is not enabled on this server")
-	}
-	defer c.acquireCreateLock(name)()
-
-	meta, err := LoadMetadata(c.cfg.InstanceDir, name)
-	if err != nil {
-		if errors.Is(err, ErrInstanceNotFound) {
-			return nil, fmt.Errorf("%w: %s", config.ErrShedNotFoundSentinel, name)
-		}
-		return nil, err
-	}
-	if err := checkIdentity(ctx, name, meta); err != nil {
-		return nil, err
-	}
-	return c.clearShedEgressLocked(ctx, meta)
-}
-
-func (c *Client) clearShedEgressLocked(ctx context.Context, meta *Metadata) (*config.Shed, error) {
-	if meta.Status == config.StatusRunning {
-		agent := c.newAgentClient(meta.Name)
-		_ = vmutil.ClearEgressLive(ctx, c.egressMgr, agent, meta.Name)
-	} else {
-		_ = c.egressMgr.Release(meta.Name) // egress off → free the port reservation
-	}
-	meta.EgressProfiles = nil
-	meta.EgressPort = 0
-	meta.EgressToken = ""
-	if err := meta.Save(c.cfg.InstanceDir); err != nil {
-		return nil, fmt.Errorf("egress: save metadata: %w", err)
-	}
-	c.syncEgressPort(meta.Name, 0)
-	return c.getShedLocked(ctx, meta.Name)
 }
 
 func metadataToShed(meta *Metadata) *config.Shed {
@@ -806,9 +724,6 @@ func metadataToShed(meta *Metadata) *config.Shed {
 		Image:          meta.Image,
 		ImageDigest:    meta.LowerDigest,
 		FromSnapshot:   meta.FromSnapshot,
-		EgressProfiles: meta.EgressProfiles,
-		EgressPort:     meta.EgressPort,
-		EgressToken:    meta.EgressToken,
 		Owner:          owner,
 		User:           user,
 		Mounts:         config.EffectiveMountSelection(meta.MountSelection),
@@ -899,7 +814,7 @@ func (c *Client) GetShed(ctx context.Context, name string) (*config.Shed, error)
 }
 
 // getShedLocked is GetShed for a caller that already holds name's per-shed
-// lock (egress set and clear): a stale running record is recorded stopped
+// lock (assign, provision): a stale running record is recorded stopped
 // under that lock, which a try of the lock would never get.
 func (c *Client) getShedLocked(ctx context.Context, name string) (*config.Shed, error) {
 	return c.getShed(ctx, name, true)
@@ -1057,6 +972,11 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	if err := checkIdentity(ctx, name, meta); err != nil {
 		return err
 	}
+	// While the network rules are held, a guarded shed is not deleted:
+	// nothing is torn down that its entry would have to follow.
+	if err := c.networkPolicyDeleteRefusal(meta); err != nil {
+		return err
+	}
 	// A delivery in flight for this shed (this incarnation: its id) ends
 	// now, and any admitted run of it that has not started never asks: the
 	// identity is checked first, so a stale stop or delete of an older
@@ -1135,13 +1055,6 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	}
 
 	c.UnregisterInstance(name, meta.CID, meta.IPAddress)
-
-	// Free this shed's egress port reservation. Stop only closes the listener
-	// and keeps the port reserved (for restart); delete frees it. No-op when
-	// egress is disabled or this shed had none.
-	if c.egressMgr != nil {
-		_ = c.egressMgr.Release(name)
-	}
 
 	backend.Status(ctx, "Removing volume...")
 	if err := meta.Delete(c.cfg.InstanceDir); err != nil {
@@ -1235,14 +1148,6 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 
 	// Stop notification listener before shutting down
 	c.credMgr.StopListener(meta.Name)
-
-	// Close this shed's egress proxy listener (frees the per-shed port). No-op
-	// when egress is disabled or this shed has none. Never touches host docker.
-	if c.egressMgr != nil {
-		if err := c.egressMgr.Remove(meta.Name); err != nil {
-			log.Printf("Warning: failed to remove egress listener for %s: %v", meta.Name, err)
-		}
-	}
 
 	// Get or create VM handle
 	c.mu.Lock()

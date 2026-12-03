@@ -65,7 +65,7 @@ With the providers above on and a connected source, a new shed can:
 - pull secrets from your envsecrets bucket with your envsecrets login;
 - use any other credential you named in `files` or an env file.
 
-Network reach is still set by the shed's [egress profile](../reference/egress.md): a credential in the shed is useful only to the hosts the profile lets it talk to, and it is also readable by anything the profile lets out. An isolated shed with a tight profile is the strongest limit on where a delivered credential can go.
+Network reach is still set by the shed's [network mode](../reference/network.md): a credential in the shed is readable by anything in the shed, and the mode decides where that can send it. A `none` shed (Firecracker) is the strongest limit on where a delivered credential can go; an `isolated` shed keeps it off the host and the local network but not off the internet.
 
 ## Where this fails
 

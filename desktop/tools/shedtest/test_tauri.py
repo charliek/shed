@@ -1,6 +1,6 @@
 """Tauri E2E: the app runtime — the single-instance hand-off, the UI ops
 (navigate / show_window / activate), the tray, preferences, terminal presets,
-the System pane (with the servers' egress profiles), and the dialogs.
+the System pane, and the dialogs.
 """
 
 from __future__ import annotations
@@ -483,37 +483,6 @@ def test_new_shed_dialog_opens(tauri):
     tauri.show_window()
     png, w, h = tauri.screenshot(scale=1)
     assert png[:8] == PNG_MAGIC and w > 0 and h > 0
-
-
-def test_system_pane_shows_the_servers_egress_profiles(tauri):
-    # Server-wide egress profiles live on the System pane (plan 039 PR B): the mock's
-    # fixture renders as UI truth (`egress.profiles` reads the pane's REPORTED rows,
-    # like agents.dump), with each profile's source and rules. Off the pane the dump
-    # blanks. The down-host error row is exercised in test_tauri_downhost.py.
-    tauri.wait_until(lambda: tauri.current_pane() is not None, timeout=15, what="frontend ready")
-    tauri.navigate("system")
-    tauri.wait_until(lambda: tauri.current_pane() == "system", timeout=15, what="pane=system")
-    tauri.wait_until(lambda: len((tauri.egress_dump() or {}).get("profiles") or []) == 2,
-                     timeout=15, what="egress profile rows rendered")
-    d = tauri.egress_dump()
-    rows = {(p["host"], p["name"], p["source"]): p for p in d["profiles"]}
-    assert set(rows) == {("mock", "default", "config"), ("mock", "custom", "user")}, d
-    assert d["errors"] == []
-    default = rows[("mock", "default", "config")]
-    assert default["allow"] == ["*.github.com"]
-    assert default["deny"] == ["evil.example.com"]
-    assert default["mode"] == "audit"
-    assert rows[("mock", "custom", "user")]["allow"] == ["api.example.com"]
-    # A CEL rule is shown as its expression, read off the rendered row.
-    assert rows[("mock", "custom", "user")]["rule"] == 'request.host.endsWith(".example.test")'
-    assert default["rule"] is None
-    # The pane's rows are the op's: `egress.server_profiles` answers the same set.
-    hosts = tauri.egress_server_profiles()
-    assert {(h["host"], p["name"]) for h in hosts for p in h["profiles"]} == \
-        {("mock", "default"), ("mock", "custom")}
-    tauri.navigate("sheds")
-    tauri.wait_until(lambda: tauri.current_pane() == "sheds", timeout=15, what="pane=sheds")
-    assert tauri.egress_dump() is None
 
 
 def test_hosts_auth_reports_the_config_mode_unlearned(tauri):

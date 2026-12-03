@@ -1133,7 +1133,6 @@ func TestNotRunningAndUnsupported(t *testing.T) {
 	for _, req := range []config.CreateShedRequest{
 		{Name: "x1", LocalDir: "/tmp"},
 		{Name: "x2", FromSnapshot: "snap"},
-		{Name: "x3", Egress: []string{"p"}},
 	} {
 		if _, err := e.b.CreateShed(ctx, req); !errors.Is(err, config.ErrFeatureUnsupportedSentinel) {
 			t.Errorf("CreateShed(%+v) = %v, want feature unsupported", req, err)

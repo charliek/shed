@@ -63,14 +63,7 @@ shedctl (no internal deps)
   shed CLI config; the Tauri start-up hands it to `Backend` before its first
   request, so a cold launch enrols against an mtls server; `control_mint_tests.rs`
   drives that cold launch against an in-process mTLS server through the
-  SSH-bootstrap seam `shed-source`'s `test-support` exposes) and `egress` (the
-  egress decision feed: one `GET /api/egress/stream` consumer per server on the
-  Backend's control-scope clients, `Client::egress_stream`; the last 50 decisions
-  of each shed in memory; reconnect 1 s doubling to 30 s, reset after a 60 s hold,
-  5 min after a `501`/`404`, a 10 min silent stream reopened; `blocks` keeps the
-  `deny` ones; kept per shed incarnation, server + name + creation instant, so a
-  reused name starts empty and a decision naming no incarnation is dropped; a reader
-  names the incarnation; a listing drops the incarnations it no longer has). No `tauri`, no `iced`,
+  SSH-bootstrap seam `shed-source`'s `test-support` exposes). No `tauri`, no `iced`,
   no direct `roost-ipc`.
 - **`shedctl`** — a headless UDS/IPC client with no dependency on the other
   crates here (`serde_json`, `base64`, `libc`), shipped in the Linux `.deb`.
@@ -190,8 +183,8 @@ shedctl (no internal deps)
   exposes status, settings (`settings_file`: a JSON view, one provider changed and the
   whole file written back `0600`, the read-modify-write under a mutex and a lock file,
   through a unique temporary file), the preview of a shed (`preview`) and the servers'
-  activity merged (`activity`); `retry_now` reopens a server's stream. Its drain, with
-  the egress feed's, runs first in the shutdown's phase 0 (`Shutdown::set_source_drain`).
+  activity merged (`activity`); `retry_now` reopens a server's stream. Its drain runs
+  first in the shutdown's phase 0 (`Shutdown::set_source_drain`).
 - **Credential plugins** (plan 042 part B): a plugin is a program registered by hand in
   `delivery.toml` (`[plugins.<name>]`). `shed-provision::plugin` is the pure protocol, version 1
   (the two documents read strictly, the limits, the closed `RefuseClass` list, a parsed answer
@@ -402,7 +395,7 @@ shedctl (no internal deps)
   `shed_lane::conformance`.
 
 `fixtures/` holds the real-shaped JSON/YAML samples (server info, `shed list`, `system df`,
-egress profiles, enriched image, config) that the Rust decoders assert against — keep them
+enriched image, config) that the Rust decoders assert against — keep them
 byte-real, not hand-trimmed. `fixtures/cloud/` is written by shed-server's own handlers
 over the reference compute service (`UPDATE_CLIENT_FIXTURES=1 go test ./internal/remote/
 -run TestCloudClientFixtures`; without the variable the test fails when a file's shape
@@ -575,7 +568,7 @@ cargo test -p shed-lane --features test-support      # exports lane::conformance
 cargo test -p shed-roost --features test-support     # exports testing::FakeRoost
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p shed-source                            # identity/credstore/minter + the delivery client
-cargo test -p shed-desktop-core                      # incl. the cold-launch mint (control_mint) + the egress feed
+cargo test -p shed-desktop-core                      # incl. the cold-launch mint (control_mint)
 cargo test -p shed-craze                             # the craze adapter (recipe cells skip)
 # the craze recipe against the real hub: build the pinned binaries, then require them
 make -C .. craze-binaries                            # prints SHED_CRAZE_BIN_DIR=…

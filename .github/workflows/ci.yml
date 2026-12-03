@@ -318,7 +318,7 @@ jobs:
               "server": {
                   "dist": "dist/server",
                   "typed_ids": {
-                      "Binary": {"shed", "shed-server", "shed-egress-proxy", "shed-agent"},
+                      "Binary": {"shed", "shed-server", "shed-agent"},
                       "Archive": {"shed", "shed-server", "shed-agent", "shed-homebrew"},
                       "Linux Package": {"shed-deb"},
                   },
@@ -379,15 +379,15 @@ jobs:
           # the build hook signed ad hoc: these checks prove the bundle's layout
           # and signature integrity, not Developer ID trust or the macOS
           # permission behavior. Each darwin shed-homebrew archive is exactly the
-          # three binaries plus the bundle's three files under
+          # two binaries plus the bundle's three files under
           # ShedServer.app/Contents/ (no dist/… nesting); each linux one is
-          # exactly the three binaries.
-          want_bins="$(printf '%s\n' shed shed-egress-proxy shed-server | LC_ALL=C sort)"
-          want_darwin="$(printf '%s\n' shed shed-egress-proxy shed-server ShedServer.app/Contents/Info.plist ShedServer.app/Contents/MacOS/shed-server ShedServer.app/Contents/_CodeSignature/CodeResources | LC_ALL=C sort)"
+          # exactly the two binaries.
+          want_bins="$(printf '%s\n' shed shed-server | LC_ALL=C sort)"
+          want_darwin="$(printf '%s\n' shed shed-server ShedServer.app/Contents/Info.plist ShedServer.app/Contents/MacOS/shed-server ShedServer.app/Contents/_CodeSignature/CodeResources | LC_ALL=C sort)"
           for arch in amd64 arm64; do
             tgz="dist/server/shed-homebrew_darwin_${arch}.tar.gz"
             listing="$(tar tzf "$tgz" | LC_ALL=C sort)"
-            [ "$listing" = "$want_darwin" ] || { echo "::error::$tgz is not exactly shed, shed-egress-proxy, shed-server and ShedServer.app/Contents/{Info.plist,MacOS/shed-server,_CodeSignature/CodeResources}"; echo "$listing"; exit 1; }
+            [ "$listing" = "$want_darwin" ] || { echo "::error::$tgz is not exactly shed, shed-server and ShedServer.app/Contents/{Info.plist,MacOS/shed-server,_CodeSignature/CodeResources}"; echo "$listing"; exit 1; }
             mode="$(tar tvzf "$tgz" ShedServer.app/Contents/MacOS/shed-server | awk '{print $1}')"
             [ "$mode" = "-rwxr-xr-x" ] || { echo "::error::$tgz: ShedServer.app/Contents/MacOS/shed-server is $mode, want -rwxr-xr-x (0755)"; exit 1; }
             appdir="$(mktemp -d)"
@@ -405,7 +405,7 @@ jobs:
           for arch in amd64 arm64; do
             tgz="dist/server/shed-homebrew_linux_${arch}.tar.gz"
             listing="$(tar tzf "$tgz" | LC_ALL=C sort)"
-            [ "$listing" = "$want_bins" ] || { echo "::error::$tgz is not exactly shed, shed-egress-proxy and shed-server (a linux archive carries no ShedServer.app)"; echo "$listing"; exit 1; }
+            [ "$listing" = "$want_bins" ] || { echo "::error::$tgz is not exactly shed and shed-server (a linux archive carries no ShedServer.app)"; echo "$listing"; exit 1; }
           done
           # The formula. goreleaser renders `install` as one
           # `define_method(:install) do` per OS/arch; a block ends at the `end`

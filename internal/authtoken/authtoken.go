@@ -15,8 +15,8 @@ package authtoken
 // "admin" scope is intentionally absent: issuance is gated by SSH access, so
 // there is no separate HTTP admin capability.
 const (
-	ScopeControl     = "control"     // shed lifecycle / control plane (CLI, desktop); also accepted on the Connect tunnel and egress stream
-	ScopeCredentials = "credentials" // credential bus (/api/plugins/*); also accepted on the Connect tunnel + egress audit stream (the broker)
+	ScopeControl     = "control"     // shed lifecycle / control plane (CLI, desktop); also accepted on the Connect tunnel
+	ScopeCredentials = "credentials" // credential bus (/api/plugins/*); also accepted on the Connect tunnel
 )
 
 // Client kinds are advisory metadata, recorded in the issued certificate for

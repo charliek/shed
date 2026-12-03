@@ -458,7 +458,7 @@ func TestRemoteConfigFromYAML(t *testing.T) {
 		{"test drivers with the flag", head + directory + "remote:\n  provider: fake\n  transport: local\n  allow_test_drivers: true\n", ""},
 		{"env_file", minimal + "env_file: /dev/null\n", "env_file is not supported"},
 		{"mounts", minimal + "mounts:\n  claude: {source: /tmp, target: /home/shed/.claude}\n", "mounts are not supported"},
-		{"egress enabled", minimal + "egress:\n  enabled: true\n", "egress.enabled is not supported"},
+		{"an egress block", minimal + "egress:\n  enabled: true\n", `config key "egress" was removed`},
 		{"allow_cidrs", minimal + "network:\n  allow_cidrs: [192.168.1.0/24]\n", "network.allow_cidrs is not supported"},
 		{"extensions", minimal + "extensions:\n  enabled: [my-extension]\n", "extensions.enabled is not supported"},
 		{"client server_mounts", head + directory + remoteClientYAML + "        server_mounts: [claude]\nhttps_port: 18490\nremote: {}\n", "server_mounts"},

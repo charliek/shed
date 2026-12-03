@@ -365,7 +365,7 @@ func TestConfigUsersKeyExpiresWhileConnected(t *testing.T) {
 	var hits atomic.Int64
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		if r.URL.Path != "/api/egress/stream" {
+		if r.URL.Path != "/api/sheds/x/events" {
 			_, _ = io.WriteString(w, "ok")
 			return
 		}
@@ -408,7 +408,7 @@ func TestConfigUsersKeyExpiresWhileConnected(t *testing.T) {
 		}}}
 	}
 
-	stream, err := newClient().Get(srv.URL + "/api/egress/stream")
+	stream, err := newClient().Get(srv.URL + "/api/sheds/x/events")
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}

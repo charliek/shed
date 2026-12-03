@@ -9,7 +9,6 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/source"
 	"github.com/charliek/shed/internal/users"
@@ -28,9 +27,7 @@ type Server struct {
 	bridge     *plugin.Bridge
 	// delivery is the delivery service the delivery routes hand answers
 	// to (nil until SetDelivery: the routes answer 503).
-	delivery    *delivery.Service
-	egressAudit *egress.AuditLog         // nil when egress is disabled
-	egressStore *config.UserProfileStore // nil when egress is disabled
+	delivery *delivery.Service
 	// users answers "which user owns this SSH key fingerprint?" for the mtls
 	// middleware, which re-checks a presented client certificate's Subject CN
 	// on every request. nil until SetUserLookup; nil authorizes nothing.
@@ -95,17 +92,6 @@ func (s *Server) SetSourceBindings(b source.Bindings) {
 	}
 }
 
-// SetEgressAudit attaches the durable egress audit log so `shed egress show`
-// can return recent decisions. Called by shed-server at startup when egress is
-// enabled; nil leaves the egress routes reporting no recent activity.
-func (s *Server) SetEgressAudit(a *egress.AuditLog) { s.egressAudit = a }
-
-// SetEgressUserStore attaches the runtime user-profile store backing the
-// `/api/egress/profiles` routes and merged into `shed egress show`. Called at
-// startup when egress is enabled; nil leaves the profile routes reporting only
-// config profiles (and PUT/DELETE returning 501).
-func (s *Server) SetEgressUserStore(st *config.UserProfileStore) { s.egressStore = st }
-
 // SetUserLookup attaches the user lookup the mtls middleware re-checks a
 // client certificate's Subject CN (an SSH key fingerprint) against on every
 // request. In shed-server this is the same users.ConfigLookup the SSH server
@@ -163,7 +149,7 @@ func (s *Server) useCommonMiddleware(r chi.Router) {
 // Router returns the chi router for the HTTP API — served over pinned TLS in
 // mtls mode, plain HTTP in open mode. It registers the full route surface on a
 // single listener: the control plane (info, lifecycle, images, system,
-// snapshots, sessions, egress) plus the credential bus (/api/plugins/*) and the
+// snapshots, sessions) plus the credential bus (/api/plugins/*) and the
 // Connect tunnel (/api/sheds/*/connect/*). In mtls mode the bus requires a
 // credentials-scoped certificate, the Connect tunnel accepts control or
 // credentials, and everything else requires control (see authMiddleware).
@@ -228,32 +214,6 @@ func (s *Server) Router() chi.Router {
 			r.Route("/{name}", func(r chi.Router) {
 				r.With(snap).Get("/", s.handleGetSnapshot)
 				r.With(snap).Delete("/", s.handleDeleteSnapshot)
-			})
-		})
-
-		// Egress control: the audit SSE stream (literal), user-profile CRUD
-		// (literal /profiles), plus per-shed status + live set/off. The literal
-		// /stream and /profiles siblings are registered before the /{name} wrap
-		// so they aren't shadowed at the chi trie level — which also makes
-		// "stream" and "profiles" reserved shed names on these routes.
-		r.Route("/egress", func(r chi.Router) {
-			r.Get("/stream", s.handleEgressStream)
-			r.Get("/profiles", s.handleListProfiles)
-			egressWrite := s.requireCapability("egress control", capEgressProfiles)
-			r.Route("/profiles/{name}", func(r chi.Router) {
-				r.Get("/", s.handleGetProfile)
-				r.With(egressWrite).Put("/", s.handlePutProfile)
-				r.With(egressWrite).Delete("/", s.handleDeleteProfile)
-			})
-			r.Route("/{name}", func(r chi.Router) {
-				// {name} is a shed: an invalid one is an unknown shed and
-				// reaches no backend (see requireShedName). With, not Use:
-				// the check runs on the routes below once chi has matched
-				// one, so an unrouted method or path answers as before.
-				r = r.With(requireShedName(false))
-				r.Get("/", s.handleEgressShow)
-				r.With(egressWrite).Post("/", s.handleEgressSet)
-				r.With(egressWrite).Delete("/", s.handleEgressOff)
 			})
 		})
 

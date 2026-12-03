@@ -42,9 +42,6 @@ func replaceShed(t *testing.T, c *Client, cfg *config.FirecrackerConfig, name st
 	return snapshotSource(t, c, cfg, name, func(m *Metadata) {
 		m.User = "bob"
 		m.CreatedAt = old.CreatedAt.Add(time.Minute)
-		// Egress state of bob's own, so an egress change made to it shows.
-		m.EgressProfiles = []string{"bobs"}
-		m.EgressPort = 41005
 		m.Status = config.StatusStopped
 	})
 }
@@ -69,28 +66,11 @@ func TestGuardedOperationsRefuseAShedReplacedAfterTheLookup(t *testing.T) {
 			_, err := g.CreateSnapshot(alice, config.SnapshotCreateRequest{Name: "of-box", SourceShed: "box"})
 			return err
 		},
-		"SetShedEgress": func(g *backend.Guard) error {
-			ec, ok := backend.AsEgressController(g)
-			if !ok {
-				return errors.New("no egress controller through the guard")
-			}
-			_, err := ec.SetShedEgress(alice, "box", []string{"off"})
-			return err
-		},
-		"ClearShedEgress": func(g *backend.Guard) error {
-			ec, ok := backend.AsEgressController(g)
-			if !ok {
-				return errors.New("no egress controller through the guard")
-			}
-			_, err := ec.ClearShedEgress(alice, "box")
-			return err
-		},
 	}
 	for op, call := range ops {
 		t.Run(op, func(t *testing.T) {
 			c, cfg := newSnapshotUserClient(t)
-			c.serverCfg = &config.ServerConfig{Egress: &config.EgressConfig{Enabled: true}}
-			c.SetEgressManager(newTestEgressManager(t))
+			c.serverCfg = &config.ServerConfig{}
 			snapshotSource(t, c, cfg, "box", func(m *Metadata) {
 				m.User = "alice"
 				m.Status = config.StatusStopped
@@ -116,7 +96,7 @@ func TestGuardedOperationsRefuseAShedReplacedAfterTheLookup(t *testing.T) {
 			if lerr != nil {
 				t.Fatalf("bob's shed is gone after %s: %v", op, lerr)
 			}
-			if now.User != "bob" || !now.CreatedAt.Equal(bobs.CreatedAt) || now.Status != config.StatusStopped || now.UpperPath != bobs.UpperPath || len(now.EgressProfiles) != 1 || now.EgressPort != 41005 {
+			if now.User != "bob" || !now.CreatedAt.Equal(bobs.CreatedAt) || now.Status != config.StatusStopped || now.UpperPath != bobs.UpperPath {
 				t.Errorf("bob's shed changed under %s: %+v", op, now)
 			}
 			if _, serr := os.Stat(SnapshotDir(cfg.SnapshotsDir, "of-box")); !errors.Is(serr, os.ErrNotExist) {
@@ -131,8 +111,7 @@ func TestGuardedOperationsRefuseAShedReplacedAfterTheLookup(t *testing.T) {
 // shed's (as the guard passes down after a replace) refuses it.
 func TestUnderLockChecksRefuseAnotherIncarnation(t *testing.T) {
 	c, cfg := newSnapshotUserClient(t)
-	c.serverCfg = &config.ServerConfig{Egress: &config.EgressConfig{Enabled: true}}
-	c.SetEgressManager(newTestEgressManager(t))
+	c.serverCfg = &config.ServerConfig{}
 	meta := snapshotSource(t, c, cfg, "box", func(m *Metadata) { m.User = "alice" })
 	stale := backend.WithRequiredCreatedAt(context.Background(), meta.CreatedAt.Add(-time.Hour))
 	b := NewBackend(c)
@@ -141,8 +120,6 @@ func TestUnderLockChecksRefuseAnotherIncarnation(t *testing.T) {
 	_, checks["StartShed"] = c.StartShed(stale, "box")
 	_, checks["ResetShed"] = c.ResetShed(stale, "box")
 	_, checks["DialService"] = c.DialService(stale, "box", 22)
-	_, checks["SetShedEgress"] = c.SetShedEgress(stale, "box", []string{"off"})
-	_, checks["ClearShedEgress"] = c.ClearShedEgress(stale, "box")
 	_, checks["ListSessions"] = b.ListSessions(stale, "box")
 	checks["KillSession"] = b.KillSession(stale, "box", "main")
 	checks["Exec"] = b.Exec(stale, "box", backend.ExecOptions{Cmd: []string{"true"}})

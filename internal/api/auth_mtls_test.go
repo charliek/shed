@@ -186,15 +186,6 @@ func TestMTLSMiddlewareScopeParity(t *testing.T) {
 		{"shed named connect, credentials cert forbidden", "POST", "/api/sheds/connect/start", cred, 403},
 		{"connect prefix without port, credentials forbidden", "GET", "/api/sheds/x/connect", cred, 403},
 		{"connect with trailing segment, credentials forbidden", "GET", "/api/sheds/x/connect/22/extra", cred, 403},
-		{"egress stream, control cert", "GET", "/api/egress/stream", ctl, 200},
-		{"egress stream, credentials cert", "GET", "/api/egress/stream", cred, 200},
-		{"egress stream, no cert", "GET", "/api/egress/stream", nil, 401},
-		{"egress profiles, control cert", "GET", "/api/egress/profiles", ctl, 200},
-		{"egress profiles, credentials cert forbidden", "GET", "/api/egress/profiles", cred, 403},
-		{"egress per-shed, credentials cert forbidden", "GET", "/api/egress/myshed", cred, 403},
-		{"egress stream POST, credentials forbidden", "POST", "/api/egress/stream", cred, 403},
-		{"egress stream DELETE, credentials forbidden", "DELETE", "/api/egress/stream", cred, 403},
-		{"egress stream POST, control cert", "POST", "/api/egress/stream", ctl, 200},
 		{"create, control cert", "POST", "/api/sheds", ctl, 200},
 		// The credential source routes need control: a machine's broker
 		// holds credentials and must not read, move or clear a binding.
@@ -1133,7 +1124,7 @@ func TestMTLSEstablishedStreamSurvivesExpiry(t *testing.T) {
 	cert := issueClientCert(t, h.ca, fp, authtoken.ScopeControl, ttl)
 	c := h.client(&cert, 0)
 
-	resp, err := c.Get(h.srv.URL + "/api/egress/stream")
+	resp, err := c.Get(h.srv.URL + "/api/sheds/x/events")
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
 	}

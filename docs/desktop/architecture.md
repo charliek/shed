@@ -60,9 +60,9 @@ See [The credential source for delivery](#the-credential-source-for-delivery).
 
 | Part | Where | Role |
 |---|---|---|
-| Rust shell | `desktop/tauri/src-tauri/src/` | The Tauri app: `lib.rs` (setup, the Tauri commands the UI invokes), `ipc.rs` (the control socket and its op dispatch), `delivery.rs` and `source.rs` (the delivery runtime's and the credential-source IPC ops' adapters), `egress.rs` (the egress feed), `tray.rs` (tray menu + macOS popover), `updater.rs` (Sparkle, macOS), thin adapters over `shed-desktop-core` (`ShedHosts`, `ShedCraze`, `ShedLanes`), `termctl.rs` (terminal launch), `prefs.rs` (persisted preferences), `screenshot.rs`, `single_instance.rs`, `shutdown.rs`, `applog.rs` |
+| Rust shell | `desktop/tauri/src-tauri/src/` | The Tauri app: `lib.rs` (setup, the Tauri commands the UI invokes), `ipc.rs` (the control socket and its op dispatch), `delivery.rs` and `source.rs` (the delivery runtime's and the credential-source IPC ops' adapters), `tray.rs` (tray menu + macOS popover), `updater.rs` (Sparkle, macOS), thin adapters over `shed-desktop-core` (`ShedHosts`, `ShedCraze`, `ShedLanes`), `termctl.rs` (terminal launch), `prefs.rs` (persisted preferences), `screenshot.rs`, `single_instance.rs`, `shutdown.rs`, `applog.rs` |
 | Web UI | `desktop/tauri/ui/` | React + Vite + TypeScript: the dashboard (`App.tsx`, including the Credentials view), the Preferences window (General and Terminal), the macOS tray popover, and the agent-lane panels. It reports what it rendered back to the shell, which is what the IPC `*.dump` ops answer from |
-| Shared core | `crates/` | `shed-lane` (lane contract, RC DTOs, slash menu), `shed-core` (protocol, config), `shed-roost` (roost client; the only `roost-ipc` crate), `shed-app` (`Backend`), `shed-desktop-core` (shed-only hosts, craze and lanes, the delivery runtime, the egress feed), `shed-source` (machine identity, certificate store, control-token minting and the delivery stream client), `shed-provision` and `shed-provision-providers` (the delivery contract and the five providers), `shed-craze` (the lane adapter) — see [Rust core](rust-core.md) |
+| Shared core | `crates/` | `shed-lane` (lane contract, RC DTOs, slash menu), `shed-core` (protocol, config), `shed-roost` (roost client; the only `roost-ipc` crate), `shed-app` (`Backend`), `shed-desktop-core` (shed-only hosts, craze and lanes, the delivery runtime), `shed-source` (machine identity, certificate store, control-token minting and the delivery stream client), `shed-provision` and `shed-provision-providers` (the delivery contract and the five providers), `shed-craze` (the lane adapter) — see [Rust core](rust-core.md) |
 | `shedctl` | `crates/shedctl/` | A headless CLI for the control socket — see [shedctl](cli.md) |
 | Bundled openers | `desktop/Resources/bin/` | `shed-open-ghostty` and `shed-open-roost.py`, the terminal presets' launch scripts, shipped as app resources |
 
@@ -87,7 +87,6 @@ whole list.
 | Create | `POST /api/sheds` with `Accept: text/event-stream` | **SSE** stream: `progress…` → `complete` / `error` |
 | Credential sources | `GET /api/sources`, `POST /api/sources/use` | the Credentials view's **Answer from here**; `POST /api/sources/unbind` for **Stop answering from here**; a plain `404` means the server predates them (see [Machine identity and the credential source](#machine-identity-and-the-credential-source)) |
 | Activity | `GET /api/activity` | the **Activity** pane: every configured server's events, merged newest first |
-| Egress | `GET /api/egress/stream`, the egress profile routes | a shed's recent blocks in its detail; the profiles listed in **System** |
 
 Shed lifecycle has **no push event stream**, so the dashboard **polls** `GET /api/sheds`
 on an interval. SSE is used *only* for create-progress (which the server does stream).

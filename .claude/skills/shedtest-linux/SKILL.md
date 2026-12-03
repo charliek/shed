@@ -187,8 +187,7 @@ make -C desktop e2e-tauri       # the hermetic pytest harness (needs a display; 
   key for a cell that needs one, so the render-gate image installs `openssh-client`.
 - **The server views** (`test_tauri_server_views.py`) run over private mocks with
   `hermetic.mock_url(base, per_server)` naming each server's URL, and cover the four sidebar
-  entries, Activity merged across servers, a shed's delivery and egress detail and the
-  System pane's egress profiles.
+  entries, Activity merged across servers, and a shed's delivery detail.
 - **Updater ops on Linux report `linux_apt`.** `updater.status` → `{os, enabled, reason,
   instantiated}` and `updater.check` exist on both targets (the Sparkle updater is macOS-only;
   Linux ships via apt). On the Linux render gate `updater.status` is
@@ -680,7 +679,7 @@ registry AND `shed-tauri-linux-cargo-git:/usr/local/cargo/git`, because `shed-co
 ## Capturing deterministic screenshots (the render gate, repurposed)
 
 The render gate proves the app renders; to grab labeled PNGs of a specific
-pane/appearance (e.g. the Plex reskin, the Egress pane, a dark-mode shot), run a
+pane/appearance (e.g. the Plex reskin, the System pane, a dark-mode shot), run a
 **one-off `docker run` that mirrors `tauri-build-linux`** but swaps the pytest
 command for a small Python driver. Same wiring as the target (see the Makefile):
 
@@ -750,11 +749,9 @@ The driver is a Python script that:
 - seeds fixtures — `rc.inject_test` rows for the Agents pane (since S6 it injects into
   the shed's ROOST snapshot, so `slug` must parse as a roost tab id and the shed has to
   have been listed by `sheds.list` first), events for Activity
-  (the mock's `/api/activity` rows), and for a shed's egress detail a mock
-  built with `MockShedServer(egress_events=[{...}])`, whose egress route streams those
-  decisions instead of answering 501 (`test_tauri.py::test_egress_activity_filters_ns`
-  is the mixed-ns pattern) — `navigate`s to the pane, drives sub-state
-  (`egress.show`), calls `ui.set_appearance("dark")` for the dark shot, and captures
+  (the mock's `/api/activity` rows), and for a shed's delivery detail a `delivery`
+  record on the mock's shed (`mockserver.DELIVERED_RECORD`) — `navigate`s to the pane,
+  drives sub-state (`ui.show_shed_delivery`), calls `ui.set_appearance("dark")` for the dark shot, and captures
   via the `app.screenshot` op, writing each PNG under `/out`.
 
 `app.screenshot` on the Xvfb (X11) leg shells out to `scrot`, falling back to
@@ -762,7 +759,7 @@ ImageMagick's `import -window root` if `scrot` is absent or fails (the tool orde
 `src-tauri/src/screenshot.rs::capture` is `grim` → `scrot` → `import`; `grim` is
 skipped without a `WAYLAND_DISPLAY`, so X11/Xvfb tries `scrot` then `import`). Either
 way the PNG is the full display; the reported truth ops (`dashboard.dump` / `agents.dump` /
-`sidebar.dump` / `shed_roost.dump` / `egress.profiles` / `ui.badges` / `ui.computed_style`) stay the deterministic
+`sidebar.dump` / `shed_roost.dump` / `shed_delivery.dump` / `ui.badges` / `ui.computed_style`) stay the deterministic
 assertions, the pixels are the eyeball. `agents.dump`'s `empty` is how the ABSENCE of
 sessions is asserted. `launch.dump` and `machines.dump` answer `unknown_op`.
 
@@ -842,7 +839,7 @@ sessions is asserted. `launch.dump` and `machines.dump` answer `unknown_op`.
   run dies with `ScopeMismatch: You tried to access the function scoped fixture mock with a
   session scoped request object` — but ONLY when that module is collected before the session
   fixture is first resolved, so it can pass in a full run and fail when the file is run alone.
-  Name a per-module double something else (`fake_roost`, `roost`, `egress_mock`, …). (`fake`
+  Name a per-module double something else (`fake_roost`, `roost`, `views_mock`, …). (`fake`
   is free since the session stopped using a fake daemon.)
 - **`FakeRoost.stop()` is roost's `session.stopping`, not the teardown** (plan 014, mirroring the
   Rust fake) → it tells every stream why, hangs up, and latches the fake *unavailable* until

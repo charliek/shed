@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,7 +30,6 @@ type fakeLocal struct {
 	// repo and projectDir are the shed's; writer is its agent.
 	repo, projectDir string
 	writer           delivery.Agent
-	cloneEnv         []string
 	gen              uint64
 	// saved is every record saved, in order; withheld is each provision
 	// clone's server-env rule.
@@ -81,10 +79,9 @@ func (f *fakeLocal) LoadShed(_ context.Context, name string, mintID bool) (*Loca
 	cp.ID = f.id
 	return &LocalShed{
 		Shed: &cp, ID: f.id, Record: f.rec.Clone(), ResetGen: f.gen, Origin: f.originOrLocal(),
-		Request:  config.DeliveryRequestShed(name, f.id, delivery.BackendFirecracker, f.repo, "", f.projectDir),
-		Repo:     f.repo,
-		CloneEnv: f.cloneEnv,
-		Writer:   f.writer,
+		Request: config.DeliveryRequestShed(name, f.id, delivery.BackendFirecracker, f.repo, "", f.projectDir),
+		Repo:    f.repo,
+		Writer:  f.writer,
 		Clone: func(_ context.Context, withheld bool) delivery.Step {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -355,35 +352,6 @@ func TestProvisionCloneWithholdsByCaller(t *testing.T) {
 		if len(f.withheld) != 1 || f.withheld[0] != tc.want {
 			t.Fatalf("%v: withheld %v, want [%v]", tc.p, f.withheld, tc.want)
 		}
-	}
-}
-
-// A create's clone runs with the egress env of the shed's metadata as its
-// step reads it, not the env of the create's own proxy setup: one set, or
-// cleared, between the create and its clone step is the one the clone gets.
-func TestCreateCloneTakesTheCurrentEgressEnv(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		env  []string
-	}{
-		{"set meanwhile", []string{"HTTPS_PROXY=http://tok@192.0.2.1:41234"}},
-		{"cleared meanwhile", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newMockBackend()
-			req := config.CreateShedRequest{Name: "box", User: "alice", Repo: "https://git.example.test/example/box.git"}
-			_, pending, err := CreateShed(context.Background(), b, req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f := b.local(req)
-			f.cloneEnv = []string{"HTTPS_PROXY=http://old@192.0.2.1:1"} // as created
-			f.cloneEnv = tc.env                                         // then changed
-			pending.Run(context.Background(), f)
-			if len(b.cloneEnvs) != 1 || strings.Join(b.cloneEnvs[0], ",") != strings.Join(tc.env, ",") {
-				t.Fatalf("clone env = %v, want %v", b.cloneEnvs, tc.env)
-			}
-		})
 	}
 }
 

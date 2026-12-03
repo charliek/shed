@@ -465,8 +465,8 @@ func TestFrontDoorsShutdownKeepsAnAdmittedEntrysLine(t *testing.T) {
 	}
 }
 
-// holdingHandler holds every request open until its client goes, as the
-// egress stream does: it answers 200, then waits on the request's context,
+// holdingHandler holds every request open until its client goes, as an SSE
+// stream does: it answers 200, then waits on the request's context,
 // which an HTTP server's graceful shutdown does not end. held gets a value
 // for each request it holds.
 func holdingHandler(held chan<- struct{}) http.Handler {
@@ -499,7 +499,7 @@ func (r *frontDoorRig) holdRequest(t *testing.T, held <-chan struct{}) net.Conn 
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := conn.Write([]byte("GET /api/egress/stream HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+	if _, err := conn.Write([]byte("GET /api/sheds/x/events HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -511,7 +511,7 @@ func (r *frontDoorRig) holdRequest(t *testing.T, held <-chan struct{}) net.Conn 
 }
 
 // TestFrontDoorsShutdownClosesEveryGateFirst is the shutdown a request that
-// never ends (the egress stream) used to stretch: the HTTP server's graceful
+// never ends (an SSE stream) used to stretch: the HTTP server's graceful
 // shutdown waits the whole bound for it. Every entry gate closes when the
 // shutdown begins, before its first wait (the reaper's stop, held here): an
 // SSH entry into the client's shed attempted then, on a connection opened

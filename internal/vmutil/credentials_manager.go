@@ -341,8 +341,8 @@ func (cm *CredentialManager) startMessageChannel(name string, agent *AgentClient
 	conn := NewNotifyConn(agent.Dialer(), agent.NotifyPort(), name)
 
 	// Registered before any transport connects, so the shed is on the bridge
-	// (its user known to the respond check and the egress filter) from the
-	// start; nothing can be written to it until a transport connects.
+	// (its user known to the respond check) from the start; nothing can be
+	// written to it until a transport connects.
 	_ = cm.registerTransport(name, link, func(*plugin.Envelope, time.Time, func() error, func()) error { return errNoTransport })
 	cm.messageChannels[name] = messageChannel{id: chID, conn: conn, handler: handler, link: link, cancel: cancel}
 	if cm.healthTracker != nil {

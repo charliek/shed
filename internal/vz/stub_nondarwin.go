@@ -11,7 +11,6 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/plugin"
 )
 
@@ -35,12 +34,6 @@ func (c *Client) Close() error {
 
 // SetDelivery is a no-op for the stub client.
 func (c *Client) SetDelivery(_ *delivery.Service) {}
-
-// SetEgressManager is a no-op for the stub client.
-func (c *Client) SetEgressManager(_ *egress.Manager) {}
-
-// SetEgressUserStore is a no-op for the stub client.
-func (c *Client) SetEgressUserStore(_ *config.UserProfileStore) {}
 
 // ResumeRunningInstances is a no-op for the stub client.
 func (c *Client) ResumeRunningInstances(_ context.Context) {}

@@ -27,8 +27,8 @@ func probeStateDirs(cfg *config.ServerConfig) {
 
 // stateDirs returns the directories the active backend keeps state in, in a
 // fixed order: images_dir, instance_dir, the parent of instance_dir (where the
-// egress audit log and profile store live), snapshots_dir, uppers_dir and
-// socket_dir. Empty values are skipped and exact duplicates dropped. Paths are
+// audit log and the credential source bindings live), snapshots_dir,
+// uppers_dir and socket_dir. Empty values are skipped and exact duplicates dropped. Paths are
 // probed as configured, not lexically cleaned: with a symlink followed by
 // "..", the cleaned path can name a different directory than the one the
 // backend opens. A Firecracker

@@ -56,7 +56,12 @@ func TestValidateNetwork(t *testing.T) {
 		{"client isolated", clientWith("isolated"), ""},
 		{"client open", clientWith("open"), ""},
 		{"client default", clientWith(""), ""},
-		{"client unknown", clientWith("none"), "policy.network"},
+		{"client none", clientWith("none"), ""},
+		{"client gated", clientWith("gated"), ""},
+		{"client unknown", clientWith("proxy-only"), "policy.network"},
+		{"none default", &ServerConfig{Network: &NetworkConfig{DefaultProfile: "none"}}, ""},
+		{"gated default parses", &ServerConfig{Network: &NetworkConfig{DefaultProfile: "gated"}}, ""},
+		{"case matters", &ServerConfig{Network: &NetworkConfig{DefaultProfile: "None"}}, "network.default_profile"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -91,6 +96,21 @@ func TestValidateNetworkBackend(t *testing.T) {
 		wantErr string
 	}{
 		{"fc isolated default", BackendFirecracker, &NetworkConfig{DefaultProfile: "isolated"}, clientWith(""), nil, ""},
+		{"fc none default", BackendFirecracker, &NetworkConfig{DefaultProfile: "none"}, clientWith("none"), nil, ""},
+		// gated parses but no backend enforces it yet.
+		{"fc gated default", BackendFirecracker, &NetworkConfig{DefaultProfile: "gated"}, nil, nil, "gated is not supported by the firecracker backend"},
+		{"fc client gated", BackendFirecracker, nil, clientWith("gated"), nil, "cannot enforce"},
+		{"vz none default", BackendVZ, &NetworkConfig{DefaultProfile: "none"}, nil, nil, "vz backend"},
+		{"vz gated default", BackendVZ, &NetworkConfig{DefaultProfile: "gated"}, nil, nil, "vz backend"},
+		{"vz client none", BackendVZ, nil, clientWith("none"), nil, "set network: open"},
+		{"remote none default", BackendRemote, &NetworkConfig{DefaultProfile: "none"}, nil, staticFirewall, "remote backend"},
+		{"remote gated default", BackendRemote, &NetworkConfig{DefaultProfile: "gated"}, nil, staticFirewall, "remote backend"},
+		{"remote client none", BackendRemote, nil, clientWith("none"), staticFirewall, "cannot enforce"},
+		{"remote client gated", BackendRemote, nil, clientWith("gated"), staticFirewall, "cannot enforce"},
+		// A remote client left at isolated is refused at create, not at load.
+		{"remote any firewall, client default", BackendRemote, nil, clientWith(""), anyFirewall, ""},
+		{"unresolved backend, gated default", "", &NetworkConfig{DefaultProfile: "gated"}, nil, nil, "no backend enforces gated yet"},
+		{"unresolved backend, none default", "", &NetworkConfig{DefaultProfile: "none"}, nil, nil, ""},
 		{"vz no network block", BackendVZ, nil, nil, nil, ""},
 		{"vz open default", BackendVZ, &NetworkConfig{DefaultProfile: "open"}, nil, nil, ""},
 		{"vz isolated default", BackendVZ, &NetworkConfig{DefaultProfile: "isolated"}, nil, nil, "vz backend"},
@@ -147,12 +167,21 @@ func TestNetworkConfigFromYAML(t *testing.T) {
 
 	for name, body := range map[string]string{
 		"typo key":        "network:\n  default_profle: isolated\n",
-		"unknown profile": "network:\n  default_profile: none\n",
+		"unknown profile": "network:\n  default_profile: proxy-only\n",
+		"gated default":   "network:\n  default_profile: gated\n",
 		"bad cidr":        "network:\n  allow_cidrs: [nope]\n",
 	} {
 		if _, err := LoadServerConfigForCLI(write(base + body)); err == nil || !strings.Contains(err.Error(), "network") {
 			t.Errorf("%s: err = %v, want a network refusal", name, err)
 		}
+	}
+
+	cfg, err = LoadServerConfigForCLI(write(base + "network:\n  default_profile: none\n"))
+	if err != nil {
+		t.Fatalf("none default on firecracker: %v", err)
+	}
+	if cfg.NetworkDefaultProfile() != NetworkProfileNone {
+		t.Errorf("default = %q, want none", cfg.NetworkDefaultProfile())
 	}
 
 	auth := "auth:\n  mode: mtls\n  ssh:\n    github_users: [someone]\n  clients:\n    nocturn:\n      policy:\n        name_prefix: nocturn-\n        max_sheds: 4\n        max_age: 30h\n"

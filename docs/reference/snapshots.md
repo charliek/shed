@@ -192,7 +192,7 @@ shed create my-new-shed --from-snapshot <snap>
   network profile, mount selection or service-client owner (only the user, see
   [Ownership](#ownership)). `shed create --from-snapshot` takes `--network` and
   `--mounts` from its own flags, which default to the server's
-  `network.default_profile` and every server mount (none for a user who is not
+  `network.default_profile` ([network mode](network.md)) and every server mount (none for a user who is not
   an admin). Spawning from a
   snapshot of an isolated shed with no mounts therefore gives an open shed with
   every mount unless you pass them again:

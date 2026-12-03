@@ -133,11 +133,11 @@ VZ uses NAT networking provided by Apple's Virtualization.framework. The guest o
 
 From the host, `shed` commands communicate with the VM over vsock (Unix sockets), not TCP. `shed list` and the API still report a `127.0.0.1` IP for running VZ sheds (so the field has a sensible value in JSON output), but service traffic itself routes through `DialService`'s vsock TCP-proxy hop rather than that IP.
 
-VZ supports only the `open` [network profile](security.md#network-profiles). A
+VZ supports only the `open` [network mode](network.md). A
 guest reaches whatever the Mac's NAT reaches, including the Mac itself and its
-LAN. `shed create --network isolated` is refused
+LAN. `shed create --network isolated` (and `none`) is refused
 (`422 NETWORK_PROFILE_UNSUPPORTED`), `network.default_profile` must stay `open`
-(an isolated default is refused at load), and a [service
+(an `isolated` or `none` default is refused at load), and a [service
 client](security.md#service-clients) on a VZ server needs `policy.network: open`
 in its policy. `--mounts` works on VZ as on Firecracker.
 
@@ -206,7 +206,7 @@ If the prompt was answered with **Don't Allow**, the read fails instead and the 
 Warning: cannot read /Volumes/ext/shed/vz: open /Volumes/ext/shed/vz: operation not permitted. macOS denied access; grant Full Disk Access to <path> in System Settings → Privacy & Security → Full Disk Access, then restart shed-server.
 ```
 
-The check itself is not fatal, but a later step that needs the directory can still fail. With egress enabled, for example, opening the audit log next to `instance_dir` stops startup.
+The check itself is not fatal, but a later step that needs the directory can still fail. Opening the audit log next to `instance_dir`, for example, stops startup when that directory is unusable.
 
 Read the log with:
 

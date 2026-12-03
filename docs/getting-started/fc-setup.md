@@ -15,13 +15,13 @@ and `shed-server` on a separate Linux box you SSH into.
 - Linux host with KVM support (`/dev/kvm`)
 - Root access (for network and capability setup)
 - Docker CE (for pulling and converting images). Install from [Docker's official repository](https://docs.docker.com/engine/install/ubuntu/), not the `docker.io` package in Ubuntu's default repositories.
-- **For isolated sheds** (`--network isolated` or `network.default_profile:
-  isolated`): nftables (`command -v nft`; `sudo apt install nftables` if it is
+- **For isolated and `none` sheds** (`--network isolated`, `--network none` or
+  a `network.default_profile` of either): nftables (`command -v nft`; `sudo apt install nftables` if it is
   missing) and shed-server running as root, as the deb's systemd unit does.
   shed-server runs `nft` itself as a child process, and a capability set with
   `setcap` does not pass to it, so the capability-only setup below cannot
   install the rules. A server with only open sheds needs neither. See
-  [Security › Network profiles](../reference/security.md#network-profiles).
+  [Network](../reference/network.md).
 - **For source builds:** Go 1.27+ on the host where you run
   `scripts/build-firecracker-rootfs.sh` (the script unconditionally
   builds `shed-agent` and `shed-firstboot` with Go). If you don't want

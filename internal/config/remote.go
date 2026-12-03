@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/charliek/shed/internal/redact"
-	"gopkg.in/yaml.v3"
 )
 
 var envVarNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -128,20 +127,20 @@ func (a RemoteAccessConfig) Prefixes() ([]netip.Prefix, error) {
 // unknown keys, and a server that silently dropped them would run without
 // the sizes, images or run limit its operator wrote.
 func rejectRemovedRemoteKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
-	block, ok := raw["remote"].(map[string]any)
-	if !ok {
-		return nil
+	block, err := mappingOf(raw["remote"], "remote")
+	if err != nil || block == nil {
+		return err
 	}
 	for _, key := range RemoteRemovedKeys {
 		if _, present := block[key]; present {
 			return fmt.Errorf("config key remote.%s was removed: a remote server gets its machines, sizes, images and lifetimes from the account service (remote.provider: service with auth.directory); remove it (see %s)", key, RemoteUpgradePage)
 		}
 	}
-	if p, ok := block["provider"].(string); ok && p == "gce" {
+	if p, ok := stringValue(block["provider"]); ok && p == "gce" {
 		return fmt.Errorf("remote.provider: gce was removed: a remote server gets its machines from the account service (remote.provider: service with auth.directory); see %s", RemoteUpgradePage)
 	}
 	return nil
@@ -494,9 +493,6 @@ func (c *ServerConfig) validateRemote() error {
 	}
 	if len(c.Mounts) > 0 {
 		return fmt.Errorf("mounts are not supported by the %s backend (a cloud shed cannot mount the server's directories); remove the mounts block", BackendRemote)
-	}
-	if c.Egress != nil && c.Egress.Enabled {
-		return fmt.Errorf("egress.enabled is not supported by the %s backend", BackendRemote)
 	}
 	if c.Network != nil && len(c.Network.AllowCIDRs) > 0 {
 		return fmt.Errorf("network.allow_cidrs is not supported by the %s backend (isolation there is by network topology)", BackendRemote)

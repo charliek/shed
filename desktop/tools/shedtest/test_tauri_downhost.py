@@ -1,11 +1,10 @@
 """tauri-only down-host E2E: a per-host UNREACHABLE server surfaces as an error
-row end-to-end (the System pane's egress error rows and per-host df, and
+row end-to-end (the System pane's per-host df, the sidebar's server rows, and
 — shed#300 — the Sheds pane's host-error strip + its failure-aware empty state),
 while the reachable `mock` host stays healthy.
 
-This is the e2e closure of the gap `test_tauri.py::test_system_pane_shows_the_servers_egress_profiles`
-leaves (the shared harness sends every configured server to the one in-process
-mock, so the error row would only be unit-tested). It launches its OWN
+The shared harness sends every configured server to the one in-process mock, so
+the error row would only be unit-tested there. This module launches its OWN
 hermetic app instance — a distinct throwaway HOME/XDG_RUNTIME_DIR → a distinct
 socket + single-instance lock (keyed to the socket dir), so it coexists with the
 session instance without touching the session fixture — pointed at the dedicated
@@ -96,24 +95,6 @@ def alldown(mock):
     with _downhost_app(mock.base_url, config=ALLDOWN_CONFIG,
                        unreachable=("down1", "down2")) as client:
         yield client
-
-
-def test_egress_error_row_for_down_host(downhost):
-    # The System pane's egress profiles render the reachable mock's two profiles AND
-    # exactly one error row for the unreachable `down` host.
-    downhost.navigate("system")
-    downhost.wait_until(lambda: downhost.current_pane() == "system", timeout=15, what="pane=system")
-    downhost.wait_until(lambda: len((downhost.egress_dump() or {}).get("errors") or []) == 1,
-                        timeout=15, what="down-host error row rendered")
-    d = downhost.egress_dump()
-    # mock's two profiles are intact (unaffected by the down host).
-    rows = {(p["host"], p["name"], p["source"]) for p in d["profiles"]}
-    assert rows == {("mock", "default", "config"), ("mock", "custom", "user")}, f"unexpected rows: {d}"
-    # exactly one error row, for `down`, with a non-empty error message.
-    assert len(d["errors"]) == 1, f"unexpected errors: {d['errors']}"
-    err = d["errors"][0]
-    assert err["host"] == "down"
-    assert err["error"], f"down-host error row has an empty message: {err}"
 
 
 def test_system_df_error_row_for_down_host(downhost):

@@ -12,8 +12,7 @@ The `shed-server` exposes a REST API for managing sheds.
     unauthenticated peer never reaches the router, so no route is exempt,
     `GET /api/info` included. The credential bus (`/api/plugins/*`) requires
     the `credentials` scope; the Connect tunnel
-    (`/api/sheds/{name}/connect/{port}`) and the egress audit stream
-    (`/api/egress/stream`) accept **either** `control` or `credentials`;
+    (`/api/sheds/{name}/connect/{port}`) accepts **either** `control` or `credentials`;
     everything else needs `control`. A certificate is never issued over HTTP:
     it is enrolled over the SSH `_bootstrap` channel (see
     [Authentication](#authentication)). The `Authorization` header is never
@@ -107,11 +106,10 @@ Ownership](security.md#ownership) gives in full:
 but may not enter carries no `repo` and no `landing_dir`. Creating a shed under
 a name someone else holds is the usual `409 SHED_ALREADY_EXISTS`. A user who
 is not an admin is refused host directories, server mounts, images that are
-not the default or an alias, the image store, `system prune` and egress
-profile changes with `403 FORBIDDEN` (`admin only: <what>`). On a server with
+not the default or an alias, the image store and `system prune` with `403 FORBIDDEN` (`admin only: <what>`). On a server with
 no user list every caller is the implicit user and reaches everything.
 
-A route under `/api/sheds/{name}` or `/api/egress/{name}` whose `{name}` is not
+A route under `/api/sheds/{name}` whose `{name}` is not
 a valid shed name (lowercase letters, digits and hyphens, starting with a
 letter) answers `404 SHED_NOT_FOUND` before any other check, so for such a name
 the route's own `403`, `400` or `501` never appears.
@@ -207,7 +205,8 @@ valid certificate, since the listener runs `RequireAndVerifyClientCert`:**
   "https_port": 8443,
   "ca_fingerprint": "sha256:…",
   "ca_not_after": "2036-06-15T00:00:00Z",
-  "features": ["overview", "http_exec", "exec_limits", "mount_selection", "uniform_shed_record", "service_clients", "network_profiles", "source_binding"],
+  "features": ["overview", "http_exec", "exec_limits", "mount_selection", "uniform_shed_record", "service_clients", "network_profiles", "network_modes", "source_binding"],
+  "network_modes": ["open", "isolated", "none"],
   "guest_arch": "amd64",
   "exec": {
     "max_stdin_bytes": 1048576,
@@ -241,6 +240,7 @@ never renamed; treat an unknown token as absent.
 | `uniform_shed_record` | always | Every [shed record](#get-apisheds), on every backend and every route that returns one, carries `mounts`, `network_profile` and `isolation`, and `arch` where the server knows it; this response carries `guest_arch` when every shed this server can create has one architecture (below) |
 | `service_clients` | mtls mode with `auth.clients` configured | This server accepts [service clients](#service-clients) |
 | `network_profiles` | Firecracker; remote unless its `firewall.mode` is `any` | The create request's `network` field (`open` or `isolated`) |
+| `network_modes` | always | The server knows the four [network modes](network.md) (`open`, `isolated`, `gated`, `none`) and this response carries `network_modes`, the ones it enforces |
 | `lease` | remote backend | Every shed record carries [`cloud`](#get-apisheds), [`POST /api/sheds/{name}/extend`](#post-apishedsnameextend) and [`GET /api/cloud/usage`](#get-apicloudusage) exist, and a [service client](#service-clients)'s create may carry `lease` |
 | `async_lifecycle` | remote backend | Create, start, stop and delete return before the cloud work is done; see [Remote backend](remote-backend.md) |
 | `delivery` | always | The shed record carries `delivery` (see [Delivery in the shed document](#delivery-in-the-shed-document)); [`POST /api/sheds/{name}/provision`](#post-apishedsnameprovision) and the [delivery routes](#delivery-routes) exist |
@@ -248,8 +248,9 @@ never renamed; treat an unknown token as absent.
 | `source_binding` | a server with a credential bus | One machine per user answers credential requests; every subscribe and respond must carry the machine headers. See [Credential sources](#credential-sources) |
 
 The `shed` CLI refuses `--mounts none|<names>` against a server without
-`mount_selection`, and `--network isolated` against one without
-`network_profiles`, before it sends anything.
+`mount_selection`, `--network isolated` against one without
+`network_profiles`, and `--network gated` or `none` against one without
+`network_modes`, before it sends anything.
 
 `exec` is present exactly when `features` lists `exec_limits` (an older server
 sends neither). It holds the limits of
@@ -351,14 +352,14 @@ Fields like `ip_address`, `cpus`, `memory_mb`, `pid`, `rootfs_path`, `project_mo
 | `owner` | string | The [service client](#service-clients) that created the shed. Omitted for a shed a person created. |
 | `user` | string | The [user](configuration.md#users) the shed belongs to. Omitted on a server with no user list, and for a shed with no user (one made before the server had a user list, until [assigned](#post-apishedsnameassign)). A shed has an `owner` or a `user`, never both. `!unresolved` marks a shed whose records disagree about whose it is; only an admin reaches it. |
 | `mounts` | object | The server mounts (top-level `mounts:` in the server config) the shed gets on every start: `{"mode": "all"}` (every server mount, the default) or `{"mode": "selected", "names": [...]}` (only those; no `names` means none). A shed created before mount selection existed reports `{"mode": "all"}`. A remote shed, which mounts nothing, always reports `{"mode": "selected"}`. |
-| `network_profile` | string | `open` or `isolated`, fixed at create. A shed created before network profiles existed reports `open`. See [Security › Network profiles](security.md#network-profiles). |
-| `isolation` | string | The isolation in force for this shed: `none` (its profile is `open`), `firewall` (`isolated`, held by firewall rules the server installs on its own host: Firecracker) or `topology` (`isolated`, held by the network giving the shed no route to another shed or to the server's private network: [remote](remote-backend.md)). It fails closed: an `isolated` shed on a backend that cannot hold isolation now reports `none` (a remote server whose `firewall` config admits more than the server), never the profile's name. It names the kind of isolation the server's configuration provides; it is not a live check that the network isolates the shed at this moment. A client that requires isolation reads this member, not `network_profile`, and treats a record without it (an older server) as not isolated. |
+| `network_profile` | string | `open`, `isolated`, `gated` or `none` (a [network mode](network.md)), fixed at create. A shed created before network profiles existed reports `open`. See [Security › Network profiles](security.md#network-profiles). |
+| `isolation` | string | The isolation in force for this shed: `none` (its profile is `open`), `firewall` (`isolated` or `none`, held by firewall rules the server installs on its own host: Firecracker) or `topology` (`isolated`, held by the network giving the shed no route to another shed or to the server's private network: [remote](remote-backend.md)). It fails closed: an `isolated` shed on a backend that cannot hold isolation now reports `none` (a remote server whose `firewall` config admits more than the server), never the profile's name. It names the kind of isolation the server's configuration provides; it is not a live check that the network isolates the shed at this moment. A client that requires isolation reads this member, not `network_profile`, and treats a record without it (an older server) as not isolated. |
 | `arch` | string | The guest's CPU architecture, `amd64` or `arm64`. Firecracker and VZ: the host's. Remote: the architecture of the shed's size in the account service's catalog, stored at create. |
 | `cloud` | object | Remote only (advertised by `lease`): the shed's machine as the account service reported it. See [The `cloud` object](#the-cloud-object). Present on every remote record from its first, and never on another backend's. |
 
 Every route that returns a shed record (this list, `GET /api/sheds/{name}`,
 create (JSON and the stream's `complete` event), start, stop, assign, reset,
-the egress `POST` and `DELETE`, and `GET /api/overview`) returns it with these
+and `GET /api/overview`) returns it with these
 members; `isolation` and the local `arch` are computed when the record is
 reported, never stored. Advertised by `uniform_shed_record`.
 
@@ -439,7 +440,7 @@ Creates a new shed.
 | `no_provision` | No | `false` | Skip provisioning hooks (repo clone, install hook, first-time auto-sync). |
 | `mounts` | No | every server mount | Which server mounts (top-level `mounts:`) the shed gets. Omitted: every one, as before. `[]`: none. `["claude", "gh"]`: exactly those; each must be a configured mount name (else `400 INVALID_REQUEST`). Stored with the shed and honoured on every later start, including an SSH auto-start. Needs the `mount_selection` feature. |
 | `lease` | No | None | A duration of whole seconds, at least `1m` (`30h`). Remote, [service clients](#service-clients) only: how long the account service keeps the machine. Without it the client's `policy.max_age` applies. Above `max_age` is `403 POLICY_VIOLATION`; anyone else, or a server without the `lease` feature, gets `422 FEATURE_UNSUPPORTED`. A person's lease is the service's own, from its policy. |
-| `network` | No | `network.default_profile` (`open`) | Network profile: `open` (today's network) or `isolated` (the internet only; Firecracker). Fixed for the shed's life. Needs the `network_profiles` feature. See [Security › Network profiles](security.md#network-profiles). |
+| `network` | No | `network.default_profile` (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only), `none` (no network; Firecracker only) or `gated` (reserved: refused with `422 NETWORK_PROFILE_UNSUPPORTED`). Fixed for the shed's life. `isolated` needs the `network_profiles` feature, the other values `network_modes`. A body that carries `egress` is refused with `400` (egress profiles were removed). |
 
 A [service client](#service-clients)'s create is checked against its policy
 first: `mounts` defaults to its `server_mounts`, `network` to its pinned
@@ -502,17 +503,17 @@ Without the `Accept: text/event-stream` header, the endpoint behaves synchronous
 | 400 | `INVALID_REPO_URL` | Invalid repository URL |
 | 400 | `INVALID_LOCAL_DIR` | Invalid local directory path |
 | 400 | `INVALID_REQUEST` | No `image` specified and `default_image` is not configured on the chosen backend, or `upper_size_bytes` is outside the 1–100 GiB range, or `from_snapshot` was passed together with `image`/`repo`, or `mounts` names a mount the server does not have. |
-| 400 | `INVALID_NETWORK_PROFILE` | `network` is not `open` or `isolated` |
+| 400 | `INVALID_NETWORK_PROFILE` | `network` is not one of the four modes |
 | 403 | `FORBIDDEN` | A user who is not an admin asked for an admin-only field (`admin only: local_dir`, and the like), or `from_snapshot` names another user's snapshot as an admin |
 | 403 | `POLICY_VIOLATION` | Service clients only: the request breaks the client's policy; the message names the client and the rule |
 | 404 | `SNAPSHOT_NOT_FOUND` | `from_snapshot` names a snapshot that does not exist or that the caller may not see |
 | 409 | `SHED_ALREADY_EXISTS` | A shed with that name exists, whoever it belongs to |
-| 422 | `NETWORK_PROFILE_UNSUPPORTED` | A non-`open` profile on a backend that cannot enforce it (VZ) |
-| 422 | `FEATURE_UNSUPPORTED` | The remote backend has no such feature (host directories, mounts, snapshots, egress profiles), or `lease` from a caller that is not a service client |
+| 422 | `NETWORK_PROFILE_UNSUPPORTED` | A mode the backend does not enforce (`gated` anywhere; `isolated` or `none` on VZ; `none` on a remote server) |
+| 422 | `FEATURE_UNSUPPORTED` | The remote backend has no such feature (host directories, mounts, snapshots), or `lease` from a caller that is not a service client |
 | 422 | `SIZE_UNAVAILABLE` | Remote: no size of the account service's catalog has the requested `cpus` and `memory_mb` |
 | 422, 503, 403, 409 | the [cloud codes](#cloud-error-codes) | Remote: the account service refused the create, or could not be asked |
 | 500 | `CLONE_FAILED` / `BACKEND_ERROR` | Backend or clone failure |
-| 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE` | The server could not install the firewall rules an `isolated` shed needs, so it refused to create it |
+| 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE` | The server could not install or keep the firewall rules an `isolated` or `none` shed needs (including while its start-up rebuild is held), so it refused to create it |
 
 With SSE streaming, a refusal that happens before streaming starts
 (validation, policy, network profile) is the ordinary JSON error above; a
@@ -659,7 +660,7 @@ Starts a stopped shed.
 | 403 | `FORBIDDEN`: an admin and another user's shed, or a shed with no user (starting is entering); a user who is not an admin and a shed that carries host directories or server mounts |
 | 404 | `SHED_NOT_FOUND`: no such shed, or one the caller may not see |
 | 409 | Shed already running |
-| 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE`: an `isolated` shed cannot start while its firewall rules cannot be installed |
+| 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE`: an `isolated` or `none` shed cannot start while its firewall rules cannot be installed |
 
 ### POST /api/sheds/{name}/stop
 
@@ -968,7 +969,7 @@ after defaults), a create that would take the client past `max_sheds` (owned
 sheds plus creates in flight), a `network` other than the pinned profile, and a
 `mounts` entry outside `server_mounts`. It runs before any other validation
 touches the host, so a refused client learns nothing about the server's
-filesystem. `repo`, `egress`, `no_provision`, `cpus`, `memory_mb` and
+filesystem. `repo`, `no_provision`, `cpus`, `memory_mb` and
 `upper_size_bytes` are allowed within those limits.
 
 An admin may list, stop, delete and enter a client's shed through the full

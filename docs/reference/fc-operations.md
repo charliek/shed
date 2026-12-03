@@ -181,7 +181,7 @@ Example output:
 ```
 
 `mount_selection` is `{"mode": "all"}` for a shed with every server mount, and
-`network_profile` is `open` or `isolated`; a shed created before these existed
+`network_profile` is `open`, `isolated` or `none` (a [network mode](network.md)); a shed created before these existed
 has neither (every mount, open). A shed a [service client](security.md#service-clients)
 created also has `"owner": "<client name>"`.
 
@@ -244,11 +244,14 @@ shed exec myproject -- curl -I https://google.com
 ## Network profiles
 
 An `isolated` shed (`shed create --network isolated`, or `network.default_profile:
-isolated`) reaches the internet and nothing else. shed-server enforces it with
+isolated`) reaches the internet and nothing else, and a `none` shed
+(`--network none`) reaches no network at all. shed-server enforces both with
 two nftables tables of its own, named after the server's `name:` with every
 character outside `[A-Za-z0-9_]` replaced by `_` (`shed_my_server` for
 `my-server`). What they block is in [Security › Network
-profiles](security.md#network-profiles); this section is the operational side.
+profiles](security.md#network-profiles) and [Network](network.md); the table watch
+runs every second while a `none` shed exists, and the start-up rebuild can be held
+(see [Network](network.md#how-the-firewall-is-kept)). This section is the operational side.
 
 ### Inspect the rules
 
@@ -257,8 +260,8 @@ sudo nft list table inet shed_my_server     # host input and forwarding drops, t
 sudo nft list table bridge shed_my_server   # anti-spoofing and shed-to-shed drops on shed-br0
 ```
 
-The tables exist only while something needs them (an isolated shed exists, or
-the default profile is `isolated`). Each isolated shed is a set element: its
+The tables exist only while something needs them (an `isolated` or `none` shed exists, or
+the default profile is one of them). Each isolated shed is a set element: its
 TAP, MAC and IP. `shed list -v` shows each shed's profile in the `NETWORK`
 column.
 

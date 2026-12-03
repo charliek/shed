@@ -36,7 +36,7 @@ members = [
 #     AuthModeRegistry). Zero roost-ipc, zero shed-lane.
 #   - `shed-desktop-core`: toolkit-free shed-only desktop runtime (ShedId,
 #     ShedHosts, ShedCraze, ShedLanes, slash, shutdown, the source runtime, the
-#     control mint, the egress feed). Zero GUI toolkits, zero direct roost-ipc.
+#     control mint). Zero GUI toolkits, zero direct roost-ipc.
 #   - `shed-provision` (plan 039): the provision contract's documents and
 #     rules, the Provider/Reader traits, the answer builder. Zero workspace
 #     crates, zero tokio/reqwest, no file or process access of its own.

@@ -17,8 +17,8 @@ use shed_core::config::ShedConfig;
 use shed_core::create::{CreateProgress, CreateStore};
 use shed_core::http::{new_request_id, ApiFailure, Client, ShedError, SourceError};
 use shed_core::models::{
-    display_source_text, CloudUsage, CreateShedRequest, EgressProfileInfo, Shed, ShedStatus,
-    SourceDocument, SourceUnbound, SystemDiskUsage, MAX_EXTEND_HOURS, SOURCE_TEXT_MAX_BYTES,
+    display_source_text, CloudUsage, CreateShedRequest, Shed, ShedStatus, SourceDocument,
+    SourceUnbound, SystemDiskUsage, MAX_EXTEND_HOURS, SOURCE_TEXT_MAX_BYTES,
 };
 use shed_core::terminal::{self, TerminalCommand};
 use shed_core::token::{ControlTokenProvider, CredentialObserver, TokenMinter};
@@ -29,10 +29,6 @@ use crate::extend::{incarnation, lease_end, ExtendBook, NotAdmitted, UnknownExte
 /// The code [`Backend::extend`] refuses hours outside 1 to [`MAX_EXTEND_HOURS`] with,
 /// before anything is sent: the IPC vocabulary's `bad_request`.
 pub const EXTEND_BAD_HOURS: &str = "bad_request";
-
-/// A per-host egress profiles row's error when the server's egress control is off
-/// (its `/api/egress/profiles` answers 501).
-pub const EGRESS_OFF: &str = "egress control is off on this server";
 
 pub struct Backend {
     /// (server_name, client) — shed-core stamps each shed's `host` with the name.
@@ -311,7 +307,7 @@ impl Backend {
     /// Fan `call` out across every configured host concurrently, tagging each
     /// result with its server name. `join_all` so a slow/down host never
     /// serializes the others (each bounded by shed-core's per-request timeout).
-    /// The shared plumbing behind `refresh`/`system_df`/`egress_profiles` — each
+    /// The shared plumbing behind `refresh`/`system_df`/`sources` — each
     /// caller decides whether a per-host `Err` is rolled up, kept as an error
     /// row, or dropped.
     async fn per_host<T>(
@@ -629,36 +625,6 @@ impl Backend {
             .collect()
     }
 
-    /// Per-host egress profiles (`GET /api/egress/profiles`) for the System pane.
-    /// Like [`system_df`](Self::system_df), a per-host failure is KEPT as an error
-    /// row (that host is unreachable or has egress disabled) rather than failing
-    /// the call. Concurrent.
-    pub async fn egress_profiles(&self) -> Vec<HostEgressProfiles> {
-        self.per_host(async |c: &Client| c.egress_profiles().await)
-            .await
-            .into_iter()
-            .map(|(host, result)| match result {
-                Ok(profiles) => HostEgressProfiles {
-                    host,
-                    profiles,
-                    error: None,
-                },
-                // The server answers 501 when its egress control is off: said as
-                // that, not as a bare status.
-                Err(ShedError::BadStatus(501)) => HostEgressProfiles {
-                    host,
-                    profiles: Vec::new(),
-                    error: Some(EGRESS_OFF.to_string()),
-                },
-                Err(e) => HostEgressProfiles {
-                    host,
-                    profiles: Vec::new(),
-                    error: Some(e.to_string()),
-                },
-            })
-            .collect()
-    }
-
     // -- credential sources (plan 035 §3.4) -------------------------------
 
     /// Per-host credential source (`GET /api/sources`): which machine answers for this
@@ -967,16 +933,6 @@ impl HostFailure {
 pub struct HostDiskUsage {
     pub host: String,
     pub usage: Option<SystemDiskUsage>,
-    pub error: Option<String>,
-}
-
-/// One host's egress profiles, or the error that host returned — the Egress pane
-/// shows an error row per host (unreachable / egress disabled) rather than
-/// dropping it. Same row shape as `HostDiskUsage`.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct HostEgressProfiles {
-    pub host: String,
-    pub profiles: Vec<EgressProfileInfo>,
     pub error: Option<String>,
 }
 
@@ -1862,68 +1818,6 @@ mod tests {
         assert!(b.error.is_some());
     }
 
-    #[tokio::test]
-    async fn egress_profiles_keeps_error_row_for_down_host() {
-        // Mirrors system_df_keeps_error_row_for_down_host: a healthy host's
-        // profiles decode; a down (or egress-disabled) host is KEPT as an error
-        // row, never a failed call or a dropped host.
-        let good = MockServer::start_async().await;
-        good.mock_async(|w, t| {
-            w.method(GET).path("/api/egress/profiles");
-            t.status(200).body(
-                r#"[{"name":"default","source":"config","profile":{"mode":"audit","allow":["*.github.com"],"deny":["evil.example.com"]}},{"name":"custom","source":"user","profile":{"allow":["api.example.com"]}}]"#,
-            );
-        })
-        .await;
-        let bad = MockServer::start_async().await;
-        bad.mock_async(|w, t| {
-            w.method(GET).path("/api/egress/profiles");
-            t.status(500);
-        })
-        .await;
-        let rows = backend_with(vec![
-            client_at("good", good.base_url()),
-            client_at("bad", bad.base_url()),
-        ])
-        .egress_profiles()
-        .await;
-        assert_eq!(rows.len(), 2);
-        // healthy host → both profiles present (config baseline + user), no error
-        let g = rows.iter().find(|r| r.host == "good").unwrap();
-        assert!(g.error.is_none());
-        assert_eq!(g.profiles.len(), 2);
-        assert_eq!(g.profiles[0].name, "default");
-        assert_eq!(g.profiles[0].source, "config");
-        assert_eq!(g.profiles[0].profile.mode.as_deref(), Some("audit"));
-        assert_eq!(
-            g.profiles[0].profile.deny.as_deref(),
-            Some(&["evil.example.com".to_string()][..])
-        );
-        assert_eq!(g.profiles[1].source, "user");
-        // down host → KEPT as an error row (not dropped), profiles absent
-        let b = rows.iter().find(|r| r.host == "bad").unwrap();
-        assert!(b.profiles.is_empty());
-        assert!(b.error.is_some());
-    }
-
-    #[tokio::test]
-    async fn egress_profiles_says_when_egress_control_is_off() {
-        let off = MockServer::start_async().await;
-        off.mock_async(|w, t| {
-            w.method(GET).path("/api/egress/profiles");
-            t.status(501).body(
-                r#"{"error":{"code":"BACKEND_ERROR","message":"egress control is not enabled"}}"#,
-            );
-        })
-        .await;
-        let rows = backend_with(vec![client_at("off", off.base_url())])
-            .egress_profiles()
-            .await;
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].profiles.is_empty());
-        assert_eq!(rows[0].error.as_deref(), Some(EGRESS_OFF));
-    }
-
     const THIS_ID: &str = "0123456789abcdef0123456789abcdef";
     const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
 
@@ -2366,17 +2260,10 @@ mod tests {
         // The mock-arm per-host down override (backs SHED_*_MOCK_UNREACHABLE_HOSTS):
         // a config-built backend whose `down` server is in the set points that
         // client at a closed port while `mock` reaches the httpmock — so
-        // egress_profiles / system_df keep `down` as an error row (the e2e
+        // system_df keeps `down` as an error row (the e2e
         // down-host contract, verified at the constructor level rather than only
         // via hand-built clients).
         let mock = MockServer::start_async().await;
-        mock.mock_async(|w, t| {
-            w.method(GET).path("/api/egress/profiles");
-            t.status(200).body(
-                r#"[{"name":"default","source":"config","profile":{"allow":["*.github.com"]}}]"#,
-            );
-        })
-        .await;
         mock.mock_async(|w, t| {
             w.method(GET).path("/api/system/df");
             t.status(200).body(
@@ -2393,18 +2280,8 @@ mod tests {
         let backend =
             Backend::from_config_with_minter(&config, Some(&mock.base_url()), None, &unreachable);
 
-        // egress: `mock` reaches the httpmock (profile decoded); `down` is KEPT as
-        // an error row (redirected to the closed port), never a dropped host.
-        let egress = backend.egress_profiles().await;
-        assert_eq!(egress.len(), 2);
-        let m = egress.iter().find(|r| r.host == "mock").unwrap();
-        assert!(m.error.is_none());
-        assert_eq!(m.profiles.len(), 1);
-        let d = egress.iter().find(|r| r.host == "down").unwrap();
-        assert!(d.profiles.is_empty());
-        assert!(d.error.is_some());
-
-        // system_df: same split — `mock` healthy, `down` an error row with no usage.
+        // system_df: `mock` reaches the httpmock (decoded); `down` is KEPT as an
+        // error row (redirected to the closed port) with no usage, never a dropped host.
         let df = backend.system_df().await;
         assert_eq!(df.len(), 2);
         let m = df.iter().find(|r| r.host == "mock").unwrap();
