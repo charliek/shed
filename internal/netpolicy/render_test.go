@@ -17,8 +17,8 @@ func testConfig() Config {
 func mixedSheds() []Shed {
 	return []Shed{
 		{Name: "web", TAP: "shed-tap-2", MAC: "02:FC:00:00:02:5A", IP: "172.30.0.4", Profile: Isolated},
-		{Name: "dev", TAP: "shed-tap-1", MAC: "02:FC:00:00:02:59", IP: "172.30.0.3", Profile: Open, EgressPort: 40002},
-		{Name: "agent", TAP: "shed-tap-0", MAC: "02:FC:00:00:02:58", IP: "172.30.0.2", Profile: Isolated, EgressPort: 40001, P9Ports: []uint16{41007, 41003, 41003}},
+		{Name: "dev", TAP: "shed-tap-1", MAC: "02:FC:00:00:02:59", IP: "172.30.0.3", Profile: Open},
+		{Name: "agent", TAP: "shed-tap-0", MAC: "02:FC:00:00:02:58", IP: "172.30.0.2", Profile: Isolated, P9Ports: []uint16{41007, 41003, 41003}},
 	}
 }
 

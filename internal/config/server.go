@@ -107,10 +107,6 @@ type ServerConfig struct {
 	// the SSH known_hosts content seeded before `git clone` runs.
 	Git *GitConfig `yaml:"git,omitempty"`
 
-	// Egress configures optional Level-1 (audit-first) egress control.
-	// Default (nil / enabled:false) preserves unrestricted networking.
-	Egress *EgressConfig `yaml:"egress,omitempty"`
-
 	// Auth configures optional authentication. Default (nil) preserves the
 	// legacy accept-all behavior.
 	Auth *AuthConfig `yaml:"auth,omitempty"`
@@ -1791,6 +1787,124 @@ func DefaultServerConfig() *ServerConfig {
 	}
 }
 
+// configMapping is one YAML mapping's entries by key, as yaml.v3 itself
+// decodes the mapping: keys through their tags (a !!binary key is its decoded
+// text) and aliases, merge keys (<<) expanded with a written key winning over
+// a merged one and an earlier merge source over a later one, and an aliased
+// << an ordinary key. Values are left as nodes, so a value no scan looks at is
+// never decoded.
+type configMapping map[string]*yaml.Node
+
+// topLevelMapping parses data and returns its top-level mapping, for the
+// removed- and unknown-key scans. The mapping is decoded by yaml.v3 into
+// map[string]yaml.Node, the same key decoding the typed load applies, so the
+// scans see the keys the typed load sees; values stay undecoded (decoding
+// the whole document into map[string]any failed on a value the typed load
+// skips, a mapping with a sequence key inside an ignored x-notes block, and a
+// scan that deferred on that failure let a removed block through). It
+// returns nil, nil for data that is not YAML (the typed load reports that
+// parse error) and for an empty or null document, and an error for a document
+// that is not a mapping or whose keys cannot be decoded: a scan that cannot
+// read the keys refuses the config rather than skip its check.
+func topLevelMapping(data []byte) (configMapping, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, nil // malformed YAML: the typed unmarshal surfaces the parse error
+	}
+	if doc.Kind == 0 || len(doc.Content) == 0 {
+		return nil, nil // empty document
+	}
+	root := resolveAlias(doc.Content[0])
+	if isNullNode(root) {
+		return nil, nil
+	}
+	if root.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("line %d: the config is not a YAML mapping of keys", root.Line)
+	}
+	m, err := decodeMapping(&doc)
+	if err != nil {
+		return nil, fmt.Errorf("the config's top-level keys cannot be read: %w", err)
+	}
+	return m, nil
+}
+
+// mappingOf returns the entries of n when it is a mapping (through an alias),
+// and nil for anything else: a scalar or sequence where a block belongs is the
+// typed load's error to report. A mapping whose keys cannot be decoded is an
+// error, so the caller refuses the config rather than skip its check.
+func mappingOf(n *yaml.Node, block string) (configMapping, error) {
+	r := resolveAlias(n)
+	if r == nil || r.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	m, err := decodeMapping(n)
+	if err != nil {
+		return nil, fmt.Errorf("the keys of %s cannot be read: %w", block, err)
+	}
+	return m, nil
+}
+
+// decodeMapping has yaml.v3 decode n's keys (tags, aliases and merge keys
+// resolved its own way) and keeps each value as an undecoded node.
+func decodeMapping(n *yaml.Node) (configMapping, error) {
+	var entries map[string]yaml.Node
+	if err := n.Decode(&entries); err != nil {
+		return nil, err
+	}
+	out := make(configMapping, len(entries))
+	for k := range entries {
+		v := entries[k]
+		out[k] = &v
+	}
+	return out, nil
+}
+
+// resolveAlias follows an alias node to the node it names, for the kind
+// checks above; every key and value is decoded by yaml.v3 itself.
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for i := 0; n != nil && n.Kind == yaml.AliasNode && i < 64; i++ {
+		n = n.Alias
+	}
+	return n
+}
+
+func isNullNode(n *yaml.Node) bool {
+	n = resolveAlias(n)
+	return n == nil || (n.Kind == yaml.ScalarNode && n.ShortTag() == "!!null")
+}
+
+// stringValue returns n's value as yaml.v3 decodes it into a string (a
+// !!binary scalar is its decoded text), as the typed load reads the same
+// field. A value that does not decode into a string (a mapping or sequence)
+// reports false: the typed load has refused it already.
+func stringValue(n *yaml.Node) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// strictDecodeBlock decodes one top-level block strictly into out (an
+// unknown key is an error). The block is decoded on its own, aliases and
+// merges resolved, re-encoded, and decoded again with KnownFields.
+func strictDecodeBlock(n *yaml.Node, out any) error {
+	var block any
+	if err := n.Decode(&block); err != nil {
+		return err
+	}
+	sub, err := yaml.Marshal(block)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(sub))
+	dec.KnownFields(true)
+	return dec.Decode(out)
+}
+
 // rejectRemovedImageKeys fails loudly if a config still carries the
 // pre-v0.6.0 per-backend image keys (base_rootfs / images). yaml.Unmarshal
 // silently ignores unknown fields, so without this an upgraded operator's
@@ -1798,10 +1912,9 @@ func DefaultServerConfig() *ServerConfig {
 // configured image — exactly the silent-drift failure this rework exists to
 // fix. The raw-map scan runs before the typed unmarshal is trusted.
 func rejectRemovedImageKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		// Malformed YAML — let the typed unmarshal surface the parse error.
-		return nil
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	if _, present := raw["default_image"]; present {
 		return fmt.Errorf(
@@ -1809,8 +1922,11 @@ func rejectRemovedImageKeys(data []byte) error {
 			"default_image")
 	}
 	for _, backend := range []string{"vz", "firecracker"} {
-		sub, ok := raw[backend].(map[string]any)
-		if !ok {
+		sub, err := mappingOf(raw[backend], backend)
+		if err != nil {
+			return err
+		}
+		if sub == nil {
 			continue
 		}
 		for _, removed := range []string{"base_rootfs", "images"} {
@@ -1831,29 +1947,31 @@ func rejectRemovedImageKeys(data []byte) error {
 // public_exposure that silent drop would un-loopback the plaintext listener on
 // an internet-facing box. Mirrors rejectRemovedImageKeys.
 func rejectRemovedAuthKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	if _, present := raw["public_exposure"]; present {
 		return fmt.Errorf("config key %q was removed; use %q instead (see https://github.com/charliek/shed/blob/v0.9.0/docs/upgrades/v0.7.0-to-v0.7.1.md)",
 			"public_exposure", "auth.mode: mtls")
 	}
-	auth, ok := raw["auth"].(map[string]any)
-	if !ok {
-		return nil
+	auth, err := mappingOf(raw["auth"], "auth")
+	if err != nil || auth == nil {
+		return err
 	}
 	// The bearer-token mode (and its pre-rename spelling "secure") was removed.
 	// Refused here, from the raw YAML and before any default is applied, so a
 	// config that names it never loads and nothing falls back to open.
-	if mode, ok := auth["mode"].(string); ok && (mode == AuthModeToken || mode == authModeSecureAlias) {
+	if mode, ok := stringValue(auth["mode"]); ok && (mode == AuthModeToken || mode == authModeSecureAlias) {
 		return removedAuthModeError(mode)
 	}
 	// The entire auth.http subtree was removed long before the token mode
 	// itself. Reject the block wholesale, with a tokens-specific hint when
 	// present.
 	if httpBlock, present := auth["http"]; present {
-		if hb, ok := httpBlock.(map[string]any); ok {
+		// The block is refused either way; an unreadable one just loses the
+		// tokens-specific hint.
+		if hb, _ := mappingOf(httpBlock, "auth.http"); hb != nil {
 			if _, hasTokens := hb["tokens"]; hasTokens {
 				return fmt.Errorf("config key %q was removed; clients now enroll over the SSH bootstrap channel under %q (see https://github.com/charliek/shed/blob/v0.9.0/docs/upgrades/v0.7.1-to-v0.7.2.md)",
 					"auth.http.tokens", "auth.mode: mtls")
@@ -1876,9 +1994,9 @@ func removedAuthModeError(mode string) error {
 // without this an upgraded operator's stale internal_http_port would be accepted
 // while the new binary ignored it. Mirrors rejectRemovedAuthKeys.
 func rejectRemovedNetworkKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	if _, present := raw["internal_http_port"]; present {
 		return fmt.Errorf("config key %q was removed in v0.7.4; the credential bus and Connect tunnel now ride the single listener (pinned TLS in mtls mode), gated by the credentials scope (see https://github.com/charliek/shed/blob/v0.9.0/docs/upgrades/v0.7.3-to-v0.7.4.md)",
@@ -1900,31 +2018,45 @@ func rejectRemovedNetworkKeys(data []byte) error {
 	return nil
 }
 
+// EgressUpgradePage is the upgrade guide for the removal of the egress block.
+const EgressUpgradePage = "docs/upgrades/v0.13-to-v0.14.md"
+
+// rejectRemovedEgressKey fails loudly if a config still carries the egress
+// block, whatever it holds (enabled: false included). The per-shed egress
+// proxy and its profiles were removed; the typed unmarshal would otherwise
+// ignore the block and the server would start without the control its
+// operator wrote.
+func rejectRemovedEgressKey(data []byte) error {
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
+	}
+	if _, present := raw["egress"]; present {
+		return fmt.Errorf("config key %q was removed in v0.14.0: the egress proxy and its profiles are gone, and a shed's outbound network is its network mode (network.default_profile); remove the egress block (see %s)",
+			"egress", EgressUpgradePage)
+	}
+	return nil
+}
+
 // rejectUnknownClientKeys fails loudly on an unknown key anywhere under
 // auth.clients. The typed unmarshal is lenient (it ignores unknown fields), and
 // a typo in a security policy (say `max_shed:`) must not be silently dropped.
 // The subtree is re-encoded and decoded strictly into the typed form.
 func rejectUnknownClientKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
-	auth, ok := raw["auth"].(map[string]any)
-	if !ok {
-		return nil
+	auth, err := mappingOf(raw["auth"], "auth")
+	if err != nil || auth == nil {
+		return err
 	}
 	clients, present := auth["clients"]
-	if !present || clients == nil {
+	if !present || isNullNode(clients) {
 		return nil
 	}
-	sub, err := yaml.Marshal(clients)
-	if err != nil {
-		return fmt.Errorf("auth.clients: %w", err)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(sub))
-	dec.KnownFields(true)
 	var typed map[string]ServiceClientConfig
-	if err := dec.Decode(&typed); err != nil {
+	if err := strictDecodeBlock(clients, &typed); err != nil {
 		return fmt.Errorf("auth.clients: %w", err)
 	}
 	return nil
@@ -1937,22 +2069,16 @@ func rejectUnknownClientKeys(data []byte) error {
 // operator asked for an enforced mode and got none. Runs after
 // rejectRemovedAuthKeys, so a removed key (auth.http) keeps its own message.
 func rejectUnknownAuthKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	block, present := raw["auth"]
-	if !present || block == nil {
+	if !present || isNullNode(block) {
 		return nil
 	}
-	sub, err := yaml.Marshal(block)
-	if err != nil {
-		return fmt.Errorf("auth: %w", err)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(sub))
-	dec.KnownFields(true)
 	var typed AuthConfig
-	if err := dec.Decode(&typed); err != nil {
+	if err := strictDecodeBlock(block, &typed); err != nil {
 		return fmt.Errorf("auth: %w (keys are case-sensitive)", err)
 	}
 	return nil
@@ -1960,10 +2086,11 @@ func rejectUnknownAuthKeys(data []byte) error {
 
 // removedTopLevelKeys are top-level keys earlier releases accepted and this
 // one refuses by name (rejectRemovedImageKeys, rejectRemovedAuthKeys,
-// rejectRemovedNetworkKeys, rejectRenamedKeys). A re-cased spelling of one is refused as well.
+// rejectRemovedNetworkKeys, rejectRemovedEgressKey, rejectRenamedKeys). A
+// re-cased spelling of one is refused as well.
 var removedTopLevelKeys = []string{
 	"default_image", "public_exposure", "internal_http_port", "http_bind", "ssh_bind", "allow_insecure_exposure",
-	"credentials",
+	"credentials", "egress",
 }
 
 // yamlKeys returns the yaml key of every field of struct type t, following
@@ -2007,9 +2134,9 @@ func yamlKeys(t reflect.Type) []string {
 // always has: refusing every unknown key would break existing configs for no
 // security gain.
 func rejectMiscasedTopLevelKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	known := append(yamlKeys(reflect.TypeOf(ServerConfig{})), removedTopLevelKeys...)
 	exact := make(map[string]bool, len(known))
@@ -2038,22 +2165,16 @@ func rejectMiscasedTopLevelKeys(data []byte) error {
 // (say `default_profle:`), for the same reason as rejectUnknownClientKeys: a
 // typo in an isolation setting must not be silently dropped.
 func rejectUnknownNetworkKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	block, present := raw["network"]
-	if !present || block == nil {
+	if !present || isNullNode(block) {
 		return nil
 	}
-	sub, err := yaml.Marshal(block)
-	if err != nil {
-		return fmt.Errorf("network: %w", err)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(sub))
-	dec.KnownFields(true)
 	var typed NetworkConfig
-	if err := dec.Decode(&typed); err != nil {
+	if err := strictDecodeBlock(block, &typed); err != nil {
 		return fmt.Errorf("network: %w", err)
 	}
 	return nil
@@ -2064,22 +2185,16 @@ func rejectUnknownNetworkKeys(data []byte) error {
 // there bounds what a billed cloud VM may do or who may reach it; a typo
 // (say `max_runs:` or `source_range:`) must not fall back to a default.
 func rejectUnknownRemoteKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	block, present := raw["remote"]
-	if !present || block == nil {
+	if !present || isNullNode(block) {
 		return nil
 	}
-	sub, err := yaml.Marshal(block)
-	if err != nil {
-		return fmt.Errorf("remote: %w", err)
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(sub))
-	dec.KnownFields(true)
 	var typed RemoteConfig
-	if err := dec.Decode(&typed); err != nil {
+	if err := strictDecodeBlock(block, &typed); err != nil {
 		return fmt.Errorf("remote: %w", err)
 	}
 	return nil
@@ -2105,9 +2220,9 @@ func ServerConfigSearchPaths() []string {
 // typed unmarshal ignores unknown fields, so a server.yaml that still says
 // "credentials:" would otherwise start with no mounts at all.
 func rejectRenamedKeys(data []byte) error {
-	var raw map[string]any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil // malformed YAML — let the typed unmarshal surface the parse error
+	raw, err := topLevelMapping(data)
+	if err != nil || raw == nil {
+		return err
 	}
 	if _, present := raw["credentials"]; present {
 		return fmt.Errorf("config key %q was renamed to %q; rename it", "credentials", "mounts")
@@ -2116,11 +2231,13 @@ func rejectRenamedKeys(data []byte) error {
 }
 
 // rejectRemovedKeys runs every removed-key scan in one place so the two loaders
-// can't drift on which checks they apply. Each scan re-parses data and returns
-// nil on malformed YAML (deferring the parse error to the typed unmarshal).
+// can't drift on which checks they apply. Each scan reads the top-level keys
+// through topLevelMapping, so a value no scan looks at cannot suppress one,
+// and returns nil on malformed YAML (deferring the parse error to the typed
+// unmarshal).
 func rejectRemovedKeys(data []byte) error {
 	for _, check := range []func([]byte) error{
-		rejectRemovedImageKeys, rejectRemovedAuthKeys, rejectRemovedNetworkKeys, rejectRenamedKeys,
+		rejectRemovedImageKeys, rejectRemovedAuthKeys, rejectRemovedNetworkKeys, rejectRemovedEgressKey, rejectRenamedKeys,
 		rejectMiscasedTopLevelKeys,
 		rejectRemovedRemoteKeys,
 		rejectUnknownClientKeys, rejectUnknownAuthKeys, rejectUnknownNetworkKeys, rejectUnknownRemoteKeys,
@@ -2598,11 +2715,6 @@ func (c *ServerConfig) Validate() error {
 		if err := c.Git.Validate(); err != nil {
 			return fmt.Errorf("git config: %w", err)
 		}
-	}
-
-	// Validate egress config if present (compiles profiles/CEL, fails fast).
-	if err := c.Egress.Validate(); err != nil {
-		return fmt.Errorf("egress config: %w", err)
 	}
 
 	// Service clients' image aliases need the resolved backend's block.

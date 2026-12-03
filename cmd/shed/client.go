@@ -1781,67 +1781,6 @@ func (c *APIClient) GetShed(name string) (*config.Shed, error) {
 	return &shed, nil
 }
 
-// EgressShow returns a shed's egress status (active profiles + recent decisions).
-func (c *APIClient) EgressShow(name string) (*config.EgressStatus, error) {
-	var status config.EgressStatus
-	if err := c.doRequest(http.MethodGet, "/api/egress/"+name, nil, &status); err != nil {
-		return nil, err
-	}
-	return &status, nil
-}
-
-// EgressSet applies a profile selection to a shed (live on a running shed).
-func (c *APIClient) EgressSet(name string, profiles []string) (*config.Shed, error) {
-	var shed config.Shed
-	req := config.EgressSetRequest{Profiles: profiles}
-	if err := c.doRequest(http.MethodPost, "/api/egress/"+name, req, &shed); err != nil {
-		return nil, err
-	}
-	return &shed, nil
-}
-
-// EgressOff turns egress control off for a shed.
-func (c *APIClient) EgressOff(name string) (*config.Shed, error) {
-	var shed config.Shed
-	if err := c.doRequest(http.MethodDelete, "/api/egress/"+name, nil, &shed); err != nil {
-		return nil, err
-	}
-	return &shed, nil
-}
-
-// EgressProfilesList returns all egress profiles (config baseline + user store),
-// each tagged with its source.
-func (c *APIClient) EgressProfilesList() ([]config.EgressProfileInfo, error) {
-	var infos []config.EgressProfileInfo
-	if err := c.doRequest(http.MethodGet, "/api/egress/profiles", nil, &infos); err != nil {
-		return nil, err
-	}
-	return infos, nil
-}
-
-// EgressProfileGet returns one egress profile by name.
-func (c *APIClient) EgressProfileGet(name string) (*config.EgressProfileInfo, error) {
-	var info config.EgressProfileInfo
-	if err := c.doRequest(http.MethodGet, "/api/egress/profiles/"+name, nil, &info); err != nil {
-		return nil, err
-	}
-	return &info, nil
-}
-
-// EgressProfilePut creates or replaces a user profile (whole document).
-func (c *APIClient) EgressProfilePut(name string, p config.EgressProfile) (*config.EgressProfileInfo, error) {
-	var info config.EgressProfileInfo
-	if err := c.doRequest(http.MethodPut, "/api/egress/profiles/"+name, p, &info); err != nil {
-		return nil, err
-	}
-	return &info, nil
-}
-
-// EgressProfileDelete removes a user profile.
-func (c *APIClient) EgressProfileDelete(name string) error {
-	return c.doRequest(http.MethodDelete, "/api/egress/profiles/"+name, nil, nil)
-}
-
 // errSourcesUnsupported is a server without the credential source routes
 // (older than the pin): a 404 that carries no API error code.
 var errSourcesUnsupported = errors.New("the server does not support credential sources")

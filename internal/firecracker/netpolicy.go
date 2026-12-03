@@ -64,24 +64,16 @@ func (c *Client) resolveNetworkProfile(requested string) (netpolicy.Profile, err
 	return p, nil
 }
 
-// networkPolicyShed is a shed's entry for the rule set (ports: its egress
-// port; 9P ports are added as its servers open).
+// networkPolicyShed is a shed's entry for the rule set (9P ports are added
+// as its servers open).
 func networkPolicyShed(meta *Metadata, profile netpolicy.Profile) netpolicy.Shed {
 	return netpolicy.Shed{
-		Name:       meta.Name,
-		TAP:        meta.TAPDevice,
-		MAC:        generateMACAddress(meta.CID),
-		IP:         meta.IPAddress,
-		Profile:    profile,
-		EgressPort: egressPort(meta.EgressPort),
+		Name:    meta.Name,
+		TAP:     meta.TAPDevice,
+		MAC:     generateMACAddress(meta.CID),
+		IP:      meta.IPAddress,
+		Profile: profile,
 	}
-}
-
-func egressPort(p int) uint16 {
-	if p <= 0 || p > 65535 {
-		return 0
-	}
-	return uint16(p)
 }
 
 // networkPolicySheds reads every shed's metadata and returns the guarded ones
@@ -299,18 +291,6 @@ func (c *Client) syncP9Ports(name string) error {
 		return nil
 	}
 	return c.netpol.SetP9Ports(context.Background(), name, c.p9Ports(name))
-}
-
-// syncEgressPort puts a guarded shed's egress-proxy port in its host_allow
-// entry (0: none). Open sheds do nothing; a failure is logged (the guest
-// loses the proxy, which fails closed).
-func (c *Client) syncEgressPort(name string, port int) {
-	if c.netpol == nil {
-		return
-	}
-	if err := c.netpol.SetEgressPort(context.Background(), name, egressPort(port)); err != nil {
-		log.Printf("Warning: network policy: egress port for %s: %v", name, err)
-	}
 }
 
 // removeNetworkPolicy drops a deleted shed's entry. A failure is logged and

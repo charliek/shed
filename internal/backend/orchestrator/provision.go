@@ -47,13 +47,9 @@ type LocalShed struct {
 	Origin string
 	// Repo is the repository URL as stored (the clone's).
 	Repo string
-	// CloneEnv is the environment the clone runs with besides the server's
-	// own: the shed's egress proxy settings, rebuilt from its persisted
-	// assignment (nil when egress is off for it).
-	CloneEnv []string
 	// Writer is the shed's agent, which the stages write through.
 	Writer delivery.Agent
-	// Clone is the clone step (vmutil.CloneStep with CloneEnv); withheld
+	// Clone is the clone step (vmutil.CloneStep); withheld
 	// keeps the server's env_file variables out of it.
 	Clone func(ctx context.Context, withheld bool) delivery.Step
 	// Hooks runs the shed's hooks as the install step
@@ -257,9 +253,9 @@ func (h *localHost) Agent() delivery.Agent { return h.cur.Writer }
 
 // Clone clones the shed's repository unless something stands at its project
 // directory; it never removes anything (vmutil.CloneStep). At create the
-// backend's own clone runs (the create's request, egress env and env rule);
-// under provision the shed's, with its egress proxy env rebuilt, and the
-// server's env_file variables only for an admin's own shed, as at create.
+// backend's own clone runs (the create's request and env rule); under
+// provision the shed's, with the server's env_file variables only for an
+// admin's own shed, as at create.
 func (h *localHost) Clone(ctx context.Context, _ bool) delivery.Step {
 	if h.clone != nil {
 		return h.clone(ctx, h.cur)

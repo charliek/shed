@@ -221,7 +221,7 @@ This convention is documented end-user-style in `docs/reference/cli.md` under `s
 |---------|----------|-----------|-----------|
 | Firecracker | Linux (KVM) | microVM | Rootfs ext4 image |
 | VZ | macOS (Apple Silicon) | VM via vfkit | Overlay rootfs; host dirs via VirtioFS (`--local-dir`/`--add-dir`) |
-| Remote | any (server); machines from the account service the server is enrolled with (`auth.directory`), whichever cloud is behind it | one cloud machine per shed, with a lease the service enforces; isolated by network topology | machine boot disk; no host dirs, mounts, snapshots, reset, image store, egress profiles or `shed assign` (422/501 `FEATURE_UNSUPPORTED`) |
+| Remote | any (server); machines from the account service the server is enrolled with (`auth.directory`), whichever cloud is behind it | one cloud machine per shed, with a lease the service enforces; isolated by network topology | machine boot disk; no host dirs, mounts, snapshots, reset, image store or `shed assign` (422/501 `FEATURE_UNSUPPORTED`) |
 
 The server config `default_backend` supports `vz`, `firecracker`, `remote`, or `detect` (auto-selects `vz` or `firecracker` by platform; never `remote`). The remote backend's lifecycle is asynchronous (`starting`/`stopping` statuses, `async_lifecycle` feature token); see `docs/reference/remote-backend.md`. The server holds no cloud credential and makes no cloud call: the account service does, deleting each machine at its lease's end (`shed extend` moves it, `cloud` on the shed record carries it, and a one-line banner warns at an interactive login; `SHED_LEASE_BANNER=0` as an SSH environment request opts a session out). A local admin lists, stops, deletes and extends cloud sheds but creates none.
 

@@ -114,8 +114,8 @@ var (
 
 	// ErrFeatureUnsupportedSentinel is returned when a request uses a
 	// feature the active backend does not offer (on remote: host directory
-	// mounts, server mounts, snapshots, reset, image management, egress
-	// profiles). The API answers 422 for a create field and 501 for a route.
+	// mounts, server mounts, snapshots, reset, image management). The API
+	// answers 422 for a create field and 501 for a route.
 	ErrFeatureUnsupportedSentinel = errors.New("feature is not supported by this backend")
 
 	// ErrProvisionBusySentinel is returned by `shed provision` on a shed that
@@ -299,16 +299,6 @@ type Shed struct {
 	LastHealthy  *time.Time                     `json:"last_healthy,omitempty" yaml:"last_healthy,omitempty"` // last heartbeat from agent (VM backends only)
 	StartedAt    *time.Time                     `json:"started_at,omitempty" yaml:"started_at,omitempty"`     // agent boot time from heartbeat (VM backends only)
 	Extensions   map[string]ExtensionHealthInfo `json:"extensions,omitempty" yaml:"extensions,omitempty"`     // per-extension health (VM backends only)
-	// Egress* track Level-1 egress-control state (set when egress is enabled
-	// and the shed is assigned a non-empty profile list). EgressPort is the
-	// per-shed proxy listener port — stable across stop/start because the
-	// guest's injected HTTP_PROXY is baked into the persistent upper.
-	EgressProfiles []string `json:"egress_profiles,omitempty" yaml:"egress_profiles,omitempty"`
-	EgressPort     int      `json:"egress_port,omitempty" yaml:"egress_port,omitempty"`
-	// EgressToken is the per-shed proxy-auth token binding the port to this
-	// shed. It is a secret: never serialized to API/CLI responses (json:"-").
-	// It lives durably in the per-backend on-disk metadata, not here.
-	EgressToken string `json:"-" yaml:"-"`
 	// Owner is the service client (auth.clients) that created this shed.
 	// Empty for a shed an admin created, and for every shed created before
 	// service clients existed: those are admin-only.
@@ -1325,11 +1315,6 @@ type CreateShedRequest struct {
 	// Only valid together with LocalDir.
 	AddDirs []string `json:"add_dirs,omitempty"`
 
-	// Egress assigns Level-1 egress-control profiles to this shed (composed,
-	// first-match). Empty inherits the server `egress.default`; ["off"]
-	// disables egress for this shed even when a default is set.
-	Egress []string `json:"egress,omitempty"`
-
 	// FromSnapshot spawns the shed from a snapshot's rootfs instead of a base image.
 	// Mutually exclusive with Image and Repo. Provisioning steps (repo clone, install
 	// hook, first-time auto-sync) are skipped because the snapshot is already provisioned.
@@ -1625,10 +1610,6 @@ const (
 	ErrSnapshotBackendMismatch = "SNAPSHOT_BACKEND_MISMATCH"
 	ErrInvalidSnapshotName     = "INVALID_SNAPSHOT_NAME"
 
-	ErrProfileNotFound = "PROFILE_NOT_FOUND"
-	ErrProfileReserved = "PROFILE_RESERVED" // name collides with a config/reserved profile
-	ErrProfileInUse    = "PROFILE_IN_USE"   // referenced by one or more sheds
-
 	// ErrServerLimitReached (503) means the remote backend's
 	// limits.max_running or limits.max_sheds is reached. Never a 409: a
 	// client may read a 409 on create as "the shed exists".
@@ -1647,8 +1628,8 @@ const (
 	ErrFirewallCheckFailed = "FIREWALL_CHECK_FAILED"
 	// ErrFeatureUnsupported means the active backend does not offer what
 	// the request uses: 422 for a create field (local_dir, add_dirs, a
-	// non-empty mounts, from_snapshot, egress profiles), 501 for a route
-	// (snapshot, reset, image and egress writes).
+	// non-empty mounts, from_snapshot), 501 for a route (snapshot, reset
+	// and image writes).
 	ErrFeatureUnsupported = "FEATURE_UNSUPPORTED"
 
 	// The remote backend's compute service (plan 041). Each is a

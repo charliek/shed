@@ -40,9 +40,9 @@ import (
 //
 // The wrapped backend is a named field, not an embedded one, so a method
 // added to Backend does not compile until it is given a rule here. The
-// optional interfaces (capabilities.go) see through a Guard: IsAsync and
-// AsEgressController return guarded implementations of the capabilities that
-// act, and the capability questions read the wrapped backend.
+// optional interfaces (capabilities.go) see through a Guard: IsAsync and the
+// As* accessors return guarded implementations of the capabilities that act,
+// and the capability questions read the wrapped backend.
 type Guard struct {
 	inner Backend
 	// beforeAct, when set, runs after a call has been authorized and before
@@ -851,50 +851,6 @@ func (a guardedAsync) DeleteAndWait(ctx, jobCtx context.Context, name string) (e
 // is gone, WaitSettled on the name finds nothing it may authorize.
 type AsyncDeleter interface {
 	DeleteAndWait(ctx, jobCtx context.Context, name string) error
-}
-
-// EgressController is the optional capability for live egress changes. The
-// Firecracker and VZ backends implement it; a backend that does not gives a
-// 501 at the API.
-type EgressController interface {
-	SetShedEgress(ctx context.Context, name string, profiles []string) (*config.Shed, error)
-	ClearShedEgress(ctx context.Context, name string) (*config.Shed, error)
-}
-
-// AsEgressController returns b as an EgressController when it is one. Through
-// a Guard it returns a guarded controller: both changes need the right to
-// enter the shed.
-func AsEgressController(b Backend) (EgressController, bool) {
-	if g, ok := b.(*Guard); ok {
-		ec, ok := AsEgressController(g.inner)
-		if !ok {
-			return nil, false
-		}
-		return guardedEgress{g: g, inner: ec}, true
-	}
-	ec, ok := b.(EgressController)
-	return ec, ok
-}
-
-type guardedEgress struct {
-	g     *Guard
-	inner EgressController
-}
-
-func (e guardedEgress) SetShedEgress(ctx context.Context, name string, profiles []string) (*config.Shed, error) {
-	bctx, _, err := e.g.bind(ctx, "SetShedEgress", name, ActionEnter)
-	if err != nil {
-		return nil, err
-	}
-	return e.g.showFor(ctx)(e.inner.SetShedEgress(bctx, name, profiles))
-}
-
-func (e guardedEgress) ClearShedEgress(ctx context.Context, name string) (*config.Shed, error) {
-	bctx, _, err := e.g.bind(ctx, "ClearShedEgress", name, ActionEnter)
-	if err != nil {
-		return nil, err
-	}
-	return e.g.showFor(ctx)(e.inner.ClearShedEgress(bctx, name))
 }
 
 // Provisioner is the optional capability behind `shed provision`: deliver a

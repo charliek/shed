@@ -157,21 +157,19 @@ func TestRemoteCreateRefusal(t *testing.T) {
 		localDir string
 		addDirs  []string
 		snapshot string
-		egress   []string
 		mounts   *[]string
 		want     string
 	}{
 		{name: "nothing", want: ""},
-		{name: "egress off and mounts none", egress: []string{"off"}, mounts: &none, want: ""},
+		{name: "mounts none", mounts: &none, want: ""},
 		{name: "local dir", localDir: "/x", want: "--local-dir"},
 		{name: "add dir", addDirs: []string{"/x"}, want: "--add-dir"},
 		{name: "snapshot", snapshot: "s", want: "--from-snapshot"},
-		{name: "egress", egress: []string{"github"}, want: "--egress"},
 		{name: "mounts", mounts: &names, want: "--mounts"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := remoteCreateRefusal(tt.localDir, tt.addDirs, tt.snapshot, tt.egress, tt.mounts)
+			err := remoteCreateRefusal(tt.localDir, tt.addDirs, tt.snapshot, tt.mounts)
 			if tt.want == "" {
 				if err != nil {
 					t.Fatalf("err = %v", err)

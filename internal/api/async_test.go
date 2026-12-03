@@ -513,7 +513,6 @@ func TestAsyncCreateFieldRefusals(t *testing.T) {
 		{"add_dirs", `{"name":"a1","add_dirs":["/tmp"]}`},
 		{"mounts", `{"name":"a1","mounts":["gh"]}`},
 		{"from_snapshot", `{"name":"a1","from_snapshot":"snap"}`},
-		{"egress", `{"name":"a1","egress":["github"]}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -531,10 +530,10 @@ func TestAsyncCreateFieldRefusals(t *testing.T) {
 			}
 		})
 	}
-	t.Run("empty mounts and egress off are accepted", func(t *testing.T) {
+	t.Run("empty mounts are accepted", func(t *testing.T) {
 		b := newAsyncFakeBackend()
 		h := remoteTestServer(t, b, remotePolicy())
-		resp := doCtx(context.Background(), h, http.MethodPost, "/api/sheds", `{"name":"a1","mounts":[],"egress":["off"],"network":"isolated"}`)
+		resp := doCtx(context.Background(), h, http.MethodPost, "/api/sheds", `{"name":"a1","mounts":[],"network":"isolated"}`)
 		if resp.code != http.StatusCreated {
 			t.Fatalf("got %d %s", resp.code, resp.body)
 		}
@@ -554,10 +553,6 @@ func TestAsyncRouteRefusals(t *testing.T) {
 		{http.MethodDelete, "/api/images?ref=a", ""},
 		{http.MethodDelete, "/api/images/a", ""},
 		{http.MethodGet, "/api/images/inspect?ref=a", ""},
-		{http.MethodPost, "/api/egress/a1", `{"profiles":["x"]}`},
-		{http.MethodDelete, "/api/egress/a1", ""},
-		{http.MethodPut, "/api/egress/profiles/p", `{}`},
-		{http.MethodDelete, "/api/egress/profiles/p", ""},
 	}
 	for _, rt := range routes {
 		t.Run(rt.method+" "+rt.path, func(t *testing.T) {

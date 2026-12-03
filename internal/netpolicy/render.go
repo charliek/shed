@@ -21,16 +21,13 @@ type Shed struct {
 	IP string
 	// Profile is the shed's network profile.
 	Profile Profile
-	// EgressPort is the shed's own egress-proxy port on the gateway (0 when
-	// it has none).
-	EgressPort uint16
 	// P9Ports are the shed's own 9P server ports on the gateway (its server
 	// mounts and project mounts, while they are open).
 	P9Ports []uint16
 }
 
-// HostPorts is the set of gateway TCP ports the shed may reach: its egress
-// port and its 9P ports, sorted and without duplicates.
+// HostPorts is the set of gateway TCP ports the shed may reach: its 9P
+// ports, sorted and without duplicates.
 func (s Shed) HostPorts() []uint16 {
 	seen := map[uint16]bool{}
 	var out []uint16
@@ -40,7 +37,6 @@ func (s Shed) HostPorts() []uint16 {
 			out = append(out, p)
 		}
 	}
-	add(s.EgressPort)
 	for _, p := range s.P9Ports {
 		add(p)
 	}

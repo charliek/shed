@@ -13,9 +13,9 @@ import (
 // it), on every method that returns one and for every principal, and the
 // backend's own record is never changed.
 
-// reportBackend is a recBackend of a given type whose lifecycle and egress
-// calls return the shed they acted on, as the real backends do, and which
-// is asynchronous (WaitSettled returns the shed as held).
+// reportBackend is a recBackend of a given type whose lifecycle calls return
+// the shed they acted on, as the real backends do, and which is asynchronous
+// (WaitSettled returns the shed as held).
 type reportBackend struct {
 	*recBackend
 	typ Type
@@ -44,14 +44,6 @@ func (b reportBackend) StopShed(ctx context.Context, name string) (*config.Shed,
 
 func (b reportBackend) ResetShed(ctx context.Context, name string) (*config.Shed, error) {
 	return b.returning(ctx, "ResetShed", name)
-}
-
-func (b reportBackend) SetShedEgress(ctx context.Context, name string, _ []string) (*config.Shed, error) {
-	return b.returning(ctx, "SetShedEgress", name)
-}
-
-func (b reportBackend) ClearShedEgress(ctx context.Context, name string) (*config.Shed, error) {
-	return b.returning(ctx, "ClearShedEgress", name)
 }
 
 func (b reportBackend) WaitSettled(ctx context.Context, name string) (*config.Shed, error) {
@@ -224,10 +216,6 @@ func TestGuardEveryRecordMethodStamps(t *testing.T) {
 	if !ok {
 		t.Fatal("the fixture's guard is not asynchronous")
 	}
-	ec, ok := AsEgressController(g)
-	if !ok {
-		t.Fatal("the fixture's guard has no egress controller")
-	}
 	ctx := as(alice)
 	for _, tc := range []struct {
 		name string
@@ -246,8 +234,6 @@ func TestGuardEveryRecordMethodStamps(t *testing.T) {
 			return g.AssignUser(as(root), "free", config.AssignShedRequest{User: "bob"})
 		}, IsolationFirewall},
 		{"WaitSettled", func() (*config.Shed, error) { return al.WaitSettled(ctx, "iso") }, IsolationFirewall},
-		{"SetShedEgress", func() (*config.Shed, error) { return ec.SetShedEgress(ctx, "iso", []string{"base"}) }, IsolationFirewall},
-		{"ClearShedEgress", func() (*config.Shed, error) { return ec.ClearShedEgress(ctx, "iso") }, IsolationFirewall},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sh, err := tc.call()

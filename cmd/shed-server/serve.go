@@ -24,7 +24,6 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/directory"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/firecracker"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider/service"
@@ -269,17 +268,13 @@ func runServe(cmd *cobra.Command, args []string) error {
 		dirRuntime = rt
 	}
 
-	// Initialize the configured backend. egressSocketDir + attachEgress are
-	// captured per-backend so the egress proxy (constructed once, below) can
-	// place its control socket next to the active backend's sockets and hand
-	// the manager to the right client.
+	// Initialize the configured backend. backendStateDir is captured
+	// per-backend: the backend's persistent state directory, which holds the
+	// audit log and the credential source bindings.
 	var be backend.Backend
-	var egressSocketDir string // runtime dir for the control socket
-	var egressStateDir string  // persistent dir for the durable audit log
-	var attachEgress func(*egress.Manager)
-	var attachEgressStore func(*config.UserProfileStore)
+	var backendStateDir string
 	// resumeChannels re-opens the message channel of every shed that is
-	// already running (#315). Captured per-backend like attachEgress.
+	// already running (#315). Captured per-backend.
 	var resumeChannels func(context.Context)
 	// startNetPolicy installs the backend's network-policy tables from shed
 	// metadata and starts their presence check (Firecracker only; nil
@@ -316,10 +311,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		log.Printf("Initialized Firecracker backend (default_image=%q, pull_policy=%s)", fcCfg.DefaultImage, fcCfg.PullPolicy)
 		fcClient.SetDelivery(deliveryService)
 		be = firecracker.NewBackend(fcClient)
-		egressSocketDir = fcCfg.SocketDir
-		egressStateDir = filepath.Dir(fcCfg.InstanceDir)
-		attachEgress = fcClient.SetEgressManager
-		attachEgressStore = fcClient.SetEgressUserStore
+		backendStateDir = filepath.Dir(fcCfg.InstanceDir)
 		resumeChannels = fcClient.ResumeRunningInstances
 		startNetPolicy = fcClient.StartNetworkPolicy
 
@@ -335,10 +327,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		log.Printf("Initialized VZ backend (default_image=%q, pull_policy=%s)", vzCfg.DefaultImage, vzCfg.PullPolicy)
 		vzClient.SetDelivery(deliveryService)
 		be = vz.NewBackend(vzClient)
-		egressSocketDir = vzCfg.SocketDir
-		egressStateDir = filepath.Dir(vzCfg.InstanceDir)
-		attachEgress = vzClient.SetEgressManager
-		attachEgressStore = vzClient.SetEgressUserStore
+		backendStateDir = filepath.Dir(vzCfg.InstanceDir)
 		resumeChannels = vzClient.ResumeRunningInstances
 
 	case config.BackendRemote:
@@ -346,11 +335,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if dirRuntime != nil {
 			session = dirRuntime
 		}
-		// Egress control is refused on remote at load, so these two are
-		// never used; they are set so nothing below sees an empty path.
-		egressSocketDir = cfg.Remote.StateDirPath(serverStateDir(cfg))
-		egressStateDir = egressSocketDir
-		l, err := openRemoteAuditLog(cfg, egressStateDir, log.Printf)
+		backendStateDir = cfg.Remote.StateDirPath(serverStateDir(cfg))
+		l, err := openRemoteAuditLog(cfg, backendStateDir, log.Printf)
 		if err != nil {
 			return err
 		}
@@ -388,7 +374,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// takes it now, before anything can register a listener; the start-up
 	// steps of the user list (stampUnassigned) act on it before the
 	// listeners start.
-	bindingsPath := filepath.Join(egressStateDir, source.FileName)
+	bindingsPath := filepath.Join(backendStateDir, source.FileName)
 	stopWatch = stallwatch.Watch("opening the credential source bindings", bindingsPath)
 	sourceBindings, created, err := source.OpenFileBindings(bindingsPath, source.Options{})
 	stopWatch()
@@ -502,69 +488,6 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	reportReservedSheds(be)
 
-	// Optional egress-control proxy child, started only when enabled. A start
-	// failure is a hard startup error — never a silent disable (AC-11).
-	var egressMgr *egress.Manager
-	var egressAudit *egress.AuditLog
-	var egressUserStore *config.UserProfileStore
-	if cfg.Egress != nil && cfg.Egress.Enabled {
-		lo, hi := cfg.Egress.PortRangeBounds()
-		sockPath := filepath.Join(egressSocketDir, "egress-proxy.sock")
-		proxyBin, err := resolveEgressProxyBin()
-		if err != nil {
-			return fmt.Errorf("egress enabled: %w", err)
-		}
-		auditPath := filepath.Join(egressStateDir, "egress-audit.jsonl")
-		stopWatch = stallwatch.Watch("opening the egress audit log", auditPath)
-		egressAudit, err = egress.OpenAuditLog(auditPath, 0)
-		stopWatch()
-		if err != nil {
-			return fmt.Errorf("egress: open audit log %s: %w", auditPath, err)
-		}
-		// Durable JSONL + recent-ring for `shed egress show`, plus a denial line
-		// in the server log for at-a-glance observability.
-		onAudit := func(rec egress.AuditRecord) {
-			egressAudit.Record(rec)
-			logEgressAudit(rec)
-		}
-		egressMgr, err = egress.StartManager(sockPath, proxyBin, lo, hi, onAudit)
-		if err != nil {
-			return fmt.Errorf("egress: start proxy: %w", err)
-		}
-		attachEgress(egressMgr)
-		// Register cleanup now — before the user-profile-store open below can
-		// early-return, which would otherwise leak the proxy child + audit log.
-		defer func() {
-			if egressMgr != nil {
-				_ = egressMgr.Close()
-			}
-			if egressAudit != nil {
-				_ = egressAudit.Close()
-			}
-		}()
-
-		// Runtime user-editable profile store (`shed egress profile ...`), in the
-		// state dir next to the audit log. Fails startup on a malformed file.
-		storeDir := filepath.Join(egressStateDir, "egress-profiles")
-		stopWatch = stallwatch.Watch("opening the egress profile store", storeDir)
-		egressUserStore, err = config.OpenUserProfileStore(storeDir)
-		stopWatch()
-		if err != nil {
-			return fmt.Errorf("egress: open user profile store: %w", err)
-		}
-		// Config profiles are the read-only baseline: a user profile shadowed by a
-		// same-named config profile resolves to config. Warn so the dead user file
-		// is visible (the API rejects new colliding PUTs; this catches a config edit
-		// that collides with a pre-existing user profile).
-		for name := range cfg.Egress.Profiles {
-			if _, ok := egressUserStore.Get(name); ok {
-				log.Printf("egress: user profile %q is shadowed by a server-config profile of the same name (config wins)", name)
-			}
-		}
-		attachEgressStore(egressUserStore)
-		log.Printf("Initialized egress-control proxy (proxy %s, ports %d-%d, socket %s, audit %s, profiles %s)", proxyBin, lo, hi, sockPath, auditPath, storeDir)
-	}
-
 	// Build the user lookup: the SSH key allowlist (default off = accept all),
 	// each key belonging to a user with where it came from. Both the SSH
 	// server and the mtls API ask it. GitHub-seeded keys are cached next to
@@ -661,12 +584,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	// The audit log (service client requests, HTTPS execs, max_age reaps, a
 	// person's entries into service clients' sheds, the shed lifecycle and
-	// delivery events), next to the egress audit log in the backend's state
-	// directory (openAuditLog). Once serving, runFrontDoors closes it, after
+	// delivery events), in the backend's state directory (openAuditLog). Once serving, runFrontDoors closes it, after
 	// every server has drained; this close (a no-op then) is for a return
 	// before that.
 	if !auditOpened {
-		auditLog, err = openAuditLog(cfg, egressStateDir, log.Printf)
+		auditLog, err = openAuditLog(cfg, backendStateDir, log.Printf)
 		if err != nil {
 			return err
 		}
@@ -679,9 +601,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// The audit log is handed to both front doors by runFrontDoors, before
 	// either serves.
 	apiServer := api.NewServer(guard, cfg, hostKey, pluginRegistry, pluginBridge)
-	apiServer.SetEgressAudit(egressAudit)         // nil-safe: no-op when egress disabled
-	apiServer.SetEgressUserStore(egressUserStore) // nil-safe: no-op when egress disabled
-	apiServer.SetKeyRefresher(userLookup)         // `shed users refresh`, in every mode
+	apiServer.SetKeyRefresher(userLookup) // `shed users refresh`, in every mode
 	apiServer.SetDelivery(deliveryService)
 	if clientCA != nil {
 		// mtls: the middleware re-validates every request's client certificate
@@ -877,7 +797,7 @@ type frontDoors struct {
 // then drains what it is serving, including the entries into service
 // clients' sheds admitted before the gates closed, whose audit lines are
 // written by then; no server's wait (an HTTP request that never ends, such
-// as the egress stream) delays another's listener closing or uses up
+// as an SSE stream) delays another's listener closing or uses up
 // another's drain. Only then the audit log, which is closed last so that no
 // admitted entry loses its line to the shutdown. It returns the door's
 // error, or nil after a signal.

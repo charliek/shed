@@ -1,4 +1,4 @@
-.PHONY: build build-cli build-server build-egress-proxy build-agent build-firstboot directory-ref provision-ref build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
+.PHONY: build build-cli build-server build-agent build-firstboot directory-ref provision-ref build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
 
 GOARCH ?= $(shell go env GOARCH)
 
@@ -8,7 +8,7 @@ BUILD_DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS := -ldflags "-X github.com/charliek/shed/internal/version.Version=$(VERSION) -X github.com/charliek/shed/internal/version.GitCommit=$(GIT_COMMIT) -X github.com/charliek/shed/internal/version.BuildDate=$(BUILD_DATE)"
 
 # Build all binaries
-build: build-cli build-server build-egress-proxy build-agent build-firstboot
+build: build-cli build-server build-agent build-firstboot
 
 # Build CLI only
 build-cli:
@@ -17,10 +17,6 @@ build-cli:
 # Build server only
 build-server:
 	go build $(LDFLAGS) -o bin/shed-server ./cmd/shed-server
-
-# Build the egress-control proxy (host-side child of shed-server)
-build-egress-proxy:
-	go build $(LDFLAGS) -o bin/shed-egress-proxy ./cmd/shed-egress-proxy
 
 # Build shed-agent only (for Firecracker VMs)
 build-agent:
@@ -687,9 +683,6 @@ FC_DEV_BIN_PATH  ?= /tmp/shed-server-dev
 FC_DEV_CONFIG    ?= /tmp/shed-server-dev.yaml
 FC_DEV_LOG_PATH  ?= /tmp/shed-server-dev.log
 FC_DEV_PID_PATH  ?= /tmp/shed-server-dev.pid
-# The egress proxy must sit next to the running shed-server binary so it
-# resolves as its sibling. The dev server runs from /tmp, so install here.
-FC_DEV_PROXY_PATH ?= /tmp/shed-egress-proxy
 
 # The committed config the FC dev targets upload. It is mtls. It is uploaded
 # untouched unless SHED_DEV_USERS=itest, which renders it with the itest
@@ -736,9 +729,8 @@ build-fc-remote-server:
 	   "")  echo "ERROR: could not detect arch on $(FC_REMOTE_HOST); is SSH reachable?"; exit 1 ;; \
 	   *)   echo "ERROR: unsupported remote arch on $(FC_REMOTE_HOST): $$ARCH"; exit 1 ;; \
 	 esac; \
-	 echo "Cross-compiling shed-server + shed-egress-proxy for linux/$$GOARCH (remote $(FC_REMOTE_HOST) is $$ARCH)..."; \
-	 GOOS=linux GOARCH=$$GOARCH go build $(LDFLAGS) -o bin/shed-server-fc-remote ./cmd/shed-server && \
-	 GOOS=linux GOARCH=$$GOARCH go build $(LDFLAGS) -o bin/shed-egress-proxy-fc-remote ./cmd/shed-egress-proxy
+	 echo "Cross-compiling shed-server for linux/$$GOARCH (remote $(FC_REMOTE_HOST) is $$ARCH)..."; \
+	 GOOS=linux GOARCH=$$GOARCH go build $(LDFLAGS) -o bin/shed-server-fc-remote ./cmd/shed-server
 
 # Launch the parallel dev shed-server on the remote via sudo nohup.
 # Refuses to start if a dev server is already running there (PID file
@@ -775,15 +767,12 @@ dev-server-up-fc: check-no-dev-auth-mode check-dev-users build-fc-remote-server
 	MOUNT_SRCS=$$(grep -E '^[[:space:]]+source:[[:space:]]+/var/lib/shed-dev/mounts/' "$$RUN_CONFIG" | awk '{print $$2}' | tr '\n' ' '); \
 	UPLOAD_BIN=/tmp/shed-server-dev.upload.$$$$; \
 	 UPLOAD_CFG=/tmp/shed-server-dev.upload.$$$$.yaml; \
-	 UPLOAD_PROXY=/tmp/shed-egress-proxy-dev.upload.$$$$; \
 	 scp bin/shed-server-fc-remote $(FC_REMOTE_HOST):$$UPLOAD_BIN && \
-	 scp bin/shed-egress-proxy-fc-remote $(FC_REMOTE_HOST):$$UPLOAD_PROXY && \
 	 scp "$$RUN_CONFIG" $(FC_REMOTE_HOST):$$UPLOAD_CFG && \
 	 ssh -o BatchMode=yes $(FC_REMOTE_HOST) "set -e; \
 	   sudo install -m 755 $$UPLOAD_BIN $(FC_DEV_BIN_PATH); \
-	   sudo install -m 755 $$UPLOAD_PROXY $(FC_DEV_PROXY_PATH); \
 	   sudo install -m 644 $$UPLOAD_CFG $(FC_DEV_CONFIG); \
-	   rm -f $$UPLOAD_BIN $$UPLOAD_PROXY $$UPLOAD_CFG; \
+	   rm -f $$UPLOAD_BIN $$UPLOAD_CFG; \
 	   if [ -n \"$$MOUNT_SRCS\" ]; then sudo install -d -m 0755 $$MOUNT_SRCS; fi; \
 	   sudo install -m 644 /dev/null $(FC_DEV_LOG_PATH); \
 	   sudo bash -c 'SHED_BUILD_TOOLS_REF=\"$(RELEASE_BUILD_TOOLS_REF)\" \
@@ -863,7 +852,7 @@ dev-server-down-fc:
 	    fi; \
 	    echo \"Dev FC server (pid \$$PID) stopped on $(FC_REMOTE_HOST).\"; \
 	    if sudo -n $(FC_DEV_BIN_PATH) network teardown --config $(FC_DEV_CONFIG); then \
-	      sudo rm -f $(FC_DEV_PID_PATH) $(FC_DEV_BIN_PATH) $(FC_DEV_PROXY_PATH) $(FC_DEV_CONFIG) $(FC_DEV_LOG_PATH); \
+	      sudo rm -f $(FC_DEV_PID_PATH) $(FC_DEV_BIN_PATH) $(FC_DEV_CONFIG) $(FC_DEV_LOG_PATH); \
 	    else \
 	      echo 'ERROR: network teardown failed; the dev tables may still be installed.'; \
 	      echo '  Kept $(FC_DEV_BIN_PATH) and $(FC_DEV_CONFIG) for a retry:'; \
@@ -1180,7 +1169,7 @@ dev-compute-ref-down:
 #
 # Every vz/fc server variable is set EMPTY so no [vz] or [fc] case runs (the
 # defaults can name production servers). Cases the remote backend cannot run
-# (mounts, image store, snapshots, reset, egress, vz/fc timing) skip with a
+# (mounts, image store, snapshots, reset, vz/fc timing) skip with a
 # reason. Narrow a run with PYTEST_ARGS, e.g.
 #   make test-integration-remote PYTEST_ARGS="test_remote_refusals.py"
 test-integration-remote: build-cli

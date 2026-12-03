@@ -34,18 +34,6 @@ func localDirOf(mounts []config.MountConfig, landing string) string {
 	return ""
 }
 
-// cloneEnvFor is the egress proxy environment a clone into meta's shed runs
-// with, rebuilt from its persisted assignment, as ConfigureEgressProxy hands
-// it to the create's clone. Nil when egress is off for the shed (or on this
-// server).
-func (c *Client) cloneEnvFor(meta *Metadata) []string {
-	if c.egressMgr == nil || meta.EgressPort == 0 {
-		return nil
-	}
-	gateway, subnet := c.egressGatewaySubnet()
-	return vmutil.EgressCloneEnv(gateway, subnet, meta.EgressPort, meta.EgressToken)
-}
-
 // provisionerFor runs meta's hooks in its landing directory.
 func (c *Client) provisionerFor(meta *Metadata) *vmutil.Provisioner {
 	p := vmutil.NewProvisioner(c.newAgentClient(meta.Name), meta.Name)
@@ -104,7 +92,6 @@ func (c *Client) LoadShed(ctx context.Context, name string, mintID bool) (*orche
 		shed.ID = id
 	}
 	agent := c.newAgentClient(name)
-	cloneEnv := c.cloneEnvFor(meta)
 	return &orchestrator.LocalShed{
 		Shed:     shed,
 		ID:       meta.ID,
@@ -113,11 +100,10 @@ func (c *Client) LoadShed(ctx context.Context, name string, mintID bool) (*orche
 		Request:  requestShed(meta),
 		Origin:   meta.UserOrigin,
 		Repo:     meta.Repo,
-		CloneEnv: cloneEnv,
 		Writer:   agent,
 		Clone: func(ctx context.Context, withheld bool) delivery.Step {
 			return vmutil.CloneStep(ctx, agent, meta.Repo, func(ctx context.Context) error {
-				return vmutil.CloneRepo(ctx, agent, c.serverCfg, meta.Repo, withheld, cloneEnv)
+				return vmutil.CloneRepo(ctx, agent, c.serverCfg, meta.Repo, withheld, nil)
 			})
 		},
 		Hooks: c.provisionerFor(meta).HooksStep,

@@ -39,7 +39,7 @@ func cloneEnvSeen(t *testing.T, owned bool) []string {
 	}}
 	agent := NewAgentClient(dialer, 1024, 1026)
 	serverCfg := &config.ServerConfig{EnvVars: map[string]string{"GITHUB_TOKEN": "sentinel-server-secret"}}
-	if err := CloneRepo(context.Background(), agent, serverCfg, "https://github.com/example/repo.git", owned, []string{"HTTPS_PROXY=http://10.0.0.1:3128"}); err != nil {
+	if err := CloneRepo(context.Background(), agent, serverCfg, "https://github.com/example/repo.git", owned, []string{"GIT_TERMINAL_PROMPT=0"}); err != nil {
 		t.Fatalf("CloneRepo: %v", err)
 	}
 	select {
@@ -61,13 +61,13 @@ func TestCloneRepoOwnedShedGetsNoServerEnv(t *testing.T) {
 			t.Errorf("owned shed's clone env carries the server's secret: %v", owned)
 		}
 	}
-	if !slices.Contains(owned, "HTTPS_PROXY=http://10.0.0.1:3128") {
-		t.Errorf("owned shed's clone env lost the egress env: %v", owned)
+	if !slices.Contains(owned, "GIT_TERMINAL_PROMPT=0") {
+		t.Errorf("owned shed's clone env lost the extra env: %v", owned)
 	}
 
 	admin := cloneEnvSeen(t, false)
-	if !slices.Contains(admin, "GITHUB_TOKEN=sentinel-server-secret") || !slices.Contains(admin, "HTTPS_PROXY=http://10.0.0.1:3128") {
-		t.Errorf("admin shed's clone env = %v, want the server env and the egress env", admin)
+	if !slices.Contains(admin, "GITHUB_TOKEN=sentinel-server-secret") || !slices.Contains(admin, "GIT_TERMINAL_PROMPT=0") {
+		t.Errorf("admin shed's clone env = %v, want the server env and the extra env", admin)
 	}
 }
 

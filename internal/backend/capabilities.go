@@ -120,9 +120,6 @@ type Capabilities struct {
 	Reset bool
 	// ImageManagement: image inspect, tag, pull, push, delete and prune.
 	ImageManagement bool
-	// EgressProfiles: egress profiles on create and the egress write
-	// routes.
-	EgressProfiles bool
 	// AsyncLifecycle mirrors IsAsync, for callers that only report it.
 	AsyncLifecycle bool
 	// Isolation is how the isolated network profile is provided: one of the
@@ -155,9 +152,7 @@ func ReportedCapabilities(b Backend) (Capabilities, bool) {
 }
 
 // CapabilitiesOf returns what b offers. A backend that does not implement
-// CapabilityReporter is a local VM backend and offers every feature (egress
-// profiles still depend on the server's egress config and on the backend
-// implementing the egress methods, which the API checks as before).
+// CapabilityReporter is a local VM backend and offers every feature.
 func CapabilitiesOf(b Backend) Capabilities {
 	if b == nil {
 		return Capabilities{}
@@ -171,7 +166,6 @@ func CapabilitiesOf(b Backend) Capabilities {
 		Snapshots:       true,
 		Reset:           true,
 		ImageManagement: true,
-		EgressProfiles:  true,
 		// A local VM runs on the host's own CPU.
 		GuestArch: runtime.GOARCH,
 	}
@@ -183,7 +177,7 @@ func CapabilitiesOf(b Backend) Capabilities {
 }
 
 // RemoteCapabilities is what the remote backend reports: no host mounts,
-// snapshots, reset, image management or egress profiles; an asynchronous
+// snapshots, reset or image management; an asynchronous
 // lifecycle; isolation by network topology. No GuestArch: each shed's size
 // has its own, which its record carries.
 func RemoteCapabilities() Capabilities {

@@ -60,10 +60,8 @@ type mockBackend struct {
 	projectDir  string
 	cloneResult delivery.Step
 	fl          *fakeLocal
-	// fromSnapshot makes PreFlight's a snapshot restore; cloneEnvs is each
-	// clone's egress env.
+	// fromSnapshot makes PreFlight's a snapshot restore.
 	fromSnapshot bool
-	cloneEnvs    [][]string
 }
 
 func newMockBackend() *mockBackend {
@@ -150,15 +148,6 @@ func (b *mockBackend) SetupCredentials(ctx context.Context, req config.CreateShe
 	b.record("SetupCredentials")
 }
 
-func (b *mockBackend) ConfigureEgressProxy(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle, c *backend.Cleanup) error {
-	b.record("ConfigureEgressProxy")
-	// Mirror the real hook: open the listener + register its teardown
-	// BEFORE the fallible injection, so a failure inside the hook unwinds
-	// its own listener along with every earlier cleanup.
-	c.Register("close egress listener", b.makeCleanup("close egress listener"))
-	return b.failAt["ConfigureEgressProxy"]
-}
-
 func (b *mockBackend) DeliveryService() *delivery.Service { return b.service }
 
 // local is the shed the mock creates, as its delivery steps read it: a
@@ -189,9 +178,8 @@ func createAll(ctx context.Context, b *mockBackend, req config.CreateShedRequest
 
 func (b *mockBackend) ResetGeneration(MetadataHandle) uint64 { return 0 }
 
-func (b *mockBackend) CloneRepo(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle, env []string) delivery.Step {
+func (b *mockBackend) CloneRepo(ctx context.Context, req config.CreateShedRequest, meta MetadataHandle, vm VMHandle) delivery.Step {
 	b.record("CloneRepo")
-	b.cloneEnvs = append(b.cloneEnvs, env)
 	if b.cloneResult.State != "" {
 		return b.cloneResult
 	}
@@ -240,7 +228,6 @@ func TestCreateShed_HappyPathOrder(t *testing.T) {
 		"FinalizeStartedVM",
 		"MountLocalDir",
 		"SetupCredentials",
-		"ConfigureEgressProxy",
 		"ToShedResult",
 		"CloneRepo",
 		"RunProvisioning",
@@ -309,18 +296,6 @@ func TestCreateShed_FailureUnwindLIFO(t *testing.T) {
 			},
 			wantCleanups: []string{"remove from vms map", "stop VM", "delete instance dir", "delete upper", "release network", "remove creating marker"},
 		},
-		{
-			// Failable egress hook: SetupCredentials (best-effort) ran
-			// first and registered nothing; the egress hook registered its
-			// own "close egress listener" before failing, so it unwinds
-			// FIRST (LIFO), then every earlier resource cleanup.
-			failAt: "ConfigureEgressProxy",
-			wantCalled: []string{
-				"PreFlight", "AllocateNetwork", "AllocateUpper", "BuildAndPersistMetadata",
-				"StartVM", "FinalizeStartedVM", "MountLocalDir", "SetupCredentials", "ConfigureEgressProxy",
-			},
-			wantCleanups: []string{"close egress listener", "remove from vms map", "stop VM", "delete instance dir", "delete upper", "release network", "remove creating marker"},
-		},
 	}
 
 	for _, tc := range cases {
@@ -359,12 +334,10 @@ func TestCreateShed_BestEffortHooksDoNotAbort(t *testing.T) {
 	if got == nil || got.Name != "best-effort" {
 		t.Fatalf("ToShedResult returned %v; want a Shed", got)
 	}
-	// All three best-effort hooks must have been called (the failable
-	// egress hook sits between SetupCredentials and CloneRepo and is a
-	// happy-path no-op here).
-	// A failed clone leaves the install hook owed: RunProvisioning is not
-	// called, and the shed is still returned.
-	wantTail := []string{"SetupCredentials", "ConfigureEgressProxy", "ToShedResult", "CloneRepo"}
+	// The best-effort hooks must have been called. A failed clone leaves
+	// the install hook owed: RunProvisioning is not called, and the shed is
+	// still returned.
+	wantTail := []string{"SetupCredentials", "ToShedResult", "CloneRepo"}
 	gotTail := b.calls[len(b.calls)-len(wantTail):]
 	if !sliceEqual(gotTail, wantTail) {
 		t.Errorf("best-effort tail = %v, want %v", gotTail, wantTail)

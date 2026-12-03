@@ -80,7 +80,6 @@ var (
 	createMemory       int
 	createLocalDir     string
 	createAddDirs      []string
-	createEgress       []string
 	createFromSnapshot string
 	createUpperSize    string
 	createMounts       string
@@ -102,7 +101,6 @@ func init() {
 	createCmd.Flags().IntVar(&createMemory, "memory", 0, "Memory in MB (on a remote server: the smallest configured size that fits)")
 	createCmd.Flags().StringVar(&createLocalDir, "local-dir", "", "Mount a host directory under the home directory (at ~/<name>) and land there; mutually exclusive with --repo")
 	createCmd.Flags().StringArrayVar(&createAddDirs, "add-dir", nil, "Mount an additional host directory under the home directory (repeatable; requires --local-dir)")
-	createCmd.Flags().StringSliceVar(&createEgress, "egress", nil, "Egress profiles to apply (comma-separated, e.g. base,github; 'off' to disable; default: server default)")
 	createCmd.Flags().StringVar(&createFromSnapshot, "from-snapshot", "", "Spawn from a snapshot's rootfs (mutually exclusive with --image and --repo)")
 	createCmd.Flags().StringVar(&createUpperSize, "upper-size", "", "Logical size of the per-shed writable upper layer (e.g. 5G, 20G; default: server config)")
 	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network profile: open (today's network) or isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers). Default: the server's network.default_profile")
@@ -250,7 +248,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	if resolvedBackend == config.BackendRemote {
-		if err := remoteCreateRefusal(createLocalDir, createAddDirs, createFromSnapshot, createEgress, mounts); err != nil {
+		if err := remoteCreateRefusal(createLocalDir, createAddDirs, createFromSnapshot, mounts); err != nil {
 			return err
 		}
 	}
@@ -277,7 +275,6 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		MemoryMB:       createMemory,
 		LocalDir:       createLocalDir,
 		AddDirs:        createAddDirs,
-		Egress:         createEgress,
 		FromSnapshot:   createFromSnapshot,
 		UpperSizeBytes: upperSizeBytes,
 		Mounts:         mounts,

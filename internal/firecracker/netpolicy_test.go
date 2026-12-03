@@ -4,7 +4,9 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -189,7 +191,7 @@ func TestNetpolDeleteRemovesEntry(t *testing.T) {
 	}
 }
 
-func TestNetpolHostAllowFollows9PAndEgress(t *testing.T) {
+func TestNetpolHostAllowFollows9P(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
 	f, _ := withFakeNetpol(c, netpolicy.Open)
 	meta := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
@@ -206,27 +208,17 @@ func TestNetpolHostAllowFollows9PAndEgress(t *testing.T) {
 		t.Errorf("9P port %s not allowed:\n%s", port, f.last(t))
 	}
 
-	c.syncEgressPort("iso", 40123)
-	if !strings.Contains(f.last(t), "172.30.0.2 . 40123") || !strings.Contains(f.last(t), "172.30.0.2 . "+port) {
-		t.Errorf("egress port not added beside the 9P port:\n%s", f.last(t))
-	}
-
 	c.stopP9Servers("iso")
-	if strings.Contains(f.last(t), "172.30.0.2 . "+port) || !strings.Contains(f.last(t), "172.30.0.2 . 40123") {
-		t.Errorf("closing the 9P servers should drop only their ports:\n%s", f.last(t))
-	}
-	c.syncEgressPort("iso", 0)
-	if strings.Contains(f.last(t), "40123") {
-		t.Error("cleared egress port still allowed")
+	if strings.Contains(f.last(t), "172.30.0.2 . "+port) {
+		t.Errorf("closing the 9P servers should drop their ports:\n%s", f.last(t))
 	}
 
-	// An open shed's 9P servers and egress port never reach nft.
+	// An open shed's 9P servers never reach nft.
 	n := f.callCount()
 	srv2, err := c.startP9Server("open", "127.0.0.1", t.TempDir(), "/home/shed/y", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.syncEgressPort("open", 40124)
 	c.stopP9Servers("open")
 	_ = srv2
 	if f.callCount() != n {
@@ -249,10 +241,6 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 	f, _ := withFakeNetpol(c, netpolicy.Open)
 	writeNetInstance(t, cfg.InstanceDir, "run-iso", config.StatusRunning, "isolated", 0)
 	stopped := writeNetInstance(t, cfg.InstanceDir, "stop-iso", config.StatusStopped, "isolated", 1)
-	stopped.EgressPort = 40555
-	if err := stopped.Save(cfg.InstanceDir); err != nil {
-		t.Fatal(err)
-	}
 	writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 2)
 	writeNetInstance(t, cfg.InstanceDir, "legacy", config.StatusStopped, "", 3)
 
@@ -260,7 +248,7 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
 	script := f.last(t)
-	for _, want := range []string{"172.30.0.2", "172.30.0.3", "172.30.0.3 . 40555", `"fc-tap-1"`} {
+	for _, want := range []string{"172.30.0.2", "172.30.0.3", `"fc-tap-1"`} {
 		if !strings.Contains(script, want) {
 			t.Errorf("rebuild lacks %q", want)
 		}
@@ -276,6 +264,58 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 	legacy, _ := LoadMetadata(cfg.InstanceDir, "legacy")
 	if got := metadataToShed(legacy).NetworkProfile; got != "open" {
 		t.Errorf("legacy Shed.NetworkProfile = %q, want open", got)
+	}
+}
+
+// A record written by a release with the egress proxy still carries its
+// egress_profiles, egress_port and egress_token. The rebuild at startup reads
+// such an isolated shed like any other: its TAP and IP are fenced, and the
+// old proxy port is not put in host_allow.
+func TestNetpolServeStartRebuildsALegacyEgressRecord(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	writeNetInstance(t, cfg.InstanceDir, "old-iso", config.StatusStopped, "isolated", 0)
+
+	path := MetadataPath(cfg.InstanceDir, "old-iso")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	record["egress_profiles"] = []string{"github"}
+	record["egress_port"] = 40555
+	record["egress_token"] = "legacy-egress-token"
+	if data, err = json.Marshal(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if !c.netpol.IsGuarded("old-iso") {
+		t.Fatal("the legacy isolated shed is not guarded after the rebuild")
+	}
+	script := f.last(t)
+	for _, want := range []string{`"fc-tap-0"`, "172.30.0.2"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("rebuild lacks %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "40555") {
+		t.Errorf("the removed egress port reached host_allow:\n%s", script)
+	}
+	meta, err := LoadMetadata(cfg.InstanceDir, "old-iso")
+	if err != nil {
+		t.Fatalf("load the legacy record: %v", err)
+	}
+	if got := metadataToShed(meta).NetworkProfile; got != "isolated" {
+		t.Errorf("Shed.NetworkProfile = %q, want isolated", got)
 	}
 }
 

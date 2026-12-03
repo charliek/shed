@@ -20,8 +20,8 @@ import (
 // beside Backend (capabilities.go, guard.go, upgrade.go, assign.go).
 const (
 	// optionalGuarded: an interface whose methods act on a named shed. The
-	// guard returns a guarded implementation of it (IsAsync,
-	// AsEgressController), and every method is walked below.
+	// guard returns a guarded implementation of it (IsAsync, AsProvisioner,
+	// AsExtender), and every method is walked below.
 	optionalGuarded = "guarded"
 	// optionalQuestion: a read-only capability question, answered from the
 	// wrapped backend (unwrap); it acts on no shed.
@@ -39,10 +39,9 @@ const (
 // package other than Backend. A new one fails
 // TestGuardClassifiesEveryOptionalInterface until it is listed here.
 var optionalInterfaces = map[string]string{
-	"AsyncLifecycle":   optionalGuarded,
-	"AsyncDeleter":     optionalGuarded,
-	"EgressController": optionalGuarded,
-	"Provisioner":      optionalGuarded,
+	"AsyncLifecycle": optionalGuarded,
+	"AsyncDeleter":   optionalGuarded,
+	"Provisioner":    optionalGuarded,
 	// ProvisionRun is what a guarded BeginProvision returns: reached only
 	// through it, so its methods are walked through it.
 	"ProvisionRun":           optionalGuarded,
@@ -62,7 +61,6 @@ var optionalInterfaces = map[string]string{
 var optionalTypes = map[string]reflect.Type{
 	"AsyncLifecycle":         reflect.TypeOf((*AsyncLifecycle)(nil)).Elem(),
 	"AsyncDeleter":           reflect.TypeOf((*AsyncDeleter)(nil)).Elem(),
-	"EgressController":       reflect.TypeOf((*EgressController)(nil)).Elem(),
 	"Provisioner":            reflect.TypeOf((*Provisioner)(nil)).Elem(),
 	"ProvisionRun":           reflect.TypeOf((*ProvisionRun)(nil)).Elem(),
 	"Extender":               reflect.TypeOf((*Extender)(nil)).Elem(),
@@ -126,13 +124,6 @@ func optionalCases() map[string]optionalCall {
 		}
 		return al
 	}
-	egress := func(t *testing.T, g *Guard) EgressController {
-		ec, ok := AsEgressController(g)
-		if !ok {
-			t.Fatal("the guard hides the egress capability")
-		}
-		return ec
-	}
 	return map[string]optionalCall{
 		"AsyncLifecycle.WaitSettled": func(t *testing.T, g *Guard, ctx context.Context) error {
 			_, err := async(t, g).WaitSettled(ctx, "box")
@@ -144,14 +135,6 @@ func optionalCases() map[string]optionalCall {
 				t.Fatal("the guard's async lifecycle has no delete-and-wait")
 			}
 			return d.DeleteAndWait(ctx, ctx, "box")
-		},
-		"EgressController.SetShedEgress": func(t *testing.T, g *Guard, ctx context.Context) error {
-			_, err := egress(t, g).SetShedEgress(ctx, "box", []string{"base"})
-			return err
-		},
-		"EgressController.ClearShedEgress": func(t *testing.T, g *Guard, ctx context.Context) error {
-			_, err := egress(t, g).ClearShedEgress(ctx, "box")
-			return err
 		},
 		"ProvisionRun.Run": func(t *testing.T, g *Guard, ctx context.Context) error {
 			pv, _ := AsProvisioner(g)

@@ -1,14 +1,14 @@
 """Refusals of a `default_backend: remote` server (cloud sheds).
 
 A remote server's sheds are machines of the account service it is enrolled
-with (plan 041). It has no host directories, snapshots, egress profiles,
-server mounts or image store. It refuses each one with `FEATURE_UNSUPPORTED`
+with (plan 041). It has no host directories, snapshots, server mounts or
+image store. It refuses each one with `FEATURE_UNSUPPORTED`
 and never with a 409, which a client reads as "the shed exists":
 
   - a create that asks for one of those fields: 422, before the backend runs,
     so no machine is created and no shed record is left;
-  - a route that needs one of them (snapshot, reset, image and egress
-    writes): 501, before the handler runs. (`assign`, 501 on every cloud
+  - a route that needs one of them (snapshot, reset and image writes):
+    501, before the handler runs. (`assign`, 501 on every cloud
     shed, needs a shed to exist: `test_remote_compute.py` case 1.)
 
 And what plan 041 added, as the entry's local admin:
@@ -107,7 +107,6 @@ UNSUPPORTED_CREATE_FIELDS = [
     pytest.param({"local_dir": "/tmp", "add_dirs": ["/var/tmp"]}, "local_dir", id="add_dirs"),
     pytest.param({"mounts": ["anything"]}, "mounts", id="mounts"),
     pytest.param({"from_snapshot": "anything"}, "from_snapshot", id="from_snapshot"),
-    pytest.param({"egress": ["github"]}, "egress", id="egress"),
 ]
 
 
@@ -135,7 +134,6 @@ UNSUPPORTED_ROUTES = [
     pytest.param("POST", "/api/snapshots", {"shed": "x", "name": "y"}, id="snapshot-create"),
     pytest.param("POST", "/api/sheds/itest-no-such-shed/reset", None, id="reset"),
     pytest.param("POST", "/api/images/pull", {"ref": "x"}, id="image-pull"),
-    pytest.param("POST", "/api/egress/itest-no-such-shed", {"profiles": ["github"]}, id="egress-set"),
 ]
 
 

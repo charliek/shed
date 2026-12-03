@@ -1026,14 +1026,13 @@ Two remote-only modules:
   past `max_running` is refused with `SERVER_LIMIT_REACHED` and leaves no shed.
   Two VMs with the default limit of 2.
 - `test_remote_refusals.py`: a create asking for `local_dir`, `add_dirs`,
-  `mounts`, `from_snapshot` or `egress` is 422 `FEATURE_UNSUPPORTED`; the
-  snapshot, reset, image-pull and egress-set routes are 501
-  `FEATURE_UNSUPPORTED`. Talks to the API over pinned mTLS (the CLI refuses
-  these flags itself) and creates no VM.
+  `mounts` or `from_snapshot` is 422 `FEATURE_UNSUPPORTED`; the snapshot,
+  reset and image-pull routes are 501 `FEATURE_UNSUPPORTED`. Talks to the
+  API over pinned mTLS (the CLI refuses these flags itself) and creates no
+  VM.
 
-Snapshot, reset and egress-profile behaviour has no `shed_server` case to
-skip: those modules use the vz/fc dev fixtures and never reach a remote
-server.
+Snapshot and reset behaviour has no `shed_server` case to skip: those
+modules use the vz/fc dev fixtures and never reach a remote server.
 
 Since plan 041 a remote server's machines come from the account service,
 and its local admins (the developer's own entry, `dev`) create none: a

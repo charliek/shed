@@ -90,8 +90,8 @@ func requireSettledStatus(shed *config.Shed, want string) error {
 
 // remoteCreateRefusal refuses, before anything is sent, the create flags a
 // remote server cannot honour (it would answer 422 FEATURE_UNSUPPORTED).
-// --egress off and --mounts none ask for nothing and pass.
-func remoteCreateRefusal(localDir string, addDirs []string, fromSnapshot string, egress []string, mounts *[]string) error {
+// --mounts none asks for nothing and passes.
+func remoteCreateRefusal(localDir string, addDirs []string, fromSnapshot string, mounts *[]string) error {
 	flag := ""
 	switch {
 	case localDir != "":
@@ -100,18 +100,10 @@ func remoteCreateRefusal(localDir string, addDirs []string, fromSnapshot string,
 		flag = "--add-dir"
 	case fromSnapshot != "":
 		flag = "--from-snapshot"
-	case asksForEgress(egress):
-		flag = "--egress"
 	case mounts != nil && len(*mounts) > 0:
 		flag = "--mounts"
 	default:
 		return nil
 	}
-	return fmt.Errorf("%s is not supported on a remote server (cloud sheds have no host directories, snapshots, egress profiles or server mounts)", flag)
-}
-
-// asksForEgress reports whether an egress selection asks for any profile:
-// nothing and exactly ["off"] ask for none.
-func asksForEgress(egress []string) bool {
-	return len(egress) > 1 || (len(egress) == 1 && egress[0] != "off")
+	return fmt.Errorf("%s is not supported on a remote server (cloud sheds have no host directories, snapshots or server mounts)", flag)
 }

@@ -186,20 +186,6 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	return m.applyLocked(ctx)
 }
 
-// SetEgressPort sets a guarded shed's egress-proxy port (0: none) and applies
-// when it changed. A shed that is not guarded is ignored.
-func (m *Manager) SetEgressPort(ctx context.Context, name string, port uint16) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s, ok := m.sheds[name]
-	if !ok || s.EgressPort == port {
-		return nil
-	}
-	s.EgressPort = port
-	m.sheds[name] = s
-	return m.applyLocked(ctx)
-}
-
 // SetP9Ports sets a guarded shed's 9P server ports and applies when they
 // changed. A shed that is not guarded is ignored.
 func (m *Manager) SetP9Ports(ctx context.Context, name string, ports []uint16) error {

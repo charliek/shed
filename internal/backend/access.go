@@ -23,8 +23,8 @@ const (
 	PrincipalUser PrincipalKind = "user"
 	// PrincipalClient is a service client (auth.clients).
 	PrincipalClient PrincipalKind = "client"
-	// PrincipalSystem is the server acting for itself (the reaper, the
-	// egress re-push, start-up passes). It passes every check.
+	// PrincipalSystem is the server acting for itself (the reaper,
+	// start-up passes). It passes every check.
 	PrincipalSystem PrincipalKind = "system"
 )
 
@@ -154,7 +154,7 @@ const (
 	// and delete. For a snapshot: delete.
 	ActionManage
 	// ActionEnter reaches inside a shed: start, reset, exec, a shell, sftp,
-	// a forwarded port, its sessions, its egress, a snapshot of it. For a
+	// a forwarded port, its sessions, a snapshot of it. For a
 	// snapshot: create a shed from it.
 	ActionEnter
 	// ActionAdmin is for what belongs to the whole server: the image store,

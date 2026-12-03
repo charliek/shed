@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,12 +15,11 @@ import (
 
 	"github.com/charliek/shed/internal/authtoken"
 	"github.com/charliek/shed/internal/config"
-	"github.com/charliek/shed/internal/egress"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/users/userstest"
 )
 
-// The credential bus and the egress stream by user, driven with named users
+// The credential bus by user, driven with named users
 // through the userstest double (alice and bob are users, root is an admin;
 // see userLookup).
 
@@ -55,9 +53,8 @@ func busUsersServer(t *testing.T) *Server {
 	t.Helper()
 	reg := plugin.NewRegistry()
 	s := NewServer(nil, &config.ServerConfig{
-		Name:   "test-server",
-		Auth:   &config.AuthConfig{Mode: config.AuthModeMTLS},
-		Egress: &config.EgressConfig{Enabled: true},
+		Name: "test-server",
+		Auth: &config.AuthConfig{Mode: config.AuthModeMTLS},
 	}, "", reg, plugin.NewBridge(reg, true))
 	s.SetUserLookup(userLookup())
 	pinBus(s)
@@ -380,64 +377,6 @@ func TestBusImplicitUserPinned(t *testing.T) {
 	if r := do(router, credsAs(fp1), http.MethodGet, "/api/plugins/sheds", ""); !strings.Contains(string(r.body), `"name":"box"`) || strings.Contains(string(r.body), `"user"`) {
 		t.Fatalf("implicit sheds listing = %s, want box with no user field", r.body)
 	}
-}
-
-// TestEgressStreamFollowsTheShedIncarnation: the live egress stream shows a
-// user the records of their own sheds only, by the incarnation each record
-// came from. While both streams stay open, alice's shed "box" is deleted and
-// bob creates a shed under the name: the new shed's records reach bob and
-// not alice, and a late record of alice's old shed reaches neither user. An
-// admin sees every record.
-func TestEgressStreamFollowsTheShedIncarnation(t *testing.T) {
-	s := busUsersServer(t)
-	audit, err := egress.OpenAuditLog(filepath.Join(t.TempDir(), "egress.jsonl"), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = audit.Close() })
-	s.SetEgressAudit(audit)
-	s.bridge.RegisterShed("box", &plugin.ShedConn{User: "alice", CreatedAt: busT1, Send: (&sendCounter{}).send})
-	s.bridge.RegisterShed("alices", &plugin.ShedConn{User: "alice", CreatedAt: busT1, Send: (&sendCounter{}).send})
-	s.bridge.RegisterShed("bobs", &plugin.ShedConn{User: "bob", CreatedAt: busT1, Send: (&sendCounter{}).send})
-	ts := sseServer(t, s, map[string]*x509.Certificate{
-		"alice": credsAs(aliceFP),
-		"bob":   testClientCert(bobFP, authtoken.ScopeControl, time.Hour),
-		"root":  credsAs(rootFP),
-	})
-	alice := openStream(t, ts, "alice", "/api/egress/stream")
-	bob := openStream(t, ts, "bob", "/api/egress/stream")
-	root := openStream(t, ts, "root", "/api/egress/stream")
-
-	rec := func(shed string, at time.Time, host string) {
-		audit.Record(egress.AuditRecord{Time: time.Now(), Shed: shed, ShedCreatedAt: at, Host: host, Verdict: "allow"})
-	}
-	// expect reads who's next records and checks they are exactly hosts.
-	expect := func(who string, lines <-chan string, hosts ...string) {
-		t.Helper()
-		for _, h := range hosts {
-			if got := nextData(t, who, lines); !strings.Contains(got, `"host":"`+h+`"`) {
-				t.Fatalf("%s's next record = %s, want host %s", who, got, h)
-			}
-		}
-	}
-
-	rec("box", busT1, "alice-1.example")
-	rec("bobs", busT1, "bob-1.example")
-	rec("box", time.Time{}, "no-incarnation.example") // admins only
-	expect("alice", alice, "alice-1.example")
-	expect("bob", bob, "bob-1.example")
-
-	// Name reuse while the streams stay open.
-	s.bridge.UnregisterShed("box")
-	s.bridge.RegisterShed("box", &plugin.ShedConn{User: "bob", CreatedAt: busT2, Send: (&sendCounter{}).send})
-	rec("box", busT2, "bob-2.example")
-	rec("box", busT1, "late-old-box.example") // the old incarnation: admins only
-	rec("alices", busT1, "alice-2.example")   // marker: alice's next record
-	rec("bobs", busT1, "bob-3.example")       // marker: bob's next record after his own
-	expect("alice", alice, "alice-2.example")
-	expect("bob", bob, "bob-2.example", "bob-3.example")
-	expect("root", root, "alice-1.example", "bob-1.example", "no-incarnation.example",
-		"bob-2.example", "late-old-box.example", "alice-2.example", "bob-3.example")
 }
 
 // TestBusRespondAfterTheShedIsAssignedAway: a response validated for alice

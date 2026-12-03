@@ -116,8 +116,8 @@ func callerFrom(ctx context.Context) Caller {
 }
 
 // systemContext returns ctx carrying the server's own principal, for work the
-// server does for itself (the reaper, the egress re-push, a profile's
-// reference check), which must see every shed whoever asked.
+// server does for itself (the reaper), which must see every shed whoever
+// asked.
 func systemContext(ctx context.Context) context.Context {
 	return backend.WithPrincipal(ctx, backend.SystemPrincipal())
 }

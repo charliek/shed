@@ -113,7 +113,7 @@ func TestManagerEveryChangeAppliesTheWholeSet(t *testing.T) {
 		t.Error("state")
 	}
 
-	// Ports: 9P and egress land in host_allow; unchanged ports apply nothing.
+	// Ports: 9P lands in host_allow; unchanged ports apply nothing.
 	if err := m.SetP9Ports(ctx, "a", []uint16{41003, 41001}); err != nil {
 		t.Fatal(err)
 	}
@@ -127,25 +127,16 @@ func TestManagerEveryChangeAppliesTheWholeSet(t *testing.T) {
 	if len(f.applies()) != n {
 		t.Error("an unchanged port set re-applied")
 	}
-	if err := m.SetEgressPort(ctx, "a", 40001); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(f.lastApply(t), "172.30.0.2 . 40001") {
-		t.Error("egress port not in host_allow")
-	}
 	if err := m.SetP9Ports(ctx, "a", nil); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(f.lastApply(t), "41001") || !strings.Contains(f.lastApply(t), "40001") {
-		t.Error("closing the 9P servers should drop only their ports")
+	if strings.Contains(f.lastApply(t), "41001") || strings.Contains(f.lastApply(t), "41003") {
+		t.Error("closing the 9P servers should drop their ports")
 	}
 
 	// An open shed's ports change nothing at all.
 	n = f.count()
 	if err := m.SetP9Ports(ctx, "open-one", []uint16{1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.SetEgressPort(ctx, "open-one", 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Remove(ctx, "open-one"); err != nil {
@@ -326,7 +317,7 @@ func TestManagerPendingAfterFailedApply(t *testing.T) {
 	f := &fakeRunner{}
 	m := NewManager(testConfig(), f, Open)
 	a, b := guarded("a", "shed-tap-0", "172.30.0.2"), guarded("b", "shed-tap-1", "172.30.0.3")
-	a.EgressPort = 40001
+	a.P9Ports = []uint16{40001}
 	if err := m.Upsert(ctx, a); err != nil {
 		t.Fatal(err)
 	}
@@ -339,8 +330,8 @@ func TestManagerPendingAfterFailedApply(t *testing.T) {
 
 	// Removing an allowance fails: the old (more permissive) tables stay.
 	f.applyErr = errors.New("exit status 1")
-	if err := m.SetEgressPort(ctx, "a", 0); err == nil {
-		t.Fatal("SetEgressPort with failing nft succeeded")
+	if err := m.SetP9Ports(ctx, "a", nil); err == nil {
+		t.Fatal("SetP9Ports with failing nft succeeded")
 	}
 	if ok, err := m.Present(ctx); err != nil || !ok {
 		t.Fatalf("fixture: old tables gone (%v, %v)", ok, err)
