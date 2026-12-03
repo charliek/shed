@@ -38,6 +38,7 @@ component ships.
 | Provisioning | Credentials view (who answers per server, five providers, `delivery.toml`, Check, recent deliveries); delivery state and **Deliver again** on each shed | ✅ |
 | Activity | Every configured server's activity feed, merged newest first | ✅ |
 | System | Per-host disk usage (`/api/system/df`) | ✅ |
+| Network | A read-only [Network section](network.md) in each shed's details: its mode, a gated shed's rule sets, and recent refusals | ✅ |
 | Packaging | Launch-at-login, preferences, DMG + Sparkle EdDSA auto-update (mac); nfpm `.deb` (Linux) | ✅ |
 
 ## Design principles

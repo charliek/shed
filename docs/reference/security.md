@@ -45,8 +45,9 @@ answers it for each user, [service clients](#service-clients) (orchestrators
 limited to their own sheds), [mount selection](#mount-selection) (which host
 directories a shed gets) and [network profiles](#network-profiles) (on
 Firecracker, an `isolated` shed reaches the internet and, beyond it, only its
-own ports on the gateway and any `network.allow_cidrs`, and a `none` shed
-reaches nothing on the network).
+own ports on the gateway and any `network.allow_cidrs`, a `gated` shed reaches
+only the hosts in its rule sets, through the gate, and a `none` shed reaches
+nothing on the network).
 
 ## Users and keys
 
@@ -1233,8 +1234,7 @@ server is started for it, and on VZ no VirtioFS device is attached.
 ## Network profiles
 
 Each shed has a network profile (a [network mode](network.md)), chosen at
-create and fixed for its life: `open`, `isolated`, `gated` (reserved; refused
-until a backend enforces it) or `none`.
+create and fixed for its life: `open`, `isolated`, `gated` or `none`.
 
 - **`open`** (the default): today's network. The guest reaches whatever the
   host's NAT reaches, including the host, the LAN and other sheds.
@@ -1248,6 +1248,7 @@ until a backend enforces it) or `none`.
   on the internet, so name resolution works. The host still reaches the
   guest: `shed exec`, the HTTPS exec, tunnels and the agent's health checks
   run over vsock, not the network.
+- **`gated`** (Firecracker only): only the hosts in the shed's [rule sets](network.md#rule-sets). The shed's traffic is redirected to the gate, which decides by host name; see [What a gated shed can and cannot claim](#what-a-gated-shed-can-and-cannot-claim).
 - **`none`** (Firecracker only): no outbound network. The same drops as
   `isolated` for forwarding, host input (except the shed's own 9P ports) and
   IPv6, with no route to the internet either. Sessions (console, exec, SSH)
@@ -1257,7 +1258,7 @@ until a backend enforces it) or `none`.
 Choose it per shed with `shed create --network isolated`, for every create
 without a `--network` with `network.default_profile`, or for a service client
 with its `policy.network` (isolated unless set). VZ answers
-`422 NETWORK_PROFILE_UNSUPPORTED` for anything but `open`, and so does a remote server for `none`.
+`422 NETWORK_PROFILE_UNSUPPORTED` for anything but `open`, and so does a remote server for `gated` and `none`.
 
 ### How it is enforced
 
@@ -1299,7 +1300,7 @@ installs nothing and does not need `nft`.
   included), before the API listens and before running sheds are resumed. If
   that fails, every isolated shed's TAP is set down (no network) until it
   succeeds.
-- **Checked every 30 s, every second with a `none` shed.** A missing table is put back and logged loudly. If the
+- **Checked every 30 s, every second with a `gated` or `none` shed.** A missing table is put back and logged loudly. If the
   reapply fails, the isolated sheds' TAPs go down until it succeeds, then come
   back up. So **if something else flushes the ruleset** (`nft flush ruleset`, a
   firewall reload), isolated sheds can be open **for up to 30 s** before the
@@ -1309,8 +1310,42 @@ installs nothing and does not need `nft`.
 - **While `serve` is stopped** the tables stay in the kernel; `shed-server
   network teardown` removes them, and isolated sheds are then open until
   `serve` starts again.
-- **Not in this release:** MSS clamping, and the `gated` mode (reserved;
-  no backend enforces it).
+- **Not in this release:** MSS clamping.
+
+### What a gated shed can and cannot claim
+
+This is the whole claim, for a `gated` Firecracker shed, and where it stops.
+
+**It can claim:**
+
+- Nothing leaves the shed except through the gate. The server's nftables rules redirect its TCP and DNS to the gate and drop everything else, including forwarding and all but the gate's ports at the host's input.
+- On ports 80 and 443 the gate allows by **host name**: the TLS server name, or the HTTP `Host` of every request.
+- Names are resolved by the gate, outside the guest. The address the guest asked for is never the address the gate connects to.
+- Private, host, link-local and cloud-metadata addresses are unreachable, whatever name points at them.
+- It holds for every process, container and boot-time service in the guest, because the fence works on packets and nothing is configured inside the guest.
+- Refusals are fast resets (see [Network](network.md#what-is-refused-and-how-it-fails)), recorded in the gate's [audit log](network.md#the-audit-log-and-shed-network-log) without request content.
+
+**It cannot claim:**
+
+- To tell two sites apart behind one allowed name. A site that shares a name and a CDN with an allowed one is reachable under the allowed name ("fronting"): the gate sees a server name, not a site.
+- To limit by path or method. The gate does not terminate TLS, so a rule is a host and ports, and `paths` and `methods` are refused at config load.
+- To keep a credential out of the guest. The gate holds none; anything a shed can read it can send to an allowed host.
+- A host name on any other port. A rule for another port admits an **address and a port**, not a name, so another site served from that address on that port is reachable ([other ports](network.md#other-ports)).
+- To stop a shed sending data to a host its rules allow. An allowed host is an allowed destination, for exfiltration as much as for a package download.
+
+**Residual windows and what is not verified:**
+
+| Residual | What it means |
+|---|---|
+| **Table loss window** | If something deletes or flushes one of the server's two nftables tables while the server runs, a gated shed on a normally set-up host can reach the internet, other bridges and the host's services for a few seconds (the watch runs every second and each check is limited to two seconds). Connections opened in the window are cut when the rules return, and when the repair fails the shed's TAP is set down. While `shed-server` is **not running** the window is unbounded |
+| **`br_netfilter` hosts** | A host with the `br_netfilter` module loaded (bridged frames also pass the IP hooks) is not verified. The server logs a warning when it starts a gated shed there |
+| **A host input policy of drop** | `shed-server setup` adds an input accept for the gate's ports; that accept is proved in network namespaces only, not on a real host with a drop policy |
+| **HTTP/3** | A QUIC client's UDP 443 is refused like any other UDP, so it falls back to TCP; HTTP/3 itself is not carried or checked |
+| **Encrypted ClientHello** | The gate reads the outer server name. An ECH client names the outer (public) name only, so the inner name is not checked; the gate withholds the `HTTPS` DNS records that carry ECH configs, so ordinary clients do not get them |
+
+**The gate runs with no privilege.** `shed-gate` runs as a system user (`shed-gate` by default), never root and with no supplementary groups. Its inheritable, permitted, effective and ambient capability sets are empty and `no_new_privs` is set on every thread, so the bounding set it inherits from the host cannot be used: neither it nor anything it runs can gain a capability. It binds only ports above 1023 on the bridge's gateway address. The gate is the one program that carries a gated shed's traffic, so it holds no more authority than an unprivileged user on the host.
+
+**The connection-mark reservation.** The fence tags each redirected connection with the listener it was sent to, in conntrack mark bits `0x0f000000`, and the host accepts a connection to the gate only when the mark matches. Another host tool that writes, clears or restores those bits can make gated sheds' connections to the gate fail (closed, never let through). See [Network](network.md#the-connection-mark-bits-shed-reserves).
 
 ## Removed in v0.10.0
 
@@ -1365,5 +1400,5 @@ Also not built yet (see the [Roadmap](../ROADMAP.md)):
   client is revoked as a whole.
 - **Running Firecracker under its `jailer`** (chroot, namespaces, privilege
   drop).
-- **A `gated` network mode** that reaches only named hosts, enforced on the
-  host ([#205](https://github.com/charliek/shed/issues/205)).
+- **TLS termination** at the gate: path and method rules, and credentials
+  held outside the guest.

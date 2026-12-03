@@ -283,6 +283,20 @@ make test-integration-dev-fc \
 The audit log the service-client module reads is the dev server's
 `/var/lib/shed-dev/firecracker/audit.jsonl` (read with `sudo -n cat`).
 
+#### The gate: dev-server ports and the bypass suite (FC)
+
+**The dev servers' gate ports.** A gated shed's traffic is carried by a `shed-gate` that listens on the bridge's gateway address, which every server on a Firecracker host shares. The committed `configs/server.dev-parallel.linux-fc.yaml` does **not** set `network.gate.ports`, so the dev server would use the defaults (15080, 15443, 15000, 15353), the same as the deb server on that host. The deb server runs a gate only while a gated shed exists, but if both ever ran one the second could not bind. Before creating a gated shed on a dev server, give it four ports of its own in the config you start it from:
+
+```yaml
+network:
+  gate:
+    ports: {http: 25080, tls: 25443, tcp: 25000, dns: 25353}
+```
+
+The dev server also needs the gate's binary and user: `make dev-server-up-fc` uploads `shed-gate` beside the dev binary (`/tmp/shed-gate`), and the `shed-gate` user comes from `sudo shed-server setup` on the host, which the deb server's setup has usually run already. On a host whose input policy is drop the dev server needs its own input accept for its ports: run `sudo /tmp/shed-server-dev setup --config /tmp/shed-server-dev.yaml` there (it is idempotent, and the accepts of the two servers are told apart by their `name:`). `make dev-server-down-fc` runs `shed-server network teardown`, which now also stops the dev server's own gate and removes only its input accept (named by the dev server's `name:`), never the deb server's. `make test-netns-remote` proves the gated rules in a network namespace; see below.
+
+**The bypass suite.** `tests/integration/test_network_gated.py` checks that a gated shed reaches only what its rules name, whatever program asks, and that a `none` shed reaches nothing: probes run inside real shed guests (names, DNS, protocols, addresses, containers, a boot-time unit), with listeners on every host address as tripwires, plus the gate killed, the server restarted under a download, each nftables table deleted, and the negative controls that must make the suite fail. It runs against a Firecracker server **of its own** (its own bridge, table, gate ports and gate user), never the installed or dev server, and skips unless `SHED_GATED_*` and the `SHED_NETPOL_*` settings name one. It is not part of `make test-integration-dev-fc`. The variables, the rule sets the server's config needs (`uv run python -m fixtures.gated rule-sets`), the probe groups and the negative controls are in [`tests/integration/README.md`](https://github.com/charliek/shed/blob/main/tests/integration/README.md#the-bypass-suite-test_network_gatedpy).
+
 #### Proving the network rules in a namespace: `make test-netns-remote`
 
 The `isolated` profile's rule set is tested for real, as root, by
