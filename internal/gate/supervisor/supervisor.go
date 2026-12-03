@@ -1,0 +1,1403 @@
+//go:build linux
+
+// Package supervisor runs a shed-server's gate (plan 043 §3.5): it starts
+// shed-gate as the gate's unprivileged user when the first gated shed starts
+// and stops it after the last, keeps a record of it, adopts it again after a
+// server restart only when the record, the process, the socket's peer and
+// the instance token all agree (R16), replaces a gate of another build,
+// restarts one that dies (with a bounded backoff), and pushes the whole state
+// (control.BuildSetState) after every change, one state at a time, waiting
+// for the gate's acknowledgement.
+//
+// It fails closed. Whenever the gate does not hold the state the server
+// wants (it is down, a push went unanswered, or the state is too large to
+// send), the supervisor calls OnClosed, and the server sets the gated
+// sheds' TAPs down; once a state is acknowledged it calls OnOpen. Remove
+// returns only once the gate has acknowledged a state without the shed or
+// is verifiably stopped, so the shed's address is never released while the
+// gate may still hold its policy (R15).
+//
+// A gate of this server that it did not adopt and cannot verifiably stop (or
+// a process table it cannot read to find one) is unresolved: it may hold any
+// shed's policy, so until it is resolved no address is released (Remove
+// refuses), no gate is started and the gated sheds stay closed; it is
+// retried in the background. Every process is signalled only through a
+// handle taken when it was identified (a pidfd, or the child's os.Process),
+// never by a pid read again later.
+package supervisor
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gate/channel"
+	"github.com/charliek/shed/internal/gate/control"
+)
+
+// InstanceEnv is the environment variable that carries the instance token
+// to the gate (cmd/shed-gate reads it).
+const InstanceEnv = "SHED_GATE_INSTANCE"
+
+// Gate states for a shed (ShedState).
+const (
+	StateLoaded  = gate.ShedLoaded
+	StateRefused = gate.ShedRefused
+	// StateDown: the gate does not hold the server's current state (it is
+	// not running, or a state was not acknowledged); the shed is closed.
+	StateDown = "down"
+)
+
+// Defaults of the timing settings.
+const (
+	DefaultAckTimeout   = 10 * time.Second
+	DefaultStartTimeout = 10 * time.Second
+	DefaultStopGrace    = 2 * time.Second
+	DefaultBackoffMin   = 500 * time.Millisecond
+	DefaultBackoffMax   = 30 * time.Second
+	// stableAfter is how long a gate must have run for the backoff to start
+	// again from its minimum after it fails.
+	stableAfter = time.Minute
+	// maxLogBytes is the size past which the gate's own log is rotated
+	// (once, to <log>.1) when a gate starts.
+	maxLogBytes = 4 << 20
+)
+
+// Config configures a supervisor.
+type Config struct {
+	// ServerName is the server's name: on the gate's command line, so a gate
+	// can be told to be this server's (R16).
+	ServerName string
+	// ServerConfig resolves the sheds' policies (control.BuildSetState).
+	ServerConfig *config.ServerConfig
+	// Build is the server's build (default channel.Build()); a gate of
+	// another build is replaced.
+	Build string
+	// Binary is the shed-gate program (an absolute path).
+	Binary string
+	// User is the system user the gate runs as (network.gate.user).
+	User string
+	// ListenIP and Ports are where the gate listens: the bridge's gateway
+	// and network.gate.ports.
+	ListenIP netip.Addr
+	Ports    gate.Ports
+	// SocketPath is the control socket, in a directory of this server's
+	// runtime directory that the supervisor makes and gives to the gate's
+	// user.
+	SocketPath string
+	// RecordPath is the record, in the server's state directory.
+	RecordPath string
+	// AuditPath is the gate's audit log, in a directory the supervisor
+	// makes and gives to the gate's user.
+	AuditPath string
+	// LogPath takes the gate's own output (opened by the server).
+	LogPath string
+	// ExtraArgs are added to the gate's command line (tests: --upstream).
+	ExtraArgs []string
+
+	// OnClosed is called when the gate stops holding the server's state
+	// while gated sheds run: the server sets the gated sheds' TAPs down.
+	// OnOpen is called after each acknowledged state: the server may set
+	// them up. Both are called with the supervisor's lock held and must not
+	// call back into it (Open is safe).
+	OnClosed func(reason string)
+	OnOpen   func()
+	// Logf logs (default: nothing).
+	Logf func(format string, args ...any)
+
+	AckTimeout   time.Duration
+	StartTimeout time.Duration
+	StopGrace    time.Duration
+	BackoffMin   time.Duration
+	BackoffMax   time.Duration
+
+	// Test seams.
+	// ProcRoot is the process table ("" is /proc).
+	ProcRoot string
+	// LookupUser resolves User (default os/user).
+	LookupUser func(name string) (uid, gid uint32, err error)
+	// BuildState builds a set_state (default control.BuildSetState with
+	// ServerConfig).
+	BuildState func(id, generation uint64, sheds []control.StateShed) (*control.BuiltState, error)
+	// Dial connects to the control socket (default channel.Dial).
+	Dial func(ctx context.Context, path string) (*channel.Conn, error)
+	// pin takes a handle on a process found in the process table (default:
+	// a pidfd).
+	pin pinFunc
+	// child makes the handle of a gate this server started (default: its
+	// os.Process, childProcess).
+	child func(p *os.Process, exited <-chan struct{}) process
+	// procAfterRead runs after each read of a process's file (tests).
+	procAfterRead func(pid int, file string)
+	// spawn starts the gate (default: exec, spawnGate).
+	spawn func(ctx context.Context, s *Supervisor, uid, gid uint32, token string) (*spawned, error)
+}
+
+// Supervisor runs one server's gate. Its methods are safe for concurrent
+// use; they make their changes one at a time.
+type Supervisor struct {
+	cfg   Config
+	procs procTable
+	logf  func(string, ...any)
+
+	mu sync.Mutex
+	// desired are the running gated sheds, by source address.
+	desired map[netip.Addr]*config.Shed
+	// dirty: desired has changed since the gate last acknowledged it.
+	dirty bool
+	// g is the gate this server may have running (nil: none, verifiably).
+	g *running
+	// gen is the last generation sent (or that the gate reported).
+	gen uint64
+	// holds are the addresses whose policy the gate may hold; holdsAll:
+	// what the gate holds is not known (an adopted gate before its first
+	// state, or a state that went unanswered).
+	holds    map[netip.Addr]bool
+	holdsAll bool
+	// results are the gate's answers per shed of the last acknowledged
+	// state.
+	results map[netip.Addr]gate.ShedResult
+	// logged keeps the warnings already logged (missing rule sets, refused
+	// policies), so a push repeats none.
+	logged map[string]bool
+	// unresolved are gates of this server that it did not adopt and could
+	// not verifiably stop, each held by its handle; unverified says why the
+	// process table could not be searched for one. Either: a gate may hold
+	// any shed's policy (see the package comment).
+	unresolved []pinnedGate
+	unverified string
+	// Restart bookkeeping.
+	attempts int
+	upSince  time.Time
+	closed   bool
+
+	open atomic.Bool
+	wake chan struct{}
+	quit chan struct{}
+	wg   sync.WaitGroup
+}
+
+// running is a gate process of this server.
+type running struct {
+	id procIdent
+	// proc is the handle taken when the gate was started or identified.
+	proc     process
+	instance string
+	build    string
+	conn     *channel.Conn
+	// exited is closed when the process, started by this server, has been
+	// reaped; nil for an adopted gate.
+	exited  <-chan struct{}
+	adopted bool
+	failed  bool
+}
+
+// spawned is a gate the supervisor started, before it connected to it: its
+// pid and start time (read before it could be reaped), and its handle.
+type spawned struct {
+	pid    int
+	start  uint64
+	proc   process
+	exited <-chan struct{}
+}
+
+// New returns a supervisor; nothing runs until a gated shed is added (or a
+// gate is adopted).
+func New(cfg Config) (*Supervisor, error) {
+	switch {
+	case cfg.ServerName == "":
+		return nil, errors.New("gate supervisor: no server name")
+	case !cfg.ListenIP.Is4():
+		return nil, errors.New("gate supervisor: the listen address is not IPv4")
+	case cfg.SocketPath == "" || cfg.RecordPath == "" || cfg.AuditPath == "" || cfg.LogPath == "":
+		return nil, errors.New("gate supervisor: a path is missing")
+	case cfg.User == "":
+		return nil, errors.New("gate supervisor: no gate user")
+	}
+	if cfg.Build == "" {
+		cfg.Build = channel.Build()
+	}
+	if cfg.ProcRoot == "" {
+		cfg.ProcRoot = "/proc"
+	}
+	if cfg.LookupUser == nil {
+		cfg.LookupUser = lookupUser
+	}
+	if cfg.BuildState == nil {
+		sc := cfg.ServerConfig
+		cfg.BuildState = func(id, generation uint64, sheds []control.StateShed) (*control.BuiltState, error) {
+			return control.BuildSetState(sc, id, generation, sheds)
+		}
+	}
+	if cfg.Dial == nil {
+		cfg.Dial = channel.Dial
+	}
+	if cfg.OnClosed == nil {
+		cfg.OnClosed = func(string) {}
+	}
+	if cfg.OnOpen == nil {
+		cfg.OnOpen = func() {}
+	}
+	for _, d := range []struct {
+		v   *time.Duration
+		def time.Duration
+	}{
+		{&cfg.AckTimeout, DefaultAckTimeout}, {&cfg.StartTimeout, DefaultStartTimeout},
+		{&cfg.StopGrace, DefaultStopGrace}, {&cfg.BackoffMin, DefaultBackoffMin}, {&cfg.BackoffMax, DefaultBackoffMax},
+	} {
+		if *d.v <= 0 {
+			*d.v = d.def
+		}
+	}
+	procs := procTable{root: cfg.ProcRoot, afterRead: cfg.procAfterRead}
+	if cfg.pin == nil {
+		cfg.pin = pidfdPin
+	}
+	if cfg.child == nil {
+		cfg.child = func(p *os.Process, exited <-chan struct{}) process { return childProcess{p: p, exited: exited} }
+	}
+	if cfg.spawn == nil {
+		cfg.spawn = spawnGate
+	}
+	logf := cfg.Logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	s := &Supervisor{
+		cfg:     cfg,
+		procs:   procs,
+		logf:    logf,
+		desired: map[netip.Addr]*config.Shed{},
+		holds:   map[netip.Addr]bool{},
+		logged:  map[string]bool{},
+		wake:    make(chan struct{}, 1),
+		quit:    make(chan struct{}),
+	}
+	s.wg.Add(1)
+	go s.restarter()
+	return s, nil
+}
+
+// unavailable wraps err as the network-enforcement-unavailable error the
+// API answers 503.
+func unavailable(format string, args ...any) error {
+	return fmt.Errorf("%w: the gate: %s", config.ErrNetworkEnforcementUnavailableSentinel, fmt.Sprintf(format, args...))
+}
+
+// unavailableErr wraps err (kept for errors.As) the same way.
+func unavailableErr(err error) error {
+	if errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		return err
+	}
+	return fmt.Errorf("%w: the gate: %w", config.ErrNetworkEnforcementUnavailableSentinel, err)
+}
+
+// Open reports whether the gate holds the server's current state (the last
+// state was acknowledged and the gate still runs). It takes no lock.
+func (s *Supervisor) Open() bool { return s.open.Load() }
+
+// ShedState is the gate's state for the shed at addr: StateLoaded or
+// StateRefused with the reason, StateDown when the gate does not hold the
+// server's state, or "" when the shed is not one the supervisor runs.
+func (s *Supervisor) ShedState(addr netip.Addr) (state, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.desired[addr]; !ok {
+		return "", ""
+	}
+	if s.unresolvedLocked() {
+		return StateDown, "an earlier gate of this server may still run"
+	}
+	if !s.open.Load() || s.dirty {
+		return StateDown, "the gate does not hold this server's current state"
+	}
+	r, ok := s.results[addr]
+	if !ok {
+		return StateDown, "the gate has no state for this shed"
+	}
+	return r.State, r.Reason
+}
+
+// Running reports whether a gate of this server may be running.
+func (s *Supervisor) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.g != nil
+}
+
+// PID is the running gate's pid (0 when none).
+func (s *Supervisor) PID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.g == nil {
+		return 0
+	}
+	return s.g.id.pid
+}
+
+// Close stops the supervisor's own goroutines and closes its connection.
+// It leaves the gate running (plan 043 Q2): the next server adopts it.
+func (s *Supervisor) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	close(s.quit)
+	if s.g != nil && s.g.conn != nil {
+		s.g.conn.Close()
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.g != nil {
+		s.g.proc.Release()
+	}
+	for _, u := range s.unresolved {
+		u.proc.Release()
+	}
+	s.unresolved = nil
+}
+
+// unresolvedLocked reports whether a gate of this server may run that it
+// neither runs nor has verifiably stopped.
+func (s *Supervisor) unresolvedLocked() bool { return len(s.unresolved) > 0 || s.unverified != "" }
+
+// Adopt is called once at server start, before Replace. It finds the gate
+// the record names and adopts it only when all of these agree (R16): the
+// process at the recorded pid has the recorded start time, is a shed-gate
+// with this server's name on its command line running as the recorded
+// user (the configured gate user), the socket's peer is that pid and user,
+// and hello answers the recorded instance token and this server's build and
+// protocol. A gate that is this server's by its record but fails any other
+// check, or has other settings, is stopped; one whose record does not match
+// is never signalled. Every other gate of this server (a shed-gate with its
+// name, as the gate user) is stopped too. A gate of this server that cannot
+// be verifiably stopped (or a process that cannot be read) stays unresolved,
+// with the record kept, and Adopt returns an error; it is retried in the
+// background.
+func (s *Supervisor) Adopt(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.g != nil {
+		return nil
+	}
+	uid, _, uerr := s.cfg.LookupUser(s.cfg.User)
+	rec, err := readRecord(s.cfg.RecordPath)
+	// A record, readable or not, or the mark of an unresolved gate: a gate
+	// of this server may run, so it is searched for. Neither is removed
+	// before that search is verified.
+	hadRecord := rec != nil || err != nil || markerExists(s.cfg.RecordPath)
+	if err != nil {
+		// An unreadable record names no process; the sweep below finds any
+		// gate of this server. It is kept until that sweep is verified.
+		s.logf("Warning: gate: %v; not adopting any gate", err)
+	}
+	if rec != nil {
+		if g := s.adoptRecord(ctx, rec, uid, uerr); g != nil {
+			s.g = g
+			s.holdsAll = true
+			s.watch(g)
+			s.logf("Gate: adopted the running gate (pid %d, build %s)", g.id.pid, g.build)
+		}
+	}
+	switch {
+	case hadRecord && uerr == nil:
+		// With no record, a gate of this server that runs anyway (its
+		// record lost) is searched for before a gate is started
+		// (ensureLocked) and before a gated shed's address is released
+		// (Remove): an open-only server reads nothing more at start.
+		_ = s.sweepLocked(uid)
+	case hadRecord && rec == nil:
+		// No readable record to name the gate's user, and no user to
+		// search by.
+		s.setUnverified(fmt.Sprintf("the gate record cannot be read and the gate user %q cannot be resolved (%v)", s.cfg.User, uerr))
+	}
+	if !s.unresolvedLocked() {
+		s.clearMarkLocked()
+		if s.g == nil {
+			_ = removeRecord(s.cfg.RecordPath)
+		}
+	}
+	if s.unresolvedLocked() {
+		s.kick()
+		return s.unresolvedErr()
+	}
+	return nil
+}
+
+// unresolvedErr describes the unresolved gates (503).
+func (s *Supervisor) unresolvedErr() error {
+	var parts []string
+	for _, u := range s.unresolved {
+		parts = append(parts, fmt.Sprintf("pid %d", u.id.pid))
+	}
+	if s.unverified != "" {
+		parts = append(parts, s.unverified)
+	}
+	return unavailable("an earlier gate of this server may still run and hold any shed's policy (%s); retrying", strings.Join(parts, "; "))
+}
+
+// addUnresolved keeps g (a gate of this server it could not stop) until it
+// is verifiably stopped, and marks it durably.
+func (s *Supervisor) addUnresolved(g pinnedGate) {
+	for _, u := range s.unresolved {
+		if u.id == g.id {
+			g.proc.Release()
+			return
+		}
+	}
+	s.unresolved = append(s.unresolved, g)
+	s.markLocked()
+}
+
+// setUnverified records why a gate of this server may run unseen, and
+// marks it durably.
+func (s *Supervisor) setUnverified(why string) {
+	s.unverified = why
+	s.markLocked()
+}
+
+// markLocked writes the durable mark of the unresolved state: a server
+// started next searches for this server's gates even with no record.
+func (s *Supervisor) markLocked() {
+	var parts []string
+	for _, u := range s.unresolved {
+		parts = append(parts, fmt.Sprintf("pid %d", u.id.pid))
+	}
+	if s.unverified != "" {
+		parts = append(parts, s.unverified)
+	}
+	if err := writeMarker(s.cfg.RecordPath, strings.Join(parts, "; ")); err != nil {
+		s.logf("ERROR: gate: write %s: %v", markerPath(s.cfg.RecordPath), err)
+	}
+}
+
+// clearMarkLocked removes the mark once nothing is unresolved.
+func (s *Supervisor) clearMarkLocked() {
+	if err := removeMarker(s.cfg.RecordPath); err != nil {
+		s.logf("Warning: gate: remove %s: %v", markerPath(s.cfg.RecordPath), err)
+	}
+}
+
+// searchLocked looks for a gate of this server that it does not run (the
+// sweep), for a gated shed's removal with no gate running: its record may
+// have been lost. A gate it cannot stop, or a search it cannot complete, is
+// unresolved. A gate user that does not exist, with no record or mark,
+// can run no gate.
+func (s *Supervisor) searchLocked() error {
+	uid, _, err := s.cfg.LookupUser(s.cfg.User)
+	if err != nil {
+		var unknown user.UnknownUserError
+		rec, rerr := readRecord(s.cfg.RecordPath)
+		if errors.As(err, &unknown) && rec == nil && rerr == nil && !markerExists(s.cfg.RecordPath) {
+			return nil
+		}
+		s.setUnverified(fmt.Sprintf("the gate user %q cannot be resolved to search for an earlier gate (%v)", s.cfg.User, err))
+		return s.unresolvedErr()
+	}
+	return s.sweepLocked(uid)
+}
+
+// adoptRecord checks the gate rec names and returns it when it can be
+// adopted. A gate that is this server's by the record but cannot be adopted
+// is stopped, and is unresolved when it cannot be.
+func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, uerr error) *running {
+	if rec.Server != s.cfg.ServerName {
+		s.logf("Gate: the gate record is server %q's, not this server's; not adopted", rec.Server)
+		return nil
+	}
+	pg, ok, err := s.procs.identify(s.cfg.pin, rec.PID, s.cfg.ServerName, rec.UID, rec.Start)
+	if err != nil {
+		s.setUnverified(fmt.Sprintf("cannot read pid %d, which the gate record names (%v)", rec.PID, err))
+		s.logf("ERROR: gate: %s; not adopted, not signalled, and retried", s.unverified)
+		return nil
+	}
+	if !ok {
+		s.logf("Gate: the gate record names pid %d, which is gone or is not this server's gate; not adopted", rec.PID)
+		return nil
+	}
+	id := pg.id
+	// From here the process is this server's gate, by its record.
+	reason := ""
+	switch {
+	case uerr != nil:
+		reason = fmt.Sprintf("the gate user %q cannot be resolved (%v)", s.cfg.User, uerr)
+	case uid != rec.UID:
+		reason = fmt.Sprintf("it runs as uid %d, and the gate user %q is now uid %d", rec.UID, s.cfg.User, uid)
+	case rec.Socket != s.cfg.SocketPath:
+		reason = fmt.Sprintf("its control socket %s is not the configured %s", rec.Socket, s.cfg.SocketPath)
+	case rec.Listen != s.cfg.ListenIP.String() || rec.Ports != s.cfg.Ports:
+		reason = fmt.Sprintf("it listens on %s %+v, and the config says %s %+v", rec.Listen, rec.Ports, s.cfg.ListenIP, s.cfg.Ports)
+	}
+	var conn *channel.Conn
+	var build string
+	var generation uint64
+	if reason == "" {
+		conn, build, generation, reason = s.handshake(ctx, rec.Socket, id, rec.Instance)
+		if reason == "" && build != s.cfg.Build {
+			reason = fmt.Sprintf("it is build %s and this server is build %s; replacing it", build, s.cfg.Build)
+			conn.Close()
+		}
+	}
+	if reason != "" {
+		s.logf("Gate: not adopting the gate (pid %d): %s; stopping it", rec.PID, reason)
+		if ok, err := stopProcess(pg.proc, s.cfg.StopGrace); !ok {
+			s.logf("ERROR: gate: could not stop pid %d (%v); it may hold any shed's policy, so no address is released until it is stopped (retrying)", rec.PID, err)
+			s.addUnresolved(pg)
+		} else {
+			pg.proc.Release()
+		}
+		return nil
+	}
+	if generation > s.gen {
+		s.gen = generation
+	}
+	return &running{id: id, proc: pg.proc, instance: rec.Instance, build: build, conn: conn, adopted: true}
+}
+
+// handshake connects to the gate at socket and checks that it is id: the
+// socket's peer is id's pid and user, hello answers instance and the
+// protocol. It returns the connection, the gate's build and last generation,
+// or the reason it is not that gate (and no connection).
+func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent, instance string) (*channel.Conn, string, uint64, string) {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.AckTimeout)
+	defer cancel()
+	conn, err := s.cfg.Dial(ctx, socket)
+	if err != nil {
+		return nil, "", 0, fmt.Sprintf("cannot connect to %s (%v)", socket, err)
+	}
+	if p := conn.Peer(); p.PID != id.pid || p.UID != id.uid {
+		conn.Close()
+		return nil, "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid)
+	}
+	hello, err := conn.Hello(ctx)
+	if err != nil {
+		conn.Close()
+		return nil, "", 0, fmt.Sprintf("hello failed (%v)", err)
+	}
+	if hello.Instance != instance {
+		conn.Close()
+		return nil, "", 0, "it answered another instance token"
+	}
+	st, err := conn.Status(ctx)
+	if err != nil {
+		conn.Close()
+		return nil, "", 0, fmt.Sprintf("status failed (%v)", err)
+	}
+	return conn, hello.Build, st.Generation, ""
+}
+
+// sweepLocked stops every gate of this server (a shed-gate with this
+// server's name, running as uid) other than the one it runs. A gate it
+// cannot stop is kept unresolved; a process table it cannot read leaves the
+// search unverified.
+func (s *Supervisor) sweepLocked(uid uint32) error {
+	gates, err := s.procs.serversGates(s.cfg.pin, s.cfg.ServerName, uid)
+	if err != nil {
+		s.setUnverified(fmt.Sprintf("cannot read the process table for an earlier gate (%v)", err))
+		s.logf("ERROR: gate: %s; retrying", s.unverified)
+		return s.unresolvedErr()
+	}
+	s.unverified = ""
+	for _, g := range gates {
+		if s.g != nil && s.g.id == g.id {
+			g.proc.Release()
+			continue
+		}
+		s.logf("Gate: pid %d is a gate of this server that it did not adopt; stopping it", g.id.pid)
+		if ok, err := stopProcess(g.proc, s.cfg.StopGrace); !ok {
+			s.logf("ERROR: gate: could not stop pid %d (%v); it may hold any shed's policy, so no address is released until it is stopped (retrying)", g.id.pid, err)
+			s.addUnresolved(g)
+			continue
+		}
+		g.proc.Release()
+		s.dropUnresolved(g.id)
+	}
+	if s.unresolvedLocked() {
+		return s.unresolvedErr()
+	}
+	return nil
+}
+
+// dropUnresolved forgets an unresolved gate that is gone.
+func (s *Supervisor) dropUnresolved(id procIdent) {
+	for i, u := range s.unresolved {
+		if u.id == id {
+			u.proc.Release()
+			s.unresolved = slices.Delete(s.unresolved, i, i+1)
+			return
+		}
+	}
+}
+
+// resolveLocked stops the unresolved gates again (through the handles
+// taken when they were found) and repeats a search that could not read the
+// process table. Once nothing is unresolved and no gate runs, the record
+// goes. It returns an error while anything is unresolved.
+func (s *Supervisor) resolveLocked() error {
+	if !s.unresolvedLocked() {
+		return nil
+	}
+	left := s.unresolved[:0:0]
+	for _, u := range s.unresolved {
+		if ok, _ := stopProcess(u.proc, s.cfg.StopGrace); ok {
+			s.logf("Gate: the earlier gate (pid %d) is stopped", u.id.pid)
+			u.proc.Release()
+			continue
+		}
+		left = append(left, u)
+	}
+	s.unresolved = left
+	if s.unverified != "" {
+		uid, _, err := s.cfg.LookupUser(s.cfg.User)
+		if err != nil {
+			s.setUnverified(fmt.Sprintf("the gate user %q cannot be resolved to search for an earlier gate (%v)", s.cfg.User, err))
+			return s.unresolvedErr()
+		}
+		if s.g == nil {
+			// The record's process, read again (Adopt could not).
+			if rec, _ := readRecord(s.cfg.RecordPath); rec != nil && rec.Server == s.cfg.ServerName {
+				pg, ok, err := s.procs.identify(s.cfg.pin, rec.PID, s.cfg.ServerName, rec.UID, rec.Start)
+				if err != nil {
+					s.setUnverified(fmt.Sprintf("cannot read pid %d, which the gate record names (%v)", rec.PID, err))
+					return s.unresolvedErr()
+				}
+				if ok {
+					if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
+						pg.proc.Release()
+					} else {
+						s.addUnresolved(pg)
+					}
+				}
+			}
+		}
+		if err := s.sweepLocked(uid); err != nil {
+			return err
+		}
+	}
+	if s.unresolvedLocked() {
+		return s.unresolvedErr()
+	}
+	s.logf("Gate: no earlier gate of this server runs any more")
+	s.clearMarkLocked()
+	if s.g == nil {
+		_ = removeRecord(s.cfg.RecordPath)
+	}
+	return nil
+}
+
+// Replace sets the whole state (at server start, the running gated sheds)
+// and pushes it. On failure the gated sheds are closed (OnClosed) and the
+// gate is restarted in the background.
+func (s *Supervisor) Replace(ctx context.Context, sheds map[netip.Addr]*config.Shed) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.desired = maps.Clone(sheds)
+	if s.desired == nil {
+		s.desired = map[netip.Addr]*config.Shed{}
+	}
+	s.dirty = true
+	if err := s.syncLocked(ctx); err != nil {
+		s.failLocked(err.Error())
+		return err
+	}
+	return nil
+}
+
+// Add adds or replaces a running gated shed at addr and pushes the state;
+// it returns once the gate has acknowledged it. On failure the shed is not
+// added. A state too large to send leaves the gate on its last acknowledged
+// state (which does not admit the shed); any other failure closes the gated
+// sheds and restarts the gate.
+func (s *Supervisor) Add(ctx context.Context, addr netip.Addr, sh *config.Shed) error {
+	if !addr.Is4() || sh == nil {
+		return errors.New("gate: a shed needs an IPv4 address and a record")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return unavailable("the server is stopping")
+	}
+	prev, had := s.desired[addr]
+	s.desired[addr] = sh
+	s.dirty = true
+	err := s.syncLocked(ctx)
+	if err == nil {
+		return nil
+	}
+	if had {
+		s.desired[addr] = prev
+	} else {
+		delete(s.desired, addr)
+	}
+	var tooLarge *control.StateTooLargeError
+	if errors.As(err, &tooLarge) && s.g != nil && !s.g.failed && s.g.conn.Err() == nil && !s.holdsAll {
+		// Nothing was sent: the gate keeps the state it acknowledged, which
+		// is the restored one.
+		s.dirty = false
+		s.logf("ERROR: gate: the state with shed %s cannot be sent (%v); the shed is not started, and the other gated sheds keep their state", sh.Name, err)
+		return unavailableErr(err)
+	}
+	s.failLocked(err.Error())
+	return unavailableErr(err)
+}
+
+// Remove removes the shed at addr and pushes the state. It returns nil only
+// once the gate has acknowledged a state without it, or the gate is
+// verifiably stopped (or never held it): only then may the shed's address be
+// released (R15). Otherwise it returns an error and the caller must not
+// release the address.
+func (s *Supervisor) Remove(ctx context.Context, addr netip.Addr) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.desired[addr]; ok {
+		delete(s.desired, addr)
+		s.dirty = true
+	}
+	// An unresolved earlier gate may hold this address's policy: tried
+	// again here, and while it lasts the address is kept.
+	if err := s.resolveLocked(); err != nil {
+		s.failLocked(err.Error())
+		return fmt.Errorf("the address %s is kept: %w", addr, err)
+	}
+	if s.g == nil {
+		// No gate runs that this server knows of: one whose record was lost
+		// (or that is unreadable) may, so the address is released only after
+		// a search that finds none, or stops it.
+		if err := s.searchLocked(); err != nil {
+			s.failLocked(err.Error())
+			return fmt.Errorf("the address %s is kept: %w", addr, err)
+		}
+		return nil
+	}
+	mayHold := s.holdsAll || s.holds[addr]
+	if !mayHold && !s.dirty {
+		return nil
+	}
+	err := s.syncLocked(ctx)
+	if err == nil {
+		return nil
+	}
+	s.failLocked(err.Error())
+	if s.unresolvedLocked() {
+		return fmt.Errorf("the address %s is kept: %w", addr, s.unresolvedErr())
+	}
+	if s.g == nil || !mayHold {
+		return nil
+	}
+	return unavailable("the gate did not acknowledge forgetting the shed at %s and could not be stopped: %v", addr, err)
+}
+
+// syncLocked makes the gate hold desired: with no shed it stops the gate;
+// otherwise it starts one if none runs and pushes the whole state.
+func (s *Supervisor) syncLocked(ctx context.Context) error {
+	// No gate is started, and no state pushed, while an earlier gate may
+	// still run.
+	if err := s.resolveLocked(); err != nil {
+		return err
+	}
+	if len(s.desired) == 0 {
+		s.dirty = false
+		if s.g == nil {
+			return nil
+		}
+		return s.stopLocked("no gated shed is running")
+	}
+	if s.g == nil || s.g.failed || s.g.conn == nil || s.g.conn.Err() != nil {
+		// Check that the state can be sent before starting a gate for it.
+		if _, err := s.cfg.BuildState(0, s.gen+1, s.stateSheds()); err != nil {
+			return err
+		}
+		if err := s.ensureLocked(ctx); err != nil {
+			return err
+		}
+	}
+	return s.pushLocked(ctx)
+}
+
+// stateSheds lists desired for BuildSetState.
+func (s *Supervisor) stateSheds() []control.StateShed {
+	out := make([]control.StateShed, 0, len(s.desired))
+	for addr, sh := range s.desired {
+		out = append(out, control.StateShed{Addr: addr, Shed: sh})
+	}
+	slices.SortFunc(out, func(a, b control.StateShed) int { return a.Addr.Compare(b.Addr) })
+	return out
+}
+
+// pushLocked sends the whole state with a new generation and waits for the
+// acknowledgement. A stale generation (the gate applied a newer one, from an
+// earlier server) is answered once by reading the gate's generation and
+// sending again.
+func (s *Supervisor) pushLocked(ctx context.Context) error {
+	sheds := s.stateSheds()
+	for attempt := 0; ; attempt++ {
+		gen := s.gen + 1
+		var built *control.BuiltState
+		pctx, cancel := context.WithTimeout(ctx, s.cfg.AckTimeout)
+		res, err := s.g.conn.SetState(pctx, func(id uint64) ([]byte, *control.SetStateParams, error) {
+			b, err := s.cfg.BuildState(id, gen, sheds)
+			if err != nil {
+				return nil, nil, err
+			}
+			built = b
+			s.gen = gen
+			// Sent from here on: until it is answered the gate may hold
+			// any of these.
+			for addr := range b.Params.Sheds {
+				s.holds[addr] = true
+			}
+			return b.Message, b.Params, nil
+		})
+		cancel()
+		var cerr *control.Error
+		if errors.As(err, &cerr) && cerr.Code == control.CodeStaleGeneration && attempt == 0 {
+			sctx, cancel := context.WithTimeout(ctx, s.cfg.AckTimeout)
+			st, serr := s.g.conn.Status(sctx)
+			cancel()
+			if serr != nil {
+				s.holdsAll = true
+				return serr
+			}
+			if st.Generation > s.gen {
+				s.gen = st.Generation
+			}
+			continue
+		}
+		if err != nil {
+			var tooLarge *control.StateTooLargeError
+			if !errors.As(err, &tooLarge) {
+				// Sent, perhaps applied: what the gate holds is unknown.
+				s.holdsAll = true
+			}
+			return err
+		}
+		s.acknowledged(built, res)
+		return nil
+	}
+}
+
+// acknowledged records an acknowledged state and opens the gated sheds.
+func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateResult) {
+	s.holds = map[netip.Addr]bool{}
+	for addr := range b.Params.Sheds {
+		s.holds[addr] = true
+	}
+	s.holdsAll = false
+	s.results = maps.Clone(res.Sheds)
+	s.dirty = false
+	for addr, missing := range b.Missing {
+		name := ""
+		if sh := s.desired[addr]; sh != nil {
+			name = sh.Name
+		}
+		key := "missing\x00" + addr.String() + "\x00" + name + "\x00" + strings.Join(missing, ",")
+		if !s.logged[key] {
+			s.logged[key] = true
+			s.logf("Warning: network: gated shed %s names rule set(s) %s that this server does not have; they give it nothing", name, strings.Join(missing, ", "))
+		}
+	}
+	for addr, err := range b.Unresolved {
+		name := ""
+		if sh := s.desired[addr]; sh != nil {
+			name = sh.Name
+		}
+		key := "unresolved\x00" + addr.String() + "\x00" + name + "\x00" + err.Error()
+		if !s.logged[key] {
+			s.logged[key] = true
+			s.logf("ERROR: network: gated shed %s has no policy (%v); the gate keeps it closed", name, err)
+		}
+	}
+	for addr, r := range res.Sheds {
+		if r.State != gate.ShedRefused {
+			continue
+		}
+		name := ""
+		if sh := s.desired[addr]; sh != nil {
+			name = sh.Name
+		}
+		key := "refused\x00" + addr.String() + "\x00" + name + "\x00" + r.Reason
+		if !s.logged[key] {
+			s.logged[key] = true
+			s.logf("ERROR: network: the gate refused gated shed %s's policy (%s); it stays closed", name, r.Reason)
+		}
+	}
+	if s.upSince.IsZero() {
+		s.upSince = time.Now()
+	}
+	s.open.Store(true)
+	s.cfg.OnOpen()
+}
+
+// failLocked handles a gate that does not hold the server's state: the gated
+// sheds are closed (OnClosed), the gate is stopped (a gate that may hold an
+// unwanted state must not keep it), and a restart is scheduled while gated
+// sheds run.
+func (s *Supervisor) failLocked(reason string) {
+	wasOpen := s.open.Swap(false)
+	if len(s.desired) > 0 || wasOpen {
+		s.logf("ERROR: gate: %s; gated sheds are closed until the gate holds the server's state again", reason)
+		s.cfg.OnClosed(reason)
+	}
+	if s.g != nil {
+		s.g.failed = true
+		if err := s.stopLocked(reason); err != nil {
+			s.logf("ERROR: gate: %v", err)
+		}
+	}
+	if !s.upSince.IsZero() && time.Since(s.upSince) >= stableAfter {
+		s.attempts = 0
+	}
+	s.upSince = time.Time{}
+	s.attempts++
+	s.dirty = s.dirty || len(s.desired) > 0
+	s.kick()
+}
+
+// stopLocked stops the gate and forgets it once it is verifiably gone; an
+// error means it may still run (and still be held as running).
+func (s *Supervisor) stopLocked(reason string) error {
+	g := s.g
+	if g == nil {
+		return nil
+	}
+	g.failed = true
+	if g.conn != nil {
+		g.conn.Close()
+	}
+	ok, err := stopProcess(g.proc, s.cfg.StopGrace)
+	if !ok {
+		return fmt.Errorf("cannot stop the gate (pid %d): %v", g.id.pid, err)
+	}
+	s.logf("Gate: stopped (pid %d): %s", g.id.pid, reason)
+	g.proc.Release()
+	s.g = nil
+	s.holds = map[netip.Addr]bool{}
+	s.holdsAll = false
+	s.results = nil
+	s.open.Store(false)
+	if !s.unresolvedLocked() {
+		if err := removeRecord(s.cfg.RecordPath); err != nil {
+			s.logf("Warning: gate: remove the record: %v", err)
+		}
+	}
+	return nil
+}
+
+// kick wakes the restarter.
+func (s *Supervisor) kick() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// backoff is the wait before the next restart.
+func (s *Supervisor) backoff() time.Duration {
+	d := s.cfg.BackoffMin
+	for i := 1; i < s.attempts && d < s.cfg.BackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, s.cfg.BackoffMax)
+}
+
+// restarter brings the gate back while gated sheds run and it does not hold
+// their state, waiting the backoff between attempts; it also stops a gate
+// left running with no gated shed.
+func (s *Supervisor) restarter() {
+	defer s.wg.Done()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	for {
+		select {
+		case <-s.quit:
+			timer.Stop()
+			return
+		case <-s.wake:
+			s.mu.Lock()
+			d := s.backoff()
+			s.mu.Unlock()
+			timer.Reset(d)
+			continue
+		case <-timer.C:
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		healthy := s.g != nil && !s.g.failed && s.g.conn != nil && s.g.conn.Err() == nil
+		switch {
+		case len(s.desired) == 0:
+			var err error
+			if s.g != nil {
+				err = s.stopLocked("no gated shed is running")
+			}
+			if err == nil {
+				err = s.resolveLocked()
+			}
+			if err != nil {
+				s.logf("ERROR: gate: %v", err)
+				s.attempts++
+				timer.Reset(s.backoff())
+			}
+		case healthy && !s.dirty && s.open.Load():
+		default:
+			ctx, cancel := context.WithTimeout(context.Background(), s.cfg.StartTimeout+2*s.cfg.AckTimeout)
+			err := s.syncLocked(ctx)
+			cancel()
+			if err != nil {
+				s.failLocked(err.Error())
+			} else {
+				s.logf("Gate: running again (pid %d) and holding the state of %d gated shed(s)", s.g.id.pid, len(s.desired))
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+// watch fails the gate over when its connection ends or (when this server
+// started it) the process exits.
+func (s *Supervisor) watch(g *running) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		exited := g.exited
+		var why string
+		select {
+		case <-s.quit:
+			return
+		case <-g.conn.Dead():
+			why = fmt.Sprintf("the gate's control connection ended (%v)", g.conn.Err())
+		case <-exited:
+			why = fmt.Sprintf("the gate (pid %d) exited", g.id.pid)
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || s.g != g || g.failed {
+			return
+		}
+		s.failLocked(why)
+	}()
+}
+
+// ensureLocked starts a gate when none runs (stopping a failed one first).
+func (s *Supervisor) ensureLocked(ctx context.Context) error {
+	if s.g != nil {
+		if !s.g.failed && s.g.conn != nil && s.g.conn.Err() == nil {
+			return nil
+		}
+		if err := s.stopLocked("its control connection failed"); err != nil {
+			return unavailable("%v", err)
+		}
+	}
+	uid, gid, err := s.cfg.LookupUser(s.cfg.User)
+	if err != nil {
+		return unavailable("its user %q does not exist (%v); run shed-server setup", s.cfg.User, err)
+	}
+	if uid == 0 || gid == 0 {
+		return unavailable("its user %q is uid %d, gid %d: the gate never runs as root or with group root", s.cfg.User, uid, gid)
+	}
+	if err := s.sweepLocked(uid); err != nil {
+		return err
+	}
+	token, err := newToken()
+	if err != nil {
+		return unavailable("%v", err)
+	}
+	sp, err := s.cfg.spawn(ctx, s, uid, gid, token)
+	if err != nil {
+		if sp != nil {
+			s.discardChildLocked(sp, uid)
+		}
+		return err
+	}
+	// The child is stopped through its own handle: never through its pid,
+	// which another process may have by now.
+	id := procIdent{pid: sp.pid, start: sp.start, uid: uid}
+	conn, build, generation, reason := s.handshake(ctx, s.cfg.SocketPath, id, token)
+	if reason != "" {
+		s.discardChildLocked(sp, uid)
+		return unavailable("the started gate (pid %d) is not usable: %s", sp.pid, reason)
+	}
+	if build != s.cfg.Build {
+		s.logf("Warning: gate: %s is build %s and this server is build %s (an upgrade not yet followed by a server restart?)", s.cfg.Binary, build, s.cfg.Build)
+	}
+	if generation > s.gen {
+		s.gen = generation
+	}
+	g := &running{id: id, proc: sp.proc, instance: token, build: build, conn: conn, exited: sp.exited}
+	s.g = g
+	s.holds = map[netip.Addr]bool{}
+	s.holdsAll = false
+	rec := &Record{
+		Server: s.cfg.ServerName, PID: id.pid, Start: id.start, UID: uid, User: s.cfg.User,
+		Instance: token, Build: build, Socket: s.cfg.SocketPath, Listen: s.cfg.ListenIP.String(),
+		Ports: s.cfg.Ports, Binary: s.cfg.Binary, StartedAt: time.Now().UTC(),
+	}
+	if err := writeRecord(s.cfg.RecordPath, rec); err != nil {
+		// Without its record the next server start cannot adopt it, and stops
+		// it as a gate of this server it did not adopt.
+		s.logf("Warning: gate: write the record %s: %v", s.cfg.RecordPath, err)
+	}
+	s.watch(g)
+	s.logf("Gate: started (pid %d, user %s, build %s) on %s", id.pid, s.cfg.User, build, s.cfg.ListenIP)
+	return nil
+}
+
+// discardChildLocked stops a gate this server started and cannot use,
+// through the child's own handle, waiting a bounded time (StopGrace per
+// signal). One whose exit cannot be verified is kept unresolved (it may hold
+// any shed's policy) and retried in the background, so the supervisor's lock
+// is never held waiting for it.
+func (s *Supervisor) discardChildLocked(sp *spawned, uid uint32) {
+	ok, err := stopProcess(sp.proc, s.cfg.StopGrace)
+	if ok {
+		sp.proc.Release()
+		return
+	}
+	s.logf("ERROR: gate: could not verify that the gate it started (pid %d) stopped (%v); it may hold any shed's policy, so no address is released until it is stopped (retrying)", sp.pid, err)
+	s.addUnresolved(pinnedGate{id: procIdent{pid: sp.pid, start: sp.start, uid: uid}, proc: sp.proc})
+	s.kick()
+}
+
+// newToken is a random instance token.
+func newToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// teardownLookupUser is StopServersGate's user lookup; tests replace it.
+var teardownLookupUser = lookupUser
+
+// lookupUser resolves a user name to its uid and primary gid.
+func lookupUser(name string) (uint32, uint32, error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return 0, 0, err
+	}
+	uid, err := strconv.ParseUint(u.Uid, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("user %s: uid %q", name, u.Uid)
+	}
+	gid, err := strconv.ParseUint(u.Gid, 10, 32)
+	if err != nil {
+		return 0, 0, fmt.Errorf("user %s: gid %q", name, u.Gid)
+	}
+	return uint32(uid), uint32(gid), nil
+}
+
+// gateDir makes dir (and its parents) and gives it to the gate's user, mode
+// 0700. A dir that exists as anything but a directory is refused.
+func gateDir(dir string, uid, gid uint32) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != uid || st.Gid != gid {
+		if err := os.Lchown(dir, int(uid), int(gid)); err != nil {
+			return err
+		}
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// openGateLog opens the gate's log for appending, rotating it once when it
+// is large.
+func openGateLog(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+}
+
+// spawnGate starts shed-gate as uid:gid, detached (its own session, no
+// parent-death signal), and waits for it to report that it listens.
+func spawnGate(ctx context.Context, s *Supervisor, uid, gid uint32, token string) (*spawned, error) {
+	cfg := &s.cfg
+	if !filepath.IsAbs(cfg.Binary) {
+		return nil, unavailable("the shed-gate program path %q is not absolute", cfg.Binary)
+	}
+	if fi, err := os.Stat(cfg.Binary); err != nil || fi.IsDir() {
+		return nil, unavailable("the shed-gate program is not at %s (install it beside shed-server)", cfg.Binary)
+	}
+	var cred *syscall.Credential
+	switch euid := os.Geteuid(); {
+	case euid == 0:
+		cred = &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}
+	case uint32(euid) == uid:
+		// Already the gate's user (tests, a server run unprivileged).
+	default:
+		return nil, unavailable("this server runs as uid %d and cannot start the gate as %s (uid %d)", euid, cfg.User, uid)
+	}
+	for _, d := range []string{filepath.Dir(cfg.SocketPath), filepath.Dir(cfg.AuditPath)} {
+		if err := gateDir(d, uid, gid); err != nil {
+			return nil, unavailable("prepare %s: %v", d, err)
+		}
+	}
+	logFile, err := openGateLog(cfg.LogPath)
+	if err != nil {
+		return nil, unavailable("open its log: %v", err)
+	}
+	defer logFile.Close()
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		return nil, unavailable("%v", err)
+	}
+	defer readyR.Close()
+	p := cfg.Ports
+	args := []string{
+		"--server", cfg.ServerName,
+		"--listen", cfg.ListenIP.String(),
+		"--http", strconv.Itoa(p.HTTP), "--tls", strconv.Itoa(p.TLS),
+		"--tcp", strconv.Itoa(p.TCP), "--dns", strconv.Itoa(p.DNS),
+		"--control", cfg.SocketPath,
+		"--audit", cfg.AuditPath,
+		"--server-uid", strconv.Itoa(os.Geteuid()),
+		"--ready-fd", "3",
+	}
+	args = append(args, cfg.ExtraArgs...)
+	cmd := exec.Command(cfg.Binary, args...)
+	cmd.Env = []string{InstanceEnv + "=" + token, "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.Dir = "/"
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.ExtraFiles = []*os.File{readyW}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: cred}
+	if err := cmd.Start(); err != nil {
+		readyW.Close()
+		return nil, unavailable("start %s: %v", cfg.Binary, err)
+	}
+	readyW.Close()
+	// Its start time, read before anything reaps it: until then its pid
+	// cannot be another process's.
+	pid := cmd.Process.Pid
+	start, serr := s.procs.startTime(pid)
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	// On every failure the child is returned with the error, for the caller
+	// to stop through its handle with a bounded wait (discardChildLocked):
+	// nothing here waits for it to exit.
+	child := &spawned{pid: pid, start: start, proc: cfg.child(cmd.Process, exited), exited: exited}
+	if serr != nil {
+		return child, unavailable("read the started gate (pid %d): %v", pid, serr)
+	}
+	line := make(chan string, 1)
+	go func() {
+		l, _ := bufio.NewReader(readyR).ReadString('\n')
+		line <- strings.TrimSpace(l)
+	}()
+	t := time.NewTimer(cfg.StartTimeout)
+	defer t.Stop()
+	select {
+	case l := <-line:
+		if l == "ready" {
+			return child, nil
+		}
+		if l == "" {
+			select {
+			case <-exited:
+				return child, unavailable("shed-gate exited at start (see %s)", cfg.LogPath)
+			case <-t.C:
+				return child, unavailable("shed-gate closed its ready descriptor without reporting (see %s)", cfg.LogPath)
+			}
+		}
+		return child, unavailable("shed-gate did not start: %s", strings.TrimPrefix(l, "error: "))
+	case <-t.C:
+		return child, unavailable("shed-gate did not report ready within %s (see %s)", cfg.StartTimeout, cfg.LogPath)
+	case <-ctx.Done():
+		return child, unavailable("start interrupted: %v", ctx.Err())
+	}
+}
+
+// StopServersGate stops a server's gate for a teardown (the server not
+// running): the process its record names, when the process matches the
+// record (its pid, start time, user and a command line naming the server),
+// and every other gate of the server (a shed-gate with its name, running as
+// the gate user), each through a pidfd taken before it was identified. It
+// removes the record once every one is verifiably stopped and reports the
+// pids it stopped. A process that is not the server's is never signalled.
+func StopServersGate(server, gateUser, recordPath string) ([]int, error) {
+	procs := procTable{root: "/proc"}
+	var stopped []int
+	var failed []string
+	stop := func(g pinnedGate) {
+		defer g.proc.Release()
+		ok, err := stopProcess(g.proc, DefaultStopGrace)
+		if ok {
+			stopped = append(stopped, g.id.pid)
+		} else {
+			failed = append(failed, fmt.Sprintf("pid %d (%v)", g.id.pid, err))
+		}
+	}
+	// An unreadable record names no process; it is removed with the rest.
+	rec, _ := readRecord(recordPath)
+	if rec != nil && rec.Server == server {
+		g, ok, err := procs.identify(pidfdPin, rec.PID, server, rec.UID, rec.Start)
+		if err != nil {
+			return nil, fmt.Errorf("read pid %d, which the gate record names: %w", rec.PID, err)
+		}
+		if ok {
+			stop(g)
+		}
+	}
+	if uid, _, err := teardownLookupUser(gateUser); err == nil {
+		gates, err := procs.serversGates(pidfdPin, server, uid)
+		if err != nil {
+			return stopped, err
+		}
+		for _, g := range gates {
+			if slices.Contains(stopped, g.id.pid) {
+				g.proc.Release()
+				continue
+			}
+			stop(g)
+		}
+	}
+	if len(failed) > 0 {
+		return stopped, fmt.Errorf("cannot stop %s", strings.Join(failed, ", "))
+	}
+	if err := removeMarker(recordPath); err != nil {
+		return stopped, err
+	}
+	return stopped, removeRecord(recordPath)
+}

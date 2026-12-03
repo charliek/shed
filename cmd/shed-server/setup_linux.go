@@ -43,6 +43,8 @@ This command is idempotent and safe to re-run. It performs:
   - Firecracker binary download and installation
   - Directory creation for instances, images, and sockets
   - Bridge network creation and NAT configuration
+  - The gate's system user (network.gate.user, default shed-gate) and an
+    input accept for the gate's ports from the bridge
   - Linux capability assignment for shed-server and firecracker
 
 Requires root privileges.`,
@@ -114,7 +116,15 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println("NAT: IP forwarding and iptables rules configured")
 
-	// Step 7: Set capabilities
+	// Step 7: The gate (plan 043 §3.5): its unprivileged user, and an input
+	// accept for its ports on hosts whose input policy is drop.
+	fmt.Println()
+	fmt.Println("=== Gate ===")
+	if err := setupGate(bridgeName); err != nil {
+		return err
+	}
+
+	// Step 8: Set capabilities
 	fmt.Println()
 	fmt.Println("=== Capabilities ===")
 	for _, path := range []string{firecrackerBinPath, "/usr/local/bin/shed-server"} {
@@ -140,6 +150,38 @@ func runSetup(cmd *cobra.Command, args []string) error {
 	fmt.Println("  3. Start the server: sudo systemctl start shed-server")
 	fmt.Println("  4. Check status: sudo systemctl status shed-server")
 
+	return nil
+}
+
+// setupGate creates the gate's system user when it does not exist, and
+// adds the input accept for the gate's ports (from the bridge, redirected
+// connections only) for hosts whose input policy is drop. Without a
+// readable config the user is the default one and the accept is skipped
+// (it names the server).
+func setupGate(bridgeName string) error {
+	cfg, err := loadConfig()
+	name := config.DefaultGateUser
+	if err == nil {
+		name = cfg.GateUser()
+	}
+	created, err2 := firecracker.EnsureGateUser(firecracker.ExecCommander, name)
+	if err2 != nil {
+		return err2
+	}
+	if created {
+		fmt.Printf("Created the gate's system user %s\n", name)
+	} else {
+		fmt.Printf("Gate user: %s (exists)\n", name)
+	}
+	if err != nil {
+		fmt.Printf("Skipping the gate's input accept: no readable server config (%v)\n", err)
+		return nil
+	}
+	ports := cfg.GatePorts()
+	if err := firecracker.EnsureGateInput(firecracker.ExecCommander, firecracker.GateInputRules(bridgeName, ports, cfg.Name)); err != nil {
+		return fmt.Errorf("failed to add the gate's input accept: %w", err)
+	}
+	fmt.Printf("Input accept: %s to the gate's ports %d, %d, %d, %d (redirected connections only)\n", bridgeName, ports.HTTP, ports.TLS, ports.TCP, ports.DNS)
 	return nil
 }
 

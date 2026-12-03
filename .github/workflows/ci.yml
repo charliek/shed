@@ -318,7 +318,7 @@ jobs:
               "server": {
                   "dist": "dist/server",
                   "typed_ids": {
-                      "Binary": {"shed", "shed-server", "shed-agent"},
+                      "Binary": {"shed", "shed-server", "shed-gate", "shed-agent"},
                       "Archive": {"shed", "shed-server", "shed-agent", "shed-homebrew"},
                       "Linux Package": {"shed-deb"},
                   },
@@ -407,6 +407,29 @@ jobs:
             listing="$(tar tzf "$tgz" | LC_ALL=C sort)"
             [ "$listing" = "$want_bins" ] || { echo "::error::$tgz is not exactly shed and shed-server (a linux archive carries no ShedServer.app)"; echo "$listing"; exit 1; }
           done
+          # Plan 043 R10: shed-gate ships in the deb, beside shed-server, and in
+          # nothing else (the archive listings above are exact, so no brew
+          # archive carries it). Read with python: this runner has no dpkg-deb.
+          python3 - dist/server/*.deb <<'PY'
+          import io, sys, tarfile
+          for deb in sys.argv[1:]:
+              data = open(deb, "rb").read()
+              assert data[:8] == b"!<arch>\n", deb
+              off, names = 8, None
+              while off < len(data):
+                  name = data[off:off + 16].decode().strip().rstrip("/")
+                  size = int(data[off + 48:off + 58].decode().strip())
+                  body = data[off + 60:off + 60 + size]
+                  off += 60 + size + (size % 2)
+                  if name.startswith("data.tar"):
+                      names = tarfile.open(fileobj=io.BytesIO(body)).getnames()
+              if names is None:
+                  print(f"::error::{deb}: no data.tar member"); sys.exit(1)
+              for want in ("./usr/local/bin/shed-server", "./usr/local/bin/shed-gate"):
+                  if want not in names:
+                      print(f"::error::{deb} lacks {want}"); sys.exit(1)
+              print(f"{deb}: shed-gate beside shed-server")
+          PY
           # The formula. goreleaser renders `install` as one
           # `define_method(:install) do` per OS/arch; a block ends at the `end`
           # on its own indentation. Its install/post_install blocks install the

@@ -617,6 +617,7 @@ func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	if err := b.c.ensureGuardedForStart(ctx, meta); err != nil {
 		return nil, err
 	}
+	b.c.registerGateCleanup(cleanup, meta)
 
 	vm, err := CreateVM(ctx, meta, b.c.cfg, b.c.netMgr)
 	if err != nil {

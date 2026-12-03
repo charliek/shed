@@ -22,13 +22,16 @@ var networkCmd = &cobra.Command{
 
 var networkTeardownCmd = &cobra.Command{
 	Use:   "teardown",
-	Short: "Delete this server's own nftables tables (bridge and inet shed_<name>)",
+	Short: "Delete this server's own nftables tables and stop its gate",
 	Long: `Delete this server's own nftables tables, bridge shed_<name> and inet
-shed_<name>, which enforce the isolated and none network modes. Nothing else is
-touched: not the bridge, not the NAT or FORWARD rules, not any other table.
-A missing table, or a missing nft, is success.
+shed_<name>, which enforce the isolated, gated and none network modes; stop
+this server's gate (the shed-gate process its record names, and any other
+shed-gate started with this server's name); and remove the gate's input
+accept that shed-server setup added. Nothing else is touched: not the bridge,
+not the NAT or FORWARD rules, not any other table, not another server's gate.
+A missing table, gate or rule, or a missing nft or iptables, is success.
 
-Isolated and none sheds lose their fence until shed-server serve starts again and
+Guarded sheds lose their fence until shed-server serve starts again and
 reinstalls the tables; the guarded sheds found in this server's metadata are
 listed.`,
 	Args: cobra.NoArgs,
@@ -61,6 +64,9 @@ func networkTeardown(ctx context.Context, w io.Writer, cfg *config.ServerConfig,
 		return err
 	}
 	fmt.Fprintf(w, "Deleted nftables tables bridge %s and inet %s (if present).\n", m.TableName(), m.TableName())
+	if err := teardownGateHost(w, cfg); err != nil {
+		return err
+	}
 	if guarded := guardedShedNames(cfg); len(guarded) > 0 {
 		fmt.Fprintf(w, "These guarded (isolated or none) sheds are unguarded until shed-server serve starts again: %v\n", guarded)
 	}

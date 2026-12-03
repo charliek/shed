@@ -763,7 +763,8 @@ func TestNetpolNoneAndStoredGatedAreClosed(t *testing.T) {
 	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3, 172.30.0.2 }") {
 		t.Errorf("closed4 should hold the none and the gated shed only:\n%s", script)
 	}
-	if got := strings.Join(*links, ","); got != "fc-tap-2 up,fc-tap-1 up,fc-tap-0 up" {
+	// The stored gated shed's TAP is not raised: no gate holds its state.
+	if got := strings.Join(*links, ","); got != "fc-tap-2 up,fc-tap-0 up" {
 		t.Errorf("links = %q", got)
 	}
 	if !c.netpol.FastWatch() {

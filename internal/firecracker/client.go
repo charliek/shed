@@ -82,6 +82,9 @@ type Client struct {
 	// turns every network-policy hook into a no-op.
 	netpol   *netpolicy.Manager
 	netpolSt netpolState
+	// gate runs this server's gate for its gated sheds (nil: none can run;
+	// a zero-value Client in tests).
+	gate gateRunner
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
 	// procRoot is where the network policy reads this server's VM processes
@@ -124,6 +127,7 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 		procCmdline: readProcCmdline,
 	}
 	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway())
+	client.gate = newGate(client, netMgr.Gateway())
 
 	// Load existing instances to populate CID and IP maps
 	if err := client.loadExistingInstances(); err != nil {
@@ -350,6 +354,10 @@ func (c *Client) Close() error {
 	closeP9ServerSet(servers)
 
 	c.credMgr.Close()
+	// The gate keeps running (plan 043 Q2); the next server adopts it.
+	if c.gate != nil {
+		c.gate.Close()
+	}
 	return nil
 }
 
@@ -1050,8 +1058,12 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	c.credMgr.StopListener(name)
 
 	backend.Status(ctx, "Releasing network...")
-	// The VMM is gone: drop the shed's network-policy entry before its TAP
-	// (and so its IP) can be reused.
+	// The VMM is gone. The gate forgets a gated shed first (acknowledged, or
+	// the gate stopped), then the shed's network-policy entry goes, then its
+	// TAP and address (plan 043 R15): the address is reused by the next shed.
+	if err := c.gateRemove(ctx, meta); err != nil {
+		return fmt.Errorf("delete %s: its address is kept until the gate forgets it: %w", name, err)
+	}
 	c.removeNetworkPolicy(ctx, name)
 	if err := c.netMgr.DeleteTAPDevice(meta.TAPDevice); err != nil {
 		log.Printf("Warning: failed to delete TAP device %s: %v", meta.TAPDevice, err)
@@ -1213,6 +1225,13 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 	}
 	if verdict.alive {
 		return nil, fmt.Errorf("%w: %s (pid %d)", config.ErrStopIncompleteSentinel, meta.Name, pid)
+	}
+
+	// The VMM is gone: a gated shed's policy leaves the gate (the gate stops
+	// after the last one). The stopped shed keeps its TAP and address, so a
+	// failure here releases nothing; delete tries again before it does.
+	if err := c.gateRemove(ctx, meta); err != nil {
+		log.Printf("Warning: stop %s: %v", meta.Name, err)
 	}
 
 	meta.Status = config.StatusStopped
