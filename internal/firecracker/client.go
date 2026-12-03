@@ -83,6 +83,9 @@ type Client struct {
 	netpolSt netpolState
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
+	// procRoot is where the network policy reads this server's VM processes
+	// from ("" is /proc; tests give a fake process table).
+	procRoot string
 
 	// beforeStaleSave, when set, runs in GetShed between finding a shed's
 	// recorded VMM gone and the save that records it stopped (tests: it
@@ -521,11 +524,12 @@ func resolvePathOwner(hostPath string) (uid, gid int) {
 	return uid, gid
 }
 
-// startP9Server creates, starts, and registers a P9 server for a VM.
+// startP9Server creates, starts, and registers a P9 server for a VM whose
+// guest address is guestIP (the only peer the server accepts).
 // It resolves the target UID/GID from the host path's owner for remapping.
-func (c *Client) startP9Server(name, bridgeIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
+func (c *Client) startP9Server(name, bridgeIP, guestIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
 	targetUID, targetGID := resolvePathOwner(hostPath)
-	srv, err := NewP9Server(bridgeIP, hostPath, mountPath, readOnly, targetUID, targetGID)
+	srv, err := NewP9Server(bridgeIP, guestIP, hostPath, mountPath, readOnly, targetUID, targetGID)
 	if err != nil {
 		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
 	}
@@ -545,6 +549,27 @@ func (c *Client) startP9Server(name, bridgeIP, hostPath, mountPath string, readO
 	}
 
 	return srv, nil
+}
+
+// guestIP returns the shed's guest address: the one reserved for it, or its
+// metadata's.
+func (c *Client) guestIP(name string) (string, error) {
+	c.mu.Lock()
+	for ip, n := range c.usedIPs {
+		if n == name {
+			c.mu.Unlock()
+			return ip, nil
+		}
+	}
+	c.mu.Unlock()
+	meta, err := LoadMetadata(c.cfg.InstanceDir, name)
+	if err != nil {
+		return "", fmt.Errorf("the guest address of %s: %w", name, err)
+	}
+	if meta.IPAddress == "" {
+		return "", fmt.Errorf("the guest address of %s is not recorded", name)
+	}
+	return meta.IPAddress, nil
 }
 
 // removeP9Server drops one server from a shed's registered set (the caller
@@ -657,7 +682,11 @@ func (c *Client) mount9PInGuestWithRetry(ctx context.Context, agent *vmutil.Agen
 func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 	return func(ctx context.Context, agent *vmutil.AgentClient, credName string, mount config.MountConfig) error {
 		bridgeIP := c.netMgr.Gateway()
-		srv, err := c.startP9Server(shedName, bridgeIP, mount.Source, mount.Target, mount.ReadOnly)
+		guestIP, err := c.guestIP(shedName)
+		if err != nil {
+			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
+		}
+		srv, err := c.startP9Server(shedName, bridgeIP, guestIP, mount.Source, mount.Target, mount.ReadOnly)
 		if err != nil {
 			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
 		}

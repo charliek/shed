@@ -140,6 +140,41 @@ func TestNetworkProfileResolution(t *testing.T) {
 			t.Error("a refused profile reached the backend")
 		}
 	})
+	t.Run("client's explicit mode is checked before its policy", func(t *testing.T) {
+		// A client pinned isolated that names a mode this server cannot
+		// give gets that refusal, not the policy's 403: an unknown mode is
+		// 400, a mode the backend does not enforce (gated) 422.
+		be := newClientFakeBackend()
+		_, router := clientTestServer(t, be, defaultTestPolicy())
+		client := serviceLeaf(testClientName)
+		for _, tt := range []struct {
+			network string
+			code    int
+			errCode string
+		}{
+			{"proxy-only", http.StatusBadRequest, config.ErrInvalidNetworkProfile},
+			{"Isolated", http.StatusBadRequest, config.ErrInvalidNetworkProfile},
+			{"gated", http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported},
+			// A supported mode other than the pinned one stays a 403.
+			{"none", http.StatusForbidden, config.ErrPolicyViolation},
+		} {
+			for _, accept := range []string{"application/json", "text/event-stream"} {
+				r := do(router, client, "POST", "/api/sheds", `{"name":"nocturn-c","network":"`+tt.network+`"}`, "Accept", accept)
+				if r.code != tt.code || r.errCode(t) != tt.errCode {
+					t.Errorf("network %s (%s) = %d %s, want %d %s", tt.network, accept, r.code, r.body, tt.code, tt.errCode)
+				}
+			}
+		}
+		// The order holds against the policy's other rules too: a mode
+		// that is not a mode is a 400 even beside a refused local_dir.
+		r := do(router, client, "POST", "/api/sheds", `{"name":"nocturn-c","network":"bogus","local_dir":"/etc"}`)
+		if r.code != http.StatusBadRequest || r.errCode(t) != config.ErrInvalidNetworkProfile {
+			t.Errorf("unknown mode with local_dir = %d %s", r.code, r.body)
+		}
+		if len(be.createdSnapshot()) != 0 {
+			t.Error("a refused mode reached the backend")
+		}
+	})
 	t.Run("client pinned open", func(t *testing.T) {
 		be := newClientFakeBackend()
 		p := defaultTestPolicy()

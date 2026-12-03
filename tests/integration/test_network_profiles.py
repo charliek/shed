@@ -56,7 +56,18 @@ import pytest
 import yaml
 
 from fixtures.compute import run_with_tty
-from fixtures.netpol import GAP_PROBE, lan_pick_command, reapply_wait, target_from_env
+from fixtures.netpol import (
+    GAP_PROBE,
+    SHED_SERVER_PIDS_COMMAND,
+    lan_pick_command,
+    listener_pid_command,
+    ownership_problem,
+    parse_listener_pid,
+    parse_shed_server_pids,
+    reapply_wait,
+    stop_check_problem,
+    target_from_env,
+)
 from fixtures.tlsclient import fingerprint, server_cert_pem
 
 # No auth-mode gate: the FC dev server is always mtls, and `_load_entry`
@@ -136,6 +147,17 @@ def guarded_ips(server) -> Optional[set[str]]:
     return set()
 
 
+def require_own_table(server, shed_name: str) -> None:
+    """Skip, before a case deletes a table or stops a server, unless the
+    configured table is the one guarding `shed_name` (just created by this
+    module) on the configured bridge: the table name and the SSH target are
+    separate settings, and a mismatch would reach another server's table."""
+    r = host_run(server, f"sudo -n nft list table bridge {TABLE}")
+    problem = ownership_problem(r.stdout if r.returncode == 0 else "", guarded_ips(server), TABLE, BRIDGE, shed_ip(server, shed_name))
+    if problem:
+        pytest.skip(f"not deleting or stopping anything: {problem} (check SHED_NETPOL_TABLE and SHED_NETPOL_BRIDGE against the server under test)")
+
+
 def tables(server) -> set[str]:
     r = host_run(server, "sudo -n nft list tables")
     assert r.returncode == 0, r.stderr
@@ -175,13 +197,25 @@ def ensure_running(server, name: str) -> None:
         server.start(name, timeout=CREATE_TIMEOUT)
 
 
-def run_local(command: Optional[str], what: str, timeout: int = 300) -> subprocess.CompletedProcess:
+def run_local(command: Optional[str], what: str, timeout: int = 300, env: Optional[dict] = None) -> subprocess.CompletedProcess:
     """Run the server's stop or start command (SHED_NETPOL_STOP_CMD /
-    SHED_NETPOL_START_CMD) through the local shell."""
+    SHED_NETPOL_START_CMD) through the local shell, with env added to its
+    environment."""
     assert command, f"no {what} command"
-    r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout, env={**os.environ, **(env or {})})
     assert r.returncode == 0, f"{what} ({command}) failed: {r.stdout[-2000:]} {r.stderr[-2000:]}"
     return r
+
+
+def server_pids(server) -> tuple[Optional[int], set[int]]:
+    """The pid listening on the server's HTTPS port on its host (the server
+    under test; None when it cannot be told), and every shed-server pid
+    there."""
+    r = host_run(server, listener_pid_command(HTTPS_PORT))
+    pid = parse_listener_pid(r.stdout) if r.returncode == 0 else None
+    r = host_run(server, SHED_SERVER_PIDS_COMMAND)
+    assert r.returncode == 0, r.stderr
+    return pid, parse_shed_server_pids(r.stdout)
 
 
 def wait_listed(server, timeout: float = 90) -> None:
@@ -330,10 +364,27 @@ def test_isolated_cannot_use_another_source(fc_server_dev, sheds):
 def test_down_removes_only_its_tables_and_up_rebuilds(fc_server_dev, sheds, baseline):
     if not (T.stop_cmd and T.start_cmd):
         pytest.skip(f"set SHED_NETPOL_STOP_CMD and SHED_NETPOL_START_CMD to stop and start the server of table {TABLE}")
+    require_own_table(fc_server_dev, sheds["iso"])
     before = guarded_ips(fc_server_dev)
     assert before
-    run_local(T.stop_cmd, "stop")
+    # Bind the stop to the server under test: the process listening on its
+    # HTTPS port, which must be a shed-server.
+    pid, pids_before = server_pids(fc_server_dev)
+    if pid is None or pid not in pids_before:
+        pytest.skip(f"not stopping anything: no single shed-server process listens on port {DEV_HTTPS_PORT} on the server's host (check SHED_NETPOL_HTTPS_PORT)")
+    run_local(T.stop_cmd, "stop", env={"SHED_NETPOL_SERVER_PID": str(pid)})
+    deadline = time.monotonic() + 30
+    while True:
+        _, pids_after = server_pids(fc_server_dev)
+        if pid not in pids_after or time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    if pid in pids_after:
+        pytest.fail(f"SHED_NETPOL_STOP_CMD ({T.stop_cmd}) did not stop the server under test: {stop_check_problem(pid, pids_before, pids_after)}")
     try:
+        problem = stop_check_problem(pid, pids_before, pids_after)
+        if problem:
+            pytest.fail(f"SHED_NETPOL_STOP_CMD ({T.stop_cmd}) did not stop exactly the server under test: {problem}")
         assert not {f"table bridge {TABLE}", f"table inet {TABLE}"} & tables(fc_server_dev), "teardown left a table"
         assert shared_host_state(fc_server_dev) == baseline, "stopping the server changed the bridge, NAT or FORWARD rules"
     finally:
@@ -348,6 +399,7 @@ def test_down_removes_only_its_tables_and_up_rebuilds(fc_server_dev, sheds, base
 
 
 def test_deleted_table_is_reapplied(fc_server_dev, sheds):
+    require_own_table(fc_server_dev, sheds["iso"])
     before = guarded_ips(fc_server_dev)
     r = host_run(fc_server_dev, f"sudo -n nft delete table inet {TABLE}")
     assert r.returncode == 0, r.stderr
@@ -508,6 +560,7 @@ def test_none_deleted_table_recloses_and_gap_connections_die(fc_server_dev, shed
     proves that case every time."""
     name = none_shed
     ensure_running(fc_server_dev, name)
+    require_own_table(fc_server_dev, name)
     targets = probe_targets(fc_server_dev)
     for attempt in range(3):
         fc_server_dev.exec(name, ["bash", "-c", "pkill -f gapprobe.sh || true"])

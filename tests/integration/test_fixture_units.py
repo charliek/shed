@@ -6784,3 +6784,92 @@ def test_netpol_gap_probe_is_valid_bash():
 
     r = subprocess.run(["bash", "-n"], input=netpol.GAP_PROBE, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+def test_netpol_ownership_problem_guards_destructive_cases():
+    from fixtures import netpol
+
+    listing = (
+        "table bridge shed_third {\n\tchain pre {\n\t\ttype filter hook prerouting priority filter; policy accept;\n"
+        '\t\tmeta ibrname != "shed-br-third" accept\n\t}\n\tchain bridged {\n'
+        '\t\tmeta ibrname != "shed-br-third" accept\n\t}\n}\n'
+    )
+    ok = netpol.ownership_problem(listing, {"172.31.0.2", "172.31.0.5"}, "shed_third", "shed-br-third", "172.31.0.5")
+    assert ok is None
+    # The table holds other sheds, not the one just created: another server's.
+    p = netpol.ownership_problem(listing, {"172.30.0.2"}, "shed_third", "shed-br-third", "172.31.0.5")
+    assert p and "172.31.0.5" in p and "not this server's" in p
+    # The table or its set is gone.
+    assert "missing" in netpol.ownership_problem(listing, None, "shed_third", "shed-br-third", "172.31.0.5")
+    # The table filters another bridge than the configured one.
+    p = netpol.ownership_problem(listing, {"172.31.0.5"}, "shed_third", "shed-br0", "172.31.0.5")
+    assert p and "shed-br-third" in p and "shed-br0" in p
+    # No bridge table (or one that names none).
+    assert "names no bridge" in netpol.ownership_problem("", {"172.31.0.5"}, "shed_third", "shed-br-third", "172.31.0.5")
+
+
+def test_netpol_listener_pid_is_the_one_process_on_the_port():
+    from fixtures import netpol
+
+    one = 'LISTEN 0 4096 *:18443 *:* users:(("shed-server-dev",pid=4242,fd=9))\n'
+    assert netpol.parse_listener_pid(one) == 4242
+    # IPv4 and IPv6 sockets of the same process: still one.
+    both = one + 'LISTEN 0 4096 0.0.0.0:18443 0.0.0.0:* users:(("shed-server-dev",pid=4242,fd=10))\n'
+    assert netpol.parse_listener_pid(both) == 4242
+    # Nothing listens, or two processes do: the server cannot be told.
+    assert netpol.parse_listener_pid("") is None
+    two = one + 'LISTEN 0 4096 *:18443 *:* users:(("other",pid=777,fd=3))\n'
+    assert netpol.parse_listener_pid(two) is None
+    assert "18443" in netpol.listener_pid_command(18443) and "ss -Htlnp" in netpol.listener_pid_command(18443)
+
+
+def test_netpol_shed_server_pids():
+    from fixtures import netpol
+
+    ps = "    1 systemd\n  812 shed-server\n 4242 shed-server-dev\n 4300 sshd\n 5000 shed\n 5100 bash\n"
+    assert netpol.parse_shed_server_pids(ps) == {812, 4242}
+    assert netpol.parse_shed_server_pids("") == set()
+
+
+def test_netpol_stop_check_binds_the_stop_to_the_server_under_test():
+    from fixtures import netpol
+
+    before = {812, 4242}
+    # Only the server under test stopped: fine.
+    assert netpol.stop_check_problem(4242, before, {812}) is None
+    # It still runs (the stop command reached another server, or none).
+    p = netpol.stop_check_problem(4242, before, before)
+    assert p and "pid 4242) still runs" in p
+    # It stopped, and so did another server: loud.
+    p = netpol.stop_check_problem(4242, before, set())
+    assert p and "also stopped" in p and "812" in p
+    # The wrong one stopped: both problems named.
+    p = netpol.stop_check_problem(4242, before, {4242})
+    assert p and "pid 4242) still runs" in p and "812" in p
+    # A shed-server that started meanwhile is not a problem.
+    assert netpol.stop_check_problem(4242, before, {812, 9000}) is None
+
+
+def test_network_profiles_binds_the_stop_to_the_server_pid():
+    """The stop case records the server's pid before the stop, passes it to
+    the stop command as SHED_NETPOL_SERVER_PID, and checks the result."""
+    src = (Path(__file__).parent / "test_network_profiles.py").read_text()
+    case = src[src.index("def test_down_removes_only_its_tables_and_up_rebuilds"):]
+    case = case[: case.index("\ndef ", 1)]
+    record, stop, check = case.find("server_pids("), case.find("run_local(T.stop_cmd"), case.find("stop_check_problem(")
+    assert 0 <= record < stop < check, (record, stop, check)
+    assert 'env={"SHED_NETPOL_SERVER_PID": str(pid)}' in case
+
+
+def test_network_profiles_guards_every_destructive_case():
+    """Every case of the live network test that deletes a table or stops a
+    server checks the table is its own first (`require_own_table`)."""
+    src = (Path(__file__).parent / "test_network_profiles.py").read_text()
+    cases = re.split(r"\n(?=def test_)", src)
+    destructive = [c for c in cases if c.startswith("def test_") and ("nft delete table" in c or "T.stop_cmd, \"stop\"" in c)]
+    assert len(destructive) >= 3, [c.split("(")[0] for c in destructive]
+    for case in destructive:
+        name = case.split("(")[0]
+        guard = case.find("require_own_table(")
+        first = min(i for i in (case.find("nft delete table"), case.find("run_local(T.stop_cmd")) if i >= 0)
+        assert 0 <= guard < first, f"{name} deletes or stops before require_own_table"

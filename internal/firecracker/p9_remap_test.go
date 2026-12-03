@@ -216,7 +216,7 @@ func TestRemappingPassthroughWhenZero(t *testing.T) {
 	// directly without wrapping.
 	hostDir := t.TempDir()
 
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/workspace", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server: %v", err)
 	}
@@ -670,7 +670,7 @@ func TestP9Server_RemappingIntegration(t *testing.T) {
 	targetUID := 1000
 	targetGID := 1000
 
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/workspace", false, targetUID, targetGID)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, targetUID, targetGID)
 	if err != nil {
 		t.Fatalf("NewP9Server: %v", err)
 	}

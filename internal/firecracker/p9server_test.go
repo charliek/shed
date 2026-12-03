@@ -24,7 +24,7 @@ import (
 func TestP9Server_StartStop(t *testing.T) {
 	hostDir := t.TempDir()
 
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/workspace", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -70,7 +70,7 @@ func TestP9Server_StartStop(t *testing.T) {
 func TestP9Server_ReadWrite(t *testing.T) {
 	hostDir := t.TempDir()
 
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/workspace", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -163,7 +163,7 @@ func TestP9Server_ReadOnly(t *testing.T) {
 	// field is correctly stored.
 	hostDir := t.TempDir()
 
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/workspace", true, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", true, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -205,7 +205,7 @@ func TestP9Server_ReadOnly(t *testing.T) {
 func TestP9Server_MultipleConnections(t *testing.T) {
 	hostDir := t.TempDir()
 
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/workspace", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -275,7 +275,7 @@ const closeBound = 2 * time.Second
 // is closed when the test ends.
 func newStartedP9Server(t *testing.T, hostDir string) *P9Server {
 	t.Helper()
-	srv, err := NewP9Server("127.0.0.1", hostDir, "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -542,7 +542,7 @@ func TestP9Server_ConcurrentAcceptAndClose(t *testing.T) {
 }
 
 func TestP9Server_RepeatedCloseReturnsSameError(t *testing.T) {
-	srv, err := NewP9Server("127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -564,7 +564,7 @@ func TestP9Server_RepeatedCloseReturnsSameError(t *testing.T) {
 
 // Close before Start must not wait on an accept loop that never ran.
 func TestP9Server_CloseBeforeStart(t *testing.T) {
-	srv, err := NewP9Server("127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -676,7 +676,7 @@ func TestStopP9ServersClosesInParallel(t *testing.T) {
 // of any recover here (see P9Server.handle).
 func TestP9Server_HandlerPanicIsContained(t *testing.T) {
 	logs := captureLog(t)
-	srv, err := NewP9Server("127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -712,5 +712,64 @@ func TestP9Server_HandlerPanicIsContained(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed >= closeBound {
 		t.Errorf("Close() took %v after a contained panic; the handler's wg count leaked", elapsed)
+	}
+}
+
+// A 9P server accepts connections from its shed's guest address only: one
+// from any other source is closed at accept, before the 9P handler sees it,
+// and logged once per source. A port the kernel gives this server after
+// another shed's listener held it is so never another shed's way in.
+func TestP9Server_AcceptsOnlyItsGuest(t *testing.T) {
+	logs := captureLog(t)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.2", t.TempDir(), "/home/shed/project", false, 0, 0)
+	if err != nil {
+		t.Fatalf("NewP9Server() error = %v", err)
+	}
+	var mu sync.Mutex
+	served := map[string]int{}
+	srv.serveConn = func(conn net.Conn) {
+		mu.Lock()
+		served[conn.RemoteAddr().(*net.TCPAddr).IP.String()]++
+		mu.Unlock()
+		_, _ = conn.Write([]byte("ok"))
+		<-time.After(50 * time.Millisecond)
+	}
+	srv.Start()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	dialFrom := func(src string) net.Conn {
+		t.Helper()
+		d := net.Dialer{Timeout: 2 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(src)}}
+		conn, err := d.Dial("tcp", srv.Addr())
+		if err != nil {
+			t.Fatalf("dial from %s: %v", src, err)
+		}
+		return conn
+	}
+	// Another source, twice: hung up at once, logged once.
+	for i := 0; i < 2; i++ {
+		conn := dialFrom("127.0.0.1")
+		assertHungUp(t, <-readUntilHangup(conn))
+		conn.Close()
+	}
+	// The guest: served.
+	conn := dialFrom("127.0.0.2")
+	buf := make([]byte, 2)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "ok" {
+		t.Errorf("the guest's connection was not served: %q %v", buf, err)
+	}
+	conn.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if served["127.0.0.1"] != 0 || served["127.0.0.2"] != 1 {
+		t.Errorf("served = %v, want the guest's connection only", served)
+	}
+	if n := strings.Count(logs.String(), "refused a connection from 127.0.0.1"); n != 1 {
+		t.Errorf("the refusal was logged %d times, want once; log:\n%s", n, logs.String())
+	}
+	if _, err := NewP9Server("127.0.0.1", "", t.TempDir(), "/x", false, 0, 0); err == nil {
+		t.Error("a server with no guest address was created")
 	}
 }

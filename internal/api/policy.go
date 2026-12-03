@@ -136,19 +136,34 @@ func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, req *con
 		profile = c.Client.Policy.NetworkProfile()
 	case req.Network == "":
 		profile = s.cfg.NetworkDefaultProfile()
-	case config.ValidNetworkProfile(req.Network):
-		profile = req.Network
 	default:
-		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkProfile,
-			fmt.Sprintf("network: %q is not a network mode (use %s)", req.Network, config.NetworkProfileChoices()))
-		return "", false
+		profile = req.Network
 	}
-	if profile != config.NetworkProfileOpen && !backend.SupportsNetworkProfile(s.backend, profile) {
-		writeError(w, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported,
-			fmt.Sprintf("network mode %s is not supported by the %s backend (it enforces %s)", profile, s.backend.Type(), config.JoinChoices(backend.NetworkModes(s.backend))))
+	if !s.networkModeOK(w, profile) {
 		return "", false
 	}
 	return profile, true
+}
+
+// networkModeOK writes the refusal of a network mode this server cannot give
+// and returns false: one that is not a mode at all (400
+// INVALID_NETWORK_PROFILE), or one the backend does not enforce (422
+// NETWORK_PROFILE_UNSUPPORTED, naming the mode, the backend and the modes it
+// does enforce). A service client's explicit mode is checked with it before
+// its policy is (so an unknown or unsupported mode is never a 403), and every
+// resolved mode again in resolveNetworkProfile.
+func (s *Server) networkModeOK(w http.ResponseWriter, mode string) bool {
+	if !config.ValidNetworkProfile(mode) {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkProfile,
+			fmt.Sprintf("network: %q is not a network mode (use %s)", mode, config.NetworkProfileChoices()))
+		return false
+	}
+	if mode != config.NetworkProfileOpen && !backend.SupportsNetworkProfile(s.backend, mode) {
+		writeError(w, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported,
+			fmt.Sprintf("network mode %s is not supported by the %s backend (it enforces %s)", mode, s.backend.Type(), config.JoinChoices(backend.NetworkModes(s.backend))))
+		return false
+	}
+	return true
 }
 
 // resolveMountSelection turns a create request's mounts field into the

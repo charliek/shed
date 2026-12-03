@@ -3,9 +3,9 @@ package netpolicy
 import (
 	"context"
 	"errors"
-	"fmt"
+	"os"
 	"os/exec"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,8 +28,8 @@ type fakeCall struct {
 
 // fakeRunner records every call. It keeps the "kernel" state of this
 // server's tables: applying a full script installs them, the teardown script
-// removes them, a stateless list answers with the table's part of the last
-// script, and a JSON list of addr4 answers with its TAPs.
+// removes them, and a stateless list answers with the table's part of the
+// last script.
 type fakeRunner struct {
 	mu        sync.Mutex
 	calls     []fakeCall
@@ -38,11 +38,15 @@ type fakeRunner struct {
 	installed bool
 	script    string            // the last script installed
 	tamper    map[string]string // family -> listing that replaces the real one
-	kernelSet []string          // addr4 TAPs when no script was installed
 	listErr   error             // returned by every list
 	delay     time.Duration     // every call waits this long (or until ctx ends)
 	// applyDelay: every apply (-f) waits this long (or until ctx ends).
 	applyDelay time.Duration
+	// listDelay: every listing waits this long (or until ctx ends).
+	listDelay time.Duration
+	// loseAfterApply: families whose table is gone right after each apply
+	// (a firewall reload between the apply and its listing).
+	loseAfterApply []string
 	// listFailsAfterApply: every listing fails once something was applied.
 	listFailsAfterApply bool
 	applied             int
@@ -70,14 +74,15 @@ func tableText(script, family string) string {
 	return rest
 }
 
-var addr4Elem = regexp.MustCompile(`"([A-Za-z0-9_.-]+)" \. [0-9a-f:]+ \. [0-9.]+`)
-
 func (f *fakeRunner) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, fakeCall{args: args, stdin: stdin})
 	delay := f.delay
 	if len(args) > 0 && args[0] == "-f" && f.applyDelay > 0 {
 		delay = f.applyDelay
+	}
+	if len(args) > 1 && args[1] == "list" && f.listDelay > 0 {
+		delay = f.listDelay
 	}
 	f.mu.Unlock()
 	if delay > 0 {
@@ -102,26 +107,6 @@ func (f *fakeRunner) Run(ctx context.Context, stdin string, args ...string) ([]b
 		if f.listFailure != "" {
 			return []byte(f.listFailure), fakeExit{}
 		}
-		if args[0] == "-j" {
-			if f.absent["bridge"] {
-				return []byte("Error: No such file or directory"), fakeExit{}
-			}
-			taps := f.kernelSet
-			if f.installed && f.script != "" {
-				taps = nil
-				for _, m := range addr4Elem.FindAllStringSubmatch(tableText(f.script, "bridge"), -1) {
-					taps = append(taps, m[1])
-				}
-			}
-			if !f.installed && len(f.kernelSet) == 0 {
-				return []byte("Error: No such file or directory"), fakeExit{}
-			}
-			var elems []string
-			for _, t := range taps {
-				elems = append(elems, fmt.Sprintf(`{"concat":[%q,"02:fc:00:00:00:02","172.30.0.9"]}`, t))
-			}
-			return []byte(`{"nftables":[{"metainfo":{"version":"1.0.9"}},{"set":{"family":"bridge","name":"addr4","elem":[` + strings.Join(elems, ",") + `]}}]}`), nil
-		}
 		family := args[3]
 		if !f.installed || f.absent[family] {
 			return []byte("Error: No such file or directory"), fakeExit{}
@@ -137,10 +122,25 @@ func (f *fakeRunner) Run(ctx context.Context, stdin string, args ...string) ([]b
 	if f.applyErr != nil {
 		return []byte("Error: boom"), f.applyErr
 	}
+	if isSetEdit(stdin) {
+		// A held Manager's reset of the granting sets: the kept tables
+		// stay, with those sets' elements replaced.
+		f.script = editSets(f.script, stdin)
+		for family, t := range f.tamper {
+			f.tamper[family] = editSets(t, stdin)
+		}
+		return nil, nil
+	}
 	f.applied++
 	f.installed = strings.Contains(stdin, "{")
 	f.tamper = nil
 	f.absent = nil
+	for _, family := range f.loseAfterApply {
+		if f.absent == nil {
+			f.absent = map[string]bool{}
+		}
+		f.absent[family] = true
+	}
 	if f.installed {
 		f.script = stdin
 	} else {
@@ -149,16 +149,89 @@ func (f *fakeRunner) Run(ctx context.Context, stdin string, args ...string) ([]b
 	return nil, nil
 }
 
+// applies are the rule sets applied (every -f but a held set edit).
 func (f *fakeRunner) applies() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, c := range f.calls {
-		if len(c.args) > 0 && c.args[0] == "-f" {
+		if len(c.args) > 0 && c.args[0] == "-f" && !isSetEdit(c.stdin) {
 			out = append(out, c.stdin)
 		}
 	}
 	return out
+}
+
+// edits are the held set edits run.
+func (f *fakeRunner) edits() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if len(c.args) > 0 && c.args[0] == "-f" && isSetEdit(c.stdin) {
+			out = append(out, c.stdin)
+		}
+	}
+	return out
+}
+
+// isSetEdit reports whether an nft script is a held Manager's reset of
+// some sets' elements rather than a rule set.
+func isSetEdit(script string) bool { return strings.HasPrefix(script, "flush set ") }
+
+// editSets applies a set edit ("flush set <family> <t> <set>" and "add
+// element <family> <t> <set> { ... }" lines) to the tables of text, as the
+// kernel would: each named set's elements are replaced.
+func editSets(text, edit string) string {
+	type key struct{ family, name string }
+	elems := map[key]string{}
+	var order []key
+	for _, line := range strings.Split(strings.TrimSpace(edit), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) >= 5 && f[0] == "flush" && f[1] == "set":
+			k := key{f[2], f[4]}
+			order = append(order, k)
+			elems[k] = ""
+		case len(f) >= 6 && f[0] == "add" && f[1] == "element":
+			i := strings.Index(line, "{")
+			elems[key{f[2], f[4]}] = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line[i+1:]), "}"))
+		}
+	}
+	for _, k := range order {
+		i := strings.Index(text, "table "+k.family+" ")
+		if i < 0 {
+			continue
+		}
+		start := strings.Index(text[i:], "\tset "+k.name+" {\n")
+		if start < 0 {
+			continue
+		}
+		start += i
+		end := strings.Index(text[start:], "\n\t}\n")
+		if end < 0 {
+			continue
+		}
+		end += start
+		var kept []string
+		inElems := false
+		for _, l := range strings.Split(text[start:end], "\n") {
+			switch {
+			case strings.Contains(l, "elements = {"):
+				inElems = !strings.Contains(l, "}")
+			case inElems:
+				inElems = !strings.Contains(l, "}")
+			default:
+				kept = append(kept, l)
+			}
+		}
+		block := strings.Join(kept, "\n")
+		if elems[k] != "" {
+			block += "\n\t\telements = { " + elems[k] + " }"
+		}
+		text = text[:start] + block + text[end:]
+	}
+	return text
 }
 
 func (f *fakeRunner) lastApply(t *testing.T) string {
@@ -734,8 +807,10 @@ func (r *tamperAfterApply) Run(ctx context.Context, stdin string, args ...string
 	return out, err
 }
 
-// Hold keeps present tables as they are, reports the kernel's addr4 TAPs,
-// and refuses every change of a guarded shed until a complete Rebuild.
+// Hold keeps present tables as they are, holds the readable guarded sheds'
+// TAPs (the unreadable shed's entries in the kept tables are not trusted to
+// name anything: the caller finds its VM by process ownership), and refuses
+// every change of a guarded shed until a complete Rebuild.
 func TestManagerHold(t *testing.T) {
 	ctx := context.Background()
 	kept, err := Render(testConfig(), []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), closedShed("x", "shed-tap-7", "172.30.0.9")})
@@ -748,13 +823,13 @@ func TestManagerHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.TablesKept || res.Applied || strings.Join(res.KernelTAPs, ",") != "shed-tap-0,shed-tap-7" || len(res.Unverified) != 0 {
+	if !res.TablesKept || res.Applied || len(res.Unverified) != 0 {
 		t.Errorf("result = %+v", res)
 	}
 	if len(f.applies()) != 0 {
 		t.Fatal("applied while holding present tables")
 	}
-	if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0,shed-tap-7" {
+	if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0" {
 		t.Errorf("held TAPs = %q", got)
 	}
 	for name, err := range map[string]error{
@@ -800,7 +875,8 @@ func TestManagerHold(t *testing.T) {
 // Kept tables are not taken on trust: a readable guarded shed whose rules
 // they do not all hold (an element removed, a chain flushed) is reported
 // Unverified, the tables are still kept, and a shed they hold in full is
-// not.
+// not. A chain every shed depends on (closed_in, with a closed shed in the
+// set, is in every shed's rule set) fails them all.
 func TestManagerHoldReportsUnverifiedSheds(t *testing.T) {
 	ctx := context.Background()
 	a, b := guarded("a", "shed-tap-0", "172.30.0.2"), closedShed("b", "shed-tap-1", "172.30.0.3")
@@ -814,7 +890,13 @@ func TestManagerHoldReportsUnverifiedSheds(t *testing.T) {
 	}{
 		{"guarded4 element", "inet", "elements = { 172.30.0.2, 172.30.0.3 }\n\t}\n\tset host_allow", "elements = { 172.30.0.3 }\n\t}\n\tset host_allow", "shed-tap-0"},
 		{"closed4 element", "inet", "\tset closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3 }\n", "\tset closed4 {\n\t\ttype ipv4_addr\n", "shed-tap-1"},
-		{"closed_in flushed", "inet", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tmeta l4proto tcp reject with tcp reset\n\t\treject with icmpx admin-prohibited\n\t}\n\tchain guarded_in", "\t}\n\tchain guarded_in", "shed-tap-1"},
+		{"closed_in flushed", "inet", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tmeta l4proto tcp reject with tcp reset\n\t\treject with icmpx admin-prohibited\n\t}\n\tchain guarded_in", "\t}\n\tchain guarded_in", "shed-tap-0,shed-tap-1"},
+		// Same rule counts, a rule not the current one: the TAP drop
+		// replaced (as in a table from before it, padded by another
+		// shed's rule), and to_closed's final drop made an accept.
+		{"TAP drop replaced", "inet", "\t\tiifname @guarded_ports drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname \"shed-br0\" ip saddr @guarded4 accept\n\t\tiifname \"shed-br0\" ip saddr @closed4", "shed-tap-0,shed-tap-1"},
+		{"to_closed drop made an accept", "bridge", "admin-prohibited accept\n\t\tdrop\n", "admin-prohibited accept\n\t\taccept\n", "shed-tap-0,shed-tap-1"},
+		{"guarded_in drop made an accept", "inet", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tdrop\n", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\taccept\n", "shed-tap-0,shed-tap-1"},
 		{"bridge chain flushed", "bridge", "\t\tiifname @guarded_ports drop\n\t\toifname @guarded_ports drop\n", "", "shed-tap-0,shed-tap-1"},
 	} {
 		f := &fakeRunner{installed: true, script: kept}
@@ -835,6 +917,37 @@ func TestManagerHoldReportsUnverifiedSheds(t *testing.T) {
 		if got := strings.Join(res.Unverified, ","); got != tc.want {
 			t.Errorf("%s: unverified = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Re-review finding 5: a surviving table from before the TAP ingress drop
+// (bcaa14a8's mixed rule set, with none sheds in it) is kept while held, but
+// cannot vouch for a readable isolated shed when the none records cannot be
+// read: its TAP is reported Unverified (the caller sets it down), although
+// the old chains have as many rules as a current set for it would.
+func TestManagerHoldRefusesAPreFixTable(t *testing.T) {
+	ctx := context.Background()
+	data, err := os.ReadFile(filepath.Join("testdata", "prefix_mixed_closed.nft"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.AllowCIDRs = []string{"192.168.77.5/24", "10.20.0.0/16"}
+	f := &fakeRunner{installed: true, script: string(data)}
+	m := NewManager(cfg, f, Open)
+	web := closedSheds()[0] // isolated, on shed-tap-2; the none sheds are unreadable
+	if web.Profile != Isolated {
+		t.Fatal("fixture: closedSheds()[0] is not the isolated shed")
+	}
+	res, err := m.Hold(ctx, []Shed{web}, "sheds vault and agent could not be read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.TablesKept || len(f.applies()) != 0 {
+		t.Errorf("the pre-fix tables were not kept: %+v", res)
+	}
+	if got := strings.Join(res.Unverified, ","); got != "shed-tap-2" {
+		t.Errorf("unverified = %q, want the isolated shed's TAP", got)
 	}
 }
 
@@ -873,7 +986,11 @@ func TestManagerHoldUnverifiedApply(t *testing.T) {
 // rendered: present tables are kept, never emptied or deleted.
 func TestManagerHoldWithNothingReadableKeepsTheTables(t *testing.T) {
 	ctx := context.Background()
-	f := &fakeRunner{installed: true}
+	kept, err := Render(testConfig(), []Shed{guarded("a", "shed-tap-0", "172.30.0.2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{installed: true, script: kept}
 	m := NewManager(testConfig(), f, Open)
 	if _, err := m.Hold(ctx, nil, "the sheds could not be listed"); err != nil {
 		t.Fatal(err)
@@ -894,27 +1011,6 @@ func TestManagerHoldWithNothingReadableKeepsTheTables(t *testing.T) {
 	res, err = m3.Hold(ctx, []Shed{closedShed("v", "shed-tap-0", "172.30.0.2")}, "x")
 	if err != nil || !res.Applied || !f3.installed || m3.Held() == "" {
 		t.Errorf("absent, readable: %+v, %v", res, err)
-	}
-}
-
-func TestParseAddr4TAPs(t *testing.T) {
-	data := []byte(`{"nftables":[{"metainfo":{"version":"1.0.9","json_schema_version":1}},
-{"set":{"family":"bridge","name":"addr4","table":"shed_x","type":["ifname","ether_addr","ipv4_addr"],"handle":4,
-"elem":[{"concat":["shed-tap-2","02:fc:00:00:02:5a","172.30.0.4"]},
-{"elem":{"val":{"concat":["shed-tap-0","02:fc:00:00:02:58","172.30.0.2"]},"comment":"x"}},
-{"concat":["shed-tap-2","02:fc:00:00:02:5a","172.30.0.4"]}]}}]}`)
-	got, err := ParseAddr4TAPs(data)
-	if err != nil || strings.Join(got, ",") != "shed-tap-0,shed-tap-2" {
-		t.Errorf("= %v, %v", got, err)
-	}
-	empty, err := ParseAddr4TAPs([]byte(`{"nftables":[{"set":{"family":"bridge","name":"addr4"}}]}`))
-	if err != nil || len(empty) != 0 {
-		t.Errorf("empty set = %v, %v", empty, err)
-	}
-	for _, bad := range []string{`nope`, `{"nftables":[{"set":{"elem":[{"concat":[]}]}}]}`, `{"nftables":[{"set":{"elem":[{"concat":["x\" accept;","m","i"]}]}}]}`} {
-		if _, err := ParseAddr4TAPs([]byte(bad)); err == nil {
-			t.Errorf("%s parsed", bad)
-		}
 	}
 }
 
@@ -1045,5 +1141,319 @@ func TestManagerHoldKeepsASurvivingTable(t *testing.T) {
 		if len(f.applies()) != 0 {
 			t.Errorf("%s gone: reapplied while held", gone)
 		}
+	}
+}
+
+// A hold that keeps the tables replaces the elements of the sets that only
+// grant access (host_allow and allow4) with what is true now: the 9P ports
+// registered now (none after a restart) and the configured allow_cidrs. A
+// port a gone listener held is no longer allowed, so the kernel giving it
+// to another shed's listener grants nothing. The reference the watch
+// compares with is the listing after the reset.
+func TestManagerHoldResetsGrantingSets(t *testing.T) {
+	ctx := context.Background()
+	old := testConfig()
+	old.AllowCIDRs = []string{"10.0.0.0/8"}
+	a := guarded("a", "shed-tap-0", "172.30.0.2")
+	a.P9Ports = []uint16{41003}
+	lost := closedShed("x", "shed-tap-7", "172.30.0.9")
+	lost.P9Ports = []uint16{41005}
+	kept, err := Render(old, []Shed{a, lost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := testConfig()
+	now.AllowCIDRs = []string{"192.168.77.0/24"}
+	for _, tc := range []struct {
+		name  string
+		ports []uint16
+		want  string
+	}{
+		{"after a restart: no listener", nil, ""},
+		{"a listener registered now", []uint16{7002}, "172.30.0.2 . 7002"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{installed: true, script: kept}
+			m := NewManager(now, f, Open)
+			readable := a
+			readable.P9Ports = tc.ports
+			res, err := m.Hold(ctx, []Shed{readable}, "shed x could not be read")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.TablesKept || len(f.applies()) != 0 || len(f.edits()) != 1 {
+				t.Fatalf("result %+v, %d applies, %d edits; want the tables kept and one set edit", res, len(f.applies()), len(f.edits()))
+			}
+			if len(res.Unverified) != 0 {
+				t.Errorf("unverified = %v after the reset", res.Unverified)
+			}
+			inet, _ := parseTable(tableText(f.script, "inet"), "inet", m.TableName())
+			if got := strings.Join(inet.sets["host_allow"].elems, ","); got != tc.want {
+				t.Errorf("host_allow = %q, want %q", got, tc.want)
+			}
+			if got := strings.Join(inet.sets["allow4"].elems, ","); got != "192.168.77.0/24" {
+				t.Errorf("allow4 = %q, want the configured allow_cidrs", got)
+			}
+			// What restricts is kept: the lost shed's address stays in
+			// closed4 and guarded4, and its TAP in the bridge table.
+			if got := strings.Join(inet.sets["closed4"].elems, ","); got != "172.30.0.9" {
+				t.Errorf("closed4 = %q", got)
+			}
+			if !strings.Contains(tableText(f.script, "bridge"), `"shed-tap-7"`) {
+				t.Error("the lost shed's TAP left the bridge table")
+			}
+			// The watch compares with the listing after the reset.
+			if _, err := m.Check(ctx, FastCheckLimit); err != nil {
+				t.Errorf("quiet held check after the reset = %v", err)
+			}
+		})
+	}
+	// A reset the listing does not show is an error (the caller sets the
+	// held TAPs down).
+	f := &fakeRunner{installed: true, script: kept}
+	m := NewManager(now, &ignoreEdits{fakeRunner: f}, Open)
+	if _, err := m.Hold(ctx, []Shed{a}, "x"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "does not hold exactly") {
+		t.Errorf("hold whose reset did not take = %v", err)
+	}
+}
+
+// ignoreEdits accepts a set edit without doing it.
+type ignoreEdits struct{ *fakeRunner }
+
+func (r *ignoreEdits) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	if isSetEdit(stdin) {
+		return nil, nil
+	}
+	return r.fakeRunner.Run(ctx, stdin, args...)
+}
+
+// The watch's held rebuild (EndHold) runs within the watch's repair limit,
+// not an ordinary apply's: an apply that stalls gives up within the limit,
+// and the Manager stays held, with nothing to vouch for its TAPs (every one
+// the complete state guards is among HeldTAPs). The next try that applies
+// ends the hold.
+func TestManagerEndHoldIsBounded(t *testing.T) {
+	ctx := context.Background()
+	a := guarded("a", "shed-tap-0", "172.30.0.2")
+	b := closedShed("b", "shed-tap-1", "172.30.0.3")
+	kept, err := Render(testConfig(), []Shed{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{installed: true, script: kept}
+	m := NewManager(testConfig(), f, Open)
+	if _, err := m.Hold(ctx, []Shed{a}, "shed b could not be read"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.applyDelay = time.Hour
+	f.mu.Unlock()
+	const limit = 200 * time.Millisecond
+	start := time.Now()
+	err = m.EndHold(ctx, []Shed{a, b}, limit)
+	took := time.Since(start)
+	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Fatalf("stalled held rebuild = %v", err)
+	}
+	if took > 3*limit {
+		t.Errorf("the stalled held rebuild took %s, want about %s", took, limit)
+	}
+	if held := m.Held(); held != "shed b could not be read" {
+		t.Errorf("held = %q, want the hold kept", held)
+	}
+	if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0,shed-tap-1" {
+		t.Errorf("held TAPs = %q, want every TAP of the complete state", got)
+	}
+	if _, err := m.Check(ctx, FastCheckLimit); !errors.Is(err, ErrHeldTablesChanged) {
+		t.Errorf("held check after the failed rebuild = %v, want the TAPs cut off", err)
+	}
+	for name, err := range map[string]error{
+		"upsert": m.Upsert(ctx, guarded("c", "shed-tap-2", "172.30.0.4")),
+		"remove": m.Remove(ctx, "a"),
+	} {
+		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("%s after the failed held rebuild = %v", name, err)
+		}
+	}
+	f.mu.Lock()
+	f.applyDelay = 0
+	f.mu.Unlock()
+	if err := m.EndHold(ctx, []Shed{a, b}, limit); err != nil {
+		t.Fatalf("held rebuild = %v", err)
+	}
+	if m.Held() != "" || !m.Verified() {
+		t.Errorf("held %q, verified %v after the rebuild applied", m.Held(), m.Verified())
+	}
+	// A slot held by a stalled apply is not waited for past the limit.
+	m2 := NewManager(testConfig(), &fakeRunner{}, Open)
+	m2.acquire()
+	start = time.Now()
+	if err := m2.EndHold(ctx, nil, limit); err == nil || time.Since(start) > 3*limit {
+		t.Errorf("held rebuild behind a stalled apply = %v after %s", err, time.Since(start))
+	}
+	m2.release()
+}
+
+// Re-review finding 4: the hold stays visible through the whole recovery
+// (apply and the listing that verifies it), so no guarded change passes
+// admission while it runs; the recovery has one deadline; and a recovery
+// whose apply succeeded but whose listing failed, ran out of time or found a
+// table gone is a failed one (still held, TAPs held, no reference).
+func TestManagerEndHoldKeepsTheHoldUntilVerified(t *testing.T) {
+	ctx := context.Background()
+	a := guarded("a", "shed-tap-0", "172.30.0.2")
+	b := closedShed("b", "shed-tap-1", "172.30.0.3")
+	const limit = 300 * time.Millisecond
+	setup := func(t *testing.T) (*fakeRunner, *Manager) {
+		t.Helper()
+		kept, err := Render(testConfig(), []Shed{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &fakeRunner{installed: true, script: kept}
+		m := NewManager(testConfig(), f, Open)
+		if _, err := m.Hold(ctx, []Shed{a}, "shed b could not be read"); err != nil {
+			t.Fatal(err)
+		}
+		return f, m
+	}
+	failed := func(t *testing.T, f *fakeRunner, m *Manager, err error) {
+		t.Helper()
+		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Fatalf("recovery = %v, want it failed", err)
+		}
+		if m.Held() == "" || m.Verified() {
+			t.Errorf("held %q, verified %v: the failed recovery released the hold", m.Held(), m.Verified())
+		}
+		if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0,shed-tap-1" {
+			t.Errorf("held TAPs = %q", got)
+		}
+		f.mu.Lock()
+		f.listDelay, f.loseAfterApply = 0, nil
+		f.mu.Unlock()
+		if _, err := m.Check(ctx, FastCheckLimit); !errors.Is(err, ErrHeldTablesChanged) {
+			t.Errorf("held check after the failed recovery = %v, want the TAPs cut off", err)
+		}
+		if err := m.Upsert(ctx, guarded("c", "shed-tap-2", "172.30.0.4")); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("upsert after the failed recovery = %v", err)
+		}
+	}
+
+	t.Run("a guarded start during a stalled recovery is refused", func(t *testing.T) {
+		f, m := setup(t)
+		f.mu.Lock()
+		f.applyDelay = time.Hour
+		f.mu.Unlock()
+		done := make(chan error, 1)
+		go func() { done <- m.EndHold(ctx, []Shed{a, b}, limit) }()
+		// Wait until the recovery's apply is running.
+		for deadline := time.Now().Add(limit); len(f.applies()) == 0 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		if len(f.applies()) == 0 {
+			t.Fatal("the recovery's apply never ran")
+		}
+		start := time.Now()
+		err := m.Upsert(ctx, guarded("c", "shed-tap-2", "172.30.0.4"))
+		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("guarded upsert during the recovery = %v, want it refused (503)", err)
+		}
+		if took := time.Since(start); took > limit/2 {
+			t.Errorf("the refusal waited %s for the recovery", took)
+		}
+		if err := m.SetP9Ports(ctx, "a", []uint16{9}); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("9P change during the recovery = %v", err)
+		}
+		failed(t, f, m, <-done)
+		if n := len(f.applies()); n != 1 {
+			t.Errorf("%d applies: a refused change was applied after the failed recovery", n)
+		}
+	})
+
+	t.Run("a listing timeout after a successful apply", func(t *testing.T) {
+		f, m := setup(t)
+		f.mu.Lock()
+		f.listDelay = time.Hour
+		f.mu.Unlock()
+		start := time.Now()
+		err := m.EndHold(ctx, []Shed{a, b}, limit)
+		if took := time.Since(start); took > 3*limit {
+			t.Errorf("the recovery took %s, want about %s", took, limit)
+		}
+		f.mu.Lock()
+		applied := f.applied
+		f.mu.Unlock()
+		if applied != 1 {
+			t.Fatalf("%d applies, want the recovery's apply to have succeeded", applied)
+		}
+		failed(t, f, m, err)
+	})
+
+	t.Run("one deadline for apply and listing", func(t *testing.T) {
+		f, m := setup(t)
+		// Each alone fits in the limit; together they do not.
+		f.mu.Lock()
+		f.applyDelay, f.listDelay = limit*2/3, limit*2/3
+		f.mu.Unlock()
+		start := time.Now()
+		err := m.EndHold(ctx, []Shed{a, b}, limit)
+		if took := time.Since(start); took > limit+limit/2 {
+			t.Errorf("the recovery took %s, want at most about %s", took, limit)
+		}
+		failed(t, f, m, err)
+	})
+
+	t.Run("a table lost during the recovery", func(t *testing.T) {
+		f, m := setup(t)
+		f.mu.Lock()
+		f.loseAfterApply = []string{"inet"}
+		f.mu.Unlock()
+		failed(t, f, m, m.EndHold(ctx, []Shed{a, b}, limit))
+	})
+
+	t.Run("a recovery that verifies ends the hold", func(t *testing.T) {
+		f, m := setup(t)
+		if err := m.EndHold(ctx, []Shed{a, b}, limit); err != nil {
+			t.Fatal(err)
+		}
+		if m.Held() != "" || !m.Verified() || len(f.applies()) != 1 {
+			t.Errorf("held %q, verified %v, %d applies", m.Held(), m.Verified(), len(f.applies()))
+		}
+	})
+}
+
+// Changed is signalled when the guarded sheds or the hold change.
+func TestManagerChanged(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(testConfig(), &fakeRunner{}, Open)
+	drained := func() bool {
+		select {
+		case <-m.Changed():
+			return true
+		default:
+			return false
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		change func()
+	}{
+		{"upsert", func() { _ = m.Upsert(ctx, closedShed("v", "shed-tap-0", "172.30.0.2")) }},
+		{"remove", func() { _ = m.Remove(ctx, "v") }},
+		{"rebuild", func() { _ = m.Rebuild(ctx, nil) }},
+		{"hold", func() { _, _ = m.Hold(ctx, nil, "x") }},
+		{"endhold", func() { _ = m.EndHold(ctx, nil, time.Second) }},
+	} {
+		drained()
+		c.change()
+		if !drained() {
+			t.Errorf("%s did not signal Changed", c.name)
+		}
+	}
+	// An open shed's upsert changes nothing guarded and runs nothing.
+	drained()
+	_ = m.Upsert(ctx, Shed{Name: "o", Profile: Open})
+	if drained() {
+		t.Error("an open upsert signalled Changed")
 	}
 }

@@ -41,41 +41,61 @@ type netpolState struct {
 	// the tables could not be installed; the next successful check sets
 	// them up again.
 	tapsDown bool
-	// scan is the metadata scan of a held rebuild running in the
-	// background (nil when none is): it can stall on the instance
-	// filesystem, so the watch waits for it only briefly, keeps checking
-	// the held tables meanwhile, and starts no second one.
+	// scan is the scan of a held rebuild (the metadata and the VM
+	// processes) running in the background (nil when none is): it can
+	// stall on the instance filesystem or on /proc, so the watch waits for
+	// it only briefly, keeps checking the held tables meanwhile, and starts
+	// no second one.
 	scan chan heldScan
 	// beforeScan, when set, runs at the start of each background metadata
 	// scan (tests stall it).
 	beforeScan func()
-	// lowered are the TAPs set down while held (or tried: quarantine holds
-	// those whose link change failed, retried on every held tick until the
-	// link is down or gone). When the hold ends, those of open sheds move
-	// to openRecover.
+	// lowered are the TAPs set down while held, orphans' included (or
+	// tried: quarantine holds those whose link change failed, retried on
+	// every held tick until the link is down or gone). When the hold ends,
+	// those of open sheds move to openRecover.
 	lowered, quarantine map[string]bool
 	// openRecover are open sheds' TAPs set down while held, to be set up
 	// again; each is retried on every tick until it is up, gone, or no
 	// longer that shed's.
 	openRecover map[string]tapOwner
+	// orphans are this server's VM processes that no readable record
+	// explains (orphanVMs), by pid. They are kept here, apart from the
+	// tables, until each process has exited or its record reads again: while
+	// one runs, its TAP is set down on every held tick and the rules stay
+	// held, whatever happens to the tables meanwhile.
+	orphans map[int]vmProc
+	// orphanLog is what the last held tick logged about the orphans,
+	// procErrLog the last failure to read the VM processes, and endHoldErr
+	// the last failure of a held rebuild (each logged again only when it
+	// changes).
+	orphanLog, procErrLog, endHoldErr string
+	// onWake, when set, runs each time the watch's timer fires (tests count
+	// the wakes).
+	onWake func()
 }
 
-// tapOwner is the shed a TAP belongs to, as its metadata says.
+// tapOwner is a shed's record, as its metadata says: its incarnation, its
+// TAP, and whether it is open.
 type tapOwner struct {
 	name    string
 	created time.Time
 	open    bool
+	tap     string
 }
 
-// heldScan is one metadata scan's result (see networkPolicySheds).
+// heldScan is one scan's result: the metadata (see networkPolicySheds) and
+// this server's VM processes (or why they could not be read).
 type heldScan struct {
-	sheds     []netpolicy.Shed
-	accounted map[string]tapOwner
-	problem   string
+	sheds   []netpolicy.Shed
+	records map[string]tapOwner
+	problem string
+	procs   []vmProc
+	procErr error
 }
 
 // heldScanWait is how long one watch tick waits for a held rebuild's
-// metadata scan before it checks the held tables instead (the scan keeps
+// scan before it checks the held tables instead (the scan keeps
 // running; a later tick takes its result).
 var heldScanWait = 250 * time.Millisecond
 
@@ -127,12 +147,12 @@ func networkPolicyShed(meta *Metadata, profile netpolicy.Profile) netpolicy.Shed
 
 // networkPolicySheds reads every shed's metadata and returns the guarded ones
 // (running or stopped: a stopped shed keeps its TAP, so it keeps its entry),
-// and the TAP of every shed whose metadata was read, whatever its mode.
-// problem is "" when every shed was read, and otherwise says why the
-// returned sheds are not the whole state (the listing failed, or a shed's
-// metadata could not be read; each is logged when logErrors is set).
-func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, accounted map[string]tapOwner, problem string) {
-	accounted = map[string]tapOwner{}
+// and the record of every shed whose metadata was read, whatever its mode,
+// by name. problem is "" when every shed was read, and otherwise says why
+// the returned sheds are not the whole state (the listing failed, or a
+// shed's metadata could not be read; each is logged when logErrors is set).
+func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, records map[string]tapOwner, problem string) {
+	records = map[string]tapOwner{}
 	stop := stallwatch.Watch("listing sheds", c.cfg.InstanceDir)
 	names, unlisted, err := listInstancesCounting(c.cfg.InstanceDir)
 	stop()
@@ -140,7 +160,7 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, acc
 		if logErrors {
 			log.Printf("ERROR: network policy: cannot list sheds to rebuild the rules: %v", err)
 		}
-		return nil, accounted, fmt.Sprintf("the sheds could not be listed (%v)", err)
+		return nil, records, fmt.Sprintf("the sheds could not be listed (%v)", err)
 	}
 	var unreadable []string
 	for _, u := range unlisted {
@@ -173,9 +193,7 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, acc
 			}
 			p = netpolicy.Isolated
 		}
-		if meta.TAPDevice != "" {
-			accounted[meta.TAPDevice] = tapOwner{name: meta.Name, created: meta.CreatedAt, open: !p.Guarded()}
-		}
+		records[meta.Name] = tapOwner{name: meta.Name, created: meta.CreatedAt, open: !p.Guarded(), tap: meta.TAPDevice}
 		if p == netpolicy.Gated && logErrors {
 			log.Printf("Warning: network policy: shed %q is gated, which this build does not enforce; fencing it as none", name)
 		}
@@ -189,9 +207,150 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, acc
 		}
 	}
 	if len(unreadable) > 0 {
-		return sheds, accounted, fmt.Sprintf("the metadata of shed(s) %s could not be read", strings.Join(unreadable, ", "))
+		return sheds, records, fmt.Sprintf("the metadata of shed(s) %s could not be read", strings.Join(unreadable, ", "))
 	}
-	return sheds, accounted, ""
+	return sheds, records, ""
+}
+
+// orphanVMs returns the VM processes (this server's, listVMProcs) that no
+// readable record explains: there is no record of their shed, or its record
+// names another TAP than the one the process holds. Such a VM's shed may be
+// guarded (its record was lost or cannot be read), so the rules cannot be
+// rebuilt without it; the TAP it holds open is verifiably this server's. A
+// TAP with no VM process (a create interrupted before its VM started) is
+// not one: the rebuild drops its stale entries.
+func orphanVMs(procs []vmProc, records map[string]tapOwner) []vmProc {
+	var out []vmProc
+	for _, p := range procs {
+		if !explained(p, records) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// explained reports whether a readable record accounts for p: its shed's,
+// with the TAP p holds (a VM holds none until it is given its network).
+func explained(p vmProc, records map[string]tapOwner) bool {
+	r, ok := records[p.name]
+	return ok && (p.tap == "" || r.tap == p.tap)
+}
+
+// noteOrphans adds VM processes to the orphans, and returns those that were
+// not among them yet.
+func (c *Client) noteOrphans(ps []vmProc) []vmProc {
+	c.netpolSt.mu.Lock()
+	defer c.netpolSt.mu.Unlock()
+	if c.netpolSt.orphans == nil {
+		c.netpolSt.orphans = map[int]vmProc{}
+	}
+	var added []vmProc
+	for _, p := range ps {
+		if cur, ok := c.netpolSt.orphans[p.pid]; ok && cur == p {
+			continue
+		}
+		c.netpolSt.orphans[p.pid] = p
+		added = append(added, p)
+	}
+	return added
+}
+
+// orphanList returns the orphans, by pid.
+func (c *Client) orphanList() []vmProc {
+	c.netpolSt.mu.Lock()
+	defer c.netpolSt.mu.Unlock()
+	out := make([]vmProc, 0, len(c.netpolSt.orphans))
+	for _, p := range c.netpolSt.orphans {
+		out = append(out, p)
+	}
+	slices.SortFunc(out, func(a, b vmProc) int { return a.pid - b.pid })
+	return out
+}
+
+// dropOrphan forgets an orphan (it exited, or its record reads again).
+func (c *Client) dropOrphan(p vmProc) {
+	c.netpolSt.mu.Lock()
+	defer c.netpolSt.mu.Unlock()
+	if cur, ok := c.netpolSt.orphans[p.pid]; ok && cur == p {
+		delete(c.netpolSt.orphans, p.pid)
+	}
+}
+
+// lowerOrphans sets down the TAP of every orphan that still runs (its pid
+// still has its start time, so the TAP it holds open is still its own), and
+// forgets each one that has exited. It runs at the hold and on every held
+// tick, so a TAP set up again by anything else goes down again. An orphan
+// whose process cannot be read is kept, and its TAP left as it is (it was
+// set down when it was found); the hold stays.
+func (c *Client) lowerOrphans() {
+	for _, p := range c.orphanList() {
+		alive, err := c.procAlive(p)
+		switch {
+		case err != nil:
+			log.Printf("ERROR: network policy: cannot tell whether VM %s still runs: %v; the rules stay held", p, err)
+			continue
+		case !alive:
+			log.Printf("Network policy: VM %s, which no readable record explained, has exited", p)
+			c.dropOrphan(p)
+			continue
+		case p.tap == "":
+			continue
+		}
+		err = c.linkState(p.tap, false)
+		var notFound netlink.LinkNotFoundError
+		if err != nil && !errors.As(err, &notFound) {
+			log.Printf("ERROR: network policy: set %s (VM %s) down: %v; retrying while the rules are held", p.tap, p, err)
+		}
+		c.netpolSt.mu.Lock()
+		if c.netpolSt.lowered == nil {
+			c.netpolSt.lowered = map[string]bool{}
+		}
+		c.netpolSt.lowered[p.tap] = true
+		c.netpolSt.mu.Unlock()
+	}
+}
+
+// joinProblems joins two reasons for a hold ("" stands for none).
+func joinProblems(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	}
+	return a + "; " + b
+}
+
+// procProblem is the reason for a hold that this server's VM processes give
+// ("" when there is none): they could not be read (fail closed: a VM no
+// record explains could be among them), or some are orphans (orphanVMs),
+// which are added to the orphans and logged.
+func (c *Client) procProblem(procs []vmProc, procErr error, records map[string]tapOwner) string {
+	if procErr != nil {
+		c.netpolSt.mu.Lock()
+		repeat := c.netpolSt.procErrLog == procErr.Error()
+		c.netpolSt.procErrLog = procErr.Error()
+		c.netpolSt.mu.Unlock()
+		if !repeat {
+			log.Printf("ERROR: network policy: cannot read this server's VM processes (%v); the rules are held (fail closed) until they can be read", procErr)
+		}
+		return fmt.Sprintf("this server's VM processes could not be read (%v)", procErr)
+	}
+	c.netpolSt.mu.Lock()
+	c.netpolSt.procErrLog = ""
+	c.netpolSt.mu.Unlock()
+	orphans := orphanVMs(procs, records)
+	for _, p := range c.noteOrphans(orphans) {
+		log.Printf("ERROR: network policy: VM %s is this server's but no readable record explains it (a metadata file lost or unreadable?): its TAP is set down and the rules are held until it exits or its record reads again", p)
+	}
+	if len(orphans) == 0 {
+		return ""
+	}
+	var names []string
+	for _, p := range orphans {
+		names = append(names, p.String())
+	}
+	return fmt.Sprintf("VM(s) %s of this server have no readable record", strings.Join(names, ", "))
 }
 
 // StartNetworkPolicy installs this server's network-policy tables from the
@@ -205,15 +364,20 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, acc
 // guarded shed's TAP is set up: a previous process may have set them down and
 // exited before its own check restored them.
 //
-// When the sheds cannot all be read, the rules are held instead
-// (holdNetworkPolicy): nothing is rendered from the partial state.
+// When the sheds cannot all be read, or one of this server's VM processes is
+// one no readable record explains (its metadata file was lost, say: a
+// rebuild from the records would drop its fence), or the VM processes cannot
+// be read at all, the rules are held instead (holdNetworkPolicy): nothing is
+// rendered from the partial state.
 func (c *Client) StartNetworkPolicy(ctx context.Context) {
 	if c.netpol == nil {
 		return
 	}
-	sheds, accounted, problem := c.networkPolicySheds(true)
+	sheds, records, problem := c.networkPolicySheds(true)
+	procs, procErr := c.vmProcs(startCheckLimit)
+	problem = joinProblems(problem, c.procProblem(procs, procErr, records))
 	if problem != "" {
-		c.holdNetworkPolicy(ctx, sheds, accounted, problem)
+		c.holdNetworkPolicy(ctx, sheds, problem)
 	} else if err := c.netpol.Rebuild(ctx, sheds); err != nil {
 		log.Printf("ERROR: network policy: could not install tables %s for %d guarded shed(s): %v; setting their TAPs down until the rules apply", c.netpol.TableName(), len(sheds), err)
 		c.setGuardedTAPs(false)
@@ -224,27 +388,23 @@ func (c *Client) StartNetworkPolicy(ctx context.Context) {
 	go c.networkPolicyLoop(ctx, networkPolicyFastInterval, networkPolicyCheckInterval)
 }
 
-// holdNetworkPolicy holds the rules at start (the sheds could not all be
-// read): the Manager keeps this server's tables as they are when both are
-// present, or applies the readable guarded sheds' rules when they are not,
-// and refuses every change that would re-render them. Every TAP in the
-// kernel's addr4 set that no readable metadata accounts for is set down: the
-// set is in this server's own table, so the TAP is this server's, and its
-// shed's mode is unknown. The watch retries the rebuild on every tick.
-func (c *Client) holdNetworkPolicy(ctx context.Context, sheds []netpolicy.Shed, accounted map[string]tapOwner, problem string) {
+// holdNetworkPolicy holds the rules at start: the Manager keeps this
+// server's tables as they are when they are present, or applies the readable
+// guarded sheds' rules when they are not, and refuses every change that
+// would re-render them. The TAP of every orphan VM (one of this server's VM
+// processes no readable record explains) is set down: it is held open by
+// this server's own VM, and its shed's mode is unknown. A readable guarded
+// shed whose rules the kept tables do not all hold is set down too. The
+// watch retries the rebuild on every tick.
+func (c *Client) holdNetworkPolicy(ctx context.Context, sheds []netpolicy.Shed, problem string) {
+	// The orphans' TAPs go down first: their sheds' modes are unknown.
+	c.lowerOrphans()
 	res, err := c.netpol.Hold(ctx, sheds, problem)
-	log.Printf("ERROR: network policy: %s; the rules of tables %s are held: no guarded shed is created, started or deleted, and no 9P change of one is made, until every shed can be read (retried every %s)", problem, c.netpol.TableName(), networkPolicyFastInterval)
-	for _, tap := range res.KernelTAPs {
-		if _, ok := accounted[tap]; ok {
-			continue
-		}
-		log.Printf("ERROR: network policy: %s is in table bridge %s but no readable shed has it; setting it down", tap, c.netpol.TableName())
-		c.quarantineTAP(tap)
-	}
+	log.Printf("ERROR: network policy: %s; the rules of tables %s are held: no guarded shed is created, started or deleted, and no 9P change of one is made, until every shed can be read and every VM of this server is accounted for (retried every %s)", problem, c.netpol.TableName(), networkPolicyFastInterval)
 	// A readable guarded shed whose rules the kept tables do not all hold
 	// is cut off until a complete rebuild verifies them.
 	for _, tap := range res.Unverified {
-		log.Printf("ERROR: network policy: the kept tables %s do not hold every rule of the shed on %s; setting it down until the rules can be rebuilt", c.netpol.TableName(), tap)
+		log.Printf("ERROR: network policy: the kept tables %s do not hold every rule of the shed on %s as this server renders it; setting it down until the rules can be rebuilt", c.netpol.TableName(), tap)
 		c.quarantineTAP(tap)
 	}
 	switch {
@@ -254,7 +414,7 @@ func (c *Client) holdNetworkPolicy(ctx context.Context, sheds []netpolicy.Shed, 
 	case res.TablesKept:
 		log.Printf("Network policy: the tables %s that were present are kept as they are while the rules are held", c.netpol.TableName())
 	case res.Applied:
-		log.Printf("ERROR: network policy: tables bridge/inet %s were absent; applied the %d readable guarded shed(s); a running guarded shed whose metadata cannot be read is not fenced and cannot be found", c.netpol.TableName(), len(sheds))
+		log.Printf("ERROR: network policy: tables bridge/inet %s were absent; applied the %d readable guarded shed(s)", c.netpol.TableName(), len(sheds))
 		c.setGuardedTAPs(true)
 	}
 }
@@ -356,7 +516,8 @@ func (c *Client) retryOpenRecovery() {
 	c.netpolSt.mu.Unlock()
 }
 
-// heldScanResult starts a metadata scan in the background unless one is
+// heldScanResult starts a scan (the metadata and this server's VM
+// processes) in the background unless one is
 // running, and waits for its result for at most heldScanWait; ok is false
 // when it has not finished (it keeps running, and a later call takes its
 // result). Only the watch calls it.
@@ -371,8 +532,9 @@ func (c *Client) heldScanResult() (res heldScan, ok bool) {
 			if before != nil {
 				before()
 			}
-			sheds, accounted, problem := c.networkPolicySheds(false)
-			ch <- heldScan{sheds: sheds, accounted: accounted, problem: problem}
+			sheds, records, problem := c.networkPolicySheds(false)
+			procs, procErr := listVMProcs(c.procRootDir(), c.cfg.SocketDir)
+			ch <- heldScan{sheds: sheds, records: records, problem: problem, procs: procs, procErr: procErr}
 		}()
 	}
 	c.netpolSt.mu.Unlock()
@@ -389,23 +551,78 @@ func (c *Client) heldScanResult() (res heldScan, ok bool) {
 	}
 }
 
-// retryHeldRebuild ends a hold when every shed can now be read: the complete
-// state is rebuilt and applied, and the guarded TAPs are set up (or down when
-// it fails to apply). A TAP set down while held whose shed turns out to be
-// open is set up again. It reports whether the hold ended; it does not wait
-// for a metadata scan that stalls (heldScanResult).
+// retryHeldRebuild ends a hold when every shed can now be read and every VM
+// process of this server is explained by a readable record (no orphan is
+// left: each has exited or its record reads again). The complete state is
+// then applied and verified within the watch's repair limit
+// (Manager.EndHold), and the guarded TAPs are set up once it verifies. When
+// the recovery fails or runs out of time the rules stay held and the TAPs
+// they protect go down, as after any failed repair; the next tick tries
+// again. A TAP set down while held whose shed turns out to be open is set
+// up again. It reports whether the hold ended; it does not wait for a scan
+// that stalls (heldScanResult).
 func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	scan, ok := c.heldScanResult()
-	if !ok || scan.problem != "" {
+	if !ok {
 		return false
 	}
-	// An open shed's TAP set down while held (it was in the kernel's addr4
-	// set with no readable metadata) is to come back up, whatever the
-	// rebuild does; the quarantine of the rest ends with the hold (every
-	// shed is readable, so a TAP no shed accounts for is no shed's).
+	// An orphan whose record reads again is no longer one; one the scan
+	// finds for the first time is set down at once.
+	for _, p := range c.orphanList() {
+		if explained(p, scan.records) {
+			log.Printf("Network policy: VM %s is explained by its record again", p)
+			c.dropOrphan(p)
+		}
+	}
+	// The orphans it finds are set down by the tick (lowerOrphans).
+	c.procProblem(scan.procs, scan.procErr, scan.records)
+	if scan.problem != "" || scan.procErr != nil {
+		return false
+	}
+	if orphans := c.orphanList(); len(orphans) > 0 {
+		var names []string
+		for _, p := range orphans {
+			names = append(names, p.String())
+		}
+		msg := strings.Join(names, ", ")
+		c.netpolSt.mu.Lock()
+		changed := msg != c.netpolSt.orphanLog
+		c.netpolSt.orphanLog = msg
+		c.netpolSt.mu.Unlock()
+		if changed {
+			log.Printf("ERROR: network policy: every shed can be read, but VM(s) %s of this server have no readable record; their TAPs stay down and the rules stay held until they exit or their records read again", msg)
+		}
+		return false
+	}
+	c.netpolSt.mu.Lock()
+	c.netpolSt.orphanLog = ""
+	c.netpolSt.mu.Unlock()
+	if err := c.netpol.EndHold(ctx, scan.sheds, netpolicy.FastCheckLimit); err != nil {
+		c.netpolSt.mu.Lock()
+		repeat := c.netpolSt.endHoldErr == err.Error()
+		c.netpolSt.endHoldErr = err.Error()
+		c.netpolSt.mu.Unlock()
+		if !repeat {
+			log.Printf("ERROR: network policy: every shed can be read again, but tables %s could not be rebuilt and verified within %s: %v; the rules stay held and their TAPs go down (retried every tick)", c.netpol.TableName(), netpolicy.FastCheckLimit, err)
+		}
+		c.quarantineTAPs(c.netpol.HeldTAPs())
+		return false
+	}
+	c.netpolSt.mu.Lock()
+	c.netpolSt.endHoldErr = ""
+	c.netpolSt.mu.Unlock()
+	// An open shed's TAP set down while held (an orphan's, whose record
+	// reads again and is open) is to come back up, whatever the rebuild
+	// does; the quarantine of the rest ends with the hold.
+	byTAP := map[string]tapOwner{}
+	for _, r := range scan.records {
+		if r.tap != "" {
+			byTAP[r.tap] = r
+		}
+	}
 	c.netpolSt.mu.Lock()
 	for tap := range c.netpolSt.lowered {
-		if o, ok := scan.accounted[tap]; ok && o.open {
+		if o, ok := byTAP[tap]; ok && o.open {
 			if c.netpolSt.openRecover == nil {
 				c.netpolSt.openRecover = map[string]tapOwner{}
 			}
@@ -414,13 +631,7 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	}
 	c.netpolSt.lowered, c.netpolSt.quarantine = nil, nil
 	c.netpolSt.mu.Unlock()
-	err := c.netpol.Rebuild(ctx, scan.sheds)
-	log.Printf("Network policy: every shed can be read again; the rules of tables %s are no longer held", c.netpol.TableName())
-	if err != nil {
-		log.Printf("ERROR: network policy: could not install tables %s: %v; setting guarded sheds' TAPs down", c.netpol.TableName(), err)
-		c.setGuardedTAPs(false)
-		return true
-	}
+	log.Printf("Network policy: every shed can be read again and every VM is accounted for; the rules of tables %s are no longer held", c.netpol.TableName())
 	// The guarded TAPs come up only once the rebuilt tables verify.
 	if c.netpol.Needed() {
 		c.raiseIfVerified()
@@ -445,33 +656,72 @@ func (c *Client) raiseIfVerified() bool {
 
 // networkPolicyLoop runs the table watch: every fast interval while a closed
 // shed exists or the rules are held (Manager.FastWatch), and every slow
-// interval otherwise.
+// interval otherwise. Its timer runs at the slow interval unless something
+// needs the fast one (that, or an open shed's TAP still to be set up again,
+// which is retried every fast interval), so a server with no closed shed
+// wakes every slow interval only. Every wake of the slow timer runs the
+// check; a fast wake runs it while FastWatch holds, and otherwise (it is
+// fast only for an open shed's TAP) only once a slow interval has passed
+// since the last check. The Manager's Changed signal makes it choose again
+// at once, so a closed shed created gets the fast watch from its first
+// second.
 func (c *Client) networkPolicyLoop(ctx context.Context, fast, slow time.Duration) {
-	t := time.NewTicker(fast)
+	interval := c.watchInterval(fast, slow)
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	last := time.Now()
+	reset := func() {
+		if next := c.watchInterval(fast, slow); next != interval {
+			interval = next
+			t.Reset(interval)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.netpol.Changed():
+			reset()
 		case now := <-t.C:
-			if c.netpol.FastWatch() || now.Sub(last) >= slow {
+			if c.netpolSt.onWake != nil {
+				c.netpolSt.onWake()
+			}
+			if interval == slow || c.netpol.FastWatch() || now.Sub(last) >= slow {
 				last = now
 				c.checkNetworkPolicy(ctx)
 			} else {
 				c.retryOpenRecovery()
 			}
+			reset()
 		}
 	}
+}
+
+// watchInterval is the table watch's timer: fast while a closed shed exists,
+// the rules are held, or an open shed's TAP is still to be set up again;
+// slow otherwise.
+func (c *Client) watchInterval(fast, slow time.Duration) time.Duration {
+	if c.netpol.FastWatch() {
+		return fast
+	}
+	c.netpolSt.mu.Lock()
+	recovering := len(c.netpolSt.openRecover) > 0
+	c.netpolSt.mu.Unlock()
+	if recovering {
+		return fast
+	}
+	return slow
 }
 
 // checkNetworkPolicy is one run of the table watch. Held: first check the
 // held tables (bounded by FastCheckLimit) and set every held TAP down when
 // they changed or went (or cannot be verified), and retry the TAPs whose
-// quarantine failed; then retry the rebuild (its metadata scan runs in the
-// background, one at a time, and is waited for only briefly), which raises
-// the guarded TAPs only once the rebuilt tables verify. Every tick also
-// retries the open sheds' TAPs to set up again (retryOpenRecovery). Otherwise: while an earlier apply failed (the
+// quarantine failed; then retry the rebuild (its scan of the metadata and
+// the VM processes runs in the background, one at a time, and is waited for
+// only briefly), which raises the guarded TAPs only once the rebuilt tables
+// verify; while the hold lasts, set the orphans' TAPs down again
+// (lowerOrphans). Every tick also retries the open sheds' TAPs to set up
+// again (retryOpenRecovery). Otherwise: while an earlier apply failed (the
 // kernel may still hold an older, more permissive rule set even though both
 // tables exist), or a table differs from what was last applied (missing,
 // flushed, an element removed), log loudly and reapply; when that fails or
@@ -489,7 +739,9 @@ func (c *Client) checkNetworkPolicy(ctx context.Context) {
 			c.quarantineTAPs(c.netpol.HeldTAPs())
 		}
 		c.retryQuarantine()
-		c.retryHeldRebuild(ctx)
+		if !c.retryHeldRebuild(ctx) {
+			c.lowerOrphans()
+		}
 		return
 	}
 	limit := netpolicy.SlowCheckLimit
@@ -646,3 +898,7 @@ func (c *Client) removeNetworkPolicy(ctx context.Context, name string) {
 		log.Printf("Warning: network policy: remove %s: %v (the next successful apply drops it)", name, err)
 	}
 }
+
+// startCheckLimit bounds the start-up scan of this server's VM processes
+// (vmProcs): past it, /proc counts as unreadable and the rules are held.
+const startCheckLimit = 15 * time.Second

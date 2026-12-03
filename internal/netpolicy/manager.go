@@ -3,9 +3,9 @@ package netpolicy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"slices"
 	"sort"
@@ -79,6 +79,32 @@ const SlowCheckLimit = applyTimeout
 // within seconds.
 const FastCheckLimit = 2 * time.Second
 
+// budget bounds the nft calls of one operation: each call runs for at most
+// each, and when until is set every call ends by then, however many there
+// are (one deadline for a whole held recovery).
+type budget struct {
+	each  time.Duration
+	until time.Time
+}
+
+// perCall bounds each nft call by limit.
+func perCall(limit time.Duration) budget { return budget{each: limit} }
+
+// within bounds every nft call together by limit from now.
+func within(limit time.Duration) budget {
+	return budget{each: limit, until: time.Now().Add(limit)}
+}
+
+// ctx is the context of one nft call: not cancelled with parent (a request
+// that ends must not abort an apply half way), and ended by the budget.
+func (b budget) ctx(parent context.Context) (context.Context, context.CancelFunc) {
+	d := b.each
+	if !b.until.IsZero() {
+		d = min(d, time.Until(b.until))
+	}
+	return context.WithTimeout(context.WithoutCancel(parent), d)
+}
+
 // reference is what the kernel held right after the last successful apply:
 // each table's stateless listing (`nft -s list table <family> <name>`).
 type reference struct {
@@ -131,8 +157,14 @@ type Manager struct {
 	// held is why the desired state is not known ("" when it is).
 	held string
 	// heldTAPs are the TAPs set down when the tables change while held: the
-	// kernel's addr4 TAPs at hold time and the readable guarded sheds'.
+	// readable guarded sheds' (and, after a failed recovery, those of the
+	// complete state it tried).
 	heldTAPs []string
+
+	// changed is signalled (without blocking) whenever the desired state or
+	// the hold may have changed, so the table watch can pick its interval
+	// again (Changed).
+	changed chan struct{}
 }
 
 // NewManager returns a Manager for cfg that applies through runner (nil: nft
@@ -145,7 +177,20 @@ func NewManager(cfg Config, runner Runner, defaultProfile Profile) *Manager {
 	if defaultProfile == "" {
 		defaultProfile = Open
 	}
-	return &Manager{cfg: cfg, runner: runner, defaultProfile: defaultProfile, sheds: map[string]Shed{}, applySem: make(chan struct{}, 1)}
+	return &Manager{cfg: cfg, runner: runner, defaultProfile: defaultProfile, sheds: map[string]Shed{}, applySem: make(chan struct{}, 1), changed: make(chan struct{}, 1)}
+}
+
+// Changed is signalled whenever the guarded sheds or the hold may have
+// changed (a pending signal is not repeated): the table watch then reads
+// FastWatch again, so a server whose last closed shed went stops waking
+// every second, and one that gains a closed shed starts at once.
+func (m *Manager) Changed() <-chan struct{} { return m.changed }
+
+func (m *Manager) notify() {
+	select {
+	case m.changed <- struct{}{}:
+	default:
+	}
 }
 
 // TableName is the name of this server's two tables.
@@ -255,6 +300,7 @@ func (m *Manager) Upsert(ctx context.Context, s Shed) error {
 	s.P9Ports = slices.Clone(s.P9Ports)
 	m.sheds[s.Name] = s
 	m.mu.Unlock()
+	m.notify()
 	return m.apply(ctx)
 }
 
@@ -273,6 +319,7 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	}
 	delete(m.sheds, name)
 	m.mu.Unlock()
+	m.notify()
 	return m.apply(ctx)
 }
 
@@ -326,16 +373,25 @@ func (m *Manager) Rebuild(ctx context.Context, sheds []Shed) error {
 	m.mu.Lock()
 	m.setStateLocked(sheds)
 	m.held, m.heldTAPs = "", nil
+	m.mu.Unlock()
+	m.notify()
+	return m.rebuildHeld(ctx, perCall(applyTimeout))
+}
+
+// rebuildHeld brings the kernel in line with the desired state, its nft
+// calls bounded by b; the caller holds the apply slot.
+func (m *Manager) rebuildHeld(ctx context.Context, b budget) error {
+	m.mu.Lock()
 	needed := m.neededLocked()
 	m.mu.Unlock()
 	if needed {
-		return m.applyHeld(ctx, applyTimeout)
+		return m.applyHeld(ctx, b)
 	}
 	if !m.available() {
 		m.setApplied(false, nil)
 		return nil
 	}
-	present, err := m.anyPresent(ctx)
+	present, err := m.anyPresent(ctx, b)
 	if err != nil {
 		// Stale tables may be there: the watch retries the teardown.
 		m.setApplied(true, nil)
@@ -345,7 +401,59 @@ func (m *Manager) Rebuild(ctx context.Context, sheds []Shed) error {
 		m.setApplied(false, nil)
 		return nil
 	}
-	return m.teardownHeld(ctx)
+	return m.teardownHeld(ctx, b)
+}
+
+// EndHold is the table watch's Rebuild of a held Manager: sheds (every shed
+// of the server) become the desired state and are applied, and the hold ends
+// only once the applied tables have been listed and verified. The whole
+// recovery (waiting for the apply slot, the apply and the listing) has one
+// deadline, limit from now (the watch's repair limit, not an ordinary
+// apply's). The Manager stays held throughout, so no guarded change is
+// admitted (Upsert and the rest are refused) while the recovery runs. When
+// the apply fails or runs out of time, or its listing cannot be made or
+// does not hold what was applied (a table lost meanwhile included), the
+// recovery has failed: the Manager stays held (with no reference, so the
+// next check cannot vouch for anything) and every TAP it would set down on
+// a change (HeldTAPs, now including the complete state's guarded TAPs) is
+// the caller's to set down; the next tick retries.
+func (m *Manager) EndHold(ctx context.Context, sheds []Shed, limit time.Duration) error {
+	b := within(limit)
+	sctx, cancel := b.ctx(ctx)
+	ok := m.acquireBy(sctx)
+	cancel()
+	if !ok {
+		return m.enforcementErr("an apply of tables %s has run for more than %s", m.TableName(), limit)
+	}
+	defer m.release()
+	m.mu.Lock()
+	reason := m.held
+	if reason == "" {
+		reason = "the rules could not be rebuilt"
+	}
+	m.setStateLocked(sheds)
+	m.mu.Unlock()
+	err := m.rebuildHeld(ctx, b)
+	m.mu.Lock()
+	if err == nil && m.neededLocked() && m.ref == nil {
+		// Applied, but the listing could not be made in time: nothing
+		// vouches for the tables, so the recovery has not happened.
+		err = m.enforcementErr("tables %s were applied but could not be listed and verified within %s", m.TableName(), limit)
+	}
+	if err == nil {
+		m.held, m.heldTAPs = "", nil
+	} else {
+		m.held = reason
+		taps := slices.Clone(m.heldTAPs)
+		for _, s := range m.sheds {
+			taps = append(taps, s.TAP)
+		}
+		m.heldTAPs = unionSorted(taps, nil)
+		m.ref = nil
+	}
+	m.mu.Unlock()
+	m.notify()
+	return err
 }
 
 // HoldResult is what Hold found and did.
@@ -356,29 +464,26 @@ type HoldResult struct {
 	// Applied: neither table was present, and the readable guarded sheds'
 	// rules were applied.
 	Applied bool
-	// KernelTAPs are the TAPs in the kernel's bridge addr4 set before
-	// anything was done (none when the bridge table was absent).
-	KernelTAPs []string
 	// Unverified are the TAPs of readable guarded sheds whose rules the
-	// kept tables do not all hold (an element, a set or a chain's rules
-	// missing): their policy cannot be verified, so the caller sets them
-	// down until a complete Rebuild.
+	// kept tables do not all hold (an element, a set, a chain or a rule
+	// missing or not the current one): their policy cannot be verified, so
+	// the caller sets them down until a complete Rebuild.
 	Unverified []string
 }
 
 // Hold makes the Manager held for reason: the server could not list its
-// sheds or read one's metadata, so sheds (the readable ones) are not the
-// whole state. Nothing is rendered from it while either of this server's
-// tables is present: what is there is kept as it is, and its listing becomes
-// the reference the watch compares with (a table absent then must stay
-// absent); each readable guarded shed whose rules the kept tables do not all
-// hold (every one, when a table is gone) is reported Unverified. Only when
-// neither table is present (both can be lost only while the server was
-// down) are the readable guarded sheds' rules applied, which loses nothing.
-// Either way the result
-// carries the kernel's addr4 TAPs as found, so the caller can set down every
-// TAP no readable shed accounts for. Upsert, Remove and SetP9Ports of a
-// guarded shed are refused until a complete Rebuild.
+// sheds, read one's metadata, or account for one of its VM processes, so
+// sheds (the readable ones) are not the whole state. Nothing is rendered
+// from it while either of this server's tables is present: what is there is
+// kept as it is, and its listing becomes the reference the watch compares
+// with (a table absent then must stay absent); each readable guarded shed
+// whose rules the kept tables do not all hold (verifyKeptShed; every one,
+// when a table is gone) is reported Unverified. Only when neither table is
+// present (both can be lost only while the server was down) are the
+// readable guarded sheds' rules applied, which loses nothing. The TAPs set
+// down when the held tables change (HeldTAPs) are the readable guarded
+// sheds'. Upsert, Remove and SetP9Ports of a guarded shed are refused until
+// a complete Rebuild or EndHold.
 //
 // An error means the kernel's state could not be read or the readable rules
 // could not be applied; the Manager is held all the same.
@@ -398,8 +503,9 @@ func (m *Manager) Hold(ctx context.Context, sheds []Shed, reason string) (HoldRe
 	for _, s := range m.sheds {
 		readableTAPs = append(readableTAPs, s.TAP)
 	}
-	m.heldTAPs = readableTAPs
+	m.heldTAPs = unionSorted(readableTAPs, nil)
 	m.mu.Unlock()
+	m.notify()
 
 	var res HoldResult
 	if !m.available() {
@@ -409,17 +515,6 @@ func (m *Manager) Hold(ctx context.Context, sheds []Shed, reason string) (HoldRe
 		return res, nil
 	}
 	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
-	taps, err := m.kernelTAPs(lctx)
-	cancel()
-	if err != nil {
-		return res, err
-	}
-	res.KernelTAPs = taps
-	m.mu.Lock()
-	m.heldTAPs = unionSorted(m.heldTAPs, taps)
-	m.mu.Unlock()
-
-	lctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 	ref, _, err := m.list(lctx)
 	cancel()
 	if err != nil {
@@ -431,6 +526,21 @@ func (m *Manager) Hold(ctx context.Context, sheds []Shed, reason string) (HoldRe
 		// the unreadable ones). A shed is verified only when both tables
 		// hold its rules, so with one table gone every readable guarded
 		// shed is Unverified.
+		//
+		// Except the sets whose elements only grant access: host_allow,
+		// its bridge copy for closed sheds (closed_host_allow) and allow4
+		// are set to exactly what is true now (the 9P listeners registered
+		// now, none after a restart, and the configured allow_cidrs). A
+		// kept host_allow could still allow a port whose listener went with
+		// the old process, and that the kernel may give another shed's 9P
+		// listener; removing an element only takes access away, which is
+		// always safe while held.
+		lctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+		ref, err = m.resetGrantingSets(lctx, ref, sheds)
+		cancel()
+		if err != nil {
+			return res, err
+		}
 		m.mu.Lock()
 		m.ref = &ref
 		m.mu.Unlock()
@@ -439,11 +549,7 @@ func (m *Manager) Hold(ctx context.Context, sheds []Shed, reason string) (HoldRe
 			if !s.Profile.Guarded() {
 				continue
 			}
-			// The rule set of this shed alone: everything in it must be in
-			// the kept tables (which may hold more, for the unreadable
-			// sheds).
-			script, err := Render(m.cfg, []Shed{s})
-			if err != nil || verifyListing(script, ref, m.TableName(), false) != "" {
+			if verifyKeptShed(m.cfg, s, ref) != "" {
 				res.Unverified = append(res.Unverified, s.TAP)
 			}
 		}
@@ -453,7 +559,7 @@ func (m *Manager) Hold(ctx context.Context, sheds []Shed, reason string) (HoldRe
 	if !needed {
 		return res, nil
 	}
-	if err := m.applyHeld(ctx, applyTimeout); err != nil {
+	if err := m.applyHeld(ctx, perCall(applyTimeout)); err != nil {
 		return res, err
 	}
 	m.mu.Lock()
@@ -484,7 +590,7 @@ func (m *Manager) Reapply(ctx context.Context) error {
 	if !needed && !pending {
 		return nil
 	}
-	return m.applyHeld(ctx, applyTimeout)
+	return m.applyHeld(ctx, perCall(applyTimeout))
 }
 
 // ErrHeldTablesChanged is Check's error when this server's tables changed
@@ -552,7 +658,7 @@ func (m *Manager) Check(ctx context.Context, limit time.Duration) (repaired stri
 			return "", nil
 		}
 	}
-	if err := m.applyHeld(ctx, limit); err != nil {
+	if err := m.applyHeld(ctx, perCall(limit)); err != nil {
 		return repaired, err
 	}
 	m.mu.Lock()
@@ -565,9 +671,8 @@ func (m *Manager) Check(ctx context.Context, limit time.Duration) (repaired stri
 }
 
 // heldUnverified is Check's answer while held with no reference: nothing to
-// compare the kernel with, so when there are TAPs to protect (a readable
-// guarded shed's, or one in the kernel's addr4 set at hold time) their
-// policy cannot be verified and the caller sets them down.
+// compare the kernel with, so when there are TAPs to protect (HeldTAPs)
+// their policy cannot be verified and the caller sets them down.
 func (m *Manager) heldUnverified(anyTAPs bool) error {
 	if !anyTAPs {
 		return nil
@@ -655,7 +760,7 @@ func (m *Manager) Teardown(ctx context.Context) error {
 	if !m.available() {
 		return nil
 	}
-	return m.teardownHeld(ctx)
+	return m.teardownHeld(ctx, perCall(applyTimeout))
 }
 
 func (m *Manager) acquire() { m.applySem <- struct{}{} }
@@ -688,7 +793,7 @@ func (m *Manager) enforcementErr(format string, args ...any) error {
 func (m *Manager) apply(ctx context.Context) error {
 	m.acquire()
 	defer m.release()
-	return m.applyHeld(ctx, applyTimeout)
+	return m.applyHeld(ctx, perCall(applyTimeout))
 }
 
 // setApplied records the outcome of an apply or teardown.
@@ -700,14 +805,14 @@ func (m *Manager) setApplied(pending bool, ref *reference) {
 }
 
 // applyHeld renders the latest desired state and applies it, or deletes the
-// tables when nothing needs them; the caller holds the apply slot. limit
-// bounds the nft run and, separately, the listing recorded after it. A
+// tables when nothing needs them; the caller holds the apply slot. b bounds
+// the nft run and the listing recorded after it. A
 // listing that fails leaves no reference (the watch reapplies), and does not
 // fail the apply. A listing that lacks part of what was just applied (a
 // reload that changed the tables between the apply and the listing) is not
 // recorded as the reference: the apply fails and stays pending, so the
 // watch reapplies.
-func (m *Manager) applyHeld(ctx context.Context, limit time.Duration) error {
+func (m *Manager) applyHeld(ctx context.Context, b budget) error {
 	m.mu.Lock()
 	needed := m.neededLocked()
 	sheds := make([]Shed, 0, len(m.sheds))
@@ -722,7 +827,7 @@ func (m *Manager) applyHeld(ctx context.Context, limit time.Duration) error {
 			m.setApplied(false, nil)
 			return nil
 		}
-		return m.teardownHeld(ctx)
+		return m.teardownHeld(ctx, b)
 	}
 	if !m.available() {
 		m.setApplied(true, nil)
@@ -733,14 +838,14 @@ func (m *Manager) applyHeld(ctx context.Context, limit time.Duration) error {
 		m.setApplied(true, nil)
 		return m.enforcementErr("%v", err)
 	}
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+	actx, cancel := b.ctx(ctx)
 	out, err := m.runner.Run(actx, script, "-f", "-")
 	cancel()
 	if err != nil {
 		m.setApplied(true, nil)
 		return m.enforcementErr("nft -f: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+	lctx, cancel := b.ctx(ctx)
 	ref, both, lerr := m.list(lctx)
 	cancel()
 	if lerr != nil {
@@ -753,7 +858,7 @@ func (m *Manager) applyHeld(ctx context.Context, limit time.Duration) error {
 		m.setApplied(true, nil)
 		return m.enforcementErr("tables %s went right after they were applied (%s)", m.TableName(), ref.missing(m.TableName()))
 	}
-	if what := verifyListing(script, ref, m.TableName(), true); what != "" {
+	if what := verifyListing(script, ref, m.TableName(), countRules); what != "" {
 		m.setApplied(true, nil)
 		return m.enforcementErr("tables %s changed right after they were applied (%s)", m.TableName(), what)
 	}
@@ -761,8 +866,8 @@ func (m *Manager) applyHeld(ctx context.Context, limit time.Duration) error {
 	return nil
 }
 
-func (m *Manager) teardownHeld(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+func (m *Manager) teardownHeld(ctx context.Context, b budget) error {
+	ctx, cancel := b.ctx(ctx)
 	defer cancel()
 	if out, err := m.runner.Run(ctx, RenderTeardown(m.cfg.ServerName), "-f", "-"); err != nil && !isNotFound(err) {
 		m.setApplied(true, nil)
@@ -772,8 +877,8 @@ func (m *Manager) teardownHeld(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) anyPresent(ctx context.Context) (bool, error) {
-	lctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+func (m *Manager) anyPresent(ctx context.Context, b budget) (bool, error) {
+	lctx, cancel := b.ctx(ctx)
 	defer cancel()
 	ref, _, err := m.list(lctx)
 	if err != nil {
@@ -843,87 +948,125 @@ func isAbsent(out []byte, err error) bool {
 	return strings.Contains(text, "No such file or directory") || strings.Contains(text, "does not exist")
 }
 
-// kernelTAPs returns the TAP of every element of the kernel's bridge addr4
-// set (`nft -j list set bridge <table> addr4`), sorted; none when nft says
-// the bridge table or the set does not exist (isAbsent). Any other failure is
-// an error.
-func (m *Manager) kernelTAPs(ctx context.Context) ([]string, error) {
-	out, err := m.runner.Run(ctx, "", "-j", "list", "set", "bridge", m.TableName(), "addr4")
-	if ctx.Err() != nil {
-		return nil, m.enforcementErr("nft list set bridge %s addr4: no answer in time: %v", m.TableName(), ctx.Err())
-	}
-	if err != nil {
-		if isAbsent(out, err) {
-			return nil, nil
-		}
-		return nil, m.enforcementErr("nft list set bridge %s addr4: %v: %s", m.TableName(), err, strings.TrimSpace(string(out)))
-	}
-	taps, err := ParseAddr4TAPs(out)
-	if err != nil {
-		return nil, m.enforcementErr("nft list set bridge %s addr4: %v", m.TableName(), err)
-	}
-	return taps, nil
-}
-
-// ParseAddr4TAPs reads the TAP names of an addr4 set from nft's JSON listing
-// of it: each element is a concatenation whose first part is the TAP (an
-// element with a timeout or a comment wraps it in "elem"/"val").
-func ParseAddr4TAPs(data []byte) ([]string, error) {
-	var doc struct {
-		Nftables []map[string]json.RawMessage `json:"nftables"`
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, obj := range doc.Nftables {
-		raw, ok := obj["set"]
-		if !ok {
+// resetGrantingSets replaces, in the kept tables, the elements of the sets
+// that only grant access: the inet table's host_allow (the readable guarded
+// sheds' registered 9P ports) and allow4 (the configured allow_cidrs), and
+// the bridge table's closed_host_allow (the readable closed sheds' 9P
+// ports), each only when its table has it, in one transaction, and returns
+// the listing after it. The listing must hold exactly those elements, or it
+// is an error. The caller holds the apply slot.
+func (m *Manager) resetGrantingSets(ctx context.Context, ref reference, sheds []Shed) (reference, error) {
+	table := m.TableName()
+	type setKey struct{ family, name string }
+	want := map[setKey][]string{}
+	var hostAllow, closedHostAllow []string
+	for _, s := range sheds {
+		if !s.Profile.Guarded() {
 			continue
 		}
-		var set struct {
-			Elem []json.RawMessage `json:"elem"`
+		ip, err := ipv4(s.IP, "shed "+s.Name+" IP")
+		if err != nil {
+			return ref, m.enforcementErr("%v", err)
 		}
-		if err := json.Unmarshal(raw, &set); err != nil {
-			return nil, fmt.Errorf("decode set: %w", err)
-		}
-		for _, e := range set.Elem {
-			tap, err := elemTAP(e)
-			if err != nil {
-				return nil, err
-			}
-			if !seen[tap] {
-				seen[tap] = true
-				out = append(out, tap)
+		for _, p := range s.HostPorts() {
+			e := fmt.Sprintf("%s . %d", ip, p)
+			hostAllow = append(hostAllow, e)
+			if s.Profile.Closed() {
+				closedHostAllow = append(closedHostAllow, e)
 			}
 		}
 	}
-	sort.Strings(out)
-	return out, nil
+	if kept, ok := parseTable(ref.inet, "inet", table); ok {
+		if _, ok := kept.sets["host_allow"]; ok {
+			want[setKey{"inet", "host_allow"}] = hostAllow
+		}
+		if _, ok := kept.sets["allow4"]; ok {
+			var nets []*net.IPNet
+			for _, c := range m.cfg.AllowCIDRs {
+				ip, n, err := net.ParseCIDR(strings.TrimSpace(c))
+				if err != nil || ip.To4() == nil {
+					return ref, m.enforcementErr("allow_cidrs entry %q is not an IPv4 CIDR", c)
+				}
+				nets = append(nets, n)
+			}
+			var elems []string
+			for _, n := range uncoveredNets(nets) {
+				elems = append(elems, n.String())
+			}
+			want[setKey{"inet", "allow4"}] = elems
+		}
+	}
+	if kept, ok := parseTable(ref.bridge, "bridge", table); ok {
+		if _, ok := kept.sets["closed_host_allow"]; ok {
+			want[setKey{"bridge", "closed_host_allow"}] = closedHostAllow
+		}
+	}
+	if len(want) == 0 {
+		return ref, nil
+	}
+	keys := make([]setKey, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return keys[i].family+" "+keys[i].name < keys[j].family+" "+keys[j].name
+	})
+	var script strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&script, "flush set %s %s %s\n", k.family, table, k.name)
+		if elems := want[k]; len(elems) > 0 {
+			fmt.Fprintf(&script, "add element %s %s %s { %s }\n", k.family, table, k.name, strings.Join(elems, ", "))
+		}
+	}
+	if out, err := m.runner.Run(ctx, script.String(), "-f", "-"); err != nil {
+		return ref, m.enforcementErr("resetting the sets that grant access in the kept tables %s: %v: %s", table, err, strings.TrimSpace(string(out)))
+	}
+	got, _, err := m.list(ctx)
+	if err != nil {
+		return ref, err
+	}
+	for _, k := range keys {
+		text := got.inet
+		if k.family == "bridge" {
+			text = got.bridge
+		}
+		have, ok := parseTable(text, k.family, table)
+		if !ok {
+			return got, m.enforcementErr("table %s %s went while its sets that grant access were reset", k.family, table)
+		}
+		gs := have.sets[k.name]
+		if gs == nil || !sameElements(k.name == "allow4", want[k], gs.elems) {
+			return got, m.enforcementErr("the kept table %s %s: set %s does not hold exactly what it was reset to", k.family, table, k.name)
+		}
+	}
+	return got, nil
 }
 
-func elemTAP(e json.RawMessage) (string, error) {
-	var concat struct {
-		Concat []json.RawMessage `json:"concat"`
-		Elem   *struct {
-			Val json.RawMessage `json:"val"`
-		} `json:"elem"`
+// sameElements reports whether got holds exactly want's elements (as values;
+// an interval set's as the ranges they cover).
+func sameElements(interval bool, want, got []string) bool {
+	if interval {
+		for _, e := range want {
+			if !coveredBy(e, got) {
+				return false
+			}
+		}
+		for _, e := range got {
+			if !coveredBy(e, want) {
+				return false
+			}
+		}
+		return true
 	}
-	if err := json.Unmarshal(e, &concat); err != nil {
-		return "", fmt.Errorf("decode element %s: %w", e, err)
+	norm := func(elems []string) []string {
+		out := make([]string, 0, len(elems))
+		for _, e := range elems {
+			out = append(out, normElement(e))
+		}
+		slices.Sort(out)
+		return slices.Compact(out)
 	}
-	if concat.Elem != nil {
-		return elemTAP(concat.Elem.Val)
-	}
-	if len(concat.Concat) == 0 {
-		return "", fmt.Errorf("element %s is not an ifname . MAC . address concatenation", e)
-	}
-	var tap string
-	if err := json.Unmarshal(concat.Concat[0], &tap); err != nil || !ifnamePattern.MatchString(tap) {
-		return "", fmt.Errorf("element %s does not start with an interface name", e)
-	}
-	return tap, nil
+	return slices.Equal(norm(want), norm(got))
 }
 
 // unionSorted is the sorted union of a and b, without duplicates.

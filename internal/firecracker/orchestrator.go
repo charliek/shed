@@ -436,7 +436,7 @@ func (b *fcCreator) MountLocalDir(ctx context.Context, req config.CreateShedRequ
 	backend.Status(ctx, "Mounting project directories via 9P...")
 	bridgeIP := b.c.netMgr.Gateway()
 	for _, m := range meta.ProjectMounts {
-		srv, err := b.c.startP9Server(meta.Name, bridgeIP, m.Source, m.Target, m.ReadOnly)
+		srv, err := b.c.startP9Server(meta.Name, bridgeIP, meta.IPAddress, m.Source, m.Target, m.ReadOnly)
 		if err != nil {
 			b.c.stopP9Servers(meta.Name)
 			return fmt.Errorf("failed to start 9P server for %s: %w", m.Source, err)
@@ -731,7 +731,7 @@ func (b *fcStarter) MountLocalDir(ctx context.Context, metaRaw orchestrator.Meta
 	agent := b.c.newAgentClient(meta.Name)
 	bridgeIP := b.c.netMgr.Gateway()
 	for _, m := range meta.ProjectMounts {
-		srv, err := b.c.startP9Server(meta.Name, bridgeIP, m.Source, m.Target, m.ReadOnly)
+		srv, err := b.c.startP9Server(meta.Name, bridgeIP, meta.IPAddress, m.Source, m.Target, m.ReadOnly)
 		if err != nil {
 			b.c.stopP9Servers(meta.Name)
 			return fmt.Errorf("failed to start 9P server on start for %s: %w", m.Source, err)

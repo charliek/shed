@@ -20,6 +20,20 @@ The stop and start commands run locally through the shell. The `-fc` make
 targets are the default only while the table is the dev server's own: a run
 that names another table (another server) and no stop or start command skips
 the stop/start case rather than reach the dev server.
+
+Before the stop, the test records the pid of the process listening on
+`SHED_NETPOL_HTTPS_PORT` on the server's host (the server under test) and
+every shed-server pid there, and gives the stop command that pid as
+`SHED_NETPOL_SERVER_PID`: the command should stop that process only. After
+it, the test fails unless that pid is gone and every other shed-server pid it
+recorded still runs (`stop_check_problem`), so a stop command that reaches
+another server (an earlier run's setting, say) fails loudly.
+
+The table and the SSH target are separate settings, so before a case deletes
+a table or stops a server it checks that the table is the one guarding the
+shed it has just created, and filters the configured bridge
+(`ownership_problem`); a table that is not skips the case rather than touch
+another server's table.
 """
 
 from __future__ import annotations
@@ -107,6 +121,69 @@ def lan_pick_command(bridge: str) -> str:
     excluded = "|".join(sorted({"shed-br", re.escape(bridge), "docker", "br-", "virbr", "veth", "tailscale"}))
     awk = f"$2 !~ /^({excluded})/ {{sub(/\\/.*/, \"\", $4); print $4; exit}}"
     return f"ip -4 -o addr show scope global | awk {shlex.quote(awk)}"
+
+
+def ownership_problem(bridge_listing: str, guarded: Optional[set[str]], table: str, bridge: str, shed_ip: str) -> Optional[str]:
+    """Why the configured table cannot be shown to be the server under test's
+    (None when it can). The table name and the SSH target come from separate
+    settings, so before the test deletes a table or stops a server it checks
+    that the table is the one guarding the shed it has just created: its inet
+    `guarded4` set holds that shed's address (`guarded`, None when the set or
+    the table is missing), and its bridge table filters the configured bridge
+    (`bridge_listing` is `nft list table bridge <table>`, whose chains name
+    their bridge as `meta ibrname != "<bridge>"`)."""
+    if guarded is None:
+        return f"table inet {table} or its guarded4 set is missing"
+    if shed_ip not in guarded:
+        return f"table inet {table} does not hold the test shed's address {shed_ip} (it holds {sorted(guarded)}): it is not this server's"
+    named = set(re.findall(r'meta ibrname != "([^"]+)"', bridge_listing))
+    if not named:
+        return f"table bridge {table} names no bridge"
+    if named != {bridge}:
+        return f"table bridge {table} names bridge {', '.join(sorted(named))}, not {bridge}"
+    return None
+
+
+def listener_pid_command(port: int) -> str:
+    """A host command listing the TCP listeners on port, with their
+    processes (`ss -Htlnp`)."""
+    return f"sudo -n ss -Htlnp {shlex.quote(f'sport = :{port}')}"
+
+
+def parse_listener_pid(ss_output: str) -> Optional[int]:
+    """The one process listening in `ss -Htlnp` output (None when there is
+    none, or more than one process: the server under test cannot be told)."""
+    pids = {int(m) for m in re.findall(r"pid=(\d+)", ss_output)}
+    return pids.pop() if len(pids) == 1 else None
+
+
+SHED_SERVER_PIDS_COMMAND = "ps -eo pid=,comm="
+
+
+def parse_shed_server_pids(ps_output: str) -> set[int]:
+    """The pids of every shed-server process in `ps -eo pid=,comm=` output
+    (a command name that starts with `shed-server`, the dev server's
+    `shed-server-dev` included; the kernel cuts names at 15 characters)."""
+    pids = set()
+    for line in ps_output.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].strip().startswith("shed-server"):
+            pids.add(int(fields[0]))
+    return pids
+
+
+def stop_check_problem(server_pid: int, before: set[int], after: set[int]) -> Optional[str]:
+    """What is wrong with a stop (None when nothing is): the server under
+    test (server_pid, listening on its HTTPS port before the stop) must be
+    gone, and every other shed-server process recorded before the stop must
+    still run."""
+    problems = []
+    if server_pid in after:
+        problems.append(f"the server under test (pid {server_pid}) still runs")
+    stopped = sorted((before - {server_pid}) - after)
+    if stopped:
+        problems.append(f"the stop command also stopped shed-server pid(s) {', '.join(map(str, stopped))}, which are not the server under test")
+    return "; ".join(problems) or None
 
 
 def reapply_wait(any_closed: bool) -> float:

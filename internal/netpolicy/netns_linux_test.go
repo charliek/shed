@@ -16,12 +16,14 @@ package netpolicy
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ const (
 	dialSrcEnv = "SHED_NETNS_SRC"
 	dialNetEnv = "SHED_NETNS_NET" // "udp" for a UDP probe; TCP otherwise
 	queriesEnv = "SHED_NETNS_QUERIES"
+	rawEnv     = "SHED_NETNS_RAW" // "dstmac|srcip|dstip|dport|copies" for a raw frame
 
 	// noReply is the dial helper's exit status when the probe ran and got
 	// no answer (blocked). Any other failure (ip netns exec failing, the
@@ -61,6 +64,12 @@ func TestMain(m *testing.M) {
 		os.Exit(helperDNS())
 	case "count":
 		os.Exit(helperCount())
+	case "raw":
+		os.Exit(helperRaw())
+	case "await":
+		os.Exit(helperAwait())
+	case "send":
+		os.Exit(helperSend())
 	}
 	os.Exit(m.Run())
 }
@@ -70,16 +79,48 @@ func TestMain(m *testing.M) {
 const countQuery = "count?"
 
 // helperListen listens on every address in SHED_NETNS_LISTEN ("tcp4|addr",
-// "tcp6|addr", "echo4|addr" or "udp4|addr", comma-separated), prints
-// "ready", and until killed accepts (and closes) TCP connections, echoes
-// what an echo4 connection sends, and answers every UDP datagram with
-// itself (countQuery with the number of other datagrams it has received).
+// "tcp6|addr", "echo4|addr", "udp4|addr", "udp6|addr" or "late4|addr|file",
+// comma-separated), prints "ready", and until killed accepts (and closes) TCP
+// connections, echoes what an echo4 connection sends, answers every UDP
+// datagram with itself (countQuery with the number of other datagrams it has
+// received), and answers a late4 connection's first request only once the
+// file exists.
 func helperListen() {
 	for _, spec := range strings.Split(os.Getenv(listenEnv), ",") {
 		network, addr, _ := strings.Cut(spec, "|")
 		switch network {
-		case "udp4":
-			pc, err := net.ListenPacket("udp4", addr)
+		case "late4":
+			addr, trigger, _ := strings.Cut(addr, "|")
+			ln, err := net.Listen("tcp4", addr)
+			if err != nil {
+				fmt.Printf("listen %s %s: %v\n", network, addr, err)
+				os.Exit(2)
+			}
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						buf := make([]byte, 512)
+						if _, err := c.Read(buf); err != nil {
+							return
+						}
+						for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+							if _, err := os.Stat(trigger); err == nil {
+								break
+							}
+						}
+						_, _ = c.Write([]byte("late-reply"))
+						time.Sleep(5 * time.Second) // keep it open while the guest waits
+					}()
+				}
+			}()
+			continue
+		case "udp4", "udp6":
+			pc, err := net.ListenPacket(network, addr)
 			if err != nil {
 				fmt.Printf("listen %s %s: %v\n", network, addr, err)
 				os.Exit(2)
@@ -274,7 +315,7 @@ func helperDNS() int {
 // helperCount asks the UDP listener at SHED_NETNS_DIAL how many datagrams
 // it has received and prints the number.
 func helperCount() int {
-	c, err := net.Dial("udp4", os.Getenv(dialEnv))
+	c, err := net.Dial("udp", os.Getenv(dialEnv))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "count: %v\n", err)
 		return 1
@@ -292,6 +333,121 @@ func helperCount() int {
 		return 1
 	}
 	fmt.Println(string(buf[:n]))
+	return 0
+}
+
+// helperRaw sends SHED_NETNS_RAW's frame ("dstmac|srcip|dstip|dport|copies")
+// that many times out of eth0, from its own MAC: an Ethernet frame to dstmac
+// carrying an IPv4 UDP datagram from srcip to dstip:dport. It goes through
+// an AF_PACKET socket, so no route or neighbour entry is involved: the frame
+// is exactly what a guest with raw access to its NIC can send.
+func helperRaw() int {
+	f := strings.Split(os.Getenv(rawEnv), "|")
+	if len(f) != 5 {
+		fmt.Fprintf(os.Stderr, "raw: bad spec %q\n", os.Getenv(rawEnv))
+		return 1
+	}
+	dst, err := net.ParseMAC(f[0])
+	src, dstIP := net.ParseIP(f[1]).To4(), net.ParseIP(f[2]).To4()
+	port, perr := strconv.Atoi(f[3])
+	copies, cerr := strconv.Atoi(f[4])
+	if err != nil || src == nil || dstIP == nil || perr != nil || cerr != nil {
+		fmt.Fprintf(os.Stderr, "raw: bad spec %q\n", os.Getenv(rawEnv))
+		return 1
+	}
+	ifi, err := net.InterfaceByName("eth0")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "raw: %v\n", err)
+		return 1
+	}
+	payload := []byte("raw-probe")
+	udp := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint16(udp[0:], 40000)
+	binary.BigEndian.PutUint16(udp[2:], uint16(port))
+	binary.BigEndian.PutUint16(udp[4:], uint16(len(udp)))
+	copy(udp[8:], payload) // checksum 0: none, which IPv4 allows
+	ip := make([]byte, 20)
+	ip[0], ip[8], ip[9] = 0x45, 64, syscall.IPPROTO_UDP
+	binary.BigEndian.PutUint16(ip[2:], uint16(20+len(udp)))
+	binary.BigEndian.PutUint16(ip[6:], 0x4000) // don't fragment
+	copy(ip[12:], src)
+	copy(ip[16:], dstIP)
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(ip[i:]))
+	}
+	for sum > 0xffff {
+		sum = sum&0xffff + sum>>16
+	}
+	binary.BigEndian.PutUint16(ip[10:], ^uint16(sum))
+	frame := append(append(append(append([]byte{}, dst...), ifi.HardwareAddr...), 0x08, 0x00), append(ip, udp...)...)
+
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, int(htons(syscall.ETH_P_ALL)))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "raw: socket: %v\n", err)
+		return 1
+	}
+	defer syscall.Close(fd)
+	to := &syscall.SockaddrLinklayer{Protocol: htons(syscall.ETH_P_IP), Ifindex: ifi.Index, Halen: 6}
+	copy(to.Addr[:], dst)
+	for i := 0; i < copies; i++ {
+		if err := syscall.Sendto(fd, frame, 0, to); err != nil {
+			fmt.Fprintf(os.Stderr, "raw: send: %v\n", err)
+			return 1
+		}
+	}
+	return 0
+}
+
+func htons(v uint16) uint16 { return v<<8 | v>>8 }
+
+// helperSend sends three UDP datagrams to SHED_NETNS_DIAL (a broadcast
+// address, which Go's UDP sockets may send to, or an IPv6 address with its
+// zone) and exits 0 once they are sent; nothing is awaited.
+func helperSend() int {
+	c, err := net.Dial("udp", os.Getenv(dialEnv))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "send: %v\n", err)
+		return 1
+	}
+	defer c.Close()
+	for i := 0; i < 3; i++ {
+		if _, err := c.Write([]byte("host-probe")); err != nil {
+			fmt.Fprintf(os.Stderr, "send: %v\n", err)
+			return 1
+		}
+	}
+	return 0
+}
+
+// helperAwait dials SHED_NETNS_DIAL, sends a request and prints "sent" (or
+// "refused" and exits 1); then, on a line from stdin, waits up to two
+// seconds for any reply byte and prints "reply <bytes>" or "noreply
+// <reason>".
+func helperAwait() int {
+	c, err := net.DialTimeout("tcp", os.Getenv(dialEnv), 1500*time.Millisecond)
+	if err != nil {
+		fmt.Println("refused")
+		return 1
+	}
+	defer c.Close()
+	if _, err := c.Write([]byte("request\n")); err != nil {
+		fmt.Println("refused")
+		return 1
+	}
+	fmt.Println("sent")
+	in := bufio.NewScanner(os.Stdin)
+	if !in.Scan() {
+		return 1
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	n, err := c.Read(buf)
+	if n > 0 {
+		fmt.Printf("reply %q\n", buf[:n])
+		return 0
+	}
+	fmt.Printf("noreply %v\n", err)
 	return 0
 }
 
@@ -559,6 +715,160 @@ func (tp *topo) expect(ns, addr, src string, want bool) {
 		verdict := map[bool]string{true: "reachable", false: "blocked"}
 		tp.t.Errorf("%s -> %s: got %s, want %s", from, addr, verdict[got], verdict[want])
 	}
+}
+
+// rawUDP sends copies of a raw frame from ns's eth0 (helperRaw).
+func (tp *topo) rawUDP(ns, dstMAC, src, dst string, port, copies int) {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=raw", fmt.Sprintf("%s=%s|%s|%s|%d|%d", rawEnv, dstMAC, src, dst, port, copies))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		tp.t.Fatalf("raw frame from %s: %v: %s", ns, err, out)
+	}
+}
+
+// send sends three datagrams from ns to addr (helperSend).
+func (tp *topo) send(ns, addr string) {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=send", dialEnv+"="+addr)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		tp.t.Fatalf("send from %s to %s: %v: %s", ns, addr, err, out)
+	}
+}
+
+// hostOutput reads a command's output in ns.
+func (tp *topo) output(ns string, args ...string) string {
+	tp.t.Helper()
+	out, err := exec.Command("ip", append([]string{"netns", "exec", tp.ns(ns)}, args...)...).CombinedOutput()
+	if err != nil {
+		tp.t.Fatalf("%s in %s: %v: %s", strings.Join(args, " "), ns, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// setRPFilter sets the host namespace's reverse-path filter (all, default,
+// and each TAP: the kernel uses the larger of all and the interface's).
+func (tp *topo) setRPFilter(value string, taps ...string) {
+	tp.t.Helper()
+	keys := []string{"all", "default", "shed-br0"}
+	keys = append(keys, taps...)
+	for _, k := range keys {
+		tp.run("ip", "netns", "exec", tp.ns("host"), "sysctl", "-qw", "net.ipv4.conf."+k+".rp_filter="+value)
+	}
+}
+
+// linkLocalFrames is the case of a guarded guest that sends raw Ethernet
+// frames to a reserved link-local group address (01:80:C2:00:00:0E, LLDP,
+// which the bridge hands up on the port with no bridge hook at all, and
+// :03, 802.1X, which passes only the bridge family's input hook): the IP
+// layer sees them arrive on the TAP, not on the bridge, past every rule
+// keyed on the bridge (see Render). Each frame carries a UDP datagram to the
+// gateway, to an internet address and to a blocked LAN address, and no
+// listener may receive one, with the reverse-path filter off (the kernel's
+// default, which lets such a packet through) and loose. The same frames to
+// the gateway's own MAC take the normal path, which the rules refuse too
+// (the gateway and the LAN); that the internet listener receives them when
+// internet is allowed (isolated) shows the frames are well formed.
+func linkLocalFrames(t *testing.T, tp *topo, guest, src, tap string, internet bool) {
+	tp.t = t
+	const port, copies = 7301, 3
+	for _, ns := range []string{"host", "wan", "lan"} {
+		tp.listen(ns, fmt.Sprintf("udp4|0.0.0.0:%d", port))
+	}
+	counts := func() map[string]int {
+		local := fmt.Sprintf("127.0.0.1:%d", port)
+		return map[string]int{"host": tp.udpCount("host", local), "wan": tp.udpCount("wan", local), "lan": tp.udpCount("lan", local)}
+	}
+	gwMAC := tp.output("host", "cat", "/sys/class/net/shed-br0/address")
+	saved := tp.output("host", "sysctl", "-n", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.default.rp_filter")
+	defer func() {
+		v := strings.Fields(saved)
+		tp.run("ip", "netns", "exec", tp.ns("host"), "sysctl", "-qw", "net.ipv4.conf.all.rp_filter="+v[0], "net.ipv4.conf.default.rp_filter="+v[1])
+	}()
+	targets := map[string]string{"host": gw, "wan": wanIP, "lan": lanIP}
+	for _, rp := range []string{"0", "2"} {
+		tp.setRPFilter(rp, tap)
+		for _, mac := range []string{"01:80:c2:00:00:0e", "01:80:c2:00:00:03"} {
+			before := counts()
+			for _, dst := range targets {
+				tp.rawUDP(guest, mac, src, dst, port, copies)
+			}
+			time.Sleep(300 * time.Millisecond)
+			after := counts()
+			for ns := range targets {
+				if n := after[ns] - before[ns]; n != 0 {
+					t.Errorf("rp_filter %s: %d datagram(s) sent by %s to %s through %s (a link-local group address) reached %s's listener, want none", rp, n, guest, targets[ns], mac, ns)
+				}
+			}
+		}
+		// The normal path: the gateway's own MAC.
+		before := counts()
+		for _, dst := range targets {
+			tp.rawUDP(guest, gwMAC, src, dst, port, copies)
+		}
+		time.Sleep(300 * time.Millisecond)
+		after := counts()
+		for ns := range targets {
+			want := 0
+			if ns == "wan" && internet {
+				want = copies
+			}
+			if n := after[ns] - before[ns]; n != want {
+				t.Errorf("rp_filter %s: %d datagram(s) sent by %s to %s through the gateway's MAC reached %s's listener, want %d", rp, n, guest, targets[ns], ns, want)
+			}
+		}
+	}
+}
+
+// awaiting is a connection an await helper has made and sent a request on.
+type awaiting struct {
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	out   *bufio.Reader
+}
+
+// await opens a connection from ns to addr and sends a request on it (nil
+// when it does not open).
+func (tp *topo) await(ns, addr string) *awaiting {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=await", dialEnv+"="+addr)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		tp.t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		tp.t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		tp.t.Fatal(err)
+	}
+	a := &awaiting{cmd: cmd, stdin: stdin, out: bufio.NewReader(stdout)}
+	tp.t.Cleanup(func() {
+		_ = a.stdin.Close()
+		_ = a.cmd.Process.Kill()
+		_ = a.cmd.Wait()
+	})
+	if line, _ := a.out.ReadString('\n'); strings.TrimSpace(line) != "sent" {
+		return nil
+	}
+	return a
+}
+
+// result waits for the reply (helperAwait) and returns what came back.
+func (a *awaiting) result(t *testing.T) string {
+	t.Helper()
+	if _, err := io.WriteString(a.stdin, "go\n"); err != nil {
+		t.Fatalf("await helper: %v", err)
+	}
+	line, err := a.out.ReadString('\n')
+	if err != nil {
+		t.Fatalf("await helper: %v", err)
+	}
+	return strings.TrimSpace(line)
 }
 
 // nsRunner is the only way this test runs nft: always inside the host
@@ -866,6 +1176,9 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 		tp.t = t
 		tp.expect("g1", ll, "", false)
 	})
+	t.Run("frames to link-local group addresses reach nothing", func(t *testing.T) {
+		linkLocalFrames(t, tp, "g1", g1IP, "shed-tap-0", true)
+	})
 	t.Run("allow_cidrs is forward-only", func(t *testing.T) {
 		tp.t = t
 		withAllow := cfg
@@ -878,6 +1191,20 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 		tp.expect("g1", at(tsIP), "", false)
 		tp.expect("g1", "192.168.77.1:7001", "", false) // the host itself stays closed
 		tp.expect("g1", at(wanIP), "", true)
+	})
+	t.Run("kept tables vouch for every shed when held", func(t *testing.T) {
+		// The real listing of a rule set with no closed shed holds each
+		// guarded shed's rules, rule by rule (sameRules).
+		withAllow := cfg
+		withAllow.AllowCIDRs = []string{"192.168.77.0/24"}
+		held := NewManager(withAllow, runner, Open)
+		res, err := held.Hold(ctx, sheds, "a test hold")
+		if err != nil || !res.TablesKept || len(res.Unverified) != 0 {
+			t.Errorf("hold over the applied tables = %+v, %v; want kept with every shed verified", res, err)
+		}
+		if _, err := held.Check(ctx, FastCheckLimit); err != nil {
+			t.Errorf("quiet held check = %v", err)
+		}
 	})
 	t.Run("removal makes the guest open", func(t *testing.T) {
 		tp.t = t
@@ -1057,36 +1384,144 @@ func TestNetnsNoneMode(t *testing.T) {
 		tp.expect("g3", at(lanIP), "", false)
 		tp.expect("g3", hostPort(7001), "", false)
 	})
-
-	// The gap cases: delete one table, open a connection from g1 while it is
-	// gone, let the watch repair it, and the connection must be dead.
-	gap := func(t *testing.T, family, target, src string) {
+	t.Run("frames to link-local group addresses reach nothing", func(t *testing.T) {
+		linkLocalFrames(t, tp, "g1", g1IP, "shed-tap-0", false)
+	})
+	t.Run("the host's broadcast and IPv6 reach nothing", func(t *testing.T) {
+		// What the host itself sends on the bridge that is not a reply
+		// to the guest: an IPv4 broadcast to the bridge's subnet, IPv6 to
+		// all nodes on the link, and IPv6 to the guest's own link-local
+		// address. None of it may reach the none guest; the open guest
+		// beside it receives each (the control: they were sent).
 		tp.t = t
-		if _, err := runner.Run(ctx, "", "delete", "table", family, table); err != nil {
-			t.Fatalf("delete table %s: %v", family, err)
+		const v4, v6 = 7310, 7311
+		for _, ns := range []string{"g1", "g2"} {
+			tp.listen(ns, fmt.Sprintf("udp4|0.0.0.0:%d", v4), fmt.Sprintf("udp6|[::]:%d", v6))
+		}
+		count := func(ns string) (int, int) {
+			return tp.udpCount(ns, fmt.Sprintf("127.0.0.1:%d", v4)), tp.udpCount(ns, fmt.Sprintf("[::1]:%d", v6))
+		}
+		g1v4, g1v6 := count("g1")
+		g2v4, g2v6 := count("g2")
+		tp.send("host", fmt.Sprintf("172.30.0.255:%d", v4))
+		tp.send("host", fmt.Sprintf("[ff02::1%%shed-br0]:%d", v6))
+		tp.send("host", fmt.Sprintf("[fe80::2%%shed-br0]:%d", v6)) // g1's own
+		tp.send("host", fmt.Sprintf("[fe80::3%%shed-br0]:%d", v6)) // g2's own
+		time.Sleep(1500 * time.Millisecond)                        // neighbour discovery for the unicasts
+		n1v4, n1v6 := count("g1")
+		n2v4, n2v6 := count("g2")
+		if n2v4-g2v4 != 3 || n2v6-g2v6 != 6 {
+			t.Fatalf("control: the open guest received %d broadcast and %d IPv6 datagram(s), want 3 and 6", n2v4-g2v4, n2v6-g2v6)
+		}
+		if n1v4 != g1v4 {
+			t.Errorf("the none guest received %d of the host's broadcast datagrams, want none", n1v4-g1v4)
+		}
+		if n1v6 != g1v6 {
+			t.Errorf("the none guest received %d of the host's IPv6 datagrams, want none", n1v6-g1v6)
+		}
+	})
+
+	// repairedBoth runs the watch, which must repair (it names the first
+	// difference it found, a missing table), and checks every table of
+	// families is back.
+	repairedBoth := func(t *testing.T, families []string) {
+		t.Helper()
+		repaired, err := m.Check(ctx, FastCheckLimit)
+		if err != nil || !strings.Contains(repaired, families[0]) {
+			t.Fatalf("watch = %q, %v; want the %v tables repaired", repaired, err, families)
+		}
+		for _, family := range families {
+			if _, err := runner.Run(ctx, "", "list", "table", family, table); err != nil {
+				t.Fatalf("table %s %s not back after the repair: %v", family, table, err)
+			}
+		}
+	}
+	// The gap cases: delete tables, open a connection from g1 while they are
+	// gone, let the watch repair them, and the connection must be dead.
+	gap := func(t *testing.T, families []string, target, src string) {
+		tp.t = t
+		for _, family := range families {
+			if _, err := runner.Run(ctx, "", "delete", "table", family, table); err != nil {
+				t.Fatalf("delete table %s: %v", family, err)
+			}
 		}
 		h := tp.hold("g1", target, src)
 		if h == nil {
-			t.Fatalf("g1 could not open %s (from %q) while table %s was gone: the gap case proves nothing", target, src, family)
+			t.Fatalf("g1 could not open %s (from %q) while tables %v were gone: the gap case proves nothing", target, src, families)
 		}
 		if !h.alive(t) {
 			t.Fatal("the gap connection is dead before the repair")
 		}
-		repaired, err := m.Check(ctx, FastCheckLimit)
-		if err != nil || !strings.Contains(repaired, family) {
-			t.Fatalf("watch = %q, %v; want the %s table repaired", repaired, err, family)
-		}
+		repairedBoth(t, families)
 		if h.alive(t) {
-			t.Errorf("a connection g1 opened while table %s was gone still works after the repair", family)
+			t.Errorf("a connection g1 opened while tables %v were gone still works after the repair", families)
 		}
 		tp.expect("g1", at(wanIP), "", false)
 		tp.expect("g1", hostPort(7002), "", true)
 	}
-	t.Run("inet table deleted: internet connection from the gap dies", func(t *testing.T) {
-		gap(t, "inet", wanIP+":7200", "")
+	both := []string{"bridge", "inet"}
+	t.Run("inet table deleted alone: the bridge port still keeps it closed", func(t *testing.T) {
+		// What the bridge sends out of g1's TAP is filtered by the bridge
+		// table, so with only the inet table gone no reply reaches g1:
+		// it opens nothing (the host's 9P replies still pass).
+		tp.t = t
+		if _, err := runner.Run(ctx, "", "delete", "table", "inet", table); err != nil {
+			t.Fatal(err)
+		}
+		tp.expect("g1", wanIP+":7200", "", false)
+		tp.expect("g1", hostPort(7201), "", false)
+		tp.expect("g1", hostPort(7002), "", true)
+		repaired, err := m.Check(ctx, FastCheckLimit)
+		if err != nil || !strings.Contains(repaired, "inet") {
+			t.Fatalf("watch = %q, %v; want the inet table repaired", repaired, err)
+		}
 	})
-	t.Run("inet table deleted: host connection from the gap dies", func(t *testing.T) {
-		gap(t, "inet", hostPort(7201), "")
+	t.Run("both tables deleted: internet connection from the gap dies", func(t *testing.T) {
+		gap(t, both, wanIP+":7200", "")
+	})
+	t.Run("both tables deleted: host connection from the gap dies", func(t *testing.T) {
+		gap(t, both, hostPort(7201), "")
+	})
+	t.Run("both tables deleted: a host reply held until after the repair never arrives", func(t *testing.T) {
+		// g1 opens a connection to a host listener while both tables are
+		// gone and sends a request; the listener answers only once the
+		// tables are back. The reply is the host's own packet (output),
+		// not the guest's (input), so no input rule can stop it: the
+		// bridge table's post chain does, on g1's port.
+		tp.t = t
+		trigger := filepath.Join(t.TempDir(), "answer")
+		tp.listen("host", "late4|0.0.0.0:7202|"+trigger)
+		// Control: an open guest gets the late reply.
+		ctl := tp.await("g2", hostPort(7202))
+		if ctl == nil {
+			t.Fatal("control: g2 could not reach the late listener")
+		}
+		if err := os.WriteFile(trigger, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := ctl.result(t); !strings.HasPrefix(got, "reply ") {
+			t.Fatalf("control: g2 got %q, want the late reply", got)
+		}
+		if err := os.Remove(trigger); err != nil {
+			t.Fatal(err)
+		}
+		for _, family := range both {
+			if _, err := runner.Run(ctx, "", "delete", "table", family, table); err != nil {
+				t.Fatalf("delete table %s: %v", family, err)
+			}
+		}
+		a := tp.await("g1", hostPort(7202))
+		if a == nil {
+			t.Fatal("g1 could not open a connection while the tables were gone: the case proves nothing")
+		}
+		repairedBoth(t, both)
+		if err := os.WriteFile(trigger, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.result(t); !strings.HasPrefix(got, "noreply") {
+			t.Errorf("g1 got %q after the repair, want no reply bytes", got)
+		}
+		tp.expect("g1", hostPort(7002), "", true)
 	})
 	t.Run("bridge table deleted: a spoofed connection from the gap dies", func(t *testing.T) {
 		// With only the bridge table gone, closed4 still holds g1's own
@@ -1094,7 +1529,7 @@ func TestNetnsNoneMode(t *testing.T) {
 		tp.t = t
 		tp.ipn("g1", "addr", "add", "172.30.0.9/24", "dev", "eth0")
 		defer tp.ipn("g1", "addr", "del", "172.30.0.9/24", "dev", "eth0")
-		gap(t, "bridge", wanIP+":7200", "172.30.0.9")
+		gap(t, []string{"bridge"}, wanIP+":7200", "172.30.0.9")
 	})
 
 	t.Run("a repair that fails or hangs is reported within the limit", func(t *testing.T) {

@@ -213,6 +213,12 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	// the server's filesystem), and before the SSE branch, so a refusal is
 	// always a plain 403.
 	if caller.IsClient() {
+		// A mode it names explicitly must be one this server can give
+		// before it is compared with the client's pinned mode: an unknown
+		// mode is a 400 and an unsupported one a 422, never a 403.
+		if req.Network != "" && !s.networkModeOK(w, req.Network) {
+			return
+		}
 		if rule := s.clientCreateRefusal(caller, &req); rule != "" {
 			writePolicyViolation(w, caller, rule)
 			return
