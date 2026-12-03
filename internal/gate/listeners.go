@@ -1,0 +1,225 @@
+package gate
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"time"
+
+	"github.com/charliek/shed/internal/gate/policy"
+)
+
+// admitReason is the audit reason of a carried connection.
+func admitReason(verdict string) string {
+	if verdict == VerdictWouldDeny {
+		return ReasonNotInRules
+	}
+	return ReasonInRules
+}
+
+// accepted is a guest connection admitted at accept: bound to the shed
+// incarnation at its source then, registered (so SetState's revocation
+// reaches it) and counted toward the cap, before its handler runs.
+type accepted struct {
+	raw *net.TCPConn
+	src netip.Addr
+	s   *shed           // the incarnation at accept
+	t   *tracked        // its registration
+	p   *pair           // the guest and, later, the upstream
+	ctx context.Context // its resolution and dial; revocation cancels it
+}
+
+// admitAccepted binds and registers raw, accepted on the listener for
+// proto, to the incarnation at its source now. The accept loop calls it
+// before it starts the handler, so a SetState that removes or replaces the
+// incarnation afterwards reaches the connection, however late its handler
+// runs: it is never served as the next incarnation at that address. On
+// refusal (no shed at the source, a refused policy, the cap) it audits,
+// resets the guest and returns nil.
+func (g *Gate) admitAccepted(raw *net.TCPConn, proto string) *accepted {
+	port := 0
+	if proto == ProtoTLS {
+		port = 443
+	}
+	refuse := func(s *shed, src netip.Addr, why string) *accepted {
+		if proto == ProtoDNS {
+			if why == ReasonUnknownSource || why == ReasonNoPolicy {
+				g.auditUnknownDNS(src, s, why)
+			} else {
+				g.auditDNS(s, src, "", "", VerdictDeny, why, "", "")
+			}
+		} else {
+			g.auditConn(s, src, proto, VerdictDeny, why, "", port, netip.AddrPort{})
+		}
+		reset(raw)
+		return nil
+	}
+	src := srcOf(raw)
+	s, why := g.lookup(src)
+	if why != "" {
+		return refuse(s, src, why)
+	}
+	ctx, cancel := context.WithCancel(g.ctx)
+	p := &pair{guest: raw, cancel: cancel}
+	t, why := g.open(src, s, p.kill)
+	if t == nil {
+		cancel()
+		return refuse(s, src, why)
+	}
+	return &accepted{raw: raw, src: src, s: s, t: t, p: p, ctx: ctx}
+}
+
+// handleTLS serves a redirected port-443 connection: it reads the server
+// name from the ClientHello (nothing is written to the guest), checks it
+// against the shed's current rules, resolves and dials it itself on port
+// 443, and passes every byte through, the hello included. No server name, a
+// name the rules do not cover, or anything that is not a ClientHello: reset.
+func (g *Gate) handleTLS(a *accepted) {
+	const port = 443
+	raw, src, s, t, p, ctx := a.raw, a.src, a.s, a.t, a.p, a.ctx
+	defer p.cancel()
+	defer g.release(t)
+
+	act := newActivity()
+	guest := newMetered(raw, g.lim.StreamIdleTimeout, act)
+	guest.setFixed(time.Now().Add(g.lim.HeadTimeout))
+	sni, hello, err := readClientHello(guest)
+	guest.setFixed(time.Time{})
+	if err != nil {
+		reason := ReasonNotTLS
+		switch {
+		case errors.Is(err, errNoServerName):
+			reason = ReasonNoServerName
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			reason = ReasonTimeout
+		}
+		g.auditConn(s, src, ProtoTLS, VerdictDeny, reason, "", port, netip.AddrPort{})
+		reset(raw)
+		return
+	}
+	name, err := policy.CanonicalName(sni)
+	if err != nil {
+		g.auditConn(s, src, ProtoTLS, VerdictDeny, ReasonBadName, sanitize(sni), port, netip.AddrPort{})
+		reset(raw)
+		return
+	}
+	// Decide against the state as it is now, not as it was when the socket
+	// opened: a rule removed in between must not cause a lookup or a dial.
+	cur, _, verdict, reason := g.claim(t, ProtoTLS, port, func(cur *shed) (string, string, string) {
+		v := verdictFor(cur.pol, name, port, ProtoTLS)
+		if v == VerdictDeny {
+			return name, v, ReasonNotInRules
+		}
+		return name, v, ""
+	})
+	if cur != nil {
+		s = cur
+	}
+	if verdict == VerdictDeny {
+		g.auditConn(s, src, ProtoTLS, VerdictDeny, reason, name, port, netip.AddrPort{})
+		reset(raw)
+		return
+	}
+	up, ap, reason := g.dialName(ctx, name, port)
+	if up == nil {
+		g.auditConn(s, src, ProtoTLS, VerdictDeny, reason, name, port, ap)
+		reset(raw)
+		return
+	}
+	if !g.admit(t, name, port, ProtoTLS) {
+		_ = up.Close()
+		g.auditConn(s, src, ProtoTLS, VerdictDeny, ReasonRevoked, name, port, ap)
+		reset(raw)
+		return
+	}
+	if !p.setUp(up) {
+		return
+	}
+	g.auditConn(s, src, ProtoTLS, verdict, admitReason(verdict), name, port, ap)
+	start := g.now()
+	upM := newMetered(up, g.lim.StreamIdleTimeout, act)
+	if _, err := upM.Write(hello); err != nil {
+		p.kill()
+	} else {
+		splice(guest, guest, upM, upM)
+	}
+	revoked := g.release(t)
+	g.auditClose(s, src, ProtoTLS, verdict, name, port, ap, upM.wr.Load(), upM.rd.Load(), start, revoked)
+}
+
+// handleTCP serves a redirected connection on any port but 80, 443 and 53.
+// It admits the original destination only when the gate itself resolved
+// one of the shed's exact-host names to that address (still within the
+// record's lifetime) and a current rule for that name lists the port (R4).
+// It admits an address and a port: the bytes are not inspected.
+func (g *Gate) handleTCP(a *accepted) {
+	raw, src, s, t, p, ctx := a.raw, a.src, a.s, a.t, a.p, a.ctx
+	defer p.cancel()
+	defer g.release(t)
+
+	dst, err := g.cfg.OriginalDst(raw)
+	if err != nil || !dst.IsValid() {
+		g.auditConn(s, src, ProtoTCP, VerdictDeny, ReasonNoOriginalDestination, "", 0, netip.AddrPort{})
+		reset(raw)
+		return
+	}
+	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+	port := int(dst.Port())
+	now := g.now()
+	cur, host, verdict, reason := g.claim(t, ProtoTCP, port, func(cur *shed) (string, string, string) {
+		names := g.mem.names(cur.key, dst.Addr(), now)
+		for _, n := range names {
+			if cur.pol.PortRule(n, port) {
+				return n, VerdictAllow, ReasonInRules
+			}
+		}
+		if len(names) == 0 {
+			return "", VerdictDeny, ReasonNotResolved
+		}
+		if cur.pol.Audit {
+			return names[0], VerdictWouldDeny, ReasonNotInRules
+		}
+		return names[0], VerdictDeny, ReasonNotInRules
+	})
+	if cur != nil {
+		s = cur
+	}
+	if verdict == VerdictDeny {
+		g.auditConn(s, src, ProtoTCP, VerdictDeny, reason, host, port, dst)
+		reset(raw)
+		return
+	}
+	up, err := g.dial(ctx, dst)
+	if err != nil {
+		reason := ReasonUpstreamUnreachable
+		var ge *guardError
+		switch {
+		case errors.As(err, &ge):
+			reason = ReasonBlockedAddress
+		case ctx.Err() != nil:
+			reason = ReasonRevoked
+		}
+		g.auditConn(s, src, ProtoTCP, VerdictDeny, reason, host, port, dst)
+		reset(raw)
+		return
+	}
+	if !g.admit(t, host, port, ProtoTCP) {
+		_ = up.Close()
+		g.auditConn(s, src, ProtoTCP, VerdictDeny, ReasonRevoked, host, port, dst)
+		reset(raw)
+		return
+	}
+	if !p.setUp(up) {
+		return
+	}
+	g.auditConn(s, src, ProtoTCP, verdict, admitReason(verdict), host, port, dst)
+	start := g.now()
+	act := newActivity()
+	guest := newMetered(raw, g.lim.StreamIdleTimeout, act)
+	upM := newMetered(up, g.lim.StreamIdleTimeout, act)
+	splice(guest, guest, upM, upM)
+	revoked := g.release(t)
+	g.auditClose(s, src, ProtoTCP, verdict, host, port, dst, upM.wr.Load(), upM.rd.Load(), start, revoked)
+}
