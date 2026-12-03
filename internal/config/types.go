@@ -392,8 +392,8 @@ const (
 	// multicast ranges, and no IPv6. Firecracker and remote only.
 	NetworkProfileIsolated = "isolated"
 	// NetworkProfileGated lets the guest reach only the hosts in its rule
-	// sets, through the gate. Known to this build but enforced by no backend
-	// yet: every create and config naming it is refused.
+	// sets, through the gate (plan 043). Firecracker only: its fence
+	// redirects the guest's TCP and DNS to the gate.
 	NetworkProfileGated = "gated"
 	// NetworkProfileNone gives the guest no network at all: an address and a
 	// link, and nothing it can reach but the host directories it was given.
@@ -405,9 +405,9 @@ const (
 // them.
 var NetworkProfiles = []string{NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileGated, NetworkProfileNone}
 
-// FirecrackerNetworkModes are the modes the Firecracker backend enforces.
-// gated joins them when the gate ships.
-var FirecrackerNetworkModes = []string{NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileNone}
+// FirecrackerNetworkModes are the modes the Firecracker backend enforces:
+// all four (a gated create still answers 503 when the gate cannot run).
+var FirecrackerNetworkModes = []string{NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileGated, NetworkProfileNone}
 
 // VZNetworkModes are the modes the VZ backend enforces: open only (vmnet's
 // NAT belongs to macOS).

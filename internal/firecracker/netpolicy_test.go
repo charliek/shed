@@ -54,6 +54,9 @@ type fakeNFT struct {
 	// absent: families whose table is gone from the listings (the other
 	// stays).
 	absent map[string]bool
+	// onRun, when set, sees every call first (tests order it among other
+	// events).
+	onRun func(stdin string, args []string)
 }
 
 // fakeEditSets applies a set edit ("flush set <family> <t> <set>" and "add
@@ -121,6 +124,9 @@ func fakeTableText(script, family string) string {
 }
 
 func (f *fakeNFT) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	if f.onRun != nil {
+		f.onRun(stdin, args)
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, strings.Join(args, " "))
 	hang := f.hang || (f.applyHang && len(args) > 0 && args[0] == "-f" && !strings.HasPrefix(stdin, "flush set "))
@@ -196,7 +202,7 @@ func (f *fakeNFT) callCount() int {
 // records the TAP up/down calls.
 func withFakeNetpol(c *Client, def netpolicy.Profile) (*fakeNFT, *[]string) {
 	f := &fakeNFT{}
-	c.netpol = netpolicy.NewManager(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1"}, f, def)
+	c.netpol = netpolicy.NewManager(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1", Gate: netpolicy.GatePorts{HTTP: 15080, TLS: 15443, TCP: 15000, DNS: 15353}}, f, def)
 	// An empty process table: no VM of this server runs unless a test
 	// says so (fakeVM).
 	// Beside the test's instance directory (inside the test's temporary
@@ -292,9 +298,9 @@ func TestNetpolResolveProfileDefaultsToServer(t *testing.T) {
 	if _, err := c.resolveNetworkProfile("proxy-only"); !errors.Is(err, config.ErrInvalidShedRequestSentinel) {
 		t.Errorf("unknown = %v", err)
 	}
-	// gated is known and refused (422): nothing renders the gate yet.
-	if _, err := c.resolveNetworkProfile("gated"); !errors.Is(err, config.ErrNetworkProfileUnsupportedSentinel) {
-		t.Errorf("gated = %v, want the unsupported sentinel", err)
+	// Firecracker enforces gated.
+	if p, err := c.resolveNetworkProfile("gated"); err != nil || p != netpolicy.Gated {
+		t.Errorf("gated = %q, %v", p, err)
 	}
 }
 
@@ -748,9 +754,9 @@ func TestNetpolLoopStopsWithContext(t *testing.T) {
 	}
 }
 
-// none is a guarded shed in closed4; a stored gated shed (a rollback from a
-// later build) is fenced the same way, never as isolated or open.
-func TestNetpolNoneAndStoredGatedAreClosed(t *testing.T) {
+// none is a guarded shed in closed4; a gated shed is in gated4 (redirected
+// to the gate), never closed4, isolated or open; both make the watch fast.
+func TestNetpolNoneAndGatedAreFenced(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
 	f, links := withFakeNetpol(c, netpolicy.Open)
 	writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 0)
@@ -760,11 +766,16 @@ func TestNetpolNoneAndStoredGatedAreClosed(t *testing.T) {
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
 	script := f.last(t)
-	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3, 172.30.0.2 }") {
-		t.Errorf("closed4 should hold the none and the gated shed only:\n%s", script)
+	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }") {
+		t.Errorf("closed4 should hold the none shed only:\n%s", script)
 	}
-	// The stored gated shed's TAP is not raised: no gate holds its state.
-	if got := strings.Join(*links, ","); got != "fc-tap-2 up,fc-tap-0 up" {
+	if !strings.Contains(script, "set gated4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3 }") ||
+		!strings.Contains(script, "| 0x04000000 dnat ip to 172.30.0.1:15000") {
+		t.Errorf("gated4 should hold the gated shed, redirected to the gate's ports:\n%s", script)
+	}
+	// The gated shed's TAP is set down before the rules apply and not
+	// raised: no gate holds its state.
+	if got := strings.Join(*links, ","); got != "fc-tap-1 down,fc-tap-2 up,fc-tap-0 up" {
 		t.Errorf("links = %q", got)
 	}
 	if !c.netpol.FastWatch() {

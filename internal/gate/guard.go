@@ -8,15 +8,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netpolicy/blocklist"
 )
 
-// blockedPrefixes is the fence's blocklist (netpolicy.BlockedCIDRs): the
+// blockedPrefixes is the fence's blocklist (blocklist.CIDRs): the
 // gate refuses to connect a shed to any of it, as the fence refuses to
 // forward to it.
 var blockedPrefixes = func() []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(netpolicy.BlockedCIDRs))
-	for _, s := range netpolicy.BlockedCIDRs {
+	out := make([]netip.Prefix, 0, len(blocklist.CIDRs))
+	for _, s := range blocklist.CIDRs {
 		out = append(out, netip.MustParsePrefix(s))
 	}
 	return out

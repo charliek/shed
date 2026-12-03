@@ -3,6 +3,7 @@ package gate
 import (
 	"bufio"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -308,6 +309,45 @@ func TestTCPListener(t *testing.T) {
 			r := e.sink.wait(t, "allow", isDecision(ProtoTCP, VerdictAllow, ReasonInRules))
 			if r.Host != "db.example.test" || r.Port != 5432 {
 				t.Fatalf("decision %+v", r)
+			}
+		})
+	}
+}
+
+// The generic TCP listener refuses a connection whose original port is 53,
+// 80 or 443, even when an exact-host rule lists the port and the gate
+// resolved the address: only another table's redirect puts one there, and
+// the bytes would carry any name (plan 043, the fence's own redirects). The
+// same rule's other port still passes.
+func TestTCPRefusesTheDedicatedPorts(t *testing.T) {
+	for _, port := range []uint16{53, 80, 443, 5432} {
+		t.Run(fmt.Sprint(port), func(t *testing.T) {
+			e := newEnv(t)
+			e.load(entry("db.example.test", 53, 80, 443, 5432))
+			m, err := e.query("udp", "db.example.test", dns.TypeA)
+			if err != nil || len(aAddrs(m)) != 1 {
+				t.Fatalf("resolve: %v %v", m, err)
+			}
+			e.setOrigDst(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.3"), port))
+			conn := e.connect(e.g.Addrs().TCP)
+			if port == 5432 {
+				if _, err := io.WriteString(conn, "ping"); err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, 4)
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "ping" {
+					t.Fatalf("echo: %q %v", buf, err)
+				}
+				return
+			}
+			expectReset(t, conn)
+			r := e.sink.wait(t, "wrong listener", isDecision(ProtoTCP, VerdictDeny, ReasonWrongListener))
+			if r.Port != int(port) {
+				t.Fatalf("decision %+v", r)
+			}
+			if d := e.dialLog(); len(d) != 0 {
+				t.Fatalf("dialled %v", d)
 			}
 		})
 	}

@@ -440,6 +440,18 @@ func (w *fakeWorld) logged(sub string) bool {
 	return false
 }
 
+func (w *fakeWorld) countLogged(sub string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, l := range w.logs {
+		if strings.Contains(l, sub) {
+			n++
+		}
+	}
+	return n
+}
+
 func shed(name string) *config.Shed {
 	return &config.Shed{Name: name, CreatedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC), NetworkProfile: "gated"}
 }
@@ -1030,8 +1042,35 @@ func TestMissingRuleSetsAreLoggedAtPush(t *testing.T) {
 	if err := s.Add(context.Background(), addrA, sh); err != nil {
 		t.Fatal(err)
 	}
-	if !w.logged("gated shed alpha names rule set(s) staging that this server does not have") {
+	const warning = "gated shed alpha names rule set(s) staging that this server does not have"
+	if !w.logged(warning) {
 		t.Errorf("not logged: %v", w.logs)
+	}
+	// Once per incarnation: another push, and a stop and start of the same
+	// shed, log nothing more; the shed created again (a new creation time,
+	// the same name and address) is logged again.
+	if err := s.Add(context.Background(), addrB, shed("beta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Remove(context.Background(), addrA); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(context.Background(), addrA, sh); err != nil {
+		t.Fatal(err)
+	}
+	if n := w.countLogged(warning); n != 1 {
+		t.Errorf("logged %d times in one incarnation: %v", n, w.logs)
+	}
+	if err := s.Remove(context.Background(), addrA); err != nil {
+		t.Fatal(err)
+	}
+	again := *sh
+	again.CreatedAt = sh.CreatedAt.Add(time.Hour)
+	if err := s.Add(context.Background(), addrA, &again); err != nil {
+		t.Fatal(err)
+	}
+	if n := w.countLogged(warning); n != 2 {
+		t.Errorf("logged %d times over two incarnations, want 2: %v", n, w.logs)
 	}
 }
 

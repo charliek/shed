@@ -244,12 +244,28 @@ func (b *fcCreator) AllocateNetwork(ctx context.Context, req config.CreateShedRe
 		return nil
 	})
 
-	if err := b.c.netMgr.CreateTAPDevice(tapDevice); err != nil {
+	// A gated shed's TAP is created down and held by the create until its
+	// fence entry is verified and the gate has acknowledged its state
+	// (StartVM raises it, R15).
+	createTAP := b.c.netMgr.CreateTAPDevice
+	if profile == netpolicy.Gated {
+		createTAP = b.c.netMgr.CreateTAPDeviceDown
+	}
+	if err := createTAP(tapDevice); err != nil {
 		return nil, fmt.Errorf("failed to create TAP device: %w", err)
 	}
 	cleanup.Register("delete TAP device", func() error {
 		return b.c.netMgr.DeleteTAPDevice(tapDevice)
 	})
+	if profile == netpolicy.Gated {
+		if err := b.c.closeStartingGatedTAP(&Metadata{Name: req.Name, TAPDevice: tapDevice}); err != nil {
+			return nil, err
+		}
+		cleanup.Register("end the gated start", func() error {
+			b.c.endGatedStart(tapDevice)
+			return nil
+		})
+	}
 
 	// A guarded shed's rules go in before its VM exists, so the guest's very
 	// first frame is already filtered; when they cannot be applied the create
@@ -372,6 +388,12 @@ func (b *fcCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	meta := metaRaw.(*fcMetaHandle).meta
 
 	b.c.RegisterInstance(meta.Name, meta.CID, meta.IPAddress)
+
+	// A gated shed's policy is at the gate, acknowledged, and its TAP up
+	// (if the fence's tables are verified) before its VM exists.
+	if err := b.c.startGatedShed(ctx, meta, cleanup); err != nil {
+		return nil, err
+	}
 
 	vm, err := CreateVM(ctx, meta, b.c.cfg, b.c.netMgr)
 	if err != nil {

@@ -12,10 +12,19 @@ import (
 )
 
 // gatedFake is the owned-shed fake on a backend that enforces every mode,
-// gated included (as Firecracker will once the gate runs).
+// gated included, as Firecracker does.
 type gatedFake struct{ *clientFakeBackend }
 
 func (gatedFake) SupportsNetworkProfile(p string) bool { return config.ValidNetworkProfile(p) }
+
+// noGatedFake is the owned-shed fake on a backend that enforces open,
+// isolated and none but not gated: where the order of the refusals around
+// an unsupported gated mode is checked.
+type noGatedFake struct{ *clientFakeBackend }
+
+func (noGatedFake) SupportsNetworkProfile(p string) bool {
+	return p != config.NetworkProfileGated && config.ValidNetworkProfile(p)
+}
 
 func lastCreated(t *testing.T, b *clientFakeBackend) config.CreateShedRequest {
 	t.Helper()
@@ -90,7 +99,7 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("gated where the backend cannot is still 422", func(t *testing.T) {
 		be := newClientFakeBackend()
-		s, router := clientTestServer(t, be, defaultTestPolicy())
+		s, router := clientTestServer(t, noGatedFake{be}, defaultTestPolicy())
 		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
 		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1","network":"gated"}`)
 		if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported {
@@ -235,7 +244,7 @@ func TestNetworkRefusalOrder(t *testing.T) {
 		if gatedBackend {
 			s, router = clientTestServer(t, gatedFake{be}, p)
 		} else {
-			s, router = clientTestServer(t, be, p)
+			s, router = clientTestServer(t, noGatedFake{be}, p)
 		}
 		s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
 			"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},

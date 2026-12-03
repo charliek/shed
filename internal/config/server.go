@@ -442,8 +442,8 @@ func (c *ServerConfig) BackendNetworkModes() []string {
 // validateNetworkBackend refuses a network.default_profile, or a service
 // client's policy.network (isolated when unset), that the resolved backend
 // cannot enforce (BackendNetworkModes): VZ offers only "open"; Firecracker
-// open, isolated and none; no backend offers gated yet. Run after
-// default_backend is resolved.
+// all four; remote open and isolated. Run after default_backend is
+// resolved.
 //
 // The remote backend accepts "isolated": there it means isolation by network
 // topology (no route between sheds or to the server host). That holds only
@@ -454,9 +454,6 @@ func (c *ServerConfig) BackendNetworkModes() []string {
 func (c *ServerConfig) validateNetworkBackend() error {
 	modes := c.BackendNetworkModes()
 	enforces := func(p string) bool {
-		if p == NetworkProfileGated {
-			return false
-		}
 		return modes == nil || slices.Contains(modes, p)
 	}
 	backendName := c.DefaultBackend
@@ -464,9 +461,6 @@ func (c *ServerConfig) validateNetworkBackend() error {
 		backendName = "configured"
 	}
 	offered := "it enforces " + JoinChoices(modes)
-	if modes == nil {
-		offered = "no backend enforces " + NetworkProfileGated + " yet"
-	}
 	if p := c.NetworkDefaultProfile(); !enforces(p) {
 		if c.DefaultBackend == BackendRemote && p == NetworkProfileIsolated {
 			if c.Remote.Firewall.Mode != RemoteFirewallAny {

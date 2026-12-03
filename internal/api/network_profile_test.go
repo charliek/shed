@@ -143,9 +143,10 @@ func TestNetworkProfileResolution(t *testing.T) {
 	t.Run("client's explicit mode is checked before its policy", func(t *testing.T) {
 		// A client pinned isolated that names a mode this server cannot
 		// give gets that refusal, not the policy's 403: an unknown mode is
-		// 400, a mode the backend does not enforce (gated) 422.
+		// 400, a mode the backend does not enforce (gated, on a backend
+		// without it) 422.
 		be := newClientFakeBackend()
-		_, router := clientTestServer(t, be, defaultTestPolicy())
+		_, router := clientTestServer(t, noGatedFake{be}, defaultTestPolicy())
 		client := serviceLeaf(testClientName)
 		for _, tt := range []struct {
 			network string
@@ -261,7 +262,7 @@ func TestNetworkModesInfo(t *testing.T) {
 		be   backend.Backend
 		want []string
 	}{
-		{"firecracker", newClientFakeBackend(), []string{"open", "isolated", "none"}},
+		{"firecracker", newClientFakeBackend(), []string{"open", "isolated", "gated", "none"}},
 		{"vz", vzClientFake{newClientFakeBackend()}, []string{"open"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -287,10 +288,10 @@ func TestNetworkModesInfo(t *testing.T) {
 	}
 }
 
-// The four modes at create: none reaches a Firecracker backend; gated is
-// refused everywhere in this build (422 naming mode and backend); none is
-// refused on VZ. The servers have default rule sets, so a gated create
-// gets past NETWORK_RULES_REQUIRED (a 400, which comes first) to the 422.
+// The four modes at create: none and gated reach a Firecracker backend
+// (gated with the server's default rule sets); both are refused on VZ (422
+// naming mode and backend). The servers have default rule sets, so a gated
+// create gets past NETWORK_RULES_REQUIRED (a 400, which comes first).
 func TestNetworkModesAtCreate(t *testing.T) {
 	be := newClientFakeBackend()
 	s, router := clientTestServer(t, be, defaultTestPolicy())
@@ -301,14 +302,11 @@ func TestNetworkModesAtCreate(t *testing.T) {
 	if got := lastCreatedNetwork(t, be); got != config.NetworkProfileNone {
 		t.Errorf("network = %q, want none", got)
 	}
-	n := len(be.createdSnapshot())
-	r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"g1","network":"gated"}`)
-	if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported ||
-		!strings.Contains(string(r.body), "gated") || !strings.Contains(string(r.body), "firecracker") {
-		t.Errorf("gated on firecracker = %d %s", r.code, r.body)
+	if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"g1","network":"gated"}`); r.code != http.StatusCreated {
+		t.Fatalf("gated on firecracker = %d %s", r.code, r.body)
 	}
-	if len(be.createdSnapshot()) != n {
-		t.Error("a gated create reached the backend")
+	if req := lastCreated(t, be); req.Network != config.NetworkProfileGated || !slices.Equal(req.NetworkRules, []string{"github"}) {
+		t.Errorf("gated create: network %q rules %v, want gated with the default rules", req.Network, req.NetworkRules)
 	}
 
 	vz := newClientFakeBackend()

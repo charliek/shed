@@ -1,5 +1,5 @@
-"""Network modes (`open`, `isolated`, `none`; `gated` refused) on a Firecracker
-server.
+"""Network modes (`open`, `isolated`, `none`; `gated` without rule sets) on a
+Firecracker server.
 
 Firecracker only, against the FC dev server by default, which runs mtls: its
 committed config carries the `itest` service client with no `network:` in its
@@ -27,7 +27,10 @@ A `none` shed reaches nothing (the internet, DNS, the gateway, the LAN,
 another shed) while `shed exec` and `shed console` still work; a deleted
 table is back within five seconds, and a connection the guest opened in the
 gap is dead afterwards (when a probe connects inside a gap at all; see that
-case); a create with `--network gated` is refused (422).
+case); the server lists `gated` among its modes, and a create with
+`--network gated` on a server with no `network.default_rules` (the dev
+server's config) is refused before anything is made (400
+NETWORK_RULES_REQUIRED: naming rule sets on create is the next milestone's).
 
 The rule set itself is proven first, as root inside network namespaces, by
 `make test-netns-remote`.
@@ -606,13 +609,16 @@ def assert_reapply_logged(server) -> None:
     assert r.stdout.strip() not in ("", "0"), "no reapply line in the log"
 
 
-def test_gated_is_refused(admin, fc_server_dev, sheds):
+def test_gated_needs_rule_sets(admin, fc_server_dev, sheds):
+    status, info = admin.request("GET", "/api/info")
+    assert status == 200, (status, info)
+    assert "gated" in info.get("network_modes", []), info
     name = f"itest-net-gated-{uuid.uuid4().hex[:8]}"
     status, body = admin.request("POST", "/api/sheds", {"name": name, "image": IMAGE, "network": "gated"})
-    assert status == 422, (status, body)
-    assert body and body["error"]["code"] == "NETWORK_PROFILE_UNSUPPORTED", body
+    assert status == 400, (status, body)
+    assert body and body["error"]["code"] == "NETWORK_RULES_REQUIRED", body
     assert "gated" in body["error"]["message"], body
     r = shed(fc_server_dev, "create", name, "--image", IMAGE, "--network", "gated", "--no-sync", timeout=60)
     assert r.returncode != 0, r.stdout
-    assert "gated" in (r.stdout + r.stderr), r.stderr
+    assert "rule sets" in (r.stdout + r.stderr), r.stderr
     fc_server_dev.delete(name, ignore_missing=True)

@@ -80,6 +80,10 @@ const (
 	// ReasonNoOriginalDestination: the redirected connection's original
 	// destination could not be read.
 	ReasonNoOriginalDestination = "no_original_destination"
+	// ReasonWrongListener: a connection on the generic TCP listener whose
+	// original port is one another listener serves (53, 80, 443). The
+	// fence never puts one there; another table's redirect did.
+	ReasonWrongListener = "wrong_listener"
 	// ReasonRevoked: a state change no longer admits the connection; the
 	// gate closed it (close lines, and refusals raced by a state change).
 	ReasonRevoked = "revoked"

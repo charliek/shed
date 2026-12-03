@@ -69,14 +69,14 @@ func (r ExecRunner) Available() bool {
 // slot (and so every create and start) forever.
 const applyTimeout = 15 * time.Second
 
-// SlowCheckLimit bounds the slow watch's check and reapply (no closed shed):
-// the ordinary apply's limit.
+// SlowCheckLimit bounds the slow watch's check and reapply (no none or
+// gated shed): the ordinary apply's limit.
 const SlowCheckLimit = applyTimeout
 
 // FastCheckLimit bounds the fast watch's check (waiting for the apply slot
-// and listing both tables) and, separately, its reapply: when a closed
-// shed's table is missing or changed, the repair, or the cut-off, comes
-// within seconds.
+// and listing both tables) and, separately, its reapply: when a none or
+// gated shed's table is missing or changed, the repair, or the cut-off,
+// comes within seconds.
 const FastCheckLimit = 2 * time.Second
 
 // budget bounds the nft calls of one operation: each call runs for at most
@@ -182,8 +182,8 @@ func NewManager(cfg Config, runner Runner, defaultProfile Profile) *Manager {
 
 // Changed is signalled whenever the guarded sheds or the hold may have
 // changed (a pending signal is not repeated): the table watch then reads
-// FastWatch again, so a server whose last closed shed went stops waking
-// every second, and one that gains a closed shed starts at once.
+// FastWatch again, so a server whose last none or gated shed went stops
+// waking every second, and one that gains one starts at once.
 func (m *Manager) Changed() <-chan struct{} { return m.changed }
 
 func (m *Manager) notify() {
@@ -209,8 +209,8 @@ func (m *Manager) neededLocked() bool {
 }
 
 // FastWatch reports whether the table watch should run every second: a
-// closed shed (none, or a stored gated one) is in the desired state, or the
-// Manager is held (an unreadable shed may be one).
+// strict shed (none or gated) is in the desired state, or the Manager is
+// held (an unreadable shed may be one).
 func (m *Manager) FastWatch() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -218,7 +218,7 @@ func (m *Manager) FastWatch() bool {
 		return true
 	}
 	for _, s := range m.sheds {
-		if s.Profile.Closed() {
+		if s.Profile.Strict() {
 			return true
 		}
 	}

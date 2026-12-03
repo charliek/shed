@@ -159,6 +159,11 @@ type Config struct {
 	// Now is the clock (default time.Now). Socket deadlines use the real
 	// clock whatever it is.
 	Now func() time.Time
+	// NoDedicatedPortGuard turns off the generic TCP listener's refusal of
+	// an original port of 53, 80 or 443 (dedicatedPort). Tests only: the
+	// netns suite shows that a connection another table redirected there
+	// passes without it. shed-gate never sets it.
+	NoDedicatedPortGuard bool
 	// OriginalDst reads a redirected connection's original destination
 	// (default SO_ORIGINAL_DST, Linux only).
 	OriginalDst func(*net.TCPConn) (netip.AddrPort, error)

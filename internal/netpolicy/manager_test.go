@@ -1457,3 +1457,50 @@ func TestManagerChanged(t *testing.T) {
 		t.Error("an open upsert signalled Changed")
 	}
 }
+
+// A gated shed is watched like a none shed (M2, R6): the watch runs every
+// second while one exists, and a flushed redirect, a removed gated element
+// or a deleted table is reapplied.
+func TestManagerGatedShedIsWatchedFast(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeRunner{}
+	m := NewManager(testConfig(), f, Open)
+	g := Shed{Name: "g", TAP: "shed-tap-0", MAC: "02:fc:00:00:00:03", IP: "172.30.0.2", Profile: Gated}
+	if err := m.Upsert(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	if !m.FastWatch() || !m.Verified() {
+		t.Fatalf("FastWatch %v, Verified %v; want both", m.FastWatch(), m.Verified())
+	}
+	if !strings.Contains(f.script, "jump to_gate") {
+		t.Fatalf("the applied script has no redirect:\n%s", f.script)
+	}
+	for _, tc := range []struct {
+		name   string
+		tamper func()
+		want   string
+	}{
+		{"inet deleted", func() { f.absent = map[string]bool{"inet": true} }, "table inet shed_mini3_dev is missing"},
+		{"redirect flushed", func() {
+			f.tamper = map[string]string{"inet": strings.Replace(tableText(f.script, "inet"), "\t\tmeta l4proto tcp ct mark set ct mark & 0xf4ffffff | 0x04000000 dnat ip to 172.30.0.1:15000\n", "", 1)}
+		}, "table inet shed_mini3_dev differs"},
+		{"gated port removed", func() {
+			f.tamper = map[string]string{"bridge": strings.Replace(tableText(f.script, "bridge"), "\tset gated_ports {\n\t\ttype ifname\n\t\telements = { \"shed-tap-0\" }\n", "\tset gated_ports {\n\t\ttype ifname\n", 1)}
+		}, "table bridge shed_mini3_dev differs"},
+	} {
+		f.mu.Lock()
+		tc.tamper()
+		f.mu.Unlock()
+		n := len(f.applies())
+		repaired, err := m.Check(ctx, FastCheckLimit)
+		if err != nil || !strings.Contains(repaired, tc.want) || len(f.applies()) != n+1 {
+			t.Errorf("%s: repaired %q, %v, %d applies", tc.name, repaired, err, len(f.applies())-n)
+		}
+	}
+	if err := m.Remove(ctx, "g"); err != nil {
+		t.Fatal(err)
+	}
+	if m.FastWatch() {
+		t.Error("the watch stays fast after the last gated shed went")
+	}
+}

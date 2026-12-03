@@ -176,7 +176,7 @@ type Supervisor struct {
 	// state.
 	results map[netip.Addr]gate.ShedResult
 	// logged keeps the warnings already logged (missing rule sets, refused
-	// policies), so a push repeats none.
+	// policies), by shed incarnation, so a push repeats none.
 	logged map[string]bool
 	// unresolved are gates of this server that it did not adopt and could
 	// not verifiably stop, each held by its handle; unverified says why the
@@ -907,40 +907,32 @@ func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateRe
 	s.holdsAll = false
 	s.results = maps.Clone(res.Sheds)
 	s.dirty = false
+	// Each is logged once per shed incarnation (its name and creation time,
+	// R7): a push, a restart of the gate or a stop and start of the shed
+	// repeats none; a shed deleted and created again under the same name
+	// and address is logged again.
 	for addr, missing := range b.Missing {
-		name := ""
-		if sh := s.desired[addr]; sh != nil {
-			name = sh.Name
-		}
-		key := "missing\x00" + addr.String() + "\x00" + name + "\x00" + strings.Join(missing, ",")
+		key := "missing\x00" + addr.String() + "\x00" + s.incarnationLocked(addr) + "\x00" + strings.Join(missing, ",")
 		if !s.logged[key] {
 			s.logged[key] = true
-			s.logf("Warning: network: gated shed %s names rule set(s) %s that this server does not have; they give it nothing", name, strings.Join(missing, ", "))
+			s.logf("Warning: network: gated shed %s names rule set(s) %s that this server does not have; they give it nothing", s.nameLocked(addr), strings.Join(missing, ", "))
 		}
 	}
 	for addr, err := range b.Unresolved {
-		name := ""
-		if sh := s.desired[addr]; sh != nil {
-			name = sh.Name
-		}
-		key := "unresolved\x00" + addr.String() + "\x00" + name + "\x00" + err.Error()
+		key := "unresolved\x00" + addr.String() + "\x00" + s.incarnationLocked(addr) + "\x00" + err.Error()
 		if !s.logged[key] {
 			s.logged[key] = true
-			s.logf("ERROR: network: gated shed %s has no policy (%v); the gate keeps it closed", name, err)
+			s.logf("ERROR: network: gated shed %s has no policy (%v); the gate keeps it closed", s.nameLocked(addr), err)
 		}
 	}
 	for addr, r := range res.Sheds {
 		if r.State != gate.ShedRefused {
 			continue
 		}
-		name := ""
-		if sh := s.desired[addr]; sh != nil {
-			name = sh.Name
-		}
-		key := "refused\x00" + addr.String() + "\x00" + name + "\x00" + r.Reason
+		key := "refused\x00" + addr.String() + "\x00" + s.incarnationLocked(addr) + "\x00" + r.Reason
 		if !s.logged[key] {
 			s.logged[key] = true
-			s.logf("ERROR: network: the gate refused gated shed %s's policy (%s); it stays closed", name, r.Reason)
+			s.logf("ERROR: network: the gate refused gated shed %s's policy (%s); it stays closed", s.nameLocked(addr), r.Reason)
 		}
 	}
 	if s.upSince.IsZero() {
@@ -948,6 +940,24 @@ func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateRe
 	}
 	s.open.Store(true)
 	s.cfg.OnOpen()
+}
+
+// nameLocked is the name of the desired shed at addr ("" when none is).
+func (s *Supervisor) nameLocked(addr netip.Addr) string {
+	if sh := s.desired[addr]; sh != nil {
+		return sh.Name
+	}
+	return ""
+}
+
+// incarnationLocked identifies the desired shed at addr across its stops
+// and starts: its name and creation time.
+func (s *Supervisor) incarnationLocked(addr netip.Addr) string {
+	sh := s.desired[addr]
+	if sh == nil {
+		return ""
+	}
+	return sh.Name + "@" + sh.CreatedAt.UTC().Format(time.RFC3339Nano)
 }
 
 // failLocked handles a gate that does not hold the server's state: the gated

@@ -103,7 +103,7 @@ func init() {
 	createCmd.Flags().StringArrayVar(&createAddDirs, "add-dir", nil, "Mount an additional host directory under the home directory (repeatable; requires --local-dir)")
 	createCmd.Flags().StringVar(&createFromSnapshot, "from-snapshot", "", "Spawn from a snapshot's rootfs (mutually exclusive with --image and --repo)")
 	createCmd.Flags().StringVar(&createUpperSize, "upper-size", "", "Logical size of the per-shed writable upper layer (e.g. 5G, 20G; default: server config)")
-	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network mode: open (today's network), isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers), none (no network at all; Firecracker) or gated (not enforced by any server yet). Default: the server's network.default_profile")
+	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network mode: open (today's network), isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers), none (no network at all; Firecracker) or gated (only the hosts in its rule sets, through the gate; Firecracker). Default: the server's network.default_profile")
 	createCmd.Flags().StringVar(&createMounts, "mounts", "", "Server mounts the shed gets: all (the default), none, or a comma-separated list of mount names (needs a server that supports mount selection)")
 
 	startCmd.Flags().DurationVar(&startTimeout, "timeout", 0, "Timeout for start operation (default: from config or 10m)")

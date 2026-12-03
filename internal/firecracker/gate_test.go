@@ -29,6 +29,12 @@ type fakeGate struct {
 	replaced map[netip.Addr]*config.Shed
 	onRemove func(addr netip.Addr)
 	onAdd    func(addr netip.Addr)
+	// replaceErr fails Replace; onReplace runs after Replace records its
+	// call (outside the lock), with the number of sheds and its result, as
+	// the supervisor's callbacks run inside it (OnOpen on an
+	// acknowledgement, OnClosed on a failure).
+	replaceErr error
+	onReplace  func(n int, err error)
 }
 
 func (g *fakeGate) record(s string) {
@@ -43,8 +49,12 @@ func (g *fakeGate) Replace(_ context.Context, sheds map[netip.Addr]*config.Shed)
 	g.mu.Lock()
 	g.replaced = sheds
 	g.calls = append(g.calls, fmt.Sprintf("replace %d", len(sheds)))
+	err, hook := g.replaceErr, g.onReplace
 	g.mu.Unlock()
-	return nil
+	if hook != nil {
+		hook(len(sheds), err)
+	}
+	return err
 }
 
 func (g *fakeGate) Add(_ context.Context, addr netip.Addr, sh *config.Shed) error {
@@ -194,24 +204,48 @@ func TestOnlyGatedShedsReachTheGate(t *testing.T) {
 	}
 }
 
-// At start, a gated shed's policy is at the gate before its TAP comes up;
-// when the gate cannot take it, the start fails (503) with the TAP down.
+// At start, a gated shed's TAP is set down first and comes up only after
+// the fence's rules with it are verified and the gate acknowledged its
+// policy (R15); when the gate cannot take it, the start fails (503) with
+// the TAP down.
 func TestGatedStartWaitsForTheGate(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
-	_, links := withFakeNetpol(c, netpolicy.Open)
+	f, links := withFakeNetpol(c, netpolicy.Open)
 	meta := writeNetInstance(t, cfg.InstanceDir, "gated1", config.StatusStopped, "gated", 0)
 	g := &fakeGate{}
 	c.gate = g
-	var linksAtAdd int
-	g.onAdd = func(netip.Addr) { linksAtAdd = len(*links) }
+	var linksAtAdd []string
+	var guardedAtAdd, verifiedAtAdd bool
+	g.onAdd = func(netip.Addr) {
+		linksAtAdd = slices.Clone(*links)
+		guardedAtAdd = c.netpol.IsGuarded("gated1")
+		verifiedAtAdd = c.netpol.Verified()
+		// The gate acknowledging an earlier state (its callback) does not
+		// raise a TAP its start holds.
+		g.mu.Lock()
+		g.open = true
+		g.mu.Unlock()
+		c.setGatedTAPs(true)
+		c.setGuardedTAPs(true)
+		c.retryGatedTAPs()
+	}
 	if err := c.ensureGuardedForStart(context.Background(), meta); err != nil {
 		t.Fatal(err)
 	}
 	if got := g.callList(); len(got) != 1 || got[0] != "add "+meta.IPAddress+" gated1" {
 		t.Fatalf("gate calls = %v", got)
 	}
-	if linksAtAdd != 0 || len(*links) != 1 || (*links)[0] != "fc-tap-0 up" {
-		t.Errorf("links = %v (at add: %d); want the TAP up only after the gate took it", *links, linksAtAdd)
+	if !guardedAtAdd || !verifiedAtAdd || !strings.Contains(f.last(t), "elements = { 172.30.0.2 }") {
+		t.Errorf("at the gate's add: fence entry %v, verified %v; want the fence first", guardedAtAdd, verifiedAtAdd)
+	}
+	if strings.Join(linksAtAdd, ",") != "fc-tap-0 down" || strings.Join(*links, ",") != "fc-tap-0 down,fc-tap-0 up" {
+		t.Errorf("links = %v (at add: %v); want the TAP down first and up only after the gate took it", *links, linksAtAdd)
+	}
+	c.netpolSt.mu.Lock()
+	held := len(c.netpolSt.gatedStarting)
+	c.netpolSt.mu.Unlock()
+	if held != 0 {
+		t.Error("the start still holds the TAP")
 	}
 
 	// A start that unwinds takes the shed from the gate again.
@@ -223,19 +257,117 @@ func TestGatedStartWaitsForTheGate(t *testing.T) {
 	}
 
 	*links = nil
+	g.onAdd = nil
 	g.addErr = fmt.Errorf("%w: the gate: its user \"shed-gate\" does not exist", config.ErrNetworkEnforcementUnavailableSentinel)
 	err := c.ensureGuardedForStart(context.Background(), meta)
 	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "shed-gate") {
 		t.Fatalf("start = %v, want 503 with the reason", err)
 	}
-	if len(*links) != 0 {
-		t.Errorf("links = %v; the TAP must stay down", *links)
+	if strings.Join(*links, ",") != "fc-tap-0 down" {
+		t.Errorf("links = %v; the TAP must be set down and stay down", *links)
+	}
+	c.netpolSt.mu.Lock()
+	held = len(c.netpolSt.gatedStarting)
+	c.netpolSt.mu.Unlock()
+	if held != 0 {
+		t.Error("a failed start still holds the TAP")
 	}
 
 	// With no gate at all, a gated start is refused too.
 	c.gate = nil
 	if err := c.ensureGuardedForStart(context.Background(), meta); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Errorf("start with no gate = %v", err)
+	}
+}
+
+// A gated start whose fence tables cannot be verified (the listing after
+// the apply fails) leaves the TAP down although the gate acknowledged it;
+// the watch raises it once the tables verify.
+func TestGatedStartWaitsForTheFenceVerification(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	meta := writeNetInstance(t, cfg.InstanceDir, "gated1", config.StatusStopped, "gated", 0)
+	g := &fakeGate{}
+	c.gate = g
+	c.netpolSt.mu.Lock()
+	c.netpolSt.gatedUp = true // the gate's callback asked for them up
+	c.netpolSt.mu.Unlock()
+	f.mu.Lock()
+	f.listErr = errors.New("cannot list")
+	f.mu.Unlock()
+	if err := c.ensureGuardedForStart(context.Background(), meta); err != nil {
+		t.Fatal(err)
+	}
+	if c.netpol.Verified() {
+		t.Fatal("the fake verified a listing that failed")
+	}
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Fatalf("links = %q; the TAP came up before the fence verified", got)
+	}
+	c.retryGatedTAPs()
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down" {
+		t.Fatalf("links = %q; the retry raised it before the fence verified", got)
+	}
+	f.mu.Lock()
+	f.listErr = nil
+	f.mu.Unlock()
+	c.checkNetworkPolicy(context.Background()) // reapplies and verifies
+	if !c.netpol.Verified() {
+		t.Fatal("not verified after the watch's reapply")
+	}
+	c.retryGatedTAPs()
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-0 up" {
+		t.Errorf("links = %q; want the TAP up once the fence verified", got)
+	}
+}
+
+// A gated create: the TAP (created down) is held by the create from
+// AllocateNetwork, the fence's entry goes in, and the VM's start puts the
+// policy at the gate and only then raises the TAP; a create that unwinds
+// takes the shed from the gate again.
+func TestGatedCreateRaisesTheTAPAfterTheGate(t *testing.T) {
+	c, _ := newP9TeardownClient(t)
+	_, links := withFakeNetpol(c, netpolicy.Open)
+	g := &fakeGate{}
+	c.gate = g
+	meta := &Metadata{Name: "new1", TAPDevice: "fc-tap-3", IPAddress: "172.30.0.5", CID: 103, NetworkProfile: "gated"}
+	if err := c.closeStartingGatedTAP(meta); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := backend.NewCleanup()
+	if err := c.guardNewShed(context.Background(), meta.Name, netpolicy.Gated, meta.TAPDevice, meta.CID, meta.IPAddress, cleanup); err != nil {
+		t.Fatal(err)
+	}
+	// Anything raising the gated TAPs meanwhile leaves it down.
+	g.mu.Lock()
+	g.open = true
+	g.mu.Unlock()
+	c.setGatedTAPs(true)
+	c.setGuardedTAPs(true)
+	if got := strings.Join(*links, ","); got != "fc-tap-3 down" {
+		t.Fatalf("links before the gate = %q", got)
+	}
+	var linksAtAdd string
+	g.onAdd = func(netip.Addr) { linksAtAdd = strings.Join(*links, ",") }
+	if err := c.startGatedShed(context.Background(), meta, cleanup); err != nil {
+		t.Fatal(err)
+	}
+	if linksAtAdd != "fc-tap-3 down" || strings.Join(*links, ",") != "fc-tap-3 down,fc-tap-3 up" {
+		t.Errorf("links = %v (at add: %q)", *links, linksAtAdd)
+	}
+	cleanup.Run()
+	if got := g.callList(); got[len(got)-1] != "remove "+meta.IPAddress || c.netpol.IsGuarded("new1") {
+		t.Errorf("after the unwind: gate calls %v, fence entry %v", got, c.netpol.IsGuarded("new1"))
+	}
+	// Open, isolated and none creates never reach the gate.
+	n := len(g.callList())
+	for _, mode := range []string{"open", "isolated", "none"} {
+		if err := c.startGatedShed(context.Background(), &Metadata{Name: mode, NetworkProfile: mode}, backend.NewCleanup()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(g.callList()) != n {
+		t.Errorf("gate calls for other modes: %v", g.callList()[n:])
 	}
 }
 
@@ -273,13 +405,14 @@ func TestGateCallbacksMoveOnlyGatedTAPs(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
-	// The gate does not hold the state yet: the gated TAP was not raised.
-	if got := strings.Join(*links, ","); got != "fc-tap-1 up" {
+	// The gate does not hold the state yet: the gated TAP was set down
+	// and not raised.
+	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-1 up" {
 		t.Fatalf("links at start = %q", got)
 	}
 	*links = nil
 	g.open = true
-	c.setGatedTAPs(true)
+	c.gateAcknowledged()
 	if got := strings.Join(*links, ","); got != "fc-tap-0 up" {
 		t.Errorf("links on open = %q", got)
 	}
@@ -342,7 +475,7 @@ func TestAFailedGatedRaiseIsRetried(t *testing.T) {
 	g.mu.Lock()
 	g.open = true
 	g.mu.Unlock()
-	c.setGatedTAPs(true) // the gate acknowledged: the raise fails
+	c.gateAcknowledged() // the raise fails
 	if got := linksNow(); got != "" {
 		t.Fatalf("links = %q", got)
 	}

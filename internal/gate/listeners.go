@@ -149,7 +149,15 @@ func (g *Gate) handleTLS(a *accepted) {
 	g.auditClose(s, src, ProtoTLS, verdict, name, port, ap, upM.wr.Load(), upM.rd.Load(), start, revoked)
 }
 
-// handleTCP serves a redirected connection on any port but 80, 443 and 53.
+// dedicatedPort reports whether port is one the generic TCP listener never
+// serves: 53, 80 and 443 have listeners of their own (DNS, HTTP and TLS),
+// which inspect the name. A connection to one of them that reaches the TCP
+// listener was redirected there by another table, not by the fence, and
+// would otherwise carry any name past an address rule.
+func dedicatedPort(port int) bool { return port == 53 || port == 80 || port == 443 }
+
+// handleTCP serves a redirected connection on any port but 80, 443 and 53
+// (those it refuses: dedicatedPort).
 // It admits the original destination only when the gate itself resolved
 // one of the shed's exact-host names to that address (still within the
 // record's lifetime) and a current rule for that name lists the port (R4).
@@ -167,6 +175,11 @@ func (g *Gate) handleTCP(a *accepted) {
 	}
 	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
 	port := int(dst.Port())
+	if dedicatedPort(port) && !g.cfg.NoDedicatedPortGuard {
+		g.auditConn(s, src, ProtoTCP, VerdictDeny, ReasonWrongListener, "", port, dst)
+		reset(raw)
+		return
+	}
 	now := g.now()
 	cur, host, verdict, reason := g.claim(t, ProtoTCP, port, func(cur *shed) (string, string, string) {
 		names := g.mem.names(cur.key, dst.Addr(), now)
