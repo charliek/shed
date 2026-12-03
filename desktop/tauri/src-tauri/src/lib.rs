@@ -11,7 +11,6 @@
 #[macro_use]
 mod applog;
 mod delivery;
-mod egress;
 mod env;
 mod ipc;
 mod prefs;
@@ -105,7 +104,6 @@ fn ui_report(
 /// `sheds.list` IPC op — [`ipc::sheds_payload`] is the single shaper.
 #[tauri::command]
 async fn list_sheds(
-    app: tauri::AppHandle,
     backend: tauri::State<'_, Arc<Backend>>,
     runtime: tauri::State<'_, Arc<ShedDesktopRuntime>>,
 ) -> Result<serde_json::Value, String> {
@@ -115,9 +113,6 @@ async fn list_sheds(
     // The sequence is stamped inside [`ipc::refresh_hosts`], before the fetch,
     // so a slow answer cannot reauthorize a shed a newer refresh removed.
     let reachability = ipc::refresh_hosts(&backend, runtime.hosts()).await;
-    if let Ok(feed) = egress_feed(&app) {
-        feed.observe(&reachability);
-    }
     Ok(ipc::sheds_payload(&reachability))
 }
 
@@ -244,18 +239,6 @@ async fn cloud_usage(
 #[tauri::command]
 async fn system_df(backend: tauri::State<'_, Arc<Backend>>) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!(backend.system_df().await))
-}
-
-/// The WebView's per-host egress profiles — `invoke("egress_profiles")` when the
-/// Egress pane mounts / on its Refresh. Each row is a host's profiles or the
-/// error it returned (unreachable / egress-disabled hosts are kept as error rows,
-/// not dropped) — the same fan-out shape as `system_df`. The harness reads the
-/// RENDERED rows via the `egress.profiles` IPC op instead (UI truth).
-#[tauri::command]
-async fn egress_profiles(
-    backend: tauri::State<'_, Arc<Backend>>,
-) -> Result<serde_json::Value, String> {
-    Ok(serde_json::json!(backend.egress_profiles().await))
 }
 
 // -- terminal + prefs commands (the frontend Preferences view + the shed-card
@@ -1164,36 +1147,6 @@ async fn activity_server_list(
         .map_err(|(_, m)| m)
 }
 
-// -- the egress decision feed (plan 039 PR B; `crate::egress`) ----------------------
-
-fn egress_feed(
-    app: &tauri::AppHandle,
-) -> Result<Arc<shed_desktop_core::egress::EgressFeed>, String> {
-    app.try_state::<Arc<shed_desktop_core::egress::EgressFeed>>()
-        .map(|s| Arc::clone(&s))
-        .ok_or_else(|| "the egress feed has not started".to_string())
-}
-
-/// `egress.recent`: a shed incarnation's last decisions (`blocks`: only the denied ones).
-#[tauri::command]
-fn egress_recent(
-    app: tauri::AppHandle,
-    server: String,
-    shed: String,
-    created_at: String,
-    blocks: Option<bool>,
-) -> Result<serde_json::Value, String> {
-    let feed = egress_feed(&app)?;
-    egress::recent(&feed, &server, &shed, &created_at, blocks.unwrap_or(false)).map_err(|(_, m)| m)
-}
-
-/// `egress.status`: each server's egress stream.
-#[tauri::command]
-fn egress_status(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let feed = egress_feed(&app)?;
-    Ok(egress::status(&feed))
-}
-
 // -- menu-bar popover footer commands (B1b) — a 2nd webview can't call the IPC ops
 //    or emit the main-window events, so the footer invokes these dedicated commands
 //    (test-mode-safe: they only show/emit/exit, never spawn or write). --
@@ -1350,7 +1303,6 @@ pub fn run() {
             extend_shed,
             cloud_usage,
             system_df,
-            egress_profiles,
             create_start,
             create_status,
             create_cancel,
@@ -1399,8 +1351,6 @@ pub fn run() {
             shed_delivery,
             shed_provision,
             activity_server_list,
-            egress_recent,
-            egress_status,
             open_dashboard,
             open_preferences,
             app_exit,
@@ -1531,10 +1481,9 @@ pub fn run() {
                 }),
             ));
             shutdown::install_shutdown_log(&runtime);
-            // The source runtime (plan 039): a delivery stream per configured server,
-            // and the egress decision feed on the Backend's control-scope clients.
-            // Their drain is the shutdown's first step, so a tray quit,
-            // `RunEvent::Exit`, and a signal all drain them.
+            // The source runtime (plan 039): a delivery stream per configured server.
+            // Its drain is the shutdown's first step, so a tray quit,
+            // `RunEvent::Exit`, and a signal all drain it.
             let delivery_rt = tauri::async_runtime::block_on(async {
                 let handle = tokio::runtime::Handle::current();
                 let env = env.clone();
@@ -1556,23 +1505,11 @@ pub fn run() {
                     .await
                     .expect("the delivery runtime starts")
             });
-            let egress_feed = tauri::async_runtime::block_on(async {
-                egress::start(
-                    &backend,
-                    &tokio::runtime::Handle::current(),
-                    app.handle().clone(),
-                )
-            });
             {
                 let rt = delivery_rt.clone();
-                let feed = egress_feed.clone();
-                runtime.set_source_drain(Box::new(move || {
-                    rt.drain();
-                    feed.drain();
-                }));
+                runtime.set_source_drain(Box::new(move || rt.drain()));
             }
             app.manage(delivery_rt);
-            app.manage(egress_feed);
             app.manage(runtime.clone());
             shutdown::spawn_signal_thread(app.handle().clone(), runtime.shutdown_coordinator());
 

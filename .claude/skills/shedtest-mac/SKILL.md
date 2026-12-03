@@ -140,7 +140,7 @@ are the credential source for a server — a different thing from a host list.
   lost its hermeticity. The shedtest-linux skill has the op and mock details. There is no
   Approvals pane and no Touch ID gate any more.
 - **Server views** (`test_tauri_server_views.py`): the four sidebar entries, Activity merged
-  across two mocks, a shed's detail (delivery and egress) and the System pane's profiles.
+  across two mocks, and a shed's delivery detail.
 
 ## The bundle + DMG (the shipped artifact)
 

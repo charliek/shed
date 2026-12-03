@@ -470,47 +470,6 @@ pub struct SystemDiskUsage {
     pub totals: DiskTotals,
 }
 
-/// One egress profile fragment. Mirrors shed-server's `config.EgressProfile`
-/// (all-lowercase single-word keys). `Serialize` so shed-app's per-host egress
-/// rows serialize straight to the clients (like `SystemDiskUsage`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct EgressProfile {
-    pub mode: Option<String>,
-    pub allow: Option<Vec<String>>,
-    pub deny: Option<Vec<String>>,
-    pub rule: Option<String>,
-}
-
-/// One entry of `GET /api/egress/profiles`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct EgressProfileInfo {
-    pub name: String,
-    pub source: String,
-    pub profile: EgressProfile,
-}
-
-/// One decision on `GET /api/egress/stream` (shed-server's `egress.AuditRecord`): a
-/// connection a shed's egress proxy allowed or denied. Absent fields are empty; unknown
-/// ones are ignored. Undecoded beyond strings and the port: `ts` and `shed_created_at`
-/// are the server's RFC 3339 text, and every string is the server's, not yet cleaned for
-/// display.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct EgressDecision {
-    pub ts: String,
-    pub shed: String,
-    /// The shed incarnation the decision came from: a shed deleted and created again
-    /// under its name is another one. Empty from a server older than the field.
-    pub shed_created_at: String,
-    pub host: String,
-    pub port: i64,
-    pub resolved_ip: String,
-    pub protocol: String,
-    /// `allow` or `deny`.
-    pub verdict: String,
-    pub reason: String,
-}
-
 /// Body for `POST /api/sheds`. Only non-null fields are sent (`None` optionals
 /// are omitted). `repo`/`local_dir` are mutually exclusive.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1696,22 +1655,6 @@ mod tests {
         let e: DiskEntry = serde_json::from_str(r#"{}"#).unwrap();
         assert_eq!(e.name, "?");
         assert_eq!(e.size, DiskSize::default());
-    }
-
-    #[test]
-    fn egress_profiles_fixture() {
-        let profiles: Vec<EgressProfileInfo> =
-            serde_json::from_str(include_str!("../../fixtures/egress_profiles.json")).unwrap();
-        assert_eq!(profiles.len(), 2);
-        assert_eq!(profiles[0].name, "default");
-        assert_eq!(profiles[0].source, "config");
-        assert_eq!(profiles[0].profile.mode.as_deref(), Some("audit"));
-        assert_eq!(
-            profiles[0].profile.allow.as_deref(),
-            Some(["*.github.com".to_string()].as_slice())
-        );
-        assert_eq!(profiles[1].source, "user");
-        assert_eq!(profiles[1].profile.mode, None); // omitted
     }
 
     // ---- sessions read-plane ----

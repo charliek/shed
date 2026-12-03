@@ -37,7 +37,6 @@ Client (`shed`) commands only. Server operation (`shed-server setup/serve/instal
 | `--upper-size <size>` | Size of the per-shed writable upper layer, e.g. `5G`, `20G` (default: server config) |
 | `--mounts <all\|none\|a,b>` | Server mounts (the server config's `mounts:`, e.g. `claude`, `gh`) the shed gets; default `all`. `none` or a list needs a server that supports mount selection |
 | `--network <open\|isolated>` | Network profile, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds; Firecracker servers only |
-| `--egress <profiles\|off>` | Egress-control profiles, comma-separated (server must have egress enabled) |
 | `--sync-profile <name>` | Profile to sync after create (default `default`) |
 | `--no-sync` / `--no-provision` | Skip sync / skip provisioning hooks |
 | `--timeout <dur>` | Create timeout, e.g. `30s`, `5m`, `30m` (default `10m`) |

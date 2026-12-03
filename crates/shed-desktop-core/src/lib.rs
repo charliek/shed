@@ -34,10 +34,6 @@ pub mod slash;
 /// servers.
 pub mod delivery;
 
-/// The egress decision feed (plan 039 PR B): each server's `/api/egress/stream`,
-/// the last decisions of each shed kept in memory.
-pub mod egress;
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};

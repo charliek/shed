@@ -18,7 +18,7 @@
 //! mode flip a non-event here — the very next mint simply returns the other shape.
 //!
 //! In mtls state there is NO bearer to send: [`CredentialSource::token`] resolves to the
-//! empty string (the bus/egress header guards then send no `Authorization`), and the
+//! empty string (the header guards then send no `Authorization`), and the
 //! credential is presented through the [`shed_core::tls::ClientCertResolver`] this source
 //! owns and writes on every rotation. The transports install that resolver ONCE at build
 //! time, so a rotation — and even a mode flip — never rebuilds a `reqwest::Client`.
@@ -52,7 +52,7 @@ use crate::time::now_unix;
 /// Token scopes the broker mints over SSH: `credentials` for its own bus
 /// brokering, `control` for a `token.get` on the desktop's behalf (`credmint.go:48`).
 /// `credentials` is the bus token provider's scope (wired by the supervisor's
-/// credentials-scope `CredentialSource`); `control` is the egress side task + `token.get`.
+/// credentials-scope `CredentialSource`); `control` is the app's control calls + `token.get`.
 pub const SCOPE_CREDENTIALS: &str = "credentials";
 pub const SCOPE_CONTROL: &str = "control";
 
@@ -995,9 +995,8 @@ impl CredentialSource {
     }
 
     /// The current bearer token, minting or re-minting as needed (implements the token
-    /// half of `sdk.TokenProvider`). Consumed by the bus provider bridge and by the egress
-    /// SSE consumer's `EgressTokenSource` bridge; cleared by [`Self::invalidate`] after a
-    /// 401. The `token.get` control path instead uses [`Self::force_token_with_expiry`]
+    /// half of `sdk.TokenProvider`). Consumed by the bus provider bridge; cleared by
+    /// [`Self::invalidate`] after a 401. The `token.get` control path instead uses [`Self::force_token_with_expiry`]
     /// (never a cached copy).
     ///
     /// In mtls state this returns the EMPTY string rather than an error: the caller's job
@@ -1041,8 +1040,8 @@ impl CredentialSource {
     }
 
     /// Mark the held credential server-refused so the next obtain re-mints. Called after
-    /// a 401 or a classified TLS certificate alert (the bus `TokenProvider` and egress
-    /// `EgressTokenSource` bridges; mirror Go `credentialSource.Invalidate` → `Reject`).
+    /// a 401 or a classified TLS certificate alert (the bus `TokenProvider` bridge; mirror
+    /// Go `credentialSource.Invalidate` → `Reject`).
     ///
     /// Deliberately NON-destructive (whole-branch review finding 3): the credential stays
     /// held and the certificate stays armed on the transport's resolver. A rejection can
@@ -1932,9 +1931,8 @@ pub mod tests {
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
     }
 
-    // The egress slice un-gated `token()`/`invalidate()` from `#[cfg(test)]` to `pub`
-    // (first production consumer). These two rows re-pin the cache + invalidate semantics
-    // unguarded — the plan's BLOCKER-1 mapping rows.
+    // `token()`/`invalidate()` are `pub`, not `#[cfg(test)]`. These two rows pin the
+    // cache + invalidate semantics unguarded — the plan's BLOCKER-1 mapping rows.
     #[tokio::test]
     async fn credential_source_token_caches() {
         let fm = FakeMinter::new(vec![Ok(minted("tok1")), Ok(minted("tok2"))]);
@@ -2622,7 +2620,7 @@ pub mod tests {
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1);
     }
 
-    /// The CONTROL scope is in-memory only: the egress stream's credential is never
+    /// The CONTROL scope is in-memory only: the app's control credential is never
     /// written to disk (one certificate carries one scope, and nothing reads a persisted
     /// control credential).
     #[tokio::test]

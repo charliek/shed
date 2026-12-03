@@ -38,8 +38,8 @@ export type Shed = {
   /** The shed's delivery record (plan 039 §3.6) as its server sent it, or null from
    *  a server older than delivery. Read with `readDelivery` (`lib/delivery`). */
   delivery?: unknown;
-  /** When this incarnation of the shed was created, verbatim: what names it to the
-   *  egress feed (`egress.recent`). */
+  /** When this incarnation of the shed was created, verbatim: what tells it from an
+   *  earlier shed of the same name. */
   created_at?: string | null;
   /** What a cloud shed's row shows and offers (plan 041), decided in the core
    *  (`shed_app::CloudRow`); null for any other shed. Read with `readCloudRow`
@@ -560,83 +560,6 @@ export async function fetchHostRows(): Promise<HostDiskUsage[]> {
   return (await core.invoke<HostDiskUsage[] | null>("system_df")) ?? [];
 }
 
-/* ---- egress: server profiles (System) and a shed's recent blocks ---------- */
-
-/** One egress profile fragment, as shed-core decodes it (shed-server's
- *  `config.EgressProfile` — all fields optional). */
-export type EgressProfile = {
-  mode?: string | null;
-  allow?: string[] | null;
-  deny?: string[] | null;
-  rule?: string | null;
-};
-/** One entry of `GET /api/egress/profiles` (`source`: "config" | "user"). */
-export type EgressProfileInfo = { name: string; source: string; profile: EgressProfile };
-/** One host's egress profiles, or the error that host returned — unreachable /
- *  egress-disabled hosts come back as error rows (the system_df row shape). */
-export type HostEgressProfiles = {
-  host: string;
-  profiles: EgressProfileInfo[];
-  error?: string | null;
-};
-
-/** Every server's egress profiles, for the System pane. */
-export async function fetchEgressProfiles(): Promise<HostEgressProfiles[]> {
-  return (await invoke<HostEgressProfiles[]>("egress_profiles")) ?? [];
-}
-
-/** The System pane's rendered profiles, reported so the `egress.profiles` op can
- *  observe them (UI truth, like `reportAgents`): every profile row as shown, and each
- *  server that could not list its profiles. Keys are additive + stable — the harness
- *  asserts them. */
-export type SystemEgressReport = {
-  profiles: {
-    host: string;
-    name: string;
-    source: string;
-    mode: string | null;
-    allow: string[];
-    deny: string[];
-    rule: string | null;
-  }[];
-  errors: { host: string; error: string }[];
-};
-
-/** Report the System pane's profiles (mounted-only). `null` on unmount CLEARS the key,
- *  so an off-pane `egress.profiles` answers null, never a stale snapshot. */
-export function reportEgress(snapshot: SystemEgressReport | null): void {
-  void invoke("ui_report", { snapshot: { egress: snapshot } });
-}
-
-/** One egress decision the app kept (`egress.recent`; every string cleaned for display
- *  by the Rust side). */
-export type EgressEvent = {
-  server: string;
-  ts: string;
-  shed: string;
-  shed_created_at: string;
-  host: string;
-  port: number;
-  resolved_ip: string;
-  protocol: string;
-  verdict: string;
-  reason: string;
-};
-
-/** A shed incarnation's recent blocks (its kept `deny` decisions, newest first).
- *  THROWS the refusal (no creation time, the feed not started). */
-export async function fetchEgressBlocks(server: string, shed: string, createdAt: string): Promise<EgressEvent[]> {
-  const r = await invokeStrict<{ events?: EgressEvent[] }>("egress_recent", {
-    server, shed, createdAt, blocks: true,
-  });
-  return r.events ?? [];
-}
-
-/** What the open shed detail's egress section rendered (`shed_egress.dump`), or null. */
-export function reportShedEgress(snapshot: Record<string, unknown> | null): void {
-  void invoke("ui_report", { snapshot: { shed_egress: snapshot } });
-}
-
 /* ---- terminal + prefs (the Preferences view + the shed-card button) ------- */
 export type TerminalPresetInfo = { id: string; label: string; detail: string; available: boolean };
 export type TerminalPrefs = { terminal_preset: string; terminal_template: string };
@@ -828,9 +751,7 @@ export function reportCredentials(snapshot: Record<string, unknown> | null): voi
   void invoke("ui_report", { snapshot: { credentials: snapshot } });
 }
 
-/** The delivery record of a shed's document (null for a server older than delivery),
- *  its explicit `egress_profiles` (null: none, the server's default applies), and its
- *  effective `egress` as the server resolved it (null, with `egress_error`: unread). */
+/** The delivery record of a shed's document (null for a server older than delivery). */
 export function getShedDelivery(server: string, shed: string): Promise<Record<string, unknown>> {
   return invokeStrict("shed_delivery", { server, shed });
 }
@@ -927,7 +848,7 @@ export async function setAppearanceState(mode: "light" | "dark"): Promise<void> 
 }
 
 /** The Preferences window's rendered snapshot, reported under its own window label
- *  ("preferences") so the `prefs.dump` op can observe it (UI truth, like the egress
+ *  ("preferences") so the `prefs.dump` op can observe it (UI truth, like the agents
  *  report): the visible section ids in mac order, the rendered control values, and
  *  the active light/dark mode. Keys are additive + stable — the harness asserts them.
  *  (Credentials, and who answers on each server, are the Credentials view's.) */
@@ -1994,7 +1915,7 @@ export type SlashMenuReport = {
 };
 
 /** Report the transcript panel's rendered state (mounted-only, like
- *  `reportEgress`). Pass `null` on unmount to CLEAR the key — the merge
+ *  `reportActivity`). Pass `null` on unmount to CLEAR the key — the merge
  *  overwrites `lane` with null rather than skipping it, so `lane.dump` answers
  *  `null` for "no panel" instead of the previous mount's stale snapshot. */
 export function reportLane(snapshot: LaneReport | null): void {

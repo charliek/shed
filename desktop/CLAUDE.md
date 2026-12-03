@@ -29,7 +29,7 @@ Core/UI split (see `docs/desktop/architecture.md`):
   `shed-desktop-core` is the toolkit-free runtime (`ShedHosts`, `ShedCraze`, `ShedLanes`).
 - `tauri/` — the **Tauri client**: the React/Vite/Tailwind frontend in `tauri/ui`, the Rust
   shell in `tauri/src-tauri` (IPC server `ipc.rs`, tray, Sparkle updater, the source
-  runtime and egress feed wiring, …). `tauri/src-tauri` is its **own standalone Cargo
+  runtime wiring, …). `tauri/src-tauri` is its **own standalone Cargo
   workspace** so its WebKitGTK/Tauri deps never bleed into `../crates/`; it takes
   `shed-core`, `shed-app`, `shed-desktop-core`, `shed-lane`, `shed-roost` and `shed-craze` as
   cross-workspace path-deps (`../../../crates/…`). It does not depend on `roost-ipc`
@@ -149,9 +149,7 @@ Check of a shed shows and is held to `delivery.check_plan` (the run list from th
 sends it now), never the dashboard's listing.
 The harness cell is `tools/shedtest/test_tauri_plugins.py` (the `hello` example; it fails, never skips,
 without `python3`). Docs: `docs/desktop/credential-plugins.md`.
-The egress decision feed (`src/egress.rs`, `shed_desktop_core::egress`) is the other
-long-lived consumer: `egress.recent` / `egress.status` / `egress.server_profiles`. Both
-drain first at shutdown (`Shutdown::set_source_drain`).
+The source runtime drains first at shutdown (`Shutdown::set_source_drain`).
 
 The source answers only while the app runs, so **launch at login is on by default**: at
 the first launch that can record it (`Prefs.login_item_defaulted` in `prefs.json`, saved
@@ -161,7 +159,7 @@ so `make run` / `tauri dev` never register a `target/debug` binary. Under the ha
 write is contained: Linux writes `$HOME/.config/autostart/*.desktop` under the throwaway
 HOME; macOS test mode keeps it in an in-memory cell (`LoginItemCell`).
 
-Test pointers: `cargo test -p shed-desktop-core` (the cold-launch mint, the egress feed, the
+Test pointers: `cargo test -p shed-desktop-core` (the cold-launch mint, the
 delivery runtime) and `-p shed-source` (identity, store, minter, delivery stream client);
 the harness cells for the source rows and delivery live in `desktop/tools/shedtest/`.
 

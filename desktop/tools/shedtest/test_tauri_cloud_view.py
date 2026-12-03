@@ -39,14 +39,15 @@ import pytest
 import hermetic
 import ui
 from client import ShedError, TauriClient
-from mockserver import CLOUD_USAGE, EXTEND_REFUSAL_MESSAGE, MockShedServer, _parse_utc, cloud_sheds
+from mockserver import (CLOUD_USAGE, DELIVERED_RECORD, EXTEND_REFUSAL_MESSAGE, MockShedServer,
+                        _parse_utc, cloud_sheds)
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 SHOTS = os.environ.get("SHED_CLOUD_SHOTS")
 
 PLAIN_SHEDS = [
     {"name": "api-box", "status": "running", "backend": "vz", "cpus": 4, "memory_mb": 8192,
-     "created_at": "2026-11-21T12:00:00Z"},
+     "created_at": "2026-11-21T12:00:00Z", "delivery": DELIVERED_RECORD},
     {"name": "old-box", "status": "stopped", "backend": "firecracker", "cpus": 2,
      "memory_mb": 4096, "created_at": "2026-11-20T12:00:00Z"},
 ]
@@ -255,11 +256,12 @@ def test_a_server_without_cloud_sheds_shows_its_rows_as_before(r: Rig):
     assert api["controls"]["buttons"] == ["Open in Terminal", "Restart", "Stop"]
     assert old["controls"]["buttons"] == ["Start", "Delete"]
     _shot(r.c, "plain-rows.png", anchor="host:mock2")
-    # No usage line under its heading; its detail is the egress one, not a cloud one.
+    # No usage line under its heading; its detail is the delivery one, not a cloud one.
     assert [u["server"] for u in r.cloud()["usage"]] == ["mock"]
     r.c.call("ui.press_shed_details", {"server": "mock2", "shed": "api-box"})
-    r.c.wait_until(lambda: (r.c.shed_egress_dump() or {}).get("shed") == "api-box",
-                   timeout=10, what="api-box's egress detail")
+    r.c.wait_until(
+        lambda: (r.c.call("shed_delivery.dump").get("detail") or {}).get("shed") == "api-box",
+        timeout=10, what="api-box's delivery detail")
     assert r.detail() is None
     # Its Delete asks nothing: the shed is deleted at once, as before.
     r.c.call("ui.press_shed_delete", {"server": "mock2", "shed": "old-box"})

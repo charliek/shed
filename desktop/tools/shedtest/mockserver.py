@@ -65,16 +65,6 @@ _IMAGES_FIXTURE = {
 }
 
 
-# GET /api/egress/profiles: a config baseline + a user profile, so the egress
-# pane renders a decoded shape.
-_EGRESS_FIXTURE = [
-    {"name": "default", "source": "config",
-     "profile": {"mode": "audit", "allow": ["*.github.com"], "deny": ["evil.example.com"]}},
-    {"name": "custom", "source": "user",
-     "profile": {"allow": ["api.example.com"], "rule": 'request.host.endsWith(".example.test")'}},
-]
-
-
 DEFAULT_INFO = {
     "name": "mock",
     "version": "0.0.0-mock",
@@ -109,9 +99,6 @@ _DELIVERY_ANSWER_RE = re.compile(r"^/api/delivery/requests/([^/]+)$")
 _SHED_DOC_RE = re.compile(r"^/api/sheds/([^/]+)$")
 _PROVISION_RE = re.compile(r"^/api/sheds/([^/]+)/provision$")
 _ACTIVITY_PATH = "/api/activity"
-#: `GET /api/egress/{name}` (`shed egress show`): a shed's EFFECTIVE egress. The literal
-#: `/api/egress/stream` and `/api/egress/profiles` are matched before it, as chi does.
-_EGRESS_SHOW_RE = re.compile(r"^/api/egress/([^/]+)/?$")
 
 #: The contract's `records/accept/delivered.json` record (byte-equal JSON; pinned).
 DELIVERED_RECORD = {
@@ -327,13 +314,6 @@ def cloud_sheds() -> list[dict]:
     ]
 
 
-# ---------------------------------------------------------------------------
-# The egress decision stream (`GET /api/egress/stream`): `501` (egress control not
-# enabled) unless the mock was built with `egress_events`, when it is a `200` SSE
-# stream of `data: {json}` decisions (`shed_core::models::EgressDecision`), each written
-# once, the stream held open; `push_egress` adds one at runtime.
-_EGRESS_PATH = "/api/egress/stream"
-
 # The machine pin (plan 035 §3.4): the identity headers a delivery stream and its
 # answers carry, and the binding a pinning server judges them against.
 MACHINE_ID_HEADER = "X-Shed-Machine-Id"
@@ -415,7 +395,7 @@ _SHEDS_HOLD_MAX = 6.0
 
 
 class MockShedServer:
-    def __init__(self, require_auth: bool = False, egress_events: list[dict] | None = None):
+    def __init__(self, require_auth: bool = False):
         # When set, every /api/* route answers 401 unless the request carried an
         # Authorization header (plan 006 D6): the AUTH-SHAPED refusal a secure
         # shed-server gives a client that presented nothing. It is what lets the
@@ -468,20 +448,6 @@ class MockShedServer:
         # ---- streams: shutdown and the held SSE handler threads ----
         self._shutdown = threading.Event()
         self._sse_threads: set[threading.Thread] = set()
-        self._egress_hits = 0
-        # `GET /api/egress/{name}`'s server config (`egress.enabled`, `egress.default`):
-        # see `egress_status`. `reset()` restores these.
-        self.egress_enabled = True
-        self.egress_default: list[str] = []
-        # Opt-in egress decisions (`egress_events`): None keeps the route's 501
-        # (egress unavailable). A list makes the route a 200 SSE stream that writes
-        # each decision once, as a `data: {json}` frame (`EgressDecision`), then holds
-        # the stream open; a reconnect gets no repeat. `push_egress` adds more.
-        self._egress_queue: queue.Queue | None = None
-        if egress_events is not None:
-            self._egress_queue = queue.Queue()
-            for decision in egress_events:
-                self._egress_queue.put(json.dumps(decision, separators=(",", ":")))
         # ---- provisioning by delivery (plan 039 A6) and the source binding; one
         # Condition guards both (the stream handler threads touch them
         # concurrently with the test thread) ----
@@ -611,8 +577,6 @@ class MockShedServer:
             self.provisions = []
             self.shed_doc_refusal = None
             self.shed_doc_patch = {}
-            self.egress_enabled = True
-            self.egress_default = []
             self.cloud_usage = None
             self._extend_refusals = []
             self._extend_answers = {}
@@ -702,32 +666,6 @@ class MockShedServer:
             gate, self._provision_gate = self._provision_gate, None
         if gate is not None:
             gate.set()
-
-    def egress_status(self, name: str) -> dict | None:
-        """`GET /api/egress/{name}` as `internal/api/handlers.go:handleEgressShow`
-        resolves it: the shed's explicit `egress_profiles`, and — a shed created with the
-        server default has none but does have a listener (`egress_port`) — the server's
-        `egress_default` in their place; `rules` from the profile fixture. None: no such
-        shed."""
-        shed = self.shed(name)
-        if shed is None:
-            return None
-        with self._lock:
-            enabled, default = self.egress_enabled, list(self.egress_default)
-        profiles = list(shed.get("egress_profiles") or [])
-        port = int(shed.get("egress_port") or 0)
-        if not profiles and port:
-            profiles = default
-        defs = {p["name"]: p["profile"] for p in _EGRESS_FIXTURE}
-        status: dict = {"shed": name, "enabled": enabled}
-        if profiles:
-            status["profiles"] = profiles
-            rules = {p: defs[p] for p in profiles if p in defs}
-            if rules:  # omitempty
-                status["rules"] = rules
-        if port:
-            status["port"] = port
-        return status
 
     def shed(self, name: str) -> dict | None:
         with self._lock:
@@ -1302,16 +1240,6 @@ class MockShedServer:
             return 403, _not_source_body(self._src_bound or "", bound.get("name", ""))
         return None
 
-    def egress_hits(self) -> int:
-        with self._dlv_cond:
-            return self._egress_hits
-
-    def push_egress(self, decision: dict) -> None:
-        """Write one egress decision on the egress stream (the mock must have been
-        built with `egress_events`, so the route streams instead of answering 501)."""
-        assert self._egress_queue is not None, "build the mock with egress_events=[]"
-        self._egress_queue.put(json.dumps(decision, separators=(",", ":")))
-
     # -- provisioning by delivery (plan 039 A6): test-facing helpers -------
     def _dlv_wait(self, what: str, cond, timeout: float):
         """Wait (under _dlv_cond) until `cond()` is truthy; return it."""
@@ -1526,11 +1454,6 @@ class MockShedServer:
                 return {"events": page, "next": e["id"] if more else ""}
         return {"events": page, "next": ""}
 
-    def _record_egress(self) -> None:
-        with self._dlv_cond:
-            self._egress_hits += 1
-            self._dlv_cond.notify_all()
-
     def _register_sse_thread(self) -> None:
         with self._dlv_cond:
             self._sse_threads.add(threading.current_thread())
@@ -1607,9 +1530,6 @@ class MockShedServer:
                 if self._unauthorized():
                     return
                 path = urlsplit(self.path).path
-                if path == _EGRESS_PATH:
-                    self._serve_egress()
-                    return
                 if path == _SOURCES_PATH:
                     read = state._src_get()
                     if read is None:
@@ -1659,14 +1579,6 @@ class MockShedServer:
                     self._send(*state._usage())
                     state._note_usage_answered()
                     return
-                m = _EGRESS_SHOW_RE.match(path)
-                if m and m.group(1) not in ("stream", "profiles"):
-                    status = state.egress_status(unquote(m.group(1)))
-                    if status is None:
-                        self._send(404, _api_error("SHED_NOT_FOUND", "no such shed"))
-                    else:
-                        self._send(200, status)
-                    return
                 if self.path == "/api/sheds":
                     state._await_sheds_release()
                 info, sheds = state.snapshot()
@@ -1678,8 +1590,6 @@ class MockShedServer:
                     self._send(200, _DF_FIXTURE)
                 elif self.path == "/api/images":
                     self._send(200, _IMAGES_FIXTURE)
-                elif self.path == "/api/egress/profiles":
-                    self._send(200, _EGRESS_FIXTURE)
                 else:
                     self._send(404, {"error": "not found"})
 
@@ -1815,48 +1725,6 @@ class MockShedServer:
                             s["delivery"] = record
                             doc = dict(s)
                 frame("complete", doc)
-
-            def _serve_egress(self):
-                """The egress decision stream. Record the hit, then 501 (egress
-                control not enabled) so the app's egress feed rests — unless the mock
-                was built with `egress_events`, when it streams them (each once) and
-                holds the stream until teardown or the client goes."""
-                state._record_egress()
-                if state._egress_queue is None:
-                    self._send(501, {"error": "egress unavailable"})
-                    return
-                self._stream_sse(state._egress_queue, threading.Event())
-
-            def _stream_sse(self, q, end: threading.Event):
-                """Send the 200 SSE handshake, then hold the connection and drain `q`,
-                writing each frame as a `data:` line, until shutdown / a `None` sentinel
-                / client disconnect / `end`."""
-                try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-cache")
-                    self.end_headers()
-                    self.wfile.flush()
-                except OSError:
-                    return
-                state._register_sse_thread()
-                try:
-                    while not state._shutdown.is_set() and not end.is_set():
-                        if self._peer_gone():
-                            break  # the client went away: its slot is free again
-                        try:
-                            frame = q.get(timeout=_SSE_POLL)
-                        except queue.Empty:
-                            continue
-                        if frame is None:  # teardown sentinel
-                            break
-                        try:
-                            self.wfile.write(("data: " + frame + "\n\n").encode())
-                            self.wfile.flush()
-                        except OSError:
-                            break  # client disconnected
-                finally:
-                    state._unregister_sse_thread()
 
             def _peer_gone(self) -> bool:
                 """Whether the client closed its side (EOF readable), consuming nothing."""
@@ -2018,8 +1886,6 @@ class MockShedServer:
         self._shutdown.set()
         self.release_sheds_list()
         with self._dlv_cond:
-            if self._egress_queue is not None:
-                self._egress_queue.put(None)
             threads = list(self._sse_threads)
         for t in threads:
             t.join(timeout=2)
