@@ -314,12 +314,12 @@ type Shed struct {
 	// `mounts:`). A shed created before mount selection existed reports
 	// {"mode":"all"}.
 	Mounts *MountSelection `json:"mounts,omitempty" yaml:"mounts,omitempty"`
-	// NetworkProfile is the shed's network profile ("open" or "isolated"),
-	// fixed at create. A shed created before network profiles existed
+	// NetworkProfile is the shed's network mode ("open", "isolated",
+	// "gated" or "none"), fixed at create. A shed created before network profiles existed
 	// reports "open".
 	NetworkProfile string `json:"network_profile,omitempty" yaml:"network_profile,omitempty"`
 	// Isolation is the isolation in force for the shed: "none", "firewall"
-	// (the isolated profile, held by the server host's own firewall) or
+	// (a restricted mode, held by the server host's own firewall) or
 	// "topology" (the isolated profile, held by the network's topology). It
 	// is computed when a record is reported (backend.IsolationOf, in the
 	// access guard's report step), never stored by any backend, and fails
@@ -368,21 +368,60 @@ func (s *Shed) HostResources() []string {
 	return out
 }
 
-// Network profiles (CreateShedRequest.Network, Shed.NetworkProfile,
-// network.default_profile, auth.clients.<name>.policy.network).
+// Network modes (CreateShedRequest.Network, Shed.NetworkProfile,
+// network.default_profile, auth.clients.<name>.policy.network). The wire
+// names keep the word "profile"; the docs call the value a network mode.
 const (
 	// NetworkProfileOpen is today's network: the guest reaches whatever the
 	// host's NAT reaches. The default.
 	NetworkProfileOpen = "open"
 	// NetworkProfileIsolated gives the guest the internet and nothing else:
 	// not the host, other guests, private, CGNAT/tailnet, link-local or
-	// multicast ranges, and no IPv6. Firecracker only.
+	// multicast ranges, and no IPv6. Firecracker and remote only.
 	NetworkProfileIsolated = "isolated"
+	// NetworkProfileGated lets the guest reach only the hosts in its rule
+	// sets, through the gate. Known to this build but enforced by no backend
+	// yet: every create and config naming it is refused.
+	NetworkProfileGated = "gated"
+	// NetworkProfileNone gives the guest no network at all: an address and a
+	// link, and nothing it can reach but the host directories it was given.
+	// Firecracker only.
+	NetworkProfileNone = "none"
 )
 
-// ValidNetworkProfile reports whether p is a known network profile name.
+// NetworkProfiles are the four network modes, in the order clients list
+// them.
+var NetworkProfiles = []string{NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileGated, NetworkProfileNone}
+
+// FirecrackerNetworkModes are the modes the Firecracker backend enforces.
+// gated joins them when the gate ships.
+var FirecrackerNetworkModes = []string{NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileNone}
+
+// VZNetworkModes are the modes the VZ backend enforces: open only (vmnet's
+// NAT belongs to macOS).
+var VZNetworkModes = []string{NetworkProfileOpen}
+
+// ValidNetworkProfile reports whether p is a known network mode name.
 func ValidNetworkProfile(p string) bool {
-	return p == NetworkProfileOpen || p == NetworkProfileIsolated
+	return slices.Contains(NetworkProfiles, p)
+}
+
+// NetworkProfileChoices is the four modes as prose, for error messages
+// ("open, isolated, gated or none").
+func NetworkProfileChoices() string {
+	return JoinChoices(NetworkProfiles)
+}
+
+// JoinChoices renders a list of names as "a, b or c" ("a" for one, "" for
+// none).
+func JoinChoices(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
 }
 
 // EffectiveNetworkProfile is the profile a shed with the stored value p runs
@@ -609,6 +648,12 @@ type ServerInfo struct {
 	// Firecracker and VZ, whose /api/info is unchanged.
 	Isolation string `json:"isolation,omitempty"`
 
+	// NetworkModes are the network modes this server enforces, in the order
+	// of NetworkProfiles (Firecracker: open, isolated, none; VZ: open;
+	// remote: open, and isolated unless its firewall admits more than the
+	// server). Present with the network_modes feature token.
+	NetworkModes []string `json:"network_modes,omitempty"`
+
 	// Exec is what POST /api/sheds/{name}/exec holds a request to, present
 	// exactly when Features carries "exec_limits". The values are the
 	// server's own, the same for every caller. Omitted by older servers.
@@ -663,6 +708,12 @@ const FeatureMountSelection = "mount_selection"
 // refuses to send --network isolated to a server without it, since an older
 // server would ignore the field and create an open shed.
 const FeatureNetworkProfiles = "network_profiles"
+
+// FeatureNetworkModes is the /api/info feature token for the four network
+// modes (open, isolated, gated, none) and /api/info's network_modes list. The
+// CLI refuses to send --network gated or none to a server without it, since
+// an older server does not know them.
+const FeatureNetworkModes = "network_modes"
 
 // HasFeature reports whether the server advertises the feature token f.
 func (i *ServerInfo) HasFeature(f string) bool {
@@ -1330,7 +1381,7 @@ type CreateShedRequest struct {
 	// server_mounts, and omitting it means exactly those.
 	Mounts *[]string `json:"mounts,omitempty"`
 
-	// Network is the shed's network profile ("open" or "isolated"; omitted =
+	// Network is the shed's network mode (one of NetworkProfiles; omitted =
 	// the server's network.default_profile, or a service client's pinned
 	// policy.network). The API server resolves it and writes the effective
 	// profile back here before the backend runs, so a backend always sees an
@@ -1598,7 +1649,7 @@ const (
 	// a known profile.
 	ErrInvalidNetworkProfile = "INVALID_NETWORK_PROFILE"
 	// ErrNetworkProfileUnsupported (422) means the backend cannot provide the
-	// requested profile (VZ offers only "open").
+	// requested mode (VZ offers only "open"; no backend offers "gated" yet).
 	ErrNetworkProfileUnsupported = "NETWORK_PROFILE_UNSUPPORTED"
 	// ErrNetworkEnforcementUnavailable (503) means the server could not
 	// install the firewall rules a non-open profile needs.
@@ -1917,9 +1968,9 @@ type ServiceClientPolicy struct {
 	Images []string `yaml:"images,omitempty"`
 	// Caps bound the resources of one shed, compared after defaults.
 	Caps ServiceClientCaps `yaml:"caps,omitempty"`
-	// Network is the network profile every shed of this client gets
-	// ("open" or "isolated"; default isolated). A create that names another
-	// profile is refused.
+	// Network is the network mode every shed of this client gets ("open",
+	// "isolated", "gated" or "none", as the backend enforces; default
+	// isolated). A create that names another mode is refused.
 	Network string `yaml:"network,omitempty"`
 }
 
@@ -1935,8 +1986,9 @@ func (p ServiceClientPolicy) NetworkProfile() string {
 // NetworkConfig is the server-level network block. Every field is optional;
 // an absent block is the open default.
 type NetworkConfig struct {
-	// DefaultProfile is the profile a create that names none gets ("open",
-	// the default, or "isolated"; non-open requires Firecracker).
+	// DefaultProfile is the mode a create that names none gets ("open", the
+	// default, "isolated", "gated" or "none"; it must be one the backend
+	// enforces).
 	DefaultProfile string `yaml:"default_profile,omitempty"`
 	// AllowCIDRs are IPv4 ranges an isolated shed may reach although they
 	// fall in the blocked ranges (a LAN registry, say). They apply to

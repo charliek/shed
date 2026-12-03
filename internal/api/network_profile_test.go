@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,6 +17,27 @@ import (
 type vzClientFake struct{ *clientFakeBackend }
 
 func (vzClientFake) Type() backend.Type { return backend.TypeVZ }
+
+// The fakes answer for their network modes as the real backends do.
+func (vzClientFake) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.VZNetworkModes, p)
+}
+
+func (*clientFakeBackend) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
+
+func (*userFakeBackend) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
+
+func (*activityBackend) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
+
+func (*redactionBackend) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
 
 // enforcementDownFake fails creates and starts the way the Firecracker backend
 // does when its network-policy rules cannot be applied.
@@ -75,7 +98,7 @@ func TestNetworkProfileResolution(t *testing.T) {
 	t.Run("admin invalid is 400 before the backend", func(t *testing.T) {
 		be := newClientFakeBackend()
 		_, router := clientTestServer(t, be, defaultTestPolicy())
-		for _, body := range []string{`{"name":"a1","network":"none"}`, `{"name":"a1","network":"Isolated"}`} {
+		for _, body := range []string{`{"name":"a1","network":"proxy-only"}`, `{"name":"a1","network":"Isolated"}`} {
 			r := do(router, adminLeaf(), "POST", "/api/sheds", body)
 			if r.code != http.StatusBadRequest || r.errCode(t) != config.ErrInvalidNetworkProfile {
 				t.Errorf("%s = %d %s", body, r.code, r.body)
@@ -192,5 +215,100 @@ func TestNetworkProfilesFeature(t *testing.T) {
 	}
 	if FeatureNetworkProfiles != config.FeatureNetworkProfiles {
 		t.Error("the CLI's token and the server's differ")
+	}
+}
+
+// network_modes is advertised by every backend, and /api/info lists the
+// modes the backend enforces, in order.
+func TestNetworkModesInfo(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		be   backend.Backend
+		want []string
+	}{
+		{"firecracker", newClientFakeBackend(), []string{"open", "isolated", "none"}},
+		{"vz", vzClientFake{newClientFakeBackend()}, []string{"open"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, router := clientTestServer(t, tt.be, defaultTestPolicy())
+			r := do(router, adminLeaf(), "GET", "/api/info", "")
+			if r.code != http.StatusOK {
+				t.Fatalf("info = %d %s", r.code, r.body)
+			}
+			var info config.ServerInfo
+			if err := json.Unmarshal(r.body, &info); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(info.Features, FeatureNetworkModes) {
+				t.Errorf("features %v lack %s", info.Features, FeatureNetworkModes)
+			}
+			if !slices.Equal(info.NetworkModes, tt.want) {
+				t.Errorf("network_modes = %v, want %v", info.NetworkModes, tt.want)
+			}
+		})
+	}
+	if FeatureNetworkModes != config.FeatureNetworkModes {
+		t.Error("the CLI's token and the server's differ")
+	}
+}
+
+// The four modes at create: none reaches a Firecracker backend; gated is
+// refused everywhere in this build (422 naming mode and backend); none is
+// refused on VZ.
+func TestNetworkModesAtCreate(t *testing.T) {
+	be := newClientFakeBackend()
+	_, router := clientTestServer(t, be, defaultTestPolicy())
+	if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"n1","network":"none"}`); r.code != http.StatusCreated {
+		t.Fatalf("none on firecracker = %d %s", r.code, r.body)
+	}
+	if got := lastCreatedNetwork(t, be); got != config.NetworkProfileNone {
+		t.Errorf("network = %q, want none", got)
+	}
+	n := len(be.createdSnapshot())
+	r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"g1","network":"gated"}`)
+	if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported ||
+		!strings.Contains(string(r.body), "gated") || !strings.Contains(string(r.body), "firecracker") {
+		t.Errorf("gated on firecracker = %d %s", r.code, r.body)
+	}
+	if len(be.createdSnapshot()) != n {
+		t.Error("a gated create reached the backend")
+	}
+
+	vz := newClientFakeBackend()
+	_, router = clientTestServer(t, vzClientFake{vz}, defaultTestPolicy())
+	for _, mode := range []string{"none", "gated"} {
+		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"v1","network":"`+mode+`"}`)
+		if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported ||
+			!strings.Contains(string(r.body), mode) || !strings.Contains(string(r.body), "vz") {
+			t.Errorf("%s on vz = %d %s", mode, r.code, r.body)
+		}
+	}
+	if len(vz.createdSnapshot()) != 0 {
+		t.Error("a refused mode reached the backend")
+	}
+}
+
+// M9: a create body that still carries the removed egress member is refused
+// by name, before the backend, whatever its value.
+func TestCreateRefusesTheRemovedEgressMember(t *testing.T) {
+	be := newClientFakeBackend()
+	_, router := clientTestServer(t, be, defaultTestPolicy())
+	for _, body := range []string{
+		`{"name":"e1","egress":"proxy-only"}`,
+		`{"name":"e1","egress":null}`,
+		`{"name":"e1","network":"isolated","Egress":{"profile":"x"}}`,
+	} {
+		r := do(router, adminLeaf(), "POST", "/api/sheds", body)
+		if r.code != http.StatusBadRequest || r.errCode(t) != config.ErrInvalidRequest ||
+			!strings.Contains(string(r.body), "egress") || !strings.Contains(string(r.body), "network mode") {
+			t.Errorf("%s = %d %s", body, r.code, r.body)
+		}
+	}
+	if len(be.createdSnapshot()) != 0 {
+		t.Error("a create with egress reached the backend")
+	}
+	// A body without it is unaffected.
+	if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"e2","network":"open"}`); r.code != http.StatusCreated {
+		t.Errorf("create = %d %s", r.code, r.body)
 	}
 }

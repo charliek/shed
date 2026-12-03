@@ -6705,3 +6705,82 @@ def test_the_person_cases_shared_shed_is_kept_only_once_made(monkeypatch):
     assert pm.shed is None and pm.pending == {"b"} and "still there" in "".join(e.value.__notes__)
     pm.create_shared("c")
     assert pm.shed == "c" and pm.pending == {"b"} and created == ["a", "b", "c"]
+
+
+# --- fixtures/netpol.py: the live network test's server, from the environment
+
+
+def test_netpol_target_defaults_are_the_dev_servers():
+    from fixtures import netpol
+
+    t = netpol.target_from_env({})
+    assert (t.table, t.gateway, t.bridge, t.spoof_ip) == ("shed_mini3_dev", "172.30.0.1", "shed-br0", "172.30.0.250")
+    assert (t.ssh_port, t.https_port, t.image) == (12222, 18443, "itest")
+    assert (t.bin_path, t.config_path, t.log_path) == ("/tmp/shed-server-dev", "/tmp/shed-server-dev.yaml", "/tmp/shed-server-dev.log")
+    assert t.stop_cmd.endswith("dev-server-down-fc") and t.start_cmd.endswith("dev-server-up-fc")
+    assert t.tables == {"table bridge shed_mini3_dev", "table inet shed_mini3_dev"}
+
+
+def test_netpol_target_from_env_never_falls_back_to_the_dev_targets():
+    from fixtures import netpol
+
+    env = {
+        "SHED_NETPOL_TABLE": "shed_third", "SHED_NETPOL_GATEWAY": "172.31.0.1", "SHED_NETPOL_BRIDGE": "shed-br-third",
+        "SHED_NETPOL_SPOOF_IP": "172.31.0.250", "SHED_NETPOL_SSH_PORT": "13222", "SHED_NETPOL_HTTPS_PORT": "19443",
+        "SHED_NETPOL_IMAGE": "base", "SHED_FC_DEV_BIN_PATH": "/opt/x/shed-server", "SHED_FC_DEV_CONFIG": "/opt/x/s.yaml",
+        "SHED_FC_DEV_LOG_PATH": "/opt/x/s.log",
+    }
+    t = netpol.target_from_env(env)
+    assert (t.table, t.gateway, t.bridge, t.spoof_ip, t.ssh_port, t.https_port, t.image) == (
+        "shed_third", "172.31.0.1", "shed-br-third", "172.31.0.250", 13222, 19443, "base")
+    assert (t.bin_path, t.config_path, t.log_path) == ("/opt/x/shed-server", "/opt/x/s.yaml", "/opt/x/s.log")
+    # Another server's table and no commands: no stop or start at all.
+    assert t.stop_cmd is None and t.start_cmd is None
+    t = netpol.target_from_env({**env, "SHED_NETPOL_STOP_CMD": "stop-third", "SHED_NETPOL_START_CMD": "start-third"})
+    assert (t.stop_cmd, t.start_cmd) == ("stop-third", "start-third")
+
+
+@pytest.mark.parametrize("key,value", [
+    ("SHED_NETPOL_TABLE", "inet"), ("SHED_NETPOL_TABLE", "shed_x; nft flush ruleset"),
+    ("SHED_NETPOL_BRIDGE", "a-very-long-bridge-name"), ("SHED_NETPOL_BRIDGE", "br0 x"),
+    ("SHED_NETPOL_SSH_PORT", "0"), ("SHED_NETPOL_HTTPS_PORT", "http"),
+])
+def test_netpol_target_refuses_bad_values(key, value):
+    from fixtures import netpol
+
+    with pytest.raises(ValueError):
+        netpol.target_from_env({key: value})
+
+
+def test_netpol_lan_pick_skips_every_shed_bridge():
+    from fixtures import netpol
+
+    listing = "\n".join([
+        "3: shed-br0    inet 172.30.0.1/24 brd 172.30.0.255 scope global shed-br0",
+        "4: shed-br-third    inet 172.31.0.1/24 brd 172.31.0.255 scope global shed-br-third",
+        "5: mybr    inet 172.32.0.1/24 scope global mybr",
+        "6: docker0    inet 172.17.0.1/16 scope global docker0",
+        "7: br-abc    inet 172.18.0.1/16 scope global br-abc",
+        "8: tailscale0    inet 100.64.0.5/32 scope global tailscale0",
+        "9: enp1s0    inet 192.168.1.20/24 brd 192.168.1.255 scope global enp1s0",
+    ]) + "\n"
+    cmd = netpol.lan_pick_command("mybr")
+    assert cmd.startswith("ip -4 -o addr show scope global | awk ")
+    awk = cmd.split("| ", 1)[1]
+    r = subprocess.run(["bash", "-c", awk], input=listing, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "192.168.1.20"
+
+
+def test_netpol_reapply_waits():
+    from fixtures import netpol
+
+    assert netpol.reapply_wait(any_closed=False) == 40
+    assert netpol.reapply_wait(any_closed=True) == 5
+
+
+def test_netpol_gap_probe_is_valid_bash():
+    from fixtures import netpol
+
+    r = subprocess.run(["bash", "-n"], input=netpol.GAP_PROBE, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr

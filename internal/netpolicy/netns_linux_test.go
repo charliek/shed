@@ -16,12 +16,16 @@ package netpolicy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -31,6 +35,12 @@ const (
 	listenEnv  = "SHED_NETNS_LISTEN"
 	dialEnv    = "SHED_NETNS_DIAL"
 	dialSrcEnv = "SHED_NETNS_SRC"
+	dialNetEnv = "SHED_NETNS_NET" // "udp" for a UDP probe; TCP otherwise
+
+	// noReply is the dial helper's exit status when the probe ran and got
+	// no answer (blocked). Any other failure (ip netns exec failing, the
+	// helper crashing) is an error of the test, never "blocked".
+	noReply = 7
 )
 
 // TestMain doubles as the probe helper: re-executed inside a namespace with
@@ -43,16 +53,67 @@ func TestMain(m *testing.M) {
 		return
 	case "dial":
 		os.Exit(helperDial())
+	case "hold":
+		os.Exit(helperHold())
 	}
 	os.Exit(m.Run())
 }
 
-// helperListen listens on every address in SHED_NETNS_LISTEN ("tcp4|addr" or
-// "tcp6|addr", comma-separated), prints "ready", and accepts (and closes)
-// connections until killed.
+// helperListen listens on every address in SHED_NETNS_LISTEN ("tcp4|addr",
+// "tcp6|addr", "echo4|addr" or "udp4|addr", comma-separated), prints
+// "ready", and until killed accepts (and closes) TCP connections, echoes
+// what an echo4 connection sends, and answers every UDP datagram with
+// itself.
 func helperListen() {
 	for _, spec := range strings.Split(os.Getenv(listenEnv), ",") {
 		network, addr, _ := strings.Cut(spec, "|")
+		switch network {
+		case "udp4":
+			pc, err := net.ListenPacket("udp4", addr)
+			if err != nil {
+				fmt.Printf("listen %s %s: %v\n", network, addr, err)
+				os.Exit(2)
+			}
+			go func() {
+				buf := make([]byte, 512)
+				for {
+					n, from, err := pc.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					_, _ = pc.WriteTo(buf[:n], from)
+				}
+			}()
+			continue
+		case "echo4":
+			ln, err := net.Listen("tcp4", addr)
+			if err != nil {
+				fmt.Printf("listen %s %s: %v\n", network, addr, err)
+				os.Exit(2)
+			}
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						buf := make([]byte, 512)
+						for {
+							n, err := c.Read(buf)
+							if err != nil {
+								return
+							}
+							if _, err := c.Write(buf[:n]); err != nil {
+								return
+							}
+						}
+					}()
+				}
+			}()
+			continue
+		}
 		ln, err := net.Listen(network, addr)
 		if err != nil {
 			fmt.Printf("listen %s %s: %v\n", network, addr, err)
@@ -73,17 +134,96 @@ func helperListen() {
 }
 
 // helperDial dials SHED_NETNS_DIAL (from SHED_NETNS_SRC when set) and exits 0
-// when the TCP handshake completes, 1 otherwise.
+// when the TCP handshake completes, noReply otherwise. With SHED_NETNS_NET=udp
+// it sends one datagram and exits 0 when the answer comes back, noReply when
+// it does not.
 func helperDial() int {
+	d := net.Dialer{Timeout: 1500 * time.Millisecond}
+	src := os.Getenv(dialSrcEnv)
+	if os.Getenv(dialNetEnv) == "udp" {
+		if src != "" {
+			d.LocalAddr = &net.UDPAddr{IP: net.ParseIP(src)}
+		}
+		c, err := d.Dial("udp4", os.Getenv(dialEnv))
+		if err != nil {
+			return dialFailure(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		if _, err := c.Write([]byte("probe")); err != nil {
+			return dialFailure(err)
+		}
+		buf := make([]byte, 16)
+		n, err := c.Read(buf)
+		if err != nil {
+			return dialFailure(err)
+		}
+		if string(buf[:n]) != "probe" {
+			fmt.Fprintf(os.Stderr, "probe answered %q, not its own datagram\n", buf[:n])
+			return 1
+		}
+		return 0
+	}
+	if src != "" {
+		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(src)}
+	}
+	c, err := d.Dial("tcp", os.Getenv(dialEnv))
+	if err != nil {
+		return dialFailure(err)
+	}
+	_ = c.Close()
+	return 0
+}
+
+// dialFailure is the exit status for a probe step that failed: noReply for
+// what blocked traffic looks like (no answer in time, a refusal, an
+// unreachable host or network, a reset), 1 (with the reason on standard
+// error) for anything else, such as a socket that could not be made or a
+// source address the namespace does not have: such a probe proves nothing.
+func dialFailure(err error) int {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return noReply
+	}
+	for _, errno := range []syscall.Errno{syscall.ECONNREFUSED, syscall.EHOSTUNREACH, syscall.ENETUNREACH, syscall.ECONNRESET} {
+		if errors.Is(err, errno) {
+			return noReply
+		}
+	}
+	fmt.Fprintf(os.Stderr, "probe not made: %v\n", err)
+	return 1
+}
+
+// helperHold dials SHED_NETNS_DIAL (an echo listener; from SHED_NETNS_SRC
+// when set) and keeps the connection: it prints "connected" (or exits 1),
+// then on each line read from stdin sends a byte and prints "alive" when the
+// echo comes back within 1.5 s and "dead" when it does not.
+func helperHold() int {
 	d := net.Dialer{Timeout: 1500 * time.Millisecond}
 	if src := os.Getenv(dialSrcEnv); src != "" {
 		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(src)}
 	}
 	c, err := d.Dial("tcp", os.Getenv(dialEnv))
 	if err != nil {
+		fmt.Println("refused")
 		return 1
 	}
-	_ = c.Close()
+	defer c.Close()
+	fmt.Println("connected")
+	in := bufio.NewScanner(os.Stdin)
+	buf := make([]byte, 1)
+	for in.Scan() {
+		_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		if _, err := c.Write([]byte("x")); err != nil {
+			fmt.Println("dead")
+			continue
+		}
+		if _, err := c.Read(buf); err != nil {
+			fmt.Println("dead")
+			continue
+		}
+		fmt.Println("alive")
+	}
 	return 0
 }
 
@@ -140,15 +280,116 @@ func (tp *topo) canDial(ns, addr, src string) bool {
 	tp.t.Helper()
 	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
 	cmd.Env = append(os.Environ(), helperEnv+"=dial", dialEnv+"="+addr, dialSrcEnv+"="+src)
+	return tp.probeResult(cmd, "dial helper in "+ns)
+}
+
+// probeResult runs a dial helper: true when it got its answer, false when it
+// reported no reply; anything else fails the test (a probe that never ran
+// proves nothing either way).
+func (tp *topo) probeResult(cmd *exec.Cmd, what string) bool {
+	tp.t.Helper()
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
 		return true
 	}
-	if _, ok := err.(*exec.ExitError); ok {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == noReply {
 		return false
 	}
-	tp.t.Fatalf("dial helper in %s: %v", ns, err)
+	tp.t.Fatalf("%s: %v: %s", what, err, strings.TrimSpace(stderr.String()))
 	return false
+}
+
+// canDialUDP reports whether a UDP datagram from ns to addr is answered.
+func (tp *topo) canDialUDP(ns, addr string) bool {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=dial", dialEnv+"="+addr, dialNetEnv+"=udp")
+	return tp.probeResult(cmd, "UDP dial helper in "+ns)
+}
+
+// held is one connection kept open by a hold helper.
+type held struct {
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	out   *bufio.Reader
+}
+
+// hold opens a connection from ns (optionally from src) to an echo listener
+// at addr and keeps it; nil when it does not open.
+func (tp *topo) hold(ns, addr, src string) *held {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=hold", dialEnv+"="+addr, dialSrcEnv+"="+src)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		tp.t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		tp.t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		tp.t.Fatal(err)
+	}
+	h := &held{cmd: cmd, stdin: stdin, out: bufio.NewReader(stdout)}
+	tp.t.Cleanup(h.close)
+	line, _ := h.out.ReadString('\n')
+	if strings.TrimSpace(line) != "connected" {
+		h.close()
+		return nil
+	}
+	return h
+}
+
+// alive sends a byte on the held connection and reports whether the echo
+// came back.
+func (h *held) alive(t *testing.T) bool {
+	t.Helper()
+	if _, err := io.WriteString(h.stdin, "probe\n"); err != nil {
+		t.Fatalf("hold helper: %v", err)
+	}
+	line, err := h.out.ReadString('\n')
+	if err != nil {
+		t.Fatalf("hold helper: %v", err)
+	}
+	return strings.TrimSpace(line) == "alive"
+}
+
+func (h *held) close() {
+	_ = h.stdin.Close()
+	_ = h.cmd.Process.Kill()
+	_ = h.cmd.Wait()
+}
+
+func (tp *topo) expectUDP(ns, addr string, want bool) {
+	tp.t.Helper()
+	if got := tp.canDialUDP(ns, addr); got != want {
+		verdict := map[bool]string{true: "reachable", false: "blocked"}
+		tp.t.Errorf("%s -> udp %s: got %s, want %s", ns, addr, verdict[got], verdict[want])
+	}
+}
+
+// expectEventually waits, for up to within, for a TCP connection from ns to
+// addr to complete. A link set up again may pass nothing for a moment: the
+// kernel brings its carrier, and the bridge port, back asynchronously, and
+// a probe in that moment fails without proving anything about the rules.
+func (tp *topo) expectEventually(ns, addr string, within time.Duration) {
+	tp.t.Helper()
+	start := time.Now()
+	for {
+		if tp.canDial(ns, addr, "") {
+			tp.t.Logf("%s -> %s reachable after %s", ns, addr, time.Since(start).Round(time.Millisecond))
+			return
+		}
+		if time.Since(start) > within {
+			tp.t.Errorf("%s -> %s: still blocked after %s, want reachable", ns, addr, within)
+			return
+		}
+	}
 }
 
 func (tp *topo) expect(ns, addr, src string, want bool) {
@@ -226,7 +467,16 @@ const (
 	tsIP  = "100.64.1.1" // a tailnet stand-in behind the LAN
 )
 
-func TestNetnsIsolatedProfile(t *testing.T) {
+// buildTopo makes the namespaces of one run: a host with a bridge whose
+// veth ports stand in for three guests' TAPs, "the internet" (wan) and a LAN
+// with a tailnet address behind it, all routed through the host; every
+// namespace is deleted at cleanup. Listeners: the host on 7001 (never
+// allowed), 7002 (g1's "9P port"), 7003 over IPv6, 53 over TCP and UDP (its
+// resolver) and an echo on 7201; each guest, wan and lan on 7100; wan also
+// an echo on 7200 and a resolver on 53 over TCP and UDP. It checks that the
+// topology works with no rules.
+func buildTopo(t *testing.T) *topo {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
@@ -239,7 +489,7 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tp := &topo{t: t, prefix: fmt.Sprintf("shedtest-%d-", os.Getpid()), exe: exe}
+	tp := &topo{t: t, prefix: fmt.Sprintf("shedtest-%d-%d-", os.Getpid(), topoSeq.Add(1)), exe: exe}
 
 	names := []string{"host", "g1", "g2", "g3", "wan", "lan"}
 	for _, n := range names {
@@ -288,15 +538,11 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 	tp.ipn("lan", "route", "add", "172.30.0.0/24", "via", "192.168.77.1")
 	tp.run("ip", "netns", "exec", tp.ns("host"), "sysctl", "-qw", "net.ipv4.ip_forward=1")
 
-	// Listeners: the host on 7001 (never allowed), 7002 (g1's "9P port") and
-	// 7003 over IPv6; each guest, wan and lan on 7100.
-	tp.listen("host", "tcp4|0.0.0.0:7001", "tcp4|0.0.0.0:7002", "tcp6|[::]:7003")
-	for _, n := range []string{"g1", "g2", "g3", "wan", "lan"} {
+	tp.listen("host", "tcp4|0.0.0.0:7001", "tcp4|0.0.0.0:7002", "tcp6|[::]:7003", "tcp4|0.0.0.0:53", "udp4|0.0.0.0:53", "echo4|0.0.0.0:7201")
+	for _, n := range []string{"g1", "g2", "g3", "lan"} {
 		tp.listen(n, "tcp4|0.0.0.0:7100")
 	}
-	hostPort := func(port int) string { return fmt.Sprintf("%s:%d", gw, port) }
-	at := func(ip string) string { return ip + ":7100" }
-	ll := "[fe80::1%eth0]:7003"
+	tp.listen("wan", "tcp4|0.0.0.0:7100", "echo4|0.0.0.0:7200", "tcp4|0.0.0.0:53", "udp4|0.0.0.0:53")
 
 	// Controls with no rules: the topology works.
 	tp.expect("g1", at(wanIP), "", true)
@@ -305,9 +551,31 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 	tp.expect("g1", hostPort(7001), "", true)
 	tp.expect("g1", at(g2IP), "", true)
 	tp.expect("g1", ll, "", true)
+	tp.expect("g1", wanIP+":53", "", true)
+	tp.expectUDP("g1", wanIP+":53", true)
+	tp.expectUDP("g1", gw+":53", true)
 	if t.Failed() {
 		t.Fatal("the test topology is broken before any rule is applied")
 	}
+	return tp
+}
+
+// topoSeq tells the topologies of one binary's tests apart.
+var topoSeq atomic.Int64
+
+func hostPort(port int) string { return fmt.Sprintf("%s:%d", gw, port) }
+func at(ip string) string      { return ip + ":7100" }
+
+// ll is the host's link-local IPv6 listener as a guest dials it.
+const ll = "[fe80::1%eth0]:7003"
+
+// nsTableRunner returns the runner that runs nft in tp's host namespace.
+func nsTableRunner(t *testing.T, tp *topo) *nsRunner {
+	return &nsRunner{t: t, inner: ExecRunner{Bin: "ip", Prefix: []string{"netns", "exec", tp.ns("host"), "nft"}}}
+}
+
+func TestNetnsIsolatedProfile(t *testing.T) {
+	tp := buildTopo(t)
 	// Control for the spoofing case: with no rules, an open guest that takes
 	// g1's address does reach the host from it, and moves the host's
 	// neighbour entry for that address to itself.
@@ -339,7 +607,7 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 		t.Fatal("the spoofing control did not behave as expected")
 	}
 
-	runner := &nsRunner{t: t, inner: ExecRunner{Bin: "ip", Prefix: []string{"netns", "exec", tp.ns("host"), "nft"}}}
+	runner := nsTableRunner(t, tp)
 	cfg := Config{ServerName: "shedtest", Bridge: "shed-br0", Gateway: gw}
 	sheds := []Shed{
 		{Name: "g1", TAP: "shed-tap-0", MAC: g1MAC, IP: g1IP, Profile: Isolated, P9Ports: []uint16{7002}},
@@ -498,5 +766,187 @@ func TestNetnsIsolatedProfile(t *testing.T) {
 	runner.mu.Unlock()
 	if n == 0 {
 		t.Error("no nft call went through the namespace runner")
+	}
+}
+
+// delayRunner delays (or fails) every apply of the runner it wraps.
+type delayRunner struct {
+	*nsRunner
+	delay time.Duration
+	fail  bool
+}
+
+func (r *delayRunner) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "-f" {
+		if r.fail {
+			return []byte("Error: refused by the test"), errors.New("exit status 1")
+		}
+		select {
+		case <-time.After(r.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return r.nsRunner.Run(ctx, stdin, args...)
+}
+
+// The none mode: g1 is none (with a 9P port), g2 open, g3 isolated. None
+// reaches nothing (the internet, the host's other ports and addresses, the
+// LAN and tailnet, other guests, DNS over TCP and UDP anywhere, IPv6) but its
+// own host_allow port; nothing reaches it; an open guest is untouched. With
+// either table deleted on its own, a connection g1 opens in the gap is dead
+// once the watch has repaired the table (R13); a repair that fails or hangs
+// is reported within the fast limit, and the guest's TAP set down cuts it off.
+func TestNetnsNoneMode(t *testing.T) {
+	tp := buildTopo(t)
+	runner := nsTableRunner(t, tp)
+	cfg := Config{ServerName: "shedtest", Bridge: "shed-br0", Gateway: gw}
+	sheds := []Shed{
+		{Name: "g1", TAP: "shed-tap-0", MAC: g1MAC, IP: g1IP, Profile: None, P9Ports: []uint16{7002}},
+		{Name: "g2", TAP: "shed-tap-1", MAC: g2MAC, IP: g2IP, Profile: Open},
+		{Name: "g3", TAP: "shed-tap-2", MAC: g3MAC, IP: g3IP, Profile: Isolated},
+	}
+	ctx := context.Background()
+	m := NewManager(cfg, runner, Open)
+	if err := m.Rebuild(ctx, sheds); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !m.FastWatch() {
+		t.Error("a none shed should make the watch fast")
+	}
+	table := TableName(cfg.ServerName)
+
+	t.Run("reaches nothing", func(t *testing.T) {
+		tp.t = t
+		for _, addr := range []string{
+			at(wanIP), wanIP + ":7200", wanIP + ":53", at(lanIP), at(tsIP),
+			hostPort(7001), hostPort(53), "203.0.113.1:7001", "192.168.77.1:7001",
+			at(g2IP), at(g3IP), ll,
+		} {
+			tp.expect("g1", addr, "", false)
+		}
+		tp.expectUDP("g1", wanIP+":53", false)
+		tp.expectUDP("g1", gw+":53", false)
+	})
+	t.Run("host_allow still works", func(t *testing.T) {
+		tp.t = t
+		tp.expect("g1", hostPort(7002), "", true)
+		tp.expect("g3", hostPort(7002), "", false) // 7002 is g1's
+	})
+	t.Run("nothing reaches it", func(t *testing.T) {
+		tp.t = t
+		tp.expect("wan", at(g1IP), "", false)
+		tp.expect("lan", at(g1IP), "", false)
+		tp.expect("g2", at(g1IP), "", false)
+		// Not even the host: its reply would need an accept of an
+		// established connection (nothing on a real host dials a guest).
+		tp.expect("host", at(g1IP), "", false)
+	})
+	t.Run("open guest untouched", func(t *testing.T) {
+		tp.t = t
+		tp.expect("g2", at(wanIP), "", true)
+		tp.expect("g2", at(lanIP), "", true)
+		tp.expect("g2", hostPort(7001), "", true)
+		tp.expect("g2", ll, "", true)
+		tp.expectUDP("g2", wanIP+":53", true)
+		tp.expect("wan", at(g2IP), "", true)
+	})
+	t.Run("isolated guest unchanged beside it", func(t *testing.T) {
+		tp.t = t
+		tp.expect("g3", at(wanIP), "", true)
+		tp.expect("g3", at(lanIP), "", false)
+		tp.expect("g3", hostPort(7001), "", false)
+	})
+
+	// The gap cases: delete one table, open a connection from g1 while it is
+	// gone, let the watch repair it, and the connection must be dead.
+	gap := func(t *testing.T, family, target, src string) {
+		tp.t = t
+		if _, err := runner.Run(ctx, "", "delete", "table", family, table); err != nil {
+			t.Fatalf("delete table %s: %v", family, err)
+		}
+		h := tp.hold("g1", target, src)
+		if h == nil {
+			t.Fatalf("g1 could not open %s (from %q) while table %s was gone: the gap case proves nothing", target, src, family)
+		}
+		if !h.alive(t) {
+			t.Fatal("the gap connection is dead before the repair")
+		}
+		repaired, err := m.Check(ctx, FastCheckLimit)
+		if err != nil || !strings.Contains(repaired, family) {
+			t.Fatalf("watch = %q, %v; want the %s table repaired", repaired, err, family)
+		}
+		if h.alive(t) {
+			t.Errorf("a connection g1 opened while table %s was gone still works after the repair", family)
+		}
+		tp.expect("g1", at(wanIP), "", false)
+		tp.expect("g1", hostPort(7002), "", true)
+	}
+	t.Run("inet table deleted: internet connection from the gap dies", func(t *testing.T) {
+		gap(t, "inet", wanIP+":7200", "")
+	})
+	t.Run("inet table deleted: host connection from the gap dies", func(t *testing.T) {
+		gap(t, "inet", hostPort(7201), "")
+	})
+	t.Run("bridge table deleted: a spoofed connection from the gap dies", func(t *testing.T) {
+		// With only the bridge table gone, closed4 still holds g1's own
+		// address; what the gap opens is another source address.
+		tp.t = t
+		tp.ipn("g1", "addr", "add", "172.30.0.9/24", "dev", "eth0")
+		defer tp.ipn("g1", "addr", "del", "172.30.0.9/24", "dev", "eth0")
+		gap(t, "bridge", wanIP+":7200", "172.30.0.9")
+	})
+
+	t.Run("a repair that fails or hangs is reported within the limit", func(t *testing.T) {
+		tp.t = t
+		for _, slow := range []*delayRunner{{nsRunner: runner, delay: time.Hour}, {nsRunner: runner, fail: true}} {
+			m.runner = slow
+			if _, err := runner.Run(ctx, "", "delete", "table", "inet", table); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			_, err := m.Check(ctx, FastCheckLimit)
+			took := time.Since(start)
+			if err == nil {
+				t.Fatalf("a repair through %+v succeeded", slow)
+			}
+			// The check (listing) and the reapply each have the limit.
+			if took > 2*FastCheckLimit+time.Second {
+				t.Errorf("the failed repair took %s", took)
+			}
+			// What the caller does on the error: the guarded TAPs down.
+			tp.ipn("host", "link", "set", "shed-tap-0", "down")
+			tp.expect("g1", at(wanIP), "", false)
+			tp.expect("g1", hostPort(7001), "", false)
+			m.runner = runner
+			if _, err := m.Check(ctx, FastCheckLimit); err != nil {
+				t.Fatalf("repair with a working nft: %v", err)
+			}
+			tp.ipn("host", "link", "set", "shed-tap-0", "up")
+			// The probes made while the TAP was down left g1's entry for
+			// the gateway resolving with no answer; when it gives up (about
+			// three seconds after the first probe) it fails whatever
+			// waits on it at once, a new connection included. Clear it,
+			// and allow the link a moment to pass traffic again.
+			tp.ipn("g1", "neigh", "flush", "dev", "eth0")
+			tp.expectEventually("g1", hostPort(7002), 10*time.Second)
+			tp.expect("g1", at(wanIP), "", false)
+		}
+	})
+	t.Run("kept tables vouch for every shed when held", func(t *testing.T) {
+		// What a server that cannot read every shed at start does with
+		// the tables it finds: the real listing holds each shed's rules.
+		held := NewManager(cfg, runner, Open)
+		res, err := held.Hold(ctx, sheds, "a test hold")
+		if err != nil || !res.TablesKept || len(res.Unverified) != 0 {
+			t.Errorf("hold over the applied tables = %+v, %v; want kept with every shed verified", res, err)
+		}
+		if _, err := held.Check(ctx, FastCheckLimit); err != nil {
+			t.Errorf("quiet held check = %v", err)
+		}
+	})
+	tp.t = t
+	if err := m.Teardown(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

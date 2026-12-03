@@ -47,6 +47,10 @@ func (s *Server) handleGetInfo(w http.ResponseWriter, r *http.Request) {
 	if caps, ok := backend.ReportedCapabilities(s.backend); ok {
 		info.Isolation = caps.Isolation
 	}
+	// The modes travel with their token and only with it.
+	if slices.Contains(info.Features, FeatureNetworkModes) {
+		info.NetworkModes = backend.NetworkModes(s.backend)
+	}
 	info.GuestArch = s.guestArch()
 	// Client-CA visibility, mtls only. Reaching /api/info in mtls mode already
 	// required a valid client certificate (that mode has no bootstrap
@@ -126,8 +130,20 @@ func (s *Server) handleListSheds(w http.ResponseWriter, r *http.Request) {
 // POST /api/sheds
 // If the client sends Accept: text/event-stream, progress is streamed as SSE.
 func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
+	var raw json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidShedName, "invalid request body: "+err.Error())
+		return
+	}
+	// The decoder ignores members it does not know, so a request that asks
+	// for something this server removed would otherwise get a shed without
+	// it, and its caller would never learn.
+	if msg := removedCreateMember(raw); msg != "" {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidRequest, msg)
+		return
+	}
 	var req config.CreateShedRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidShedName, "invalid request body: "+err.Error())
 		return
 	}
@@ -389,6 +405,23 @@ func newProgressSink(r *http.Request, ch chan<- backend.ProgressEvent) backend.P
 		case <-done:
 		}
 	}
+}
+
+// removedCreateMember returns the refusal for a create request body that
+// carries a member this server removed, or "" when it carries none. Members
+// are matched as encoding/json matches a struct field (case-insensitively),
+// since that is how an older server read them.
+func removedCreateMember(raw json.RawMessage) string {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(raw, &members) != nil {
+		return "" // not an object: the decode into the request reports it
+	}
+	for k := range members {
+		if strings.EqualFold(k, "egress") {
+			return fmt.Sprintf("%s: egress profiles were removed; a shed's network is set by its network mode (network: %s)", k, config.NetworkProfileChoices())
+		}
+	}
+	return ""
 }
 
 // handleCreateShedSSE streams create progress as Server-Sent Events.

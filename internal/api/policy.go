@@ -121,13 +121,14 @@ func requireAdmin(w http.ResponseWriter, r *http.Request, what string) bool {
 	return false
 }
 
-// resolveNetworkProfile returns the network profile a create gets. Admin:
-// the request's (a known profile, else 400 INVALID_NETWORK_PROFILE), or the
-// server's network.default_profile when omitted. Service client: its pinned
+// resolveNetworkProfile returns the network mode a create gets. Admin: the
+// request's (a known mode, else 400 INVALID_NETWORK_PROFILE), or the server's
+// network.default_profile when omitted. Service client: its pinned
 // policy.network (a different explicit value was already refused by
-// clientCreateRefusal). A non-open profile on a backend that cannot enforce it
-// (VZ) is 422 NETWORK_PROFILE_UNSUPPORTED. ok=false means a refusal was
-// written.
+// clientCreateRefusal). A mode the backend cannot enforce (anything but open
+// on VZ, gated everywhere for now) is 422 NETWORK_PROFILE_UNSUPPORTED, naming
+// the mode, the backend and the modes it does enforce. ok=false means a
+// refusal was written.
 func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, req *config.CreateShedRequest) (string, bool) {
 	var profile string
 	switch {
@@ -139,12 +140,12 @@ func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, req *con
 		profile = req.Network
 	default:
 		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkProfile,
-			fmt.Sprintf("network: %q is not a network profile (use %s or %s)", req.Network, config.NetworkProfileOpen, config.NetworkProfileIsolated))
+			fmt.Sprintf("network: %q is not a network mode (use %s)", req.Network, config.NetworkProfileChoices()))
 		return "", false
 	}
 	if profile != config.NetworkProfileOpen && !backend.SupportsNetworkProfile(s.backend, profile) {
 		writeError(w, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported,
-			fmt.Sprintf("network profile %s is not supported by the %s backend (only %s)", profile, s.backend.Type(), config.NetworkProfileOpen))
+			fmt.Sprintf("network mode %s is not supported by the %s backend (it enforces %s)", profile, s.backend.Type(), config.JoinChoices(backend.NetworkModes(s.backend))))
 		return "", false
 	}
 	return profile, true

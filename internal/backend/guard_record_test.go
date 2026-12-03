@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/charliek/shed/internal/config"
@@ -22,6 +23,18 @@ type reportBackend struct {
 }
 
 func (b reportBackend) Type() Type { return b.typ }
+
+// SupportsNetworkProfile answers as the real local backends do (the remote
+// one is remoteReport's).
+func (b reportBackend) SupportsNetworkProfile(p string) bool {
+	switch b.typ {
+	case TypeFirecracker:
+		return slices.Contains(config.FirecrackerNetworkModes, p)
+	case TypeVZ:
+		return slices.Contains(config.VZNetworkModes, p)
+	}
+	return p == config.NetworkProfileOpen
+}
 
 func (b reportBackend) returning(ctx context.Context, op, name string) (*config.Shed, error) {
 	if err := b.act(ctx, op, name); err != nil {
@@ -96,6 +109,12 @@ func TestIsolationOf(t *testing.T) {
 		{"no stored profile is open", fw, "", IsolationNone},
 		{"isolated on firecracker", fw, config.NetworkProfileIsolated, IsolationFirewall},
 		{"isolated on remote", topo, config.NetworkProfileIsolated, IsolationTopology},
+		{"none on firecracker", fw, config.NetworkProfileNone, IsolationFirewall},
+		{"a stored gated shed on firecracker", fw, config.NetworkProfileGated, IsolationFirewall},
+		// A topology alone holds neither: their fences are firewall rules.
+		{"none on a topology backend", topo, config.NetworkProfileNone, IsolationNone},
+		{"gated on a topology backend", topo, config.NetworkProfileGated, IsolationNone},
+		{"none on a backend with no isolation kind", Capabilities{}, config.NetworkProfileNone, IsolationNone},
 		{"open on remote", topo, config.NetworkProfileOpen, IsolationNone},
 		// Fail closed: never the profile's name, never a kind it does not know.
 		{"isolated on a backend with no isolation kind", Capabilities{}, config.NetworkProfileIsolated, IsolationNone},

@@ -9,7 +9,9 @@ import (
 )
 
 // Shed is one shed's entry in the rule set. Only guarded sheds (a non-open
-// Profile) are rendered; an open shed is in no set.
+// Profile) are rendered; an open shed is in no set. A closed shed (none, and
+// gated until the gate is rendered) is a guarded shed whose address is also
+// in closed4.
 type Shed struct {
 	// Name is the shed name (bookkeeping only; never rendered).
 	Name string
@@ -187,10 +189,13 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 		return "", err
 	}
 
-	var ports, ips, macs, addr4, hostAllow []string
+	var ports, ips, macs, addr4, hostAllow, closed []string
 	for _, s := range guarded {
 		ports = append(ports, fmt.Sprintf("%q", s.TAP))
 		ips = append(ips, s.IP)
+		if s.Profile.Closed() {
+			closed = append(closed, s.IP)
+		}
 		macs = append(macs, s.MAC)
 		addr4 = append(addr4, fmt.Sprintf("%q . %s . %s", s.TAP, s.MAC, s.IP))
 		for _, p := range s.HostPorts() {
@@ -242,6 +247,15 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	b.WriteString("\t}\n}\n\n")
 
 	// L3: host input and forwarding from guarded addresses.
+	//
+	// A closed shed (closed4) gets no accept because its connection is
+	// established: its input jumps to closed_in before guarded_in (whose
+	// first rule accepts established connections), and the forward chain
+	// drops its traffic, both ways, before the established accept. So a
+	// connection a closed guest opened while a table was missing is dead
+	// once the table is back. closed4 and its rules are rendered only when a
+	// closed shed exists, so every other rule set is byte for byte what it
+	// was before closed sheds existed.
 	fmt.Fprintf(&b, "table inet %s {\n", table)
 	b.WriteString("\tset guarded4 {\n\t\ttype ipv4_addr\n")
 	elements(&b, "\t\t", ips)
@@ -252,15 +266,33 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	b.WriteString("\t}\n\tset blocked4 {\n\t\ttype ipv4_addr\n\t\tflags interval\n")
 	elements(&b, "\t\t", BlockedCIDRs)
 	b.WriteString("\t}\n")
+	if len(closed) > 0 {
+		b.WriteString("\tset closed4 {\n\t\ttype ipv4_addr\n")
+		elements(&b, "\t\t", closed)
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n")
+	if len(closed) > 0 {
+		fmt.Fprintf(&b, "\t\tiifname %s ip saddr @closed4 jump closed_in\n", br)
+	}
 	fmt.Fprintf(&b, "\t\tiifname %s ip saddr @guarded4 jump guarded_in\n", br)
 	b.WriteString("\t}\n")
+	if len(closed) > 0 {
+		b.WriteString("\tchain closed_in {\n")
+		fmt.Fprintf(&b, "\t\tip daddr %s ip saddr . tcp dport @host_allow accept\n", gw)
+		b.WriteString("\t\tdrop\n")
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("\tchain guarded_in {\n")
 	b.WriteString("\t\tct state established,related accept\n")
 	fmt.Fprintf(&b, "\t\tip daddr %s ip saddr . tcp dport @host_allow accept\n", gw)
 	b.WriteString("\t\tdrop\n")
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
+	if len(closed) > 0 {
+		b.WriteString("\t\tip saddr @closed4 drop\n")
+		b.WriteString("\t\tip daddr @closed4 drop\n")
+	}
 	b.WriteString("\t\tip daddr @guarded4 ct state established,related accept\n")
 	b.WriteString("\t\tip daddr @guarded4 drop\n")
 	fmt.Fprintf(&b, "\t\tip saddr @guarded4 oifname %s drop\n", br)

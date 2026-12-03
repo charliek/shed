@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -356,9 +357,10 @@ func (c *Client) CreateShed(ctx context.Context, req config.CreateShedRequest) (
 	}
 
 	// vmnet's NAT belongs to macOS: VZ cannot filter a guest, so it offers
-	// only the open profile (the API refuses earlier with 422; this is the
-	// backend's own refusal, for any other caller).
-	if req.Network != "" && req.Network != config.NetworkProfileOpen {
+	// only the open mode (the API refuses earlier with 422; this is the
+	// backend's own refusal, for any other caller, and answers as
+	// VZBackend.SupportsNetworkProfile does).
+	if req.Network != "" && !slices.Contains(config.VZNetworkModes, req.Network) {
 		return nil, fmt.Errorf("%w: %q (the vz backend offers only %q)", config.ErrNetworkProfileUnsupportedSentinel, req.Network, config.NetworkProfileOpen)
 	}
 

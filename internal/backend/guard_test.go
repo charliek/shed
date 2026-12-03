@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -90,7 +91,12 @@ func (b *recBackend) act(ctx context.Context, op, name string) error {
 	return nil
 }
 
-func (b *recBackend) Type() Type   { return TypeFirecracker }
+func (b *recBackend) Type() Type { return TypeFirecracker }
+
+// SupportsNetworkProfile answers as the Firecracker backend does.
+func (b *recBackend) SupportsNetworkProfile(p string) bool {
+	return slices.Contains(config.FirecrackerNetworkModes, p)
+}
 func (b *recBackend) Close() error { b.record(context.Background(), "Close"); return nil }
 
 func (b *recBackend) CreateShed(ctx context.Context, req config.CreateShedRequest) (*config.Shed, error) {

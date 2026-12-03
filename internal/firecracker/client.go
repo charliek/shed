@@ -943,6 +943,11 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	if err := checkIdentity(ctx, name, meta); err != nil {
 		return err
 	}
+	// While the network rules are held, a guarded shed is not deleted:
+	// nothing is torn down that its entry would have to follow.
+	if err := c.networkPolicyDeleteRefusal(meta); err != nil {
+		return err
+	}
 	// A delivery in flight for this shed (this incarnation: its id) ends
 	// now, and any admitted run of it that has not started never asks: the
 	// identity is checked first, so a stale stop or delete of an older

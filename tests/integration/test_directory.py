@@ -863,6 +863,9 @@ def test_the_shed_record_and_the_server_info_on_the_remote_backend(world):
     assert {FEATURE_EXEC_LIMITS, FEATURE_UNIFORM_SHED_RECORD} <= set(info.body.get("features") or []), info
     arch = info.body.get("guest_arch")
     assert arch in ("amd64", "arm64"), info
+    # The remote backend enforces open and isolated, never gated or none.
+    assert "network_modes" in (info.body.get("features") or []), info
+    assert info.body.get("network_modes") == ["open", "isolated"], info
 
     want = {
         "iso": {"mounts": {"mode": "selected"}, "network_profile": "isolated", "isolation": "topology", "arch": arch},

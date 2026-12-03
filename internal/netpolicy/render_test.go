@@ -39,6 +39,17 @@ func checkGolden(t *testing.T, name, got string) {
 	}
 }
 
+// closedSheds is a mix of every mode: two none sheds (one with 9P ports),
+// an isolated one and an open one.
+func closedSheds() []Shed {
+	return []Shed{
+		{Name: "web", TAP: "shed-tap-2", MAC: "02:FC:00:00:02:5A", IP: "172.30.0.4", Profile: Isolated},
+		{Name: "dev", TAP: "shed-tap-1", MAC: "02:FC:00:00:02:59", IP: "172.30.0.3", Profile: Open},
+		{Name: "vault", TAP: "shed-tap-3", MAC: "02:FC:00:00:02:5B", IP: "172.30.0.5", Profile: None, P9Ports: []uint16{41011}},
+		{Name: "agent", TAP: "shed-tap-0", MAC: "02:FC:00:00:02:58", IP: "172.30.0.2", Profile: None},
+	}
+}
+
 func TestRenderGoldens(t *testing.T) {
 	withAllow := testConfig()
 	withAllow.AllowCIDRs = []string{"192.168.77.5/24", "10.20.0.0/16"}
@@ -50,6 +61,8 @@ func TestRenderGoldens(t *testing.T) {
 		{"mixed_allow.nft", withAllow, mixedSheds()},
 		{"mixed_noallow.nft", testConfig(), mixedSheds()},
 		{"no_guarded.nft", testConfig(), []Shed{{Name: "dev", TAP: "shed-tap-1", MAC: "02:fc:00:00:02:59", IP: "172.30.0.3", Profile: Open}}},
+		{"none_only.nft", testConfig(), []Shed{{Name: "vault", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: None, P9Ports: []uint16{41003}}}},
+		{"mixed_closed.nft", withAllow, closedSheds()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.golden, func(t *testing.T) {
@@ -202,18 +215,227 @@ func TestTableName(t *testing.T) {
 }
 
 func TestParse(t *testing.T) {
-	for in, want := range map[string]Profile{"": Open, "open": Open, "isolated": Isolated} {
+	for in, want := range map[string]Profile{"": Open, "open": Open, "isolated": Isolated, "gated": Gated, "none": None} {
 		got, err := Parse(in)
 		if err != nil || got != want {
 			t.Errorf("Parse(%q) = %q, %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"none", "proxy-only", "Isolated"} {
+	for _, in := range []string{"proxy-only", "Isolated", "None", "closed"} {
 		if _, err := Parse(in); err == nil {
 			t.Errorf("Parse(%q) accepted", in)
 		}
 	}
-	if Open.Guarded() || !Isolated.Guarded() {
+	if Open.Guarded() || !Isolated.Guarded() || !None.Guarded() || !Gated.Guarded() {
 		t.Error("Guarded")
+	}
+	if Open.Closed() || Isolated.Closed() || !None.Closed() || !Gated.Closed() {
+		t.Error("Closed")
+	}
+}
+
+// A rule set with no closed shed has no closed4 and no closed rule, so it is
+// byte for byte what this build rendered before none existed (the three
+// older goldens hold the bytes).
+func TestRenderNoClosedShedRendersNoClosedRules(t *testing.T) {
+	for _, sheds := range [][]Shed{mixedSheds(), nil} {
+		got, err := Render(testConfig(), sheds)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(got, "closed") {
+			t.Errorf("closed rules without a closed shed:\n%s", got)
+		}
+	}
+}
+
+// A stored gated shed is fenced as none by this build: it is in closed4 (and
+// in every guarded set) and nothing redirects it anywhere.
+func TestRenderGatedIsFencedAsNone(t *testing.T) {
+	gated := Shed{Name: "g", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: Gated}
+	none := gated
+	none.Profile = None
+	a, err := Render(testConfig(), []Shed{gated})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Render(testConfig(), []Shed{none})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b {
+		t.Errorf("gated renders differently from none:\n%s", a)
+	}
+	for _, unwanted := range []string{"nat", "redirect", "dnat"} {
+		if strings.Contains(a, unwanted) {
+			t.Errorf("rendered %q for a gated shed", unwanted)
+		}
+	}
+}
+
+// nftChain is one chain of a rendered script: its rule lines in order.
+type nftChain struct {
+	table string
+	name  string
+	rules []string
+}
+
+// parseChains reads every chain of a rendered script (both tables), keyed
+// "family name/chain".
+func parseChains(t *testing.T, script string) map[string]*nftChain {
+	t.Helper()
+	chains := map[string]*nftChain{}
+	var table string
+	var cur *nftChain
+	depth := 0
+	for _, raw := range strings.Split(script, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case line == "" || strings.HasPrefix(line, "#"):
+			continue
+		case depth == 0 && strings.HasPrefix(line, "table ") && strings.HasSuffix(line, "{"):
+			table = strings.TrimSuffix(strings.TrimPrefix(line, "table "), " {")
+			depth = 1
+		case depth == 1 && strings.HasPrefix(line, "chain ") && strings.HasSuffix(line, "{"):
+			name := strings.TrimSuffix(strings.TrimPrefix(line, "chain "), " {")
+			cur = &nftChain{table: table, name: name}
+			chains[table+"/"+name] = cur
+			depth = 2
+		case depth == 1 && strings.HasPrefix(line, "set ") && strings.HasSuffix(line, "{"):
+			depth = 2
+		case line == "}":
+			depth--
+			if depth < 2 {
+				cur = nil
+			}
+		case cur != nil && depth == 2:
+			if strings.HasPrefix(line, "type ") && strings.Contains(line, " hook ") {
+				continue // the base chain's header, not a rule
+			}
+			cur.rules = append(cur.rules, line)
+		}
+	}
+	if depth != 0 {
+		t.Fatalf("unbalanced braces in the script:\n%s", script)
+	}
+	return chains
+}
+
+// acceptsEstablished reports whether rule accepts a packet because its
+// connection is established: the rule itself, or a jump to a chain of the
+// same table that does (followed through jumps).
+func acceptsEstablished(chains map[string]*nftChain, table, rule string, seen map[string]bool) bool {
+	if strings.Contains(rule, "ct state established") && strings.HasSuffix(rule, "accept") {
+		return true
+	}
+	fields := strings.Fields(rule)
+	for i, f := range fields {
+		if (f == "jump" || f == "goto") && i+1 < len(fields) {
+			key := table + "/" + fields[i+1]
+			if seen[key] {
+				return false
+			}
+			seen[key] = true
+			if c, ok := chains[key]; ok {
+				for _, r := range c.rules {
+					if acceptsEstablished(chains, table, r, seen) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// R13: for a closed address no rule accepts a packet because its connection
+// is established. In every chain, every rule matching @closed4 comes before
+// any rule that accepts established connections (itself or through a jump),
+// and every chain a @closed4 rule jumps to accepts nothing established and
+// ends in a drop.
+func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
+	withAllow := testConfig()
+	withAllow.AllowCIDRs = []string{"192.168.77.0/24"}
+	for name, sheds := range map[string][]Shed{
+		"none only": {{Name: "vault", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: None}},
+		"mixed":     closedSheds(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			script, err := Render(withAllow, sheds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chains := parseChains(t, script)
+			matched := 0
+			for key, c := range chains {
+				firstEstablished := -1
+				for i, r := range c.rules {
+					if acceptsEstablished(chains, c.table, r, map[string]bool{}) {
+						firstEstablished = i
+						break
+					}
+				}
+				for i, r := range c.rules {
+					if !strings.Contains(r, "@closed4") {
+						continue
+					}
+					matched++
+					if firstEstablished >= 0 && i > firstEstablished {
+						t.Errorf("%s: rule %d %q comes after the established accept %q", key, i, r, c.rules[firstEstablished])
+					}
+					fields := strings.Fields(r)
+					switch last := fields[len(fields)-1]; {
+					case last == "drop":
+					case len(fields) >= 2 && fields[len(fields)-2] == "jump":
+						target, ok := chains[c.table+"/"+last]
+						if !ok {
+							t.Fatalf("%s: %q jumps to a chain that does not exist", key, r)
+						}
+						for _, tr := range target.rules {
+							if acceptsEstablished(chains, c.table, tr, map[string]bool{}) {
+								t.Errorf("%s: %q jumps to %s, which accepts established connections (%q)", key, r, last, tr)
+							}
+						}
+						if n := len(target.rules); n == 0 || target.rules[n-1] != "drop" {
+							t.Errorf("%s: %q jumps to %s, which does not end in a drop", key, r, last)
+						}
+					default:
+						t.Errorf("%s: %q is neither a drop nor a jump", key, r)
+					}
+				}
+			}
+			// Both directions of forwarding and the host input path.
+			if matched < 3 {
+				t.Errorf("only %d rules match @closed4:\n%s", matched, script)
+			}
+			fwd := chains["inet shed_mini3_dev/forward"]
+			if fwd == nil || len(fwd.rules) < 2 || fwd.rules[0] != "ip saddr @closed4 drop" || fwd.rules[1] != "ip daddr @closed4 drop" {
+				t.Errorf("forward does not open with the closed drops: %v", fwd)
+			}
+			in := chains["inet shed_mini3_dev/input"]
+			if in == nil || len(in.rules) != 2 || !strings.Contains(in.rules[0], "@closed4 jump closed_in") || !strings.Contains(in.rules[1], "@guarded4 jump guarded_in") {
+				t.Errorf("input does not reach closed_in before guarded_in: %v", in)
+			}
+		})
+	}
+}
+
+// The parser itself sees the established accepts the check relies on.
+func TestParseChainsSeesTheEstablishedAccepts(t *testing.T) {
+	script, err := Render(testConfig(), mixedSheds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chains := parseChains(t, script)
+	in := chains["inet shed_mini3_dev/input"]
+	if in == nil || !acceptsEstablished(chains, in.table, in.rules[0], map[string]bool{}) {
+		t.Error("the jump to guarded_in is not seen as accepting established connections")
+	}
+	fwd := chains["inet shed_mini3_dev/forward"]
+	if fwd == nil || !acceptsEstablished(chains, fwd.table, fwd.rules[0], map[string]bool{}) {
+		t.Error("the forward chain's established accept is not seen")
+	}
+	if pre := chains["bridge shed_mini3_dev/pre"]; pre == nil || len(pre.rules) != 5 {
+		t.Errorf("bridge pre = %v", pre)
 	}
 }

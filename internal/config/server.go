@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -391,13 +392,13 @@ func (c *ServerConfig) NetworkAllowCIDRs() []string {
 }
 
 // validateNetwork checks the network block and every service client's
-// policy.network: known profile names, and allow_cidrs as IPv4 CIDRs. Shared
-// by Validate and ValidateNoHostCoupling; the backend check is separate
+// policy.network: known mode names, and allow_cidrs as IPv4 CIDRs. Shared by
+// Validate and ValidateNoHostCoupling; the backend check is separate
 // (validateNetworkBackend), after the backend is resolved.
 func (c *ServerConfig) validateNetwork() error {
 	if c.Network != nil {
 		if p := c.Network.DefaultProfile; p != "" && !ValidNetworkProfile(p) {
-			return fmt.Errorf("invalid network.default_profile: %q (must be %s or %s)", p, NetworkProfileOpen, NetworkProfileIsolated)
+			return fmt.Errorf("invalid network.default_profile: %q (must be %s)", p, NetworkProfileChoices())
 		}
 		for _, s := range c.Network.AllowCIDRs {
 			ip, _, err := net.ParseCIDR(strings.TrimSpace(s))
@@ -409,47 +410,84 @@ func (c *ServerConfig) validateNetwork() error {
 	if c.Auth != nil {
 		for name, cc := range c.Auth.Clients {
 			if p := cc.Policy.Network; p != "" && !ValidNetworkProfile(p) {
-				return fmt.Errorf("invalid auth.clients.%s.policy.network: %q (must be %s or %s)", name, p, NetworkProfileOpen, NetworkProfileIsolated)
+				return fmt.Errorf("invalid auth.clients.%s.policy.network: %q (must be %s)", name, p, NetworkProfileChoices())
 			}
 		}
 	}
 	return nil
 }
 
-// validateNetworkBackend refuses a non-open profile the resolved backend
-// cannot enforce: VZ offers only "open", so a non-open
-// network.default_profile, or a service client whose policy.network is not
-// open (the default is isolated), is refused there. Run after default_backend
-// is resolved.
+// BackendNetworkModes are the network modes the resolved default_backend
+// enforces, in the order of NetworkProfiles: Firecracker's
+// (FirecrackerNetworkModes), VZ's (open only), and on remote open, plus
+// isolated while the firewall rule admits the server alone. nil for a
+// backend this build does not resolve (no check beyond the mode names). The
+// backends answer the same at create (backend.SupportsNetworkProfile).
+func (c *ServerConfig) BackendNetworkModes() []string {
+	switch c.DefaultBackend {
+	case BackendFirecracker:
+		return slices.Clone(FirecrackerNetworkModes)
+	case BackendVZ:
+		return slices.Clone(VZNetworkModes)
+	case BackendRemote:
+		if c.Remote != nil && c.Remote.Firewall.AdmitsAny() {
+			return []string{NetworkProfileOpen}
+		}
+		return []string{NetworkProfileOpen, NetworkProfileIsolated}
+	}
+	return nil
+}
+
+// validateNetworkBackend refuses a network.default_profile, or a service
+// client's policy.network (isolated when unset), that the resolved backend
+// cannot enforce (BackendNetworkModes): VZ offers only "open"; Firecracker
+// open, isolated and none; no backend offers gated yet. Run after
+// default_backend is resolved.
 //
 // The remote backend accepts "isolated": there it means isolation by network
 // topology (no route between sheds or to the server host). That holds only
 // while the firewall rule admits the server alone, so firewall.mode: any,
-// and a static mode that acknowledged wide ranges, refuse it.
+// and a static mode that acknowledged wide ranges, refuse it as a default.
+// A remote service client left at the isolated default is refused at create
+// (422), as before, not at load.
 func (c *ServerConfig) validateNetworkBackend() error {
-	if c.DefaultBackend == BackendRemote {
-		if c.Remote == nil || !c.Remote.Firewall.AdmitsAny() {
-			return nil
+	modes := c.BackendNetworkModes()
+	enforces := func(p string) bool {
+		if p == NetworkProfileGated {
+			return false
 		}
-		if p := c.NetworkDefaultProfile(); p != NetworkProfileOpen {
+		return modes == nil || slices.Contains(modes, p)
+	}
+	backendName := c.DefaultBackend
+	if backendName == "" {
+		backendName = "configured"
+	}
+	offered := "it enforces " + JoinChoices(modes)
+	if modes == nil {
+		offered = "no backend enforces " + NetworkProfileGated + " yet"
+	}
+	if p := c.NetworkDefaultProfile(); !enforces(p) {
+		if c.DefaultBackend == BackendRemote && p == NetworkProfileIsolated {
 			if c.Remote.Firewall.Mode != RemoteFirewallAny {
 				return fmt.Errorf("network.default_profile: %s is not allowed with remote.firewall.acknowledge_any (every shed's SSH port may then be reachable from the others)", p)
 			}
 			return fmt.Errorf("network.default_profile: %s is not allowed with remote.firewall.mode: %s (every shed's SSH port is then reachable from the others)", p, RemoteFirewallAny)
 		}
-		return nil
-	}
-	if c.DefaultBackend != BackendVZ {
-		return nil
-	}
-	if p := c.NetworkDefaultProfile(); p != NetworkProfileOpen {
-		return fmt.Errorf("network.default_profile: %s is not supported by the vz backend (only %s; isolation needs firecracker)", p, NetworkProfileOpen)
+		return fmt.Errorf("network.default_profile: %s is not supported by the %s backend (%s)", p, backendName, offered)
 	}
 	if c.Auth != nil {
 		for name, cc := range c.Auth.Clients {
-			if p := cc.Policy.NetworkProfile(); p != NetworkProfileOpen {
-				return fmt.Errorf("auth.clients.%s.policy.network is %s (the default when unset), which the vz backend cannot enforce; set network: %s", name, p, NetworkProfileOpen)
+			p := cc.Policy.NetworkProfile()
+			if enforces(p) {
+				continue
 			}
+			if c.DefaultBackend == BackendRemote && p == NetworkProfileIsolated {
+				continue
+			}
+			if cc.Policy.Network == "" {
+				return fmt.Errorf("auth.clients.%s.policy.network is %s (the default when unset), which the %s backend cannot enforce; set network: %s", name, p, backendName, NetworkProfileOpen)
+			}
+			return fmt.Errorf("auth.clients.%s.policy.network is %s, which the %s backend cannot enforce (%s); set network: %s or another mode it enforces", name, p, backendName, offered, NetworkProfileOpen)
 		}
 	}
 	return nil
