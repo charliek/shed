@@ -211,7 +211,7 @@ def server_pids(server) -> tuple[Optional[int], set[int]]:
     """The pid listening on the server's HTTPS port on its host (the server
     under test; None when it cannot be told), and every shed-server pid
     there."""
-    r = host_run(server, listener_pid_command(HTTPS_PORT))
+    r = host_run(server, listener_pid_command(DEV_HTTPS_PORT))
     pid = parse_listener_pid(r.stdout) if r.returncode == 0 else None
     r = host_run(server, SHED_SERVER_PIDS_COMMAND)
     assert r.returncode == 0, r.stderr
@@ -552,11 +552,11 @@ def test_gap_probe_control_from_an_open_shed(fc_server_dev, sheds, none_shed):
 def test_none_deleted_table_recloses_and_gap_connections_die(fc_server_dev, sheds, none_shed):
     """A `none` shed's deleted inet table is back within the fast watch's
     limit (asserted on every try), and a connection the guest opened in the
-    gap is dead afterwards. The watch repairs a table in about one second,
-    often before any probe connects: when no try of three lets every
+    gap is dead afterwards. With only the inet table gone the bridge table
+    still filters the shed's port, and the watch repairs a table in about
+    one second, so a probe rarely connects: when no try of three lets every
     target's probe connect, the gap-connection assertion is skipped, not
-    failed. The
-    network-namespace test (`TestNetnsNoneMode`, `make test-netns-remote`)
+    failed. The network-namespace test (`TestNetnsNoneMode`, `make test-netns-remote`)
     proves that case every time."""
     name = none_shed
     ensure_running(fc_server_dev, name)

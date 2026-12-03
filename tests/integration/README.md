@@ -1174,11 +1174,14 @@ network namespaces, by `make test-netns-remote` (see
 shed's inet table by hand up to three times and always asserts that the watch
 puts it back in time. Its second half, that a connection the guest opened
 while the table was gone is dead after the repair, needs a probe to connect
-inside the gap; the watch repairs a table in about one second, often before
-any probe can connect, so when no gap lets every target's probe connect in the
-same attempt the case skips that assertion (saying so) instead of failing. The network-namespace test
+inside the gap. With only the inet table gone, the bridge table still filters
+what reaches the shed's port, so a probe's connection normally cannot open at
+all; the watch also repairs a table in about one second. When no gap lets
+every target's probe connect in the same attempt, the case skips that
+assertion (saying so) instead of failing. The network-namespace test
 (`TestNetnsNoneMode`, run by `make test-netns-remote`) proves the gap case
-every time: it opens the connection itself while the table is gone.
+every time: it deletes both tables and opens the connection itself while they
+are gone.
 
 ## Known-skipped tests
 
