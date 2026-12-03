@@ -352,7 +352,9 @@ func acceptsEstablished(chains map[string]*nftChain, table, rule string, seen ma
 // is established. In every chain, every rule matching @closed4 comes before
 // any rule that accepts established connections (itself or through a jump),
 // and every chain a @closed4 rule jumps to accepts nothing established and
-// ends in a drop.
+// ends in a verdict that stops everything (a drop, or a refusal: a closed
+// shed's own traffic is refused, so its resolver fails at once instead of
+// timing out). Traffic to a closed shed is dropped.
 func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 	withAllow := testConfig()
 	withAllow.AllowCIDRs = []string{"192.168.77.0/24"}
@@ -386,6 +388,10 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 					fields := strings.Fields(r)
 					switch last := fields[len(fields)-1]; {
 					case last == "drop":
+					case strings.HasSuffix(r, " "+closedRefuseTCP), strings.HasSuffix(r, " "+closedRefuse):
+						if !strings.HasPrefix(r, "ip saddr @closed4 ") {
+							t.Errorf("%s: %q refuses traffic that is not the closed shed's own", key, r)
+						}
 					case len(fields) >= 2 && fields[len(fields)-2] == "jump":
 						target, ok := chains[c.table+"/"+last]
 						if !ok {
@@ -396,11 +402,11 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 								t.Errorf("%s: %q jumps to %s, which accepts established connections (%q)", key, r, last, tr)
 							}
 						}
-						if n := len(target.rules); n == 0 || target.rules[n-1] != "drop" {
-							t.Errorf("%s: %q jumps to %s, which does not end in a drop", key, r, last)
+						if n := len(target.rules); n == 0 || (target.rules[n-1] != "drop" && target.rules[n-1] != closedRefuse) {
+							t.Errorf("%s: %q jumps to %s, which does not end in a verdict that stops everything", key, r, last)
 						}
 					default:
-						t.Errorf("%s: %q is neither a drop nor a jump", key, r)
+						t.Errorf("%s: %q is neither a drop, a refusal nor a jump", key, r)
 					}
 				}
 			}
@@ -409,8 +415,22 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 				t.Errorf("only %d rules match @closed4:\n%s", matched, script)
 			}
 			fwd := chains["inet shed_mini3_dev/forward"]
-			if fwd == nil || len(fwd.rules) < 2 || fwd.rules[0] != "ip saddr @closed4 drop" || fwd.rules[1] != "ip daddr @closed4 drop" {
-				t.Errorf("forward does not open with the closed drops: %v", fwd)
+			if fwd == nil || len(fwd.rules) < 3 || fwd.rules[0] != "ip saddr @closed4 "+closedRefuseTCP || fwd.rules[1] != "ip saddr @closed4 "+closedRefuse || fwd.rules[2] != "ip daddr @closed4 drop" {
+				t.Errorf("forward does not open with the closed refusals and drop: %v", fwd)
+			}
+			// The bridge table refuses a closed shed's UDP once its source
+			// is verified (past the kernel's ICMP rate limit), from a set
+			// that holds exactly closed4's addresses.
+			if vi := chains["bridge shed_mini3_dev/verify_ip"]; vi == nil || len(vi.rules) != 3 || vi.rules[0] != "iifname . ether saddr . ip saddr @addr4 ip saddr @closed_ip4 "+closedRefuseUDPBridge || vi.rules[1] != "iifname . ether saddr . ip saddr @addr4 accept" || vi.rules[2] != "drop" {
+				t.Errorf("verify_ip does not refuse the closed shed's verified UDP before its accept: %v", vi)
+			}
+			bridgeSet, _ := parseTable(script, "bridge", "shed_mini3_dev")
+			inetSet, _ := parseTable(script, "inet", "shed_mini3_dev")
+			if b, i := bridgeSet.sets["closed_ip4"], inetSet.sets["closed4"]; b == nil || i == nil || strings.Join(b.elems, ",") != strings.Join(i.elems, ",") {
+				t.Errorf("bridge closed_ip4 %v differs from inet closed4 %v", b, i)
+			}
+			if ci := chains["inet shed_mini3_dev/closed_in"]; ci == nil || len(ci.rules) != 3 || !strings.HasSuffix(ci.rules[0], "@host_allow accept") || ci.rules[1] != closedRefuseTCP || ci.rules[2] != closedRefuse {
+				t.Errorf("closed_in is not host_allow, then a TCP reset, then a refusal of the rest: %v", ci)
 			}
 			in := chains["inet shed_mini3_dev/input"]
 			if in == nil || len(in.rules) != 2 || !strings.Contains(in.rules[0], "@closed4 jump closed_in") || !strings.Contains(in.rules[1], "@guarded4 jump guarded_in") {

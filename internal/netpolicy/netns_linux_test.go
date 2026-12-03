@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ const (
 	dialEnv    = "SHED_NETNS_DIAL"
 	dialSrcEnv = "SHED_NETNS_SRC"
 	dialNetEnv = "SHED_NETNS_NET" // "udp" for a UDP probe; TCP otherwise
+	queriesEnv = "SHED_NETNS_QUERIES"
 
 	// noReply is the dial helper's exit status when the probe ran and got
 	// no answer (blocked). Any other failure (ip netns exec failing, the
@@ -55,15 +57,23 @@ func TestMain(m *testing.M) {
 		os.Exit(helperDial())
 	case "hold":
 		os.Exit(helperHold())
+	case "dns":
+		os.Exit(helperDNS())
+	case "count":
+		os.Exit(helperCount())
 	}
 	os.Exit(m.Run())
 }
+
+// countQuery is the datagram a UDP listener answers with the number of
+// other datagrams it has received.
+const countQuery = "count?"
 
 // helperListen listens on every address in SHED_NETNS_LISTEN ("tcp4|addr",
 // "tcp6|addr", "echo4|addr" or "udp4|addr", comma-separated), prints
 // "ready", and until killed accepts (and closes) TCP connections, echoes
 // what an echo4 connection sends, and answers every UDP datagram with
-// itself.
+// itself (countQuery with the number of other datagrams it has received).
 func helperListen() {
 	for _, spec := range strings.Split(os.Getenv(listenEnv), ",") {
 		network, addr, _ := strings.Cut(spec, "|")
@@ -76,11 +86,17 @@ func helperListen() {
 			}
 			go func() {
 				buf := make([]byte, 512)
+				received := 0
 				for {
 					n, from, err := pc.ReadFrom(buf)
 					if err != nil {
 						return
 					}
+					if string(buf[:n]) == countQuery {
+						_, _ = pc.WriteTo([]byte(strconv.Itoa(received)), from)
+						continue
+					}
+					received++
 					_, _ = pc.WriteTo(buf[:n], from)
 				}
 			}()
@@ -192,6 +208,91 @@ func dialFailure(err error) int {
 	}
 	fmt.Fprintf(os.Stderr, "probe not made: %v\n", err)
 	return 1
+}
+
+// dnsQuery is a DNS query for record type qtype of "a-none", as a resolver
+// sends it (recursion desired).
+func dnsQuery(qtype byte) []byte {
+	return []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		6, 'a', '-', 'n', 'o', 'n', 'e', 0,
+		0x00, qtype, 0x00, 0x01,
+	}
+}
+
+// helperDNS makes SHED_NETNS_QUERIES (default 1) lookups of SHED_NETNS_DIAL
+// one after another. Each sends an A and an AAAA query at once, each from
+// its own connected UDP socket (glibc sends both together and reads the
+// errors a connected socket reports), and prints one line per query:
+// "answered", "timeout" (no answer in 3 s) or "refused <error>" (an ICMP
+// error the kernel reported on the socket), then the microseconds it took.
+func helperDNS() int {
+	n, _ := strconv.Atoi(os.Getenv(queriesEnv))
+	if n < 1 {
+		n = 1
+	}
+	for i := 0; i < n; i++ {
+		start := time.Now()
+		var conns []net.Conn
+		for _, qtype := range []byte{1, 28} { // A, AAAA
+			c, err := net.Dial("udp4", os.Getenv(dialEnv))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "probe not made: %v\n", err)
+				return 1
+			}
+			conns = append(conns, c)
+			_ = c.SetDeadline(start.Add(3 * time.Second))
+			if _, err := c.Write(dnsQuery(qtype)); err != nil {
+				fmt.Fprintf(os.Stderr, "probe not made: %v\n", err)
+				return 1
+			}
+		}
+		for _, c := range conns {
+			buf := make([]byte, 512)
+			_, err := c.Read(buf)
+			result := "answered"
+			var ne net.Error
+			switch {
+			case err == nil:
+			case errors.As(err, &ne) && ne.Timeout():
+				result = "timeout"
+			case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+				result = "refused " + err.Error()
+			default:
+				fmt.Fprintf(os.Stderr, "probe not made: %v\n", err)
+				return 1
+			}
+			fmt.Printf("%s %d\n", result, time.Since(start).Microseconds())
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
+	return 0
+}
+
+// helperCount asks the UDP listener at SHED_NETNS_DIAL how many datagrams
+// it has received and prints the number.
+func helperCount() int {
+	c, err := net.Dial("udp4", os.Getenv(dialEnv))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "count: %v\n", err)
+		return 1
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Write([]byte(countQuery)); err != nil {
+		fmt.Fprintf(os.Stderr, "count: %v\n", err)
+		return 1
+	}
+	buf := make([]byte, 32)
+	n, err := c.Read(buf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "count: %v\n", err)
+		return 1
+	}
+	fmt.Println(string(buf[:n]))
+	return 0
 }
 
 // helperHold dials SHED_NETNS_DIAL (an echo listener; from SHED_NETNS_SRC
@@ -308,6 +409,62 @@ func (tp *topo) canDialUDP(ns, addr string) bool {
 	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
 	cmd.Env = append(os.Environ(), helperEnv+"=dial", dialEnv+"="+addr, dialNetEnv+"=udp")
 	return tp.probeResult(cmd, "UDP dial helper in "+ns)
+}
+
+// dnsResult is one query of a DNS helper: what came back and how long it
+// took.
+type dnsResult struct {
+	result string // "answered", "timeout" or "refused <error>"
+	took   time.Duration
+}
+
+// dnsQueries makes n lookups from ns to addr, one after another, and
+// returns the result of each of their 2n queries (helperDNS).
+func (tp *topo) dnsQueries(ns, addr string, n int) []dnsResult {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=dns", dialEnv+"="+addr, queriesEnv+"="+strconv.Itoa(n))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		tp.t.Fatalf("DNS helper in %s: %v: %s", ns, err, strings.TrimSpace(stderr.String()))
+	}
+	var res []dnsResult
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		i := strings.LastIndex(line, " ")
+		if i < 0 {
+			tp.t.Fatalf("DNS helper in %s printed %q", ns, line)
+		}
+		us, err := strconv.Atoi(line[i+1:])
+		if err != nil {
+			tp.t.Fatalf("DNS helper in %s printed %q", ns, line)
+		}
+		res = append(res, dnsResult{result: line[:i], took: time.Duration(us) * time.Microsecond})
+	}
+	if len(res) != 2*n {
+		tp.t.Fatalf("DNS helper in %s reported %d queries, want %d", ns, len(res), 2*n)
+	}
+	return res
+}
+
+// udpCount is the number of datagrams the UDP listener at addr has
+// received, asked from ns.
+func (tp *topo) udpCount(ns, addr string) int {
+	tp.t.Helper()
+	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
+	cmd.Env = append(os.Environ(), helperEnv+"=count", dialEnv+"="+addr)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		tp.t.Fatalf("count helper in %s: %v: %s", ns, err, strings.TrimSpace(stderr.String()))
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		tp.t.Fatalf("count helper in %s printed %q", ns, out)
+	}
+	return n
 }
 
 // held is one connection kept open by a hold helper.
@@ -793,7 +950,9 @@ func (r *delayRunner) Run(ctx context.Context, stdin string, args ...string) ([]
 // The none mode: g1 is none (with a 9P port), g2 open, g3 isolated. None
 // reaches nothing (the internet, the host's other ports and addresses, the
 // LAN and tailnet, other guests, DNS over TCP and UDP anywhere, IPv6) but its
-// own host_allow port; nothing reaches it; an open guest is untouched. With
+// own host_allow port, and what it sends is refused (a reset, an ICMP
+// error), so its resolver fails at once instead of timing out; nothing
+// reaches it; an open guest is untouched. With
 // either table deleted on its own, a connection g1 opens in the gap is dead
 // once the watch has repaired the table (R13); a repair that fails or hangs
 // is reported within the fast limit, and the guest's TAP set down cuts it off.
@@ -815,6 +974,47 @@ func TestNetnsNoneMode(t *testing.T) {
 		t.Error("a none shed should make the watch fast")
 	}
 	table := TableName(cfg.ServerName)
+
+	t.Run("DNS queries fail at once and nothing reaches the resolver", func(t *testing.T) {
+		tp.t = t
+		resolvers := []struct{ name, addr, countAt string }{
+			{"an outside resolver (forwarded)", wanIP + ":53", wanIP + ":53"},
+			{"the gateway (host input)", gw + ":53", "127.0.0.1:53"},
+		}
+		for _, r := range resolvers {
+			// Control: an open guest's A and AAAA queries are answered,
+			// and counted.
+			before := tp.udpCount("host", r.countAt)
+			for _, got := range tp.dnsQueries("g2", r.addr, 1) {
+				if got.result != "answered" {
+					t.Fatalf("control: g2's query to %s: %s, want answered", r.name, got.result)
+				}
+			}
+			before += 2
+			if got := tp.udpCount("host", r.countAt); got != before {
+				t.Fatalf("control: %s counted %d datagrams, want %d", r.name, got, before)
+			}
+			// A burst well past the kernel's ICMP rate limit for one
+			// address (a burst of six, then one a second): the bridge
+			// table's refusal is sent without it, so every query of
+			// every lookup fails at once.
+			const lookups = 20
+			burst := tp.dnsQueries("g1", r.addr, lookups)
+			var slowest time.Duration
+			failed := 0
+			for i, q := range burst {
+				slowest = max(slowest, q.took)
+				if !strings.HasPrefix(q.result, "refused ") || q.took >= 500*time.Millisecond {
+					failed++
+					t.Errorf("g1's query %d to %s: %s after %s, want refused in well under a second", i, r.name, q.result, q.took)
+				}
+			}
+			t.Logf("g1: %d lookups (%d queries, A and AAAA) to %s: %d refused at once, the slowest in %s (first: %s)", lookups, len(burst), r.name, len(burst)-failed, slowest, burst[0].result)
+			if n := tp.udpCount("host", r.countAt); n != before {
+				t.Errorf("%s received %d datagrams from g1, want none", r.name, n-before)
+			}
+		}
+	})
 
 	t.Run("reaches nothing", func(t *testing.T) {
 		tp.t = t

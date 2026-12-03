@@ -1170,6 +1170,16 @@ The rule set behind `test_network_profiles.py` is proven first, as root in
 network namespaces, by `make test-netns-remote` (see
 `docs/development/testing.md`).
 
+`test_none_deleted_table_recloses_and_gap_connections_die` deletes a `none`
+shed's inet table by hand up to three times and always asserts that the watch
+puts it back in time. Its second half, that a connection the guest opened
+while the table was gone is dead after the repair, needs a probe to connect
+inside the gap; the watch repairs a table in about one second, often before
+any probe can connect, so when no gap lets every target's probe connect in the
+same attempt the case skips that assertion (saying so) instead of failing. The network-namespace test
+(`TestNetnsNoneMode`, run by `make test-netns-remote`) proves the gap case
+every time: it opens the connection itself while the table is gone.
+
 ## Known-skipped tests
 
 None by mark. The open-mode tests that used to skip unconditionally

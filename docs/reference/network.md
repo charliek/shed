@@ -59,8 +59,9 @@ No route changes a shed's mode. `shed create --from-snapshot` takes the mode afr
 
 A `none` shed has an address and a link, and reaches nothing on the network. The server's rules for it:
 
-- Forwarding from and to its address is dropped, in both directions.
-- Input from it to the host is dropped, except to the shed's own host directories (the 9P ports on the gateway).
+- Forwarding from and to its address is stopped, in both directions.
+- Input from it to the host is stopped, except to the shed's own host directories (the 9P ports on the gateway).
+- What the shed sends to the host or beyond it is refused rather than silently dropped: a TCP connection gets a reset, and anything else an ICMP "administratively prohibited". (TCP to another shed on the same bridge is dropped on the bridge and times out.) A program in the shed fails at once instead of waiting out its timeout: a name lookup (the one `sudo` makes for the shed's own hostname, for one) fails in under a millisecond, however many it makes in a row. Its UDP is refused on the bridge, which sends the error itself, so the kernel's ICMP rate limit does not apply. Traffic to the shed is dropped.
 - IPv6 is dropped.
 - No traffic of it is accepted on the strength of an established connection, so a connection opened while the rules were missing is cut when they return.
 

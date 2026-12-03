@@ -29,6 +29,11 @@ const nftListing = `table bridge shed_mini3_dev {
 			     "shed-tap-1" . 02:fc:00:00:02:59 . 172.30.0.3 }
 	}
 
+	set closed_ip4 {
+		type ipv4_addr
+		elements = { 172.30.0.2 }
+	}
+
 	chain pre {
 		type filter hook prerouting priority filter; policy accept;
 		meta ibrname != "shed-br0" accept
@@ -50,6 +55,7 @@ const nftListing = `table bridge shed_mini3_dev {
 	}
 
 	chain verify_ip {
+		iifname . ether saddr . ip saddr @addr4 ip saddr @closed_ip4 meta l4proto udp reject with icmpx admin-prohibited
 		iifname . ether saddr . ip saddr @addr4 accept
 		drop
 	}
@@ -101,7 +107,8 @@ table inet shed_mini3_dev {
 
 	chain closed_in {
 		ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept
-		drop
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
 	}
 
 	chain guarded_in {
@@ -112,7 +119,8 @@ table inet shed_mini3_dev {
 
 	chain forward {
 		type filter hook forward priority filter; policy accept;
-		ip saddr @closed4 drop
+		ip saddr @closed4 meta l4proto tcp reject with tcp reset
+		ip saddr @closed4 reject with icmpx admin-prohibited
 		ip daddr @closed4 drop
 		ip daddr @guarded4 ct state established,related accept
 		ip daddr @guarded4 drop
@@ -157,8 +165,10 @@ func TestVerifyListing(t *testing.T) {
 		{"concatenation removed", "\"shed-tap-0\" . 02:fc:00:00:02:58 . 172.30.0.2,\n\t\t\t     ", "", "set addr4 lacks"},
 		{"port removed", "elements = { 172.30.0.2 . 7002 }", "", "set host_allow lacks"},
 		{"interval narrowed", "10.0.0.0/8,", "10.0.0.0/9,", "set blocked4 lacks 10.0.0.0/8"},
+		{"bridge closed set emptied", "\tset closed_ip4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }\n", "\tset closed_ip4 {\n\t\ttype ipv4_addr\n", "set closed_ip4 lacks 172.30.0.2"},
+		{"bridge refusal removed", "\t\tiifname . ether saddr . ip saddr @addr4 ip saddr @closed_ip4 meta l4proto udp reject with icmpx admin-prohibited\n", "", "chain verify_ip has 2 rules, want 3"},
 		{"set gone", "\tset closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }\n\t}\n", "", "set closed4 is missing"},
-		{"rule removed", "\t\tip daddr @closed4 drop\n", "", "chain forward has 6 rules, want 7"},
+		{"rule removed", "\t\tip daddr @closed4 drop\n", "", "chain forward has 7 rules, want 8"},
 		{"chain flushed", "\t\tct state established,related accept\n\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tdrop\n", "", "chain guarded_in has 0 rules"},
 		{"table gone", "table inet shed_mini3_dev {", "table inet other {", "table inet shed_mini3_dev is missing"},
 	} {
@@ -172,8 +182,11 @@ func TestVerifyListing(t *testing.T) {
 		}
 	}
 	// A rule added: exact fails, at-least (a kept table) passes.
-	extra := strings.Replace(nftListing, "\t\tdrop\n\t}\n\n\tchain guarded_in", "\t\tdrop\n\t\tdrop\n\t}\n\n\tchain guarded_in", 1)
-	if what := verifyListing(script, listingRef(extra), table, true); !strings.Contains(what, "chain closed_in has 3 rules") {
+	extra := strings.Replace(nftListing, "\t\treject with icmpx admin-prohibited\n\t}\n\n\tchain guarded_in", "\t\treject with icmpx admin-prohibited\n\t\tdrop\n\t}\n\n\tchain guarded_in", 1)
+	if extra == nftListing {
+		t.Fatal("extra rule: fixture does not match")
+	}
+	if what := verifyListing(script, listingRef(extra), table, true); !strings.Contains(what, "chain closed_in has 4 rules") {
 		t.Errorf("exact with an extra rule: %q", what)
 	}
 	if what := verifyListing(script, listingRef(extra), table, false); what != "" {

@@ -226,6 +226,11 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	b.WriteString("\t}\n\tset addr4 {\n\t\ttype ifname . ether_addr . ipv4_addr\n")
 	elements(&b, "\t\t", addr4)
 	b.WriteString("\t}\n")
+	if len(closed) > 0 {
+		b.WriteString("\tset closed_ip4 {\n\t\ttype ipv4_addr\n")
+		elements(&b, "\t\t", closed)
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("\tchain pre {\n\t\ttype filter hook prerouting priority filter; policy accept;\n")
 	fmt.Fprintf(&b, "\t\tmeta ibrname != %s accept\n", br)
 	b.WriteString("\t\tiifname @guarded_ports jump from_guarded\n")
@@ -239,7 +244,16 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	b.WriteString("\t\tdrop\n")
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain verify_arp {\n\t\tiifname . ether saddr . arp saddr ip @addr4 accept\n\t\tdrop\n\t}\n")
-	b.WriteString("\tchain verify_ip {\n\t\tiifname . ether saddr . ip saddr @addr4 accept\n\t\tdrop\n\t}\n")
+	b.WriteString("\tchain verify_ip {\n")
+	if len(closed) > 0 {
+		// A closed shed's UDP, once its source is verified, is refused here
+		// rather than at L3: the bridge sends its ICMP error itself, past
+		// the kernel's ICMP rate limit, which would otherwise leave a burst
+		// of lookups waiting out the resolver's timeout (see Render's L3
+		// comment; the inet rules stay as the backstop).
+		b.WriteString("\t\tiifname . ether saddr . ip saddr @addr4 ip saddr @closed_ip4 " + closedRefuseUDPBridge + "\n")
+	}
+	b.WriteString("\t\tiifname . ether saddr . ip saddr @addr4 accept\n\t\tdrop\n\t}\n")
 	b.WriteString("\tchain bridged {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 	fmt.Fprintf(&b, "\t\tmeta ibrname != %s accept\n", br)
 	b.WriteString("\t\tiifname @guarded_ports drop\n")
@@ -251,11 +265,25 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	// A closed shed (closed4) gets no accept because its connection is
 	// established: its input jumps to closed_in before guarded_in (whose
 	// first rule accepts established connections), and the forward chain
-	// drops its traffic, both ways, before the established accept. So a
+	// stops its traffic, both ways, before the established accept. So a
 	// connection a closed guest opened while a table was missing is dead
 	// once the table is back. closed4 and its rules are rendered only when a
 	// closed shed exists, so every other rule set is byte for byte what it
 	// was before closed sheds existed.
+	//
+	// What a closed shed sends is refused, not silently dropped: TCP gets a
+	// reset and everything else an ICMP "administratively prohibited". A
+	// guest's resolver (the hostname lookup sudo makes, for one) then fails
+	// at once instead of waiting out its timeout for every query: the ICMP
+	// error is a hard error on a connected UDP socket (EHOSTUNREACH), which
+	// glibc's resolver treats as this server failing now. Its UDP is
+	// refused in the bridge table (verify_ip), whose reject builds the reply
+	// and sends it out of the port itself; an L3 reject goes through
+	// icmp_send and its per-address rate limit (a burst of six, then one a
+	// second by default), so a quick run of lookups would still wait. The
+	// rules here are the backstop: the TCP reset, and the refusal of
+	// anything else. The refusal goes to the shed only; nothing more leaves
+	// it. Traffic to a closed shed is still dropped.
 	fmt.Fprintf(&b, "table inet %s {\n", table)
 	b.WriteString("\tset guarded4 {\n\t\ttype ipv4_addr\n")
 	elements(&b, "\t\t", ips)
@@ -280,7 +308,8 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	if len(closed) > 0 {
 		b.WriteString("\tchain closed_in {\n")
 		fmt.Fprintf(&b, "\t\tip daddr %s ip saddr . tcp dport @host_allow accept\n", gw)
-		b.WriteString("\t\tdrop\n")
+		b.WriteString("\t\t" + closedRefuseTCP + "\n")
+		b.WriteString("\t\t" + closedRefuse + "\n")
 		b.WriteString("\t}\n")
 	}
 	b.WriteString("\tchain guarded_in {\n")
@@ -290,7 +319,8 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 	if len(closed) > 0 {
-		b.WriteString("\t\tip saddr @closed4 drop\n")
+		b.WriteString("\t\tip saddr @closed4 " + closedRefuseTCP + "\n")
+		b.WriteString("\t\tip saddr @closed4 " + closedRefuse + "\n")
 		b.WriteString("\t\tip daddr @closed4 drop\n")
 	}
 	b.WriteString("\t\tip daddr @guarded4 ct state established,related accept\n")
@@ -301,6 +331,17 @@ func Render(cfg Config, sheds []Shed) (string, error) {
 	b.WriteString("\t}\n}\n")
 	return b.String(), nil
 }
+
+// closedRefuseTCP and closedRefuse are the inet table's verdicts for what a
+// closed shed sends that is not allowed: a TCP reset, and an ICMP
+// "administratively prohibited" for everything else (see Render).
+//
+// closedRefuseUDPBridge is the bridge table's refusal of a closed shed's UDP.
+const (
+	closedRefuseTCP       = "meta l4proto tcp reject with tcp reset"
+	closedRefuse          = "reject with icmpx admin-prohibited"
+	closedRefuseUDPBridge = "meta l4proto udp reject with icmpx admin-prohibited"
+)
 
 // RenderTeardown returns one `nft -f -` script that deletes both of the
 // server's tables, and succeeds whether or not they exist. It names no other

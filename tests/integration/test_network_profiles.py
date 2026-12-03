@@ -26,7 +26,8 @@ are gone once the last guarded shed is deleted.
 A `none` shed reaches nothing (the internet, DNS, the gateway, the LAN,
 another shed) while `shed exec` and `shed console` still work; a deleted
 table is back within five seconds, and a connection the guest opened in the
-gap is dead afterwards; a create with `--network gated` is refused (422).
+gap is dead afterwards (when a probe connects inside a gap at all; see that
+case); a create with `--network gated` is refused (422).
 
 The rule set itself is proven first, as root inside network namespaces, by
 `make test-netns-remote`.
@@ -497,6 +498,14 @@ def test_gap_probe_control_from_an_open_shed(fc_server_dev, sheds, none_shed):
 
 
 def test_none_deleted_table_recloses_and_gap_connections_die(fc_server_dev, sheds, none_shed):
+    """A `none` shed's deleted inet table is back within the fast watch's
+    limit (asserted on every try), and a connection the guest opened in the
+    gap is dead afterwards. The watch repairs a table in about one second,
+    often before any probe connects: when no try of three lets every
+    target's probe connect, the gap-connection assertion is skipped, not
+    failed. The
+    network-namespace test (`TestNetnsNoneMode`, `make test-netns-remote`)
+    proves that case every time."""
     name = none_shed
     ensure_running(fc_server_dev, name)
     targets = probe_targets(fc_server_dev)

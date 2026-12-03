@@ -579,6 +579,60 @@ func TestNetpolRestartRestoresDownTAPs(t *testing.T) {
 	}
 }
 
+// A healthy start never sets a TAP down, whether this server's tables were
+// removed while it was stopped (`shed-server network teardown`), are still
+// in place from the process before, or are an older rule set: the rebuild
+// replaces them in one nft transaction and only raises the guarded TAPs
+// (setting an up link up changes nothing). Nor do the watch ticks after it.
+// Only a failure sets a TAP down.
+func TestNetpolHealthyStartSetsNoTAPDown(t *testing.T) {
+	for _, before := range []string{"absent", "kept", "older"} {
+		t.Run("tables "+before, func(t *testing.T) {
+			c, cfg := newP9TeardownClient(t)
+			f, links := withFakeNetpol(c, netpolicy.Open)
+			writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+			writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 1)
+			writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 2)
+			sheds, _, problem := c.networkPolicySheds(false)
+			if problem != "" || len(sheds) != 2 {
+				t.Fatalf("sheds = %v, %q", sheds, problem)
+			}
+			switch before {
+			case "absent":
+				sheds = nil
+			case "older":
+				sheds = sheds[:1]
+			}
+			if sheds != nil {
+				// What the process before left in the kernel.
+				script, err := netpolicy.Render(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1"}, sheds)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.installed, f.script = true, script
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c.StartNetworkPolicy(ctx)
+			if !f.installed || !c.netpol.Verified() {
+				t.Fatal("tables not installed and verified")
+			}
+			for i := 0; i < 3; i++ {
+				c.checkNetworkPolicy(ctx)
+			}
+			for _, l := range *links {
+				if strings.HasSuffix(l, " down") {
+					t.Errorf("a healthy start set a TAP down: links = %v", *links)
+					break
+				}
+			}
+			if got := strings.Join(*links, ","); got != "fc-tap-0 up,fc-tap-1 up" && got != "fc-tap-1 up,fc-tap-0 up" {
+				t.Errorf("links = %q, want each guarded TAP raised once", got)
+			}
+		})
+	}
+}
+
 // A raise that fails (other than for a TAP that does not exist) keeps the
 // cut-off pending, so the next check retries it instead of treating the TAPs
 // as restored.
@@ -687,7 +741,7 @@ func TestNetpolFastWatchRepairsChangesAndCutsOffOnHang(t *testing.T) {
 	// Something flushed the forward chain: both tables exist, the content
 	// differs.
 	f.mu.Lock()
-	f.tamper = map[string]string{"inet": strings.Replace(fakeTableText(f.script, "inet"), "ip saddr @closed4 drop", "", 1)}
+	f.tamper = map[string]string{"inet": strings.Replace(fakeTableText(f.script, "inet"), "ip daddr @closed4 drop", "", 1)}
 	f.mu.Unlock()
 	c.checkNetworkPolicy(ctx)
 	if len(f.scripts) != applied+1 {

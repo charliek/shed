@@ -814,7 +814,7 @@ func TestManagerHoldReportsUnverifiedSheds(t *testing.T) {
 	}{
 		{"guarded4 element", "inet", "elements = { 172.30.0.2, 172.30.0.3 }\n\t}\n\tset host_allow", "elements = { 172.30.0.3 }\n\t}\n\tset host_allow", "shed-tap-0"},
 		{"closed4 element", "inet", "\tset closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3 }\n", "\tset closed4 {\n\t\ttype ipv4_addr\n", "shed-tap-1"},
-		{"closed_in flushed", "inet", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tdrop\n\t}\n\tchain guarded_in", "\t}\n\tchain guarded_in", "shed-tap-1"},
+		{"closed_in flushed", "inet", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tmeta l4proto tcp reject with tcp reset\n\t\treject with icmpx admin-prohibited\n\t}\n\tchain guarded_in", "\t}\n\tchain guarded_in", "shed-tap-1"},
 		{"bridge chain flushed", "bridge", "\t\tiifname @guarded_ports drop\n\t\toifname @guarded_ports drop\n", "", "shed-tap-0,shed-tap-1"},
 	} {
 		f := &fakeRunner{installed: true, script: kept}
