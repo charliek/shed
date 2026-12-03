@@ -8,7 +8,7 @@ A remote server differs from a Firecracker or VZ server in four ways:
 
 - **Lifecycle is asynchronous.** A JSON create, start, stop or delete returns as soon as the new status is saved, and a job owned by the server does the work. A shed passes through `starting` and `stopping`.
 - **Every machine has a lease.** The account service deletes a machine, running or stopped, at its lease's end. A person extends it with [`shed extend`](cli.md#shed-extend). No timer in the server deletes anything.
-- **Some features do not exist.** There are no host directories, server mounts, snapshots, reset, image store, egress profiles or `shed assign`. Requests for them are refused before anything is created.
+- **Some features do not exist.** There are no host directories, server mounts, snapshots, reset, image store or `shed assign`. Requests for them are refused before anything is created.
 - **Isolation is by network topology.** The `isolated` network profile is accepted only while the account service says no machine can reach another and nothing but the server's own address can reach them (see [Ingress and the firewall modes](#ingress-and-the-firewall-modes)). Outbound traffic is not filtered: a machine has a public address and reaches any public address, including a port the server host exposes to the internet.
 
 ## What the server keeps, what the service decides
@@ -147,11 +147,11 @@ A reply the server cannot trust (a machine object that breaks the contract's val
 | Snapshots | `from_snapshot`, `POST /api/snapshots`, `GET` and `DELETE /api/snapshots/{name}` | 422 or 501; `GET /api/snapshots` lists nothing |
 | Reset | `POST /api/sheds/{name}/reset` | 501 |
 | Image store | image inspect, tag, pull, push, delete and prune | 501; `GET /api/images` lists nothing (the images are the account service's, by name) |
-| Egress profiles | `egress` other than `["off"]`, egress set, off and profile writes | 422 or 501 |
+| `gated` and `none` network modes | `network` set to either | 422 `NETWORK_PROFILE_UNSUPPORTED` |
 | Assigning a user | `POST /api/sheds/{name}/assign` (`shed assign`) | 501: a cloud shed's user is its machine's, fixed by the service at create |
 | Creating as a local admin | any create by an admin of `auth.users` who is not a person of the service | 422 `COMPUTE_POLICY_REFUSED`, reason `person` |
 
-The CLI refuses `--local-dir`, `--add-dir`, `--from-snapshot`, `--egress` and named `--mounts` before sending anything when `/api/info` reports `backend: "remote"`.
+The CLI refuses `--local-dir`, `--add-dir`, `--from-snapshot` and named `--mounts` before sending anything when `/api/info` reports `backend: "remote"`.
 
 ## Server information
 
@@ -195,7 +195,7 @@ remote:
     allow: []                    # CIDRs a machine's access host must be in; empty: every unicast address outside loopback, link-local, unspecified and multicast
 ```
 
-Every field has the default shown. The keys `environment`, `sizes`, `default_size`, `default_image`, `image_aliases`, the run limit and `gce` of earlier releases are refused by name, as is `provider: gce`; the [upgrade guide](../upgrades/remote-compute.md) says what replaces each. With `default_backend: remote` the server refuses to load when the config also has a `firecracker:` or `vz:` block, `env_file`, top-level `mounts`, `egress.enabled`, `network.allow_cidrs`, `extensions.enabled`, a client `policy.server_mounts`, or `firewall.mode: any` (or `firewall.acknowledge_any: true` in any mode) beside service clients or an `isolated` default profile. A `remote:` block under any other backend is refused too.
+Every field has the default shown. The keys `environment`, `sizes`, `default_size`, `default_image`, `image_aliases`, the run limit and `gce` of earlier releases are refused by name, as is `provider: gce`; the [upgrade guide](../upgrades/remote-compute.md) says what replaces each. With `default_backend: remote` the server refuses to load when the config also has a `firecracker:` or `vz:` block, `env_file`, top-level `mounts`, `network.allow_cidrs`, `extensions.enabled`, a client `policy.server_mounts`, or `firewall.mode: any` (or `firewall.acknowledge_any: true` in any mode) beside service clients or an `isolated` default profile. A `remote:` block under any other backend is refused too.
 
 | Field | What it does |
 |---|---|

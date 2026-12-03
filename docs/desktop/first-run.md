@@ -32,12 +32,9 @@ The sidebar has five entries, **Sheds**, **Agents**, **Credentials**, **Activity
 - **Activity** — each configured server's own activity feed (`GET /api/activity`), merged
   newest first across servers, with a **Load older** button. You see only your own sheds'
   events, including for a deleted shed whose name someone else has since reused.
-- **System** — per-host disk usage (images / sheds / snapshots / orphans) and each server's
-  egress profiles (allow/deny rules, by source).
+- **System** — per-host disk usage (images / sheds / snapshots / orphans).
 
-A shed's own detail shows its delivery state and **Deliver again**, and its egress profile
-with its recent blocks (the last 50 per shed, kept in memory), keyed by the shed's creation
-time so a reused name starts empty.
+A shed's own detail shows its delivery state and **Deliver again**.
 
 ## The menu bar
 

@@ -79,7 +79,7 @@ env_file: ~/.shed/env
 #         name_prefix: "nocturn-"    # required
 #         max_sheds: 4               # required
 #         max_age: 30h               # required: older owned sheds are deleted
-#         network: isolated          # default isolated; must be open on vz
+#         network: isolated          # default isolated; open | isolated | none (gated is refused for now); must be open on vz
 #         server_mounts: []          # default: no server mounts
 #         images: []                 # default: only the default image
 #         caps: {cpus: 4, memory_mb: 8192}
@@ -143,13 +143,16 @@ env_file: ~/.shed/env
 # delivery:
 #   timeout: 30s
 
-# --- Network profiles (isolated is Firecracker only) ---
-# isolated: the internet and nothing else (not the host, other sheds, the
-# LAN, the tailnet or cloud metadata). Needs the nft binary and shed-server
-# running as root (the deb's unit does); vz supports only open. Per shed:
-# `shed create --network isolated`. See docs/reference/security.md#network-profiles
+# --- Network modes (isolated and none are Firecracker only; see docs/reference/network.md) ---
+# open: no restrictions. isolated: the internet and nothing else (not the
+# host, other sheds, the LAN, the tailnet or cloud metadata). none: no
+# outbound network at all. gated (only the hosts in its rule sets) is
+# refused for now: no backend enforces it. isolated and none need the nft
+# binary and shed-server running as root (the deb's unit does); vz supports
+# only open. Per shed: `shed create --network isolated`.
+# See docs/reference/security.md#network-profiles
 # network:
-#   default_profile: open      # open | isolated
+#   default_profile: open      # open | isolated | none
 #   allow_cidrs: []            # IPv4 ranges isolated sheds may still reach (forwarded only)
 
 # Terminal configuration (optional)

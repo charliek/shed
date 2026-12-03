@@ -231,7 +231,7 @@ shed list -v      # the MOUNTS column shows none, NETWORK shows isolated
   selection](../reference/security.md#mount-selection).
 - **`--network isolated`** (Firecracker only) lets the shed reach the internet
   and nothing else: not the host on any of its addresses (except the shed's own
-  9P and egress-proxy ports on the gateway), other sheds, the LAN (RFC 1918),
+  9P ports on the gateway), other sheds, the LAN (RFC 1918),
   the tailnet (`100.64.0.0/10`), link-local addresses and the cloud metadata
   service, and no IPv6. shed-server enforces it with its own nftables tables,
   so a process in the guest cannot opt out. Something on the host can remove
@@ -271,15 +271,11 @@ does. Without them the create or start is refused with
 `503 NETWORK_ENFORCEMENT_UNAVAILABLE`; a server with only open sheds needs
 neither. See [Firecracker setup › Prerequisites](../getting-started/fc-setup.md#prerequisites).
 
-**VZ (macOS) supports only `open`.** `--network isolated` is refused there
+**VZ (macOS) supports only `open`.** `--network isolated` and `none` are refused there
 (`422 NETWORK_PROFILE_UNSUPPORTED`), and a VZ server refuses
-`network.default_profile: isolated` at load. `--mounts` works on both backends.
+`network.default_profile: isolated` or `none` at load. `--mounts` works on both backends.
 
-**Egress profiles add domain filtering on top.** The isolated profile decides
-what any process in the shed can reach; an [egress profile](../reference/egress.md)
-decides which internet hosts a cooperating client (one that honours
-`HTTP_PROXY`) may use, and audits it. See [Egress Control › With the isolated
-network profile](../reference/egress.md#with-the-isolated-network-profile).
+**`--network none` (Firecracker) goes further.** The shed has no outbound network at all; console, `shed exec` and SSH still work over vsock. See [Network](../reference/network.md).
 
 ---
 

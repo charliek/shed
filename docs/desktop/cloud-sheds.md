@@ -24,7 +24,7 @@ The time left reads `deleted in 1d 2h`, `deleted in 1h 20m` or `deleted in 20m`.
 
 ## The details panel
 
-`details` opens a **Cloud machine** panel under the row, with no egress section (a cloud shed has no egress profile).
+`details` opens a **Cloud machine** panel under the row.
 
 | Fact | Value |
 |---|---|

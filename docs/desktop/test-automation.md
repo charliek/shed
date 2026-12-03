@@ -30,7 +30,7 @@ UI-truth ops (`dashboard.dump`, `agents.dump`, `prefs.dump`, …) and on backend
    credential source runs hermetically (`hermetic.py`: a throwaway HOME, every `XDG_*_HOME`
    and `SHED_BROKER_STATE_DIR` inside the run, the developer's agent and credential files
    unset, no proxy, a server list naming only the mocks, all checked before every launch); a
-   mock answers the delivery stream and the activity and egress routes. The app turns on launch at login at its first
+   mock answers the delivery stream and the activity routes. The app turns on launch at login at its first
    launch; under the harness that login item stays inside the throwaway HOME (Linux) or in
    memory (macOS).
 2. The harness launches the app in test mode (`SHED_TAURI_TEST_MODE=1`,
@@ -68,8 +68,7 @@ and reopens the stream at once. It also holds the app-level cells for the log fi
 per-server credential mode and launch at login. `test_tauri_server_views.py` drives the views
 that read the servers themselves, over two private mocks and one that is down: the four
 sidebar entries, Activity merged across servers and paged with its cursor, a shed's detail
-(its delivery and its egress, keyed by the shed's creation time so a reused name starts
-empty) and the System pane's egress profiles. `test_tauri_cloud.py` drives cloud sheds over IPC (the `cloud_row` on `sheds.list`, `shed.extend` with its refusals, `cloud.usage`) against the mock's remote fixture, and `test_tauri_cloud_view.py` drives what the Sheds pane renders for them (the tag, meta line, detail, Extend, usage line and delete confirmation) through the test-mode `ui.press_*` doors; see [Cloud sheds](cloud-sheds.md). `hermetic.py` is the launch environment every
+(its delivery) `test_tauri_cloud.py` drives cloud sheds over IPC (the `cloud_row` on `sheds.list`, `shed.extend` with its refusals, `cloud.usage`) against the mock's remote fixture, and `test_tauri_cloud_view.py` drives what the Sheds pane renders for them (the tag, meta line, detail, Extend, usage line and delete confirmation) through the test-mode `ui.press_*` doors; see [Cloud sheds](cloud-sheds.md). `hermetic.py` is the launch environment every
 cell runs under and its check.
 
 ### Simulating a down (unreachable) host

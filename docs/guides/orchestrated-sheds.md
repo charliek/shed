@@ -7,7 +7,7 @@ HTTPS, and delete them, and can see or touch nothing else on the server. Its
 sheds never get the credential bus, get no server mounts unless its policy
 names some, and by default, on Firecracker, get an `isolated` network: the
 internet, the server's `network.allow_cidrs` and the gateway's own ports for
-its egress proxy and server mounts, not the host, the LAN or other sheds. VZ has
+its server mounts, not the host, the LAN or other sheds. VZ has
 no isolation, and the remote backend isolates by network topology; the rule is
 in [Security › Network
 profiles](../reference/security.md#network-profiles).
@@ -158,7 +158,7 @@ is in [API › POST /api/sheds/{name}/exec](../reference/api.md#post-apishedsnam
 | Read `/api/info` and `/api/images` | Reach any other route (`403 FORBIDDEN`) |
 | List, create, get, start, stop, delete and exec in its own sheds | See or touch a person's or another client's shed (`404 SHED_NOT_FOUND`, the same as a shed that does not exist) |
 | Create within its policy: prefix, image list, caps, `max_sheds` | Use `local_dir`, `add_dirs`, `from_snapshot`, another network profile, or mounts outside `server_mounts` (`403 POLICY_VIOLATION`) |
-| Run anything as root inside its sheds (`sudo`) | Use the credential bus, SSH, Connect tunnels, snapshots, or the egress routes (a create may still name `egress` profiles) |
+| Run anything as root inside its sheds (`sudo`) | Use the credential bus, SSH, Connect tunnels or snapshots |
 
 `GET /api/info` needs no shed, so call it first: its `features` say what the
 server supports (`service_clients`, `http_exec`, `mount_selection`, and
@@ -173,8 +173,8 @@ the client cannot see theirs.
 
 ### Repositories and credentials
 
-A create's `repo` is cloned inside the shed with only the egress proxy
-settings in its environment, never the server's `env_file` variables, so the
+A create's `repo` is cloned inside the shed without the
+server's `env_file` variables, so the
 server's git credentials do not reach an owned shed. Use a public `https://`
 URL (an `owner/repo` shorthand expands to an SSH URL,
 `git@github.com:owner/repo.git`, which needs a key the shed does not have), or
@@ -207,7 +207,7 @@ are left alone for an admin to clean up.
 
 ## The audit log
 
-`audit.jsonl` lives next to `egress-audit.jsonl`, in the parent of the backend's
+`audit.jsonl` lives in the parent of the backend's
 `instance_dir` (`/var/lib/shed/firecracker/audit.jsonl` with the Firecracker
 defaults). Each client request writes one `api` line (identity and certificate
 serial, route, path, shed, status), each HTTPS exec an `exec.end` line (argv[0]
@@ -259,9 +259,7 @@ The log does not yet record everything a person can do to a client's shed:
   Connect API, as `shed tunnels` opens (`connect`, once the tunnel is
   established).
 - **Not recorded yet:** starting, stopping, deleting or resetting the shed;
-  taking a snapshot of it; changing its egress rules; reading its egress
-  decisions (its recent decisions, `GET /api/egress/{name}`, or the live
-  egress stream, `GET /api/egress/stream`); listing or killing its sessions;
+  taking a snapshot of it; listing or killing its sessions;
   reading its record (`shed list`, `GET /api/sheds/{name}`). The access guard
   lets an admin do each of these to a client's shed, and none writes an audit
   line.
@@ -344,7 +342,7 @@ load).
 
 | Backend | `isolated` | The client's `policy.network` |
 |---|---|---|
-| Firecracker | Firewall rules the server installs on its own host. The guest reaches the internet and, beyond it, only its own ports on the gateway (its egress proxy when it has an egress profile, and its 9P ports when its policy names server mounts) and the destinations in the server's `network.allow_cidrs`; not the rest of the host, the LAN or other sheds. The full rule, and what the egress proxy can reach for it, is in [Security › Network profiles](../reference/security.md#network-profiles). | `isolated` (the default) or `open` |
+| Firecracker | Firewall rules the server installs on its own host. The guest reaches the internet and, beyond it, only its own ports on the gateway (its 9P ports when its policy names server mounts) and the destinations in the server's `network.allow_cidrs`; not the rest of the host, the LAN or other sheds. The full rule is in [Security › Network profiles](../reference/security.md#network-profiles). | `isolated` (the default), `open` or `none` |
 | VZ | Not offered. A command reaches whatever the host's NAT reaches, including the host, the LAN and other sheds. | `open` only: any other value, the default included, stops the server from starting |
 | Remote | The network gives a shed no route to another shed and no private route to the server's host. Outbound traffic is not filtered: a shed has a public address and reaches any public address, including a port the server's host exposes to the internet. | `isolated` (the default) or `open`; `remote.firewall.mode: any` and `acknowledge_any: true` are refused beside service clients |
 
@@ -375,15 +373,14 @@ The client's policy on a remote server:
 
 A client's create may carry `name`, `repo`, `image`, `cpus` and `memory_mb`
 (which pick a size), `upper_size_bytes` (the boot disk, 10 to 500 GB),
-`network` (its own profile), `mounts` omitted or `[]`, and `egress` omitted,
-`[]` or `["off"]`. These are refused before a VM is asked for, checked in
+`network` (its own profile), and `mounts` omitted or `[]`. A body
+carrying `egress` is refused with `400` (egress profiles were removed). These are refused before a VM is asked for, checked in
 this order, and the first that fails is the answer:
 
 | Order | Request | Answer |
 |---|---|---|
 | 1 | `cpus` and `memory_mb` that no configured size provides (a negative value included): the size is resolved before the policy runs | `400 INVALID_REQUEST` |
 | 2 | `local_dir`, `add_dirs`, `from_snapshot`, a named `mounts` entry (a remote client's `server_mounts` is empty), an image outside `images`, a size over `caps`, a `network` other than its own | `403 POLICY_VIOLATION` |
-| 3 | `egress` naming any profile (anything but omitted, `[]` or `["off"]`) | `422 FEATURE_UNSUPPORTED` |
 
 So `{"name":"ci-probe","local_dir":"/tmp","cpus":999}` answers `400`, not
 `403`.
@@ -516,7 +513,7 @@ person's sheds or another client's, and it gives no admin route and no SSH.
 What those commands can reach on the network and the host is set by the
 shed's profile and mounts, not by the certificate: an `isolated` shed on
 Firecracker reaches the internet, the server's `network.allow_cidrs` and its own
-gateway ports (egress proxy, server mounts), not the rest of the host or the
+gateway ports (server mounts), not the rest of the host or the
 LAN (the full rule is in [Security › Network
 profiles](../reference/security.md#network-profiles)), while with `policy.network:
 open` (required on VZ) a command reaches whatever the host's NAT reaches,

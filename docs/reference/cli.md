@@ -312,9 +312,8 @@ shed create <name> [flags]
 | `--upper-size` | | Server default (`5G`) | Logical size of the per-shed writable overlay upper layer (e.g. `1G`, `5G`, `10G`, `100G`). Validated range: 1–100 GiB. The overlay grows copy-on-write, so this is the maximum, not the on-disk physical bytes. |
 | `--local-dir` | | None | Mount a local host directory into the guest at `~/<basename>`. The login lands there. Mutually exclusive with `--repo`. Admin only on a server with users. |
 | `--add-dir` | | None | Mount an additional local host directory at `~/<basename>` as a reference sibling. Repeatable. Requires `--local-dir`. Admin only on a server with users. |
-| `--egress` | | Server default | Egress-control profiles to apply (comma-separated, e.g. `base,github`; `off` to disable). Requires egress enabled on the server. See [Egress Control](egress.md). |
 | `--mounts` | | `all` | Which server mounts (the server config's `mounts:`) the shed gets: `all`, `none`, or a comma-separated list of mount names (`claude,gh`). Stored with the shed and applied on every start. `none` and a list need a server that advertises `mount_selection`; the CLI refuses them before creating anything otherwise. On a server with users, server mounts are for admins: for a user who is not an admin `all` gives none, and a named mount is refused. |
-| `--network` | | Server default (`open`) | Network profile: `open` (today's network) or `isolated` (the internet only: no host, LAN, tailnet or other sheds). Fixed for the shed's life. `isolated` needs a server that advertises `network_profiles` (Firecracker, or a [remote](remote-backend.md) server); the CLI refuses it before creating anything otherwise. See [Security › Network profiles](security.md#network-profiles). |
+| `--network` | | Server default (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only: no host, LAN, tailnet or other sheds), `none` (no network at all; Firecracker only) or `gated` (only the hosts in its rule sets; not enforced by any server yet, so refused). Fixed for the shed's life. `isolated` needs a server that advertises `network_profiles` (Firecracker, or a [remote](remote-backend.md) server) and `gated` and `none` one that advertises `network_modes`; the CLI refuses them before creating anything otherwise. See [Network](network.md). |
 | `--no-provision` | | `false` | Skip the install hook (recorded as skipped, so `shed provision` does not run it later). [Credential delivery](delivery.md) still runs. |
 | `--sync-profile` | | `default` | Profile to sync after creation |
 | `--no-sync` | | `false` | Skip syncing default profile |
@@ -432,7 +431,7 @@ mcp-test      firecracker  stopped  -                               -           
 | `OWNER` | The service client that created the shed, or `-` for a person's shed |
 | `USER` | The user the shed belongs to (`-` for none). Shown, after `OWNER`, only when a listed shed has a user. |
 | `MOUNTS` | The shed's server-mount selection: `all`, `none`, or the selected names (`claude,gh`); `-` when the server does not report one (an older server) |
-| `NETWORK` | `open` or `isolated`; `-` when the server does not report one |
+| `NETWORK` | `open`, `isolated` or `none`; `-` when the server does not report one |
 | `STATUS` | `running`, `stopped`, `starting`, `stopping` or `error`, followed by the reason in brackets when the server gives one (`stopped (external)`). See [Remote backend › Statuses](remote-backend.md#statuses). |
 | `ID` | The shed's permanent ID. Shown only when a listed shed has one (remote sheds do). |
 | `IMAGE` | Cloud sheds only, after `LEASE`: the image the machine was made from. |
@@ -802,54 +801,6 @@ so every output is escaped for the terminal. Against a server older than
 v0.10.0 the commands say the server does not support credential sources.
 `shed source status` reads the server; it does not say whether the machine you
 run it on is the source (the desktop app's Credentials view does; the `source.status` IPC op remains for the test harness).
-
-## Egress Control
-
-Inspect and control a shed's network egress (opt-in; requires egress enabled on
-the server). See [Egress Control](egress.md) for the full model and the honest
-security posture.
-
-### shed egress show
-
-Shows a shed's active egress profiles, listener port, resolved rules, and recent
-allow/deny decisions.
-
-```bash
-shed egress show <name> [--json]
-```
-
-### shed egress set
-
-Sets a shed's egress profiles. On a running shed the change applies live (the
-policy is re-pushed and the guest env re-injected); on a stopped shed it
-persists and applies on next start. An empty selection or `off` disables egress.
-
-```bash
-shed egress set <name> --profile base,github
-shed egress set <name> --profile off
-```
-
-### shed egress off
-
-Turns egress control off for a shed.
-
-```bash
-shed egress off <name>
-```
-
-### shed egress profile
-
-Manage runtime **user profiles** — named rule sets authored as whole documents,
-without a server-config edit. They compose with config profiles by name. See
-[Egress Control](egress.md#user-managed-profiles).
-
-```bash
-shed egress profile ls [--json]              # list (config + user, with source)
-shed egress profile show <name> [--json]
-shed egress profile set <name> --file <path> # create/replace from a YAML document
-shed egress profile edit <name>              # edit in $EDITOR
-shed egress profile rm <name>
-```
 
 ## Snapshots
 
@@ -2093,7 +2044,7 @@ recovery.
 
 Deletes this server's own nftables tables, `bridge shed_<name>` and
 `inet shed_<name>` (from the config's `name:`, with every character outside
-`[A-Za-z0-9_]` replaced by `_`), which enforce the `isolated` network profile.
+`[A-Za-z0-9_]` replaced by `_`), which enforce the `isolated` and `none` network modes.
 
 ```bash
 sudo shed-server network teardown [--config <path>]
@@ -2101,7 +2052,7 @@ sudo shed-server network teardown [--config <path>]
 
 Nothing else is touched: not the bridge, not the NAT or `FORWARD` rules, not any
 other table. A missing table, or a missing `nft`, counts as success. The
-command lists the isolated sheds found in this server's metadata, because they
+command lists the `isolated` and `none` sheds found in this server's metadata, because they
 lose their isolation until `shed-server serve` starts again and reinstalls the
 tables. Stop `serve` first: a running server puts the tables back within 30 s.
 `make dev-server-down-fc` runs it for the parallel dev server.

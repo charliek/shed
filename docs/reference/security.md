@@ -45,8 +45,8 @@ answers it for each user, [service clients](#service-clients) (orchestrators
 limited to their own sheds), [mount selection](#mount-selection) (which host
 directories a shed gets) and [network profiles](#network-profiles) (on
 Firecracker, an `isolated` shed reaches the internet and, beyond it, only its
-own ports on the gateway, any `network.allow_cidrs`, and what its egress proxy
-dials for it).
+own ports on the gateway and any `network.allow_cidrs`, and a `none` shed
+reaches nothing on the network).
 
 ## Users and keys
 
@@ -376,8 +376,8 @@ connections are closed.
   and the server logs `SSH: closed <n> connection(s) of user "<name>": no
   longer a user of this server`. Their next SSH login and API request are
   refused.
-- **Not tracked:** open API streams (create and pull progress, the egress
-  audit stream) and Connect tunnels end by themselves; their next request is
+- **Not tracked:** open API streams (create and pull progress, the
+  credential and delivery streams) and Connect tunnels end by themselves; their next request is
   refused.
 - **The credential bus.** A subscription stream checks its certificate again
   before each message, and ends when the certificate no longer authenticates
@@ -491,7 +491,7 @@ applies to a server with `auth.users`.
 | A service client | n/a | invisible: `404` | its own only | invisible: `404` |
 
 **Enter** means start, exec, a shell, sftp, a forwarded port or tunnel,
-sessions, reset, egress set and off, and a snapshot of the shed. An admin who
+sessions, reset, and a snapshot of the shed. An admin who
 may view but not enter a shed gets `403 FORBIDDEN` with a message saying so,
 and over SSH the line `shed '<name>' belongs to another user; an admin can
 list, stop and delete it but not enter it`. A record an admin views this way
@@ -528,7 +528,6 @@ What the host shares belongs to admins. A user who is not an admin may not:
 | Server mounts (a named `mounts` entry) | `403 FORBIDDEN`; a create that omits `mounts` gets none |
 | An image other than the server default or an `image_aliases` name | `403 FORBIDDEN` |
 | The image store (tag, pull, push, delete, prune) and `system prune` | `403 FORBIDDEN` |
-| Egress profile changes | `403 FORBIDDEN` |
 | `env_file` | not refused: the user's `repo` clone simply never gets the variables |
 
 A user who is not an admin also may not **enter or start** a shed that carries
@@ -578,7 +577,7 @@ letter); anything else, an empty username or a differently cased name such as
 `Git` included, gets the unknown-shed answer. Every channel of a
 connection (a session, sftp, a port forward) is routed by the username the
 connection authenticated with. The same holds on the API: a route under
-`/api/sheds/{name}` or `/api/egress/{name}` whose name is not a valid shed name
+`/api/sheds/{name}` whose name is not a valid shed name
 answers `404 SHED_NOT_FOUND` before anything else is checked, so a
 case-insensitive macOS volume cannot be used to reach a shed under a second
 spelling.
@@ -622,8 +621,8 @@ internal CA and returns a bundle the CLI persists:
 
 | Scope | Grants |
 |-------|--------|
-| `control` | The control plane (lifecycle, images, sessions, snapshots, users, credential sources), the Connect tunnel for `shed forward`, and the egress audit stream. |
-| `credentials` | The credential bus (`/api/plugins/*`), plus the Connect tunnel and the egress audit stream (used by the desktop app's delivery stream and egress feed). |
+| `control` | The control plane (lifecycle, images, sessions, snapshots, users, credential sources), the Connect tunnel for `shed forward`, and the delivery stream. |
+| `credentials` | The credential bus (`/api/plugins/*`), plus the Connect tunnel and the delivery stream (used by the desktop app). |
 
 The bus requires `credentials`, so a leaked `control` certificate cannot reach
 the live-secret bus, and a `credentials` certificate cannot manage the fleet
@@ -958,7 +957,7 @@ ones delivery uses to decide which machine is asked.
 A shed's requests go to its **user's** machine only, and an answer is accepted
 only from that user. The shed's user comes from the server's own record of the
 shed, never from the guest. Subscribe, respond, `GET /api/plugins/listeners`,
-`GET /api/plugins/sheds` and the egress audit stream all act as the caller's
+`GET /api/plugins/sheds` and the delivery stream all act as the caller's
 user; an admin sees every user's rows in the two listings but still cannot
 subscribe or answer for another user. On a server with no user list there is
 one user, so one machine answers every shed.
@@ -1105,7 +1104,7 @@ Client requests are deny by default. A client can read `/api/info` and
 `/api/images`, list its own sheds, create sheds within its policy, and get,
 start, stop, delete and [exec](api.md#post-apishedsnameexec) in the sheds it
 owns. Everything else is `403 FORBIDDEN`: snapshots, images other than the
-list, system and prune, the credential bus, Connect tunnels, egress, reset,
+list, system and prune, the credential bus, Connect tunnels, reset,
 sessions. A shed it does not own is `404 SHED_NOT_FOUND`, with the same body
 as a shed that does not exist. The full table is in [API › Service
 clients](api.md#service-clients); a unit test walks every registered route and
@@ -1173,9 +1172,7 @@ shed. Of the ways a person (an admin) can reach into one:
   Connect API, as `shed tunnels` opens (`connect`, once the tunnel is
   established).
 - **Not recorded yet:** starting, stopping, deleting or resetting the shed;
-  taking a snapshot of it; changing its egress rules; reading its egress
-  decisions (its recent decisions, `GET /api/egress/{name}`, or the live
-  egress stream, `GET /api/egress/stream`); listing or killing its sessions;
+  taking a snapshot of it; listing or killing its sessions;
   reading its record (`shed list`, `GET /api/sheds/{name}`). The access guard
   lets an admin do each of these to a client's shed, and none writes an audit
   line.
@@ -1190,8 +1187,7 @@ shed. Of the ways a person (an admin) can reach into one:
   client's, and the certificate gives no admin route and no SSH. What a command
   run in its sheds can reach is a separate question, answered by the shed's
   network profile and mounts: with the default `isolated` profile, only the
-  internet (see [Network profiles](#network-profiles) for the egress-proxy
-  exception); with `policy.network: open` (required on VZ), whatever the host's
+  internet (see [Network profiles](#network-profiles)); with `policy.network: open` (required on VZ), whatever the host's
   NAT reaches, including the host, the LAN and other open sheds; and the host
   directories in the client's `server_mounts`. Store the bundle as a secret,
   and keep `cert_max_ttl` short.
@@ -1236,7 +1232,9 @@ server is started for it, and on VZ no VirtioFS device is attached.
 
 ## Network profiles
 
-Each shed has a network profile, chosen at create and fixed for its life:
+Each shed has a network profile (a [network mode](network.md)), chosen at
+create and fixed for its life: `open`, `isolated`, `gated` (reserved; refused
+until a backend enforces it) or `none`.
 
 - **`open`** (the default): today's network. The guest reaches whatever the
   host's NAT reaches, including the host, the LAN and other sheds.
@@ -1246,21 +1244,20 @@ Each shed has a network profile, chosen at create and fixed for its life:
   CGNAT and tailnet (`100.64.0.0/10`), link-local and cloud metadata
   (`169.254.0.0/16`), loopback, multicast and the other reserved IPv4 ranges,
   and no IPv6 at all. Anti-spoofing is on. These rules cover the guest's
-  **direct** traffic. One exception is mediated: a shed with an [egress
-  profile](egress.md) may reach its own egress proxy on the gateway, and the
-  proxy dials upstream from the host, outside these rules. Its deny-CIDR guards
-  refuse private, reserved and link-local ranges and the gateway, but not the
-  host's own public addresses, so through the proxy an isolated guest can
-  reach a service listening on a public address of the host (in `audit` mode,
-  or when an allow rule matches it). The guest's DNS server (8.8.8.8) is
+  **direct** traffic. The guest's DNS server (8.8.8.8) is
   on the internet, so name resolution works. The host still reaches the
   guest: `shed exec`, the HTTPS exec, tunnels and the agent's health checks
   run over vsock, not the network.
+- **`none`** (Firecracker only): no outbound network. The same drops as
+  `isolated` for forwarding, host input (except the shed's own 9P ports) and
+  IPv6, with no route to the internet either. Sessions (console, exec, SSH)
+  still work: they run over vsock. See [Network](network.md#none-on-firecracker)
+  for what it blocks and [how the rules are kept](network.md#how-the-firewall-is-kept).
 
 Choose it per shed with `shed create --network isolated`, for every create
 without a `--network` with `network.default_profile`, or for a service client
 with its `policy.network` (isolated unless set). VZ answers
-`422 NETWORK_PROFILE_UNSUPPORTED` for anything but `open`.
+`422 NETWORK_PROFILE_UNSUPPORTED` for anything but `open`, and so does a remote server for `none`.
 
 ### How it is enforced
 
@@ -1282,8 +1279,7 @@ elements (its TAP, MAC and IP):
 - **Guest to guest:** anything to or from an isolated shed's TAP is dropped at
   the bridge.
 - **Host input** from an isolated shed is dropped, except replies on
-  connections the host opened and the shed's own ports on the gateway: its
-  egress-proxy port when it has an [egress profile](egress.md) and its own 9P
+  connections the host opened and the shed's own ports on the gateway: its own 9P
   ports when it has server mounts or `--local-dir`/`--add-dir` mounts.
 - **Forwarded traffic** from an isolated shed is dropped back onto the bridge
   and to the blocked ranges, minus `network.allow_cidrs`. New inbound
@@ -1303,7 +1299,7 @@ installs nothing and does not need `nft`.
   included), before the API listens and before running sheds are resumed. If
   that fails, every isolated shed's TAP is set down (no network) until it
   succeeds.
-- **Checked every 30 s.** A missing table is put back and logged loudly. If the
+- **Checked every 30 s, every second with a `none` shed.** A missing table is put back and logged loudly. If the
   reapply fails, the isolated sheds' TAPs go down until it succeeds, then come
   back up. So **if something else flushes the ruleset** (`nft flush ruleset`, a
   firewall reload), isolated sheds can be open **for up to 30 s** before the
@@ -1313,8 +1309,8 @@ installs nothing and does not need `nft`.
 - **While `serve` is stopped** the tables stay in the kernel; `shed-server
   network teardown` removes them, and isolated sheds are then open until
   `serve` starts again.
-- **Not in this release:** a proxy-only or no-network profile, and MSS
-  clamping.
+- **Not in this release:** MSS clamping, and the `gated` mode (reserved;
+  no backend enforces it).
 
 ## Removed in v0.10.0
 
@@ -1369,6 +1365,5 @@ Also not built yet (see the [Roadmap](../ROADMAP.md)):
   client is revoked as a whole.
 - **Running Firecracker under its `jailer`** (chroot, namespaces, privilege
   drop).
-- **A proxy-only and a no-network profile**: isolated with the [egress
-  proxy](egress.md) as the only way out, and no network at all
-  ([#205](https://github.com/charliek/shed/issues/205)).
+- **A `gated` network mode** that reaches only named hosts, enforced on the
+  host ([#205](https://github.com/charliek/shed/issues/205)).

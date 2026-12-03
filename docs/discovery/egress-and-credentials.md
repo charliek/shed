@@ -55,7 +55,7 @@ separate settings and neither forces traffic through the other.
 | Credentials | Delivered into the guest as files and environment variables. | Same. | Same. |
 
 Ways out of a shed that has an egress profile, all read from the code or
-[`docs/reference/egress.md`](../reference/egress.md):
+the removed egress reference page (see [Network](../reference/network.md)):
 
 - Any program that ignores the proxy variables.
 - Processes that never read `/etc/profile.d`: the HTTPS exec that service

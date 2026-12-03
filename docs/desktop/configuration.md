@@ -46,7 +46,7 @@ nothing else does: a server removed from the config and added back is still paus
 Moving the source here fails any delivery request still waiting on the other machine. If the
 server has never seen this machine (its delivery stream has not reached it yet), the app says so
 and does not retry. The same reads and moves are available over IPC as
-[`sources.list`, `source.use` and `source.unbind`](ipc.md#source-delivery-and-egress-ops).
+[`sources.list`, `source.use` and `source.unbind`](ipc.md#source-and-delivery-ops).
 
 ## Host list (`~/.shed/config.yaml`)
 
