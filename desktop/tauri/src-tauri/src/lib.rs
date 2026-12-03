@@ -1122,6 +1122,39 @@ async fn shed_delivery(
         .map_err(|(_, m)| m)
 }
 
+/// `network.show`: a shed's network (plan 043 §3.9) — its mode, rule sets and warnings.
+#[tauri::command]
+async fn network_show(
+    backend: tauri::State<'_, Arc<Backend>>,
+    server: String,
+    shed: String,
+    created_at: Option<String>,
+) -> Result<serde_json::Value, String> {
+    shed_desktop_core::network::show(&backend, &server, &shed, created_at.as_deref())
+        .await
+        .map_err(|e| e.message)
+}
+
+/// `network.refusals`: a shed incarnation's recent refusals, folded.
+#[tauri::command]
+async fn network_refusals(
+    backend: tauri::State<'_, Arc<Backend>>,
+    server: String,
+    shed: String,
+    created_at: String,
+    audit: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    shed_desktop_core::network::refusals(
+        &backend,
+        &server,
+        &shed,
+        &created_at,
+        audit.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
 /// `shed.provision`.
 #[tauri::command]
 async fn shed_provision(
@@ -1350,6 +1383,8 @@ pub fn run() {
             delivery_check_plan,
             shed_delivery,
             shed_provision,
+            network_show,
+            network_refusals,
             activity_server_list,
             open_dashboard,
             open_preferences,

@@ -200,6 +200,22 @@ different scope and a different tradeoff (see the credential-ownership table in
 
 A shed of a server whose machines come from the account service carries `cloud` (plan 041). Every decision about it (the words, the lease state `ok`/`soon`/`ended`/`unknown`, which actions it offers, the extend presets clipped to the cap, the fixed refusal words, the usage line) is made once in `crates/shed-app/src/cloud.rs`; `sheds.list` attaches the result as `cloud_row`, and the UI (`tauri/ui/src/components/ShedCloud.tsx`, `lib/cloud.ts`) only draws it, so keep new decisions out of the frontend. The IPC doors are `shed.extend`, `cloud.usage` and the test-mode `ui.press_*` / `ui.fill_extend_hours` ones (`docs/desktop/ipc.md`); the cells are `tools/shedtest/test_tauri_cloud.py` and `test_tauri_cloud_view.py`. User docs: `docs/desktop/cloud-sheds.md`.
 
+## A shed's network
+
+A shed's detail carries a read-only **Network** section for every shed (plan 043 §3.9;
+`tauri/ui/src/components/ShedNetwork.tsx`, `lib/network.ts`): the mode, a gated shed's
+rule sets and warnings (`network.show`) and its recent refusals (`network.refusals`, newest
+fifty, repeats folded). For a gated shed both are read on open and every five seconds, the
+status first and the refusals with that status's incarnation and audit filter, one refresh
+at a time, none after `gone` or while the window is closed to the tray
+(`lib/network.ts:networkRefresher`). Every read is pinned to the row's `created_at` (none
+without it), and an answer naming another incarnation is `gone`. Every word is decided in
+`crates/shed-desktop-core/src/network.rs`; a server without `network_rules` shows the mode
+from the shed record alone. Read back with `shed_network.dump`, which with `ui.window_size`
+and `ui.hide_window` answers only in a debug build in test mode (a release build refuses
+them whatever `SHED_TAURI_TEST_MODE` says); the cells are
+`tools/shedtest/test_tauri_network.py` and `test_mockserver_network.py`.
+
 ## Skills + docs
 
 The end-to-end validation loops are documented as skills (update them when you hit a new

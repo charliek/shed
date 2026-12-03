@@ -100,6 +100,24 @@ _SHED_DOC_RE = re.compile(r"^/api/sheds/([^/]+)$")
 _PROVISION_RE = re.compile(r"^/api/sheds/([^/]+)/provision$")
 _ACTIVITY_PATH = "/api/activity"
 
+# ---------------------------------------------------------------------------
+# A shed's network (plan 043 §3.6, B6): `GET /api/sheds/{name}/network` and
+# `GET /api/sheds/{name}/network/log`, served only while `info["features"]` carries
+# `network_rules` (an older server has neither route: chi's plain 404). Shapes are the
+# server's (`internal/api/network.go`, `internal/config/network_api.go`), pinned by
+# `crates/fixtures/network/` (`test_mockserver_network.py` holds the mock to them).
+NETWORK_FEATURE = "network_rules"
+_NETWORK_RE = re.compile(r"^/api/sheds/([^/]+)/network$")
+_NETWORK_LOG_RE = re.compile(r"^/api/sheds/([^/]+)/network/log$")
+#: The repo's own network fixtures (the Docker legs carry `crates/` beside `desktop/`).
+NETWORK_FIXTURES = Path(__file__).resolve().parents[3] / "crates" / "fixtures" / "network"
+
+
+def network_rule_sets() -> dict[str, dict]:
+    """The rule sets of `crates/fixtures/network/rules.json`, by name."""
+    doc = json.loads((NETWORK_FIXTURES / "rules.json").read_text())
+    return {s["name"]: s for s in doc["rule_sets"]}
+
 #: The contract's `records/accept/delivered.json` record (byte-equal JSON; pinned).
 DELIVERED_RECORD = {
     "state": "delivered",
@@ -407,6 +425,7 @@ class MockShedServer:
         # concurrently with test setup mutating it, so all access is guarded.
         self._lock = threading.Lock()
         self.info = dict(DEFAULT_INFO)
+        self._network_init()
         # `sheds` may be a list or None (the real server returns
         # `{"sheds": null}` when empty — a decoding path we must exercise).
         self.sheds: list | None = [dict(s) for s in DEFAULT_SHEDS]
@@ -594,11 +613,128 @@ class MockShedServer:
         if gate is not None:
             gate.set()
         with self._lock:
+            self._network_init()
+        with self._lock:
             self.activity_events = [dict(e) for e in DEFAULT_ACTIVITY]
             self.activity_queries = []
             self.activity_hidden = set()
             self.activity_scan_budget = None
         self.release_sheds_list()  # never leave a handler thread parked
+
+    # -- a shed's network (plan 043 B6) ----------------------------------
+    def _network_init(self) -> None:
+        """The network state, as a new mock has it (callers hold the lock or own the
+        instance): the fixture's rule sets, audit off, every running gated shed's gate
+        `loaded`, no log lines, no reads seen."""
+        self.network_rule_sets: dict[str, dict] = network_rule_sets()
+        self.network_audit = False
+        #: name -> {"state", "reason"?}: a running gated shed's gate, when not loaded.
+        self.network_gate: dict[str, dict] = {}
+        #: (name, created_at) -> lines, OLDEST first (`push_network_line` appends).
+        self.network_log: dict[tuple[str, str], list[dict]] = {}
+        #: Every status and log read, `{route, shed, query}` (the query's first values).
+        self.network_reads: list[dict] = []
+        #: The next this-many log reads answer 429 NETWORK_LOG_BUSY.
+        self.network_log_busy = 0
+        #: The next this-many log reads wait this long before answering: (count, s).
+        self.network_log_delay: tuple[int, float] = (0, 0.0)
+        #: Log reads answer `truncated: true` (the server's scan stopped early).
+        self.network_log_truncated = False
+        #: route ("status" / "log") -> {"name"?, "created_at"?}: a 200 that names
+        #: another shed or incarnation than the one asked for (a server bug, or a
+        #: name taken again between two reads), which the client must call gone.
+        self.network_answer_as: dict[str, dict] = {}
+
+    def set_network_feature(self, on: bool) -> None:
+        """Advertise `network_rules` (a server with the network routes) or not (an older
+        one), keeping the rest of `/api/info`."""
+        with self._lock:
+            feats = [f for f in self.info.get("features") or [] if f != NETWORK_FEATURE]
+            if on:
+                feats += [NETWORK_FEATURE]
+            self.info = {**self.info, "features": feats}
+
+    def push_network_line(self, shed: str, created_at: str, line: dict) -> None:
+        """One more line of the gate's log for the incarnation `(shed, created_at)`: the
+        newest."""
+        with self._lock:
+            self.network_log.setdefault((shed, created_at), []).append(dict(line))
+
+    def network_log_reads(self, shed: str | None = None) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.network_reads
+                    if r["route"] == "log" and (shed is None or r["shed"] == shed)]
+
+    def network_status_reads(self, shed: str | None = None) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self.network_reads
+                    if r["route"] == "status" and (shed is None or r["shed"] == shed)]
+
+    def _network_shed(self, name: str, q: dict) -> tuple[dict | None, tuple[int, dict] | None]:
+        """The shed `name` names now, checked against the request's `created_at` (by
+        instant), or the refusal: 400 for a `created_at` that is not a time, 404
+        SHED_NOT_FOUND for no such shed or another incarnation."""
+        shed = self.shed(name)
+        if "created_at" in q:
+            want = _parse_utc(q["created_at"][0])
+            if want is None:
+                return None, (400, _api_error("INVALID_REQUEST", "created_at must be a time in RFC 3339 form (the shed's created_at)"))
+            if shed is not None and _parse_utc(shed.get("created_at") or "") != want:
+                return None, (404, _api_error(
+                    "SHED_NOT_FOUND",
+                    f"shed not found: {name} created at {q['created_at'][0]} (the name now has another shed)"))
+        if shed is None:
+            return None, (404, _api_error("SHED_NOT_FOUND", f"shed not found: {name}"))
+        return shed, None
+
+    def network_status(self, shed: dict) -> dict:
+        """`GET /api/sheds/{name}/network` as `internal/api/network.go:shedNetwork`
+        builds it: the mode alone unless gated; a gated shed's sets the server has (in
+        name order), the names it no longer has, audit, and — running — the gate."""
+        mode = shed.get("network_profile") or "open"
+        out: dict = {"name": shed["name"], "created_at": shed.get("created_at") or "", "mode": mode}
+        if mode != "gated":
+            return out
+        with self._lock:
+            sets, audit = self.network_rule_sets, self.network_audit
+            gate = self.network_gate.get(shed["name"])
+        names = sorted(set(shed.get("network_rules") or []))
+        have = [sets[n] for n in names if n in sets]
+        missing = [n for n in names if n not in sets]
+        if have:
+            out["rule_sets"] = [dict(x) for x in have]
+        if missing:
+            out["missing_rule_sets"] = missing
+        if audit:
+            out["audit"] = True
+        if shed.get("status") == "running":
+            out["gate"] = dict(gate) if gate else {"state": "loaded"}
+        with self._lock:
+            out.update(self.network_answer_as.get("status", {}))
+        return out
+
+    def network_log_answer(self, shed: dict, q: dict) -> dict:
+        """`GET /api/sheds/{name}/network/log` (no follow): the incarnation's newest
+        lines whose verdict is asked for, newest first, at most `limit` (default 100,
+        at most 1000). As the server's matcher (`internal/gate/gatelog`): with a
+        `verdict`, only decisions match (a `close` line never does), and the limit
+        counts matches only."""
+        verdicts = {v.strip() for raw in q.get("verdict", []) for v in raw.split(",") if v.strip()}
+        try:
+            limit = int(q.get("limit", ["100"])[0])
+        except ValueError:
+            limit = 100
+        limit = max(1, min(limit, 1000))
+        key = (shed["name"], shed.get("created_at") or "")
+        with self._lock:
+            lines = [dict(x) for x in reversed(self.network_log.get(key, []))]
+        if verdicts:
+            lines = [x for x in lines
+                     if x.get("event") == "decision" and x.get("verdict") in verdicts]
+        with self._lock:
+            truncated, answer_as = self.network_log_truncated, dict(self.network_answer_as.get("log", {}))
+        return {"name": shed["name"], "created_at": shed.get("created_at") or "",
+                "lines": lines[:limit], "truncated": truncated, **answer_as}
 
     # -- the one-shot sheds-list hold (plan 026 §3.4, shed#400) ------------
     def hold_sheds_list(self) -> None:
@@ -1562,6 +1698,10 @@ class MockShedServer:
                     self._send(200, state._activity_page(one("since"), one("shed"),
                                                          max(1, min(limit, 500))))
                     return
+                mn, ml = _NETWORK_RE.match(path), _NETWORK_LOG_RE.match(path)
+                if mn or ml:
+                    self._serve_network(unquote((mn or ml).group(1)), "status" if mn else "log")
+                    return
                 m = _SHED_DOC_RE.match(path)
                 if m:
                     doc = state.shed(unquote(m.group(1)))
@@ -1592,6 +1732,40 @@ class MockShedServer:
                     self._send(200, _IMAGES_FIXTURE)
                 else:
                     self._send(404, {"error": "not found"})
+
+            def _serve_network(self, name: str, route: str):
+                """A shed's network status or log (plan 043 B6); an older server (no
+                `network_rules`) has neither route."""
+                info, _ = state.snapshot()
+                if NETWORK_FEATURE not in (info.get("features") or []):
+                    self._plain_404()
+                    return
+                q = parse_qs(urlsplit(self.path).query)
+                with state._lock:
+                    state.network_reads.append({"route": route, "shed": name,
+                                                "query": {k: v[0] for k, v in q.items()}})
+                    busy = route == "log" and state.network_log_busy > 0
+                    if busy:
+                        state.network_log_busy -= 1
+                    left, delay = state.network_log_delay
+                    slow = route == "log" and left > 0
+                    if slow:
+                        state.network_log_delay = (left - 1, delay)
+                if slow:
+                    time.sleep(delay)
+                if busy:
+                    self._send_raw(429, _api_error(
+                        "NETWORK_LOG_BUSY",
+                        "too many reads of network logs at once; try again shortly"),
+                        {"Retry-After": "1"})
+                    return
+                shed, refusal = state._network_shed(name, q)
+                if refusal is not None:
+                    self._send(*refusal)
+                elif route == "status":
+                    self._send(200, state.network_status(shed))
+                else:
+                    self._send(200, state.network_log_answer(shed, q))
 
             # -- provisioning by delivery (plan 039 A6) ------------------
             def _delivery_machine(self) -> tuple[str, str] | None:
