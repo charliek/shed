@@ -57,7 +57,7 @@ func TestValidateNetwork(t *testing.T) {
 		{"client open", clientWith("open"), ""},
 		{"client default", clientWith(""), ""},
 		{"client none", clientWith("none"), ""},
-		{"client gated", clientWith("gated"), ""},
+		{"client gated with no rules anywhere", clientWith("gated"), "network.default_rules is empty"},
 		{"client unknown", clientWith("proxy-only"), "policy.network"},
 		{"none default", &ServerConfig{Network: &NetworkConfig{DefaultProfile: "none"}}, ""},
 		{"gated default parses", &ServerConfig{Network: &NetworkConfig{DefaultProfile: "gated"}}, ""},

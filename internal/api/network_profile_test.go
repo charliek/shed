@@ -289,10 +289,12 @@ func TestNetworkModesInfo(t *testing.T) {
 
 // The four modes at create: none reaches a Firecracker backend; gated is
 // refused everywhere in this build (422 naming mode and backend); none is
-// refused on VZ.
+// refused on VZ. The servers have default rule sets, so a gated create
+// gets past NETWORK_RULES_REQUIRED (a 400, which comes first) to the 422.
 func TestNetworkModesAtCreate(t *testing.T) {
 	be := newClientFakeBackend()
-	_, router := clientTestServer(t, be, defaultTestPolicy())
+	s, router := clientTestServer(t, be, defaultTestPolicy())
+	s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
 	if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"n1","network":"none"}`); r.code != http.StatusCreated {
 		t.Fatalf("none on firecracker = %d %s", r.code, r.body)
 	}
@@ -310,7 +312,8 @@ func TestNetworkModesAtCreate(t *testing.T) {
 	}
 
 	vz := newClientFakeBackend()
-	_, router = clientTestServer(t, vzClientFake{vz}, defaultTestPolicy())
+	s, router = clientTestServer(t, vzClientFake{vz}, defaultTestPolicy())
+	s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
 	for _, mode := range []string{"none", "gated"} {
 		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"v1","network":"`+mode+`"}`)
 		if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported ||

@@ -1860,3 +1860,61 @@ func (a *atomicCounter) get() int {
 	defer a.mu.Unlock()
 	return a.n
 }
+
+// A gated shed stores its rule-set names (sorted, each once) in its
+// metadata and reports them on its record; any other mode stores none.
+func TestNetworkRulesStored(t *testing.T) {
+	if got := storedNetworkRules(netpolicy.Gated, []string{"staging", "github", "staging"}); !slices.Equal(got, []string{"github", "staging"}) {
+		t.Errorf("gated: %v", got)
+	}
+	for _, p := range []netpolicy.Profile{netpolicy.Open, netpolicy.Isolated, netpolicy.None} {
+		if got := storedNetworkRules(p, []string{"github"}); got != nil {
+			t.Errorf("%s: %v", p, got)
+		}
+	}
+
+	dir := t.TempDir()
+	meta := &Metadata{Name: "g1", NetworkProfile: "gated", NetworkRules: []string{"github", "staging"}, NetworkRulesServer: []string{"staging"}}
+	if err := meta.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadMetadata(dir, "g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(loaded.NetworkRules, meta.NetworkRules) || !slices.Equal(loaded.NetworkRulesServer, meta.NetworkRulesServer) {
+		t.Errorf("metadata round trip: %v %v", loaded.NetworkRules, loaded.NetworkRulesServer)
+	}
+	sh := metadataToShed(loaded)
+	if sh.NetworkProfile != "gated" || !slices.Equal(sh.NetworkRules, meta.NetworkRules) || !slices.Equal(sh.NetworkRulesServer, meta.NetworkRulesServer) {
+		t.Errorf("record: %q %v %v", sh.NetworkProfile, sh.NetworkRules, sh.NetworkRulesServer)
+	}
+	// The origins are kept in the metadata, not put on the API record.
+	if b, _ := json.Marshal(sh); strings.Contains(string(b), "network_rules_server") {
+		t.Errorf("API record carries the origins: %s", b)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "g1", "metadata.json"))
+	var stored struct {
+		Server []string `json:"network_rules_server"`
+	}
+	if err != nil || json.Unmarshal(raw, &stored) != nil || !slices.Equal(stored.Server, []string{"staging"}) {
+		t.Errorf("metadata %s %v", raw, err)
+	}
+	// The record's list is its own copy.
+	sh.NetworkRules[0] = "changed"
+	if loaded.NetworkRules[0] != "github" {
+		t.Error("the record shares the metadata's list")
+	}
+
+	open := &Metadata{Name: "o1", NetworkProfile: "open"}
+	if err := open.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "o1", "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "network_rules") {
+		t.Errorf("an open shed's metadata names rules: %s", raw)
+	}
+}

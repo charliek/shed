@@ -392,7 +392,8 @@ func (c *ServerConfig) NetworkAllowCIDRs() []string {
 }
 
 // validateNetwork checks the network block and every service client's
-// policy.network: known mode names, and allow_cidrs as IPv4 CIDRs. Shared by
+// policy.network and policy.rules: known mode names, allow_cidrs as IPv4
+// CIDRs, and the rule sets and gate (validateNetworkRules). Shared by
 // Validate and ValidateNoHostCoupling; the backend check is separate
 // (validateNetworkBackend), after the backend is resolved.
 func (c *ServerConfig) validateNetwork() error {
@@ -414,7 +415,7 @@ func (c *ServerConfig) validateNetwork() error {
 			}
 		}
 	}
-	return nil
+	return c.validateNetworkRules()
 }
 
 // BackendNetworkModes are the network modes the resolved default_backend
@@ -2278,6 +2279,7 @@ func rejectRemovedKeys(data []byte) error {
 		rejectRemovedImageKeys, rejectRemovedAuthKeys, rejectRemovedNetworkKeys, rejectRemovedEgressKey, rejectRenamedKeys,
 		rejectMiscasedTopLevelKeys,
 		rejectRemovedRemoteKeys,
+		rejectMalformedRuleLists,
 		rejectUnknownClientKeys, rejectUnknownAuthKeys, rejectUnknownNetworkKeys, rejectUnknownRemoteKeys,
 	} {
 		if err := check(data); err != nil {

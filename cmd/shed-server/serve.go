@@ -214,6 +214,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 		log.Printf("HTTP listen: %s", cfg.HTTPListenAddr())
 	}
 	log.Printf("SSH listen: %s", cfg.SSHListenAddr())
+	for _, name := range cfg.ReplacedBuiltinRuleSets() {
+		log.Printf("Rule set %q: network.rule_sets.%s replaces the built-in set of that name", name, name)
+	}
 
 	// The one-time upgrade step for a user list: an unfinished step whose
 	// users changed stops the start here, before any backend, store or

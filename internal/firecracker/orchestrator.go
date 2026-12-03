@@ -345,6 +345,12 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		// Always explicit for a new shed; nil (a non-API caller) is "all".
 		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
 		NetworkProfile: string(net.profile),
+		// The names alone, for a gated shed only: its policy is resolved
+		// from the server's config when it starts.
+		NetworkRules: storedNetworkRules(net.profile, req.NetworkRules),
+		// Which of them are the server's own sets, so removing one never
+		// gives the shed a built-in set of the same name.
+		NetworkRulesServer: b.c.serverCfg.ServerRuleSetNames(storedNetworkRules(net.profile, req.NetworkRules)),
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
 	}

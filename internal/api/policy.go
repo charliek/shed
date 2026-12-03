@@ -68,6 +68,15 @@ func (s *Server) clientCreateRefusal(c Caller, req *config.CreateShedRequest) st
 	if req.Network != "" && req.Network != p.NetworkProfile() {
 		return fmt.Sprintf("network %q is not allowed (the client's sheds are %s)", req.Network, p.NetworkProfile())
 	}
+	// Rule sets a gated client names must be exactly the ones it is pinned
+	// to (in any order); networkRulesRequestOK already refused names that
+	// are not sets at all, or that come with another mode.
+	if len(req.NetworkRules) > 0 {
+		want := s.cfg.ClientNetworkRules(p)
+		if got := config.NormalizeRuleNames(req.NetworkRules); !slices.Equal(got, want) {
+			return fmt.Sprintf("network_rules %s are not allowed (the client's sheds get %s)", strings.Join(got, ", "), strings.Join(want, ", "))
+		}
+	}
 	return ""
 }
 
@@ -125,10 +134,9 @@ func requireAdmin(w http.ResponseWriter, r *http.Request, what string) bool {
 // request's (a known mode, else 400 INVALID_NETWORK_PROFILE), or the server's
 // network.default_profile when omitted. Service client: its pinned
 // policy.network (a different explicit value was already refused by
-// clientCreateRefusal). A mode the backend cannot enforce (anything but open
-// on VZ, gated everywhere for now) is 422 NETWORK_PROFILE_UNSUPPORTED, naming
-// the mode, the backend and the modes it does enforce. ok=false means a
-// refusal was written.
+// clientCreateRefusal). Whether the backend enforces the mode is checked
+// after the rule sets (networkModeSupported). ok=false means a refusal was
+// written.
 func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, req *config.CreateShedRequest) (string, bool) {
 	var profile string
 	switch {
@@ -139,31 +147,97 @@ func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, req *con
 	default:
 		profile = req.Network
 	}
-	if !s.networkModeOK(w, profile) {
+	if !s.networkModeValid(w, profile) {
 		return "", false
 	}
 	return profile, true
 }
 
-// networkModeOK writes the refusal of a network mode this server cannot give
-// and returns false: one that is not a mode at all (400
-// INVALID_NETWORK_PROFILE), or one the backend does not enforce (422
-// NETWORK_PROFILE_UNSUPPORTED, naming the mode, the backend and the modes it
-// does enforce). A service client's explicit mode is checked with it before
-// its policy is (so an unknown or unsupported mode is never a 403), and every
-// resolved mode again in resolveNetworkProfile.
-func (s *Server) networkModeOK(w http.ResponseWriter, mode string) bool {
+// networkModeValid writes the refusal of a name that is not a network mode
+// (400 INVALID_NETWORK_PROFILE) and returns false.
+func (s *Server) networkModeValid(w http.ResponseWriter, mode string) bool {
 	if !config.ValidNetworkProfile(mode) {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkProfile,
 			fmt.Sprintf("network: %q is not a network mode (use %s)", mode, config.NetworkProfileChoices()))
 		return false
 	}
+	return true
+}
+
+// networkModeSupported writes the refusal of a mode the backend does not
+// enforce (422 NETWORK_PROFILE_UNSUPPORTED, naming the mode, the backend and
+// the modes it does enforce) and returns false. mode must be a mode
+// (networkModeValid). The create order is: the mode's name (400), the rule
+// sets (400, NETWORK_RULES_REQUIRED included), this (422), then a service
+// client's policy (403).
+func (s *Server) networkModeSupported(w http.ResponseWriter, mode string) bool {
 	if mode != config.NetworkProfileOpen && !backend.SupportsNetworkProfile(s.backend, mode) {
 		writeError(w, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported,
 			fmt.Sprintf("network mode %s is not supported by the %s backend (it enforces %s)", mode, s.backend.Type(), config.JoinChoices(backend.NetworkModes(s.backend))))
 		return false
 	}
 	return true
+}
+
+// networkRulesRequestOK writes the refusal of the rule-set names a create
+// asks for, given the mode it will get, and returns false (400
+// INVALID_NETWORK_RULES): names with a mode other than gated, or a name that
+// is malformed or not a set this server has, or sets that together are too
+// large. No names is always fine here (resolveNetworkRules decides whether a
+// gated shed needs some).
+func (s *Server) networkRulesRequestOK(w http.ResponseWriter, mode string, names []string) bool {
+	if len(names) == 0 {
+		return true
+	}
+	if mode != config.NetworkProfileGated {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkRules,
+			fmt.Sprintf("network_rules: allowed only with network %s (this shed's network is %s)", config.NetworkProfileGated, mode))
+		return false
+	}
+	if err := s.cfg.CheckNetworkRules(names); err != nil {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkRules, "network_rules: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// resolveNetworkRules returns the rule-set names a create stores, for the
+// mode resolveNetworkProfile gave it, once networkRulesRequestOK has passed
+// the names asked for: none unless gated; for gated the request's names,
+// else a service client's policy.rules (or the server's
+// network.default_rules for a client with none), else the server's
+// network.default_rules. A gated create left with no names is 400
+// NETWORK_RULES_REQUIRED (plan 043 R8). The names are sorted, each once.
+// ok=false means a refusal was written.
+func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, req *config.CreateShedRequest, mode string) ([]string, bool) {
+	if mode != config.NetworkProfileGated {
+		return nil, true
+	}
+	var names []string
+	switch {
+	case len(req.NetworkRules) > 0:
+		names = config.NormalizeRuleNames(req.NetworkRules)
+	case c.IsClient():
+		names = s.cfg.ClientNetworkRules(c.Client.Policy)
+	default:
+		names = s.cfg.NetworkDefaultRules()
+	}
+	if len(names) == 0 {
+		writeError(w, http.StatusBadRequest, config.ErrNetworkRulesRequired,
+			fmt.Sprintf("network %s needs rule sets: name them (this server offers %s), or set network.default_rules", config.NetworkProfileGated, config.JoinChoices(ruleSetNames(s.cfg))))
+		return nil, false
+	}
+	return names, true
+}
+
+// ruleSetNames are the names of the rule sets the server offers.
+func ruleSetNames(cfg *config.ServerConfig) []string {
+	sets := cfg.NetworkRuleSets()
+	out := make([]string, 0, len(sets))
+	for _, rs := range sets {
+		out = append(out, rs.Name)
+	}
+	return out
 }
 
 // resolveMountSelection turns a create request's mounts field into the

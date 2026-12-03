@@ -133,6 +133,16 @@ func (c *Client) resolveNetworkProfile(requested string) (netpolicy.Profile, err
 	return p, nil
 }
 
+// storedNetworkRules are the rule-set names a shed created with profile
+// stores: the request's (the API resolved them), sorted and each once, for a
+// gated shed; none for any other mode.
+func storedNetworkRules(profile netpolicy.Profile, names []string) []string {
+	if string(profile) != config.NetworkProfileGated {
+		return nil
+	}
+	return config.NormalizeRuleNames(names)
+}
+
 // networkPolicyShed is a shed's entry for the rule set (9P ports are added
 // as its servers open; a rebuild takes them from the registered servers).
 func networkPolicyShed(meta *Metadata, profile netpolicy.Profile) netpolicy.Shed {

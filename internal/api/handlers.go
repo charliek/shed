@@ -147,6 +147,9 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidShedName, "invalid request body: "+err.Error())
 		return
 	}
+	if s.createRequestHook != nil {
+		s.createRequestHook(&req)
+	}
 	// A service client's api audit line names the shed it asked to create.
 	setAuditShed(r.Context(), req.Name)
 
@@ -213,10 +216,22 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	// the server's filesystem), and before the SSE branch, so a refusal is
 	// always a plain 403.
 	if caller.IsClient() {
-		// A mode it names explicitly must be one this server can give
-		// before it is compared with the client's pinned mode: an unknown
-		// mode is a 400 and an unsupported one a 422, never a 403.
-		if req.Network != "" && !s.networkModeOK(w, req.Network) {
+		// What it names explicitly is checked before it is compared with
+		// the client's policy, so it is never a 403 when it is wrong in
+		// itself. In order: a mode that is not a mode (400), rule sets that
+		// are not sets or come with another mode (400), a mode the backend
+		// cannot enforce (422).
+		if req.Network != "" && !s.networkModeValid(w, req.Network) {
+			return
+		}
+		mode := req.Network
+		if mode == "" {
+			mode = caller.Client.Policy.NetworkProfile()
+		}
+		if !s.networkRulesRequestOK(w, mode, req.NetworkRules) {
+			return
+		}
+		if req.Network != "" && !s.networkModeSupported(w, req.Network) {
 			return
 		}
 		if rule := s.clientCreateRefusal(caller, &req); rule != "" {
@@ -313,7 +328,20 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The order of plan 043 §3.1, as for a client: the mode's name (400),
+	// the rule sets asked for (400), a gated shed left with none (400), then
+	// whether the backend enforces the mode (422). The rule sets a gated
+	// shed gets are resolved and written back like the mode (none for any
+	// other mode).
+	if !s.networkRulesRequestOK(w, network, req.NetworkRules) {
+		return
+	}
+	rules, ok := s.resolveNetworkRules(w, caller, &req, network)
+	if !ok || !s.networkModeSupported(w, network) {
+		return
+	}
 	req.Network = network
+	req.NetworkRules = rules
 
 	if caller.IsClient() {
 		release, rule, err := s.reserveClientCreate(r.Context(), caller, req.Name)

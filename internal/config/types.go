@@ -318,6 +318,18 @@ type Shed struct {
 	// "gated" or "none"), fixed at create. A shed created before network profiles existed
 	// reports "open".
 	NetworkProfile string `json:"network_profile,omitempty" yaml:"network_profile,omitempty"`
+	// NetworkRules are the rule-set names a gated shed was created with,
+	// fixed at create (sorted, each once). The shed stores names, never the
+	// rules: its policy is resolved from the server's config when it starts.
+	// Empty for every other mode.
+	NetworkRules []string `json:"network_rules,omitempty" yaml:"network_rules,omitempty"`
+	// NetworkRulesServer are the names among NetworkRules that were the
+	// server's own sets (network.rule_sets), not built-in ones, when the
+	// shed was created. Such a name resolves only to the server's own set:
+	// if that set is removed, the name gives nothing, never the built-in of
+	// the same name (ResolveShedNetworkPolicy). Kept by the backend in the
+	// shed's metadata (network_rules_server); not on the API record.
+	NetworkRulesServer []string `json:"-" yaml:"-"`
 	// Isolation is the isolation in force for the shed: "none", "firewall"
 	// (a restricted mode, held by the server host's own firewall) or
 	// "topology" (the isolated profile, held by the network's topology). It
@@ -1388,6 +1400,13 @@ type CreateShedRequest struct {
 	// explicit value from the API.
 	Network string `json:"network,omitempty"`
 
+	// NetworkRules are the rule-set names a gated shed gets. The API server
+	// resolves them (the request's, a service client's policy.rules, or the
+	// server's network.default_rules) and writes the effective list back
+	// here, sorted and each once; empty for every mode but gated. Not yet
+	// read from the wire.
+	NetworkRules []string `json:"-"`
+
 	// Owner and ResolvedMounts are set by the API server after
 	// authorization (json:"-": no caller can set them on the wire). Owner is
 	// the service client creating the shed ("" for an admin);
@@ -1654,6 +1673,13 @@ const (
 	// ErrNetworkEnforcementUnavailable (503) means the server could not
 	// install the firewall rules a non-open profile needs.
 	ErrNetworkEnforcementUnavailable = "NETWORK_ENFORCEMENT_UNAVAILABLE"
+	// ErrInvalidNetworkRules (400) means a create request's network_rules
+	// name a rule set the server does not have, a malformed name, too many
+	// rules, or come with a mode other than gated.
+	ErrInvalidNetworkRules = "INVALID_NETWORK_RULES"
+	// ErrNetworkRulesRequired (400) means a gated create named no rule set
+	// on a server with no network.default_rules.
+	ErrNetworkRulesRequired = "NETWORK_RULES_REQUIRED"
 
 	ErrSnapshotNotFound        = "SNAPSHOT_NOT_FOUND"
 	ErrSnapshotAlreadyExists   = "SNAPSHOT_ALREADY_EXISTS"
@@ -1972,6 +1998,10 @@ type ServiceClientPolicy struct {
 	// "isolated", "gated" or "none", as the backend enforces; default
 	// isolated). A create that names another mode is refused.
 	Network string `yaml:"network,omitempty"`
+	// Rules are the rule sets every gated shed of this client gets (default:
+	// the server's network.default_rules). Allowed only with network: gated.
+	// A create that names other sets is refused.
+	Rules []string `yaml:"rules,omitempty"`
 }
 
 // NetworkProfile is the client's pinned network profile: policy.network, or
@@ -1994,6 +2024,14 @@ type NetworkConfig struct {
 	// fall in the blocked ranges (a LAN registry, say). They apply to
 	// forwarded traffic only, never to the host itself.
 	AllowCIDRs []string `yaml:"allow_cidrs,omitempty"`
+	// DefaultRules are the rule sets a gated shed gets when its create
+	// names none (built-in or under rule_sets).
+	DefaultRules []string `yaml:"default_rules,omitempty"`
+	// RuleSets are the server's own rule sets, by name. One with a built-in
+	// set's name replaces that set whole.
+	RuleSets map[string]RuleSetConfig `yaml:"rule_sets,omitempty"`
+	// Gate configures the gate that carries a gated shed's traffic.
+	Gate *GateConfig `yaml:"gate,omitempty"`
 }
 
 // ServiceClientCaps are optional per-shed resource caps (0 = no cap).

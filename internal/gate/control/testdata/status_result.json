@@ -1,0 +1,1 @@
+{"id":4,"result":{"generation":7,"sheds":{"172.30.0.12":{"identity":{"name":"bravo","created_at":"2026-12-03T11:04:05.123456789Z"},"state":"refused","reason":"no policy","audit":false,"connections":0},"172.30.0.5":{"identity":{"name":"alpha","created_at":"2026-12-03T10:04:05.123456789Z","id":"shed_01"},"state":"loaded","audit":false,"connections":3}}}}

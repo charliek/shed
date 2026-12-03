@@ -1,0 +1,1 @@
+{"id":2,"result":{"generation":7,"sheds":{"172.30.0.12":{"state":"refused","reason":"policy: unknown member \"credentials\""},"172.30.0.5":{"state":"loaded"}},"closed":2}}

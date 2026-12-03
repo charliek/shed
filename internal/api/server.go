@@ -58,6 +58,10 @@ type Server struct {
 	// activityScan is how many lines one page of GET /api/activity looks
 	// at (0: activityBudget's). A test seam.
 	activityScan int
+	// createRequestHook, when set (by tests only), sees a create request
+	// just after it is decoded: the seam through which tests set
+	// network_rules, which is not read from the wire yet.
+	createRequestHook func(*config.CreateShedRequest)
 	// connects holds each person's Connect into a service client's shed
 	// from just before its guarded dial until its connect line is written
 	// (or it failed): DrainEntries waits for them (connect.go).

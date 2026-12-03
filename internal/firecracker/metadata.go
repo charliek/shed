@@ -149,6 +149,15 @@ type Metadata struct {
 	// shed) means open.
 	NetworkProfile string `json:"network_profile,omitempty"`
 
+	// NetworkRules are the rule-set names a gated shed was created with,
+	// fixed at create (sorted, each once); absent for every other mode.
+	NetworkRules []string `json:"network_rules,omitempty"`
+	// NetworkRulesServer are the names among NetworkRules that were the
+	// server's own sets (network.rule_sets), not built-in ones, at create
+	// (sorted, each once; absent when none). Such a name never resolves to
+	// a built-in set later (config.Shed.NetworkRulesServer).
+	NetworkRulesServer []string `json:"network_rules_server,omitempty"`
+
 	// Delivery is the shed's delivery record (the provision contract's
 	// record shape), saved after each step of a create or a provision. Nil
 	// for a shed created before delivery: it reports {"state": "none"}.
