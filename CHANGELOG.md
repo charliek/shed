@@ -19,6 +19,36 @@ All notable changes to this project will be documented in this file.
   archived charliek/shed-desktop repo.
 -->
 
+## v0.13.0 — 2026-12-02
+
+**Ships:** server, desktop
+
+A person of the account service may choose one of their own machines as their credential source on a Firecracker or VZ server, and the desktop app gains credential plugins.
+
+**Upgrade note.** The first start on v0.13 rewrites `source-bindings.json` as **file version 2**, and a shed-server older than v0.13 refuses that file and will not start. **Keep a copy of `source-bindings.json` before upgrading** if a rollback might be needed: restoring it lets the older server start, and loses every binding change made since. Upgrade the server and the desktop app together: **Answer from here** needs both. See the [v0.12 → v0.13 upgrade guide](docs/upgrades/v0.12-to-v0.13.md).
+
+### A person's own machine as their source (plan 042, part A)
+
+- **The rule.** On a server with `auth.directory` whose backend is Firecracker or VZ, the account service answers a person (a user from its list) until they bind a machine with `shed source use` or the desktop app's **Answer from here**. A bound machine replaces the service: no merging and no fallback, so a bound machine that is offline is `source_offline` and the service is not asked. `shed source unbind` (or **Stop answering from here**) returns them to the service and keeps their machines listed. On a remote-backend server nothing changes: the service answers and nothing else can. Local users keep their pinned machine as before.
+- **Connecting never binds a person.** Their machine that opens the delivery stream is remembered and refused `409 SOURCE_IS_SERVICE` until they choose it. An admin may bind, move and clear a person's pin, but only among machines that presented that person's own credentials certificate.
+- **Bindings file version 2** records each user's origin (`local` or `directory`) and the account service its people belong to (`directory_issuer`); a user may have remembered machines with no binding. At every start a person's entry is kept only while the name is still theirs, the account service is the same and the backend is not remote; each removal is logged.
+- **API and CLI.** `GET /api/sources` (and a person's `POST /api/sources/use` answer) gains two optional members, `machine_source` (`allowed` or `refused`) and, with a machine bound, `fallback`; older clients ignore them. `shed source status`, `ls`, `use` and `unbind` and their `--json` output say which source answers and how to choose a machine.
+- **Desktop.** The account service's row offers **Answer from here** where the server allows a machine; a bound person's row offers **Stop answering from here**, one compare-and-clear unbind with no pause. The stream re-checks every 30 s where machines are allowed (300 s where refused), so a bind made from the CLI connects within about 30 s.
+- The provision contract stays at version 2; section 3a and its refusal table now describe the server's rule (text only, no fixture changed).
+
+### Credential plugins (plan 042, part B)
+
+- **Plugins.** A small program in any language, registered by hand under `[plugins.<name>]` in `~/.config/shed/delivery.toml`, delivers credentials into a shed at each create and each `shed provision`, as files in the home or project directory or as environment variables, named `<plugin>.<name>` and held to every rule of the provision contract. The Credentials view sets one up from a form the plugin describes, and enables, disables, scopes and configures it; the app never registers a plugin or changes its command.
+- **Protocol version 1** ([reference](docs/reference/credential-plugins.md)): `describe` and `provide`, one JSON document on stdin and one on stdout, strict and versioned by negotiation, with a closed list of refusal classes. A plugin's problems are codes; the words anyone sees are the app's. Its stderr and a problem's `detail` go only to `<state>/delivery/plugins/<name>.log` (0600 in 0700) and never cross IPC or reach a server.
+- **Limits.** Four plugin processes at once; `describe` has 5 s and never runs on the delivery path; a Check's plugins share 60 s; one deadline bounds every pipe and the program's start; 6 MiB of stdout, 1 MiB per file.
+- **Safety.** No plugin is described or run while `delivery.toml` or its directory is writable by group or others or not owned by the user; every write is then refused until it is repaired, and the built-in providers keep working. The program is checked before each run (a regular file owned by the user or root, not group or other writable). Every revision the view shows is keyed with the machine's fingerprint key, and a save or a Check refuses a command edited by hand behind the form.
+- **Check** names each plugin it would run (`the plugin hello`) and lists the items without values. New IPC ops: `delivery.plugin_reload` and `delivery.check_plan`.
+- **Examples and guide.** `examples/credential-plugins/hello` (a walkthrough in the [guide](docs/desktop/credential-plugins.md)) and `examples/credential-plugins/onepassword`, which delivers a vault's tagged items through the `op` CLI.
+
+### Docs
+
+- New: the [v0.12 → v0.13 upgrade guide](docs/upgrades/v0.12-to-v0.13.md), the credential plugins [reference](docs/reference/credential-plugins.md) and [guide](docs/desktop/credential-plugins.md), and two discovery pages on egress control and credentials at the gate (`docs/discovery/`). Every page that stated v0.12's rule for people is rewritten.
+
 ## v0.12.0 — 2026-11-27
 
 **Ships:** server, desktop
