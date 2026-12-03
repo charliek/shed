@@ -518,11 +518,11 @@ func NormalizeRuleNames(names []string) []string {
 	return slices.Compact(out)
 }
 
-// CheckNetworkRules checks rule-set names a create or the config asks for:
-// at most MaxRuleSets names, each well formed and a set this server has, and
-// together at most MaxResolvedRuleEntries entries. The error names the
-// first that is not.
-func (c *ServerConfig) CheckNetworkRules(names []string) error {
+// CheckRuleNameSyntax checks rule-set names without the server's sets: at
+// most MaxRuleSets names, each well formed. It reveals nothing of which
+// sets the server has (a service client, which may not read the catalog,
+// is answered from it alone).
+func CheckRuleNameSyntax(names []string) error {
 	names = NormalizeRuleNames(names)
 	if len(names) > MaxRuleSets {
 		return fmt.Errorf("%d rule sets, more than %d", len(names), MaxRuleSets)
@@ -531,6 +531,20 @@ func (c *ServerConfig) CheckNetworkRules(names []string) error {
 		if err := policy.ValidateSetName(n); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// CheckNetworkRules checks rule-set names a create or the config asks for:
+// at most MaxRuleSets names, each well formed and a set this server has, and
+// together at most MaxResolvedRuleEntries entries. The error names the
+// first that is not.
+func (c *ServerConfig) CheckNetworkRules(names []string) error {
+	if err := CheckRuleNameSyntax(names); err != nil {
+		return err
+	}
+	names = NormalizeRuleNames(names)
+	for _, n := range names {
 		if _, ok := c.NetworkRuleSet(n); !ok {
 			return fmt.Errorf("rule set %q is not one this server has (it has %s)", n, JoinChoices(ruleSetNames(c.NetworkRuleSets())))
 		}
@@ -569,16 +583,7 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 	pol = policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: c.GateAudit(), Allow: []policy.Entry{}}
 	seen := map[string]bool{}
 	for _, n := range NormalizeRuleNames(names) {
-		set, ok := RuleSet{}, policy.ValidateSetName(n) == nil
-		if ok {
-			set, ok = c.NetworkRuleSet(n)
-		}
-		if ok && set.BuiltIn && slices.Contains(serverOnly, n) {
-			// The server's own set of this name was removed since the shed
-			// was created: the built-in of the same name is not what the
-			// shed was given, so it gets nothing from the name (R7).
-			ok = false
-		}
+		set, ok := c.shedRuleSet(n, serverOnly)
 		if !ok {
 			missing = append(missing, n)
 			continue
@@ -607,6 +612,50 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		return policy.Policy{}, missing, err
 	}
 	return pol, missing, nil
+}
+
+// shedRuleSet is the set a shed's rule-set name n gives it: the effective
+// set of that name, unless n is malformed, or the shed recorded it as the
+// server's own set (serverOnly) and the server now has only a built-in of
+// that name. ok is false when the name gives nothing (plan 043 R7).
+func (c *ServerConfig) shedRuleSet(n string, serverOnly []string) (RuleSet, bool) {
+	if policy.ValidateSetName(n) != nil {
+		return RuleSet{}, false
+	}
+	set, ok := c.NetworkRuleSet(n)
+	if ok && set.BuiltIn && slices.Contains(serverOnly, n) {
+		// The server's own set of this name was removed since the shed was
+		// created: the built-in of the same name is not what the shed was
+		// given, so it gets nothing from the name (R7).
+		return RuleSet{}, false
+	}
+	return set, ok
+}
+
+// ShedNetworkRuleSets are a gated shed's rule sets as the current config
+// gives them: each of its names the server has, in name order, with its
+// entries, and the names that give it nothing (missing; R7), sorted. A shed
+// that is not gated has neither.
+func (c *ServerConfig) ShedNetworkRuleSets(sh *Shed) (sets []RuleSet, missing []string) {
+	if sh == nil || EffectiveNetworkProfile(sh.NetworkProfile) != NetworkProfileGated {
+		return nil, nil
+	}
+	for _, n := range NormalizeRuleNames(sh.NetworkRules) {
+		set, ok := c.shedRuleSet(n, sh.NetworkRulesServer)
+		if !ok {
+			missing = append(missing, n)
+			continue
+		}
+		sets = append(sets, set)
+	}
+	return sets, missing
+}
+
+// MissingShedNetworkRules are ShedNetworkRuleSets' missing names alone: a
+// shed record's network_rules_missing.
+func (c *ServerConfig) MissingShedNetworkRules(sh *Shed) []string {
+	_, missing := c.ShedNetworkRuleSets(sh)
+	return missing
 }
 
 func normalizePorts(ports []int) []int {

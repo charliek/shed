@@ -529,10 +529,22 @@ func TestShedNetworkRulesRoundTrip(t *testing.T) {
 	if strings.Contains(string(data), "network_rules") {
 		t.Errorf("open record %s", data)
 	}
-	// Not read from a create request's wire form yet.
+	// A create request carries them on the wire, and omits them when none.
 	var req CreateShedRequest
-	if err := json.Unmarshal([]byte(`{"name":"a","network":"gated","network_rules":["github"]}`), &req); err != nil || req.NetworkRules != nil {
+	if err := json.Unmarshal([]byte(`{"name":"a","network":"gated","network_rules":["github"]}`), &req); err != nil || !slices.Equal(req.NetworkRules, []string{"github"}) {
 		t.Errorf("create request %v %v", req.NetworkRules, err)
+	}
+	if data, _ := json.Marshal(CreateShedRequest{Name: "b"}); strings.Contains(string(data), "network_rules") {
+		t.Errorf("create request %s", data)
+	}
+	// network_rules_missing is computed when a record is reported, and
+	// never stored.
+	data, _ = json.Marshal(Shed{Name: "c", NetworkRulesMissing: []string{"old"}})
+	if !strings.Contains(string(data), `"network_rules_missing":["old"]`) {
+		t.Errorf("record %s", data)
+	}
+	if y, _ := yaml.Marshal(Shed{Name: "c", NetworkRulesMissing: []string{"old"}}); strings.Contains(string(y), "missing") {
+		t.Errorf("stored %s", y)
 	}
 }
 
@@ -623,5 +635,35 @@ func TestGatePortsOnlyWhereAGateRuns(t *testing.T) {
 				t.Error("a root gate user accepted")
 			}
 		})
+	}
+}
+
+// A gated shed's sets as the current config gives them: present ones in
+// name order with their entries, and the names that give it nothing.
+func TestShedNetworkRuleSets(t *testing.T) {
+	c := &ServerConfig{Network: &NetworkConfig{RuleSets: map[string]RuleSetConfig{
+		"staging": {Allow: []RuleEntryConfig{{Host: "api.staging.example.test"}}},
+	}}}
+	sh := &Shed{Name: "g", NetworkProfile: NetworkProfileGated, NetworkRules: []string{"staging", "old", "models", "github"}, NetworkRulesServer: []string{"github", "staging"}}
+	sets, missing := c.ShedNetworkRuleSets(sh)
+	var names []string
+	for _, s := range sets {
+		names = append(names, s.Name)
+	}
+	// github was the server's own set: only a built-in of the name is left,
+	// so it gives nothing (R7).
+	if !slices.Equal(names, []string{"models", "staging"}) || !slices.Equal(missing, []string{"github", "old"}) {
+		t.Errorf("sets %v missing %v", names, missing)
+	}
+	if !sets[0].BuiltIn || sets[1].BuiltIn || len(sets[1].Allow) != 1 {
+		t.Errorf("%+v", sets)
+	}
+	if got := c.MissingShedNetworkRules(sh); !slices.Equal(got, []string{"github", "old"}) {
+		t.Errorf("missing %v", got)
+	}
+	for _, other := range []*Shed{nil, {Name: "o", NetworkProfile: NetworkProfileOpen, NetworkRules: []string{"old"}}} {
+		if sets, missing := c.ShedNetworkRuleSets(other); sets != nil || missing != nil {
+			t.Errorf("%+v: %v %v", other, sets, missing)
+		}
 	}
 }

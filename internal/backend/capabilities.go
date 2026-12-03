@@ -72,6 +72,53 @@ func SupportsNetworkProfile(b Backend, profile string) bool {
 	return profile == config.NetworkProfileOpen
 }
 
+// GateReporter is implemented by a backend that runs a gate for its gated
+// sheds (Firecracker): the network routes read the gate's state for a shed
+// and its audit log through it.
+type GateReporter interface {
+	// GateShedState is the gate's state for the shed sh, as loaded (one of
+	// config.GateStateLoaded, GateStateRefused or GateStateDown, with a
+	// reason for the last two). ok is false for a shed the gate does not
+	// carry: one that is not gated, or not running.
+	GateShedState(sh *config.Shed) (state, reason string, ok bool)
+	// GateAuditPath is the gate's audit log ("" when it has none).
+	GateAuditPath() string
+}
+
+// NetworkPrechecker is implemented by a backend that can tell, before a
+// create starts, that the network mode it asks for cannot be enforced now
+// (Firecracker: its network rules held, or a gated shed on a server whose
+// gate does not start). The create route asks it before it commits a
+// streamed answer, so such a create is a plain 503
+// NETWORK_ENFORCEMENT_UNAVAILABLE, never a 200 that ends in an error event.
+// A create that passes can still fail later, as before.
+type NetworkPrechecker interface {
+	// PrecheckNetwork returns an error wrapping
+	// config.ErrNetworkEnforcementUnavailableSentinel when mode cannot be
+	// enforced now. Otherwise what it readied for the create (a gate it
+	// started) is held until release, which the caller calls once the
+	// create has finished, however it ended.
+	PrecheckNetwork(ctx context.Context, mode string) (release func(), err error)
+}
+
+// NetworkPrecheckerOf returns b's NetworkPrechecker, seeing through a Guard.
+func NetworkPrecheckerOf(b Backend) (NetworkPrechecker, bool) {
+	if b == nil {
+		return nil, false
+	}
+	p, ok := unwrap(b).(NetworkPrechecker)
+	return p, ok
+}
+
+// GateReporterOf returns b's GateReporter, seeing through a Guard.
+func GateReporterOf(b Backend) (GateReporter, bool) {
+	if b == nil {
+		return nil, false
+	}
+	r, ok := unwrap(b).(GateReporter)
+	return r, ok
+}
+
 // NetworkModes are the network modes b enforces, in the order of
 // config.NetworkProfiles (/api/info's network_modes).
 func NetworkModes(b Backend) []string {

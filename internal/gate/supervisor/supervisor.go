@@ -184,6 +184,10 @@ type Supervisor struct {
 	// any shed's policy (see the package comment).
 	unresolved []pinnedGate
 	unverified string
+	// pending counts the creates holding the gate (Hold) before their
+	// gated shed is added: while any does, the gate is kept running with
+	// the state it has, empty included.
+	pending int
 	// Restart bookkeeping.
 	attempts int
 	upSince  time.Time
@@ -314,13 +318,17 @@ func unavailableErr(err error) error {
 // state was acknowledged and the gate still runs). It takes no lock.
 func (s *Supervisor) Open() bool { return s.open.Load() }
 
-// ShedState is the gate's state for the shed at addr: StateLoaded or
+// ShedState is the gate's state for sh, the shed at addr: StateLoaded or
 // StateRefused with the reason, StateDown when the gate does not hold the
-// server's state, or "" when the shed is not one the supervisor runs.
-func (s *Supervisor) ShedState(addr netip.Addr) (state, reason string) {
+// server's state, or "" when the shed at addr is not one the supervisor
+// runs or is not sh's incarnation (its name and created_at). The caller
+// loaded sh as one its caller may see; an address is reused once a shed
+// stops, so another shed's state and reason are never answered for it.
+func (s *Supervisor) ShedState(addr netip.Addr, sh *config.Shed) (state, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.desired[addr]; !ok {
+	cur, ok := s.desired[addr]
+	if !ok || cur == nil || sh == nil || cur.Name != sh.Name || !cur.CreatedAt.Equal(sh.CreatedAt) {
 		return "", ""
 	}
 	if s.unresolvedLocked() {
@@ -334,6 +342,51 @@ func (s *Supervisor) ShedState(addr netip.Addr) (state, reason string) {
 		return StateDown, "the gate has no state for this shed"
 	}
 	return r.State, r.Reason
+}
+
+// Hold is a gated shed's create asking, before it starts, that the gate
+// run and hold the server's state: it starts the gate if none runs (as Add
+// would), and returns once the gate has acknowledged the state, empty
+// included. It fails (wrapping config.ErrNetworkEnforcementUnavailableSentinel)
+// where Add would: the server is stopping, an earlier gate may still run, or
+// the gate cannot start or does not acknowledge (handled as Add handles it).
+//
+// While a create holds the gate it is not stopped for having no gated shed.
+// release ends the hold (once; later calls do nothing): with no other hold
+// and no gated shed added, the gate is stopped again, so a create that
+// failed before its shed was added leaves no gate running.
+func (s *Supervisor) Hold(ctx context.Context) (release func(), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, unavailable("the server is stopping")
+	}
+	s.pending++
+	healthy := s.g != nil && !s.g.failed && s.g.conn != nil && s.g.conn.Err() == nil
+	if !healthy || s.dirty || !s.open.Load() {
+		if err := s.syncLocked(ctx); err != nil {
+			s.pending--
+			s.failLocked(err.Error())
+			return nil, unavailableErr(err)
+		}
+	}
+	var once sync.Once
+	return func() { once.Do(s.releaseHold) }, nil
+}
+
+// releaseHold ends one Hold.
+func (s *Supervisor) releaseHold() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending--
+	if s.pending > 0 || len(s.desired) > 0 || s.closed || s.g == nil {
+		return
+	}
+	if err := s.stopLocked("no gated shed is running"); err != nil {
+		s.logf("ERROR: gate: %v", err)
+		s.attempts++
+		s.kick()
+	}
 }
 
 // Running reports whether a gate of this server may be running.
@@ -817,7 +870,7 @@ func (s *Supervisor) syncLocked(ctx context.Context) error {
 	if err := s.resolveLocked(); err != nil {
 		return err
 	}
-	if len(s.desired) == 0 {
+	if len(s.desired) == 0 && s.pending == 0 {
 		s.dirty = false
 		if s.g == nil {
 			return nil
@@ -1059,7 +1112,7 @@ func (s *Supervisor) restarter() {
 		}
 		healthy := s.g != nil && !s.g.failed && s.g.conn != nil && s.g.conn.Err() == nil
 		switch {
-		case len(s.desired) == 0:
+		case len(s.desired) == 0 && s.pending == 0:
 			var err error
 			if s.g != nil {
 				err = s.stopLocked("no gated shed is running")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/audit"
+	"github.com/charliek/shed/internal/gate/gatelog"
 )
 
 // Audit verdicts.
@@ -175,7 +176,7 @@ type AuditSink interface {
 // files.
 const (
 	DefaultAuditMaxBytes int64 = 10 << 20
-	DefaultAuditKeep           = 3
+	DefaultAuditKeep           = gatelog.Keep
 )
 
 // OpenAuditLog opens (or appends to) the gate's size-rotated audit file.

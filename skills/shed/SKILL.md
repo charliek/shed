@@ -48,7 +48,7 @@ Other ways to create: `--local-dir ~/path` mounts a host directory as the worksp
 
 | Task | Command |
 |------|---------|
-| Create a shed | `shed create <name> [--repo owner/repo \| --local-dir PATH] [--mounts none\|a,b] [--network open\|isolated\|none]` |
+| Create a shed | `shed create <name> [--repo owner/repo \| --local-dir PATH] [--mounts none\|a,b] [--network open\|isolated\|gated\|none] [--rules a,b]` |
 | List / inspect | `shed list [--all] [-v]` |
 | Start / stop / delete | `shed start <name>` · `shed stop <name>` · `shed delete <name> [--force]` |
 | Reset the writable layer | `shed reset <name>` (discard in-VM changes, keep the workspace; shed must be stopped) |
@@ -61,6 +61,7 @@ Other ways to create: `--local-dir ~/path` mounts a host directory as the worksp
 | IDE (Cursor/VS Code) | `shed ssh-config --all --install` |
 | Disk usage / cleanup | `shed system df` · `shed system prune` |
 | Snapshots | `shed snapshot create <shed> <snap>` · `shed create <new> --from-snapshot <snap>` |
+| A shed's network and what its gate refused | `shed network show <name>` · `shed network log <name> --denied` · `shed network rules` |
 | Which machine is asked for your credentials (the pin) | `shed source status` · `shed source ls` · `shed source use <machine>` |
 
 Usage notes that matter:

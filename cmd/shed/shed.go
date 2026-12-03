@@ -84,6 +84,7 @@ var (
 	createUpperSize    string
 	createMounts       string
 	createNetwork      string
+	createRules        string
 	startTimeout       time.Duration
 	listAll            bool
 	deleteForce        bool
@@ -103,7 +104,8 @@ func init() {
 	createCmd.Flags().StringArrayVar(&createAddDirs, "add-dir", nil, "Mount an additional host directory under the home directory (repeatable; requires --local-dir)")
 	createCmd.Flags().StringVar(&createFromSnapshot, "from-snapshot", "", "Spawn from a snapshot's rootfs (mutually exclusive with --image and --repo)")
 	createCmd.Flags().StringVar(&createUpperSize, "upper-size", "", "Logical size of the per-shed writable upper layer (e.g. 5G, 20G; default: server config)")
-	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network mode: open (today's network), isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers), none (no network at all; Firecracker) or gated (only the hosts in its rule sets, through the gate; Firecracker). Default: the server's network.default_profile")
+	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network mode: open (no restrictions), isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker and remote servers), gated (only the hosts in its rule sets, through the gate; Firecracker) or none (no outbound network; Firecracker). Default: the server's network.default_profile")
+	createCmd.Flags().StringVar(&createRules, "rules", "", "Rule sets a gated shed gets, comma-separated (see shed network rules). Default: the server's network.default_rules")
 	createCmd.Flags().StringVar(&createMounts, "mounts", "", "Server mounts the shed gets: all (the default), none, or a comma-separated list of mount names (needs a server that supports mount selection)")
 
 	startCmd.Flags().DurationVar(&startTimeout, "timeout", 0, "Timeout for start operation (default: from config or 10m)")
@@ -205,6 +207,10 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	rules, err := parseRulesFlag(createRules, cmd.Flags().Changed("rules"), network)
+	if err != nil {
+		return err
+	}
 
 	entry, serverName, err := getServerEntry()
 	if err != nil {
@@ -241,6 +247,14 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	network, err = networkForServer(info, serverName, network)
 	if err != nil {
 		return err
+	}
+	// An older server does not read network_rules (one with network_modes
+	// alone accepts gated and gives the shed its default sets): never send
+	// them to one that does not advertise network_rules.
+	if len(rules) > 0 {
+		if err := requireServerFeature(info, serverName, config.FeatureNetworkRules, "--rules"); err != nil {
+			return err
+		}
 	}
 
 	resolvedBackend, warning, err := resolveCreateBackend(info, createBackend, createCPUs, createMemory)
@@ -279,6 +293,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		UpperSizeBytes: upperSizeBytes,
 		Mounts:         mounts,
 		Network:        network,
+		NetworkRules:   rules,
 	}
 
 	// On an interactive terminal, the image-pull leg renders as live per-blob
@@ -387,6 +402,31 @@ func parseNetworkFlag(value string, changed bool) (string, error) {
 	return v, nil
 }
 
+// parseRulesFlag checks `shed create --rules`: nil when the flag is not
+// given (a gated shed then gets the server's default sets), else the
+// comma-separated rule-set names. --rules goes with a gated shed only: with
+// --network naming another mode it is refused here (the server refuses it
+// too); with no --network the server's default mode decides.
+func parseRulesFlag(value string, changed bool, network string) ([]string, error) {
+	if !changed {
+		return nil, nil
+	}
+	if network != "" && network != config.NetworkProfileGated {
+		return nil, fmt.Errorf("--rules goes with --network gated (not --network %s)", network)
+	}
+	var names []string
+	for _, n := range strings.Split(value, ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			return nil, fmt.Errorf("--rules %q has an empty name (give comma-separated rule-set names; see shed network rules)", value)
+		}
+		if !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names, nil
+}
+
 // networkForServer decides what to send for --network. A server that
 // advertises network_modes knows all four modes and refuses one it cannot
 // enforce itself (422), so the mode is sent as given. An older server does
@@ -414,6 +454,24 @@ func networkForServer(info *config.ServerInfo, serverName, network string) (stri
 		return "", err
 	}
 	return network, nil
+}
+
+// writeShedRuleSets is `shed list -vv`'s rule-set lines for a gated shed:
+// its sets, and a warning naming any the server no longer has (plan 043
+// R7).
+func writeShedRuleSets(out io.Writer, sh config.Shed) {
+	if sh.NetworkProfile != config.NetworkProfileGated {
+		return
+	}
+	sets := "none (`shed network show` says what it reaches)"
+	if len(sh.NetworkRules) > 0 {
+		sets = sdkbootstrap.SafeText(strings.Join(sh.NetworkRules, ", "))
+	}
+	fmt.Fprintf(out, "Rule Sets:      %s\n", sets)
+	if len(sh.NetworkRulesMissing) > 0 {
+		fmt.Fprintf(out, "Warning:        the server no longer has rule set(s) %s: they give the shed nothing\n",
+			sdkbootstrap.SafeText(strings.Join(sh.NetworkRulesMissing, ", ")))
+	}
 }
 
 // formatNetworkProfile renders a shed's network profile for `shed list`; "-"
@@ -620,6 +678,10 @@ type shedJSON struct {
 	User           string                                `json:"user,omitempty"`
 	Mounts         *config.MountSelection                `json:"mounts,omitempty"`
 	NetworkProfile string                                `json:"network_profile,omitempty"`
+	// NetworkRules and NetworkRulesMissing are a gated shed's rule sets and
+	// the ones the server no longer has, as the record carries them.
+	NetworkRules        []string `json:"network_rules,omitempty"`
+	NetworkRulesMissing []string `json:"network_rules_missing,omitempty"`
 	// Isolation and Arch are the record's members of the same names, as
 	// `shed --json create` and the API carry them (config.Shed): omitted when
 	// the server sends none.
@@ -637,29 +699,31 @@ func shedListJSON(sheds []listedShed) []shedJSON {
 	result := make([]shedJSON, 0, len(sheds))
 	for _, s := range sheds {
 		sj := shedJSON{
-			Name:           s.shed.Name,
-			ID:             s.shed.ID,
-			Server:         s.server,
-			Status:         s.shed.Status,
-			StatusReason:   s.shed.StatusReason,
-			CreatedAt:      s.shed.CreatedAt,
-			Backend:        s.shed.Backend,
-			IPAddress:      s.shed.IPAddress,
-			CPUs:           s.shed.CPUs,
-			MemoryMB:       s.shed.MemoryMB,
-			Repo:           s.shed.Repo,
-			PID:            s.shed.PID,
-			RootfsPath:     s.shed.RootfsPath,
-			ProjectMounts:  s.shed.ProjectMounts,
-			LandingDir:     s.shed.LandingDir,
-			Owner:          s.shed.Owner,
-			User:           s.shed.User,
-			Mounts:         s.shed.Mounts,
-			NetworkProfile: s.shed.NetworkProfile,
-			Isolation:      s.shed.Isolation,
-			Arch:           s.shed.Arch,
-			Delivery:       s.shed.Delivery,
-			Cloud:          s.shed.Cloud,
+			Name:                s.shed.Name,
+			ID:                  s.shed.ID,
+			Server:              s.server,
+			Status:              s.shed.Status,
+			StatusReason:        s.shed.StatusReason,
+			CreatedAt:           s.shed.CreatedAt,
+			Backend:             s.shed.Backend,
+			IPAddress:           s.shed.IPAddress,
+			CPUs:                s.shed.CPUs,
+			MemoryMB:            s.shed.MemoryMB,
+			Repo:                s.shed.Repo,
+			PID:                 s.shed.PID,
+			RootfsPath:          s.shed.RootfsPath,
+			ProjectMounts:       s.shed.ProjectMounts,
+			LandingDir:          s.shed.LandingDir,
+			Owner:               s.shed.Owner,
+			User:                s.shed.User,
+			Mounts:              s.shed.Mounts,
+			NetworkProfile:      s.shed.NetworkProfile,
+			NetworkRules:        s.shed.NetworkRules,
+			NetworkRulesMissing: s.shed.NetworkRulesMissing,
+			Isolation:           s.shed.Isolation,
+			Arch:                s.shed.Arch,
+			Delivery:            s.shed.Delivery,
+			Cloud:               s.shed.Cloud,
 		}
 		if s.shed.Status == config.StatusRunning {
 			sj.SSH = shedSSHString(s.shed.Name, s.server)
@@ -883,6 +947,7 @@ func renderShedDetails(out io.Writer, sheds []listedShed, listAll bool) {
 		}
 		fmt.Fprintf(out, "Server Mounts:  %s\n", formatShedMounts(s.shed.Mounts))
 		fmt.Fprintf(out, "Network:        %s\n", formatNetworkProfile(s.shed.NetworkProfile))
+		writeShedRuleSets(out, s.shed)
 		if d := s.shed.Delivery; d != nil && d.State != "" {
 			line := string(d.State)
 			if len(d.Owed) > 0 {

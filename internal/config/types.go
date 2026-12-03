@@ -330,6 +330,11 @@ type Shed struct {
 	// the same name (ResolveShedNetworkPolicy). Kept by the backend in the
 	// shed's metadata (network_rules_server); not on the API record.
 	NetworkRulesServer []string `json:"-" yaml:"-"`
+	// NetworkRulesMissing are the names among NetworkRules that the server
+	// no longer has (plan 043 R7): they give the shed nothing. Computed
+	// when a record is reported (the access guard's report step, from the
+	// server's config), never stored; omitted when none is missing.
+	NetworkRulesMissing []string `json:"network_rules_missing,omitempty" yaml:"-"`
 	// Isolation is the isolation in force for the shed: "none", "firewall"
 	// (a restricted mode, held by the server host's own firewall) or
 	// "topology" (the isolated profile, held by the network's topology). It
@@ -726,6 +731,15 @@ const FeatureNetworkProfiles = "network_profiles"
 // CLI refuses to send --network gated or none to a server without it, since
 // an older server does not know them.
 const FeatureNetworkModes = "network_modes"
+
+// FeatureNetworkRules is the /api/info feature token for a gated shed's
+// rule sets on the wire (plan 043 B5): the create request's
+// "network_rules", GET /api/network/rules, GET /api/sheds/{name}/network
+// and GET /api/sheds/{name}/network/log. A server with network_modes but
+// not this token ignores network_rules (it would give a gated shed its
+// default sets), so the CLI refuses --rules, and its network commands,
+// without it.
+const FeatureNetworkRules = "network_rules"
 
 // HasFeature reports whether the server advertises the feature token f.
 func (i *ServerInfo) HasFeature(f string) bool {
@@ -1400,12 +1414,12 @@ type CreateShedRequest struct {
 	// explicit value from the API.
 	Network string `json:"network,omitempty"`
 
-	// NetworkRules are the rule-set names a gated shed gets. The API server
-	// resolves them (the request's, a service client's policy.rules, or the
-	// server's network.default_rules) and writes the effective list back
-	// here, sorted and each once; empty for every mode but gated. Not yet
-	// read from the wire.
-	NetworkRules []string `json:"-"`
+	// NetworkRules are the rule-set names a gated shed gets (omitted = a
+	// service client's policy.rules, or the server's network.default_rules).
+	// Allowed only with the gated mode. The API server resolves them and
+	// writes the effective list back here, sorted and each once; empty for
+	// every mode but gated.
+	NetworkRules []string `json:"network_rules,omitempty"`
 
 	// Owner and ResolvedMounts are set by the API server after
 	// authorization (json:"-": no caller can set them on the wire). Owner is
@@ -1643,6 +1657,10 @@ const (
 	ShedOriginUnknownMessage = "this shed has no record of where its user came from: no credentials are delivered to it and none can be added: recreate the shed (a shed made before this version is recorded by this version's first successful origin migration, at a start; until a decision is recorded nothing is stamped and the next start decides again; once it is, a shed whose stamp failed is stamped from it at a later start; one made after that by an older shed-server stays unknown)"
 	// ShedOriginChangedMessage is ErrShedOriginChanged's one fixed message.
 	ShedOriginChangedMessage = "this shed's user was a different principal when it was created (the name moved between this server's local admins and the account service): no credentials are delivered to it; create a new shed"
+	// ErrNetworkLogBusy (429, with Retry-After) means the server or the
+	// caller already runs as many reads or follows of network logs as it
+	// may at once.
+	ErrNetworkLogBusy = "NETWORK_LOG_BUSY"
 	// ErrExecLimit (429) means the shed already runs
 	// exec.max_concurrent_per_shed HTTPS execs.
 	ErrExecLimit = "EXEC_LIMIT"

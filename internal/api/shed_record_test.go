@@ -76,6 +76,11 @@ var notRecordRoutes = []string{
 	"GET /api/sheds/{name}/sessions",
 	"DELETE /api/sheds/{name}/sessions/{session}",
 	"GET /api/sheds/{name}/connect/{port}",
+	// The network routes return a network status, a log and the rule
+	// sets, never a record.
+	"GET /api/network/rules",
+	"GET /api/sheds/{name}/network",
+	"GET /api/sheds/{name}/network/log",
 }
 
 // recordFixture is the users fake (a Firecracker backend) with root's

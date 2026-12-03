@@ -1,0 +1,6 @@
+{
+  "error": {
+    "code": "SHED_NOT_FOUND",
+    "message": "shed not found: box created at 2026-11-14T08:00:00Z (the name now has another shed)"
+  }
+}

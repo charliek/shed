@@ -194,7 +194,7 @@ func TestAnUnstoppableRejectedGateHoldsEveryAddress(t *testing.T) {
 	if s.Open() {
 		t.Error("open with an unresolved gate")
 	}
-	if st, _ := s.ShedState(addrB); st != StateDown {
+	if st, _ := s.ShedState(addrB, shed("bravo")); st != StateDown {
 		t.Errorf("ShedState = %q", st)
 	}
 	w.mu.Lock()

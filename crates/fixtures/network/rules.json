@@ -1,0 +1,128 @@
+{
+  "audit": false,
+  "default_rules": [
+    "github",
+    "packages"
+  ],
+  "rule_sets": [
+    {
+      "allow": [
+        {
+          "host": "registry-1.docker.io"
+        },
+        {
+          "host": "auth.docker.io"
+        },
+        {
+          "host": "production.cloudflare.docker.com"
+        },
+        {
+          "host": "ghcr.io"
+        },
+        {
+          "host": "pkg-containers.githubusercontent.com"
+        }
+      ],
+      "built_in": true,
+      "name": "containers"
+    },
+    {
+      "allow": [],
+      "built_in": false,
+      "name": "empty"
+    },
+    {
+      "allow": [
+        {
+          "host": "github.com"
+        },
+        {
+          "host": "github.com",
+          "ports": [
+            22
+          ]
+        },
+        {
+          "host": "*.github.com"
+        },
+        {
+          "host": "*.githubusercontent.com"
+        }
+      ],
+      "built_in": true,
+      "name": "github"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.anthropic.com"
+        },
+        {
+          "host": "api.openai.com"
+        },
+        {
+          "host": "generativelanguage.googleapis.com"
+        }
+      ],
+      "built_in": true,
+      "name": "models"
+    },
+    {
+      "allow": [
+        {
+          "host": "registry.npmjs.org"
+        },
+        {
+          "host": "pypi.org"
+        },
+        {
+          "host": "files.pythonhosted.org"
+        },
+        {
+          "host": "proxy.golang.org"
+        },
+        {
+          "host": "sum.golang.org"
+        },
+        {
+          "host": "index.crates.io"
+        },
+        {
+          "host": "static.crates.io"
+        },
+        {
+          "host": "deb.debian.org"
+        },
+        {
+          "host": "archive.ubuntu.com"
+        },
+        {
+          "host": "security.ubuntu.com"
+        },
+        {
+          "host": "ports.ubuntu.com"
+        }
+      ],
+      "built_in": true,
+      "name": "packages"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.staging.example.test"
+        },
+        {
+          "host": "*.cdn.example.test"
+        },
+        {
+          "host": "db.staging.example.test",
+          "ports": [
+            5432
+          ]
+        }
+      ],
+      "built_in": false,
+      "name": "staging"
+    }
+  ]
+}

@@ -35,6 +35,9 @@ var clientAllowedList = []string{
 	"POST /api/sheds/{name}/start",
 	"POST /api/sheds/{name}/stop",
 	"POST /api/sheds/{name}/exec",
+	// Its own sheds' network status and log (plan 043 §3.6).
+	"GET /api/sheds/{name}/network",
+	"GET /api/sheds/{name}/network/log",
 	// The activity feed: a client sees its own sheds' events (plan 039
 	// §3.9; TestActivityVisibility).
 	"GET /api/activity",
@@ -83,6 +86,8 @@ var clientForbiddenList = []string{
 	"GET /api/sheds/{name}/sessions",
 	"DELETE /api/sheds/{name}/sessions/{session}",
 	"GET /api/sheds/{name}/connect/{port}",
+	// The server's rule sets are a person's route.
+	"GET /api/network/rules",
 }
 
 // --- a backend with owned sheds ----------------------------------------------

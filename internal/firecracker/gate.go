@@ -30,7 +30,8 @@ type gateRunner interface {
 	Add(ctx context.Context, addr netip.Addr, sh *config.Shed) error
 	Remove(ctx context.Context, addr netip.Addr) error
 	Open() bool
-	ShedState(addr netip.Addr) (state, reason string)
+	ShedState(addr netip.Addr, sh *config.Shed) (state, reason string)
+	Hold(ctx context.Context) (release func(), err error)
 	Close()
 }
 
@@ -481,3 +482,63 @@ func (c *Client) pushGateState(ctx context.Context, records map[string]tapOwner)
 		log.Printf("Gate: holding the state of %d running gated shed(s)", len(sheds))
 	}
 }
+
+// GateShedState is the gate's state for a running gated shed (the network
+// route's "gate"; backend.GateReporter). A shed that is not gated or not
+// running, or that the gate does not hold as this incarnation, has no
+// state (ok false).
+func (c *Client) GateShedState(sh *config.Shed) (state, reason string, ok bool) {
+	if sh == nil || !isGated(sh.NetworkProfile) || sh.Status != config.StatusRunning {
+		return "", "", false
+	}
+	if c.gate == nil {
+		return config.GateStateDown, "the gate cannot run on this server (see the server log)", true
+	}
+	addr, err := netip.ParseAddr(sh.IPAddress)
+	if err != nil || !addr.Is4() {
+		return config.GateStateDown, "the shed has no IPv4 address", true
+	}
+	// "" is a shed the gate does not hold, or an address another shed now
+	// has: no state is reported (never another shed's).
+	state, reason = c.gate.ShedState(addr, sh)
+	if state == "" {
+		return "", "", false
+	}
+	return state, reason, true
+}
+
+// PrecheckNetwork is what a guarded shed's create needs of the server
+// before any of it is made (backend.NetworkPrechecker), checked as the
+// create itself checks it later: the network policy's rules not held (a
+// guarded shed's entry is refused while they are), and for a gated shed the
+// network policy and the gate, running and holding the server's state (the
+// gate is started here when none runs; release lets it stop again when the
+// create added no gated shed). Open sheds are not checked.
+func (c *Client) PrecheckNetwork(ctx context.Context, mode string) (release func(), err error) {
+	p, err := netpolicy.Parse(mode)
+	if err != nil || !p.Guarded() {
+		return func() {}, nil
+	}
+	if c.netpol != nil {
+		if why := c.netpol.Held(); why != "" {
+			return nil, fmt.Errorf("%w: the network rules are held: %s; no guarded shed is created until every shed can be read", config.ErrNetworkEnforcementUnavailableSentinel, why)
+		}
+	}
+	if p != netpolicy.Gated {
+		return func() {}, nil
+	}
+	if c.netpol == nil {
+		return nil, fmt.Errorf("%w: no network policy on this server", config.ErrNetworkEnforcementUnavailableSentinel)
+	}
+	if c.gate == nil {
+		return nil, fmt.Errorf("%w: the gate cannot run on this server (see the server log)", config.ErrNetworkEnforcementUnavailableSentinel)
+	}
+	return c.gate.Hold(ctx)
+}
+
+var _ backend.NetworkPrechecker = (*Client)(nil)
+
+// GateAuditPath is the gate's audit log (backend.GateReporter).
+func (c *Client) GateAuditPath() string { return gatePaths(c.cfg).Audit }
+
+var _ backend.GateReporter = (*Client)(nil)

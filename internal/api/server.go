@@ -58,10 +58,21 @@ type Server struct {
 	// activityScan is how many lines one page of GET /api/activity looks
 	// at (0: activityBudget's). A test seam.
 	activityScan int
-	// createRequestHook, when set (by tests only), sees a create request
-	// just after it is decoded: the seam through which tests set
-	// network_rules, which is not read from the wire yet.
-	createRequestHook func(*config.CreateShedRequest)
+	// networkLogPoll is how often a network log follow reads the log
+	// again (0: networkLogPollInterval), and networkLogBudget what one read
+	// looks at (zero: gatelog.Budget). Test seams.
+	networkLogPoll   time.Duration
+	networkLogBudget audit.Budget
+	// networkLogHeartbeat and networkLogWriteTimeout are a follow's (0:
+	// the constants of network.go). Test seams.
+	networkLogHeartbeat    time.Duration
+	networkLogWriteTimeout time.Duration
+	// networkLogAdmit bounds the network log reads and follows running at
+	// once (network.go).
+	networkLogAdmit networkLogAdmission
+	// networkLogScanned, when set, runs after a follow's first read and
+	// before anything of it is written. A test seam.
+	networkLogScanned func()
 	// connects holds each person's Connect into a service client's shed
 	// from just before its guarded dial until its connect line is written
 	// (or it failed): DrainEntries waits for them (connect.go).
@@ -118,7 +129,11 @@ func (s *Server) SetClientCAInfo(fingerprint string, notAfter time.Time) {
 func NewServer(b backend.Backend, cfg *config.ServerConfig, sshHostKey string, plugins *plugin.Registry, bridge *plugin.Bridge) *Server {
 	var guarded backend.Backend
 	if b != nil {
-		guarded = backend.Guarded(b)
+		g := backend.Guarded(b)
+		// A shed record names the rule sets the server no longer has
+		// (network_rules_missing), from this config.
+		g.SetNetworkRulesMissing(cfg.MissingShedNetworkRules)
+		guarded = g
 	}
 	return &Server{
 		backend:    guarded,
@@ -236,6 +251,10 @@ func (s *Server) Router() chi.Router {
 		// caller may see them (control scope; every caller, filtered).
 		r.Get("/activity", s.handleActivity)
 
+		// Network: the rule sets this server offers (control scope; any
+		// signed-in person).
+		r.Get("/network/rules", s.handleNetworkRules)
+
 		// Credential sources: which of a user's machines answers their
 		// credential requests, moving and clearing that (control scope: outside
 		// /api/plugins, so a credentials certificate cannot reach them).
@@ -272,6 +291,10 @@ func (s *Server) Router() chi.Router {
 				r = r.With(requireShedName(true))
 				r.Get("/", s.handleGetShed)
 				r.Delete("/", s.handleDeleteShed)
+				// Its network status and the gate's decisions for it (its
+				// user, an admin, or its service client: as the record).
+				r.Get("/network", s.handleShedNetwork)
+				r.Get("/network/log", s.handleShedNetworkLog)
 				r.Post("/start", s.handleStartShed)
 				r.Post("/stop", s.handleStopShed)
 				// Give a shed with no user to a user (admin only).

@@ -1,0 +1,170 @@
+package config
+
+import (
+	"slices"
+	"time"
+)
+
+// The network routes' documents (plan 043 §3.6): GET /api/network/rules,
+// GET /api/sheds/{name}/network and GET /api/sheds/{name}/network/log. The
+// desktop app reads the last two (§3.9); crates/fixtures/network pins their
+// shapes.
+
+// NetworkRuleEntry is one entry of a rule set: a host (an exact name, or
+// "*.name" for every name below it) and, when given, its ports (absent:
+// 80 and 443).
+type NetworkRuleEntry struct {
+	Host  string `json:"host"`
+	Ports []int  `json:"ports,omitempty"`
+}
+
+// NetworkRuleSet is one rule set as the API reports it.
+type NetworkRuleSet struct {
+	Name string `json:"name"`
+	// BuiltIn is true for a set from the binary that the server's config
+	// does not replace.
+	BuiltIn bool `json:"built_in"`
+	// ReplacesBuiltIn is true for a set of the server's own that has a
+	// built-in set's name, and replaces it whole.
+	ReplacesBuiltIn bool `json:"replaces_built_in,omitempty"`
+	// Allow is the set's entries, as the config lists them (never null).
+	Allow []NetworkRuleEntry `json:"allow"`
+}
+
+// NetworkRulesResponse is GET /api/network/rules: the rule sets this server
+// offers, sorted by name, the sets a gated create gets when it names none,
+// and whether audit is on (network.gate.audit).
+type NetworkRulesResponse struct {
+	RuleSets     []NetworkRuleSet `json:"rule_sets"`
+	DefaultRules []string         `json:"default_rules"`
+	Audit        bool             `json:"audit"`
+}
+
+// Gate states of a shed (ShedGateState.State).
+const (
+	// GateStateLoaded: the gate holds the shed's policy.
+	GateStateLoaded = "loaded"
+	// GateStateRefused: the gate refused the shed's policy (Reason says
+	// why); the shed is closed.
+	GateStateRefused = "refused"
+	// GateStateDown: the gate does not hold the server's current state (it
+	// is not running, is restarting, or did not acknowledge); the shed is
+	// closed until it does.
+	GateStateDown = "down"
+)
+
+// ShedGateState is the gate's state for one running gated shed.
+type ShedGateState struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ShedNetworkResponse is GET /api/sheds/{name}/network: one shed's network
+// status. Name and CreatedAt name the incarnation it describes. A shed that
+// is not gated carries its mode alone.
+type ShedNetworkResponse struct {
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	// Mode is the shed's network mode (one of NetworkProfiles).
+	Mode string `json:"mode"`
+	// RuleSets are the gated shed's rule sets the server has, in name
+	// order, with their entries as the current config gives them.
+	RuleSets []NetworkRuleSet `json:"rule_sets,omitempty"`
+	// MissingRuleSets are the gated shed's rule-set names the server no
+	// longer has (plan 043 R7): they give it nothing.
+	MissingRuleSets []string `json:"missing_rule_sets,omitempty"`
+	// Audit is set on a gated shed while audit is on: every public host is
+	// allowed and recorded.
+	Audit bool `json:"audit,omitempty"`
+	// PolicyError is set when the shed's rule sets cannot be resolved into
+	// a policy (more entries than one shed may have): the gate is given
+	// none, and the shed reaches nothing.
+	PolicyError string `json:"policy_error,omitempty"`
+	// Gate is the gate's state for a gated shed that is running, on a
+	// server that runs a gate; omitted otherwise.
+	Gate *ShedGateState `json:"gate,omitempty"`
+}
+
+// Verdicts of a network log line (NetworkLogLine.Verdict).
+const (
+	NetworkVerdictAllow     = "allow"
+	NetworkVerdictDeny      = "deny"
+	NetworkVerdictWouldDeny = "would_deny"
+)
+
+// NetworkVerdicts are the verdicts, in the order help text lists them.
+var NetworkVerdicts = []string{NetworkVerdictAllow, NetworkVerdictDeny, NetworkVerdictWouldDeny}
+
+// ValidNetworkVerdict reports whether v is a verdict.
+func ValidNetworkVerdict(v string) bool { return slices.Contains(NetworkVerdicts, v) }
+
+// Events of a network log line (NetworkLogLine.Event).
+const (
+	// NetworkEventDecision: the gate decided (one line per TLS or TCP
+	// connection, per HTTP request, per DNS query).
+	NetworkEventDecision = "decision"
+	// NetworkEventClose: a connection the gate carried ended, with its
+	// byte counts; its verdict is the decision's.
+	NetworkEventClose = "close"
+)
+
+// Network log bounds (GET /api/sheds/{name}/network/log).
+const (
+	// NetworkLogDefaultLimit is how many lines a read returns when limit is
+	// not given.
+	NetworkLogDefaultLimit = 100
+	// NetworkLogMaxLimit is the most lines a read returns; a larger limit is
+	// taken as it.
+	NetworkLogMaxLimit = 1000
+)
+
+// NetworkLogLine is one line of the gate's audit log for a shed. It names
+// no shed: the route returns only the lines of the incarnation asked about
+// (the response names it). It carries no request content (no path, header
+// or body), and not the log's own sequence number, which counts every
+// shed's lines.
+type NetworkLogLine struct {
+	TS time.Time `json:"ts"`
+	// Event is NetworkEventDecision or NetworkEventClose.
+	Event string `json:"event"`
+	// Protocol is tls, http, tcp or dns.
+	Protocol string `json:"protocol"`
+	Verdict  string `json:"verdict"`
+	// Reason is the gate's reason, from a small fixed vocabulary (in_rules,
+	// not_in_rules, blocked_address, no_server_name, ...).
+	Reason string `json:"reason"`
+	Host   string `json:"host,omitempty"`
+	Port   int    `json:"port,omitempty"`
+	// Address is the address the gate dialled (tls, http, tcp) or the
+	// addresses it answered, comma separated (dns).
+	Address string `json:"address,omitempty"`
+	QType   string `json:"qtype,omitempty"`
+	RCode   string `json:"rcode,omitempty"`
+	// BytesUp (shed to destination), BytesDown and DurationMS are a close
+	// line's.
+	BytesUp    *int64 `json:"bytes_up,omitempty"`
+	BytesDown  *int64 `json:"bytes_down,omitempty"`
+	DurationMS *int64 `json:"duration_ms,omitempty"`
+}
+
+// NetworkLogGapLine is the line a follow (GET
+// /api/sheds/{name}/network/log?follow=true) sends where lines may be
+// missing: the follow fell behind what one read of the log reaches, or the
+// log rotated past its place, or was started again. The lines after it go
+// on from the newest; the ones between were not sent. A follow's other
+// lines are NetworkLogLine objects; this one has "gap" alone.
+const NetworkLogGapLine = `{"gap":true}`
+
+// NetworkLogResponse is GET /api/sheds/{name}/network/log without follow:
+// the newest lines that match, newest first, of the shed named by Name and
+// CreatedAt (the incarnation the lines were chosen for: a client that shows
+// them beside a shed checks that it is the same one, or asks with
+// created_at). Truncated is set when the read stopped at its bound before
+// the start of the log with fewer lines than asked for: older matching lines
+// may exist.
+type NetworkLogResponse struct {
+	Name      string           `json:"name"`
+	CreatedAt time.Time        `json:"created_at"`
+	Lines     []NetworkLogLine `json:"lines"`
+	Truncated bool             `json:"truncated"`
+}

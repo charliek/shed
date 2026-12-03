@@ -182,10 +182,13 @@ func (s *Server) networkModeSupported(w http.ResponseWriter, mode string) bool {
 // networkRulesRequestOK writes the refusal of the rule-set names a create
 // asks for, given the mode it will get, and returns false (400
 // INVALID_NETWORK_RULES): names with a mode other than gated, or a name that
-// is malformed or not a set this server has, or sets that together are too
-// large. No names is always fine here (resolveNetworkRules decides whether a
-// gated shed needs some).
-func (s *Server) networkRulesRequestOK(w http.ResponseWriter, mode string, names []string) bool {
+// is malformed, or (for a caller who may read the server's rule sets) not a
+// set this server has, or sets that together are too large. A service
+// client may not read them: its names are checked for form alone here, and
+// against its own sets by its policy (403), so its answer is the same
+// whether the server has a set of the name or not. No names is always fine
+// here (resolveNetworkRules decides whether a gated shed needs some).
+func (s *Server) networkRulesRequestOK(w http.ResponseWriter, c Caller, mode string, names []string) bool {
 	if len(names) == 0 {
 		return true
 	}
@@ -194,11 +197,26 @@ func (s *Server) networkRulesRequestOK(w http.ResponseWriter, mode string, names
 			fmt.Sprintf("network_rules: allowed only with network %s (this shed's network is %s)", config.NetworkProfileGated, mode))
 		return false
 	}
-	if err := s.cfg.CheckNetworkRules(names); err != nil {
+	check := s.cfg.CheckNetworkRules
+	if c.IsClient() {
+		check = config.CheckRuleNameSyntax
+	}
+	if err := check(names); err != nil {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidNetworkRules, "network_rules: "+err.Error())
 		return false
 	}
 	return true
+}
+
+// writeNetworkRulesRequired writes 400 NETWORK_RULES_REQUIRED (plan 043
+// R8): a gated create left with no rule sets. A caller who may read the
+// server's rule sets is told which there are; a service client is not.
+func writeNetworkRulesRequired(w http.ResponseWriter, c Caller, cfg *config.ServerConfig) {
+	msg := fmt.Sprintf("network %s needs rule sets: name them (this server offers %s), or set network.default_rules", config.NetworkProfileGated, config.JoinChoices(ruleSetNames(cfg)))
+	if c.IsClient() {
+		msg = fmt.Sprintf("network %s needs rule sets: the client's policy names none and the server has no network.default_rules", config.NetworkProfileGated)
+	}
+	writeError(w, http.StatusBadRequest, config.ErrNetworkRulesRequired, msg)
 }
 
 // resolveNetworkRules returns the rule-set names a create stores, for the
@@ -223,8 +241,7 @@ func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, req *confi
 		names = s.cfg.NetworkDefaultRules()
 	}
 	if len(names) == 0 {
-		writeError(w, http.StatusBadRequest, config.ErrNetworkRulesRequired,
-			fmt.Sprintf("network %s needs rule sets: name them (this server offers %s), or set network.default_rules", config.NetworkProfileGated, config.JoinChoices(ruleSetNames(s.cfg))))
+		writeNetworkRulesRequired(w, c, s.cfg)
 		return nil, false
 	}
 	return names, true

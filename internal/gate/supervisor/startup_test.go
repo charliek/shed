@@ -143,7 +143,7 @@ func checkStuckStart(t *testing.T, sw *startupWorld, want string) {
 	done := make(chan struct{})
 	go func() {
 		_ = s.Running()
-		_, _ = s.ShedState(addrA)
+		_, _ = s.ShedState(addrA, shed("alpha"))
 		close(done)
 	}()
 	select {

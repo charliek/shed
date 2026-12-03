@@ -143,24 +143,26 @@ func TestNetworkProfileResolution(t *testing.T) {
 	t.Run("client's explicit mode is checked before its policy", func(t *testing.T) {
 		// A client pinned isolated that names a mode this server cannot
 		// give gets that refusal, not the policy's 403: an unknown mode is
-		// 400, a mode the backend does not enforce (gated, on a backend
-		// without it) 422.
+		// 400, gated with no rule sets to give it 400 (R8), a mode the
+		// backend does not enforce (gated, on a backend without it) 422.
 		be := newClientFakeBackend()
 		_, router := clientTestServer(t, noGatedFake{be}, defaultTestPolicy())
 		client := serviceLeaf(testClientName)
 		for _, tt := range []struct {
 			network string
+			rules   string
 			code    int
 			errCode string
 		}{
-			{"proxy-only", http.StatusBadRequest, config.ErrInvalidNetworkProfile},
-			{"Isolated", http.StatusBadRequest, config.ErrInvalidNetworkProfile},
-			{"gated", http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported},
+			{"proxy-only", "", http.StatusBadRequest, config.ErrInvalidNetworkProfile},
+			{"Isolated", "", http.StatusBadRequest, config.ErrInvalidNetworkProfile},
+			{"gated", "", http.StatusBadRequest, config.ErrNetworkRulesRequired},
+			{"gated", `,"network_rules":["github"]`, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported},
 			// A supported mode other than the pinned one stays a 403.
-			{"none", http.StatusForbidden, config.ErrPolicyViolation},
+			{"none", "", http.StatusForbidden, config.ErrPolicyViolation},
 		} {
 			for _, accept := range []string{"application/json", "text/event-stream"} {
-				r := do(router, client, "POST", "/api/sheds", `{"name":"nocturn-c","network":"`+tt.network+`"}`, "Accept", accept)
+				r := do(router, client, "POST", "/api/sheds", `{"name":"nocturn-c","network":"`+tt.network+`"`+tt.rules+`}`, "Accept", accept)
 				if r.code != tt.code || r.errCode(t) != tt.errCode {
 					t.Errorf("network %s (%s) = %d %s, want %d %s", tt.network, accept, r.code, r.body, tt.code, tt.errCode)
 				}
@@ -275,15 +277,19 @@ func TestNetworkModesInfo(t *testing.T) {
 			if err := json.Unmarshal(r.body, &info); err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Contains(info.Features, FeatureNetworkModes) {
-				t.Errorf("features %v lack %s", info.Features, FeatureNetworkModes)
+			// network_rules (the create field and the network routes) on
+			// every backend: VZ answers the routes with a shed's mode.
+			for _, f := range []string{FeatureNetworkModes, FeatureNetworkRules} {
+				if !slices.Contains(info.Features, f) {
+					t.Errorf("features %v lack %s", info.Features, f)
+				}
 			}
 			if !slices.Equal(info.NetworkModes, tt.want) {
 				t.Errorf("network_modes = %v, want %v", info.NetworkModes, tt.want)
 			}
 		})
 	}
-	if FeatureNetworkModes != config.FeatureNetworkModes {
+	if FeatureNetworkModes != config.FeatureNetworkModes || FeatureNetworkRules != config.FeatureNetworkRules {
 		t.Error("the CLI's token and the server's differ")
 	}
 }

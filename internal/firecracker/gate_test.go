@@ -35,6 +35,13 @@ type fakeGate struct {
 	// acknowledgement, OnClosed on a failure).
 	replaceErr error
 	onReplace  func(n int, err error)
+	// states are ShedState's answers, by address (state, reason), for the
+	// shed named in held at that address (any shed when held has none).
+	states map[netip.Addr][2]string
+	held   map[netip.Addr]*config.Shed
+	// availErr is Hold's refusal; holds counts the holds not released.
+	availErr error
+	holds    int
 }
 
 func (g *fakeGate) record(s string) {
@@ -85,8 +92,30 @@ func (g *fakeGate) Open() bool {
 	return g.open
 }
 
-func (g *fakeGate) ShedState(netip.Addr) (string, string) { return "", "" }
-func (g *fakeGate) Close()                                {}
+func (g *fakeGate) ShedState(addr netip.Addr, sh *config.Shed) (string, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if h := g.held[addr]; h != nil && (sh == nil || h.Name != sh.Name || !h.CreatedAt.Equal(sh.CreatedAt)) {
+		return "", ""
+	}
+	st := g.states[addr]
+	return st[0], st[1]
+}
+func (g *fakeGate) Hold(context.Context) (func(), error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.availErr != nil {
+		return nil, g.availErr
+	}
+	g.holds++
+	return func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.holds--
+	}, nil
+}
+
+func (g *fakeGate) Close() {}
 
 func (g *fakeGate) callList() []string {
 	g.mu.Lock()

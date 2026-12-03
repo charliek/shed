@@ -131,6 +131,8 @@ var pathParamRoutes = map[string]string{
 	"GET /api/sheds/{name}/sessions":                  "shed",
 	"DELETE /api/sheds/{name}/sessions/{session}":     "shed",
 	"GET /api/sheds/{name}/connect/{port}":            "shed",
+	"GET /api/sheds/{name}/network":                   "shed",
+	"GET /api/sheds/{name}/network/log":               "shed",
 }
 
 // invalidShedNames are path segments that are not valid shed names, each
@@ -193,8 +195,8 @@ func TestShedNameRouteWalk(t *testing.T) {
 			t.Errorf("classified route %s is not registered (stale list)", route)
 		}
 	}
-	if len(shedRoutes) != 12 {
-		t.Errorf("found %d shed routes, want 12: %v", len(shedRoutes), shedRoutes)
+	if len(shedRoutes) != 14 {
+		t.Errorf("found %d shed routes, want 14: %v", len(shedRoutes), shedRoutes)
 	}
 
 	for _, route := range shedRoutes {

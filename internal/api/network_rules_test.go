@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -24,6 +26,17 @@ type noGatedFake struct{ *clientFakeBackend }
 
 func (noGatedFake) SupportsNetworkProfile(p string) bool {
 	return p != config.NetworkProfileGated && config.ValidNetworkProfile(p)
+}
+
+// unavailableGateFake is the gated fake on a server whose gate cannot run
+// now (backend.NetworkPrechecker).
+type unavailableGateFake struct{ gatedFake }
+
+func (unavailableGateFake) PrecheckNetwork(_ context.Context, mode string) (func(), error) {
+	if mode != config.NetworkProfileGated {
+		return func() {}, nil
+	}
+	return nil, fmt.Errorf("%w: the gate cannot run on this server (see the server log)", config.ErrNetworkEnforcementUnavailableSentinel)
 }
 
 func lastCreated(t *testing.T, b *clientFakeBackend) config.CreateShedRequest {
@@ -134,8 +147,8 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 }
 
-// The create field is not on the wire yet, so the checks on names a create
-// asks for are driven directly.
+// The checks on the names a create asks for, driven directly (the handler
+// cases are TestNetworkRefusalOrder's).
 func TestNetworkRulesRequest(t *testing.T) {
 	newServer := func(t *testing.T, p config.ServiceClientPolicy) *Server {
 		s, _ := clientTestServer(t, gatedFake{newClientFakeBackend()}, p)
@@ -166,7 +179,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
-				if s.networkRulesRequestOK(rec, tt.mode, tt.rules) {
+				if s.networkRulesRequestOK(rec, Caller{}, tt.mode, tt.rules) {
 					t.Fatal("accepted")
 				}
 				code, ec, msg := errOf(t, rec)
@@ -207,9 +220,9 @@ func TestNetworkRulesRequest(t *testing.T) {
 		c := Caller{Kind: CallerClient, Name: testClientName, Client: &config.ServiceClientConfig{Policy: p}}
 		for _, names := range [][]string{{"github"}, {"staging", "github"}} {
 			req := &config.CreateShedRequest{Name: "nocturn-a", NetworkRules: names}
-			// The names are sets this server has, so they pass the 400
-			// check, and the policy refuses them (a 403).
-			if !s.networkRulesRequestOK(httptest.NewRecorder(), config.NetworkProfileGated, names) {
+			// The names are well formed, so they pass the 400 check, and
+			// the policy refuses them (a 403).
+			if !s.networkRulesRequestOK(httptest.NewRecorder(), c, config.NetworkProfileGated, names) {
 				t.Fatalf("%v refused as a request", names)
 			}
 			rule := s.clientCreateRefusal(c, req)
@@ -232,12 +245,12 @@ func TestNetworkRulesRequest(t *testing.T) {
 
 // The order of a create's network refusals, through the handler: the mode's
 // name (400), the rule sets asked for (400), the backend's support (422),
-// then a service client's policy (403). network_rules is set through the
-// test hook until it is on the wire.
+// then a service client's policy (403); network_rules as the request
+// carries it, over JSON and over the SSE create.
 func TestNetworkRefusalOrder(t *testing.T) {
 	pinned := defaultTestPolicy()
 	pinned.Network, pinned.Rules = config.NetworkProfileGated, []string{"staging"}
-	setup := func(t *testing.T, gatedBackend bool, p config.ServiceClientPolicy, rules []string) (*clientFakeBackend, http.Handler) {
+	setup := func(t *testing.T, gatedBackend bool, p config.ServiceClientPolicy) (*clientFakeBackend, http.Handler) {
 		be := newClientFakeBackend()
 		var s *Server
 		var router http.Handler
@@ -249,7 +262,6 @@ func TestNetworkRefusalOrder(t *testing.T) {
 		s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
 			"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
 		}}
-		s.createRequestHook = func(req *config.CreateShedRequest) { req.NetworkRules = rules }
 		return be, router
 	}
 	tests := []struct {
@@ -261,12 +273,15 @@ func TestNetworkRefusalOrder(t *testing.T) {
 		code    int
 		errCode string
 	}{
-		{"client: bad mode beats bad rules", true, false, "bogus", []string{"nope"}, http.StatusBadRequest, config.ErrInvalidNetworkProfile},
-		{"client: bad rules beat an unsupported mode", true, false, "gated", []string{"nope"}, http.StatusBadRequest, config.ErrInvalidNetworkRules},
+		{"client: bad mode beats bad rules", true, false, "bogus", []string{"Not A Name"}, http.StatusBadRequest, config.ErrInvalidNetworkProfile},
+		{"client: malformed rules beat an unsupported mode", true, false, "gated", []string{"Not A Name"}, http.StatusBadRequest, config.ErrInvalidNetworkRules},
 		{"client: rules with another mode beat an unsupported mode", true, false, "none", []string{"staging"}, http.StatusBadRequest, config.ErrInvalidNetworkRules},
 		{"client: an unsupported mode beats the policy", true, false, "gated", []string{"github"}, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported},
 		{"client: other sets break the policy", true, true, "gated", []string{"github"}, http.StatusForbidden, config.ErrPolicyViolation},
-		{"client: bad rules beat the policy", true, true, "", []string{"nope"}, http.StatusBadRequest, config.ErrInvalidNetworkRules},
+		// A client may not read the catalog: a set the server does not
+		// have is refused as one it has but the client may not use.
+		{"client: a set the server lacks breaks the policy alike", true, true, "", []string{"nope"}, http.StatusForbidden, config.ErrPolicyViolation},
+		{"client: malformed rules beat the policy", true, true, "", []string{"Not A Name"}, http.StatusBadRequest, config.ErrInvalidNetworkRules},
 		{"client: its own sets", true, true, "", []string{"staging"}, http.StatusCreated, ""},
 		{"admin: bad mode beats bad rules", false, false, "bogus", []string{"nope"}, http.StatusBadRequest, config.ErrInvalidNetworkProfile},
 		{"admin: bad rules beat an unsupported mode", false, false, "gated", []string{"nope"}, http.StatusBadRequest, config.ErrInvalidNetworkRules},
@@ -278,25 +293,31 @@ func TestNetworkRefusalOrder(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, accept := range []string{"application/json", "text/event-stream"} {
-				be, router := setup(t, tt.gated, pinned, tt.rules)
-				body := `{"name":"nocturn-a"}`
+				be, router := setup(t, tt.gated, pinned)
+				req := map[string]any{"name": "nocturn-a"}
 				if tt.network != "" {
-					body = `{"name":"nocturn-a","network":"` + tt.network + `"}`
+					req["network"] = tt.network
 				}
+				if tt.rules != nil {
+					req["network_rules"] = tt.rules
+				}
+				raw, _ := json.Marshal(req)
+				body := string(raw)
 				leaf := adminLeaf()
 				if tt.client {
 					leaf = serviceLeaf(testClientName)
 				}
 				r := do(router, leaf, "POST", "/api/sheds", body, "Accept", accept)
 				if tt.code == http.StatusCreated {
+					want := http.StatusCreated
 					if accept == "text/event-stream" {
-						continue // the stream's own status; the JSON case checks the stored rules
+						want = http.StatusOK // the stream's own status
 					}
-					if r.code != http.StatusCreated {
+					if r.code != want {
 						t.Fatalf("%s: %d %s", accept, r.code, r.body)
 					}
-					if req := lastCreated(t, be); !slices.Equal(req.NetworkRules, config.NormalizeRuleNames(tt.rules)) {
-						t.Errorf("stored rules %v", req.NetworkRules)
+					if req := lastCreated(t, be); req.Network != config.NetworkProfileGated || !slices.Equal(req.NetworkRules, config.NormalizeRuleNames(tt.rules)) {
+						t.Errorf("%s: the backend got network %q rules %v", accept, req.Network, req.NetworkRules)
 					}
 					continue
 				}
@@ -308,5 +329,115 @@ func TestNetworkRefusalOrder(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A gated create on a server whose gate cannot run now is a plain 503
+// NETWORK_ENFORCEMENT_UNAVAILABLE over JSON and over the SSE create alike:
+// the streamed create asks before it commits its 200. Other modes go on.
+func TestGatedCreateUnavailableBeforeTheStream(t *testing.T) {
+	for _, accept := range []string{"application/json", "text/event-stream"} {
+		be := newClientFakeBackend()
+		s, router := clientTestServer(t, unavailableGateFake{gatedFake{be}}, defaultTestPolicy())
+		s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+			"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
+		}}
+		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"g","network":"gated","network_rules":["staging"]}`, "Accept", accept)
+		if r.code != http.StatusServiceUnavailable || r.errCode(t) != config.ErrNetworkEnforcementUnavailable {
+			t.Errorf("%s: %d %s", accept, r.code, r.body)
+		}
+		if strings.Contains(string(r.body), "event:") {
+			t.Errorf("%s: a stream was started: %s", accept, r.body)
+		}
+		if len(be.createdSnapshot()) != 0 {
+			t.Errorf("%s: the create reached the backend", accept)
+		}
+		r = do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"o","network":"open"}`, "Accept", accept)
+		if len(be.createdSnapshot()) != 1 {
+			t.Errorf("%s: an open create was stopped: %d %s", accept, r.code, r.body)
+		}
+	}
+}
+
+// R8 for a service client: a gated shed with no rule sets to give it (none
+// named, none in its policy, no network.default_rules) is 400
+// NETWORK_RULES_REQUIRED before the backend's support (422) and the
+// client's policy (403); the answer names none of the server's sets.
+func TestClientNetworkRulesRequiredOrder(t *testing.T) {
+	isolated := defaultTestPolicy()
+	isolated.Network = config.NetworkProfileIsolated
+	gatedNoRules := defaultTestPolicy()
+	gatedNoRules.Network = config.NetworkProfileGated
+	for _, tt := range []struct {
+		name    string
+		p       config.ServiceClientPolicy
+		gated   bool
+		network string
+	}{
+		{"an isolated client asking gated, on a gating backend (beats 403)", isolated, true, "gated"},
+		{"an isolated client asking gated, on a backend without gated (beats 422)", isolated, false, "gated"},
+		{"a gated client with no sets, mode implied", gatedNoRules, true, ""},
+		{"a gated client with no sets, on a backend without gated (beats 422)", gatedNoRules, false, "gated"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, accept := range []string{"application/json", "text/event-stream"} {
+				be := newClientFakeBackend()
+				var s *Server
+				var router http.Handler
+				if tt.gated {
+					s, router = clientTestServer(t, gatedFake{be}, tt.p)
+				} else {
+					s, router = clientTestServer(t, noGatedFake{be}, tt.p)
+				}
+				s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+					"secret-set": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
+				}}
+				body := `{"name":"nocturn-a"}`
+				if tt.network != "" {
+					body = `{"name":"nocturn-a","network":"` + tt.network + `"}`
+				}
+				r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", body, "Accept", accept)
+				if r.code != http.StatusBadRequest || r.errCode(t) != config.ErrNetworkRulesRequired {
+					t.Errorf("%s: %d %s", accept, r.code, r.body)
+				}
+				if strings.Contains(string(r.body), "secret-set") || strings.Contains(string(r.body), "github") {
+					t.Errorf("%s: the answer names the server's sets: %s", accept, r.body)
+				}
+				if len(be.createdSnapshot()) != 0 {
+					t.Errorf("%s: the create reached the backend", accept)
+				}
+			}
+		})
+	}
+}
+
+// A service client's rule-set names are answered from its own sets alone:
+// a set the server has and one it has not get the same refusal, which
+// names none of the server's sets.
+func TestClientRuleNamesRevealNoCatalog(t *testing.T) {
+	p := defaultTestPolicy()
+	p.Network, p.Rules = config.NetworkProfileGated, []string{"staging"}
+	var bodies []string
+	for _, name := range []string{"secret-set", "absent-set", "github"} {
+		be := newClientFakeBackend()
+		s, router := clientTestServer(t, gatedFake{be}, p)
+		s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+			"staging":    {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
+			"secret-set": {Allow: []config.RuleEntryConfig{{Host: "db.staging.example.test"}}},
+		}}
+		r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"nocturn-a","network_rules":["`+name+`"]}`)
+		if r.code != http.StatusForbidden || r.errCode(t) != config.ErrPolicyViolation {
+			t.Fatalf("%s: %d %s", name, r.code, r.body)
+		}
+		var e config.APIError
+		_ = json.Unmarshal(r.body, &e)
+		msg := strings.ReplaceAll(e.Error.Message, name, "NAME")
+		if strings.Contains(msg, "secret-set") || strings.Contains(msg, "absent-set") || strings.Contains(msg, "github") {
+			t.Errorf("%s: names another set: %s", name, e.Error.Message)
+		}
+		bodies = append(bodies, msg)
+	}
+	if bodies[0] != bodies[1] || bodies[1] != bodies[2] {
+		t.Errorf("the answers differ by whether the set exists:\n%s", strings.Join(bodies, "\n"))
 	}
 }

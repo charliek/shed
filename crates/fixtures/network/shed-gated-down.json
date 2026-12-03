@@ -1,0 +1,48 @@
+{
+  "audit": true,
+  "created_at": "2026-11-14T09:00:00Z",
+  "gate": {
+    "reason": "the gate does not hold this server's current state",
+    "state": "down"
+  },
+  "missing_rule_sets": [
+    "old"
+  ],
+  "mode": "gated",
+  "name": "box",
+  "rule_sets": [
+    {
+      "allow": [
+        {
+          "host": "api.anthropic.com"
+        },
+        {
+          "host": "api.openai.com"
+        },
+        {
+          "host": "generativelanguage.googleapis.com"
+        }
+      ],
+      "built_in": true,
+      "name": "models"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.staging.example.test"
+        },
+        {
+          "host": "*.cdn.example.test"
+        },
+        {
+          "host": "db.staging.example.test",
+          "ports": [
+            5432
+          ]
+        }
+      ],
+      "built_in": false,
+      "name": "staging"
+    }
+  ]
+}

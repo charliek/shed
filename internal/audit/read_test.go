@@ -688,3 +688,36 @@ func TestShedEventShape(t *testing.T) {
 		}
 	}
 }
+
+// TestReaderReadBackFunc: a Reader reads the log another Log writes, across
+// its rotated files; visit ends the read where it says, and a Reader
+// records nothing.
+func TestReaderReadBackFunc(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	l, err := Open(path, 1024, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	recordN(t, l, 30)
+	r := Reader(path, 3)
+	var got []uint64
+	next, more, err := r.ReadBackFunc(Cursor{}, big, func(_ Cursor, seq uint64, _ []byte) bool {
+		got = append(got, seq)
+		return seq == 25
+	})
+	if err != nil || !more || !slices.Equal(got, []uint64{30, 29, 28, 27, 26, 25}) {
+		t.Fatalf("read %v more %v err %v", got, more, err)
+	}
+	// next goes on with the record just older than the one it stopped at.
+	got = nil
+	if _, _, err := r.ReadBack(next, 1, big, func(_ Cursor, seq uint64, _ []byte) bool { got = append(got, seq); return true }); err != nil || !slices.Equal(got, []uint64{24}) {
+		t.Fatalf("after the stop: %v %v", got, err)
+	}
+	if err := r.Record(map[string]string{"x": "y"}); err == nil {
+		t.Error("a Reader recorded")
+	}
+	if got, _, err := Reader(filepath.Join(t.TempDir(), "none"), 3).ReadBack(Cursor{}, 5, big, func(Cursor, uint64, []byte) bool { return true }); err != nil || got != (Cursor{}) {
+		t.Errorf("a missing log: %v %v", got, err)
+	}
+}

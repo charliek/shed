@@ -503,7 +503,7 @@ func TestGateStartsWithTheFirstGatedShedAndStopsAfterTheLast(t *testing.T) {
 	if err != nil || rec == nil || rec.PID != os.Getpid() || rec.Start != fg.start || rec.Server != testServer || rec.Instance == "" {
 		t.Fatalf("record = %+v, %v", rec, err)
 	}
-	if st, _ := s.ShedState(addrA); st != StateLoaded {
+	if st, _ := s.ShedState(addrA, shed("alpha")); st != StateLoaded {
 		t.Errorf("ShedState = %q", st)
 	}
 
@@ -786,7 +786,7 @@ func TestAGateThatDiesClosesTheShedsAndIsRestarted(t *testing.T) {
 	if g := w.current().be.Generation(); g <= gen {
 		t.Errorf("the new gate's generation %d does not continue past %d", g, gen)
 	}
-	if st, _ := s.ShedState(addrA); st != StateLoaded {
+	if st, _ := s.ShedState(addrA, shed("alpha")); st != StateLoaded {
 		t.Errorf("ShedState = %q", st)
 	}
 }
@@ -816,7 +816,7 @@ func TestAGateThatCannotStartStaysClosedAndRetries(t *testing.T) {
 	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "address already in use") {
 		t.Fatalf("Add = %v, want 503 with the reason", err)
 	}
-	if st, _ := s.ShedState(addrA); st != "" {
+	if st, _ := s.ShedState(addrA, shed("alpha")); st != "" {
 		t.Errorf("a shed whose add failed is in the state (%q)", st)
 	}
 	// A running shed whose gate cannot start is retried, with a growing wait.
@@ -837,7 +837,7 @@ func TestAGateThatCannotStartStaysClosedAndRetries(t *testing.T) {
 	if s.Open() {
 		t.Error("open while the gate cannot start")
 	}
-	if st, _ := s.ShedState(addrA); st != StateDown {
+	if st, _ := s.ShedState(addrA, shed("alpha")); st != StateDown {
 		t.Errorf("ShedState = %q, want down", st)
 	}
 	w.mu.Lock()
@@ -870,7 +870,7 @@ func TestAStateTooLargeFailsClosed(t *testing.T) {
 	if !errors.As(err, &tl) || !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Fatalf("Add = %v, want the too-large error as 503", err)
 	}
-	if st, _ := s.ShedState(addrB); st != "" {
+	if st, _ := s.ShedState(addrB, shed("bravo")); st != "" {
 		t.Errorf("bravo ShedState = %q", st)
 	}
 	if got := strings.Join(fg.be.names(), ","); got != "alpha" || !s.Open() {
@@ -897,7 +897,7 @@ func TestAStateTooLargeFailsClosed(t *testing.T) {
 	if closed == 0 {
 		t.Error("the gated sheds were not closed")
 	}
-	if st, _ := s.ShedState(addrA); st != StateDown {
+	if st, _ := s.ShedState(addrA, shed("alpha")); st != StateDown {
 		t.Errorf("alpha ShedState = %q, want down", st)
 	}
 	// No gate is started for a state it cannot be sent.
@@ -1021,7 +1021,7 @@ func TestARefusedPolicyIsReportedAndLogged(t *testing.T) {
 	if err := s.Add(context.Background(), addrA, shed("alpha")); err != nil {
 		t.Fatal(err)
 	}
-	st, why := s.ShedState(addrA)
+	st, why := s.ShedState(addrA, shed("alpha"))
 	if st != StateRefused || !strings.Contains(why, "credentials") {
 		t.Errorf("ShedState = %q, %q", st, why)
 	}
@@ -1091,4 +1091,115 @@ func TestIsServersGate(t *testing.T) {
 			t.Errorf("isServersGate(%q) = %v", tc.argv, got)
 		}
 	}
+}
+
+// An address reused by another shed: the state the supervisor holds at it
+// is never answered for a shed that is not the one it holds (the name and
+// created_at must both be the held shed's).
+func TestShedStateIsTheIncarnations(t *testing.T) {
+	w := newFakeWorld(t)
+	s := w.newSup(w.config())
+	ctx := context.Background()
+	if err := s.Add(ctx, addrA, shed("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.ShedState(addrA, shed("alpha")); st != StateLoaded {
+		t.Fatalf("alpha: %q", st)
+	}
+	// alice's shed was deleted; bob's shed got its address.
+	if err := s.Remove(ctx, addrA); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(ctx, addrA, shed("bravo")); err != nil {
+		t.Fatal(err)
+	}
+	if st, why := s.ShedState(addrA, shed("alpha")); st != "" || why != "" {
+		t.Errorf("alpha after bravo took its address: %q %q", st, why)
+	}
+	// The same name made again is another incarnation too.
+	again := shed("bravo")
+	again.CreatedAt = again.CreatedAt.Add(time.Minute)
+	if st, _ := s.ShedState(addrA, again); st != "" {
+		t.Errorf("an earlier bravo: %q", st)
+	}
+	if st, _ := s.ShedState(addrA, shed("bravo")); st != StateLoaded {
+		t.Errorf("bravo: %q", st)
+	}
+	if st, _ := s.ShedState(addrA, nil); st != "" {
+		t.Errorf("nil: %q", st)
+	}
+}
+
+// Hold: a gated create's hold starts the gate (acknowledged, with the empty
+// state) before its shed is added. Released with no shed added, the gate is
+// stopped again (the stop-after-the-last-gated-shed rule); released after
+// the shed was added, it keeps running. A gate that cannot start is 503
+// and leaves nothing held. Once the server is stopping, 503.
+func TestHold(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a create that fails before its shed is added leaves no gate", func(t *testing.T) {
+		w := newFakeWorld(t)
+		s := w.newSup(w.config())
+		release, err := s.Hold(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := w.count(); n != 1 || !s.Open() || !s.Running() {
+			t.Fatalf("held: spawns %d open %v running %v", n, s.Open(), s.Running())
+		}
+		// A second hold reuses the gate.
+		release2, err := s.Hold(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		release() // once
+		if !s.Running() {
+			t.Fatal("stopped while another create holds it")
+		}
+		release2()
+		if s.Running() || s.Open() {
+			t.Errorf("a gate left running with no gated shed and no hold")
+		}
+	})
+	t.Run("a create that adds its shed keeps the gate", func(t *testing.T) {
+		w := newFakeWorld(t)
+		s := w.newSup(w.config())
+		release, err := s.Hold(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Add(ctx, addrA, shed("alpha")); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if n, _ := w.count(); n != 1 || !s.Running() || !s.Open() {
+			t.Errorf("spawns %d running %v open %v", n, s.Running(), s.Open())
+		}
+		if st, _ := s.ShedState(addrA, shed("alpha")); st != StateLoaded {
+			t.Errorf("alpha: %q", st)
+		}
+	})
+	t.Run("a gate that cannot start", func(t *testing.T) {
+		w := newFakeWorld(t)
+		w.spawnErr = unavailable("shed-gate did not start: listen tcp 172.30.0.1:15001: bind: address already in use")
+		s := w.newSup(w.config())
+		if _, err := s.Hold(ctx); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "address already in use") {
+			t.Fatalf("Hold = %v", err)
+		}
+		s.mu.Lock()
+		pending := s.pending
+		s.mu.Unlock()
+		if pending != 0 || s.Running() {
+			t.Errorf("pending %d running %v", pending, s.Running())
+		}
+	})
+	t.Run("the server stopping", func(t *testing.T) {
+		w := newFakeWorld(t)
+		s := w.newSup(w.config())
+		s.Close()
+		if _, err := s.Hold(ctx); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("closed: %v", err)
+		}
+	})
 }
