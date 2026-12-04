@@ -172,5 +172,13 @@
       <sparkle:minimumSystemVersion>14.0.0</sparkle:minimumSystemVersion>
       <enclosure url="https://github.com/charliek/shed/releases/download/v0.13.0/ShedDesktop-0.13.0.dmg" type="application/octet-stream" sparkle:edSignature="ztKvbkFPuwnn+I6h1r3wF6Xp86tZILxpLGn+c4LMipjlkdgYEIXI8qaLvNpnsNJYQoumlkvpq+2ciXJ4thgxAg==" length="12535769" />
     </item>
+    <item>
+      <title>0.14.1</title>
+      <pubDate>Fri, 04 Dec 2026 19:51:31 +0000</pubDate>
+      <sparkle:version>0.14.1</sparkle:version>
+      <sparkle:shortVersionString>0.14.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/charliek/shed/releases/download/v0.14.1/ShedDesktop-0.14.1.dmg" type="application/octet-stream" sparkle:edSignature="E+qh9qxIca2Jm4LMEUgVZaPj8fvTmj7UFoLcfSTVZGeHJtRZIeE6Uz1ITtMk8mArs0NoTFlZqDhTQ6IdEmQzBg==" length="12477253" />
+    </item>
   </channel>
 </rss>
