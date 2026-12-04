@@ -143,15 +143,7 @@ func certificateAuthorized(l users.Lookup) func(*x509.Certificate) bool {
 // (Linux servers) and ~/.shed otherwise (macOS development without sudo).
 // `serve` and any command that must see the same identity (the CA, the TLS
 // pin) resolve it here.
-func serverStateDir(cfg *config.ServerConfig) string {
-	if cfg != nil && cfg.StateDir != "" {
-		return config.ExpandPath(cfg.StateDir)
-	}
-	if os.Getuid() == 0 {
-		return "/etc/shed"
-	}
-	return config.ExpandPath("~/.shed")
-}
+func serverStateDir(cfg *config.ServerConfig) string { return cfg.ServerStateDir() }
 
 // tlsCertPaths returns the cert + key file paths for the HTTPS listener,
 // honoring tls_cert_file / tls_key_file and otherwise placing them in stateDir

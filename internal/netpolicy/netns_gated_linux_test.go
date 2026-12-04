@@ -364,8 +364,15 @@ func (tp *topo) startGateWith(ports GatePorts, upstream string, noPortGuard bool
 // when uid is not 0, as the server's gate user does.
 func (tp *topo) startGateAs(ports GatePorts, upstream string, noPortGuard bool, uid uint32) *gateProc {
 	tp.t.Helper()
+	return tp.startGateAt(gw, ports, upstream, noPortGuard, uid)
+}
+
+// startGateAt is startGateAs, listening on listen (another bridge's
+// gateway).
+func (tp *topo) startGateAt(listen string, ports GatePorts, upstream string, noPortGuard bool, uid uint32) *gateProc {
+	tp.t.Helper()
 	conf, _ := json.Marshal(gateHelperConfig{
-		Listen:      gw,
+		Listen:      listen,
 		Ports:       gate.Ports{HTTP: int(ports.HTTP), TLS: int(ports.TLS), TCP: int(ports.TCP), DNS: int(ports.DNS)},
 		Upstream:    upstream,
 		NoPortGuard: noPortGuard,
@@ -1295,6 +1302,155 @@ func TestNetnsGatedMode(t *testing.T) {
 		redirectOut(t, false)
 		expectOut(t, "g2: the allowed port with no rewrite", tp.talk("g2", wanIP+":5432", "send:ping"), "data ping")
 		t.Logf("gate_egress: without it, the gate's dial to %s:5432, rewritten by an OUTPUT DNAT to %s:5434, reaches it (%s); with it, it is refused (%s)", wanIP, lanIP, before, after)
+	})
+	t.Run("the gate's resolver is excepted only as the destination it dialled", func(t *testing.T) {
+		tp.t = t
+		// A host OUTPUT DNAT rewrites the gate's TCP dial to a public
+		// address (a rule allows db.example.test on 5432) to the address and
+		// port of a resolver the gate is given, in a blocked range (lan).
+		// The exception for the resolver must not let it: it was not the
+		// destination dialled. (A guest's own TCP to port 53 is the gate's
+		// DNS, never a dial, so the rewrite is from another port.)
+		uid := exeOwner(t, tp.exe)
+		portsD := GatePorts{HTTP: 19080, TLS: 19443, TCP: 19000, DNS: 19353}
+		tp.resolver("lan", "0.0.0.0:5301", map[string]string{"db.example.test": wanIP, "db4.example.test": wanIP})
+		tp.listen("lan", "banner4|0.0.0.0:53")
+		gtD := tp.startGateAs(portsD, lanIP+":5301", false, uid)
+		gtD.set(t, gatedStateFor(t, "g2", g2IP, policy.Entry{Host: "db.example.test", Ports: []int{5432}}, policy.Entry{Host: "db4.example.test"}))
+		resolver := netip.MustParseAddrPort(lanIP + ":53")
+		cfgD := Config{ServerName: "shedtestd", Bridge: "shed-br0", Gateway: gw, Gate: portsD, GateUID: uid,
+			GateUpstreams: []netip.AddrPort{netip.MustParseAddrPort(lanIP + ":5301"), resolver}}
+		shedsD := []Shed{{Name: "g2", TAP: "shed-tap-1", MAC: g2MAC, IP: g2IP, Profile: Gated}}
+		fullD, err := Render(cfgD, shedsD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mD := NewManager(cfgD, runner, Open)
+		if err := mD.Rebuild(ctx, shedsD); err != nil || !mD.Verified() {
+			t.Fatalf("apply the fourth server's tables: %v (verified %v)", err, mD.Verified())
+		}
+		defer func() {
+			if err := mD.Teardown(ctx); err != nil {
+				t.Errorf("teardown of the fourth server's tables: %v", err)
+			}
+		}()
+		const dnat = "table ip shedtest_out_dnat53 {\n\tchain out {\n\t\ttype nat hook output priority -100; policy accept;\n\t\tip daddr " + wanIP + " tcp dport 5432 dnat to " + lanIP + ":53\n\t}\n}\n"
+		apply(t, dnat)
+		defer apply(t, "add table ip shedtest_out_dnat53\ndelete table ip shedtest_out_dnat53\n")
+		tp.ipn("lan", "route", "add", "203.0.113.1/32", "via", "192.168.77.1")
+		defer tp.ipn("lan", "route", "del", "203.0.113.1/32", "via", "192.168.77.1")
+		expectOut(t, "g2: DNS through its gate", tp.dnsq("g2", gw+":53", "db.example.test", "udp"), "NOERROR ["+wanIP+"]")
+		// The control: the exception as it was (the translated destination
+		// alone) lets the rewritten dial reach the resolver's address.
+		loose := fullD
+		for _, ap := range cfgD.GateUpstreams {
+			loose = replaceRule(t, loose, "inet", "gate_egress",
+				fmt.Sprintf("ct original ip daddr %s ip daddr %s meta l4proto { tcp, udp } th dport %d accept", ap.Addr(), ap.Addr(), ap.Port()),
+				fmt.Sprintf("ip daddr %s meta l4proto { tcp, udp } th dport %d accept", ap.Addr(), ap.Port()))
+		}
+		apply(t, loose)
+		before := tp.talk("g2", wanIP+":5432", "send:ping")
+		if before != "data banner 53" {
+			t.Fatalf("with the translated-destination exception, the rewritten dial is %q, want it to reach the resolver's address: the case proves nothing", before)
+		}
+		apply(t, fullD)
+		expectOut(t, "g2: DNS through its gate (the exception as dialled)", tp.dnsq("g2", gw+":53", "db4.example.test", "udp"), "NOERROR ["+wanIP+"]")
+		after := tp.talk("g2", wanIP+":5432", "send:ping")
+		expectRefused(t, "the gate's dial rewritten to its resolver by the host's OUTPUT DNAT", after)
+		t.Logf("gate_egress resolver exception: as the translated destination, the gate's dial to %s:5432 rewritten to %s:53 reaches it (%s); as the destination dialled, it is refused (%s)", wanIP, lanIP, before, after)
+	})
+	t.Run("two fences, two bridges, one gate user", func(t *testing.T) {
+		tp.t = t
+		// Two servers on one host, each with its own bridge, tables and
+		// gate, both gates running as the same user (the default gate user
+		// is shared). Each server's gate_egress sees the other gate's
+		// packets too: the replies to the other server's guests (in a
+		// private range this server's tables do not know) must pass, and
+		// what either gate dials into a blocked range is refused.
+		uid := exeOwner(t, tp.exe)
+		const (
+			gw2   = "172.31.0.1"
+			g4IP  = "172.31.0.2"
+			g4MAC = "02:fc:00:00:03:58"
+		)
+		ns4 := tp.ns("g4")
+		tp.run("ip", "netns", "add", ns4)
+		defer func() { _ = exec.Command("ip", "netns", "del", ns4).Run() }()
+		tp.ipn("g4", "link", "set", "lo", "up")
+		tp.ipn("host", "link", "add", "shed-br1", "type", "bridge")
+		defer tp.ipn("host", "link", "del", "shed-br1")
+		tp.ipn("host", "addr", "add", gw2+"/24", "dev", "shed-br1")
+		tp.ipn("host", "link", "set", "shed-br1", "up")
+		tp.ipn("host", "link", "add", "shed-tap-9", "type", "veth", "peer", "name", "eth0", "netns", ns4)
+		tp.ipn("host", "link", "set", "shed-tap-9", "master", "shed-br1")
+		tp.ipn("host", "link", "set", "shed-tap-9", "up")
+		tp.ipn("g4", "link", "set", "eth0", "address", g4MAC)
+		tp.ipn("g4", "addr", "add", g4IP+"/24", "dev", "eth0")
+		tp.ipn("g4", "link", "set", "eth0", "up")
+		tp.ipn("g4", "route", "add", "default", "via", gw2)
+
+		portsX := GatePorts{HTTP: 20080, TLS: 20443, TCP: 20000, DNS: 20353}
+		portsY := GatePorts{HTTP: 21080, TLS: 21443, TCP: 21000, DNS: 21353}
+		upstream := netip.MustParseAddrPort(wanIP + ":5300")
+		gtX := tp.startGateAt(gw, portsX, upstream.String(), false, uid)
+		gtX.set(t, gatedStateFor(t, "g2", g2IP, policy.Entry{Host: "web.example.test"}, policy.Entry{Host: "db.example.test", Ports: []int{5432}}))
+		gtY := tp.startGateAt(gw2, portsY, upstream.String(), false, uid)
+		gtY.set(t, gatedStateFor(t, "g4", g4IP, policy.Entry{Host: "web.example.test"}, policy.Entry{Host: "db.example.test", Ports: []int{5432}}))
+		cfgX := Config{ServerName: "shedtestx", Bridge: "shed-br0", Gateway: gw, Gate: portsX, GateUID: uid, GateUpstreams: []netip.AddrPort{upstream}}
+		cfgY := Config{ServerName: "shedtesty", Bridge: "shed-br1", Gateway: gw2, Gate: portsY, GateUID: uid, GateUpstreams: []netip.AddrPort{upstream}}
+		shedsX := []Shed{{Name: "g2", TAP: "shed-tap-1", MAC: g2MAC, IP: g2IP, Profile: Gated}}
+		shedsY := []Shed{{Name: "g4", TAP: "shed-tap-9", MAC: g4MAC, IP: g4IP, Profile: Gated}}
+		var mgrs []*Manager
+		scripts := map[string]string{}
+		for _, f := range []struct {
+			name  string
+			cfg   Config
+			sheds []Shed
+		}{{"x", cfgX, shedsX}, {"y", cfgY, shedsY}} {
+			mg := NewManager(f.cfg, runner, Open)
+			if err := mg.Rebuild(ctx, f.sheds); err != nil || !mg.Verified() {
+				t.Fatalf("apply server %s's tables: %v (verified %v)", f.name, err, mg.Verified())
+			}
+			mgrs = append(mgrs, mg)
+			sc, err := Render(f.cfg, f.sheds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scripts[f.name] = sc
+		}
+		defer func() {
+			for _, mg := range mgrs {
+				if err := mg.Teardown(ctx); err != nil {
+					t.Errorf("teardown: %v", err)
+				}
+			}
+		}()
+		works := func(ns, gwAddr string) string {
+			return tp.talk(ns, anyIP+":80", "http:web.example.test") + " / " + tp.dnsq(ns, gwAddr+":53", "web.example.test", "udp")
+		}
+		const want = "data HTTP/1.1 200 OK / NOERROR [" + wanIP + "]"
+		// The control: server x's gate_egress judging replies (the rule as
+		// it was) refuses server y's gate's replies to g4.
+		apply(t, dropRule(t, scripts["x"], "inet", "gate_egress", "ct direction reply accept"))
+		before := works("g4", gw2)
+		if strings.HasPrefix(before, "data HTTP/1.1 200") {
+			t.Fatalf("with x's gate_egress judging replies, g4 through y's gate is %q: the case proves nothing", before)
+		}
+		apply(t, scripts["x"])
+		after := works("g4", gw2)
+		expectOut(t, "g4 through server y's gate, with server x's fence present", after, want)
+		expectOut(t, "g2 through server x's gate, with server y's fence present", works("g2", gw), want)
+		// What either gate dials into a blocked range is refused: each
+		// gate's dial to db.example.test, rewritten by the host to lan.
+		apply(t, "table ip shedtest_out_dnat2 {\n\tchain out {\n\t\ttype nat hook output priority -100; policy accept;\n\t\tip daddr "+wanIP+" tcp dport 5432 dnat to "+lanIP+":7100\n\t}\n}\n")
+		defer apply(t, "add table ip shedtest_out_dnat2\ndelete table ip shedtest_out_dnat2\n")
+		tp.ipn("lan", "route", "add", "203.0.113.1/32", "via", "192.168.77.1")
+		defer tp.ipn("lan", "route", "del", "203.0.113.1/32", "via", "192.168.77.1")
+		for _, g := range []struct{ ns, gw string }{{"g2", gw}, {"g4", gw2}} {
+			expectOut(t, g.ns+": resolve db.example.test", tp.dnsq(g.ns, g.gw+":53", "db.example.test", "udp"), "NOERROR ["+wanIP+"]")
+			expectRefused(t, g.ns+": its gate's dial rewritten into a blocked range", tp.talk(g.ns, wanIP+":5432", "send:ping"))
+		}
+		t.Logf("two fences, one gate user: with x's gate_egress judging replies, g4 through y's gate is %q; with the replies passed first, %q", before, after)
 	})
 	t.Run("a host whose input policy is drop, with the setup's accepts", func(t *testing.T) {
 		tp.t = t

@@ -55,11 +55,16 @@ type Client struct {
 	// Value type so the zero-value Client{} works in tests.
 	shedLocks lockmap.NamedMutexMap
 
-	// clock is the reservations' clock (nil: time.Now); tests set it.
-	clock func() time.Time
 	// tapCreate and tapDelete replace the TAP device calls in tests.
 	tapCreate func(name string, up bool) error
 	tapDelete func(name string) error
+	// tapIndexOf replaces the TAP index lookup, and writeReservationHook
+	// runs before each reservation write (an error fails it), in tests.
+	tapIndexOf func(name string) (int, error)
+	// resolvConf is the file the gate's resolvers follow (the watch reads
+	// it again on every check); "" (tests) never reads one.
+	resolvConf           string
+	writeReservationHook func(r addrReservation) error
 
 	// netpolLockDir is where the claim on the network policy's table name
 	// is taken ("": netpolicy.DefaultLockDir); tests set their own.
@@ -137,6 +142,10 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 		procCmdline: readProcCmdline,
 	}
 	egress := resolveGateEgress(serverCfg)
+	client.resolvConf = gateEgressResolvConf
+	if client.resolvConf == "" {
+		client.resolvConf = "/etc/resolv.conf"
+	}
 	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway(), egress)
 	client.gate = newGate(client, netMgr.Gateway(), egress)
 
@@ -947,6 +956,10 @@ func (c *Client) recordStaleStopped(name string, seen *Metadata, held bool) {
 	if err := cur.Save(c.cfg.InstanceDir); err != nil {
 		log.Printf("Warning: failed to save updated metadata for %q: %v", name, err)
 	}
+	// A lifecycle change like a stop: a held scan that read the shed as
+	// running before this is stale, so a recovery discards it rather than
+	// push the shed back to the gate after its removal was queued.
+	c.netpolSt.lifecycleGen.Add(1)
 	// Clean up stale health state for the stopped VM
 	if ht := c.credMgr.HealthTracker(); ht != nil {
 		ht.Remove(name)
@@ -1100,15 +1113,10 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 		log.Printf("Warning: failed to delete TAP device %s: %v", meta.TAPDevice, err)
 	}
 
-	if isGated(meta.NetworkProfile) && c.gate != nil {
-		// What the shed sent may still be queued at the gate: its address
-		// is not another shed's until the quarantine ends (it passes from
-		// the shed to the quarantine, never free in between).
-		c.quarantineAddress(meta)
-		c.ReleaseCID(meta.CID)
-	} else {
-		c.UnregisterInstance(name, meta.CID, meta.IPAddress)
-	}
+	// The gate acknowledged forgetting a gated shed only after it dropped
+	// what the shed left queued in its sockets (its barrier): the address
+	// is free for the next shed now.
+	c.UnregisterInstance(name, meta.CID, meta.IPAddress)
 
 	backend.Status(ctx, "Removing volume...")
 	if err := meta.Delete(c.cfg.InstanceDir); err != nil {

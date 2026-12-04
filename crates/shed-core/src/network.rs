@@ -41,6 +41,12 @@ pub const GATE_DOWN: &str = "down";
 pub const FENCE_OPEN: &str = "open";
 pub const FENCE_CLOSED: &str = "closed";
 
+/// A closed fence's reason: a fixed code (the details are in the server's log).
+pub const FENCE_RULES_HELD: &str = "rules_held";
+pub const FENCE_TAP_DOWN: &str = "tap_down";
+pub const FENCE_TABLES_CLAIMED: &str = "tables_claimed";
+pub const FENCE_UNVERIFIED: &str = "fence_unverified";
+
 /// The log route's refusal when too many reads run at once (`429`, with
 /// `Retry-After`): a client asks again later.
 pub const NETWORK_LOG_BUSY: &str = "NETWORK_LOG_BUSY";
@@ -82,7 +88,8 @@ pub struct ShedGateState {
 }
 
 /// The fence's state for one running shed that is not open: [`FENCE_OPEN`] or
-/// [`FENCE_CLOSED`] (with why), or a word a newer server adds.
+/// [`FENCE_CLOSED`] (with a reason code, [`FENCE_RULES_HELD`] and the rest), or a
+/// word a newer server adds.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ShedFenceState {
     pub state: String,
@@ -289,11 +296,7 @@ mod tests {
             serde_json::from_str(fixture!("shed-gated-fence-closed.json")).unwrap();
         let f = s.fence.unwrap();
         assert_eq!(f.state, FENCE_CLOSED);
-        assert!(f
-            .reason
-            .as_deref()
-            .unwrap()
-            .starts_with("the server's network rules are held"));
+        assert_eq!(f.reason.as_deref(), Some(FENCE_RULES_HELD));
         assert_eq!(s.gate.unwrap().state, GATE_LOADED);
     }
 

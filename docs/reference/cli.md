@@ -954,7 +954,7 @@ github   github.com                 80, 443
 ...
 ```
 
-`Fence:` (a running shed that is not open) is `open`, or `closed` with the reason: the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. A shed that is not gated shows its mode and, while it runs, the fence. `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
+`Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. A shed that is not gated shows its mode and, while it runs, the fence. `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
 
 ### shed network log
 
@@ -2133,14 +2133,24 @@ Deletes this server's own nftables tables, `bridge shed_<name>` and
 `[A-Za-z0-9_]` replaced by `_`), which enforce the `isolated`, `gated` and `none` network modes, stops this server's gate, and removes the gate's input accept.
 
 ```bash
-sudo shed-server network teardown [--config <path>]
+sudo shed-server network teardown [--config <path>] [--force]
 ```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--force` | `false` | Delete the tables even when another server on this host owns them (their owner file names another state directory). That server's guarded sheds lose their fence: use it only once its VMs are gone |
 
 Nothing else is touched: not the bridge, not the NAT or `FORWARD` rules, not any
 other table, not another server's gate. The command stops the `shed-gate` process this server's record names (and any other `shed-gate` started with this server's control socket), and deletes the gate's input accept that `shed-server setup` added. A missing table, gate or rule, or a missing `nft` or `iptables`, counts as success. The
 command lists the `isolated`, `gated` and `none` sheds found in this server's metadata, because they
 lose their fence until `shed-server serve` starts again and reinstalls the
 tables. Stop `serve` first: a running server puts the tables back within 30 s.
+Tables another server on this host owns are refused without `--force` (see
+[Two servers on one host](fc-operations.md#two-servers-on-one-host)). A process
+the gate record names that answers on the gate's control socket, but not as the
+recorded gate, is not signalled: the command refuses and names its pid. One
+that does not answer there at all is stopped when its start time, user and
+command line (naming this server's control socket) match the record.
 `make dev-server-down-fc` runs it for the parallel dev server.
 
 ## Utility

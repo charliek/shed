@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -62,7 +63,7 @@ func TestNetworkTeardownDeletesOnlyItsTables(t *testing.T) {
 	cfg := &config.ServerConfig{Name: "mini3-dev", Firecracker: &config.FirecrackerConfig{InstanceDir: dir}}
 	r := &recordingNFT{}
 	var out bytes.Buffer
-	if err := networkTeardown(context.Background(), &out, cfg, r); err != nil {
+	if err := networkTeardown(context.Background(), &out, cfg, r, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(r.calls) != 1 || r.calls[0] != "-f -" {
@@ -79,7 +80,7 @@ func TestNetworkTeardownDeletesOnlyItsTables(t *testing.T) {
 
 	// No nft: success, no calls.
 	r = &recordingNFT{missing: true}
-	if err := networkTeardown(context.Background(), &out, cfg, r); err != nil {
+	if err := networkTeardown(context.Background(), &out, cfg, r, false); err != nil {
 		t.Errorf("missing nft: %v", err)
 	}
 	if len(r.calls) != 0 {
@@ -102,7 +103,7 @@ func TestNetworkTeardownRefusesTablesAServerHolds(t *testing.T) {
 	cfg := &config.ServerConfig{Name: "lab-dev"}
 	r := &recordingNFT{}
 	var out bytes.Buffer
-	err = networkTeardown(context.Background(), &out, cfg, r)
+	err = networkTeardown(context.Background(), &out, cfg, r, false)
 	if !errors.Is(err, netpolicy.ErrClaimed) || !strings.Contains(err.Error(), "shed_lab_dev") || !strings.Contains(err.Error(), `server "lab_dev"`) {
 		t.Fatalf("teardown = %v, want the tables' holder named", err)
 	}
@@ -110,10 +111,46 @@ func TestNetworkTeardownRefusesTablesAServerHolds(t *testing.T) {
 		t.Fatalf("nft calls while another holds the tables: %v", r.calls)
 	}
 	held.Release()
-	if err := networkTeardown(context.Background(), &out, cfg, r); err != nil {
+	if err := networkTeardown(context.Background(), &out, cfg, r, false); err != nil {
 		t.Fatalf("teardown once released: %v", err)
 	}
 	if len(r.calls) != 1 {
 		t.Errorf("calls = %v, want the teardown", r.calls)
+	}
+}
+
+// Tables another server on this host owns (the owner file names another
+// state directory) are refused by the teardown, which runs no nft; with
+// --force they are deleted and the owner file goes with them.
+func TestNetworkTeardownRefusesAnotherServersTables(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the claim is Linux's")
+	}
+	locks := useTeardownLockDir(t)
+	other := netpolicy.NewManager(netpolicy.Config{ServerName: "lab_dev", Owner: netpolicy.OwnerIdentity("/srv/shed-other")}, &recordingNFT{}, netpolicy.Open)
+	if err := other.Claim(locks); err != nil {
+		t.Fatal(err)
+	}
+	other.ReleaseClaim()
+	cfg := &config.ServerConfig{Name: "lab-dev", StateDir: filepath.Join(t.TempDir(), "state")}
+	r := &recordingNFT{}
+	var out bytes.Buffer
+	err := networkTeardown(context.Background(), &out, cfg, r, false)
+	if err == nil || !strings.Contains(err.Error(), netpolicy.OwnerIdentity("/srv/shed-other")) || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("teardown of another server's tables = %v", err)
+	}
+	for _, c := range r.calls {
+		if c == "-f -" {
+			t.Fatalf("the teardown deleted another server's tables: %v", r.calls)
+		}
+	}
+	if err := networkTeardown(context.Background(), &out, cfg, r, true); err != nil {
+		t.Fatalf("teardown --force: %v", err)
+	}
+	if !slices.Contains(r.calls, "-f -") {
+		t.Errorf("--force did not delete the tables: %v", r.calls)
+	}
+	if _, err := os.Stat(filepath.Join(locks, "shed_lab_dev.owner")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the owner file outlived the tables: %v", err)
 	}
 }

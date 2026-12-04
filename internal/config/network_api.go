@@ -71,9 +71,31 @@ const (
 	FenceStateClosed = "closed"
 )
 
+// Fence reasons (ShedFenceState.Reason for a closed fence): fixed codes,
+// never server details (another shed, a process, a TAP or a server name);
+// a client words them, and the details are in the server's log.
+const (
+	// FenceReasonRulesHeld: the server's rules are held (a shed or VM it
+	// cannot account for) and this shed's entry is not vouched for; its TAP
+	// is down until they are rebuilt.
+	FenceReasonRulesHeld = "rules_held"
+	// FenceReasonTAPDown: its TAP is down for now (a gated shed waiting
+	// for the gate to hold the server's state, or a retry under way).
+	FenceReasonTAPDown = "tap_down"
+	// FenceReasonTablesClaimed: another server on the host holds the
+	// tables' name; this server enforces no network mode.
+	FenceReasonTablesClaimed = "tables_claimed"
+	// FenceReasonFenceUnverified: the server's rules are not applied and
+	// verified; the guarded TAPs are down until they are.
+	FenceReasonFenceUnverified = "fence_unverified"
+)
+
+// FenceReasons are the fence's reason codes.
+var FenceReasons = []string{FenceReasonRulesHeld, FenceReasonTAPDown, FenceReasonTablesClaimed, FenceReasonFenceUnverified}
+
 // ShedFenceState is the fence's state for one running guarded shed (the
 // host side, beside the gate's): an additive field, which older clients
-// ignore.
+// ignore. Reason is one of FenceReasons for a closed fence.
 type ShedFenceState struct {
 	State  string `json:"state"`
 	Reason string `json:"reason,omitempty"`

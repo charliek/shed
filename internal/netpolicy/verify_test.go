@@ -513,7 +513,8 @@ table inet shed_lab_dev {
 	}
 
 	chain gate_egress {
-		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+		ct direction reply accept
+		ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		fib daddr type local meta l4proto tcp reject with tcp reset
 		fib daddr type local reject with icmpx admin-prohibited
 		ip daddr @blocked4 meta l4proto tcp reject with tcp reset
@@ -600,9 +601,12 @@ func TestVerifyGatedListing(t *testing.T) {
 		{"gate egress jump removed", "\t\tmeta skuid 997 jump gate_egress\n", "", "chain output has 1 rules, want 2"},
 		{"gate egress jump for another user", "meta skuid 997 jump gate_egress", "meta skuid 998 jump gate_egress", "chain output rule 2 is"},
 		{"gate egress before the delivery to gated sheds", "\t\toifname \"shed-br0\" ip daddr @gated4 jump gated_out\n\t\tmeta skuid 997 jump gate_egress\n", "\t\tmeta skuid 997 jump gate_egress\n\t\toifname \"shed-br0\" ip daddr @gated4 jump gated_out\n", "chain output rule 1 is"},
-		{"gate egress resolver widened", "ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept", "ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport 53 accept", "chain gate_egress rule 1 is"},
-		{"gate egress blocked refusal made an accept", "\t\tip daddr @blocked4 meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 reject with icmpx admin-prohibited\n\t\tmeta nfproto ipv6 drop\n\t}\n\n\tchain gated_out", "\t\tip daddr @blocked4 meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 accept\n\t\tmeta nfproto ipv6 drop\n\t}\n\n\tchain gated_out", "chain gate_egress rule 5 is"},
-		{"gate egress host refusal removed", "\t\tfib daddr type local meta l4proto tcp reject with tcp reset\n\t\tfib daddr type local reject with icmpx admin-prohibited\n\t\tip daddr @blocked4 meta l4proto tcp", "\t\tfib daddr type local meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 meta l4proto tcp", "chain gate_egress has 5 rules, want 6"},
+		{"gate egress resolver widened", "ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept", "ct original ip daddr 127.0.0.53 ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport 53 accept", "chain gate_egress rule 2 is"},
+		{"gate egress resolver as a rewritten destination", "ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto", "ip daddr 127.0.0.53 meta l4proto", "chain gate_egress rule 2 is"},
+		{"gate egress takes every direction", "\t\tct direction reply accept\n", "\t\taccept\n", "chain gate_egress rule 1 is"},
+		{"gate egress judges replies", "\t\tct direction reply accept\n", "", "chain gate_egress has 6 rules, want 7"},
+		{"gate egress blocked refusal made an accept", "\t\tip daddr @blocked4 meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 reject with icmpx admin-prohibited\n\t\tmeta nfproto ipv6 drop\n\t}\n\n\tchain gated_out", "\t\tip daddr @blocked4 meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 accept\n\t\tmeta nfproto ipv6 drop\n\t}\n\n\tchain gated_out", "chain gate_egress rule 6 is"},
+		{"gate egress host refusal removed", "\t\tfib daddr type local meta l4proto tcp reject with tcp reset\n\t\tfib daddr type local reject with icmpx admin-prohibited\n\t\tip daddr @blocked4 meta l4proto tcp", "\t\tfib daddr type local meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 meta l4proto tcp", "chain gate_egress has 6 rules, want 7"},
 		{"gated_out drop made an accept", "admin-prohibited accept\n\t\tdrop\n\t}\n}", "admin-prohibited accept\n\t\taccept\n\t}\n}", "chain gated_out rule 8 is"},
 		{"gated_out gone", "\tchain gated_out {", "\tchain other_out {", "chain gated_out is missing"},
 	} {

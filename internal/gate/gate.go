@@ -132,9 +132,10 @@ func (l Limits) withDefaults() Limits {
 }
 
 // ResolvConfUpstreams are the resolvers a resolv.conf names, as
-// "host:port" (path "" is /etc/resolv.conf). The server reads them once and
-// gives them to the gate (--upstream): the fence lets the gate's own
-// traffic reach these, and nothing else in the blocked ranges.
+// "host:port" (path "" is /etc/resolv.conf). The server reads them at start
+// and again on every table watch, and gives them to the gate (--upstream):
+// the fence lets the gate's own traffic reach these, and nothing else in
+// the blocked ranges.
 func ResolvConfUpstreams(path string) ([]string, error) {
 	if path == "" {
 		path = "/etc/resolv.conf"
@@ -197,6 +198,10 @@ type Config struct {
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	// Logf logs the gate's own trouble (default: nothing).
 	Logf func(format string, args ...any)
+
+	// beforeRead, when set (tests), runs in each listener's loop before it
+	// waits for a connection or datagram.
+	beforeRead func(proto string)
 }
 
 // Addrs are the addresses the gate's listeners are bound to.
@@ -238,6 +243,9 @@ type Gate struct {
 	tcpLns    []net.Listener
 	dnsUDP    net.PacketConn
 	dnsTCP    net.Listener
+	// loops are the running loops of tcpLns, dnsTCP and dnsUDP, in that
+	// order (empty before Serve).
+	loops []*loop
 
 	// dispatchHook, when set (tests), runs between a connection's
 	// admission at accept and its handler.
@@ -326,9 +334,12 @@ func (g *Gate) Listen() error {
 	if g.listening {
 		return nil
 	}
+	if err := barrierHolds(); err != nil {
+		return err
+	}
 	ip := g.cfg.ListenIP.String()
 	bind := func(port int) (net.Listener, error) {
-		return net.Listen("tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
+		return reuseLC.Listen(context.Background(), "tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
 	}
 	var lns []net.Listener
 	fail := func(err error) error {
@@ -354,7 +365,7 @@ func (g *Gate) Listen() error {
 			return fail(err)
 		}
 		dnsPort := l.Addr().(*net.TCPAddr).Port
-		pc, err := net.ListenPacket("udp4", net.JoinHostPort(ip, strconv.Itoa(dnsPort)))
+		pc, err := reuseLC.ListenPacket(context.Background(), "udp4", net.JoinHostPort(ip, strconv.Itoa(dnsPort)))
 		if err == nil {
 			dnsTCP, dnsUDP = l, pc
 			break
@@ -373,8 +384,120 @@ func (g *Gate) Listen() error {
 		HTTP: tcpAP(lns[0]), TLS: tcpAP(lns[1]), TCP: tcpAP(lns[2]), DNSTCP: tcpAP(dnsTCP),
 		DNSUDP: dnsUDP.LocalAddr().(*net.UDPAddr).AddrPort(),
 	}
-	g.guard.setOwnPorts([]uint16{g.addrs.HTTP.Port(), g.addrs.TLS.Port(), g.addrs.TCP.Port(), g.addrs.DNSTCP.Port()})
+	// The listeners take SO_REUSEPORT for the barrier: no other socket
+	// may share their ports.
+	tcpPorts := []uint16{g.addrs.HTTP.Port(), g.addrs.TLS.Port(), g.addrs.TCP.Port(), g.addrs.DNSTCP.Port()}
+	if err := soleBinder(g.cfg.ListenIP, tcpPorts, g.addrs.DNSUDP.Port()); err != nil {
+		for _, l := range lns {
+			_ = l.Close()
+		}
+		_ = dnsUDP.Close()
+		g.tcpLns, g.dnsTCP, g.dnsUDP = nil, nil, nil
+		return err
+	}
+	g.guard.setOwnPorts(tcpPorts)
 	g.listening = true
+	return nil
+}
+
+// reuseLC binds with SO_REUSEPORT.
+var reuseLC = net.ListenConfig{Control: reusePort}
+
+// loop is one listener's accept or read loop.
+type loop struct {
+	// retired: its listener was replaced by the barrier; its close ends
+	// the loop quietly.
+	retired atomic.Bool
+	done    chan struct{}
+}
+
+func newLoop() *loop { return &loop{done: make(chan struct{})} }
+
+// startLoopsLocked starts a loop for each listener (lnMu held).
+func (g *Gate) startLoopsLocked() {
+	handlers := []func(*accepted){g.handleHTTP, g.handleTLS, g.handleTCP}
+	protos := []string{ProtoHTTP, ProtoTLS, ProtoTCP}
+	g.loops = g.loops[:0]
+	for i, l := range g.tcpLns {
+		lp := newLoop()
+		g.loops = append(g.loops, lp)
+		g.wg.Add(1)
+		go g.acceptLoop(lp, l, protos[i], handlers[i])
+	}
+	lt, lu := newLoop(), newLoop()
+	g.loops = append(g.loops, lt, lu)
+	g.wg.Add(2)
+	go g.acceptLoop(lt, g.dnsTCP, ProtoDNS, g.handleDNSTCP)
+	go g.serveUDP(lu, g.dnsUDP)
+}
+
+// recycle is the barrier SetState puts before acknowledging a state that
+// removes a shed: each listener's successor is bound on its port
+// (SO_REUSEPORT) and served, then the listener is closed and its loop
+// waited for. What a removed shed sent and the gate had not read yet (a
+// connection in a listener's accept queue, a datagram in the DNS socket's
+// receive queue) goes with the old socket: the kernel resets the queued
+// connections and drops the queued datagrams. What an old loop read before
+// its socket closed was given its identity under the state before the
+// removal (the removed shed's own), and the removal then revokes it. So
+// nothing the removed shed sent is ever judged as a later holder of its
+// address.
+func (g *Gate) recycle() error {
+	if err := barrierHolds(); err != nil {
+		return err
+	}
+	g.lnMu.Lock()
+	if g.closed.Load() {
+		g.lnMu.Unlock()
+		return ErrClosed
+	}
+	if !g.listening {
+		g.lnMu.Unlock()
+		return nil
+	}
+	var newTCP []net.Listener
+	var newUDP net.PacketConn
+	abort := func(err error) error {
+		for _, l := range newTCP {
+			_ = l.Close()
+		}
+		if newUDP != nil {
+			_ = newUDP.Close()
+		}
+		g.lnMu.Unlock()
+		return fmt.Errorf("gate: barrier: %w", err)
+	}
+	for _, l := range append(append([]net.Listener(nil), g.tcpLns...), g.dnsTCP) {
+		nl, err := reuseLC.Listen(context.Background(), "tcp4", l.Addr().String())
+		if err != nil {
+			return abort(err)
+		}
+		newTCP = append(newTCP, nl)
+	}
+	nu, err := reuseLC.ListenPacket(context.Background(), "udp4", g.dnsUDP.LocalAddr().String())
+	if err != nil {
+		return abort(err)
+	}
+	newUDP = nu
+	oldTCP := append(append([]net.Listener(nil), g.tcpLns...), g.dnsTCP)
+	oldUDP := g.dnsUDP
+	oldLoops := g.loops
+	g.tcpLns, g.dnsTCP, g.dnsUDP = newTCP[:3], newTCP[3], newUDP
+	g.loops = nil
+	if g.serving {
+		g.startLoopsLocked()
+	}
+	for _, lp := range oldLoops {
+		lp.retired.Store(true)
+	}
+	for _, l := range oldTCP {
+		_ = l.Close()
+	}
+	_ = oldUDP.Close()
+	g.lnMu.Unlock()
+	for _, lp := range oldLoops {
+		<-lp.done
+	}
 	return nil
 }
 
@@ -397,15 +520,7 @@ func (g *Gate) Serve(ctx context.Context) error {
 		return errors.New("gate: already served")
 	}
 	g.serving = true
-	handlers := []func(*accepted){g.handleHTTP, g.handleTLS, g.handleTCP}
-	protos := []string{ProtoHTTP, ProtoTLS, ProtoTCP}
-	for i, l := range g.tcpLns {
-		g.wg.Add(1)
-		go g.acceptLoop(l, protos[i], handlers[i])
-	}
-	g.wg.Add(2)
-	go g.acceptLoop(g.dnsTCP, ProtoDNS, g.handleDNSTCP)
-	go g.serveUDP(g.dnsUDP)
+	g.startLoopsLocked()
 	g.lnMu.Unlock()
 
 	var err error
@@ -434,12 +549,16 @@ func (g *Gate) fail(err error) {
 // binds and registers the connection to the incarnation at its source
 // (admitAccepted): a handler that runs late never sees a later
 // incarnation, because SetState has already revoked its connection.
-func (g *Gate) acceptLoop(l net.Listener, proto string, handle func(*accepted)) {
+func (g *Gate) acceptLoop(lp *loop, l net.Listener, proto string, handle func(*accepted)) {
 	defer g.wg.Done()
+	defer close(lp.done)
 	for {
+		if g.cfg.beforeRead != nil {
+			g.cfg.beforeRead(proto)
+		}
 		c, err := l.Accept()
 		if err != nil {
-			if g.closed.Load() {
+			if g.closed.Load() || lp.retired.Load() {
 				return
 			}
 			var ne net.Error

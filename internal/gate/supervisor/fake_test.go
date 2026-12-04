@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -589,6 +590,53 @@ func TestAdoptsItsOwnGateAcrossAServerRestart(t *testing.T) {
 	}
 }
 
+// A change of the gate's resolvers while it runs replaces it: the gated
+// sheds are closed, and the gate starts again with the new ones (and its
+// record names them).
+func TestSetExtraArgsReplacesTheRunningGate(t *testing.T) {
+	w := newFakeWorld(t)
+	cfg := w.config()
+	ctx := context.Background()
+	var mu sync.Mutex
+	var closed []string
+	cfg.OnClosed = func(why string) {
+		mu.Lock()
+		closed = append(closed, why)
+		mu.Unlock()
+	}
+	s := w.newSup(cfg)
+	if err := s.Add(ctx, addrA, shed("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	first := w.current()
+	s.SetExtraArgs(cfg.ExtraArgs)
+	if n, _ := w.count(); n != 1 {
+		t.Fatalf("the same arguments replaced the gate (%d spawns)", n)
+	}
+	s.SetExtraArgs([]string{"--upstream", "192.0.2.53:53"})
+	select {
+	case <-first.exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gate started with the old resolvers was not stopped")
+	}
+	mu.Lock()
+	if len(closed) == 0 || !strings.Contains(closed[0], "resolvers changed") {
+		t.Errorf("the gated sheds were not closed: %v", closed)
+	}
+	mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.Open() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !s.Open() {
+		t.Fatal("the gate did not start again with the new resolvers")
+	}
+	rec, err := readRecord(cfg.RecordPath)
+	if err != nil || rec == nil || !slices.Equal(rec.Args, []string{"--upstream", "192.0.2.53:53"}) {
+		t.Fatalf("record after the restart = %+v, %v", rec, err)
+	}
+}
+
 func TestAdoptionRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -669,6 +717,17 @@ func TestAdoptionRefusals(t *testing.T) {
 			},
 			gateStopped: true,
 			log:         "and the config says",
+		},
+		{
+			// The host's resolvers changed while the server was down: the
+			// gate still asks the old ones, which the fence no longer
+			// lets it reach.
+			name: "other resolvers",
+			edit: func(_ *fakeWorld, _ *Record, cfg *Config) {
+				cfg.ExtraArgs = []string{"--upstream", "192.0.2.53:53"}
+			},
+			gateStopped: true,
+			log:         "the host's resolvers changed",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

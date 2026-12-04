@@ -277,13 +277,15 @@ def test_a_gate_that_is_not_loaded_says_the_shed_is_closed(r: Rig, state, reason
 @pytest.mark.parametrize("shed", ["gated-box", "iso-box"])
 def test_a_closed_fence_says_the_shed_has_no_network(r: Rig, shed: str):
     # The host's rules keep the shed closed (its TAP held down) while the gate, for a
-    # gated shed, still holds its policy: the fence's warning leads, with its reason.
-    reason = "its TAP is held down while the rules are held"
+    # gated shed, still holds its policy: the fence's warning leads, its reason code
+    # in words.
     with r.mock._lock:
-        r.mock.network_fence[shed] = {"state": "closed", "reason": reason}
+        r.mock.network_fence[shed] = {"state": "closed", "reason": "rules_held"}
     d = r.open(shed)
-    assert d["warnings"][0] == {"kind": "fence", "text": f"This shed has no network for now: {reason}"}, \
-        d["warnings"]
+    assert d["warnings"][0] == {
+        "kind": "fence",
+        "text": "This shed has no network for now: the server's network rules are held, "
+                "and this shed's are not vouched for."}, d["warnings"]
     _shot(r, f"b6-network-fence-{shed}.png", shed)
 
 

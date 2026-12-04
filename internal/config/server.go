@@ -774,6 +774,18 @@ func (c *ServerConfig) validateNetworkSurface() error {
 	return nil
 }
 
+// ServerStateDir is the directory state_dir names: as set, or (empty)
+// /etc/shed as root and ~/.shed otherwise.
+func (c *ServerConfig) ServerStateDir() string {
+	if c != nil && c.StateDir != "" {
+		return ExpandPath(c.StateDir)
+	}
+	if os.Getuid() == 0 {
+		return "/etc/shed"
+	}
+	return ExpandPath("~/.shed")
+}
+
 // validateStateDir refuses a relative state_dir: it would resolve against
 // whatever directory serve was started from. Shared by Validate and
 // ValidateNoHostCoupling.

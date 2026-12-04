@@ -12,8 +12,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/vishvananda/netlink"
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
@@ -119,6 +122,8 @@ func (g *fakeGate) Hold(context.Context) (func(), error) {
 
 func (g *fakeGate) Close() {}
 
+func (g *fakeGate) SetExtraArgs(args []string) { g.record("args " + strings.Join(args, " ")) }
+
 func (g *fakeGate) callList() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -168,13 +173,12 @@ func TestGateForgetsTheShedBeforeItsAddressIsReleased(t *testing.T) {
 	if c.netpol.IsGuarded("gated1") {
 		t.Error("the fence entry outlived the delete")
 	}
-	// The address is the quarantine's now (addressQuarantine), not the
-	// shed's.
+	// The gate acknowledged after its barrier: the address is free.
 	c.mu.Lock()
-	owner := c.usedIPs[meta.IPAddress]
+	owner, held := c.usedIPs[meta.IPAddress]
 	c.mu.Unlock()
-	if owner != reservedOwner("gated1") {
-		t.Errorf("the address's owner after the delete is %q, want the quarantine", owner)
+	if held {
+		t.Errorf("the address is still held after an acknowledged delete (owner %q)", owner)
 	}
 }
 
@@ -612,26 +616,59 @@ func TestGateEgressFromStart(t *testing.T) {
 }
 
 // tapRecorder replaces c's TAP device calls, recording them.
-func tapRecorder(c *Client) func() []string {
-	var mu sync.Mutex
-	var calls []string
+func tapRecorder(c *Client) func() []string { return newTAPFake(c).list }
+
+// tapFake is the TAP devices of a test: each create gives the TAP a new
+// interface index, a delete removes it.
+type tapFake struct {
+	mu    sync.Mutex
+	calls []string
+	index map[string]int
+	next  int
+}
+
+func newTAPFake(c *Client) *tapFake {
+	f := &tapFake{index: map[string]int{}, next: 10}
 	c.tapCreate = func(name string, up bool) error {
-		mu.Lock()
-		defer mu.Unlock()
-		calls = append(calls, fmt.Sprintf("create %s up=%v", name, up))
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, fmt.Sprintf("create %s up=%v", name, up))
+		f.next++
+		f.index[name] = f.next
 		return nil
 	}
 	c.tapDelete = func(name string) error {
-		mu.Lock()
-		defer mu.Unlock()
-		calls = append(calls, "delete "+name)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, "delete "+name)
+		delete(f.index, name)
 		return nil
 	}
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(calls)
+	c.tapIndexOf = func(name string) (int, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		idx, ok := f.index[name]
+		if !ok {
+			return 0, netlink.LinkNotFoundError{}
+		}
+		return idx, nil
 	}
+	return f
+}
+
+func (f *tapFake) list() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+// replace makes name another device (as another server's TAP of that
+// name would be).
+func (f *tapFake) replace(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next++
+	f.index[name] = f.next
 }
 
 // gatedCreateUpToTheGate runs a gated create's network allocation and its
@@ -653,14 +690,12 @@ func gatedCreateUpToTheGate(t *testing.T, c *Client, name string, cleanup *backe
 // is sent (an Add that fails after sending may have reached it), and when
 // the removal is neither acknowledged nor followed by a verified stop, the
 // fence entry, the TAP and the address are kept and reserved (on disk, so a
-// restart keeps it); the watch retries the removal, and once it is
-// acknowledged they go, the address after its quarantine.
+// restart keeps it); the retry loop retries the removal, and once it is
+// acknowledged they go.
 func TestAFailedGatedCreateKeepsTheAddressUntilTheGateForgetsIt(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
 	_, _ = withFakeNetpol(c, netpolicy.Open)
 	taps := tapRecorder(c)
-	now := time.Now()
-	c.clock = func() time.Time { return now }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
@@ -699,28 +734,18 @@ func TestAFailedGatedCreateKeepsTheAddressUntilTheGateForgetsIt(t *testing.T) {
 		t.Errorf("the next allocation = %s, %v; want another address", ip, err)
 	}
 
-	// The watch retries; once acknowledged: the fence entry and TAP go,
-	// and the address only after the quarantine.
-	g.mu.Lock()
-	g.rmErr = nil
-	g.mu.Unlock()
+	// The retry loop retries; once acknowledged: the fence entry, the TAP
+	// and the address go.
+	g.acknowledge()
 	c.retryReservations(ctx)
 	if c.netpol.IsGuarded("g") || !slices.Contains(taps(), "delete "+meta.TAPDevice) {
 		t.Errorf("after the acknowledged retry: fence entry %v, TAP calls %v", c.netpol.IsGuarded("g"), taps())
 	}
 	c.mu.Lock()
-	owner = c.usedIPs[meta.IPAddress]
-	c.mu.Unlock()
-	if owner != reservedOwner("g") {
-		t.Errorf("released before the quarantine ended (%q)", owner)
-	}
-	now = now.Add(addressQuarantine)
-	c.retryReservations(ctx)
-	c.mu.Lock()
 	_, held = c.usedIPs[meta.IPAddress]
 	c.mu.Unlock()
 	if held {
-		t.Error("still reserved after the quarantine")
+		t.Error("still reserved after the gate forgot it")
 	}
 	if left := c.reservations(); len(left) != 0 {
 		t.Errorf("reservations left: %+v", left)
@@ -728,13 +753,12 @@ func TestAFailedGatedCreateKeepsTheAddressUntilTheGateForgetsIt(t *testing.T) {
 }
 
 // A failed create whose gate removal is acknowledged releases its fence
-// entry and TAP, and its address after the quarantine.
-func TestAFailedGatedCreateQuarantinesItsAddress(t *testing.T) {
+// entry, TAP and address at once: the gate dropped what it left queued
+// before acknowledging (its barrier).
+func TestAFailedGatedCreateReleasesItsAddressOnceTheGateForgetsIt(t *testing.T) {
 	c, _ := newP9TeardownClient(t)
 	_, _ = withFakeNetpol(c, netpolicy.Open)
 	taps := tapRecorder(c)
-	now := time.Now()
-	c.clock = func() time.Time { return now }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
@@ -747,54 +771,256 @@ func TestAFailedGatedCreateQuarantinesItsAddress(t *testing.T) {
 		t.Errorf("fence entry %v, TAP calls %v; want both gone", c.netpol.IsGuarded("g"), taps())
 	}
 	c.mu.Lock()
-	owner := c.usedIPs[meta.IPAddress]
+	owner, held := c.usedIPs[meta.IPAddress]
 	c.mu.Unlock()
-	if owner != reservedOwner("g") {
-		t.Errorf("the address is %q right after the rollback, want quarantined", owner)
+	if held {
+		t.Errorf("the address is %q right after the rollback, want free", owner)
 	}
 }
 
-// After a gated shed's delete (the gate acknowledged), its address is not
-// given to another shed until the quarantine ends (addressQuarantine): what
-// it sent may still be queued at the gate.
-func TestADeletedGatedShedsAddressIsQuarantined(t *testing.T) {
-	c, cfg := newP9TeardownClient(t)
+// reserveFailedCreate runs a gated create whose Add and removal both fail:
+// its address, TAP and fence entry are reserved.
+func reserveFailedCreate(t *testing.T, c *Client, name string) (*Metadata, *fakeGate) {
+	t.Helper()
+	g := &fakeGate{
+		addErr: fmt.Errorf("%w: the gate did not acknowledge", config.ErrNetworkEnforcementUnavailableSentinel),
+		rmErr:  fmt.Errorf("%w: the gate did not acknowledge and could not be stopped", config.ErrNetworkEnforcementUnavailableSentinel),
+	}
+	c.gate = g
+	cleanup := backend.NewCleanup()
+	meta := gatedCreateUpToTheGate(t, c, name, cleanup)
+	cleanup.Run()
+	return meta, g
+}
+
+func (g *fakeGate) acknowledge() {
+	g.mu.Lock()
+	g.rmErr = nil
+	g.mu.Unlock()
+}
+
+// The gate's acknowledgement is written before the TAP is deleted: when
+// that write fails, the TAP stays (a crash then never replays a removal
+// whose TAP may be another's by then), and the write is retried.
+func TestAReservationRecordsTheAcknowledgementBeforeTheTAPGoes(t *testing.T) {
+	c, _ := newP9TeardownClient(t)
 	_, _ = withFakeNetpol(c, netpolicy.Open)
-	tapRecorder(c)
-	now := time.Now()
-	c.clock = func() time.Time { return now }
-	meta := writeNetInstance(t, cfg.InstanceDir, "gated1", config.StatusStopped, "gated", 0)
-	c.RegisterInstance(meta.Name, meta.CID, meta.IPAddress)
+	taps := tapRecorder(c)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
-	c.gate = &fakeGate{}
-	if err := c.DeleteShed(ctx, "gated1"); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 3; i++ {
-		_, ip, err := c.AllocateNetwork(fmt.Sprintf("next%d", i))
-		if err != nil {
-			t.Fatal(err)
+	meta, g := reserveFailedCreate(t, c, "g")
+	var failWrites atomic.Bool
+	c.writeReservationHook = func(addrReservation) error {
+		if failWrites.Load() {
+			return errors.New("disk full")
 		}
-		if ip == meta.IPAddress {
-			t.Fatalf("the address %s was handed out within the quarantine", ip)
-		}
+		return nil
 	}
-	now = now.Add(addressQuarantine - time.Second)
+	g.acknowledge()
+	failWrites.Store(true)
 	c.retryReservations(ctx)
-	c.mu.Lock()
-	owner := c.usedIPs[meta.IPAddress]
-	c.mu.Unlock()
-	if owner != reservedOwner("gated1") {
-		t.Fatalf("released before the quarantine ended (%q)", owner)
+	if slices.Contains(taps(), "delete "+meta.TAPDevice) {
+		t.Fatalf("the TAP was deleted before the acknowledgement was written: %v", taps())
 	}
-	now = now.Add(time.Second)
+	if rs := c.reservations(); len(rs) != 1 || !rs[0].Pending {
+		t.Fatalf("on disk = %+v, want the pending record kept", rs)
+	}
+	failWrites.Store(false)
+	c.retryReservations(ctx)
+	if !slices.Contains(taps(), "delete "+meta.TAPDevice) {
+		t.Errorf("the TAP was not deleted once the acknowledgement was written: %v", taps())
+	}
+	if rs := c.reservations(); len(rs) != 0 {
+		t.Errorf("reservations left: %+v", rs)
+	}
+}
+
+// A reserved TAP that is another device by now (another server's of the
+// same name) is never deleted by the retry.
+func TestAReservationDeletesOnlyTheTAPItMade(t *testing.T) {
+	c, _ := newP9TeardownClient(t)
+	_, _ = withFakeNetpol(c, netpolicy.Open)
+	tf := newTAPFake(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	meta, g := reserveFailedCreate(t, c, "g")
+	tf.replace(meta.TAPDevice)
+	g.acknowledge()
+	c.retryReservations(ctx)
+	if slices.Contains(tf.list(), "delete "+meta.TAPDevice) {
+		t.Fatalf("a TAP that is another device now was deleted: %v", tf.list())
+	}
+	c.mu.Lock()
+	_, held := c.usedIPs[meta.IPAddress]
+	c.mu.Unlock()
+	if held || len(c.reservations()) != 0 {
+		t.Errorf("the reservation was not ended (address held %v)", held)
+	}
+}
+
+// A reservation whose write failed is kept in memory and written again on
+// the next retry; once the gate forgets it, it ends and the allocator's
+// skip goes with it.
+func TestAnUnwrittenReservationIsWrittenAgainAndEnds(t *testing.T) {
+	c, _ := newP9TeardownClient(t)
+	_, _ = withFakeNetpol(c, netpolicy.Open)
+	tapRecorder(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	var failWrites atomic.Bool
+	failWrites.Store(true)
+	c.writeReservationHook = func(addrReservation) error {
+		if failWrites.Load() {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	meta, g := reserveFailedCreate(t, c, "g")
+	if rs := c.reservations(); len(rs) != 0 {
+		t.Fatalf("on disk = %+v with the write failing", rs)
+	}
+	failWrites.Store(false)
+	c.retryReservations(ctx)
+	if rs := c.reservations(); len(rs) != 1 || rs[0].IP != meta.IPAddress || !rs[0].Pending {
+		t.Fatalf("after the retry, on disk = %+v; want the pending reservation written", rs)
+	}
+	g.acknowledge()
 	c.retryReservations(ctx)
 	c.mu.Lock()
 	_, held := c.usedIPs[meta.IPAddress]
 	c.mu.Unlock()
-	if held {
-		t.Error("still reserved after the quarantine")
+	if held || len(c.reservations()) != 0 {
+		t.Errorf("after the acknowledgement: address held %v, reservations %+v", held, c.reservations())
+	}
+}
+
+// At start, a pending reservation keeps its address, its TAP (still the
+// create's) is set down, and the fence has it as none until the gate
+// forgets it.
+func TestAPendingReservationIsFencedAsNoneAtStart(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	_, _ = withFakeNetpol(c, netpolicy.Open)
+	tf := newTAPFake(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.StartNetworkPolicy(ctx)
+	meta, _ := reserveFailedCreate(t, c, "g")
+	cancel()
+	c.netpol.ReleaseClaim()
+
+	c2, _ := newP9TeardownClient(t)
+	c2.cfg = cfg
+	c2.usedIPs = map[string]string{}
+	c2.loadReservations()
+	f2, _ := withFakeNetpol(c2, netpolicy.Open)
+	c2.tapIndexOf = c.tapIndexOf
+	c2.tapDelete = c.tapDelete
+	var mu sync.Mutex
+	var links []string
+	c2.setLinkState = func(name string, up bool) error {
+		mu.Lock()
+		defer mu.Unlock()
+		links = append(links, fmt.Sprintf("%s up=%v", name, up))
+		return nil
+	}
+	g2 := &fakeGate{rmErr: errors.New("no acknowledgement")}
+	c2.gate = g2
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	c2.StartNetworkPolicy(ctx2)
+	if c2.usedIPs[meta.IPAddress] != reservedOwner("g") {
+		t.Errorf("the address after a restart is %q, want reserved", c2.usedIPs[meta.IPAddress])
+	}
+	mu.Lock()
+	down := slices.Contains(links, meta.TAPDevice+" up=false")
+	mu.Unlock()
+	if !down {
+		t.Errorf("the reserved TAP was not set down at start: %v", links)
+	}
+	var entry *netpolicy.Shed
+	for _, s := range c2.netpol.Guarded() {
+		if s.Name == "g" {
+			entry = &s
+		}
+	}
+	if entry == nil || entry.Profile != netpolicy.None || entry.TAP != meta.TAPDevice || entry.IP != meta.IPAddress {
+		t.Fatalf("the reserved TAP's fence entry at start = %+v, want none", entry)
+	}
+	if !strings.Contains(f2.last(t), meta.TAPDevice) {
+		t.Errorf("the installed tables do not fence %s", meta.TAPDevice)
+	}
+	g2.acknowledge()
+	c2.retryReservations(ctx2)
+	if c2.netpol.IsGuarded("g") || !slices.Contains(tf.list(), "delete "+meta.TAPDevice) {
+		t.Errorf("after the acknowledgement: fence entry %v, TAP calls %v", c2.netpol.IsGuarded("g"), tf.list())
+	}
+}
+
+// The host's resolvers change while the server runs: the watch renders the
+// fence with the new ones first, and only once that apply is done gives
+// the gate them (it is started again).
+func TestTheGatesResolversFollowTheHost(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f := &fakeNFT{}
+	c.netpol = netpolicy.NewManager(netpolicy.Config{
+		ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1",
+		Gate:    netpolicy.GatePorts{HTTP: 15080, TLS: 15443, TCP: 15000, DNS: 15353},
+		GateUID: 997, GateUpstreams: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.53:53")},
+	}, f, netpolicy.Open)
+	c.netpolLockDir = cfg.InstanceDir + ".locks"
+	c.procRoot = cfg.InstanceDir + ".proc"
+	if err := os.MkdirAll(c.procRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeNetInstance(t, cfg.InstanceDir, "g", config.StatusStopped, "gated", 0)
+	g := &fakeGate{open: true}
+	c.gate = g
+	resolv := filepath.Join(t.TempDir(), "resolv.conf")
+	write := func(ns string) {
+		if err := os.WriteFile(resolv, []byte("nameserver "+ns+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("127.0.0.53")
+	c.resolvConf = resolv
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	c.checkNetworkPolicy(ctx)
+	if slices.ContainsFunc(g.callList(), func(s string) bool { return strings.HasPrefix(s, "args ") }) {
+		t.Fatalf("the gate was given resolvers with none changed: %v", g.callList())
+	}
+
+	write("192.0.2.53")
+	before := len(f.scripts)
+	c.checkNetworkPolicy(ctx)
+	calls := g.callList()
+	if !slices.Contains(calls, "args --upstream 192.0.2.53:53") {
+		t.Fatalf("the gate was not given the new resolver: %v", calls)
+	}
+	f.mu.Lock()
+	if len(f.scripts) <= before || !strings.Contains(f.scripts[len(f.scripts)-1], "192.0.2.53") {
+		t.Errorf("the fence was not rendered with the new resolver")
+	}
+	f.mu.Unlock()
+	// A failed apply gives the gate nothing (it would ask a resolver the
+	// fence refuses); the next check retries both.
+	write("198.51.100.53")
+	f.mu.Lock()
+	f.applyErr = errors.New("nft: busy")
+	f.mu.Unlock()
+	c.checkNetworkPolicy(ctx)
+	if slices.Contains(g.callList(), "args --upstream 198.51.100.53:53") {
+		t.Fatalf("the gate was given a resolver the fence does not allow yet: %v", g.callList())
+	}
+	f.mu.Lock()
+	f.applyErr = nil
+	f.mu.Unlock()
+	c.checkNetworkPolicy(ctx)
+	c.checkNetworkPolicy(ctx)
+	if !slices.Contains(g.callList(), "args --upstream 198.51.100.53:53") {
+		t.Fatalf("the gate was not given the resolver once the fence allowed it: %v", g.callList())
 	}
 }

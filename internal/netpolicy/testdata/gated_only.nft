@@ -139,7 +139,8 @@ table inet shed_lab_dev {
 		meta skuid 997 jump gate_egress
 	}
 	chain gate_egress {
-		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+		ct direction reply accept
+		ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
 		fib daddr type local meta l4proto tcp reject with tcp reset
 		fib daddr type local reject with icmpx admin-prohibited
 		ip daddr @blocked4 meta l4proto tcp reject with tcp reset

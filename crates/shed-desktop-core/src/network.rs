@@ -28,8 +28,9 @@ use shed_core::http::ApiFailure;
 use shed_core::models::display_source_text;
 use shed_core::network::{
     NetworkLog, NetworkLogLine, NetworkRuleSet, ShedNetwork, FEATURE_NETWORK_RULES, FENCE_OPEN,
-    GATE_DOWN, GATE_LOADED, GATE_REFUSED, MODE_GATED, MODE_ISOLATED, MODE_NONE, MODE_OPEN,
-    NETWORK_LOG_BUSY, VERDICT_DENY, VERDICT_WOULD_DENY,
+    FENCE_RULES_HELD, FENCE_TABLES_CLAIMED, FENCE_TAP_DOWN, FENCE_UNVERIFIED, GATE_DOWN,
+    GATE_LOADED, GATE_REFUSED, MODE_GATED, MODE_ISOLATED, MODE_NONE, MODE_OPEN, NETWORK_LOG_BUSY,
+    VERDICT_DENY, VERDICT_WOULD_DENY,
 };
 
 /// The most refusals read (and so folded) for one shed: the newest fifty.
@@ -313,16 +314,16 @@ fn fence_warning(state: &str, reason: Option<&str>) -> Option<String> {
     if state == FENCE_OPEN {
         return None;
     }
-    let lead = "This shed has no network for now".to_string();
-    Some(
-        match reason
-            .map(|r| clean(r, REASON_MAX))
-            .filter(|r| !r.is_empty())
-        {
-            Some(r) => format!("{lead}: {r}"),
-            None => format!("{lead}."),
-        },
-    )
+    let lead = "This shed has no network for now";
+    let why = match reason.unwrap_or("") {
+        "" => return Some(format!("{lead}.")),
+        FENCE_RULES_HELD => "the server's network rules are held, and this shed's are not vouched for".to_string(),
+        FENCE_TAP_DOWN => "its link is down until the gate holds its rules".to_string(),
+        FENCE_TABLES_CLAIMED => "another server on this host holds the network tables' name, so this server enforces no network mode".to_string(),
+        FENCE_UNVERIFIED => "the server's network rules are not applied and verified yet".to_string(),
+        other => format!("reason {}", clean(other, 32)),
+    };
+    Some(format!("{lead}: {why}."))
 }
 
 /// The view of a status from a server with the network routes.
@@ -1104,7 +1105,7 @@ mod tests {
         assert_eq!(kinds, ["fence", "missing_set"]);
         assert_eq!(
             v["warnings"][0]["words"],
-            "This shed has no network for now: the server's network rules are held (a shed's record cannot be read): no guarded shed's TAP comes up until every shed can be read"
+            "This shed has no network for now: the server's network rules are held, and this shed's are not vouched for."
         );
         assert_eq!(v["fence"]["state"], "closed");
         assert_eq!(v["gate"]["state"], "loaded");
@@ -1123,9 +1124,20 @@ mod tests {
             .iter()
             .all(|w| w["kind"] != "fence"));
         assert_eq!(
-            fence_warning("starting", None).unwrap(),
+            fence_warning("closed", None).unwrap(),
             "This shed has no network for now."
         );
+        for (code, words) in [
+            (FENCE_TAP_DOWN, "its link is down until the gate holds its rules"),
+            (FENCE_TABLES_CLAIMED, "another server on this host holds the network tables' name, so this server enforces no network mode"),
+            (FENCE_UNVERIFIED, "the server's network rules are not applied and verified yet"),
+            ("some_new_code", "reason some_new_code"),
+        ] {
+            assert_eq!(
+                fence_warning("closed", Some(code)).unwrap(),
+                format!("This shed has no network for now: {words}.")
+            );
+        }
     }
 
     #[test]

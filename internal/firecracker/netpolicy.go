@@ -114,14 +114,25 @@ type netpolState struct {
 	// address release among them) and for writing by a held rebuild's
 	// recovery, from its fence apply until the gate has its push
 	// (retryHeldRebuild): no change runs between the two, so the pushed
-	// state is never older than the shed records. The recovery only
-	// tries it (it never waits behind a long create).
+	// state is never older than the shed records. The recovery asks for it
+	// with a blocking writer lock in its own goroutine (recoveryLock): new
+	// lifecycle changes then wait (sync.RWMutex blocks new readers behind
+	// a waiting writer), so overlapping changes cannot starve it, and the
+	// watch never waits behind a long create.
 	lifecycleMu sync.RWMutex
+	// lockReq is the recovery's request for lifecycleMu (nil: none).
+	lockReq *lifecycleLockRequest
 	// lifecycleGen counts finished lifecycle changes. A held scan notes it
 	// before it reads; a recovery whose scan saw another count discards it.
 	lifecycleGen atomic.Uint64
 	// reserveMu lets one retry of the address reservations run at a time.
 	reserveMu sync.Mutex
+	// resolversPending: the host's resolvers changed and the gate has not
+	// been given them yet (followResolvers).
+	resolversPending bool
+	// unsaved are the reservations whose write failed, by address: kept
+	// in memory and written again on every retry tick.
+	unsaved map[string]addrReservation
 	// rollbacks are the gated creates under way, by name (gatedRollback).
 	rollbacks map[string]*gatedRollback
 }
@@ -165,6 +176,9 @@ func newNetworkPolicy(cfg *config.FirecrackerConfig, serverCfg *config.ServerCon
 	gp := serverCfg.GatePorts()
 	return netpolicy.NewManager(netpolicy.Config{
 		ServerName: serverCfg.Name,
+		// Written beside the tables' claim: a server that finds another's
+		// identity there while the tables exist touches none of them.
+		Owner:      netpolicy.OwnerIdentity(serverCfg.ServerStateDir()),
 		Bridge:     cfg.BridgeName,
 		Gateway:    gateway,
 		AllowCIDRs: serverCfg.NetworkAllowCIDRs(),
@@ -277,6 +291,10 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, rec
 			sheds = append(sheds, s)
 		}
 	}
+	// A failed gated create whose gate removal is not acknowledged keeps
+	// its address and TAP (reserveForGate): fenced as none, and at start
+	// (logErrors) its TAP set down, until the gate forgets it.
+	sheds = append(sheds, c.reservedSheds(records, logErrors)...)
 	if len(unreadable) > 0 {
 		return sheds, records, fmt.Sprintf("the metadata of shed(s) %s could not be read", strings.Join(unreadable, ", "))
 	}
@@ -479,6 +497,7 @@ func (c *Client) StartNetworkPolicy(ctx context.Context) {
 	// gated sheds' state (none: no gate runs).
 	c.startGate(ctx, records)
 	go c.networkPolicyLoop(ctx, networkPolicyFastInterval, networkPolicyCheckInterval)
+	go c.retryLoop(ctx, networkPolicyFastInterval)
 }
 
 // holdNetworkPolicy holds the rules at start: the Manager keeps this
@@ -671,6 +690,68 @@ func (c *Client) heldScanResult() (res heldScan, ok bool) {
 	}
 }
 
+// lifecycleLockRequest is a held recovery's request for the lifecycle
+// lock for writing: a goroutine waits for it (blocking), and the next watch
+// tick takes it. One the tick does not take within lifecycleHandoff is
+// given back.
+type lifecycleLockRequest struct {
+	state int // lockWaiting, lockGranted, lockTaken, lockAbandoned
+}
+
+const (
+	lockWaiting = iota
+	lockGranted
+	lockTaken
+	lockAbandoned
+)
+
+// lifecycleHandoff is how long a granted lifecycle lock waits for the
+// watch tick to take it before it is given back.
+var lifecycleHandoff = 5 * time.Second
+
+// recoveryLock returns true when the recovery now holds the lifecycle lock
+// for writing (the caller unlocks it). Otherwise it has asked for it: a
+// goroutine waits for it, and a later tick takes it.
+func (c *Client) recoveryLock() bool {
+	c.netpolSt.mu.Lock()
+	req := c.netpolSt.lockReq
+	if req != nil && req.state == lockGranted {
+		req.state = lockTaken
+		c.netpolSt.lockReq = nil
+		c.netpolSt.mu.Unlock()
+		return true
+	}
+	if req != nil {
+		c.netpolSt.mu.Unlock()
+		return false
+	}
+	// Taken at once when no change runs.
+	if c.netpolSt.lifecycleMu.TryLock() {
+		c.netpolSt.mu.Unlock()
+		return true
+	}
+	req = &lifecycleLockRequest{}
+	c.netpolSt.lockReq = req
+	c.netpolSt.mu.Unlock()
+	go func() {
+		c.netpolSt.lifecycleMu.Lock()
+		c.netpolSt.mu.Lock()
+		req.state = lockGranted
+		c.netpolSt.mu.Unlock()
+		time.Sleep(lifecycleHandoff)
+		c.netpolSt.mu.Lock()
+		defer c.netpolSt.mu.Unlock()
+		if req.state == lockGranted {
+			req.state = lockAbandoned
+			if c.netpolSt.lockReq == req {
+				c.netpolSt.lockReq = nil
+			}
+			c.netpolSt.lifecycleMu.Unlock()
+		}
+	}()
+	return false
+}
+
 // retryHeldRebuild ends a hold when every shed can now be read and every VM
 // process of this server is explained by a readable record (no orphan is
 // left: each has exited or its record reads again). The complete state is
@@ -686,6 +767,12 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	return c.recoverFromScan(ctx, scan, false)
+}
+
+// recoverFromScan is retryHeldRebuild with a scan; locked: the caller holds
+// the lifecycle lock for writing (and the scan was read under it).
+func (c *Client) recoverFromScan(ctx context.Context, scan heldScan, locked bool) bool {
 	// An orphan whose record reads again is no longer one; one the scan
 	// finds for the first time is set down at once.
 	for _, p := range c.orphanList() {
@@ -723,14 +810,27 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	// No lifecycle change runs from here until the gate has the push: one
 	// between the apply and the push could release an address (a delete
 	// the gate acknowledged) that the push then gives back to the shed
-	// that had it. One under way now, or finished since the scan read the
-	// records, makes this scan stale: the next tick scans again.
-	if !c.netpolSt.lifecycleMu.TryLock() {
-		return false
-	}
-	defer c.netpolSt.lifecycleMu.Unlock()
-	if gen := c.netpolSt.lifecycleGen.Load(); gen != scan.gen {
-		log.Printf("Network policy: a shed changed while the held rules' scan ran; scanning again before the hold ends")
+	// that had it. The lock is asked for (recoveryLock) and taken by a
+	// later tick once granted. One finished since the scan read the
+	// records makes the scan stale: the records are read again under the
+	// lock, where nothing changes them.
+	if !locked {
+		if !c.recoveryLock() {
+			return false
+		}
+		defer c.netpolSt.lifecycleMu.Unlock()
+		if gen := c.netpolSt.lifecycleGen.Load(); gen != scan.gen {
+			log.Printf("Network policy: a shed changed while the held rules' scan ran; scanning again under the lifecycle lock before the hold ends")
+			c.netpolSt.mu.Lock()
+			c.netpolSt.scan = nil
+			c.netpolSt.mu.Unlock()
+			fresh, ok := c.heldScanResult()
+			if !ok {
+				return false
+			}
+			return c.recoverFromScan(ctx, fresh, true)
+		}
+	} else if gen := c.netpolSt.lifecycleGen.Load(); gen != scan.gen {
 		return false
 	}
 	// The gated sheds go down before the rebuild, and come up only once it
@@ -887,8 +987,7 @@ func (c *Client) checkNetworkPolicy(ctx context.Context) {
 		return
 	}
 	defer c.retryOpenRecovery()
-	defer c.retryGateStale(ctx)
-	defer c.retryReservations(ctx)
+	c.followResolvers(ctx)
 	if c.netpol.Held() != "" {
 		if _, err := c.netpol.Check(ctx, netpolicy.FastCheckLimit); err != nil {
 			log.Printf("ERROR: network policy: %v; setting every TAP of tables %s down", err, c.netpol.TableName())

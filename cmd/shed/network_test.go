@@ -484,13 +484,16 @@ func TestRenderShedNetworkFence(t *testing.T) {
 	renderShedNetwork(&buf, &resp)
 	out := buf.String()
 	for _, want := range []string{
-		"Fence:      closed (the shed has no network for now): the server's network rules are held",
+		"Fence:      closed (the shed has no network for now): the server's network rules are held and this shed's are not vouched for (see the server's log)",
 		"Reaches:    nothing for now: the fence has closed it",
 		"Gate:       loaded",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
+	}
+	if got := fenceReasonWords("some_new_code\x1b[2J"); strings.Contains(got, "\x1b") {
+		t.Errorf("an unknown code is shown raw: %q", got)
 	}
 	var openResp config.ShedNetworkResponse
 	if err := json.Unmarshal(networkFixture(t, "shed-gated.json"), &openResp); err != nil {

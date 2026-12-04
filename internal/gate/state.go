@@ -200,6 +200,25 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 		g.mu.Unlock()
 		return SetStateResult{}, fmt.Errorf("%w: %d is not newer than %d", ErrStaleGeneration, generation, last)
 	}
+	removes := false
+	for addr, old := range g.sheds {
+		if s := next[addr]; s == nil || s.key != old.key {
+			removes = true
+			break
+		}
+	}
+	if removes {
+		// The barrier (recycle): what a removed shed left queued in the
+		// gate's sockets is dropped before this state is acknowledged, so
+		// it is never read as a later holder of its address. SetState is
+		// serialized (setMu), so the generation is still older after.
+		g.mu.Unlock()
+		if err := g.recycle(); err != nil {
+			g.fail(err)
+			return SetStateResult{}, err
+		}
+		g.mu.Lock()
+	}
 	byKey := make(map[string]*shed, len(next))
 	for addr, s := range next {
 		if old := g.sheds[addr]; old != nil && old.key == s.key && old.bucket != nil {

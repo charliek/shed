@@ -1,6 +1,8 @@
 package netpolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -77,3 +79,66 @@ func readHolder(path string) (pid int, server string) {
 }
 
 func lockPath(dir, table string) string { return filepath.Join(dir, table+".lock") }
+
+// ownerPath is where the tables' owner is written: the identity of the
+// server whose VMs the tables fence. It outlives the server (its VMs do).
+func ownerPath(dir, table string) string { return filepath.Join(dir, table+".owner") }
+
+// OwnerIdentity is a server's identity on this host: the first 16 hex
+// digits of the SHA-256 of its absolute state directory. It names no path
+// (it is logged).
+func OwnerIdentity(stateDir string) string {
+	if abs, err := filepath.Abs(stateDir); err == nil {
+		stateDir = abs
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(stateDir)))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// readOwner reads the tables' owner ("" when there is none).
+func readOwner(dir, table string) (string, error) {
+	data, err := os.ReadFile(ownerPath(dir, table))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(data) > 256 {
+		return "", fmt.Errorf("%s is not an owner file", ownerPath(dir, table))
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// writeOwner writes the tables' owner (atomically).
+func writeOwner(dir, table, owner string) error {
+	tmp := ownerPath(dir, table) + ".tmp"
+	if err := os.WriteFile(tmp, []byte(owner+"\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, ownerPath(dir, table))
+}
+
+// removeOwner removes the tables' owner (once the tables are deleted).
+func removeOwner(dir, table string) error {
+	if err := os.Remove(ownerPath(dir, table)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// OwnedError is tables another server owns (their owner file names it) and
+// that exist: their VMs may still run, so this server touches no table.
+type OwnedError struct {
+	Table string
+	// Owner is the owner's identity, Self this server's (OwnerIdentity).
+	Owner, Self string
+	// Path is the owner file.
+	Path string
+}
+
+func (e *OwnedError) Error() string {
+	return fmt.Sprintf("the nftables tables %s are another server's (its state directory's identity is %s, this server's is %s), and they exist: its VMs may still run behind them, so this server touches no table and enforces no network mode. Stop that server and run `shed-server network teardown --config <that server's config>`, or, once its VMs are gone, delete %s; then restart this server", e.Table, e.Owner, e.Self, e.Path)
+}
+
+func (e *OwnedError) Is(target error) bool { return target == ErrClaimed }

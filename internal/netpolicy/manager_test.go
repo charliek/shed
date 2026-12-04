@@ -1576,3 +1576,98 @@ func TestClaimRefusesAnUnsafeDirectory(t *testing.T) {
 		t.Error("claim through a symlinked directory accepted")
 	}
 }
+
+// The kept tables' TAPs are held from the listing as found: a reset of the
+// granting sets that fails (or a listing after it) still leaves them held.
+func TestManagerHoldKeepsTheFenceTAPsWhenTheResetFails(t *testing.T) {
+	ctx := context.Background()
+	kept, err := Render(testConfig(), []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), closedShed("x", "shed-tap-7", "172.30.0.9")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{installed: true, script: kept, applyErr: errors.New("nft: reset refused")}
+	m := NewManager(testConfig(), f, Open)
+	if _, err := m.Hold(ctx, []Shed{guarded("a", "shed-tap-0", "172.30.0.2")}, "shed x could not be read"); err == nil {
+		t.Fatal("Hold with a failing reset = nil")
+	}
+	if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0,shed-tap-7" {
+		t.Errorf("held TAPs after a failed reset = %q, want x's TAP among them", got)
+	}
+	if got := strings.Join(m.FenceTAPs(), ","); got != "shed-tap-0,shed-tap-7" {
+		t.Errorf("fence TAPs after a failed reset = %q", got)
+	}
+}
+
+// Tables another server owns (its identity in the owner file beside the
+// claim) are not this server's to touch while they exist, even with the
+// claim free (that server stopped; its VMs may still run): the claim is
+// refused, naming both identities and the fix, and no table is touched.
+// Once the tables are gone, the claim is taken and the owner rewritten.
+func TestManagerRefusesTablesAnotherServerOwns(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the claim is Linux's")
+	}
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "locks")
+	first := NewManager(Config{ServerName: "lab-dev", Owner: "aaaaaaaaaaaaaaaa"}, &fakeRunner{}, Open)
+	if err := first.Claim(dir); err != nil {
+		t.Fatal(err)
+	}
+	first.ReleaseClaim() // the first server stops; its tables stay
+	if got, _ := readOwner(dir, "shed_lab_dev"); got != "aaaaaaaaaaaaaaaa" {
+		t.Fatalf("owner after the first claim = %q", got)
+	}
+	kept, err := Render(Config{ServerName: "lab_dev", Bridge: "shed-br0", Gateway: "172.30.0.1"}, []Shed{guarded("a", "shed-tap-0", "172.30.0.2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{installed: true, script: kept}
+	second := NewManager(Config{ServerName: "lab_dev", Bridge: "shed-br0", Gateway: "172.30.0.1", Owner: "bbbbbbbbbbbbbbbb"}, f, Isolated)
+	err = second.Claim(dir)
+	var owned *OwnedError
+	if !errors.As(err, &owned) || !errors.Is(err, ErrClaimed) {
+		t.Fatalf("claim of tables another server owns = %v", err)
+	}
+	for _, want := range []string{"aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "shed-server network teardown --config", "shed_lab_dev.owner"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal %q does not say %q", err, want)
+		}
+	}
+	if err := second.Rebuild(ctx, []Shed{guarded("b", "shed-tap-1", "172.30.0.3")}); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("rebuild = %v, want 503", err)
+	}
+	for _, c := range f.calls {
+		if c.args[0] == "-f" {
+			t.Errorf("a table was changed: %v", c.args)
+		}
+	}
+	if got, _ := readOwner(dir, "shed_lab_dev"); got != "aaaaaaaaaaaaaaaa" {
+		t.Errorf("the owner was rewritten to %q", got)
+	}
+	// A teardown's --force takes them.
+	third := NewManager(Config{ServerName: "lab_dev", Owner: "bbbbbbbbbbbbbbbb"}, f, Open)
+	if err := third.ClaimOverriding(dir); err != nil {
+		t.Fatalf("claim overriding = %v", err)
+	}
+	third.ReleaseClaim()
+	// Gone tables are nobody's: the claim is taken and the owner is this
+	// server.
+	if err := writeOwner(dir, "shed_lab_dev", "aaaaaaaaaaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	gone := &fakeRunner{}
+	fourth := NewManager(Config{ServerName: "lab_dev", Owner: "bbbbbbbbbbbbbbbb"}, gone, Open)
+	if err := fourth.Claim(dir); err != nil {
+		t.Fatalf("claim with the tables gone = %v", err)
+	}
+	if got, _ := readOwner(dir, "shed_lab_dev"); got != "bbbbbbbbbbbbbbbb" {
+		t.Errorf("owner after the claim = %q", got)
+	}
+}
+
+func TestOwnerIdentity(t *testing.T) {
+	a, b := OwnerIdentity("/var/lib/shed-a"), OwnerIdentity("/var/lib/shed-b")
+	if len(a) != 16 || a == b || OwnerIdentity("/var/lib/shed-a/") != a {
+		t.Errorf("identities %q %q", a, b)
+	}
+}

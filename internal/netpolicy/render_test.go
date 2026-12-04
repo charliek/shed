@@ -378,14 +378,15 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 		t.Errorf("output = %v; want the gated shed's delivery, then the gate's own traffic", out)
 	}
 	if g := chains["inet shed_lab_dev/gate_egress"]; g == nil || strings.Join(g.rules, "|") != strings.Join([]string{
-		"ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept",
+		"ct direction reply accept",
+		"ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept",
 		"fib daddr type local " + closedRefuseTCP,
 		"fib daddr type local " + closedRefuse,
 		"ip daddr @blocked4 " + closedRefuseTCP,
 		"ip daddr @blocked4 " + closedRefuse,
 		"meta nfproto ipv6 drop",
 	}, "|") {
-		t.Errorf("gate_egress is not its resolver, then the host's own addresses, the blocked ranges and IPv6 refused: %v", g)
+		t.Errorf("gate_egress is not the replies, its resolver as dialled, then the host's own addresses, the blocked ranges and IPv6 refused: %v", g)
 	}
 	if !strings.Contains(script, "type filter hook output priority filter; policy accept;") {
 		t.Error("output is not a filter chain on the output hook")
@@ -416,8 +417,11 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 }
 
 // The gate's own traffic (gate_egress): rendered only with a gated shed
-// and a gate user; each resolver is an exception (an IPv6 one in ip6); no
-// gate user renders no chain and no jump (no gate can run then).
+// and a gate user; the replies to connections opened to the gate pass
+// first (another server's gate, as the same user, answering its own sheds);
+// each resolver is an exception as the destination dialled only (an IPv6
+// one in ip6); no gate user renders no chain and no jump (no gate can run
+// then).
 func TestRenderGateEgress(t *testing.T) {
 	if script, err := Render(labConfig(), mixedSheds()); err != nil || strings.Contains(script, "gate_egress") || strings.Contains(script, "skuid") {
 		t.Errorf("no gated shed: gate_egress rendered (%v):\n%s", err, script)
@@ -430,7 +434,9 @@ func TestRenderGateEgress(t *testing.T) {
 	}
 	chains := parseChains(t, script)
 	g := chains["inet shed_lab_dev/gate_egress"]
-	if g == nil || len(g.rules) != 7 || g.rules[0] != "ip daddr 10.0.0.2 meta l4proto { tcp, udp } th dport 5353 accept" || g.rules[1] != "ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept" {
+	if g == nil || len(g.rules) != 8 || g.rules[0] != "ct direction reply accept" ||
+		g.rules[1] != "ct original ip daddr 10.0.0.2 ip daddr 10.0.0.2 meta l4proto { tcp, udp } th dport 5353 accept" ||
+		g.rules[2] != "ct original ip6 daddr ::1 ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept" {
 		t.Errorf("gate_egress = %v", g)
 	}
 	cfg.GateUID = 0

@@ -306,6 +306,14 @@ and answers every create or start of an `isolated`, `gated` or `none` shed with 
 
 `shed-server network teardown` takes the same lock, so it refuses while a server holds the table name (`stop shed-server serve first`).
 
+**The tables outlive the lock.** The lock goes with its server's process, but the tables and the VMs behind them do not. So beside the lock each server writes the tables' **owner**, `/run/shed-netpolicy/shed_<name>.owner`: an identity of the server's `state_dir` (the first 16 hex digits of the SHA-256 of its absolute path; no path is written). A server that finds another identity there while the tables exist touches no table, refuses `isolated`, `gated` and `none` creates and starts with 503, and logs both identities and the fix:
+
+```text
+ERROR: network policy: the nftables tables shed_my_server are another server's (its state directory's identity is 3f1c…, this server's is 9a07…), and they exist: its VMs may still run behind them, so this server touches no table and enforces no network mode. Stop that server and run `shed-server network teardown --config <that server's config>`, or, once its VMs are gone, delete /run/shed-netpolicy/shed_my_server.owner; then restart this server
+```
+
+`shed-server network teardown` checks the owner the same way and refuses another server's tables unless `--force`; it removes the owner file with the tables. Tables that are gone are nobody's: the next server to claim the name becomes their owner. Two servers that share a `state_dir` share an identity, so give each server on one host its own `state_dir` (it holds the server's host key and certificates too).
+
 Two servers on one host also share the bridge and its gateway address, so their gates need different ports (see the gate's ports below). A gate is told apart by its control socket, which is in each server's own socket directory, never by the server's name.
 
 ### The gate
@@ -343,13 +351,15 @@ Rerun `sudo shed-server setup` for each server's config so its own input accept 
 |-------|--------------|
 | The first gated shed is created or started | The server starts the gate (the create is refused with 503 if it cannot) |
 | The last gated shed stops or is deleted | The server stops the gate. A server with only open sheds never starts one |
-| A gated shed is deleted, or its create fails | Its address is reserved for 10 seconds after the gate acknowledges forgetting it, and only then given to another shed. If the gate does not acknowledge a failed create's removal and cannot be verified stopped, the address, TAP and fence entry are kept (recorded in `gate-reserved/` beside the instance directory) and the removal is retried every second |
+| A gated shed is deleted, or its create fails | Its address is free once the gate acknowledges forgetting it: before it acknowledges a state that removes a shed, the gate replaces its four listening sockets, so what the shed left queued in them is dropped (connections reset, datagrams discarded). If the gate does not acknowledge a failed create's removal and cannot be verified stopped, the address, TAP and fence entry are kept (recorded in `gate-reserved/` beside the instance directory) and the removal is retried every second. The acknowledgement is recorded before the TAP is deleted, and only the TAP the create made (by its interface index) is deleted. After a server restart a kept TAP is set down and fenced as `none` until the gate acknowledges |
+| The host's resolvers change (`/etc/resolv.conf`) | The table watch re-reads the file on every check (every 30 seconds, every second while the watch is fast). On a change it renders the fence with the new resolvers, and once that is applied restarts the gate with them; gated sheds are closed for the gap. A gate adopted at a server start that was started with other resolvers is replaced. A file that cannot be read keeps the current ones |
 | A gated shed's VM exits on its own | The shed is recorded stopped, and the gate is asked to forget it; the removal is retried until the gate acknowledges it |
 | `shed-server` restarts | The gate keeps running. The server finds it from its record (`gate.json`), checks the recorded start time, that the control socket's peer is that process, and a per-start token, then adopts it and pushes the whole state again. A running download survives. This needs `KillMode=process` in the service unit (see below) |
 | The gate is of another build than the server (an upgrade changed it) | The server stops it and starts the new one. Gated sheds are closed for the gap and in-flight connections are cut. This happens only on an upgrade that changed the gate |
 | The gate dies | The server sees the control socket close, restarts it with a backoff (half a second, growing to 30 seconds), and pushes the state. Gated sheds are **closed** in between (their TAPs are set down) and recover with nothing touched in the guest |
 | A gate is found holding this server's ports with no matching record | It is not adopted. The server stops it only if it is its own (the gate's user, and this server's control socket on its command line: the socket's path is in the server's own runtime directory, so another server with the same name is not matched); otherwise it reports `gated` as unavailable |
-| The process the record names does not answer as the gate on its control socket (another peer, another token) | It is never signalled. Gated sheds stay closed and no gated shed's address is released until it answers (the server then stops it) or exits; the log names its pid |
+| The process the record names does not answer as the gate on its control socket (another peer, another token) | It is never signalled, by the server or by `shed-server network teardown` (which refuses, naming its pid). Gated sheds stay closed and no gated shed's address is released until it answers (the server then stops it) or exits; the log names its pid |
+| `net.ipv4.tcp_migrate_req` is not `0` | The gate refuses to start, and a removal it cannot make safe stops it: with it on, the kernel would move a replaced socket's queued connections to its successor instead of dropping them. Gated creates answer 503 until it is `0` (the default) |
 
 **The service unit must stop only `shed-server`.** The gate leaves the server's session but stays in the service's cgroup, so a unit with systemd's default stop behaviour kills it, and every shed's VMM, on `systemctl restart shed-server`. The deb's unit and the one `sudo shed-server install` writes have `KillMode=process` under `[Service]`. A unit written by an older `shed-server install` lacks it. Run `sudo shed-server install` again: it overwrites `/etc/systemd/system/shed-server.service` with its current template, so your edits to that file are lost, and it runs `systemctl daemon-reload`. Or add the line under `[Service]` by hand and run `sudo systemctl daemon-reload`. Check it with `systemctl show -p KillMode shed-server` (it prints `KillMode=process`). Do not run `shed-server install` on a deb install: it would replace the package's unit.
 
@@ -410,7 +420,8 @@ this server's gate, and removes the gate's input accept that `shed-server setup`
 added. It touches nothing else (not the bridge, the NAT or `FORWARD` rules,
 another table, or another server's gate), and lists the isolated, gated and none
 sheds that are now unguarded. Run it only with `serve`
-stopped: it refuses while a server holds the tables' name (see
+stopped: it refuses while a server holds the tables' name, and refuses tables
+another server owns unless `--force` (see
 [Two servers on one host](#two-servers-on-one-host)), and the next `serve` start
 puts the tables back while a guarded shed exists. The gate's user stays; remove it with
 `userdel` if you want it gone.

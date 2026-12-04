@@ -667,6 +667,8 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 		reason = fmt.Sprintf("it listens on %s %+v, and the config says %s %+v", rec.Listen, rec.Ports, s.cfg.ListenIP, s.cfg.Ports)
 	case build != s.cfg.Build:
 		reason = fmt.Sprintf("it is build %s and this server is build %s; replacing it", build, s.cfg.Build)
+	case !slices.Equal(rec.Args, s.cfg.ExtraArgs):
+		reason = fmt.Sprintf("it was started with %q and this server gives it %q (the host's resolvers changed); replacing it", rec.Args, s.cfg.ExtraArgs)
 	}
 	if reason != "" {
 		conn.Close()
@@ -692,31 +694,48 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 // protocol. It returns the connection, the gate's build and last generation,
 // or the reason it is not that gate (and no connection).
 func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent, instance string) (*channel.Conn, string, uint64, string) {
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.AckTimeout)
+	conn, build, gen, reason, _ := handshakeAt(ctx, s.cfg.Dial, s.cfg.AckTimeout, socket, id, instance)
+	return conn, build, gen, reason
+}
+
+// handshakeAt is handshake with its dialler and time limit. answered is
+// false when nothing answered on socket (the connection failed).
+func handshakeAt(ctx context.Context, dial func(context.Context, string) (*channel.Conn, error), limit time.Duration, socket string, id procIdent, instance string) (conn *channel.Conn, build string, generation uint64, reason string, answered bool) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	conn, err := s.cfg.Dial(ctx, socket)
+	conn, err := dial(ctx, socket)
 	if err != nil {
-		return nil, "", 0, fmt.Sprintf("cannot connect to %s (%v)", socket, err)
+		return nil, "", 0, fmt.Sprintf("cannot connect to %s (%v)", socket, err), false
 	}
+	build, generation, reason = checkHandshake(ctx, conn, id, instance)
+	if reason != "" {
+		return nil, "", 0, reason, true
+	}
+	return conn, build, generation, "", true
+}
+
+// checkHandshake checks that conn is id's and answers instance (closing it
+// when not).
+func checkHandshake(ctx context.Context, conn *channel.Conn, id procIdent, instance string) (string, uint64, string) {
 	if p := conn.Peer(); p.PID != id.pid || p.UID != id.uid {
 		conn.Close()
-		return nil, "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid)
+		return "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid)
 	}
 	hello, err := conn.Hello(ctx)
 	if err != nil {
 		conn.Close()
-		return nil, "", 0, fmt.Sprintf("hello failed (%v)", err)
+		return "", 0, fmt.Sprintf("hello failed (%v)", err)
 	}
 	if hello.Instance != instance {
 		conn.Close()
-		return nil, "", 0, "it answered another instance token"
+		return "", 0, "it answered another instance token"
 	}
 	st, err := conn.Status(ctx)
 	if err != nil {
 		conn.Close()
-		return nil, "", 0, fmt.Sprintf("status failed (%v)", err)
+		return "", 0, fmt.Sprintf("status failed (%v)", err)
 	}
-	return conn, hello.Build, st.Generation, ""
+	return hello.Build, st.Generation, ""
 }
 
 // sweepLocked stops every gate of this server (a shed-gate with this
@@ -921,6 +940,22 @@ func (s *Supervisor) Add(ctx context.Context, addr netip.Addr, sh *config.Shed) 
 // verifiably stopped (or never held it): only then may the shed's address be
 // released (R15). Otherwise it returns an error and the caller must not
 // release the address.
+// SetExtraArgs changes the gate's extra arguments (its resolvers, which the
+// fence allows). A running gate started with others is replaced: it is
+// stopped as a failed gate is (the gated sheds are closed until the new one
+// holds the server's state), and started again with these.
+func (s *Supervisor) SetExtraArgs(args []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slices.Equal(s.cfg.ExtraArgs, args) {
+		return
+	}
+	s.cfg.ExtraArgs = slices.Clone(args)
+	if s.g != nil {
+		s.failLocked("its resolvers changed (the host's resolv.conf); restarting it with the new ones")
+	}
+}
+
 func (s *Supervisor) Remove(ctx context.Context, addr netip.Addr) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1327,7 +1362,7 @@ func (s *Supervisor) ensureLocked(ctx context.Context) error {
 	rec := &Record{
 		Server: s.cfg.ServerName, PID: id.pid, Start: id.start, UID: uid, User: s.cfg.User,
 		Instance: token, Build: build, Socket: s.cfg.SocketPath, Listen: s.cfg.ListenIP.String(),
-		Ports: s.cfg.Ports, Binary: s.cfg.Binary, StartedAt: time.Now().UTC(),
+		Ports: s.cfg.Ports, Args: slices.Clone(s.cfg.ExtraArgs), Binary: s.cfg.Binary, StartedAt: time.Now().UTC(),
 	}
 	if err := writeRecord(s.cfg.RecordPath, rec); err != nil {
 		// Without its record the next server start cannot adopt it, and stops
@@ -1549,13 +1584,24 @@ func quoteLogTail(path string, offset int64) string {
 	return ": " + strconv.Quote(last)
 }
 
+// teardownDial and teardownHandshakeLimit are StopServersGate's control
+// connection (tests replace the dialler).
+var (
+	teardownDial           = channel.Dial
+	teardownHandshakeLimit = 5 * time.Second
+)
+
 // StopServersGate stops a server's gate for a teardown (the server not
 // running): the process its record names, when the process matches the
 // record (its pid, start time, user and a command line naming its control
-// socket), and every other gate of the server (a shed-gate with the
-// server's control socket, socket, running as the gate user), each through a pidfd taken before it was identified. It
-// removes the record once every one is verifiably stopped and reports the
-// pids it stopped. A process that is not the server's is never signalled.
+// socket) and either answers on that socket as the recorded gate or
+// nothing answers there, and every other gate of the server (a shed-gate
+// with the server's control socket, socket, running as the gate user),
+// each through a pidfd taken before it was identified. A recorded process
+// that answers on its socket as something else is not signalled, and the
+// teardown refuses, naming its pid. It removes the record once every one
+// is verifiably stopped and reports the pids it stopped. A process that is
+// not the server's is never signalled.
 func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error) {
 	procs := procTable{root: "/proc"}
 	var stopped []int
@@ -1570,6 +1616,13 @@ func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error)
 		}
 	}
 	// An unreadable record names no process; it is removed with the rest.
+	// The recorded gate (its pid, start time, user and control socket in
+	// its command line, pinned by a pidfd) is signalled when it answers
+	// as that gate on its socket (the peer is its pid and user, hello
+	// answers the recorded token), or when nothing answers there. One that
+	// answers as something else is left alone, and the teardown refuses.
+	var refused []string
+	skip := map[int]bool{}
 	rec, _ := readRecord(recordPath)
 	if rec != nil && rec.Server == server {
 		g, ok, err := procs.identify(pidfdPin, rec.PID, rec.Socket, rec.UID, rec.Start)
@@ -1577,7 +1630,17 @@ func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error)
 			return nil, fmt.Errorf("read pid %d, which the gate record names: %w", rec.PID, err)
 		}
 		if ok {
-			stop(g)
+			conn, _, _, why, answered := handshakeAt(context.Background(), teardownDial, teardownHandshakeLimit, rec.Socket, g.id, rec.Instance)
+			if conn != nil {
+				conn.Close()
+			}
+			if why != "" && answered {
+				g.proc.Release()
+				skip[g.id.pid] = true
+				refused = append(refused, fmt.Sprintf("pid %d, which the gate record names, answers on its control socket %s but not as the recorded gate (%s)", rec.PID, rec.Socket, why))
+			} else {
+				stop(g)
+			}
 		}
 	}
 	if uid, _, err := teardownLookupUser(gateUser); err == nil {
@@ -1586,12 +1649,15 @@ func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error)
 			return stopped, err
 		}
 		for _, g := range gates {
-			if slices.Contains(stopped, g.id.pid) {
+			if slices.Contains(stopped, g.id.pid) || skip[g.id.pid] {
 				g.proc.Release()
 				continue
 			}
 			stop(g)
 		}
+	}
+	if len(refused) > 0 {
+		return stopped, fmt.Errorf("%s: not signalled; find what it is, stop it yourself if it is this server's gate, and run the teardown again", strings.Join(refused, "; "))
 	}
 	if len(failed) > 0 {
 		return stopped, fmt.Errorf("cannot stop %s", strings.Join(failed, ", "))

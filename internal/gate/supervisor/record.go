@@ -40,6 +40,9 @@ type Record struct {
 	Socket string     `json:"socket"`
 	Listen string     `json:"listen"`
 	Ports  gate.Ports `json:"ports"`
+	// Args are the extra arguments it was started with (its resolvers,
+	// which the fence allows): a gate whose differ is replaced.
+	Args []string `json:"args,omitempty"`
 	// Binary is the program the server started.
 	Binary    string    `json:"binary"`
 	StartedAt time.Time `json:"started_at"`

@@ -401,3 +401,56 @@ func TestRealTeardownStopsOnlyThisServersGate(t *testing.T) {
 		t.Error("record kept")
 	}
 }
+
+// A teardown signals the recorded gate only when it answers on its control
+// socket as the recorded gate, or when nothing answers there: a process
+// that answers as another (here, the recorded token is not the one it
+// holds) is not signalled, by the record or by the sweep, and the teardown
+// refuses, naming its pid.
+func TestRealTeardownSignalsOnlyTheGateThatAnswersAsRecorded(t *testing.T) {
+	w := newRealWorld(t)
+	ctx := context.Background()
+	s := w.sup(w.config(realGates.binA, realBuildA))
+	if err := s.Add(ctx, addrA, shed("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	pid := s.PID()
+	s.Close()
+	recPath := filepath.Join(w.base, "state", "gate.json")
+	socket := filepath.Join(w.base, "run", "gate", "control.sock")
+	rec, err := readRecord(recPath)
+	if err != nil || rec == nil {
+		t.Fatal(rec, err)
+	}
+	token := rec.Instance
+	rec.Instance = "0123456789abcdef0123456789abcdef"
+	if err := writeRecord(recPath, rec); err != nil {
+		t.Fatal(err)
+	}
+	orig := teardownLookupUser
+	teardownLookupUser = func(string) (uint32, uint32, error) { return uint32(os.Getuid()), uint32(os.Getgid()), nil }
+	defer func() { teardownLookupUser = orig }()
+	stopped, err := StopServersGate(w.server, socket, "gatetest-user", recPath)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("pid %d", pid)) || len(stopped) != 0 {
+		t.Fatalf("teardown with a gate answering another token = %v, %v; want a refusal naming pid %d", stopped, err, pid)
+	}
+	if !procAliveReal(pid) {
+		t.Fatal("a gate that did not answer as the recorded one was signalled")
+	}
+	if r, _ := readRecord(recPath); r == nil {
+		t.Error("the record was removed with the gate still running")
+	}
+	// Nothing answers on its socket (the socket file is gone): the pidfd,
+	// start time, user and control path in its command line are enough.
+	rec.Instance = token
+	if err := writeRecord(recPath, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(socket); err != nil {
+		t.Fatal(err)
+	}
+	stopped, err = StopServersGate(w.server, socket, "gatetest-user", recPath)
+	if err != nil || len(stopped) != 1 || stopped[0] != pid {
+		t.Fatalf("teardown with no answer on the socket = %v, %v; want [%d]", stopped, err, pid)
+	}
+}

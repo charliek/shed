@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os/exec"
 	"slices"
 	"sort"
@@ -182,8 +183,27 @@ type Manager struct {
 // whose name gives the same table name holds it, or the lock cannot be
 // taken) the Manager touches no table and refuses guarded modes; the error
 // says why, for the log.
-func (m *Manager) Claim(dir string) error {
+func (m *Manager) Claim(dir string) error { return m.claimTables(dir, false) }
+
+// ClaimOverriding is Claim that takes the tables whoever owns them (a
+// teardown's --force): the owner file is not checked.
+func (m *Manager) ClaimOverriding(dir string) error { return m.claimTables(dir, true) }
+
+// claimTables takes the claim, then checks the tables' owner: tables that
+// exist and that another server owns (OwnedError) are not this server's
+// to touch, and the claim is given up again. Otherwise this server is
+// written as their owner.
+func (m *Manager) claimTables(dir string, override bool) error {
+	if dir == "" {
+		dir = DefaultLockDir
+	}
 	c, err := ClaimTables(dir, m.TableName(), m.cfg.ServerName)
+	if err == nil && m.cfg.Owner != "" && c.f != nil {
+		err = m.checkOwner(dir, override)
+		if err != nil {
+			c.Release()
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err != nil {
@@ -192,6 +212,45 @@ func (m *Manager) Claim(dir string) error {
 	}
 	m.claim, m.unclaimed = c, ""
 	return nil
+}
+
+// checkOwner checks the tables' owner (the claim held) and writes this
+// server as it. A listing that fails counts as tables that exist.
+func (m *Manager) checkOwner(dir string, override bool) error {
+	table := m.TableName()
+	owner, err := readOwner(dir, table)
+	if err != nil {
+		return fmt.Errorf("the tables' owner file: %w", err)
+	}
+	if owner != "" && owner != m.cfg.Owner && !override {
+		ctx, cancel := context.WithTimeout(context.Background(), applyTimeout)
+		defer cancel()
+		present := false
+		for _, family := range []string{"bridge", "inet"} {
+			_, ok, lerr := m.listTable(ctx, family)
+			if lerr != nil || ok {
+				present = true
+			}
+		}
+		if present {
+			return &OwnedError{Table: table, Owner: owner, Self: m.cfg.Owner, Path: ownerPath(dir, table)}
+		}
+	}
+	if owner != m.cfg.Owner {
+		if err := writeOwner(dir, table, m.cfg.Owner); err != nil {
+			return fmt.Errorf("write the tables' owner file: %w", err)
+		}
+	}
+	return nil
+}
+
+// ForgetOwner removes the tables' owner file (a teardown, once the tables
+// are deleted).
+func (m *Manager) ForgetOwner(dir string) error {
+	if dir == "" {
+		dir = DefaultLockDir
+	}
+	return removeOwner(dir, m.TableName())
 }
 
 // ReleaseClaim gives the claim on the table name up (a teardown's, when it
@@ -247,6 +306,37 @@ func (m *Manager) notify() {
 
 // TableName is the name of this server's two tables.
 func (m *Manager) TableName() string { return TableName(m.cfg.ServerName) }
+
+// config is the configuration the next render uses (the gate's resolvers
+// change with the host's resolv.conf: SetGateUpstreams).
+func (m *Manager) config() Config {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cfg := m.cfg
+	cfg.GateUpstreams = slices.Clone(m.cfg.GateUpstreams)
+	return cfg
+}
+
+// GateUpstreams are the resolvers the rendered fence lets the gate reach.
+func (m *Manager) GateUpstreams() []netip.AddrPort {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.cfg.GateUpstreams)
+}
+
+// SetGateUpstreams replaces the resolvers the gate may reach (the host's
+// resolv.conf changed): the next apply (Reapply, or the end of a hold)
+// renders them; the tables in place keep the old ones until then. It
+// reports whether they changed.
+func (m *Manager) SetGateUpstreams(ups []netip.AddrPort) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if slices.Equal(m.cfg.GateUpstreams, ups) {
+		return false
+	}
+	m.cfg.GateUpstreams = slices.Clone(ups)
+	return true
+}
 
 // Needed reports whether this server needs its tables: a guarded shed exists,
 // or the default profile is not open.
@@ -626,24 +716,31 @@ func (m *Manager) Hold(ctx context.Context, sheds []Shed, reason string) (HoldRe
 		// the old process, and that the kernel may give another shed's 9P
 		// listener; removing an element only takes access away, which is
 		// always safe while held.
+		//
+		// The TAPs the kept tables fence are recorded first, from the
+		// listing as found: a reset or a listing after it that fails still
+		// leaves them held (the caller's fallback when it cannot tell which
+		// VMs are its own).
+		res.FenceTAPs = fenceTAPs(ref, m.TableName())
+		m.mu.Lock()
+		m.fenceTAPs = res.FenceTAPs
+		m.heldTAPs = unionSorted(m.heldTAPs, res.FenceTAPs)
+		m.mu.Unlock()
 		lctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
 		ref, err = m.resetGrantingSets(lctx, ref, sheds)
 		cancel()
 		if err != nil {
 			return res, err
 		}
-		res.FenceTAPs = fenceTAPs(ref, m.TableName())
 		m.mu.Lock()
 		m.ref = &ref
-		m.fenceTAPs = res.FenceTAPs
-		m.heldTAPs = unionSorted(m.heldTAPs, res.FenceTAPs)
 		m.mu.Unlock()
 		res.TablesKept = true
 		for _, s := range sheds {
 			if !s.Profile.Guarded() {
 				continue
 			}
-			if verifyKeptShed(m.cfg, s, ref) != "" {
+			if verifyKeptShed(m.config(), s, ref) != "" {
 				res.Unverified = append(res.Unverified, s.TAP)
 			}
 		}
@@ -934,7 +1031,7 @@ func (m *Manager) applyHeld(ctx context.Context, b budget) error {
 		m.setApplied(true, nil)
 		return m.enforcementErr("%s", m.unavailableWhy())
 	}
-	script, err := Render(m.cfg, sheds)
+	script, err := Render(m.config(), sheds)
 	if err != nil {
 		m.setApplied(true, nil)
 		return m.enforcementErr("%v", err)

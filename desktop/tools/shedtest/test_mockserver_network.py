@@ -88,10 +88,7 @@ def test_the_status_matches_the_servers_documents(nmock):
     with nmock._lock:
         nmock.network_audit = False
         nmock.network_gate.pop("box")
-        nmock.network_fence["box"] = {
-            "state": "closed",
-            "reason": "the server's network rules are held (a shed's record cannot be read): "
-                      "no guarded shed's TAP comes up until every shed can be read"}
+        nmock.network_fence["box"] = {"state": "closed", "reason": "rules_held"}
     assert _get(nmock, "/api/sheds/box/network") == (200, _fixture("shed-gated-fence-closed.json"))
 
 

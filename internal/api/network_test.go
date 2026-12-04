@@ -646,10 +646,16 @@ func TestShedNetworkReportsTheFence(t *testing.T) {
 	if got := get("box"); got.Fence == nil || got.Fence.State != config.FenceStateOpen || got.Gate == nil || got.Gate.State != config.GateStateLoaded {
 		t.Fatalf("box = %+v %+v, want the fence open and the gate loaded", got.Fence, got.Gate)
 	}
-	be.fences["box"] = config.ShedFenceState{State: config.FenceStateClosed, Reason: "its TAP is held down while the rules are held"}
+	be.fences["box"] = config.ShedFenceState{State: config.FenceStateClosed, Reason: config.FenceReasonRulesHeld}
 	got := get("box")
-	if got.Fence == nil || got.Fence.State != config.FenceStateClosed || !strings.Contains(got.Fence.Reason, "held down") || got.Gate.State != config.GateStateLoaded {
+	if got.Fence == nil || got.Fence.State != config.FenceStateClosed || got.Fence.Reason != config.FenceReasonRulesHeld || got.Gate.State != config.GateStateLoaded {
 		t.Errorf("box with its TAP down = %+v (gate %+v)", got.Fence, got.Gate)
+	}
+	// A reason that is not a code (a detail naming another shed, a pid or
+	// a server) is never sent: the caller may be a service client.
+	be.fences["box"] = config.ShedFenceState{State: config.FenceStateClosed, Reason: "the tables are held by shed-server pid 4242 (server \"lab-other\"); shed other-box could not be read"}
+	if r := doAs(h, aliceFP, http.MethodGet, "/api/sheds/box/network", ""); strings.Contains(string(r.body), "4242") || strings.Contains(string(r.body), "other-box") || !strings.Contains(string(r.body), `"fence":{"state":"closed"}`) {
+		t.Errorf("a detail reached the response: %s", r.body)
 	}
 	box := be.sheds["box"]
 	odd := box

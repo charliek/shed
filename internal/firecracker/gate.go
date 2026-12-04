@@ -35,6 +35,9 @@ type gateRunner interface {
 	Open() bool
 	ShedState(addr netip.Addr, sh *config.Shed) (state, reason string)
 	Hold(ctx context.Context) (release func(), err error)
+	// SetExtraArgs gives the gate other resolvers: a running gate started
+	// with others is replaced.
+	SetExtraArgs(args []string)
 	Close()
 }
 
@@ -120,22 +123,70 @@ func resolveGateEgress(serverCfg *config.ServerConfig) gateEgress {
 	case uid == 0:
 		return gateEgress{why: fmt.Sprintf("the gate user %q is root", name)}
 	}
-	ups, err := gate.ResolvConfUpstreams(gateEgressResolvConf)
+	ups, err := readGateUpstreams(gateEgressResolvConf)
 	if err != nil {
 		// The gate then resolves nothing: it is given no resolver, and the
 		// fence lets its traffic reach none in the blocked ranges.
-		log.Printf("Warning: gate: %v; gated sheds' DNS will fail until the server restarts with a resolver", err)
+		log.Printf("Warning: gate: %v; gated sheds' DNS will fail until the host has a resolver", err)
 	}
-	e := gateEgress{uid: uid}
+	return gateEgress{uid: uid, upstreams: ups}
+}
+
+// readGateUpstreams reads the host's resolvers (path "" is
+// /etc/resolv.conf) as addresses and ports.
+func readGateUpstreams(path string) ([]netip.AddrPort, error) {
+	ups, err := gate.ResolvConfUpstreams(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.AddrPort
 	for _, u := range ups {
 		ap, err := netip.ParseAddrPort(u)
 		if err != nil {
 			log.Printf("Warning: gate: resolver %q is not an address and port; not given to the gate", u)
 			continue
 		}
-		e.upstreams = append(e.upstreams, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+		out = append(out, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
 	}
-	return e
+	return out, nil
+}
+
+// followResolvers keeps the gate's resolvers the host's (plan 043): when
+// the resolv.conf names others than the fence lets the gate reach, the
+// fence is rendered again with them (not while the rules are held: the end
+// of the hold renders them), and once that apply succeeds the gate is
+// started again with them (SetExtraArgs; the gated sheds are closed until
+// it holds the state again). The fence goes first, so the new gate never
+// asks a resolver the fence refuses. A read that fails keeps the current
+// ones.
+func (c *Client) followResolvers(ctx context.Context) {
+	if c.netpol == nil || c.gate == nil || c.resolvConf == "" {
+		return
+	}
+	ups, err := readGateUpstreams(c.resolvConf)
+	if err != nil {
+		return
+	}
+	if c.netpol.SetGateUpstreams(ups) {
+		log.Printf("Gate: the host's resolvers are now %v; the fence and the gate follow", ups)
+		c.netpolSt.mu.Lock()
+		c.netpolSt.resolversPending = true
+		c.netpolSt.mu.Unlock()
+	}
+	c.netpolSt.mu.Lock()
+	pending := c.netpolSt.resolversPending
+	c.netpolSt.mu.Unlock()
+	if !pending || c.netpol.Held() != "" {
+		return
+	}
+	if err := c.netpol.Reapply(ctx); err != nil {
+		log.Printf("ERROR: network policy: render the gate's new resolvers into tables %s: %v; retried on the next check", c.netpol.TableName(), err)
+		return
+	}
+	c.gate.SetExtraArgs(gateEgress{upstreams: c.netpol.GateUpstreams()}.args())
+	c.netpolSt.mu.Lock()
+	c.netpolSt.resolversPending = false
+	c.netpolSt.mu.Unlock()
 }
 
 // mayStart refuses a gate whose uid is not the one the fence holds.
@@ -540,7 +591,8 @@ func (c *Client) queueGateStale(name string, created time.Time) {
 // gate's state, under the shed's lock and only while its record is still
 // that incarnation, stopped: a shed started again since is the gate's
 // again (its start added it), and one deleted since was removed by the
-// delete. A removal that fails is kept and retried on the next watch tick.
+// delete. A removal that fails, or a shed whose lock is held, is kept and
+// retried on the next tick of the retry loop.
 func (c *Client) retryGateStale(ctx context.Context) {
 	if !c.netpolSt.gateStaleMu.TryLock() {
 		return
@@ -553,8 +605,12 @@ func (c *Client) retryGateStale(ctx context.Context) {
 		done := func() bool {
 			// The shed's lock, not a lifecycle change's: this releases
 			// nothing (the address stays the stopped shed's), and the held
-			// rules' recovery pushes no stopped shed.
-			unlock := c.shedLocks.Acquire(name)
+			// rules' recovery pushes no stopped shed. Never waited for:
+			// one held by a lifecycle change is retried on the next tick.
+			unlock, ok := c.shedLocks.TryAcquire(name)
+			if !ok {
+				return false
+			}
 			defer unlock()
 			meta, err := LoadMetadata(c.cfg.InstanceDir, name)
 			if err != nil {
@@ -706,55 +762,50 @@ func (c *Client) GateAuditPath() string { return gatePaths(c.cfg).Audit }
 var _ backend.GateReporter = (*Client)(nil)
 
 // FenceShedState is the fence's state for a running shed that is not open
-// (backend.FenceReporter): closed, with the reason, while its TAP is held
-// down or the server's rules are held, not verified or not this server's to
-// apply; open otherwise. The gate's own state is GateShedState.
+// (backend.FenceReporter), for this shed alone: closed while its own TAP is
+// held down (the rules held and its entry not vouched for, the tables not
+// verified, a gated shed waiting for the gate) or the server cannot hold its
+// table name; open otherwise, a global hold included when its TAP stays up
+// (its entry verified in the kept tables). The reason is a code
+// (config.FenceReason*): details stay in the server's log. The gate's own
+// state is GateShedState.
 func (c *Client) FenceShedState(sh *config.Shed) (state, reason string, ok bool) {
 	if sh == nil || sh.Status != config.StatusRunning || c.netpol == nil {
 		return "", "", false
 	}
-	p, invalid := storedProfile(sh.NetworkProfile)
+	p, _ := storedProfile(sh.NetworkProfile)
 	if !p.Guarded() {
 		return "", "", false
 	}
-	closed := func(why string) (string, string, bool) { return config.FenceStateClosed, why, true }
-	if invalid {
-		return closed(fmt.Sprintf("its stored network mode %q is not one this server knows: it is fenced as none", sh.NetworkProfile))
-	}
-	if why := c.netpol.Unclaimed(); why != "" {
-		return closed(why)
-	}
-	if why := c.netpol.Held(); why != "" {
-		return closed("the server's network rules are held (" + why + "): no guarded shed's TAP comes up until every shed can be read")
-	}
-	if !c.netpol.Verified() {
-		return closed("the server's network rules are not applied and verified yet; its TAP is down until they are")
+	closed := func(code string) (string, string, bool) { return config.FenceStateClosed, code, true }
+	if c.netpol.Unclaimed() != "" {
+		return closed(config.FenceReasonTablesClaimed)
 	}
 	tap := ""
 	if meta, err := LoadMetadata(c.cfg.InstanceDir, sh.Name); err == nil && meta.CreatedAt.Equal(sh.CreatedAt) {
 		tap = meta.TAPDevice
 	}
+	held := c.netpol.Held() != ""
+	verified := c.netpol.Verified()
 	c.netpolSt.mu.Lock()
-	tapsDown, lowered := c.netpolSt.tapsDown, tap != "" && c.netpolSt.lowered[tap]
+	tapsDown := c.netpolSt.tapsDown
+	lowered := tap != "" && (c.netpolSt.lowered[tap] || c.netpolSt.quarantine[tap])
 	starting := tap != "" && c.netpolSt.gatedStarting[tap]
 	pending := tap != "" && c.netpolSt.gatedPending[tap]
 	awaitAck, gatedUp := c.netpolSt.gatedAwaitAck, c.netpolSt.gatedUp
 	c.netpolSt.mu.Unlock()
 	switch {
-	case tapsDown:
-		return closed("the server's network rules could not be ensured; the guarded sheds' TAPs are down until the watch verifies them")
+	case held && (lowered || tapsDown || tap == ""):
+		// Its entry is not vouched for by the kept tables (or its TAP is
+		// not known): it is down while held.
+		return closed(config.FenceReasonRulesHeld)
+	case !held && (!verified || tapsDown):
+		return closed(config.FenceReasonFenceUnverified)
 	case lowered:
-		return closed("its TAP is held down while the rules are held")
+		return closed(config.FenceReasonRulesHeld)
 	}
-	if p == netpolicy.Gated {
-		switch {
-		case starting:
-			return closed("it is starting: its TAP comes up once the gate has acknowledged its state")
-		case awaitAck || !gatedUp || !c.gateOpen():
-			return closed("its TAP is down until the gate holds the server's state")
-		case pending:
-			return closed("setting its TAP up failed; retrying")
-		}
+	if p == netpolicy.Gated && (starting || awaitAck || !gatedUp || !c.gateOpen() || pending) {
+		return closed(config.FenceReasonTAPDown)
 	}
 	return config.FenceStateOpen, "", true
 }

@@ -52,6 +52,11 @@ func (s Shed) HostPorts() []uint16 {
 type Config struct {
 	// ServerName is the server's `name:`; it names the tables.
 	ServerName string
+	// Owner is the server's identity on this host (OwnerIdentity of its
+	// state directory), written beside the tables' claim: a server that
+	// finds another's there while the tables exist touches no table. ""
+	// checks nothing (tests).
+	Owner string
 	// Bridge is the Linux bridge the TAPs are attached to.
 	Bridge string
 	// Gateway is the bridge's own IPv4 address (the guests' gateway).
@@ -614,15 +619,28 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 			// priority filter runs after nat output at dstnat): its
 			// resolvers, and nothing in the blocked ranges, the host's own
 			// addresses or IPv6, whatever address it dialled (an OUTPUT DNAT
-			// on the host can rewrite a public one). Its replies to the
-			// gated sheds were decided in gated_out, ahead of this.
+			// on the host can rewrite a public one).
+			//
+			// Only connections the gate opens are judged: a packet in the
+			// reply direction answers a connection a guest opened to the
+			// gate (redirected here by a fence). Its own server's gated
+			// sheds' were decided in gated_out, ahead of this; another
+			// server's gate on this host runs as the same user (the default
+			// gate user is shared), and its replies to its own sheds (in
+			// private addresses this table does not know) pass here.
+			//
+			// A resolver is an exception only as the destination the gate
+			// dialled (the connection's original destination), never as one
+			// a host NAT rewrote a dial to.
 			b.WriteString("\tchain gate_egress {\n")
+			b.WriteString("\t\tct direction reply accept\n")
 			for _, u := range cfg.GateUpstreams {
 				fam := "ip"
 				if !u.Addr().Unmap().Is4() {
 					fam = "ip6"
 				}
-				fmt.Fprintf(&b, "\t\t%s daddr %s meta l4proto { tcp, udp } th dport %d accept\n", fam, u.Addr().Unmap(), u.Port())
+				a := u.Addr().Unmap()
+				fmt.Fprintf(&b, "\t\tct original %s daddr %s %s daddr %s meta l4proto { tcp, udp } th dport %d accept\n", fam, a, fam, a, u.Port())
 			}
 			b.WriteString("\t\tfib daddr type local " + closedRefuseTCP + "\n")
 			b.WriteString("\t\tfib daddr type local " + closedRefuse + "\n")

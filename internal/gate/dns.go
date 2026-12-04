@@ -45,13 +45,17 @@ import (
 // it, and is reset when SetState removes or replaces that incarnation.
 
 // serveUDP reads queries from pc until it is closed.
-func (g *Gate) serveUDP(pc net.PacketConn) {
+func (g *Gate) serveUDP(lp *loop, pc net.PacketConn) {
 	defer g.wg.Done()
+	defer close(lp.done)
 	buf := make([]byte, dns.MaxMsgSize)
 	for {
+		if g.cfg.beforeRead != nil {
+			g.cfg.beforeRead(ProtoDNS + "/udp")
+		}
 		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
-			if g.closed.Load() || errors.Is(err, net.ErrClosed) {
+			if g.closed.Load() || lp.retired.Load() || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			var ne net.Error

@@ -241,7 +241,7 @@ func (b *fcCreator) AllocateNetwork(ctx context.Context, req config.CreateShedRe
 	}
 	// A gated shed's fence entry, TAP and address go in its rollback only
 	// once the gate has forgotten it (registerGateCleanup): kept and
-	// reserved otherwise, and quarantined after (R15).
+	// reserved otherwise (R15).
 	var rb *gatedRollback
 	if profile == netpolicy.Gated {
 		rb = &gatedRollback{}
@@ -262,14 +262,10 @@ func (b *fcCreator) AllocateNetwork(ctx context.Context, req config.CreateShedRe
 		})
 	}
 	cleanup.Register("release IP", func() error {
-		switch {
-		case rb != nil && rb.kept:
+		if rb != nil && rb.kept {
 			return errAddressKept
-		case rb != nil && rb.sent:
-			b.c.quarantineAddress(&Metadata{Name: req.Name, IPAddress: ipAddress, TAPDevice: tapDevice, NetworkProfile: string(profile)})
-		default:
-			b.c.ReleaseIP(ipAddress)
 		}
+		b.c.ReleaseIP(ipAddress)
 		return nil
 	})
 

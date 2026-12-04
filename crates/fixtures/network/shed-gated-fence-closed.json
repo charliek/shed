@@ -1,7 +1,7 @@
 {
   "created_at": "2026-11-14T09:00:00Z",
   "fence": {
-    "reason": "the server's network rules are held (a shed's record cannot be read): no guarded shed's TAP comes up until every shed can be read",
+    "reason": "rules_held",
     "state": "closed"
   },
   "gate": {

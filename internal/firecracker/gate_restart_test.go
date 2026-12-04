@@ -376,18 +376,27 @@ func TestAStaleStoppedGatedShedLeavesTheGate(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Not acknowledged: the watch's tick retries it, until it is.
+	// Not acknowledged: the retry loop's tick retries it, until it is.
 	n := removes()
-	c.checkNetworkPolicy(context.Background())
+	c.retryGateStale(context.Background())
 	if removes() <= n {
 		t.Fatalf("the failed removal was not retried: %v", g.callList())
+	}
+	// A shed whose lock a lifecycle change holds is skipped, not waited
+	// for.
+	unlock := c.shedLocks.Acquire("g")
+	n = removes()
+	c.retryGateStale(context.Background())
+	unlock()
+	if removes() != n {
+		t.Errorf("retried under a held shed lock: %v", g.callList())
 	}
 	g.mu.Lock()
 	g.rmErr = nil
 	g.mu.Unlock()
-	c.checkNetworkPolicy(context.Background())
+	c.retryGateStale(context.Background())
 	n = removes()
-	c.checkNetworkPolicy(context.Background())
+	c.retryGateStale(context.Background())
 	if removes() != n {
 		t.Errorf("retried after the gate acknowledged: %v", g.callList())
 	}
@@ -409,6 +418,64 @@ func TestAStaleStoppedGatedShedLeavesTheGate(t *testing.T) {
 	c.netpolSt.mu.Unlock()
 	if left != 0 {
 		t.Errorf("still pending: %d", left)
+	}
+}
+
+// The gate's retry passes never delay the table watch: with a gated shed's
+// removal queued (its VM exited) and a reservation pending, both while a
+// lifecycle change holds their sheds' locks and the gate does not answer,
+// the watch still repairs a lost table on its next tick.
+func TestAHeldShedLockDoesNotDelayATableRepair(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	tapRecorder(c)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	gm := writeNetInstance(t, cfg.InstanceDir, "g", config.StatusStopped, "gated", 1)
+	_ = iso
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	_, _ = reserveFailedCreate(t, c, "r")
+	g := &fakeGate{rmErr: errors.New("no acknowledgement")}
+	c.gate = g
+	c.queueGateStale("g", gm.CreatedAt)
+	// A long lifecycle change holds both sheds' locks.
+	unlockG := c.shedLocks.Acquire("g")
+	defer unlockG()
+	unlockR := c.shedLocks.Acquire("r")
+	defer unlockR()
+	repaired := make(chan struct{})
+	go func() {
+		defer close(repaired)
+		// Two watch runs: the first meets the queued retries, the second
+		// must still run and repair.
+		c.checkNetworkPolicy(ctx)
+		f.mu.Lock()
+		f.installed = false
+		f.mu.Unlock()
+		c.checkNetworkPolicy(ctx)
+	}()
+	select {
+	case <-repaired:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the watch's repair waited on a held shed lock")
+	}
+	retried := make(chan struct{})
+	go func() {
+		defer close(retried)
+		c.retryGateStale(ctx)
+		c.retryReservations(ctx)
+	}()
+	select {
+	case <-retried:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the retry passes waited on a held shed lock")
+	}
+	f.mu.Lock()
+	installed := f.installed
+	f.mu.Unlock()
+	if !installed {
+		t.Error("the lost tables were not repaired")
 	}
 }
 
@@ -517,18 +584,141 @@ func TestARecoveryDiscardsAScanOlderThanALifecycleChange(t *testing.T) {
 	ch <- scan
 	c.netpolSt.scan = ch
 	c.netpolSt.mu.Unlock()
-	if c.retryHeldRebuild(ctx) {
-		t.Fatal("the hold ended on a scan older than a lifecycle change")
+	// The stale scan is not used: the records are read again under the
+	// lifecycle lock, and the hold ends on that scan.
+	c.netpolSt.mu.Lock()
+	c.netpolSt.beforeScan = func() {
+		if c.netpolSt.lifecycleMu.TryRLock() {
+			c.netpolSt.lifecycleMu.RUnlock()
+			t.Error("a rescan ran without the lifecycle lock held")
+		}
 	}
-	if c.netpol.Held() == "" {
-		t.Fatal("not held after the stale scan")
+	c.netpolSt.mu.Unlock()
+	if !c.retryHeldRebuild(ctx) {
+		t.Fatal("the hold did not end on a scan read again under the lifecycle lock")
 	}
-	tickUntilReleased(t, c)
 }
 
-// The network route's fence: closed with the reason while the rules are
-// held, while the guarded TAPs are down, or while a gated shed waits for
-// the gate; open once its rules verify and the gate holds the state.
+// Lifecycle changes that always overlap (one starts before the last ends)
+// never leave the lifecycle lock free: the recovery's blocking writer
+// request makes new ones wait, and the hold ends.
+func TestARecoveryIsNotStarvedByOverlappingLifecycleChanges(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	gm := writeNetInstance(t, cfg.InstanceDir, "g", config.StatusRunning, "gated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepGatedTables(t, f, networkPolicyShed(gm, netpolicy.Gated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	g := &fakeGate{}
+	c.gate = g
+	watchEvents(c, f, g)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	c.netpolSt.mu.Lock()
+	c.netpolSt.beforeScan = nil
+	c.netpolSt.mu.Unlock()
+	// Two streams of changes on other sheds, staggered: at every moment
+	// one holds the lifecycle lock for reading.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	first := c.acquireCreateLock("busy-0")
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i == 1 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				unlock := c.acquireCreateLock(fmt.Sprintf("busy-%d", i+1))
+				time.Sleep(20 * time.Millisecond)
+				unlock()
+			}
+		}(i)
+	}
+	time.Sleep(15 * time.Millisecond)
+	first()
+	deadline := time.Now().Add(5 * time.Second)
+	for c.netpol.Held() != "" && time.Now().Before(deadline) {
+		c.checkNetworkPolicy(ctx)
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	if c.netpol.Held() != "" {
+		t.Fatal("the recovery was starved by overlapping lifecycle changes")
+	}
+}
+
+// A crashed gated shed found by a read (recordStaleStopped) is a lifecycle
+// change: a held scan that read it running before is discarded, so the
+// recovery does not push it back to the gate after its removal was queued.
+func TestACrashFoundByAReadMakesAHeldScanStale(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	gm := writeNetInstance(t, cfg.InstanceDir, "g", config.StatusRunning, "gated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	keepGatedTables(t, f, networkPolicyShed(gm, netpolicy.Gated), networkPolicyShed(lost, netpolicy.None))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	fakeVM(t, c, 4101, 901, "", "lost", "fc-tap-1")
+	g := &fakeGate{}
+	c.gate = g
+	watchEvents(c, f, g)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
+	c.netpolSt.mu.Lock()
+	c.netpolSt.beforeScan = nil
+	c.netpolSt.mu.Unlock()
+	scan, ok := c.heldScanResult()
+	for !ok {
+		scan, ok = c.heldScanResult()
+	}
+	// The scan read g as running; its VM has since gone (no process), and
+	// a read finds it.
+	cur, err := LoadMetadata(cfg.InstanceDir, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.recordStaleStopped("g", cur, false)
+	if m, _ := LoadMetadata(cfg.InstanceDir, "g"); m.Status != config.StatusStopped {
+		t.Fatalf("g = %s, want stopped", m.Status)
+	}
+	c.netpolSt.mu.Lock()
+	ch := make(chan heldScan, 1)
+	ch <- scan
+	c.netpolSt.scan = ch
+	c.netpolSt.mu.Unlock()
+	// The scan that read g running is not pushed: the recovery reads the
+	// records again, and the gate's state has no g.
+	if !c.retryHeldRebuild(ctx) {
+		t.Fatal("the hold did not end")
+	}
+	g.mu.Lock()
+	pushed := g.replaced
+	g.mu.Unlock()
+	for _, sh := range pushed {
+		if sh.Name == "g" {
+			t.Fatalf("the recovery pushed g, which a read found stopped since its scan: %v", g.callList())
+		}
+	}
+}
+
+// The network route's fence, for each shed alone: a readable isolated
+// shed whose entry the kept tables vouch for stays open through a hold (its
+// TAP is up); one whose TAP the hold set down is closed (rules_held); the
+// guarded TAPs set down for a failed check close them all
+// (fence_unverified); a gated shed waits for the gate (tap_down); another
+// server holding the tables' name closes every one (tables_claimed). The
+// reason is always a code: no shed name, pid, TAP or server name.
 func TestFenceShedState(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
 	f, _ := withFakeNetpol(c, netpolicy.Open)
@@ -544,9 +734,23 @@ func TestFenceShedState(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
-	state := func(m *Metadata) (string, string, bool) { return c.FenceShedState(metadataToShed(m)) }
-	if st, why, ok := state(iso); !ok || st != config.FenceStateClosed || !strings.Contains(why, "held") {
-		t.Errorf("isolated shed while held = %q %q %v", st, why, ok)
+	var reasons []string
+	state := func(m *Metadata) (string, string, bool) {
+		st, why, ok := c.FenceShedState(metadataToShed(m))
+		if why != "" {
+			reasons = append(reasons, why)
+		}
+		return st, why, ok
+	}
+	if c.netpol.Held() == "" {
+		t.Fatal("not held")
+	}
+	if st, why, ok := state(iso); !ok || st != config.FenceStateOpen {
+		t.Errorf("isolated shed vouched for while held = %q %q %v, want open (its TAP is up)", st, why, ok)
+	}
+	c.quarantineTAP(iso.TAPDevice)
+	if st, why, _ := state(iso); st != config.FenceStateClosed || why != config.FenceReasonRulesHeld {
+		t.Errorf("isolated shed set down while held = %q %q", st, why)
 	}
 	if _, _, ok := state(open); ok {
 		t.Error("an open shed has a fence state")
@@ -556,7 +760,7 @@ func TestFenceShedState(t *testing.T) {
 	if st, why, _ := state(iso); st != config.FenceStateOpen {
 		t.Errorf("isolated shed once verified = %q %q", st, why)
 	}
-	if st, why, _ := state(gm); st != config.FenceStateClosed || !strings.Contains(why, "gate") {
+	if st, why, _ := state(gm); st != config.FenceStateClosed || why != config.FenceReasonTAPDown {
 		t.Errorf("gated shed before the gate acknowledged = %q %q", st, why)
 	}
 	g.mu.Lock()
@@ -567,12 +771,35 @@ func TestFenceShedState(t *testing.T) {
 		t.Errorf("gated shed once the gate acknowledged = %q %q", st, why)
 	}
 	c.setGuardedTAPs(false)
-	if st, why, _ := state(iso); st != config.FenceStateClosed || !strings.Contains(why, "TAPs are down") {
+	if st, why, _ := state(iso); st != config.FenceStateClosed || why != config.FenceReasonFenceUnverified {
 		t.Errorf("isolated shed with the guarded TAPs down = %q %q", st, why)
+	}
+	c.setGuardedTAPs(true)
+	c.netpol.ReleaseClaim()
+	other, err := netpolicy.ClaimTables(c.netpolLockDir, c.netpol.TableName(), "other-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.netpol.Claim(c.netpolLockDir); err == nil {
+		t.Fatal("a second claim of the same table name succeeded")
+	}
+	other.Release()
+	if st, why, _ := state(iso); st != config.FenceStateClosed || why != config.FenceReasonTablesClaimed {
+		t.Errorf("isolated shed while another server holds the tables' name = %q %q", st, why)
 	}
 	stopped := *gm
 	stopped.Status = config.StatusStopped
 	if _, _, ok := state(&stopped); ok {
 		t.Error("a stopped shed has a fence state")
+	}
+	for _, r := range reasons {
+		if !slices.Contains(config.FenceReasons, r) {
+			t.Errorf("reason %q is not a code", r)
+		}
+		for _, leak := range []string{"iso", "lost", "tap-", "other-server", "pid"} {
+			if strings.Contains(r, leak) {
+				t.Errorf("reason %q carries %q", r, leak)
+			}
+		}
 	}
 }

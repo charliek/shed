@@ -338,7 +338,7 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 			line += " (the shed has no network for now)"
 		}
 		if f.Reason != "" {
-			line += ": " + termSafe(f.Reason)
+			line += ": " + fenceReasonWords(f.Reason)
 		}
 		fmt.Fprintf(out, "Fence:      %s\n", line)
 	}
@@ -380,6 +380,22 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		fmt.Fprintln(out)
 		renderRuleSetEntries(out, resp.RuleSets, false)
 	}
+}
+
+// fenceReasonWords words a closed fence's reason code (a code a newer
+// server adds is shown as it is).
+func fenceReasonWords(code string) string {
+	switch code {
+	case config.FenceReasonRulesHeld:
+		return "the server's network rules are held and this shed's are not vouched for (see the server's log)"
+	case config.FenceReasonTAPDown:
+		return "its link is down for now (a gated shed waits for the gate to hold its rules)"
+	case config.FenceReasonTablesClaimed:
+		return "another server on this host holds the network tables' name, so this server enforces no network mode"
+	case config.FenceReasonFenceUnverified:
+		return "the server's network rules are not applied and verified yet"
+	}
+	return "reason " + termSafe(code)
 }
 
 // gatedReach says what a gated shed reaches through the gate, from its

@@ -183,6 +183,11 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 	}
 	if fr, ok := backend.FenceReporterOf(s.backend); ok {
 		if state, reason, ok := fr.FenceShedState(sh); ok {
+			// Only a reason code is sent: anything else (a detail a
+			// backend should have kept to its log) is dropped.
+			if !slices.Contains(config.FenceReasons, reason) {
+				reason = ""
+			}
 			resp.Fence = &config.ShedFenceState{State: state, Reason: reason}
 		}
 	}
