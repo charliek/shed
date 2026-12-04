@@ -19,6 +19,40 @@ All notable changes to this project will be documented in this file.
   archived charliek/shed-desktop repo.
 -->
 
+## v0.14.0 — 2026-12-04
+
+**Ships:** server, desktop
+
+A shed's outbound network becomes one setting with four modes, and Firecracker enforces two new ones: `none` (no network) and `gated` (only the hosts in its rule sets, through a new program, `shed-gate`). The egress proxy is removed.
+
+**Upgrade note.** A server config with an `egress:` block will not start: delete it first. Sheds that had egress in force keep two stale proxy files to remove by hand. **Before any rollback to v0.13, delete every `none` and `gated` shed**: v0.13 runs them as `isolated`, with full internet access. On each Firecracker host that will run gated sheds, run `sudo shed-server setup` once after installing (it creates the gate's user). A unit written by an older `shed-server install` needs `KillMode=process`. Upgrade the server and the desktop app together. See the [v0.13 → v0.14 upgrade guide](docs/upgrades/v0.13-to-v0.14.md).
+
+### One network setting (plan 043, PR A)
+
+- **The egress proxy is gone**: egress profiles, expression rules, `shed create --egress`, `shed egress …`, the `/api/egress/*` routes, the egress audit stream, the `shed-egress-proxy` binary and its packaging, and the desktop's egress pane and **Egress profiles** section. An `egress` key in the config, or `egress` in a create body, is refused by name.
+- **Four modes**: `open`, `isolated`, `gated` and `none`, through config, API, record, CLI and every backend. `/api/info` lists the backend's `network_modes` (feature token `network_modes`); a mode a backend does not enforce is `422 NETWORK_PROFILE_UNSUPPORTED`. VZ enforces `open` only; remote `open` and `isolated`.
+- **`none` on Firecracker**: the guest has an address and a link and reaches nothing; host directories still work. What it sends is refused at once (TCP reset, ICMP administratively prohibited), so a `none` shed creates as fast as an open one.
+- **A stricter fence**: the table watch compares table contents, not just presence, every second while a guarded shed exists, repairs within two seconds and sets TAPs down if it cannot; the start-up rebuild holds the existing rules when it cannot read every shed (guarded changes `503` until it can) and finds its own Firecracker processes' TAPs. Frames to a reserved link-local MAC can no longer reach host listeners (this was also true of `isolated` before).
+
+### Gated sheds on Firecracker (plan 043, PR B)
+
+- **The gate**: `shed-gate`, an unprivileged process (its own user, no capabilities) that the server starts with the first gated shed and stops after the last, and that outlives a server restart. It admits TLS by server name, HTTP by `Host`, other TCP by host and port, and answers DNS itself; raw addresses, other protocols, IPv6, the host, the local network, other sheds and private or metadata addresses (even when a name resolves to one) are refused. A policy change closes connections it no longer admits. The deb installs it; the brew formula does not.
+- **The fence**: every packet a gated shed sends is redirected to the gate or refused. Each redirect carries its listener in conntrack mark bits `0x0f000000`; no rule accepts a gated shed's traffic because a connection is established; a gated shed's TAP comes up only after the fence verifies and the gate acknowledges it. The gate's own outbound connections are checked in the kernel after NAT. Before confirming a shed is gone, the gate rebinds its listeners and drops anything that shed left queued (needs `net.ipv4.tcp_migrate_req` 0, the default). A failed create keeps its address reserved until the gate confirms.
+- **Rule sets**: named lists of hosts (exact or `*.` wildcards) with optional ports, in `network.rule_sets`; `network.default_rules`; a service client's `policy.rules`. Four built-in sets, recorded from real runs: `github`, `packages`, `containers` and `models` ([the list](docs/reference/network.md#built-in-sets)). An audit mode admits every public host and records what would have been refused.
+- **API and CLI**: `shed create --network gated --rules a,b`; `GET /api/network/rules`, `GET /api/sheds/{name}/network` (mode, rules, the gate's and the fence's state) and `GET /api/sheds/{name}/network/log` (newest first, `verdict`, `since`, `follow`; matched by name and creation time, never name alone), announced by the `network_rules` feature token; `shed network rules|show|log`.
+- **Two servers on one host**: a server claims its nftables table name with a lock and an owner record under `/run/shed-netpolicy/`; one whose name gives the same table refuses guarded modes (`503`). Each needs its own gate ports and `state_dir`.
+- **An open shed pays nothing**: no gate, no gated rule and nothing added to its boot (create and agent times measured equal to v0.13.0).
+- **`shed-server setup`** creates the gate's user and its input accept; `shed-server network teardown` also stops the gate.
+
+### Desktop
+
+- A shed's details gain a read-only **Network** section: the mode, a gated shed's rule sets and warnings (a closed fence first), and its recent refusals (newest fifty, repeats folded), refreshed every five seconds while open. Against an older server it shows the mode alone.
+
+### Tests and docs
+
+- `tests/integration/test_network_gated.py`, the bypass suite: every probe from an open, a gated and a `none` shed against tripwires on every host address, with two negative controls. Network-namespace cases for every fence rule.
+- New: the [Network](docs/reference/network.md) reference, the desktop [Network](docs/desktop/network.md) page, and the [v0.13 → v0.14 upgrade guide](docs/upgrades/v0.13-to-v0.14.md); the egress page is deleted, and the API, CLI, configuration, security and Firecracker operations pages are updated.
+
 ## v0.13.0 — 2026-12-02
 
 **Ships:** server, desktop
