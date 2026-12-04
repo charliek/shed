@@ -131,6 +131,28 @@ func (l Limits) withDefaults() Limits {
 	return d
 }
 
+// ResolvConfUpstreams are the resolvers a resolv.conf names, as
+// "host:port" (path "" is /etc/resolv.conf). The server reads them once and
+// gives them to the gate (--upstream): the fence lets the gate's own
+// traffic reach these, and nothing else in the blocked ranges.
+func ResolvConfUpstreams(path string) ([]string, error) {
+	if path == "" {
+		path = "/etc/resolv.conf"
+	}
+	cc, err := dns.ClientConfigFromFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("gate: upstream resolvers: %w", err)
+	}
+	var out []string
+	for _, s := range cc.Servers {
+		out = append(out, net.JoinHostPort(s, cc.Port))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("gate: no nameserver in %s", path)
+	}
+	return out, nil
+}
+
 // Config configures a gate.
 type Config struct {
 	// ListenIP is the address every listener binds (the bridge's gateway
@@ -247,20 +269,11 @@ func New(cfg Config) (*Gate, error) {
 		}
 	}
 	if len(cfg.Upstreams) == 0 {
-		path := cfg.ResolvConf
-		if path == "" {
-			path = "/etc/resolv.conf"
-		}
-		cc, err := dns.ClientConfigFromFile(path)
+		ups, err := ResolvConfUpstreams(cfg.ResolvConf)
 		if err != nil {
-			return nil, fmt.Errorf("gate: upstream resolvers: %w", err)
+			return nil, err
 		}
-		for _, s := range cc.Servers {
-			cfg.Upstreams = append(cfg.Upstreams, net.JoinHostPort(s, cc.Port))
-		}
-		if len(cfg.Upstreams) == 0 {
-			return nil, fmt.Errorf("gate: no nameserver in %s", path)
-		}
+		cfg.Upstreams = ups
 	}
 	for _, u := range cfg.Upstreams {
 		if _, _, err := net.SplitHostPort(u); err != nil {

@@ -19,7 +19,7 @@ const FAILURE_MAX = 240;
 export type RuleEntry = { host: string; ports_words: string };
 /** A rule set: its name, where it is defined, and its entries. */
 export type RuleSet = { name: string; built_in: boolean; origin_words: string; entries: RuleEntry[] };
-/** A warning the section shows (`missing_set`, `policy`, `audit`, `gate`). */
+/** A warning the section shows (`fence`, `missing_set`, `policy`, `audit`, `gate`). */
 export type NetworkWarning = { kind: string; words: string };
 
 /** `network.show`'s answer. `supported` false: an older server, which has no network

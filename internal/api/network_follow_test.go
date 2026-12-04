@@ -194,18 +194,18 @@ func TestNetworkLogFollowEndsWhenAccessEnds(t *testing.T) {
 	t.Run("a service certificate expired", func(t *testing.T) {
 		created := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 		be := &gateFakeBackend{userFakeBackend: newUserFakeBackend(), auditPath: t.TempDir() + "/audit.jsonl", states: map[string]config.ShedGateState{}}
-		be.setShed(config.Shed{Name: "nocturn-x", Owner: testClientName, Status: config.StatusRunning, CreatedAt: created, NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"github"}})
+		be.setShed(config.Shed{Name: "ci-bot-x", Owner: testClientName, Status: config.StatusRunning, CreatedAt: created, NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"github"}})
 		s, h := clientTestServer(t, be, defaultTestPolicy())
 		clock := newTestClock()
 		clock.install(s)
 		s.networkLogPoll = 10 * time.Millisecond
-		st := openFollow(t, h, serviceLeaf(testClientName), "/api/sheds/nocturn-x/network/log?follow=true", false)
-		writeGateLog(t, be.auditPath, 0, gateLine("nocturn-x", created, "deny", "not_in_rules", "before.example.test", 443))
+		st := openFollow(t, h, serviceLeaf(testClientName), "/api/sheds/ci-bot-x/network/log?follow=true", false)
+		writeGateLog(t, be.auditPath, 0, gateLine("ci-bot-x", created, "deny", "not_in_rules", "before.example.test", 443))
 		if got, _ := st.nextHost(t); got != "before.example.test" {
 			t.Fatalf("before: %q", got)
 		}
 		clock.add(2 * time.Hour)
-		writeGateLog(t, be.auditPath, 0, gateLine("nocturn-x", created, "deny", "not_in_rules", "after.example.test", 443))
+		writeGateLog(t, be.auditPath, 0, gateLine("ci-bot-x", created, "deny", "not_in_rules", "after.example.test", 443))
 		if got, ok := st.nextHost(t); ok {
 			t.Errorf("an expired service certificate still gets lines: %q", got)
 		}

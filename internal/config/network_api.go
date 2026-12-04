@@ -59,13 +59,35 @@ type ShedGateState struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// Fence states (ShedFenceState.State): whether the host's rules let a
+// running guarded shed's traffic through as its mode says.
+const (
+	// FenceStateOpen: the shed's rules are in place and verified, and its
+	// TAP is up.
+	FenceStateOpen = "open"
+	// FenceStateClosed: the shed has no network for now (Reason says why:
+	// its TAP is held down, or the server's rules are held or not
+	// verified). It is never unguarded.
+	FenceStateClosed = "closed"
+)
+
+// ShedFenceState is the fence's state for one running guarded shed (the
+// host side, beside the gate's): an additive field, which older clients
+// ignore.
+type ShedFenceState struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // ShedNetworkResponse is GET /api/sheds/{name}/network: one shed's network
 // status. Name and CreatedAt name the incarnation it describes. A shed that
-// is not gated carries its mode alone.
+// is not gated carries its mode, and the fence's state while it runs.
 type ShedNetworkResponse struct {
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
-	// Mode is the shed's network mode (one of NetworkProfiles).
+	// Mode is the shed's network mode (one of NetworkProfiles; a stored
+	// mode the server does not know is given as it is stored, with
+	// PolicyError saying the shed is fenced as none).
 	Mode string `json:"mode"`
 	// RuleSets are the gated shed's rule sets the server has, in name
 	// order, with their entries as the current config gives them.
@@ -78,11 +100,15 @@ type ShedNetworkResponse struct {
 	Audit bool `json:"audit,omitempty"`
 	// PolicyError is set when the shed's rule sets cannot be resolved into
 	// a policy (more entries than one shed may have): the gate is given
-	// none, and the shed reaches nothing.
+	// none, and the shed reaches nothing. It is also set for a stored mode
+	// the server does not know: the shed is fenced as none.
 	PolicyError string `json:"policy_error,omitempty"`
 	// Gate is the gate's state for a gated shed that is running, on a
 	// server that runs a gate; omitted otherwise.
 	Gate *ShedGateState `json:"gate,omitempty"`
+	// Fence is the host rules' state for a running shed that is not open,
+	// on a server that enforces network modes; omitted otherwise.
+	Fence *ShedFenceState `json:"fence,omitempty"`
 }
 
 // Verdicts of a network log line (NetworkLogLine.Verdict).

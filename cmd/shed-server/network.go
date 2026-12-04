@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,7 +27,7 @@ var networkTeardownCmd = &cobra.Command{
 	Long: `Delete this server's own nftables tables, bridge shed_<name> and inet
 shed_<name>, which enforce the isolated, gated and none network modes; stop
 this server's gate (the shed-gate process its record names, and any other
-shed-gate started with this server's name); and remove the gate's input
+shed-gate started with this server's control socket); and remove the gate's input
 accept that shed-server setup added. Nothing else is touched: not the bridge,
 not the NAT or FORWARD rules, not any other table, not another server's gate.
 A missing table, gate or rule, or a missing nft or iptables, is success.
@@ -51,6 +52,10 @@ func runNetworkTeardown(cmd *cobra.Command, _ []string) error {
 	return networkTeardown(cmd.Context(), cmd.OutOrStdout(), cfg, netpolicy.ExecRunner{Bin: "nft"})
 }
 
+// teardownLockDir is where networkTeardown takes the tables' claim
+// ("": netpolicy.DefaultLockDir); tests set their own.
+var teardownLockDir = ""
+
 // networkTeardown deletes the server's two tables through runner and reports
 // the guarded sheds that lose their isolation.
 func networkTeardown(ctx context.Context, w io.Writer, cfg *config.ServerConfig, runner netpolicy.Runner) error {
@@ -60,6 +65,16 @@ func networkTeardown(ctx context.Context, w io.Writer, cfg *config.ServerConfig,
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	m := netpolicy.NewManager(netpolicy.Config{ServerName: cfg.Name}, runner, netpolicy.Open)
+	// The tables are deleted only by whoever holds their name's claim: a
+	// running server (this one, or another whose name gives the same
+	// table name) keeps them.
+	if err := m.Claim(teardownLockDir); err != nil {
+		if errors.Is(err, netpolicy.ErrClaimed) {
+			return fmt.Errorf("network teardown: %w (stop shed-server serve first)", err)
+		}
+		return fmt.Errorf("network teardown: %w", err)
+	}
+	defer m.ReleaseClaim()
 	if err := m.Teardown(ctx); err != nil {
 		return err
 	}

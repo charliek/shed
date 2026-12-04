@@ -36,6 +36,11 @@ pub const GATE_LOADED: &str = "loaded";
 pub const GATE_REFUSED: &str = "refused";
 pub const GATE_DOWN: &str = "down";
 
+/// The fence's states for a running shed that is not open: its host rules let its
+/// traffic through as its mode says, or it has no network for now (never unguarded).
+pub const FENCE_OPEN: &str = "open";
+pub const FENCE_CLOSED: &str = "closed";
+
 /// The log route's refusal when too many reads run at once (`429`, with
 /// `Retry-After`): a client asks again later.
 pub const NETWORK_LOG_BUSY: &str = "NETWORK_LOG_BUSY";
@@ -76,8 +81,17 @@ pub struct ShedGateState {
     pub reason: Option<String>,
 }
 
+/// The fence's state for one running shed that is not open: [`FENCE_OPEN`] or
+/// [`FENCE_CLOSED`] (with why), or a word a newer server adds.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ShedFenceState {
+    pub state: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// `GET /api/sheds/{name}/network`: one shed's network status. `name` and `created_at`
-/// name the incarnation it describes. A shed that is not gated carries its mode alone.
+/// name the incarnation it describes. A shed that is not gated carries its mode (and, running, its fence).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ShedNetwork {
     pub name: String,
@@ -100,6 +114,10 @@ pub struct ShedNetwork {
     /// The gate's state, for a gated shed that is running on a server with a gate.
     #[serde(default)]
     pub gate: Option<ShedGateState>,
+    /// The fence's state, for a running shed that is not open on a server that
+    /// enforces network modes (absent from an older server).
+    #[serde(default)]
+    pub fence: Option<ShedFenceState>,
 }
 
 /// One line of the gate's audit log for a shed (no request content).
@@ -258,11 +276,33 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_fence_carries_its_reason_beside_a_loaded_gate() {
+        let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated.json")).unwrap();
+        assert_eq!(
+            s.fence,
+            Some(ShedFenceState {
+                state: FENCE_OPEN.into(),
+                reason: None
+            })
+        );
+        let s: ShedNetwork =
+            serde_json::from_str(fixture!("shed-gated-fence-closed.json")).unwrap();
+        let f = s.fence.unwrap();
+        assert_eq!(f.state, FENCE_CLOSED);
+        assert!(f
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("the server's network rules are held"));
+        assert_eq!(s.gate.unwrap().state, GATE_LOADED);
+    }
+
+    #[test]
     fn an_open_status_carries_its_mode_alone() {
         let s: ShedNetwork = serde_json::from_str(fixture!("shed-open.json")).unwrap();
         assert_eq!((s.name.as_str(), s.mode.as_str()), ("plain", MODE_OPEN));
         assert!(s.rule_sets.is_empty() && s.missing_rule_sets.is_empty());
-        assert!(!s.audit && s.gate.is_none() && s.policy_error.is_none());
+        assert!(!s.audit && s.gate.is_none() && s.policy_error.is_none() && s.fence.is_none());
     }
 
     #[test]

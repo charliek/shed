@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -356,13 +357,26 @@ func (tp *topo) startGate(ports GatePorts, upstream string) *gateProc {
 // noPortGuard.
 func (tp *topo) startGateWith(ports GatePorts, upstream string, noPortGuard bool) *gateProc {
 	tp.t.Helper()
+	return tp.startGateAs(ports, upstream, noPortGuard, 0)
+}
+
+// startGateAs is startGateWith, the gate running as uid (and its own gid)
+// when uid is not 0, as the server's gate user does.
+func (tp *topo) startGateAs(ports GatePorts, upstream string, noPortGuard bool, uid uint32) *gateProc {
+	tp.t.Helper()
 	conf, _ := json.Marshal(gateHelperConfig{
 		Listen:      gw,
 		Ports:       gate.Ports{HTTP: int(ports.HTTP), TLS: int(ports.TLS), TCP: int(ports.TCP), DNS: int(ports.DNS)},
 		Upstream:    upstream,
 		NoPortGuard: noPortGuard,
 	})
-	cmd := exec.Command("ip", "netns", "exec", tp.ns("host"), tp.exe, "-test.run=^$")
+	argv := []string{"netns", "exec", tp.ns("host")}
+	if uid != 0 {
+		u := strconv.FormatUint(uint64(uid), 10)
+		argv = append(argv, "setpriv", "--reuid="+u, "--regid="+u, "--clear-groups")
+	}
+	argv = append(argv, tp.exe, "-test.run=^$")
+	cmd := exec.Command("ip", argv...)
 	cmd.Env = append(os.Environ(), helperEnv+"=gate", gateEnv+"="+string(conf))
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -386,6 +400,25 @@ func (tp *topo) startGateWith(ports GatePorts, upstream string, noPortGuard bool
 		tp.t.Fatalf("gate helper: %q %v", line, err)
 	}
 	return g
+}
+
+// exeOwner is the test binary's owner: a user other than root that can run
+// it (it is the gate's user in the gate_egress case). It skips when that is
+// root or is not mapped in this user namespace.
+func exeOwner(t *testing.T, exe string) uint32 {
+	t.Helper()
+	fi, err := os.Stat(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid == 0 || st.Uid == 65534 {
+		t.Skipf("the test binary is owned by uid %d: the gate needs a user other than root that can run it", st.Uid)
+	}
+	if _, err := exec.LookPath("setpriv"); err != nil {
+		t.Skip("setpriv is required")
+	}
+	return st.Uid
 }
 
 // set applies a state with each shed's policy (the next generation) and
@@ -1184,6 +1217,84 @@ func TestNetnsGatedMode(t *testing.T) {
 				t.Errorf("the %s server's watch = %q, %v; want quiet", name, repaired, err)
 			}
 		}
+	})
+	t.Run("the gate's own traffic is held to the blocked ranges after the host's NAT", func(t *testing.T) {
+		tp.t = t
+		// The gate's guard checks the address it dials; an OUTPUT DNAT on
+		// the host (another table's, ahead of the fence's output chain)
+		// rewrites that address after. A third server's gate runs as its
+		// own user (the test binary's owner: it can run it), with g2 its
+		// gated shed allowed db.example.test on 5432; it asks a resolver
+		// in a blocked range (lan), its configured upstream. The other
+		// table sends the gate's dial to db.example.test's public address
+		// on to a listener in a blocked range.
+		uid := exeOwner(t, tp.exe)
+		portsC := GatePorts{HTTP: 18080, TLS: 18443, TCP: 18000, DNS: 18353}
+		tp.resolver("lan", "0.0.0.0:5300", map[string]string{"db.example.test": wanIP, "db2.example.test": wanIP, "db3.example.test": wanIP})
+		tp.listen("lan", "banner4|0.0.0.0:5434")
+		gtC := tp.startGateAs(portsC, lanIP+":5300", false, uid)
+		gtC.set(t, gatedStateFor(t, "g2", g2IP, policy.Entry{Host: "db.example.test", Ports: []int{5432}}, policy.Entry{Host: "db2.example.test", Ports: []int{5432}}, policy.Entry{Host: "db3.example.test", Ports: []int{5432}}))
+		shedsC := []Shed{{Name: "g2", TAP: "shed-tap-1", MAC: g2MAC, IP: g2IP, Profile: Gated}}
+		fence := func(t *testing.T, gateUID uint32, upstreams ...netip.AddrPort) *Manager {
+			t.Helper()
+			cfgC := Config{ServerName: "shedtestc", Bridge: "shed-br0", Gateway: gw, Gate: portsC, GateUID: gateUID, GateUpstreams: upstreams}
+			mC := NewManager(cfgC, runner, Open)
+			if err := mC.Rebuild(ctx, shedsC); err != nil {
+				t.Fatalf("apply the third server's tables: %v", err)
+			}
+			if !mC.Verified() {
+				t.Fatal("the third server's tables do not verify")
+			}
+			return mC
+		}
+		const outDNAT = "table ip shedtest_out_dnat {\n\tchain out {\n\t\ttype nat hook output priority -100; policy accept;\n\t\tip daddr " + wanIP + " tcp dport 5432 dnat to " + lanIP + ":5434\n\t}\n}\n"
+		redirectOut := func(t *testing.T, on bool) {
+			t.Helper()
+			script := "add table ip shedtest_out_dnat\ndelete table ip shedtest_out_dnat\n"
+			if on {
+				script += outDNAT
+			}
+			apply(t, script)
+		}
+		resolver := netip.MustParseAddrPort(lanIP + ":5300")
+		defer redirectOut(t, false)
+		// The rewritten connection keeps the source the host chose for the
+		// public address (its wan side): lan routes it back.
+		tp.ipn("lan", "route", "add", "203.0.113.1/32", "via", "192.168.77.1")
+		defer tp.ipn("lan", "route", "del", "203.0.113.1/32", "via", "192.168.77.1")
+
+		// The control: the fence without gate_egress. The gate's resolver
+		// is reached, and its dial to the public address lands on the
+		// private listener.
+		mC := fence(t, 0)
+		defer func() {
+			if err := mC.Teardown(ctx); err != nil {
+				t.Errorf("teardown of the third server's tables: %v", err)
+			}
+		}()
+		expectOut(t, "g2: DNS through its gate (no gate_egress)", tp.dnsq("g2", gw+":53", "db.example.test", "udp"), "NOERROR ["+wanIP+"]")
+		redirectOut(t, true)
+		before := tp.talk("g2", wanIP+":5432", "send:ping")
+		if before != "data banner 5434" {
+			t.Fatalf("without gate_egress, the gate's dial rewritten by the host's OUTPUT DNAT is %q, want it to reach the private listener: the case proves nothing", before)
+		}
+		// gate_egress with no resolver excepted: the resolver in the
+		// blocked range is refused too (the exception is what lets it; a
+		// name the gate has not resolved yet, so none is cached).
+		fence(t, uid)
+		if got := tp.dnsq("g2", gw+":53", "db2.example.test", "udp"); strings.HasPrefix(got, "NOERROR") {
+			t.Errorf("gate_egress without the resolver's exception: DNS through the gate is %q, want it to fail", got)
+		}
+		// gate_egress with the resolver: DNS works, and the rewritten dial
+		// is refused.
+		fence(t, uid, resolver)
+		expectOut(t, "g2: DNS through its gate (gate_egress, the resolver excepted)", tp.dnsq("g2", gw+":53", "db3.example.test", "udp"), "NOERROR ["+wanIP+"]")
+		after := tp.talk("g2", wanIP+":5432", "send:ping")
+		expectRefused(t, "the gate's dial rewritten by the host's OUTPUT DNAT to a blocked range", after)
+		// What the rules allow still passes.
+		redirectOut(t, false)
+		expectOut(t, "g2: the allowed port with no rewrite", tp.talk("g2", wanIP+":5432", "send:ping"), "data ping")
+		t.Logf("gate_egress: without it, the gate's dial to %s:5432, rewritten by an OUTPUT DNAT to %s:5434, reaches it (%s); with it, it is refused (%s)", wanIP, lanIP, before, after)
 	})
 	t.Run("a host whose input policy is drop, with the setup's accepts", func(t *testing.T) {
 		tp.t = t

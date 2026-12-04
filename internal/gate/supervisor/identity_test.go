@@ -85,7 +85,7 @@ func TestAProcessReplacedBetweenReadsIsNeverSignalled(t *testing.T) {
 			w := newFakeWorld(t)
 			cfg := w.config()
 			const pid = 6161
-			w.writeProc(pid, 50, gateArgv(testServer), uint32(os.Getuid()))
+			w.writeProc(pid, 50, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
 			rec := &Record{Server: testServer, PID: 7171, Start: 1, UID: uint32(os.Getuid()), Instance: "aa",
 				Socket: cfg.SocketPath, Listen: "172.30.0.1", Ports: cfg.Ports}
 			if viaRecord {
@@ -123,13 +123,13 @@ func TestAProcessReplacedBetweenReadsIsNeverSignalled(t *testing.T) {
 func TestIdentifyNeedsOneProcessThroughout(t *testing.T) {
 	w := newFakeWorld(t)
 	pt := procTable{root: w.proc}
-	w.writeProc(8181, 70, gateArgv(testServer), uint32(os.Getuid()))
-	g, ok, err := pt.identify(w.pin, 8181, testServer, uint32(os.Getuid()), 70)
+	w.writeProc(8181, 70, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
+	g, ok, err := pt.identify(w.pin, 8181, w.config().SocketPath, uint32(os.Getuid()), 70)
 	if err != nil || !ok || g.id != (procIdent{pid: 8181, start: 70, uid: uint32(os.Getuid())}) {
 		t.Fatalf("identify = %+v, %v, %v", g, ok, err)
 	}
 	// Another start time than the one wanted.
-	if _, ok, _ := pt.identify(w.pin, 8181, testServer, uint32(os.Getuid()), 69); ok {
+	if _, ok, _ := pt.identify(w.pin, 8181, w.config().SocketPath, uint32(os.Getuid()), 69); ok {
 		t.Error("identified at another start time")
 	}
 	// Replaced after the handle was taken and before the first read: the
@@ -137,10 +137,10 @@ func TestIdentifyNeedsOneProcessThroughout(t *testing.T) {
 	pt.afterRead = nil
 	pin := func(pid int) (process, error) {
 		h, err := w.pin(pid)
-		w.writeProc(pid, 71, gateArgv(testServer), uint32(os.Getuid()))
+		w.writeProc(pid, 71, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
 		return h, err
 	}
-	if _, ok, _ := pt.identify(pin, 8181, testServer, uint32(os.Getuid()), 0); ok {
+	if _, ok, _ := pt.identify(pin, 8181, w.config().SocketPath, uint32(os.Getuid()), 0); ok {
 		t.Error("identified a process other than the one its handle holds")
 	}
 }
@@ -258,7 +258,7 @@ func TestAnUnstoppableSweptGateHoldsEveryAddress(t *testing.T) {
 	w := newFakeWorld(t)
 	cfg := w.config()
 	ctx := context.Background()
-	w.writeProc(6262, 60, gateArgv(testServer), uint32(os.Getuid()))
+	w.writeProc(6262, 60, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
 	rec := &Record{Server: testServer, PID: 7272, Start: 1, UID: uint32(os.Getuid()), Instance: "aa",
 		Socket: cfg.SocketPath, Listen: "172.30.0.1", Ports: cfg.Ports}
 	if err := writeRecord(cfg.RecordPath, rec); err != nil {
@@ -336,7 +336,7 @@ func TestAMalformedRecordWithAnUnstoppableGateSurvivesARestart(t *testing.T) {
 	w := newFakeWorld(t)
 	cfg := w.config()
 	ctx := context.Background()
-	w.writeProc(6363, 60, gateArgv(testServer), uint32(os.Getuid()))
+	w.writeProc(6363, 60, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
 	if err := os.MkdirAll(filepath.Dir(cfg.RecordPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +408,7 @@ func TestARemovalWithNoRecordSearchesForAGate(t *testing.T) {
 		t.Fatalf("Remove with no gate = %v", err)
 	}
 	// A gate of this server whose record was lost, which cannot be stopped.
-	w.writeProc(6464, 61, gateArgv(testServer), uint32(os.Getuid()))
+	w.writeProc(6464, 61, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
 	w.mu.Lock()
 	w.signalErr = errors.New("operation not permitted")
 	w.mu.Unlock()

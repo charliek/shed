@@ -55,6 +55,16 @@ type Client struct {
 	// Value type so the zero-value Client{} works in tests.
 	shedLocks lockmap.NamedMutexMap
 
+	// clock is the reservations' clock (nil: time.Now); tests set it.
+	clock func() time.Time
+	// tapCreate and tapDelete replace the TAP device calls in tests.
+	tapCreate func(name string, up bool) error
+	tapDelete func(name string) error
+
+	// netpolLockDir is where the claim on the network policy's table name
+	// is taken ("": netpolicy.DefaultLockDir); tests set their own.
+	netpolLockDir string
+
 	// snapshotLocks serializes CreateSnapshot/DeleteSnapshot/CreateShed-
 	// from-snapshot calls by snapshot name. Distinct keyspace from
 	// shedLocks (snapshot names vs shed names).
@@ -126,13 +136,17 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 
 		procCmdline: readProcCmdline,
 	}
-	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway())
-	client.gate = newGate(client, netMgr.Gateway())
+	egress := resolveGateEgress(serverCfg)
+	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway(), egress)
+	client.gate = newGate(client, netMgr.Gateway(), egress)
 
 	// Load existing instances to populate CID and IP maps
 	if err := client.loadExistingInstances(); err != nil {
 		return nil, fmt.Errorf("failed to load existing instances: %w", err)
 	}
+	// And the addresses still reserved for the gate (a failed create's
+	// whose removal was not acknowledged, or a quarantine).
+	client.loadReservations()
 
 	return client, nil
 }
@@ -327,7 +341,17 @@ func readProcCmdline(ctx context.Context, pid int) (string, error) {
 // from-snapshot spawn), acquire snapshotLock BEFORE createLock to avoid
 // AB-BA deadlock with other code paths.
 func (c *Client) acquireCreateLock(name string) func() {
-	return c.shedLocks.Acquire(name)
+	// Every lifecycle change holds the recovery's lock for reading
+	// (lifecycleMu): a held rebuild's recovery, which takes it for
+	// writing (never waiting), cannot run while one is under way, and
+	// none starts from the recovery's apply until the gate has its push.
+	c.netpolSt.lifecycleMu.RLock()
+	unlock := c.shedLocks.Acquire(name)
+	return func() {
+		c.netpolSt.lifecycleGen.Add(1)
+		unlock()
+		c.netpolSt.lifecycleMu.RUnlock()
+	}
 }
 
 // Close closes the client and releases resources. It runs only at daemon exit.
@@ -927,6 +951,13 @@ func (c *Client) recordStaleStopped(name string, seen *Metadata, held bool) {
 	if ht := c.credMgr.HealthTracker(); ht != nil {
 		ht.Remove(name)
 	}
+	// A gated shed's VMM is gone: the gate forgets it (retried until it
+	// acknowledges, or the gate is stopped), as a stop would. Not here:
+	// a read must not wait on the gate, and the lock is held.
+	if isGated(cur.NetworkProfile) && c.gate != nil {
+		c.queueGateStale(cur.Name, cur.CreatedAt)
+		go c.retryGateStale(context.Background())
+	}
 }
 
 // ListSheds returns all sheds.
@@ -1065,11 +1096,19 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 		return fmt.Errorf("delete %s: its address is kept until the gate forgets it: %w", name, err)
 	}
 	c.removeNetworkPolicy(ctx, name)
-	if err := c.netMgr.DeleteTAPDevice(meta.TAPDevice); err != nil {
+	if err := c.deleteTAP(meta.TAPDevice); err != nil {
 		log.Printf("Warning: failed to delete TAP device %s: %v", meta.TAPDevice, err)
 	}
 
-	c.UnregisterInstance(name, meta.CID, meta.IPAddress)
+	if isGated(meta.NetworkProfile) && c.gate != nil {
+		// What the shed sent may still be queued at the gate: its address
+		// is not another shed's until the quarantine ends (it passes from
+		// the shed to the quarantine, never free in between).
+		c.quarantineAddress(meta)
+		c.ReleaseCID(meta.CID)
+	} else {
+		c.UnregisterInstance(name, meta.CID, meta.IPAddress)
+	}
 
 	backend.Status(ctx, "Removing volume...")
 	if err := meta.Delete(c.cfg.InstanceDir); err != nil {

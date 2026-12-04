@@ -27,9 +27,9 @@ use shed_app::Backend;
 use shed_core::http::ApiFailure;
 use shed_core::models::display_source_text;
 use shed_core::network::{
-    NetworkLog, NetworkLogLine, NetworkRuleSet, ShedNetwork, FEATURE_NETWORK_RULES, GATE_DOWN,
-    GATE_LOADED, GATE_REFUSED, MODE_GATED, MODE_ISOLATED, MODE_NONE, MODE_OPEN, NETWORK_LOG_BUSY,
-    VERDICT_DENY, VERDICT_WOULD_DENY,
+    NetworkLog, NetworkLogLine, NetworkRuleSet, ShedNetwork, FEATURE_NETWORK_RULES, FENCE_OPEN,
+    GATE_DOWN, GATE_LOADED, GATE_REFUSED, MODE_GATED, MODE_ISOLATED, MODE_NONE, MODE_OPEN,
+    NETWORK_LOG_BUSY, VERDICT_DENY, VERDICT_WOULD_DENY,
 };
 
 /// The most refusals read (and so folded) for one shed: the newest fifty.
@@ -307,11 +307,45 @@ fn gate_warning(state: &str, reason: Option<&str>) -> Option<String> {
     )
 }
 
+/// The fence's state as a warning when it is not `open`: the shed has no network for
+/// now (the host's rules keep it closed; it is never unguarded).
+fn fence_warning(state: &str, reason: Option<&str>) -> Option<String> {
+    if state == FENCE_OPEN {
+        return None;
+    }
+    let lead = "This shed has no network for now".to_string();
+    Some(
+        match reason
+            .map(|r| clean(r, REASON_MAX))
+            .filter(|r| !r.is_empty())
+        {
+            Some(r) => format!("{lead}: {r}"),
+            None => format!("{lead}."),
+        },
+    )
+}
+
 /// The view of a status from a server with the network routes.
 pub fn status_view(server: &str, shed: &str, s: &ShedNetwork) -> Value {
     let mode = clean(&s.mode, 32);
     let gated = mode == MODE_GATED;
     let mut warnings = Vec::new();
+    if let Some(words) = s
+        .fence
+        .as_ref()
+        .and_then(|f| fence_warning(&f.state, f.reason.as_deref()))
+    {
+        warnings.push(json!({ "kind": "fence", "words": words }));
+    }
+    if !gated {
+        // A stored mode the server does not know: fenced as none.
+        if let Some(e) = s.policy_error.as_deref() {
+            warnings.push(json!({
+                "kind": "policy",
+                "words": format!("The server cannot use this shed's network mode, so it reaches nothing: {}", clean(e, REASON_MAX)),
+            }));
+        }
+    }
     if gated {
         for name in &s.missing_rule_sets {
             let name = clean(name, 64);
@@ -354,6 +388,10 @@ pub fn status_view(server: &str, shed: &str, s: &ShedNetwork) -> Value {
             "state": clean(&g.state, 32),
             "reason": g.reason.as_deref().map(|r| clean(r, REASON_MAX)),
         })),
+        "fence": s.fence.as_ref().map(|f| json!({
+            "state": clean(&f.state, 32),
+            "reason": f.reason.as_deref().map(|r| clean(r, REASON_MAX)),
+        })),
         "refusals": gated,
     })
 }
@@ -379,6 +417,7 @@ pub fn record_view(server: &str, shed: &str, doc: &Value) -> Value {
         "warnings": [],
         "audit": false,
         "gate": Value::Null,
+        "fence": Value::Null,
         "refusals": false,
     })
 }
@@ -1049,6 +1088,56 @@ mod tests {
             gate_warning("starting", None).unwrap(),
             "The gate's state for this shed is starting, so the shed is closed."
         );
+    }
+
+    #[test]
+    fn a_closed_fence_is_the_first_warning_with_its_reason() {
+        let s: ShedNetwork =
+            serde_json::from_str(fixture!("shed-gated-fence-closed.json")).unwrap();
+        let v = status_view("mock", "box", &s);
+        let kinds: Vec<&str> = v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["fence", "missing_set"]);
+        assert_eq!(
+            v["warnings"][0]["words"],
+            "This shed has no network for now: the server's network rules are held (a shed's record cannot be read): no guarded shed's TAP comes up until every shed can be read"
+        );
+        assert_eq!(v["fence"]["state"], "closed");
+        assert_eq!(v["gate"]["state"], "loaded");
+        // An isolated shed's closed fence is said too; an open fence is not.
+        let mut iso = s.clone();
+        iso.mode = MODE_ISOLATED.into();
+        let v = status_view("mock", "box", &iso);
+        assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(v["warnings"][0]["kind"], "fence");
+        let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated.json")).unwrap();
+        let v = status_view("mock", "box", &s);
+        assert_eq!(v["fence"]["state"], "open");
+        assert!(v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|w| w["kind"] != "fence"));
+        assert_eq!(
+            fence_warning("starting", None).unwrap(),
+            "This shed has no network for now."
+        );
+    }
+
+    #[test]
+    fn an_unknown_stored_mode_says_it_reaches_nothing() {
+        let mut s: ShedNetwork = serde_json::from_str(fixture!("shed-open.json")).unwrap();
+        s.mode = "gated-ish".into();
+        s.policy_error = Some("the stored network mode \"gated-ish\" is not one this server knows; the shed is fenced as none".into());
+        let v = status_view("mock", "plain", &s);
+        assert_eq!(v["warnings"][0]["kind"], "policy");
+        assert!(v["warnings"][0]["words"].as_str().unwrap().starts_with(
+            "The server cannot use this shed's network mode, so it reaches nothing: "
+        ));
     }
 
     #[test]

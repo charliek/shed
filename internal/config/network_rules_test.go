@@ -300,7 +300,7 @@ func TestGateConfig(t *testing.T) {
 }
 
 func TestClientRules(t *testing.T) {
-	auth := "auth:\n  mode: mtls\n  ssh:\n    github_users: [someone]\n  clients:\n    nocturn:\n      policy:\n        name_prefix: nocturn-\n        max_sheds: 4\n        max_age: 30h\n"
+	auth := "auth:\n  mode: mtls\n  ssh:\n    github_users: [someone]\n  clients:\n    ci-bot:\n      policy:\n        name_prefix: ci-bot-\n        max_sheds: 4\n        max_age: 30h\n"
 	tests := []struct {
 		name    string
 		body    string
@@ -308,23 +308,23 @@ func TestClientRules(t *testing.T) {
 	}{
 		{"gated with rules", auth + "        network: gated\n        rules: [github]\n", ""},
 		{"gated with the server's defaults", "network:\n  default_rules: [packages]\n" + auth + "        network: gated\n", ""},
-		{"gated with neither", auth + "        network: gated\n", "auth.clients.nocturn.policy.network is gated with no rules"},
-		{"rules without gated", auth + "        network: open\n        rules: [github]\n", "auth.clients.nocturn.policy.rules is allowed only with network: gated"},
+		{"gated with neither", auth + "        network: gated\n", "auth.clients.ci-bot.policy.network is gated with no rules"},
+		{"rules without gated", auth + "        network: open\n        rules: [github]\n", "auth.clients.ci-bot.policy.rules is allowed only with network: gated"},
 		{"rules with the isolated default", auth + "        rules: [github]\n", "the client's sheds are isolated"},
-		{"unknown set", auth + "        network: gated\n        rules: [github, staging]\n", `auth.clients.nocturn.policy.rules: rule set "staging" is not one this server has`},
-		{"malformed set", auth + "        network: gated\n        rules: [\"x y\"]\n", `auth.clients.nocturn.policy.rules: rule-set name "x y"`},
+		{"unknown set", auth + "        network: gated\n        rules: [github, staging]\n", `auth.clients.ci-bot.policy.rules: rule set "staging" is not one this server has`},
+		{"malformed set", auth + "        network: gated\n        rules: [\"x y\"]\n", `auth.clients.ci-bot.policy.rules: rule-set name "x y"`},
 		// A null element must not turn a pin into an empty list that then
 		// inherits the server's default_rules.
-		{"null pin", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules: [null]\n", "auth.clients.nocturn.policy.rules[0]: null is not a string"},
-		{"null among pins", auth + "        network: gated\n        rules: [staging, ~]\n", "auth.clients.nocturn.policy.rules[1]: null is not a string"},
-		{"numeric pin", auth + "        network: gated\n        rules: [42]\n", `auth.clients.nocturn.policy.rules[0]: "42" (int) is not a string`},
-		{"mapping pin", auth + "        network: gated\n        rules: [{name: github}]\n", "auth.clients.nocturn.policy.rules[0]: a mapping is not a string"},
-		{"pins not a list", auth + "        network: gated\n        rules: github\n", `auth.clients.nocturn.policy.rules: "github" (str) is not a list`},
+		{"null pin", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules: [null]\n", "auth.clients.ci-bot.policy.rules[0]: null is not a string"},
+		{"null among pins", auth + "        network: gated\n        rules: [staging, ~]\n", "auth.clients.ci-bot.policy.rules[1]: null is not a string"},
+		{"numeric pin", auth + "        network: gated\n        rules: [42]\n", `auth.clients.ci-bot.policy.rules[0]: "42" (int) is not a string`},
+		{"mapping pin", auth + "        network: gated\n        rules: [{name: github}]\n", "auth.clients.ci-bot.policy.rules[0]: a mapping is not a string"},
+		{"pins not a list", auth + "        network: gated\n        rules: github\n", `auth.clients.ci-bot.policy.rules: "github" (str) is not a list`},
 		// Present, rules must be a non-empty list: a null or empty one
 		// would fall back to default_rules. Leaving it out does that.
-		{"null rules", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules: null\n", "auth.clients.nocturn.policy.rules: null is not a list of rule-set names (leave the field out for network.default_rules)"},
-		{"empty rules value", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules:\n", "auth.clients.nocturn.policy.rules: null is not a list"},
-		{"empty rules list", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules: []\n", "auth.clients.nocturn.policy.rules: an empty list (leave the field out for network.default_rules)"},
+		{"null rules", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules: null\n", "auth.clients.ci-bot.policy.rules: null is not a list of rule-set names (leave the field out for network.default_rules)"},
+		{"empty rules value", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules:\n", "auth.clients.ci-bot.policy.rules: null is not a list"},
+		{"empty rules list", "network:\n  default_rules: [github]\n" + auth + "        network: gated\n        rules: []\n", "auth.clients.ci-bot.policy.rules: an empty list (leave the field out for network.default_rules)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

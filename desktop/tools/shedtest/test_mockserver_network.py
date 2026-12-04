@@ -7,7 +7,8 @@ that drifted from the server fails here and not as a confusing app cell:
 
 * the status of a gated shed with a built-in set, a server-defined set and a set the
   server no longer has equals `shed-gated.json`; with audit on and the gate refused or
-  down, `shed-gated-audit-refused.json` and `shed-gated-down.json`; an open shed's,
+  down, `shed-gated-audit-refused.json` and `shed-gated-down.json`; with the fence
+  closed, `shed-gated-fence-closed.json`; an open shed's,
   `shed-open.json`;
 * the log, newest first, filtered by verdict and limit, equals `log-refusals.json`,
   `log-all.json` and `log-empty.json`; another incarnation's `created_at` is
@@ -84,6 +85,14 @@ def test_the_status_matches_the_servers_documents(nmock):
         nmock.network_gate["box"] = {"state": "down",
                                      "reason": "the gate does not hold this server's current state"}
     assert _get(nmock, "/api/sheds/box/network") == (200, _fixture("shed-gated-down.json"))
+    with nmock._lock:
+        nmock.network_audit = False
+        nmock.network_gate.pop("box")
+        nmock.network_fence["box"] = {
+            "state": "closed",
+            "reason": "the server's network rules are held (a shed's record cannot be read): "
+                      "no guarded shed's TAP comes up until every shed can be read"}
+    assert _get(nmock, "/api/sheds/box/network") == (200, _fixture("shed-gated-fence-closed.json"))
 
 
 def test_the_log_matches_the_servers_documents(nmock):

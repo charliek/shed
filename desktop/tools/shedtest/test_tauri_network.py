@@ -2,9 +2,10 @@
 
 The section sits in a shed's detail, where the egress pane was, for every shed (a
 row's details button is back on every row). It is read-only: the mode and what it
-means; for a gated shed its rule sets (built in or defined on the server, with their
-entries and ports), the warnings (a set the server no longer has, audit on, the gate
-refused or down) and its recent refusals, read from the server's
+means; for a running shed that is not open, a closed fence (the host's rules keep it
+with no network for now) as a warning; for a gated shed its rule sets (built in or
+defined on the server, with their entries and ports), the warnings (a set the server no
+longer has, audit on, the gate refused or down) and its recent refusals, read from the server's
 `GET /api/sheds/{name}/network/log` for the incarnation the status names, when the
 section opens and every five seconds (the status first, then the refusals with that
 status's audit filter; one refresh at a time; none after `gone` or while the window is
@@ -271,6 +272,19 @@ def test_a_gate_that_is_not_loaded_says_the_shed_is_closed(r: Rig, state, reason
     d = r.open("gated-box")
     assert {"kind": "gate", "text": f"{lead}: {reason}"} in d["warnings"], d["warnings"]
     _shot(r, f"b6-network-gate-{state}.png", "gated-box")
+
+
+@pytest.mark.parametrize("shed", ["gated-box", "iso-box"])
+def test_a_closed_fence_says_the_shed_has_no_network(r: Rig, shed: str):
+    # The host's rules keep the shed closed (its TAP held down) while the gate, for a
+    # gated shed, still holds its policy: the fence's warning leads, with its reason.
+    reason = "its TAP is held down while the rules are held"
+    with r.mock._lock:
+        r.mock.network_fence[shed] = {"state": "closed", "reason": reason}
+    d = r.open(shed)
+    assert d["warnings"][0] == {"kind": "fence", "text": f"This shed has no network for now: {reason}"}, \
+        d["warnings"]
+    _shot(r, f"b6-network-fence-{shed}.png", shed)
 
 
 def test_an_older_server_shows_the_mode_alone(r: Rig):

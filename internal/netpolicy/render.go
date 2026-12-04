@@ -3,6 +3,7 @@ package netpolicy
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strings"
@@ -62,6 +63,14 @@ type Config struct {
 	// gated shed's traffic is redirected. Needed only when a gated shed is
 	// rendered.
 	Gate GatePorts
+	// GateUID is the gate's user (network.gate.user), whose own traffic
+	// is held to the blocked ranges after the host's NAT (gate_egress).
+	// 0 when that user does not exist: then no gate can run (the server
+	// refuses to start one), and the chain is not rendered. Never root's.
+	GateUID uint32
+	// GateUpstreams are the resolvers the gate asks: its only exceptions
+	// to gate_egress (their address and port, TCP and UDP).
+	GateUpstreams []netip.AddrPort
 }
 
 // GatePorts are the gate's listening ports on the bridge's gateway address
@@ -596,7 +605,32 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 		b.WriteString("\t}\n")
 		b.WriteString("\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n")
 		fmt.Fprintf(&b, "\t\toifname %s ip daddr @gated4 jump gated_out\n", br)
+		if cfg.GateUID != 0 {
+			fmt.Fprintf(&b, "\t\tmeta skuid %d jump gate_egress\n", cfg.GateUID)
+		}
 		b.WriteString("\t}\n")
+		if cfg.GateUID != 0 {
+			// What the gate itself sends, after the host's NAT (output at
+			// priority filter runs after nat output at dstnat): its
+			// resolvers, and nothing in the blocked ranges, the host's own
+			// addresses or IPv6, whatever address it dialled (an OUTPUT DNAT
+			// on the host can rewrite a public one). Its replies to the
+			// gated sheds were decided in gated_out, ahead of this.
+			b.WriteString("\tchain gate_egress {\n")
+			for _, u := range cfg.GateUpstreams {
+				fam := "ip"
+				if !u.Addr().Unmap().Is4() {
+					fam = "ip6"
+				}
+				fmt.Fprintf(&b, "\t\t%s daddr %s meta l4proto { tcp, udp } th dport %d accept\n", fam, u.Addr().Unmap(), u.Port())
+			}
+			b.WriteString("\t\tfib daddr type local " + closedRefuseTCP + "\n")
+			b.WriteString("\t\tfib daddr type local " + closedRefuse + "\n")
+			b.WriteString("\t\tip daddr @blocked4 " + closedRefuseTCP + "\n")
+			b.WriteString("\t\tip daddr @blocked4 " + closedRefuse + "\n")
+			b.WriteString("\t\tmeta nfproto ipv6 drop\n")
+			b.WriteString("\t}\n")
+		}
 		b.WriteString("\tchain gated_out {\n")
 		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr . tcp sport @host_allow accept\n", gw)
 		for _, l := range g.streamListeners() {

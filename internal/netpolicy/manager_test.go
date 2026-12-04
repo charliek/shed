@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -829,7 +830,9 @@ func TestManagerHold(t *testing.T) {
 	if len(f.applies()) != 0 {
 		t.Fatal("applied while holding present tables")
 	}
-	if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0" {
+	// x's TAP is in the kept tables though no readable record names it: it
+	// is held too (the verified fence's TAPs are the fallback).
+	if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0,shed-tap-7" {
 		t.Errorf("held TAPs = %q", got)
 	}
 	for name, err := range map[string]error{
@@ -1464,7 +1467,7 @@ func TestManagerChanged(t *testing.T) {
 func TestManagerGatedShedIsWatchedFast(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeRunner{}
-	m := NewManager(testConfig(), f, Open)
+	m := NewManager(labConfig(), f, Open)
 	g := Shed{Name: "g", TAP: "shed-tap-0", MAC: "02:fc:00:00:00:03", IP: "172.30.0.2", Profile: Gated}
 	if err := m.Upsert(ctx, g); err != nil {
 		t.Fatal(err)
@@ -1480,13 +1483,13 @@ func TestManagerGatedShedIsWatchedFast(t *testing.T) {
 		tamper func()
 		want   string
 	}{
-		{"inet deleted", func() { f.absent = map[string]bool{"inet": true} }, "table inet shed_mini3_dev is missing"},
+		{"inet deleted", func() { f.absent = map[string]bool{"inet": true} }, "table inet shed_lab_dev is missing"},
 		{"redirect flushed", func() {
 			f.tamper = map[string]string{"inet": strings.Replace(tableText(f.script, "inet"), "\t\tmeta l4proto tcp ct mark set ct mark & 0xf4ffffff | 0x04000000 dnat ip to 172.30.0.1:15000\n", "", 1)}
-		}, "table inet shed_mini3_dev differs"},
+		}, "table inet shed_lab_dev differs"},
 		{"gated port removed", func() {
 			f.tamper = map[string]string{"bridge": strings.Replace(tableText(f.script, "bridge"), "\tset gated_ports {\n\t\ttype ifname\n\t\telements = { \"shed-tap-0\" }\n", "\tset gated_ports {\n\t\ttype ifname\n", 1)}
-		}, "table bridge shed_mini3_dev differs"},
+		}, "table bridge shed_lab_dev differs"},
 	} {
 		f.mu.Lock()
 		tc.tamper()
@@ -1502,5 +1505,74 @@ func TestManagerGatedShedIsWatchedFast(t *testing.T) {
 	}
 	if m.FastWatch() {
 		t.Error("the watch stays fast after the last gated shed went")
+	}
+}
+
+// Two servers whose names give the same table name: the first holds the
+// claim on it; the second touches no table (no apply, no repair, no
+// teardown, no listing) and refuses every guarded change with 503, naming
+// the table and its holder.
+func TestManagerWithoutTheClaimTouchesNoTable(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the claim is Linux's")
+	}
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "locks")
+	first := NewManager(Config{ServerName: "lab-dev", Bridge: "shed-br0", Gateway: "172.30.0.1"}, &fakeRunner{}, Open)
+	if err := first.Claim(dir); err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	f := &fakeRunner{}
+	second := NewManager(Config{ServerName: "lab_dev", Bridge: "shed-br0", Gateway: "172.30.0.1"}, f, Isolated)
+	err := second.Claim(dir)
+	if !errors.Is(err, ErrClaimed) || !strings.Contains(err.Error(), "shed_lab_dev") || !strings.Contains(err.Error(), `server "lab-dev"`) {
+		t.Fatalf("second claim = %v, want the table and its holder", err)
+	}
+	if err := second.Rebuild(ctx, nil); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "shed_lab_dev") {
+		t.Errorf("rebuild with an isolated default = %v, want 503 naming the table", err)
+	}
+	if err := second.Upsert(ctx, guarded("a", "shed-tap-0", "172.30.0.2")); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("upsert = %v, want 503", err)
+	}
+	if _, err := second.Check(ctx, FastCheckLimit); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("check = %v, want 503", err)
+	}
+	if err := second.Teardown(ctx); err != nil {
+		t.Errorf("teardown = %v", err)
+	}
+	if _, err := second.Hold(ctx, []Shed{guarded("a", "shed-tap-0", "172.30.0.2")}, "test"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("hold = %v, want 503", err)
+	}
+	if f.count() != 0 {
+		t.Errorf("the server without the claim ran nft %d times: %v", f.count(), f.calls)
+	}
+	// Once the first lets it go, a server of that table name may take it.
+	first.ReleaseClaim()
+	if err := second.Claim(dir); err != nil || second.Unclaimed() != "" {
+		t.Errorf("claim after the release = %v", err)
+	}
+}
+
+// The claim's directory must be the user's own and writable by no one else.
+func TestClaimRefusesAnUnsafeDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the claim is Linux's")
+	}
+	dir := filepath.Join(t.TempDir(), "locks")
+	if err := os.Mkdir(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimTables(dir, "shed_x", "x"); err == nil || errors.Is(err, ErrClaimed) {
+		t.Errorf("claim in a world-writable directory = %v, want refused", err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ClaimTables(link, "shed_x", "x"); err == nil {
+		t.Error("claim through a symlinked directory accepted")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
@@ -179,6 +180,15 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 		Name:      sh.Name,
 		CreatedAt: sh.CreatedAt,
 		Mode:      config.EffectiveNetworkProfile(sh.NetworkProfile),
+	}
+	if fr, ok := backend.FenceReporterOf(s.backend); ok {
+		if state, reason, ok := fr.FenceShedState(sh); ok {
+			resp.Fence = &config.ShedFenceState{State: state, Reason: reason}
+		}
+	}
+	if !config.ValidNetworkProfile(resp.Mode) {
+		resp.PolicyError = fmt.Sprintf("the stored network mode %q is not one this server knows; the shed is fenced as none (everything it sends is refused) until its record is repaired", resp.Mode)
+		return resp
 	}
 	if resp.Mode != config.NetworkProfileGated {
 		return resp

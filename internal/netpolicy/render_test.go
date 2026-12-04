@@ -3,6 +3,7 @@ package netpolicy
 import (
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,8 +14,28 @@ import (
 var update = flag.Bool("update", false, "rewrite the golden files")
 
 func testConfig() Config {
-	return Config{ServerName: "mini3-dev", Bridge: "shed-br0", Gateway: "172.30.0.1", Gate: testGatePorts}
+	return Config{ServerName: "mini3-dev", Bridge: "shed-br0", Gateway: "172.30.0.1"}
 }
+
+// labConfig is the config of the tests added with the gate (plan 043): a
+// server "lab-dev" with the gate's ports, user and resolver.
+func labConfig() Config {
+	c := withGate(testConfig())
+	c.ServerName = "lab-dev"
+	return c
+}
+
+// withGate is c with the gate's ports, user and resolver.
+func withGate(c Config) Config {
+	c.Gate, c.GateUID, c.GateUpstreams = testGatePorts, testGateUID, testGateUpstreams
+	return c
+}
+
+// testGateUID is the gate's user in the tests, and testGateUpstreams its
+// resolver (a systemd-resolved host's, in a blocked range).
+const testGateUID = 997
+
+var testGateUpstreams = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.53:53")}
 
 // testGatePorts are the gate's default ports (plan 043 R5).
 var testGatePorts = GatePorts{HTTP: 15080, TLS: 15443, TCP: 15000, DNS: 15353}
@@ -75,6 +96,8 @@ func gatedSheds() []Shed {
 func TestRenderGoldens(t *testing.T) {
 	withAllow := testConfig()
 	withAllow.AllowCIDRs = []string{"192.168.77.5/24", "10.20.0.0/16"}
+	labAllow := labConfig()
+	labAllow.AllowCIDRs = withAllow.AllowCIDRs
 	cases := []struct {
 		golden string
 		cfg    Config
@@ -85,8 +108,8 @@ func TestRenderGoldens(t *testing.T) {
 		{"no_guarded.nft", testConfig(), []Shed{{Name: "dev", TAP: "shed-tap-1", MAC: "02:fc:00:00:02:59", IP: "172.30.0.3", Profile: Open}}},
 		{"none_only.nft", testConfig(), []Shed{{Name: "vault", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: None, P9Ports: []uint16{41003}}}},
 		{"mixed_closed.nft", withAllow, closedSheds()},
-		{"gated_only.nft", testConfig(), gatedOnly()},
-		{"mixed_gated.nft", withAllow, gatedSheds()},
+		{"gated_only.nft", labConfig(), gatedOnly()},
+		{"mixed_gated.nft", labAllow, gatedSheds()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.golden, func(t *testing.T) {
@@ -281,7 +304,7 @@ func TestRenderNoClosedShedRendersNoClosedRules(t *testing.T) {
 // rendered before gated sheds were (the older goldens hold the bytes), and
 // needs no gate ports.
 func TestRenderNoGatedShedRendersNoGatedRules(t *testing.T) {
-	noGate := testConfig()
+	noGate := labConfig()
 	noGate.Gate = GatePorts{}
 	for name, sheds := range map[string][]Shed{"isolated": mixedSheds(), "closed": closedSheds(), "none at all": nil} {
 		got, err := Render(noGate, sheds)
@@ -302,15 +325,15 @@ func TestRenderNoGatedShedRendersNoGatedRules(t *testing.T) {
 // goes to DNS, 80 to HTTP, 443 to TLS and any other TCP to TCP, in that
 // order, at dstnat - 10, keyed on the bridge and the gated sources only.
 func TestRenderGatedRedirectsToTheGate(t *testing.T) {
-	cfg := testConfig()
+	cfg := labConfig()
 	cfg.Gate = GatePorts{HTTP: 25080, TLS: 25443, TCP: 25000, DNS: 25353}
 	script, err := Render(cfg, gatedSheds())
 	if err != nil {
 		t.Fatal(err)
 	}
 	chains := parseChains(t, script)
-	bridgeT, _ := parseTable(script, "bridge", "shed_mini3_dev")
-	inetT, _ := parseTable(script, "inet", "shed_mini3_dev")
+	bridgeT, _ := parseTable(script, "bridge", "shed_lab_dev")
+	inetT, _ := parseTable(script, "inet", "shed_lab_dev")
 	if g := inetT.sets["gated4"]; g == nil || !sameElems(g.elems, []string{"172.30.0.2", "172.30.0.6"}) {
 		t.Errorf("gated4 = %v", g)
 	}
@@ -326,7 +349,7 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 	if !strings.Contains(script, "type nat hook prerouting priority dstnat - 10; policy accept;") {
 		t.Error("the redirect does not run at dstnat - 10")
 	}
-	if pre := chains["inet shed_mini3_dev/gated_pre"]; pre == nil || strings.Join(pre.rules, "|") != `iifname "shed-br0" ip saddr @gated4 jump to_gate` {
+	if pre := chains["inet shed_lab_dev/gated_pre"]; pre == nil || strings.Join(pre.rules, "|") != `iifname "shed-br0" ip saddr @gated4 jump to_gate` {
 		t.Errorf("gated_pre = %v", pre)
 	}
 	want := []string{
@@ -337,10 +360,10 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 		"tcp dport 443 ct mark set ct mark & 0xf3ffffff | 0x03000000 dnat ip to 172.30.0.1:25443",
 		"meta l4proto tcp ct mark set ct mark & 0xf4ffffff | 0x04000000 dnat ip to 172.30.0.1:25000",
 	}
-	if tg := chains["inet shed_mini3_dev/to_gate"]; tg == nil || strings.Join(tg.rules, "|") != strings.Join(want, "|") {
+	if tg := chains["inet shed_lab_dev/to_gate"]; tg == nil || strings.Join(tg.rules, "|") != strings.Join(want, "|") {
 		t.Errorf("to_gate = %v, want %v", tg, want)
 	}
-	if gi := chains["inet shed_mini3_dev/gated_in"]; gi == nil || strings.Join(gi.rules, "|") != strings.Join([]string{
+	if gi := chains["inet shed_lab_dev/gated_in"]; gi == nil || strings.Join(gi.rules, "|") != strings.Join([]string{
 		"ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept",
 		"ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x02000000 tcp dport 25080 accept",
 		"ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x03000000 tcp dport 25443 accept",
@@ -351,13 +374,23 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 	}, "|") {
 		t.Errorf("gated_in is not its 9P, the redirected gate ports, then refusals: %v", gi)
 	}
-	if out := chains["inet shed_mini3_dev/output"]; out == nil || strings.Join(out.rules, "|") != `oifname "shed-br0" ip daddr @gated4 jump gated_out` {
-		t.Errorf("output = %v", out)
+	if out := chains["inet shed_lab_dev/output"]; out == nil || strings.Join(out.rules, "|") != `oifname "shed-br0" ip daddr @gated4 jump gated_out|meta skuid 997 jump gate_egress` {
+		t.Errorf("output = %v; want the gated shed's delivery, then the gate's own traffic", out)
+	}
+	if g := chains["inet shed_lab_dev/gate_egress"]; g == nil || strings.Join(g.rules, "|") != strings.Join([]string{
+		"ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept",
+		"fib daddr type local " + closedRefuseTCP,
+		"fib daddr type local " + closedRefuse,
+		"ip daddr @blocked4 " + closedRefuseTCP,
+		"ip daddr @blocked4 " + closedRefuse,
+		"meta nfproto ipv6 drop",
+	}, "|") {
+		t.Errorf("gate_egress is not its resolver, then the host's own addresses, the blocked ranges and IPv6 refused: %v", g)
 	}
 	if !strings.Contains(script, "type filter hook output priority filter; policy accept;") {
 		t.Error("output is not a filter chain on the output hook")
 	}
-	if g := chains["inet shed_mini3_dev/gated_out"]; g == nil || strings.Join(g.rules, "|") != strings.Join([]string{
+	if g := chains["inet shed_lab_dev/gated_out"]; g == nil || strings.Join(g.rules, "|") != strings.Join([]string{
 		"ip saddr 172.30.0.1 ip daddr . tcp sport @host_allow accept",
 		"ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x02000000 tcp sport 25080 accept",
 		"ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x03000000 tcp sport 25443 accept",
@@ -369,16 +402,44 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 	}, "|") {
 		t.Errorf("gated_out is not its 9P replies, the gate's replies, the refusals, then a drop: %v", g)
 	}
-	if post := chains["bridge shed_mini3_dev/post"]; post == nil || strings.Join(post.rules, "|") != "oifname @closed_ports jump to_closed|oifname @gated_ports jump to_gated" {
+	if post := chains["bridge shed_lab_dev/post"]; post == nil || strings.Join(post.rules, "|") != "oifname @closed_ports jump to_closed|oifname @gated_ports jump to_gated" {
 		t.Errorf("post = %v", post)
 	}
-	if tg := chains["bridge shed_mini3_dev/to_gated"]; tg == nil || strings.Join(tg.rules, "|") != "ether type arp accept|"+gatedDeliverUnicast+"|drop" {
+	if tg := chains["bridge shed_lab_dev/to_gated"]; tg == nil || strings.Join(tg.rules, "|") != "ether type arp accept|"+gatedDeliverUnicast+"|drop" {
 		t.Errorf("to_gated is not ARP, unicast to the shed itself, then a drop: %v", tg)
 	}
 	// A gated shed's UDP is not refused by the bridge (its DNS is
 	// redirected): the bridge's UDP refusal is the closed sheds' alone.
-	if vi := chains["bridge shed_mini3_dev/verify_ip"]; vi == nil || strings.Contains(strings.Join(vi.rules, "|"), "gated") {
+	if vi := chains["bridge shed_lab_dev/verify_ip"]; vi == nil || strings.Contains(strings.Join(vi.rules, "|"), "gated") {
 		t.Errorf("verify_ip = %v", vi)
+	}
+}
+
+// The gate's own traffic (gate_egress): rendered only with a gated shed
+// and a gate user; each resolver is an exception (an IPv6 one in ip6); no
+// gate user renders no chain and no jump (no gate can run then).
+func TestRenderGateEgress(t *testing.T) {
+	if script, err := Render(labConfig(), mixedSheds()); err != nil || strings.Contains(script, "gate_egress") || strings.Contains(script, "skuid") {
+		t.Errorf("no gated shed: gate_egress rendered (%v):\n%s", err, script)
+	}
+	cfg := labConfig()
+	cfg.GateUpstreams = []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:5353"), netip.MustParseAddrPort("[::1]:53")}
+	script, err := Render(cfg, gatedOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chains := parseChains(t, script)
+	g := chains["inet shed_lab_dev/gate_egress"]
+	if g == nil || len(g.rules) != 7 || g.rules[0] != "ip daddr 10.0.0.2 meta l4proto { tcp, udp } th dport 5353 accept" || g.rules[1] != "ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept" {
+		t.Errorf("gate_egress = %v", g)
+	}
+	cfg.GateUID = 0
+	script, err = Render(cfg, gatedOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(script, "gate_egress") || strings.Contains(script, "skuid") {
+		t.Errorf("no gate user: gate_egress rendered:\n%s", script)
 	}
 }
 
@@ -390,7 +451,7 @@ func TestRenderGatedNeedsTheGatePorts(t *testing.T) {
 		"no dns":     {HTTP: 15080, TLS: 15443, TCP: 15000},
 		"same ports": {HTTP: 15080, TLS: 15080, TCP: 15000, DNS: 15353},
 	} {
-		cfg := testConfig()
+		cfg := labConfig()
 		cfg.Gate = p
 		if _, err := Render(cfg, gatedOnly()); err == nil {
 			t.Errorf("%s: rendered", name)
@@ -403,13 +464,13 @@ func TestRenderGatedNeedsTheGatePorts(t *testing.T) {
 // only with the mark of the listener on that port. So the four listeners
 // have four distinct marks, all in the gate's bits.
 func TestRenderGatedMarksNameTheListener(t *testing.T) {
-	script, err := Render(testConfig(), gatedOnly())
+	script, err := Render(labConfig(), gatedOnly())
 	if err != nil {
 		t.Fatal(err)
 	}
 	chains := parseChains(t, script)
 	set := map[string]string{} // gate port -> mark the redirect sets
-	for _, r := range chains["inet shed_mini3_dev/to_gate"].rules {
+	for _, r := range chains["inet shed_lab_dev/to_gate"].rules {
 		var mask, val uint32
 		var port string
 		i := strings.Index(r, "ct mark set ")
@@ -434,7 +495,7 @@ func TestRenderGatedMarksNameTheListener(t *testing.T) {
 	}
 	for chain, dir := range map[string]string{"gated_in": "dport", "gated_out": "sport"} {
 		got := map[string]string{}
-		for _, r := range chains["inet shed_mini3_dev/"+chain].rules {
+		for _, r := range chains["inet shed_lab_dev/"+chain].rules {
 			if !strings.Contains(r, "ct status dnat") {
 				continue
 			}
@@ -668,7 +729,7 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 func TestRenderGatedRulesPrecedeEstablishedAccepts(t *testing.T) {
 	for name, sheds := range map[string][]Shed{"gated only": gatedOnly(), "mixed": gatedSheds()} {
 		t.Run(name, func(t *testing.T) {
-			script, err := Render(testConfig(), sheds)
+			script, err := Render(labConfig(), sheds)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -711,7 +772,7 @@ func TestRenderGatedRulesPrecedeEstablishedAccepts(t *testing.T) {
 			if matched < 7 {
 				t.Errorf("only %d rules match the gated sets:\n%s", matched, script)
 			}
-			fwd := chains["inet shed_mini3_dev/forward"]
+			fwd := chains["inet shed_lab_dev/forward"]
 			var gatedFwd []string
 			for _, r := range fwd.rules {
 				if strings.Contains(r, "@gated4") {
@@ -724,7 +785,7 @@ func TestRenderGatedRulesPrecedeEstablishedAccepts(t *testing.T) {
 			if fwd.rules[0] != tapDrop {
 				t.Errorf("forward does not open with the TAP drop: %v", fwd.rules)
 			}
-			in := chains["inet shed_mini3_dev/input"]
+			in := chains["inet shed_lab_dev/input"]
 			gi, gu := -1, -1
 			for i, r := range in.rules {
 				if strings.Contains(r, "@gated4 jump gated_in") {
@@ -741,7 +802,7 @@ func TestRenderGatedRulesPrecedeEstablishedAccepts(t *testing.T) {
 			// a connection this fence redirected to the gate (ct status dnat,
 			// and the gate's bits of the mark) on one of its ports.
 			for _, chain := range []string{"gated_in", "gated_out"} {
-				for _, r := range chains["inet shed_mini3_dev/"+chain].rules {
+				for _, r := range chains["inet shed_lab_dev/"+chain].rules {
 					if strings.HasSuffix(r, "accept") && !strings.Contains(r, "@host_allow") && !strings.Contains(r, "tcp flags") && !strings.Contains(r, "icmp type") &&
 						(!strings.Contains(r, "ct status dnat") || !strings.Contains(r, "ct mark & 0x0f000000 == ")) {
 						t.Errorf("%s accepts %q", chain, r)
@@ -795,7 +856,7 @@ func TestRenderDropsTAPIngressFirst(t *testing.T) {
 		"no guarded":    nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			script, err := Render(testConfig(), sheds)
+			script, err := Render(withGate(testConfig()), sheds)
 			if err != nil {
 				t.Fatal(err)
 			}

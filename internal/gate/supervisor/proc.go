@@ -132,15 +132,17 @@ type procIdent struct {
 }
 
 // isServersGate reports whether argv is a shed-gate started by the server
-// named server: argv[0]'s base name is shed-gate and the arguments carry
-// "--server <server>" exactly (plan 043 R16).
-func isServersGate(argv []string, server string) bool {
-	if len(argv) == 0 || filepath.Base(argv[0]) != GateBinaryName {
+// whose gate control socket is socket: argv[0]'s base name is shed-gate and
+// the arguments carry "--control <socket>" exactly (plan 043 R16). The
+// socket's path, in the server's own runtime directory, is what tells two
+// servers apart: their names (--server) may be the same.
+func isServersGate(argv []string, socket string) bool {
+	if len(argv) == 0 || filepath.Base(argv[0]) != GateBinaryName || socket == "" {
 		return false
 	}
 	for i := 1; i+1 < len(argv); i++ {
-		if argv[i] == "--server" {
-			return argv[i+1] == server
+		if argv[i] == "--control" {
+			return argv[i+1] == socket
 		}
 	}
 	return false
@@ -245,14 +247,14 @@ type pinnedGate struct {
 }
 
 // identify reports whether pid is a gate of this server: a shed-gate whose
-// command line names server, running (real and effective) as uid, and, when
+// command line names socket as its control socket, running (real and effective) as uid, and, when
 // want is not zero, started at want. It takes a handle on the process first,
 // then reads its start time, command line and user, then its start time
 // again, and then checks through the handle that the process still exists:
 // so every read was of the process the handle holds, and a pid reused in
 // between is refused, never mistaken for the gate. ok is false (and no handle
 // is kept) when it is not the gate or has exited.
-func (p procTable) identify(pin pinFunc, pid int, server string, uid uint32, want uint64) (pinnedGate, bool, error) {
+func (p procTable) identify(pin pinFunc, pid int, socket string, uid uint32, want uint64) (pinnedGate, bool, error) {
 	h, err := pin(pid)
 	if err != nil {
 		if errors.Is(err, os.ErrProcessDone) || gone(err) {
@@ -285,7 +287,7 @@ func (p procTable) identify(pin pinFunc, pid int, server string, uid uint32, wan
 		return no(err)
 	}
 	p.after(pid, "cmdline")
-	if !isServersGate(argv, server) {
+	if !isServersGate(argv, socket) {
 		return no(nil)
 	}
 	r, e, err := p.uid(pid)
@@ -314,16 +316,17 @@ func (p procTable) identify(pin pinFunc, pid int, server string, uid uint32, wan
 	return pinnedGate{id: procIdent{pid: pid, start: start, uid: uid}, proc: h}, true, nil
 }
 
-// serversGates lists every running gate of this server (identify), each
-// held by its handle; the caller releases them.
-func (p procTable) serversGates(pin pinFunc, server string, uid uint32) ([]pinnedGate, error) {
+// serversGates lists every running gate of this server (identify: the
+// gates whose control socket is socket), each held by its handle; the
+// caller releases them.
+func (p procTable) serversGates(pin pinFunc, socket string, uid uint32) ([]pinnedGate, error) {
 	pids, err := p.pids()
 	if err != nil {
 		return nil, err
 	}
 	var out []pinnedGate
 	for _, pid := range pids {
-		g, ok, err := p.identify(pin, pid, server, uid, 0)
+		g, ok, err := p.identify(pin, pid, socket, uid, 0)
 		if err != nil {
 			for _, o := range out {
 				o.proc.Release()

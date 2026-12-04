@@ -1036,19 +1036,21 @@ One shed's network status. The shed's user, an admin, or the service client that
   "rule_sets": [{"name": "github", "built_in": true, "allow": [{"host": "github.com"}]}],
   "missing_rule_sets": ["old"],
   "audit": false,
-  "gate": {"state": "loaded"}
+  "gate": {"state": "loaded"},
+  "fence": {"state": "open"}
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `name`, `created_at` | string | The incarnation described |
-| `mode` | string | One of the four modes. A shed that is not `gated` carries `name`, `created_at` and `mode` only |
+| `mode` | string | One of the four modes, or a stored mode the server does not know (then `policy_error` says the shed is fenced as `none`). A shed that is not `gated` carries `name`, `created_at`, `mode` and, while it runs, `fence` only |
 | `rule_sets` | array | The gated shed's sets the server has, in name order, with their entries as the current config gives them (the shape above, with `replaces_built_in` where it applies) |
 | `missing_rule_sets` | array | Names the server no longer has: they give the shed nothing ([R7](network.md#a-rule-set-the-server-no-longer-has)). Omitted when none |
 | `audit` | bool | Present (`true`) while audit is on |
-| `policy_error` | string | Present when the shed's sets cannot be turned into a policy (more than 1,024 entries): the gate is given none and the shed reaches nothing |
+| `policy_error` | string | Present when the shed's sets cannot be turned into a policy (more than 1,024 entries): the gate is given none and the shed reaches nothing. Also present when the stored mode is not one the server knows: the shed is fenced as `none` until its record is repaired |
 | `gate` | object | For a running gated shed on a server that runs a gate: `state` is `loaded`, `refused` (with `reason`: the gate refused the shed's policy; the shed is closed) or `down` (the gate does not hold the server's state: it is not running, is restarting or did not acknowledge; the shed is closed) |
+| `fence` | object | For a running shed that is not `open`, on a server that enforces network modes (Firecracker): the host rules' state. `state` is `open` (its rules are applied and verified and its TAP is up) or `closed` (with `reason`: the shed has no network for now, for example its TAP is held down while the server's rules are held, or a gated shed waits for the gate to hold the server's state). A closed shed is never unguarded. A client reads an unknown `state` as closed. Added in v0.14; older servers omit it |
 
 ### GET /api/sheds/{name}/network/log
 

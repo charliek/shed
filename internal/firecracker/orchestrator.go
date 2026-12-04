@@ -239,23 +239,51 @@ func (b *fcCreator) AllocateNetwork(ctx context.Context, req config.CreateShedRe
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate network: %w", err)
 	}
+	// A gated shed's fence entry, TAP and address go in its rollback only
+	// once the gate has forgotten it (registerGateCleanup): kept and
+	// reserved otherwise, and quarantined after (R15).
+	var rb *gatedRollback
+	if profile == netpolicy.Gated {
+		rb = &gatedRollback{}
+		b.c.netpolSt.mu.Lock()
+		if b.c.netpolSt.rollbacks == nil {
+			b.c.netpolSt.rollbacks = map[string]*gatedRollback{}
+		}
+		b.c.netpolSt.rollbacks[req.Name] = rb
+		b.c.netpolSt.mu.Unlock()
+		name := req.Name
+		cleanup.AddDeferred("forget the gated create", func() error {
+			b.c.netpolSt.mu.Lock()
+			if b.c.netpolSt.rollbacks[name] == rb {
+				delete(b.c.netpolSt.rollbacks, name)
+			}
+			b.c.netpolSt.mu.Unlock()
+			return nil
+		})
+	}
 	cleanup.Register("release IP", func() error {
-		b.c.ReleaseIP(ipAddress)
+		switch {
+		case rb != nil && rb.kept:
+			return errAddressKept
+		case rb != nil && rb.sent:
+			b.c.quarantineAddress(&Metadata{Name: req.Name, IPAddress: ipAddress, TAPDevice: tapDevice, NetworkProfile: string(profile)})
+		default:
+			b.c.ReleaseIP(ipAddress)
+		}
 		return nil
 	})
 
 	// A gated shed's TAP is created down and held by the create until its
 	// fence entry is verified and the gate has acknowledged its state
 	// (StartVM raises it, R15).
-	createTAP := b.c.netMgr.CreateTAPDevice
-	if profile == netpolicy.Gated {
-		createTAP = b.c.netMgr.CreateTAPDeviceDown
-	}
-	if err := createTAP(tapDevice); err != nil {
+	if err := b.c.createTAP(tapDevice, profile != netpolicy.Gated); err != nil {
 		return nil, fmt.Errorf("failed to create TAP device: %w", err)
 	}
 	cleanup.Register("delete TAP device", func() error {
-		return b.c.netMgr.DeleteTAPDevice(tapDevice)
+		if rb != nil && rb.kept {
+			return errAddressKept
+		}
+		return b.c.deleteTAP(tapDevice)
 	})
 	if profile == netpolicy.Gated {
 		if err := b.c.closeStartingGatedTAP(&Metadata{Name: req.Name, TAPDevice: tapDevice}); err != nil {
@@ -635,11 +663,11 @@ func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	meta := metaRaw.(*fcMetaHandle).meta
 
 	// A guarded shed starts only with its rules in place (503 otherwise) and
-	// its TAP up.
+	// its TAP up. The gate's removal is registered before its Add is sent.
+	b.c.registerGateCleanup(cleanup, meta)
 	if err := b.c.ensureGuardedForStart(ctx, meta); err != nil {
 		return nil, err
 	}
-	b.c.registerGateCleanup(cleanup, meta)
 
 	vm, err := CreateVM(ctx, meta, b.c.cfg, b.c.netMgr)
 	if err != nil {

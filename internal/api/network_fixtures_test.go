@@ -89,6 +89,12 @@ func TestNetworkClientFixtures(t *testing.T) {
 	be.states["box"] = config.ShedGateState{State: config.GateStateDown, Reason: "the gate does not hold this server's current state"}
 	files["shed-gated-down.json"] = get(aliceFP, "/api/sheds/box/network")
 	s.cfg.Network.Gate = nil
+	// The fence closed while the gate holds the policy: the shed's TAP is
+	// held down (the server's rules are held).
+	be.states["box"] = config.ShedGateState{State: config.GateStateLoaded}
+	be.fences["box"] = config.ShedFenceState{State: config.FenceStateClosed, Reason: "the server's network rules are held (a shed's record cannot be read): no guarded shed's TAP comes up until every shed can be read"}
+	files["shed-gated-fence-closed.json"] = get(aliceFP, "/api/sheds/box/network")
+	delete(be.fences, "box")
 
 	created := box.CreatedAt
 	line := func(proto, verdict, reason, host string, port int) gate.Record {

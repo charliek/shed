@@ -10,6 +10,7 @@ Every word is decided once in the shared Rust core (`shed-desktop-core`'s `netwo
 |---|---|---|
 | Mode | Every shed, on every backend | The mode (`open`, `isolated`, `gated`, `none`) and one line saying what it means: `No restrictions`; `Internet only: cannot reach the host, the local network or other sheds`; `Only the hosts in its rule sets`; `No outbound network` |
 | Rule sets | Gated sheds | Each set by name, marked `built in`, `defined on the server`, or `defined on the server, in place of the built-in set`, with its entries: the host, and its ports where it names any (`port 22`, `ports 22, 443`). An empty set says `No entries: it allows nothing.` |
+| Warnings | Running sheds that are not open | A closed fence, first: `This shed has no network for now`, with the reason (its TAP is held down while the server's rules are held, the rules are not verified yet, a gated shed waits for the gate). A stored mode the server does not know: it reaches nothing |
 | Warnings | Gated sheds | A rule set the server no longer has (it gives the shed nothing); a shed whose sets cannot be used (it reaches nothing); `Audit is on: every public host is allowed and recorded.`; and the gate's state when it is not `loaded`: the shed is closed, with the reason |
 | Recent refusals | Gated sheds | What the gate refused for this shed, newest first |
 

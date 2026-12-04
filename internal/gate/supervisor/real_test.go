@@ -131,7 +131,7 @@ func newRealWorld(t *testing.T) *realWorld {
 	t.Cleanup(func() {
 		// Leave nothing running: stop every gate of this test server.
 		pt := procTable{root: "/proc"}
-		gates, _ := pt.serversGates(pidfdPin, w.server, uint32(os.Getuid()))
+		gates, _ := pt.serversGates(pidfdPin, filepath.Join(w.base, "run", "gate", "control.sock"), uint32(os.Getuid()))
 		for _, g := range gates {
 			_, _ = stopProcess(g.proc, 2*time.Second)
 			g.proc.Release()
@@ -225,7 +225,7 @@ func TestRealGateLifecycle(t *testing.T) {
 		t.Fatalf("no gate process (pid %d)", pid)
 	}
 	pt := procTable{root: "/proc"}
-	if g, ok, err := pt.identify(pidfdPin, pid, w.server, uint32(os.Getuid()), 0); !ok || err != nil {
+	if g, ok, err := pt.identify(pidfdPin, pid, filepath.Join(w.base, "run", "gate", "control.sock"), uint32(os.Getuid()), 0); !ok || err != nil {
 		t.Fatalf("pid %d is not a gate of %s (%v)", pid, w.server, err)
 	} else {
 		g.proc.Release()
@@ -387,7 +387,7 @@ func TestRealTeardownStopsOnlyThisServersGate(t *testing.T) {
 	orig := teardownLookupUser
 	teardownLookupUser = func(string) (uint32, uint32, error) { return uint32(os.Getuid()), uint32(os.Getgid()), nil }
 	defer func() { teardownLookupUser = orig }()
-	stopped, err := StopServersGate(w.server, "gatetest-user", filepath.Join(w.base, "state", "gate.json"))
+	stopped, err := StopServersGate(w.server, filepath.Join(w.base, "run", "gate", "control.sock"), "gatetest-user", filepath.Join(w.base, "state", "gate.json"))
 	if err != nil || len(stopped) != 1 || stopped[0] != pid {
 		t.Fatalf("stopped %v, %v; want [%d]", stopped, err, pid)
 	}

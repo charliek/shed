@@ -294,6 +294,20 @@ install its entry. The shed never runs unguarded. Check, in order:
 
 Once `nft` works for the server, retry the create or start.
 
+### Two servers on one host
+
+Each server's tables are named from its `name:`, with every byte other than a letter, a digit or `_` turned into `_`, so two names can give one table name (`my-server` and `my.server` both give `shed_my_server`). Two servers on one host cannot both enforce network modes with the same tables: each would delete and rewrite the other's rules. A server therefore **claims** its table name when `serve` starts, with a lock file `/run/shed-netpolicy/shed_<name>.lock` (a directory owned by root, not writable by others) that it holds for its life. The second server to start with the same table name does not touch the tables at all: it logs
+
+```text
+ERROR: network policy: the nftables tables shed_my_server are held by shed-server pid 4242 (server "my-server"): two servers whose names give the same table name … cannot both enforce network modes on one host; … This server applies, repairs and deletes no nftables table, and creates and starts no isolated, gated or none shed (503), until it is renamed or the other stops and it restarts; its guarded sheds' TAPs are set down
+```
+
+and answers every create or start of an `isolated`, `gated` or `none` shed with `503 NETWORK_ENFORCEMENT_UNAVAILABLE`, naming the table. Open sheds are unaffected. Fix it by giving one server a `name:` that gives another table name (rename with care: a server's sheds are kept under its name), or by stopping the other.
+
+`shed-server network teardown` takes the same lock, so it refuses while a server holds the table name (`stop shed-server serve first`).
+
+Two servers on one host also share the bridge and its gateway address, so their gates need different ports (see the gate's ports below). A gate is told apart by its control socket, which is in each server's own socket directory, never by the server's name.
+
 ### The gate
 
 A `gated` shed's traffic is carried by `shed-gate`, a program the server runs on the host as an unprivileged user. How it decides is in [Network](network.md#gated-sheds); this is the operational side.
@@ -329,10 +343,15 @@ Rerun `sudo shed-server setup` for each server's config so its own input accept 
 |-------|--------------|
 | The first gated shed is created or started | The server starts the gate (the create is refused with 503 if it cannot) |
 | The last gated shed stops or is deleted | The server stops the gate. A server with only open sheds never starts one |
-| `shed-server` restarts | The gate keeps running. The server finds it from its record (`gate.json`), checks the recorded start time, that the control socket's peer is that process, and a per-start token, then adopts it and pushes the whole state again. A running download survives |
+| A gated shed is deleted, or its create fails | Its address is reserved for 10 seconds after the gate acknowledges forgetting it, and only then given to another shed. If the gate does not acknowledge a failed create's removal and cannot be verified stopped, the address, TAP and fence entry are kept (recorded in `gate-reserved/` beside the instance directory) and the removal is retried every second |
+| A gated shed's VM exits on its own | The shed is recorded stopped, and the gate is asked to forget it; the removal is retried until the gate acknowledges it |
+| `shed-server` restarts | The gate keeps running. The server finds it from its record (`gate.json`), checks the recorded start time, that the control socket's peer is that process, and a per-start token, then adopts it and pushes the whole state again. A running download survives. This needs `KillMode=process` in the service unit (see below) |
 | The gate is of another build than the server (an upgrade changed it) | The server stops it and starts the new one. Gated sheds are closed for the gap and in-flight connections are cut. This happens only on an upgrade that changed the gate |
 | The gate dies | The server sees the control socket close, restarts it with a backoff (half a second, growing to 30 seconds), and pushes the state. Gated sheds are **closed** in between (their TAPs are set down) and recover with nothing touched in the guest |
-| A gate is found holding this server's ports with no matching record | It is not adopted. The server stops it only if it is its own (the gate's user, this server's name on its command line); otherwise it reports `gated` as unavailable |
+| A gate is found holding this server's ports with no matching record | It is not adopted. The server stops it only if it is its own (the gate's user, and this server's control socket on its command line: the socket's path is in the server's own runtime directory, so another server with the same name is not matched); otherwise it reports `gated` as unavailable |
+| The process the record names does not answer as the gate on its control socket (another peer, another token) | It is never signalled. Gated sheds stay closed and no gated shed's address is released until it answers (the server then stops it) or exits; the log names its pid |
+
+**The service unit must stop only `shed-server`.** The gate leaves the server's session but stays in the service's cgroup, so a unit with systemd's default stop behaviour kills it, and every shed's VMM, on `systemctl restart shed-server`. The deb's unit and the one `sudo shed-server install` writes have `KillMode=process` under `[Service]`. A unit written by an older `shed-server install` lacks it. Run `sudo shed-server install` again: it overwrites `/etc/systemd/system/shed-server.service` with its current template, so your edits to that file are lost, and it runs `systemctl daemon-reload`. Or add the line under `[Service]` by hand and run `sudo systemctl daemon-reload`. Check it with `systemctl show -p KillMode shed-server` (it prints `KillMode=process`). Do not run `shed-server install` on a deb install: it would replace the package's unit.
 
 **Where things are.** The record, the gate's own log and the audit log are in the server's state directory (the parent of `firecracker.instance_dir`); the control socket is in a directory under the server's `socket_dir` that belongs to the gate's user.
 
@@ -391,8 +410,9 @@ this server's gate, and removes the gate's input accept that `shed-server setup`
 added. It touches nothing else (not the bridge, the NAT or `FORWARD` rules,
 another table, or another server's gate), and lists the isolated, gated and none
 sheds that are now unguarded. Run it only with `serve`
-stopped: a running server puts the tables back, and the next `serve` start
-does too while a guarded shed exists. The gate's user stays; remove it with
+stopped: it refuses while a server holds the tables' name (see
+[Two servers on one host](#two-servers-on-one-host)), and the next `serve` start
+puts the tables back while a guarded shed exists. The gate's user stays; remove it with
 `userdel` if you want it gone.
 
 ## Time synchronization

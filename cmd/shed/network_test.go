@@ -472,3 +472,33 @@ func TestRenderNetworkLogColumnsHold(t *testing.T) {
 		t.Errorf("quoted: %q", got)
 	}
 }
+
+// The fence's state is shown beside the gate's: a gated shed whose TAP is
+// held down reaches nothing for now, whatever the gate holds.
+func TestRenderShedNetworkFence(t *testing.T) {
+	var resp config.ShedNetworkResponse
+	if err := json.Unmarshal(networkFixture(t, "shed-gated-fence-closed.json"), &resp); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	renderShedNetwork(&buf, &resp)
+	out := buf.String()
+	for _, want := range []string{
+		"Fence:      closed (the shed has no network for now): the server's network rules are held",
+		"Reaches:    nothing for now: the fence has closed it",
+		"Gate:       loaded",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	var openResp config.ShedNetworkResponse
+	if err := json.Unmarshal(networkFixture(t, "shed-gated.json"), &openResp); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	renderShedNetwork(&buf, &openResp)
+	if !strings.Contains(buf.String(), "Fence:      open\n") {
+		t.Errorf("open fence not shown:\n%s", buf.String())
+	}
+}

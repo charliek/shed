@@ -39,6 +39,14 @@ func (unavailableGateFake) PrecheckNetwork(_ context.Context, mode string) (func
 	return nil, fmt.Errorf("%w: the gate cannot run on this server (see the server log)", config.ErrNetworkEnforcementUnavailableSentinel)
 }
 
+// ciTestPolicy is the test client's policy with the name prefix the
+// network tests' sheds use.
+func ciTestPolicy() config.ServiceClientPolicy {
+	p := defaultTestPolicy()
+	p.NamePrefix = "ci-bot-"
+	return p
+}
+
 func lastCreated(t *testing.T, b *clientFakeBackend) config.CreateShedRequest {
 	t.Helper()
 	c := b.createdSnapshot()
@@ -60,7 +68,7 @@ func errOf(t *testing.T, rec *httptest.ResponseRecorder) (int, string, string) {
 func TestNetworkRulesAtCreate(t *testing.T) {
 	t.Run("admin gated takes the server's default rules", func(t *testing.T) {
 		be := newClientFakeBackend()
-		s, router := clientTestServer(t, gatedFake{be}, defaultTestPolicy())
+		s, router := clientTestServer(t, gatedFake{be}, ciTestPolicy())
 		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"packages", "github"}}
 		if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1","network":"gated"}`); r.code != http.StatusCreated {
 			t.Fatalf("create = %d %s", r.code, r.body)
@@ -72,7 +80,7 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("a gated default profile takes them too", func(t *testing.T) {
 		be := newClientFakeBackend()
-		s, router := clientTestServer(t, gatedFake{be}, defaultTestPolicy())
+		s, router := clientTestServer(t, gatedFake{be}, ciTestPolicy())
 		s.cfg.Network = &config.NetworkConfig{DefaultProfile: config.NetworkProfileGated, DefaultRules: []string{"models"}}
 		if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1"}`); r.code != http.StatusCreated {
 			t.Fatalf("create = %d %s", r.code, r.body)
@@ -83,7 +91,7 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("other modes store no rules", func(t *testing.T) {
 		be := newClientFakeBackend()
-		s, router := clientTestServer(t, gatedFake{be}, defaultTestPolicy())
+		s, router := clientTestServer(t, gatedFake{be}, ciTestPolicy())
 		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
 		for _, mode := range []string{"open", "isolated", "none"} {
 			if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a-`+mode+`","network":"`+mode+`"}`); r.code != http.StatusCreated {
@@ -96,7 +104,7 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("gated with no rules anywhere is 400 before the backend", func(t *testing.T) {
 		be := newClientFakeBackend()
-		_, router := clientTestServer(t, gatedFake{be}, defaultTestPolicy())
+		_, router := clientTestServer(t, gatedFake{be}, ciTestPolicy())
 		for _, accept := range []string{"application/json", "text/event-stream"} {
 			r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1","network":"gated"}`, "Accept", accept)
 			if r.code != http.StatusBadRequest || r.errCode(t) != config.ErrNetworkRulesRequired {
@@ -112,7 +120,7 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("gated where the backend cannot is still 422", func(t *testing.T) {
 		be := newClientFakeBackend()
-		s, router := clientTestServer(t, noGatedFake{be}, defaultTestPolicy())
+		s, router := clientTestServer(t, noGatedFake{be}, ciTestPolicy())
 		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
 		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1","network":"gated"}`)
 		if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported {
@@ -121,11 +129,11 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("a gated client gets its pinned rules", func(t *testing.T) {
 		be := newClientFakeBackend()
-		p := defaultTestPolicy()
+		p := ciTestPolicy()
 		p.Network, p.Rules = config.NetworkProfileGated, []string{"packages", "github"}
 		s, router := clientTestServer(t, gatedFake{be}, p)
 		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"models"}}
-		if r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"nocturn-a"}`); r.code != http.StatusCreated {
+		if r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"ci-bot-a"}`); r.code != http.StatusCreated {
 			t.Fatalf("create = %d %s", r.code, r.body)
 		}
 		if req := lastCreated(t, be); req.Network != config.NetworkProfileGated || !slices.Equal(req.NetworkRules, []string{"github", "packages"}) {
@@ -134,11 +142,11 @@ func TestNetworkRulesAtCreate(t *testing.T) {
 	})
 	t.Run("a gated client with no rules gets the server's", func(t *testing.T) {
 		be := newClientFakeBackend()
-		p := defaultTestPolicy()
+		p := ciTestPolicy()
 		p.Network = config.NetworkProfileGated
 		s, router := clientTestServer(t, gatedFake{be}, p)
 		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"models"}}
-		if r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"nocturn-a"}`); r.code != http.StatusCreated {
+		if r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"ci-bot-a"}`); r.code != http.StatusCreated {
 			t.Fatalf("create = %d %s", r.code, r.body)
 		}
 		if req := lastCreated(t, be); !slices.Equal(req.NetworkRules, []string{"models"}) {
@@ -163,7 +171,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 	admin := implicitCaller()
 
 	t.Run("refusals", func(t *testing.T) {
-		s := newServer(t, defaultTestPolicy())
+		s := newServer(t, ciTestPolicy())
 		tests := []struct {
 			name    string
 			mode    string
@@ -190,7 +198,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 		}
 	})
 	t.Run("the request's names win, sorted and each once", func(t *testing.T) {
-		s := newServer(t, defaultTestPolicy())
+		s := newServer(t, ciTestPolicy())
 		rec := httptest.NewRecorder()
 		req := &config.CreateShedRequest{Name: "a", NetworkRules: []string{"staging", "github", "staging"}}
 		got, ok := s.resolveNetworkRules(rec, admin, req, config.NetworkProfileGated)
@@ -199,11 +207,11 @@ func TestNetworkRulesRequest(t *testing.T) {
 		}
 	})
 	t.Run("a client naming its own sets, in any order", func(t *testing.T) {
-		p := defaultTestPolicy()
+		p := ciTestPolicy()
 		p.Network, p.Rules = config.NetworkProfileGated, []string{"staging", "github"}
 		s := newServer(t, p)
 		c := Caller{Kind: CallerClient, Name: testClientName, Client: &config.ServiceClientConfig{Policy: p}}
-		req := &config.CreateShedRequest{Name: "nocturn-a", NetworkRules: []string{"github", "staging", "github"}}
+		req := &config.CreateShedRequest{Name: "ci-bot-a", NetworkRules: []string{"github", "staging", "github"}}
 		if rule := s.clientCreateRefusal(c, req); rule != "" {
 			t.Fatalf("refused: %s", rule)
 		}
@@ -214,12 +222,12 @@ func TestNetworkRulesRequest(t *testing.T) {
 		}
 	})
 	t.Run("a client naming other sets breaks its policy", func(t *testing.T) {
-		p := defaultTestPolicy()
+		p := ciTestPolicy()
 		p.Network, p.Rules = config.NetworkProfileGated, []string{"staging"}
 		s := newServer(t, p)
 		c := Caller{Kind: CallerClient, Name: testClientName, Client: &config.ServiceClientConfig{Policy: p}}
 		for _, names := range [][]string{{"github"}, {"staging", "github"}} {
-			req := &config.CreateShedRequest{Name: "nocturn-a", NetworkRules: names}
+			req := &config.CreateShedRequest{Name: "ci-bot-a", NetworkRules: names}
 			// The names are well formed, so they pass the 400 check, and
 			// the policy refuses them (a 403).
 			if !s.networkRulesRequestOK(httptest.NewRecorder(), c, config.NetworkProfileGated, names) {
@@ -234,10 +242,10 @@ func TestNetworkRulesRequest(t *testing.T) {
 		// default_rules.
 		p.Rules = nil
 		c.Client.Policy = p
-		if rule := s.clientCreateRefusal(c, &config.CreateShedRequest{Name: "nocturn-a", NetworkRules: []string{"staging"}}); !strings.Contains(rule, "the client's sheds get github") {
+		if rule := s.clientCreateRefusal(c, &config.CreateShedRequest{Name: "ci-bot-a", NetworkRules: []string{"staging"}}); !strings.Contains(rule, "the client's sheds get github") {
 			t.Errorf("rule %q", rule)
 		}
-		if rule := s.clientCreateRefusal(c, &config.CreateShedRequest{Name: "nocturn-a", NetworkRules: []string{"github"}}); rule != "" {
+		if rule := s.clientCreateRefusal(c, &config.CreateShedRequest{Name: "ci-bot-a", NetworkRules: []string{"github"}}); rule != "" {
 			t.Errorf("the default set refused: %q", rule)
 		}
 	})
@@ -248,7 +256,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 // then a service client's policy (403); network_rules as the request
 // carries it, over JSON and over the SSE create.
 func TestNetworkRefusalOrder(t *testing.T) {
-	pinned := defaultTestPolicy()
+	pinned := ciTestPolicy()
 	pinned.Network, pinned.Rules = config.NetworkProfileGated, []string{"staging"}
 	setup := func(t *testing.T, gatedBackend bool, p config.ServiceClientPolicy) (*clientFakeBackend, http.Handler) {
 		be := newClientFakeBackend()
@@ -294,7 +302,7 @@ func TestNetworkRefusalOrder(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, accept := range []string{"application/json", "text/event-stream"} {
 				be, router := setup(t, tt.gated, pinned)
-				req := map[string]any{"name": "nocturn-a"}
+				req := map[string]any{"name": "ci-bot-a"}
 				if tt.network != "" {
 					req["network"] = tt.network
 				}
@@ -338,7 +346,7 @@ func TestNetworkRefusalOrder(t *testing.T) {
 func TestGatedCreateUnavailableBeforeTheStream(t *testing.T) {
 	for _, accept := range []string{"application/json", "text/event-stream"} {
 		be := newClientFakeBackend()
-		s, router := clientTestServer(t, unavailableGateFake{gatedFake{be}}, defaultTestPolicy())
+		s, router := clientTestServer(t, unavailableGateFake{gatedFake{be}}, ciTestPolicy())
 		s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
 			"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
 		}}
@@ -364,9 +372,9 @@ func TestGatedCreateUnavailableBeforeTheStream(t *testing.T) {
 // NETWORK_RULES_REQUIRED before the backend's support (422) and the
 // client's policy (403); the answer names none of the server's sets.
 func TestClientNetworkRulesRequiredOrder(t *testing.T) {
-	isolated := defaultTestPolicy()
+	isolated := ciTestPolicy()
 	isolated.Network = config.NetworkProfileIsolated
-	gatedNoRules := defaultTestPolicy()
+	gatedNoRules := ciTestPolicy()
 	gatedNoRules.Network = config.NetworkProfileGated
 	for _, tt := range []struct {
 		name    string
@@ -392,9 +400,9 @@ func TestClientNetworkRulesRequiredOrder(t *testing.T) {
 				s.cfg.Network = &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
 					"secret-set": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
 				}}
-				body := `{"name":"nocturn-a"}`
+				body := `{"name":"ci-bot-a"}`
 				if tt.network != "" {
-					body = `{"name":"nocturn-a","network":"` + tt.network + `"}`
+					body = `{"name":"ci-bot-a","network":"` + tt.network + `"}`
 				}
 				r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", body, "Accept", accept)
 				if r.code != http.StatusBadRequest || r.errCode(t) != config.ErrNetworkRulesRequired {
@@ -415,7 +423,7 @@ func TestClientNetworkRulesRequiredOrder(t *testing.T) {
 // a set the server has and one it has not get the same refusal, which
 // names none of the server's sets.
 func TestClientRuleNamesRevealNoCatalog(t *testing.T) {
-	p := defaultTestPolicy()
+	p := ciTestPolicy()
 	p.Network, p.Rules = config.NetworkProfileGated, []string{"staging"}
 	var bodies []string
 	for _, name := range []string{"secret-set", "absent-set", "github"} {
@@ -425,7 +433,7 @@ func TestClientRuleNamesRevealNoCatalog(t *testing.T) {
 			"staging":    {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
 			"secret-set": {Allow: []config.RuleEntryConfig{{Host: "db.staging.example.test"}}},
 		}}
-		r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"nocturn-a","network_rules":["`+name+`"]}`)
+		r := do(router, serviceLeaf(testClientName), "POST", "/api/sheds", `{"name":"ci-bot-a","network_rules":["`+name+`"]}`)
 		if r.code != http.StatusForbidden || r.errCode(t) != config.ErrPolicyViolation {
 			t.Fatalf("%s: %d %s", name, r.code, r.body)
 		}

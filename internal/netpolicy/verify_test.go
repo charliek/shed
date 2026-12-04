@@ -347,7 +347,7 @@ func TestVerifyKeptShedRefusesAPreFixTable(t *testing.T) {
 
 // gatedListing is how nft (1.0.9) lists the tables of gatedVerifySheds: a
 // gated shed with a 9P port and an isolated one.
-const gatedListing = `table bridge shed_mini3_dev {
+const gatedListing = `table bridge shed_lab_dev {
 	set guarded_ports {
 		type ifname
 		elements = { "shed-tap-0",
@@ -419,7 +419,7 @@ const gatedListing = `table bridge shed_mini3_dev {
 		drop
 	}
 }
-table inet shed_mini3_dev {
+table inet shed_lab_dev {
 	set guarded4 {
 		type ipv4_addr
 		elements = { 172.30.0.2, 172.30.0.3 }
@@ -509,6 +509,16 @@ table inet shed_mini3_dev {
 	chain output {
 		type filter hook output priority filter; policy accept;
 		oifname "shed-br0" ip daddr @gated4 jump gated_out
+		meta skuid 997 jump gate_egress
+	}
+
+	chain gate_egress {
+		ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+		fib daddr type local meta l4proto tcp reject with tcp reset
+		fib daddr type local reject with icmpx admin-prohibited
+		ip daddr @blocked4 meta l4proto tcp reject with tcp reset
+		ip daddr @blocked4 reject with icmpx admin-prohibited
+		meta nfproto ipv6 drop
 	}
 
 	chain gated_out {
@@ -536,7 +546,7 @@ func gatedVerifySheds() []Shed {
 // moved or changed one is caught, and so is a changed hook or priority of
 // the redirect and of the output chain.
 func TestVerifyGatedListing(t *testing.T) {
-	cfg := testConfig()
+	cfg := labConfig()
 	script, err := Render(cfg, gatedVerifySheds())
 	if err != nil {
 		t.Fatal(err)
@@ -587,6 +597,12 @@ func TestVerifyGatedListing(t *testing.T) {
 		{"gated_out takes any redirected packet", "ct status dnat ct direction reply ct mark", "ct status dnat ct mark", "chain gated_out rule 2 is"},
 		{"gated_out takes replies without the mark", "ct direction reply ct mark & 0x0f000000 == 0x04000000 tcp sport 15000", "ct direction reply tcp sport 15000", "chain gated_out rule 4 is"},
 		{"gated_out takes TCP-listener replies on the TLS port", "== 0x03000000 tcp sport 15443", "== 0x04000000 tcp sport 15443", "chain gated_out rule 3 is"},
+		{"gate egress jump removed", "\t\tmeta skuid 997 jump gate_egress\n", "", "chain output has 1 rules, want 2"},
+		{"gate egress jump for another user", "meta skuid 997 jump gate_egress", "meta skuid 998 jump gate_egress", "chain output rule 2 is"},
+		{"gate egress before the delivery to gated sheds", "\t\toifname \"shed-br0\" ip daddr @gated4 jump gated_out\n\t\tmeta skuid 997 jump gate_egress\n", "\t\tmeta skuid 997 jump gate_egress\n\t\toifname \"shed-br0\" ip daddr @gated4 jump gated_out\n", "chain output rule 1 is"},
+		{"gate egress resolver widened", "ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept", "ip daddr 127.0.0.0/8 meta l4proto { tcp, udp } th dport 53 accept", "chain gate_egress rule 1 is"},
+		{"gate egress blocked refusal made an accept", "\t\tip daddr @blocked4 meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 reject with icmpx admin-prohibited\n\t\tmeta nfproto ipv6 drop\n\t}\n\n\tchain gated_out", "\t\tip daddr @blocked4 meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 accept\n\t\tmeta nfproto ipv6 drop\n\t}\n\n\tchain gated_out", "chain gate_egress rule 5 is"},
+		{"gate egress host refusal removed", "\t\tfib daddr type local meta l4proto tcp reject with tcp reset\n\t\tfib daddr type local reject with icmpx admin-prohibited\n\t\tip daddr @blocked4 meta l4proto tcp", "\t\tfib daddr type local meta l4proto tcp reject with tcp reset\n\t\tip daddr @blocked4 meta l4proto tcp", "chain gate_egress has 5 rules, want 6"},
 		{"gated_out drop made an accept", "admin-prohibited accept\n\t\tdrop\n\t}\n}", "admin-prohibited accept\n\t\taccept\n\t}\n}", "chain gated_out rule 8 is"},
 		{"gated_out gone", "\tchain gated_out {", "\tchain other_out {", "chain gated_out is missing"},
 	} {
@@ -609,7 +625,7 @@ func TestVerifyGatedListing(t *testing.T) {
 // nothing unhooked or on the wrong hook. A regular chain made a base chain
 // fails too; a priority listed as its number in the table's family passes.
 func TestVerifyEveryBaseChainsHook(t *testing.T) {
-	cfg := testConfig()
+	cfg := labConfig()
 	script, err := Render(cfg, gatedVerifySheds())
 	if err != nil {
 		t.Fatal(err)
@@ -699,7 +715,7 @@ func TestVerifyEveryBaseChainsHook(t *testing.T) {
 // mode); one from a build that fenced gated as none (the gated shed in
 // closed4, no redirect) does not vouch for the gated shed.
 func TestVerifyKeptGatedShed(t *testing.T) {
-	cfg := testConfig()
+	cfg := labConfig()
 	for _, s := range gatedVerifySheds() {
 		if what := verifyKeptShed(cfg, s, listingRef(gatedListing)); what != "" {
 			t.Errorf("%s: %s", s.Name, what)

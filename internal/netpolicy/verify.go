@@ -252,7 +252,7 @@ func (want tableContents) lacks(got tableContents, mode verifyMode) string {
 // their refusals and drop in forward).
 func anchoredRule(chain, rule string) bool {
 	switch chain {
-	case "post", "to_closed", "to_gated", "gated_pre", "to_gate", "gated_in", "output", "gated_out":
+	case "post", "to_closed", "to_gated", "gated_pre", "to_gate", "gated_in", "output", "gated_out", "gate_egress":
 		return true
 	}
 	return rule == tapIngressDrop || strings.Contains(rule, "@gated4") || strings.Contains(rule, "@gated_ports")

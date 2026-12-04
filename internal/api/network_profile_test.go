@@ -146,7 +146,7 @@ func TestNetworkProfileResolution(t *testing.T) {
 		// 400, gated with no rule sets to give it 400 (R8), a mode the
 		// backend does not enforce (gated, on a backend without it) 422.
 		be := newClientFakeBackend()
-		_, router := clientTestServer(t, noGatedFake{be}, defaultTestPolicy())
+		_, router := clientTestServer(t, noGatedFake{be}, ciTestPolicy())
 		client := serviceLeaf(testClientName)
 		for _, tt := range []struct {
 			network string
@@ -162,7 +162,7 @@ func TestNetworkProfileResolution(t *testing.T) {
 			{"none", "", http.StatusForbidden, config.ErrPolicyViolation},
 		} {
 			for _, accept := range []string{"application/json", "text/event-stream"} {
-				r := do(router, client, "POST", "/api/sheds", `{"name":"nocturn-c","network":"`+tt.network+`"`+tt.rules+`}`, "Accept", accept)
+				r := do(router, client, "POST", "/api/sheds", `{"name":"ci-bot-c","network":"`+tt.network+`"`+tt.rules+`}`, "Accept", accept)
 				if r.code != tt.code || r.errCode(t) != tt.errCode {
 					t.Errorf("network %s (%s) = %d %s, want %d %s", tt.network, accept, r.code, r.body, tt.code, tt.errCode)
 				}

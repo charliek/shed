@@ -1,6 +1,9 @@
 {
   "audit": true,
   "created_at": "2026-11-14T09:00:00Z",
+  "fence": {
+    "state": "open"
+  },
   "gate": {
     "reason": "the gate does not hold this server's current state",
     "state": "down"

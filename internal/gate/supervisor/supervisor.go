@@ -134,6 +134,9 @@ type Config struct {
 	// Test seams.
 	// ProcRoot is the process table ("" is /proc).
 	ProcRoot string
+	// MayStart, when set, is asked before a gate is started as uid: an
+	// error refuses it (the server's fence holds another uid's traffic).
+	MayStart func(uid uint32) error
 	// LookupUser resolves User (default os/user).
 	LookupUser func(name string) (uid, gid uint32, err error)
 	// BuildState builds a set_state (default control.BuildSetState with
@@ -186,6 +189,13 @@ type Supervisor struct {
 	// any shed's policy (see the package comment).
 	unresolved []pinnedGate
 	unverified string
+	// suspects are processes the gate record names (by pid, start time,
+	// user and control socket) that did not answer as that gate on its
+	// socket (the peer's pid and user, hello with the recorded token):
+	// they are never signalled, and while one runs a gate may hold any
+	// shed's policy. Each is tried again (resolveLocked) until it answers
+	// (then it is stopped) or exits.
+	suspects []suspect
 	// pending counts the creates holding the gate (Hold) before their
 	// gated shed is added: while any does, the gate is kept running with
 	// the state it has, empty included.
@@ -436,18 +446,52 @@ func (s *Supervisor) Close() {
 
 // unresolvedLocked reports whether a gate of this server may run that it
 // neither runs nor has verifiably stopped.
-func (s *Supervisor) unresolvedLocked() bool { return len(s.unresolved) > 0 || s.unverified != "" }
+func (s *Supervisor) unresolvedLocked() bool {
+	return len(s.unresolved) > 0 || s.unverified != "" || len(s.suspects) > 0
+}
+
+// suspect is a process the gate record names that could not be
+// authenticated as the gate (Supervisor.suspects).
+type suspect struct {
+	id       procIdent
+	socket   string
+	instance string
+	why      string
+}
+
+// addSuspect keeps the recorded process rec names, which did not answer as
+// its gate, and marks it durably. It is never signalled.
+func (s *Supervisor) addSuspect(id procIdent, rec *Record, why string) {
+	for i, u := range s.suspects {
+		if u.id == id {
+			s.suspects[i].why = why
+			return
+		}
+	}
+	s.suspects = append(s.suspects, suspect{id: id, socket: rec.Socket, instance: rec.Instance, why: why})
+	s.logf("ERROR: gate: pid %d, which the gate record names, does not answer as this server's gate on %s (%s); it is not signalled, and no gated shed's address is released or traffic admitted until it answers or exits (retrying)", id.pid, rec.Socket, why)
+	s.markLocked()
+}
+
+// isSuspect reports whether id is a suspect (the sweep leaves it alone).
+func (s *Supervisor) isSuspect(id procIdent) bool {
+	return slices.ContainsFunc(s.suspects, func(u suspect) bool { return u.id == id })
+}
 
 // Adopt is called once at server start, before Replace. It finds the gate
 // the record names and adopts it only when all of these agree (R16): the
 // process at the recorded pid has the recorded start time, is a shed-gate
-// with this server's name on its command line running as the recorded
-// user (the configured gate user), the socket's peer is that pid and user,
-// and hello answers the recorded instance token and this server's build and
-// protocol. A gate that is this server's by its record but fails any other
-// check, or has other settings, is stopped; one whose record does not match
-// is never signalled. Every other gate of this server (a shed-gate with its
-// name, as the gate user) is stopped too. A gate of this server that cannot
+// with the recorded control socket on its command line running as the
+// recorded user (the configured gate user), the socket's peer is that pid
+// and user, and hello answers the recorded instance token and this
+// server's build and protocol. A recorded process that does not answer on
+// its socket as that gate (peer, token) is never signalled: it is a
+// suspect, unresolved until it answers or exits. A gate that answers but
+// has other settings or another build is stopped; one whose record does not
+// match is never signalled. Every other gate of this server (a shed-gate
+// with this server's control socket on its command line, as the gate user;
+// the socket's path is in the server's own runtime directory, so another
+// server of the same name is not matched) is stopped too. A gate of this server that cannot
 // be verifiably stopped (or a process that cannot be read) stays unresolved,
 // with the record kept, and Adopt returns an error; it is retried in the
 // background.
@@ -507,6 +551,9 @@ func (s *Supervisor) unresolvedErr() error {
 	for _, u := range s.unresolved {
 		parts = append(parts, fmt.Sprintf("pid %d", u.id.pid))
 	}
+	for _, u := range s.suspects {
+		parts = append(parts, fmt.Sprintf("pid %d, not verified as the gate (%s)", u.id.pid, u.why))
+	}
 	if s.unverified != "" {
 		parts = append(parts, s.unverified)
 	}
@@ -539,6 +586,9 @@ func (s *Supervisor) markLocked() {
 	var parts []string
 	for _, u := range s.unresolved {
 		parts = append(parts, fmt.Sprintf("pid %d", u.id.pid))
+	}
+	for _, u := range s.suspects {
+		parts = append(parts, fmt.Sprintf("pid %d (not verified)", u.id.pid))
 	}
 	if s.unverified != "" {
 		parts = append(parts, s.unverified)
@@ -582,7 +632,7 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 		s.logf("Gate: the gate record is server %q's, not this server's; not adopted", rec.Server)
 		return nil
 	}
-	pg, ok, err := s.procs.identify(s.cfg.pin, rec.PID, s.cfg.ServerName, rec.UID, rec.Start)
+	pg, ok, err := s.procs.identify(s.cfg.pin, rec.PID, rec.Socket, rec.UID, rec.Start)
 	if err != nil {
 		s.setUnverified(fmt.Sprintf("cannot read pid %d, which the gate record names (%v)", rec.PID, err))
 		s.logf("ERROR: gate: %s; not adopted, not signalled, and retried", s.unverified)
@@ -593,7 +643,18 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 		return nil
 	}
 	id := pg.id
-	// From here the process is this server's gate, by its record.
+	// The process is the record's by its pid, start time, user and control
+	// socket. It is signalled only once it answers as that gate on that
+	// socket (the peer is its pid and user, and hello answers the recorded
+	// token), whatever its settings: one that does not is left alone.
+	conn, build, generation, hsReason := s.handshake(ctx, rec.Socket, id, rec.Instance)
+	if hsReason != "" {
+		pg.proc.Release()
+		s.addSuspect(id, rec, hsReason)
+		return nil
+	}
+	// From here the process is this server's gate, by its record and its
+	// answer.
 	reason := ""
 	switch {
 	case uerr != nil:
@@ -604,16 +665,11 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 		reason = fmt.Sprintf("its control socket %s is not the configured %s", rec.Socket, s.cfg.SocketPath)
 	case rec.Listen != s.cfg.ListenIP.String() || rec.Ports != s.cfg.Ports:
 		reason = fmt.Sprintf("it listens on %s %+v, and the config says %s %+v", rec.Listen, rec.Ports, s.cfg.ListenIP, s.cfg.Ports)
+	case build != s.cfg.Build:
+		reason = fmt.Sprintf("it is build %s and this server is build %s; replacing it", build, s.cfg.Build)
 	}
-	var conn *channel.Conn
-	var build string
-	var generation uint64
-	if reason == "" {
-		conn, build, generation, reason = s.handshake(ctx, rec.Socket, id, rec.Instance)
-		if reason == "" && build != s.cfg.Build {
-			reason = fmt.Sprintf("it is build %s and this server is build %s; replacing it", build, s.cfg.Build)
-			conn.Close()
-		}
+	if reason != "" {
+		conn.Close()
 	}
 	if reason != "" {
 		s.logf("Gate: not adopting the gate (pid %d): %s; stopping it", rec.PID, reason)
@@ -668,7 +724,7 @@ func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent,
 // cannot stop is kept unresolved; a process table it cannot read leaves the
 // search unverified.
 func (s *Supervisor) sweepLocked(uid uint32) error {
-	gates, err := s.procs.serversGates(s.cfg.pin, s.cfg.ServerName, uid)
+	gates, err := s.procs.serversGates(s.cfg.pin, s.cfg.SocketPath, uid)
 	if err != nil {
 		s.setUnverified(fmt.Sprintf("cannot read the process table for an earlier gate (%v)", err))
 		s.logf("ERROR: gate: %s; retrying", s.unverified)
@@ -676,7 +732,7 @@ func (s *Supervisor) sweepLocked(uid uint32) error {
 	}
 	s.unverified = ""
 	for _, g := range gates {
-		if s.g != nil && s.g.id == g.id {
+		if (s.g != nil && s.g.id == g.id) || s.isSuspect(g.id) {
 			g.proc.Release()
 			continue
 		}
@@ -693,6 +749,40 @@ func (s *Supervisor) sweepLocked(uid uint32) error {
 		return s.unresolvedErr()
 	}
 	return nil
+}
+
+// resolveSuspectsLocked tries each suspect again: one that is gone (or is
+// no longer the recorded process) is dropped; one that now answers as the
+// recorded gate on its socket is stopped (unresolved when it cannot be);
+// one that still does not stays, never signalled.
+func (s *Supervisor) resolveSuspectsLocked() {
+	left := s.suspects[:0:0]
+	for _, u := range s.suspects {
+		pg, ok, err := s.procs.identify(s.cfg.pin, u.id.pid, u.socket, u.id.uid, u.id.start)
+		if err != nil {
+			left = append(left, u)
+			continue
+		}
+		if !ok {
+			s.logf("Gate: pid %d, which did not answer as the gate, is gone", u.id.pid)
+			continue
+		}
+		conn, _, _, why := s.handshake(context.Background(), u.socket, pg.id, u.instance)
+		if why != "" {
+			pg.proc.Release()
+			u.why = why
+			left = append(left, u)
+			continue
+		}
+		conn.Close()
+		s.logf("Gate: pid %d now answers as the recorded gate; stopping it", u.id.pid)
+		if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
+			pg.proc.Release()
+		} else {
+			s.addUnresolved(pg)
+		}
+	}
+	s.suspects = left
 }
 
 // dropUnresolved forgets an unresolved gate that is gone.
@@ -724,6 +814,7 @@ func (s *Supervisor) resolveLocked() error {
 		left = append(left, u)
 	}
 	s.unresolved = left
+	s.resolveSuspectsLocked()
 	if s.unverified != "" {
 		uid, _, err := s.cfg.LookupUser(s.cfg.User)
 		if err != nil {
@@ -733,16 +824,23 @@ func (s *Supervisor) resolveLocked() error {
 		if s.g == nil {
 			// The record's process, read again (Adopt could not).
 			if rec, _ := readRecord(s.cfg.RecordPath); rec != nil && rec.Server == s.cfg.ServerName {
-				pg, ok, err := s.procs.identify(s.cfg.pin, rec.PID, s.cfg.ServerName, rec.UID, rec.Start)
+				pg, ok, err := s.procs.identify(s.cfg.pin, rec.PID, rec.Socket, rec.UID, rec.Start)
 				if err != nil {
 					s.setUnverified(fmt.Sprintf("cannot read pid %d, which the gate record names (%v)", rec.PID, err))
 					return s.unresolvedErr()
 				}
 				if ok {
-					if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
+					// Signalled only once it answers as the recorded gate.
+					if conn, _, _, why := s.handshake(context.Background(), rec.Socket, pg.id, rec.Instance); why != "" {
 						pg.proc.Release()
+						s.addSuspect(pg.id, rec, why)
 					} else {
-						s.addUnresolved(pg)
+						conn.Close()
+						if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
+							pg.proc.Release()
+						} else {
+							s.addUnresolved(pg)
+						}
 					}
 				}
 			}
@@ -1189,6 +1287,11 @@ func (s *Supervisor) ensureLocked(ctx context.Context) error {
 	if uid == 0 || gid == 0 {
 		return unavailable("its user %q is uid %d, gid %d: the gate never runs as root or with group root", s.cfg.User, uid, gid)
 	}
+	if s.cfg.MayStart != nil {
+		if err := s.cfg.MayStart(uid); err != nil {
+			return unavailable("it is not started: %v", err)
+		}
+	}
 	if err := s.sweepLocked(uid); err != nil {
 		return err
 	}
@@ -1448,12 +1551,12 @@ func quoteLogTail(path string, offset int64) string {
 
 // StopServersGate stops a server's gate for a teardown (the server not
 // running): the process its record names, when the process matches the
-// record (its pid, start time, user and a command line naming the server),
-// and every other gate of the server (a shed-gate with its name, running as
-// the gate user), each through a pidfd taken before it was identified. It
+// record (its pid, start time, user and a command line naming its control
+// socket), and every other gate of the server (a shed-gate with the
+// server's control socket, socket, running as the gate user), each through a pidfd taken before it was identified. It
 // removes the record once every one is verifiably stopped and reports the
 // pids it stopped. A process that is not the server's is never signalled.
-func StopServersGate(server, gateUser, recordPath string) ([]int, error) {
+func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error) {
 	procs := procTable{root: "/proc"}
 	var stopped []int
 	var failed []string
@@ -1469,7 +1572,7 @@ func StopServersGate(server, gateUser, recordPath string) ([]int, error) {
 	// An unreadable record names no process; it is removed with the rest.
 	rec, _ := readRecord(recordPath)
 	if rec != nil && rec.Server == server {
-		g, ok, err := procs.identify(pidfdPin, rec.PID, server, rec.UID, rec.Start)
+		g, ok, err := procs.identify(pidfdPin, rec.PID, rec.Socket, rec.UID, rec.Start)
 		if err != nil {
 			return nil, fmt.Errorf("read pid %d, which the gate record names: %w", rec.PID, err)
 		}
@@ -1478,7 +1581,7 @@ func StopServersGate(server, gateUser, recordPath string) ([]int, error) {
 		}
 	}
 	if uid, _, err := teardownLookupUser(gateUser); err == nil {
-		gates, err := procs.serversGates(pidfdPin, server, uid)
+		gates, err := procs.serversGates(pidfdPin, socket, uid)
 		if err != nil {
 			return stopped, err
 		}

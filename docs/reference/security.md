@@ -1321,7 +1321,8 @@ This is the whole claim, for a `gated` Firecracker shed, and where it stops.
 - Nothing leaves the shed except through the gate. The server's nftables rules redirect its TCP and DNS to the gate and drop everything else, including forwarding and all but the gate's ports at the host's input.
 - On ports 80 and 443 the gate allows by **host name**: the TLS server name, or the HTTP `Host` of every request.
 - Names are resolved by the gate, outside the guest. The address the guest asked for is never the address the gate connects to.
-- Private, host, link-local and cloud-metadata addresses are unreachable, whatever name points at them.
+- Private, host, link-local and cloud-metadata addresses are unreachable, whatever name points at them, and whatever a host NAT rule rewrites the gate's own connection to: the gate's user is held to the same ranges after the host's NAT (`gate_egress`), with the host's resolvers on port 53 the only exception (see [Network](network.md#the-fence-for-a-gated-shed)).
+- A deleted gated shed's address is not given to another shed until the gate has acknowledged forgetting it and 10 seconds more have passed, so what the old shed left queued at the gate is never read under another shed's policy.
 - It holds for every process, container and boot-time service in the guest, because the fence works on packets and nothing is configured inside the guest.
 - Refusals are fast resets (see [Network](network.md#what-is-refused-and-how-it-fails)), recorded in the gate's [audit log](network.md#the-audit-log-and-shed-network-log) without request content.
 

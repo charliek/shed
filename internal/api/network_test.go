@@ -29,6 +29,8 @@ type gateFakeBackend struct {
 	*userFakeBackend
 	auditPath string
 	states    map[string]config.ShedGateState
+	// fences are the fence's state per shed (open when not set).
+	fences map[string]config.ShedFenceState
 }
 
 func newGateFakeBackend(t *testing.T) *gateFakeBackend {
@@ -36,6 +38,7 @@ func newGateFakeBackend(t *testing.T) *gateFakeBackend {
 		userFakeBackend: newUserFakeBackend(),
 		auditPath:       filepath.Join(t.TempDir(), "gate", "audit.jsonl"),
 		states:          map[string]config.ShedGateState{},
+		fences:          map[string]config.ShedFenceState{},
 	}
 	box := be.sheds["box"]
 	box.NetworkProfile = config.NetworkProfileGated
@@ -61,6 +64,16 @@ func (b *gateFakeBackend) GateShedState(sh *config.Shed) (string, string, bool) 
 }
 
 func (b *gateFakeBackend) GateAuditPath() string { return b.auditPath }
+
+func (b *gateFakeBackend) FenceShedState(sh *config.Shed) (string, string, bool) {
+	if sh.Status != config.StatusRunning || config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileOpen {
+		return "", "", false
+	}
+	if st, ok := b.fences[sh.Name]; ok {
+		return st.State, st.Reason, true
+	}
+	return config.FenceStateOpen, "", true
+}
 
 // setShed replaces a shed of the fake (a new incarnation when CreatedAt
 // changes).
@@ -258,9 +271,9 @@ func TestShedNetworkRoute(t *testing.T) {
 		}
 		be.setShed(config.Shed{Name: "box", User: "alice", Status: config.StatusRunning, CreatedAt: box.CreatedAt, NetworkProfile: config.NetworkProfileIsolated})
 		r = doAs(h, aliceFP, "GET", "/api/sheds/box/network", "")
-		want := `{"name":"box","created_at":"2026-11-14T09:00:00Z","mode":"isolated"}`
+		want := `{"name":"box","created_at":"2026-11-14T09:00:00Z","mode":"isolated","fence":{"state":"open"}}`
 		if r.code != http.StatusOK || strings.TrimSpace(string(r.body)) != want {
-			t.Errorf("isolated = %d %s, want the mode alone %s", r.code, r.body, want)
+			t.Errorf("isolated = %d %s, want the mode and the fence alone %s", r.code, r.body, want)
 		}
 		// A shed from before network profiles is open.
 		be.setShed(config.Shed{Name: "box", User: "alice", Status: config.StatusRunning, CreatedAt: box.CreatedAt})
@@ -589,15 +602,15 @@ func TestNetworkLogFollow(t *testing.T) {
 func TestNetworkLogServiceClient(t *testing.T) {
 	created := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
 	be := newClientFakeBackend(
-		config.Shed{Name: "nocturn-x", Owner: testClientName, Status: config.StatusRunning, CreatedAt: created, NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"github"}},
+		config.Shed{Name: "ci-bot-x", Owner: testClientName, Status: config.StatusRunning, CreatedAt: created, NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"github"}},
 		config.Shed{Name: "admins", Status: config.StatusRunning, CreatedAt: created},
 	)
 	_, h := clientTestServer(t, gatedFake{be}, defaultTestPolicy())
-	r := do(h, serviceLeaf(testClientName), "GET", "/api/sheds/nocturn-x/network", "")
+	r := do(h, serviceLeaf(testClientName), "GET", "/api/sheds/ci-bot-x/network", "")
 	if r.code != http.StatusOK || !strings.Contains(string(r.body), `"mode":"gated"`) {
 		t.Errorf("own shed: %d %s", r.code, r.body)
 	}
-	if r := do(h, serviceLeaf(testClientName), "GET", "/api/sheds/nocturn-x/network/log", ""); r.code != http.StatusOK {
+	if r := do(h, serviceLeaf(testClientName), "GET", "/api/sheds/ci-bot-x/network/log", ""); r.code != http.StatusOK {
 		t.Errorf("own log: %d %s", r.code, r.body)
 	}
 	for _, p := range []string{"/api/sheds/admins/network", "/api/sheds/admins/network/log"} {
@@ -607,5 +620,49 @@ func TestNetworkLogServiceClient(t *testing.T) {
 	}
 	if r := do(h, serviceLeaf(testClientName), "GET", "/api/network/rules", ""); r.code != http.StatusForbidden {
 		t.Errorf("rules: %d", r.code)
+	}
+}
+
+// The route reports the fence beside the gate: a gated shed whose TAP is
+// held down shows the fence closed with the reason, while the gate may
+// still hold its policy; an open shed has no fence; a stored mode the
+// server does not know is reported as it is, with the policy error saying
+// it is fenced as none.
+func TestShedNetworkReportsTheFence(t *testing.T) {
+	be := newGateFakeBackend(t)
+	_, h := networkTestServer(t, be, false)
+	get := func(name string) config.ShedNetworkResponse {
+		t.Helper()
+		r := doAs(h, aliceFP, http.MethodGet, "/api/sheds/"+name+"/network", "")
+		if r.code != http.StatusOK {
+			t.Fatalf("%d %s", r.code, r.body)
+		}
+		var resp config.ShedNetworkResponse
+		if err := json.Unmarshal(r.body, &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	if got := get("box"); got.Fence == nil || got.Fence.State != config.FenceStateOpen || got.Gate == nil || got.Gate.State != config.GateStateLoaded {
+		t.Fatalf("box = %+v %+v, want the fence open and the gate loaded", got.Fence, got.Gate)
+	}
+	be.fences["box"] = config.ShedFenceState{State: config.FenceStateClosed, Reason: "its TAP is held down while the rules are held"}
+	got := get("box")
+	if got.Fence == nil || got.Fence.State != config.FenceStateClosed || !strings.Contains(got.Fence.Reason, "held down") || got.Gate.State != config.GateStateLoaded {
+		t.Errorf("box with its TAP down = %+v (gate %+v)", got.Fence, got.Gate)
+	}
+	box := be.sheds["box"]
+	odd := box
+	odd.Name, odd.NetworkProfile = "odd", "gated-ish"
+	be.setShed(odd)
+	got = get("odd")
+	if got.Mode != "gated-ish" || !strings.Contains(got.PolicyError, "fenced as none") || got.Gate != nil {
+		t.Errorf("odd = %+v", got)
+	}
+	plain := box
+	plain.Name, plain.NetworkProfile = "plain", config.NetworkProfileOpen
+	be.setShed(plain)
+	if got := get("plain"); got.Fence != nil || got.Gate != nil {
+		t.Errorf("an open shed has a fence or gate: %+v", got)
 	}
 }

@@ -935,7 +935,7 @@ staging   this server                               api.staging.example.test   8
 
 ### shed network show
 
-Prints a shed's network mode, and for a gated shed its rule sets, any missing ones, what it can reach and the gate's state for it.
+Prints a shed's network mode, the fence's state for a running shed that is not open, and for a gated shed its rule sets, any missing ones, what it can reach and the gate's state for it.
 
 ```bash
 shed network show <shed> [--json]
@@ -944,6 +944,7 @@ shed network show <shed> [--json]
 ```text
 Shed:       bot (created 2026-12-03 10:15:02)
 Mode:       gated: only the hosts in its rule sets
+Fence:      open
 Rule sets:  github (built in), staging (this server)
 Reaches:    only the hosts in its rule sets
 Gate:       loaded
@@ -953,7 +954,7 @@ github   github.com                 80, 443
 ...
 ```
 
-`Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing` when the gate has closed the shed, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. A shed that is not gated shows its mode alone. `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
+`Fence:` (a running shed that is not open) is `open`, or `closed` with the reason: the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. A shed that is not gated shows its mode and, while it runs, the fence. `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
 
 ### shed network log
 
@@ -2136,7 +2137,7 @@ sudo shed-server network teardown [--config <path>]
 ```
 
 Nothing else is touched: not the bridge, not the NAT or `FORWARD` rules, not any
-other table, not another server's gate. The command stops the `shed-gate` process this server's record names (and any other `shed-gate` started with this server's name), and deletes the gate's input accept that `shed-server setup` added. A missing table, gate or rule, or a missing `nft` or `iptables`, counts as success. The
+other table, not another server's gate. The command stops the `shed-gate` process this server's record names (and any other `shed-gate` started with this server's control socket), and deletes the gate's input accept that `shed-server setup` added. A missing table, gate or rule, or a missing `nft` or `iptables`, counts as success. The
 command lists the `isolated`, `gated` and `none` sheds found in this server's metadata, because they
 lose their fence until `shed-server serve` starts again and reinstalls the
 tables. Stop `serve` first: a running server puts the tables back within 30 s.

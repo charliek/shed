@@ -42,7 +42,7 @@ gets the server's default ones. These commands only read; nothing here
 changes a shed's network.
 
   shed network rules           The rule sets the server offers
-  shed network show <shed>     A shed's mode, its rule sets and the gate's state for it
+  shed network show <shed>     A shed's mode, the fence, its rule sets and the gate's state
   shed network log <shed>      What the gate allowed and refused for a gated shed`,
 }
 
@@ -332,7 +332,20 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		mode += ": " + m
 	}
 	fmt.Fprintf(out, "Mode:       %s\n", mode)
+	if f := resp.Fence; f != nil {
+		line := termSafe(f.State)
+		if f.State == config.FenceStateClosed {
+			line += " (the shed has no network for now)"
+		}
+		if f.Reason != "" {
+			line += ": " + termSafe(f.Reason)
+		}
+		fmt.Fprintf(out, "Fence:      %s\n", line)
+	}
 	if resp.Mode != config.NetworkProfileGated {
+		if resp.PolicyError != "" {
+			fmt.Fprintf(out, "Policy:     %s\n", termSafe(resp.PolicyError))
+		}
 		return
 	}
 	var names []string
@@ -377,6 +390,8 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 // hosts in its rule sets, or nothing when none resolve.
 func gatedReach(resp *config.ShedNetworkResponse) string {
 	switch {
+	case resp.Fence != nil && resp.Fence.State == config.FenceStateClosed:
+		return "nothing for now: the fence has closed it"
 	case resp.Gate != nil && resp.Gate.State != config.GateStateLoaded:
 		return "nothing: the gate has closed it"
 	case resp.PolicyError != "":

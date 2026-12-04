@@ -630,6 +630,8 @@ class MockShedServer:
         self.network_audit = False
         #: name -> {"state", "reason"?}: a running gated shed's gate, when not loaded.
         self.network_gate: dict[str, dict] = {}
+        #: name -> {"state", "reason"?}: a running guarded shed's fence, when not open.
+        self.network_fence: dict[str, dict] = {}
         #: (name, created_at) -> lines, OLDEST first (`push_network_line` appends).
         self.network_log: dict[tuple[str, str], list[dict]] = {}
         #: Every status and log read, `{route, shed, query}` (the query's first values).
@@ -689,15 +691,21 @@ class MockShedServer:
 
     def network_status(self, shed: dict) -> dict:
         """`GET /api/sheds/{name}/network` as `internal/api/network.go:shedNetwork`
-        builds it: the mode alone unless gated; a gated shed's sets the server has (in
-        name order), the names it no longer has, audit, and — running — the gate."""
+        builds it: the mode, and — running and not open — the fence; a gated shed's sets
+        the server has (in name order), the names it no longer has, audit, and — running
+        — the gate."""
         mode = shed.get("network_profile") or "open"
         out: dict = {"name": shed["name"], "created_at": shed.get("created_at") or "", "mode": mode}
-        if mode != "gated":
-            return out
         with self._lock:
             sets, audit = self.network_rule_sets, self.network_audit
             gate = self.network_gate.get(shed["name"])
+            fence = self.network_fence.get(shed["name"])
+        if shed.get("status") == "running" and mode != "open":
+            out["fence"] = dict(fence) if fence else {"state": "open"}
+        if mode != "gated":
+            with self._lock:
+                out.update(self.network_answer_as.get("status", {}))
+            return out
         names = sorted(set(shed.get("network_rules") or []))
         have = [sets[n] for n in names if n in sets]
         missing = [n for n in names if n not in sets]

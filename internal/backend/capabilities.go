@@ -85,6 +85,16 @@ type GateReporter interface {
 	GateAuditPath() string
 }
 
+// FenceReporter is implemented by a backend that fences guarded sheds on
+// the host (Firecracker): the network route's "fence".
+type FenceReporter interface {
+	// FenceShedState is the fence's state for the shed sh
+	// (config.FenceStateOpen or FenceStateClosed, with a reason for the
+	// second). ok is false for a shed it does not fence now: an open one,
+	// or one that is not running.
+	FenceShedState(sh *config.Shed) (state, reason string, ok bool)
+}
+
 // NetworkPrechecker is implemented by a backend that can tell, before a
 // create starts, that the network mode it asks for cannot be enforced now
 // (Firecracker: its network rules held, or a gated shed on a server whose
@@ -116,6 +126,15 @@ func GateReporterOf(b Backend) (GateReporter, bool) {
 		return nil, false
 	}
 	r, ok := unwrap(b).(GateReporter)
+	return r, ok
+}
+
+// FenceReporterOf returns b's FenceReporter, if it has one.
+func FenceReporterOf(b Backend) (FenceReporter, bool) {
+	if b == nil {
+		return nil, false
+	}
+	r, ok := unwrap(b).(FenceReporter)
 	return r, ok
 }
 

@@ -15,7 +15,7 @@ import (
 // (network teardown). A variable so tests replace it.
 var teardownGateHost = func(w io.Writer, cfg *config.ServerConfig) error {
 	paths := firecracker.GatePathsFor(cfg)
-	stopped, err := supervisor.StopServersGate(cfg.Name, cfg.GateUser(), paths.Record)
+	stopped, err := supervisor.StopServersGate(cfg.Name, paths.Socket, cfg.GateUser(), paths.Record)
 	for _, pid := range stopped {
 		fmt.Fprintf(w, "Stopped this server's gate (pid %d).\n", pid)
 	}

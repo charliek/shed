@@ -53,6 +53,9 @@ var optionalInterfaces = map[string]string{
 	// GateReporter reads the gate's state for a record the caller already
 	// loaded through the guard, and the gate log's path: it loads no shed.
 	"GateReporter": optionalQuestion,
+	// FenceReporter reads the fence's state for a record the caller already
+	// loaded through the guard (it reads that incarnation's TAP name only).
+	"FenceReporter": optionalQuestion,
 	// NetworkPrechecker asks whether a mode can be enforced now: it acts on
 	// no shed.
 	"NetworkPrechecker":      optionalQuestion,
@@ -75,6 +78,7 @@ var optionalTypes = map[string]reflect.Type{
 	"CapabilityReporter":     reflect.TypeOf((*CapabilityReporter)(nil)).Elem(),
 	"Cataloger":              reflect.TypeOf((*Cataloger)(nil)).Elem(),
 	"GateReporter":           reflect.TypeOf((*GateReporter)(nil)).Elem(),
+	"FenceReporter":          reflect.TypeOf((*FenceReporter)(nil)).Elem(),
 	"NetworkPrechecker":      reflect.TypeOf((*NetworkPrechecker)(nil)).Elem(),
 	"CountingLister":         reflect.TypeOf((*CountingLister)(nil)).Elem(),
 	"CountingSnapshotLister": reflect.TypeOf((*CountingSnapshotLister)(nil)).Elem(),

@@ -184,8 +184,9 @@ func (w *fakeWorld) writeProc(pid int, start uint64, argv []string, uid uint32) 
 
 func (w *fakeWorld) removeProc(pid int) { _ = os.RemoveAll(filepath.Join(w.proc, strconv.Itoa(pid))) }
 
-func gateArgv(server string) []string {
-	return []string{"/usr/local/bin/shed-gate", "--server", server, "--listen", "172.30.0.1"}
+// gateArgv is a gate's command line with control socket socket.
+func gateArgv(socket string) []string {
+	return []string{"/usr/local/bin/shed-gate", "--server", testServer, "--listen", "172.30.0.1", "--control", socket}
 }
 
 func (w *fakeWorld) config() Config {
@@ -279,7 +280,7 @@ func (w *fakeWorld) serve(cfg *Config, token string) *fakeGate {
 		token = w.tokenEvery
 	}
 	w.mu.Unlock()
-	w.writeProc(os.Getpid(), st, gateArgv(cfg.ServerName), uint32(os.Getuid()))
+	w.writeProc(os.Getpid(), st, gateArgv(cfg.SocketPath), uint32(os.Getuid()))
 	ctx, cancel := context.WithCancel(context.Background())
 	fg := &fakeGate{start: st, cancel: cancel, served: make(chan struct{}), exited: make(chan struct{}), be: be}
 	go func() {
@@ -324,7 +325,7 @@ func (w *fakeWorld) spawn(_ context.Context, s *Supervisor, uid, gid uint32, tok
 		w.nextST++
 		w.reused = w.nextST
 		w.mu.Unlock()
-		w.writeProc(os.Getpid(), w.reused, gateArgv(s.cfg.ServerName), uint32(os.Getuid()))
+		w.writeProc(os.Getpid(), w.reused, gateArgv(s.cfg.SocketPath), uint32(os.Getuid()))
 	}
 	return &spawned{pid: os.Getpid(), start: fg.start, proc: &fakeProc{w: w, pid: os.Getpid(), start: fg.start}, exited: fg.exited}, nil
 }
@@ -601,23 +602,30 @@ func TestAdoptionRefusals(t *testing.T) {
 		log          string
 		// noReAdd: the fake world cannot start a gate as another user.
 		noReAdd bool
+		// suspect: the recorded process does not answer as the gate on its
+		// socket: it is never signalled, the record is kept, and no gate
+		// starts (a gate may hold any shed's policy) until it answers or
+		// exits.
+		suspect bool
 	}{
 		{
-			name:        "another instance token",
-			edit:        func(_ *fakeWorld, r *Record, _ *Config) { r.Instance = "0123456789abcdef" },
-			gateStopped: true,
-			log:         "another instance token",
+			name:    "another instance token",
+			edit:    func(_ *fakeWorld, r *Record, _ *Config) { r.Instance = "0123456789abcdef" },
+			log:     "another instance token",
+			suspect: true,
 		},
 		{
 			name: "a peer pid that is not the recorded pid",
 			edit: func(w *fakeWorld, r *Record, _ *Config) {
 				// The record names pid 4242, a gate of this server by its
 				// command line; the socket is answered by another process.
-				w.writeProc(4242, 77, gateArgv(testServer), uint32(os.Getuid()))
+				w.writeProc(4242, 77, gateArgv(w.config().SocketPath), uint32(os.Getuid()))
 				r.PID, r.Start = 4242, 77
 			},
-			gateStopped: true, // swept: it is a gate of this server, not adopted
-			log:         "the socket's peer is pid",
+			gateStopped:  true, // swept: it is a gate of this server, not adopted
+			notSignalled: []int{4242},
+			log:          "the socket's peer is pid",
+			suspect:      true,
 		},
 		{
 			name: "a start time that is not the recorded one",
@@ -683,8 +691,8 @@ func TestAdoptionRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 			s2 := w.newSup(cfg2)
-			if err := s2.Adopt(ctx); err != nil {
-				t.Fatal(err)
+			if err := s2.Adopt(ctx); (err != nil) != tc.suspect {
+				t.Fatalf("Adopt = %v, want an error: %v", err, tc.suspect)
 			}
 			if s2.Running() {
 				t.Fatal("adopted")
@@ -708,6 +716,15 @@ func TestAdoptionRefusals(t *testing.T) {
 			}
 			if !w.logged(tc.log) {
 				t.Errorf("no log line with %q: %v", tc.log, w.logs)
+			}
+			if tc.suspect {
+				if r, _ := readRecord(cfg.RecordPath); r == nil {
+					t.Error("the record of a process not verified as the gate is gone")
+				}
+				if err := s2.Add(ctx, addrA, shed("alpha")); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+					t.Errorf("Add with a suspect running = %v, want 503", err)
+				}
+				return
 			}
 			if r, _ := readRecord(cfg.RecordPath); r != nil {
 				t.Error("a record of a gate not adopted is kept")
@@ -1074,22 +1091,81 @@ func TestMissingRuleSetsAreLoggedAtPush(t *testing.T) {
 	}
 }
 
+// A gate is this server's by its control socket (in the server's own
+// runtime directory), not by its server name: two servers of one name are
+// told apart.
 func TestIsServersGate(t *testing.T) {
+	const sock = "/run/shed-a/gate/control.sock"
 	for _, tc := range []struct {
 		argv []string
 		want bool
 	}{
-		{gateArgv("srv-a"), true},
-		{gateArgv("srv-a-dev"), false},
-		{[]string{"/usr/local/bin/shed-gate", "--listen", "x", "--server", "srv-a"}, true},
-		{[]string{"/tmp/not-shed-gate", "--server", "srv-a"}, false},
-		{[]string{"shed-gate", "--server=srv-a"}, false},
+		{gateArgv(sock), true},
+		{gateArgv("/run/shed-b/gate/control.sock"), false},
+		{[]string{"/usr/local/bin/shed-gate", "--server", "srv-a", "--control", sock}, true},
+		{[]string{"/usr/local/bin/shed-gate", "--server", "srv-a", "--control", sock + "x"}, false},
+		{[]string{"/usr/local/bin/shed-gate", "--server", "srv-a"}, false},
+		{[]string{"/tmp/not-shed-gate", "--control", sock}, false},
+		{[]string{"shed-gate", "--control=" + sock}, false},
 		{[]string{"/usr/local/bin/shed-gate"}, false},
 		{nil, false},
 	} {
-		if got := isServersGate(tc.argv, "srv-a"); got != tc.want {
+		if got := isServersGate(tc.argv, sock); got != tc.want {
 			t.Errorf("isServersGate(%q) = %v", tc.argv, got)
 		}
+	}
+	if isServersGate(gateArgv(""), "") {
+		t.Error("an empty socket matches")
+	}
+}
+
+// Another deployment with the same server name (its own paths and ports)
+// runs a gate as the same user: this server's sweep never touches it.
+func TestTheSweepLeavesAGateOfTheSameNameElsewhere(t *testing.T) {
+	w := newFakeWorld(t)
+	cfg := w.config()
+	other := []string{"/usr/local/bin/shed-gate", "--server", cfg.ServerName, "--control", "/run/shed-other/gate/control.sock"}
+	w.writeProc(5252, 98, other, uint32(os.Getuid()))
+	if err := writeRecord(cfg.RecordPath, &Record{Server: testServer, PID: 7373, Start: 1, UID: uint32(os.Getuid()), Instance: "aa",
+		Socket: cfg.SocketPath, Listen: "172.30.0.1", Ports: cfg.Ports}); err != nil {
+		t.Fatal(err)
+	}
+	s := w.newSup(cfg)
+	if err := s.Adopt(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, sigs := w.count(); len(sigs) != 0 {
+		t.Errorf("signalled %v: the other deployment's gate was swept", sigs)
+	}
+}
+
+// A recorded process that does not answer as the gate is not signalled;
+// once it exits, the next gated shed starts a gate.
+func TestASuspectIsDroppedOnceItExits(t *testing.T) {
+	w := newFakeWorld(t)
+	cfg := w.config()
+	ctx := context.Background()
+	s1 := w.newSup(cfg)
+	if err := s1.Add(ctx, addrA, shed("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	fg := w.current()
+	s1.Close()
+	rec, _ := readRecord(cfg.RecordPath)
+	rec.Instance = "0123456789abcdef"
+	if err := writeRecord(cfg.RecordPath, rec); err != nil {
+		t.Fatal(err)
+	}
+	s2 := w.newSup(w.config())
+	if err := s2.Adopt(ctx); err == nil {
+		t.Fatal("Adopt with a suspect = nil")
+	}
+	if _, sigs := w.count(); len(sigs) != 0 {
+		t.Fatalf("the suspect was signalled: %v", sigs)
+	}
+	w.kill(fg)
+	if err := s2.Add(ctx, addrA, shed("alpha")); err != nil {
+		t.Fatalf("Add once the suspect exited = %v", err)
 	}
 }
 
@@ -1202,4 +1278,20 @@ func TestHold(t *testing.T) {
 			t.Errorf("closed: %v", err)
 		}
 	})
+}
+
+// MayStart refuses a gate as a uid the server's fence does not hold:
+// nothing is started, and the add is 503 with the reason.
+func TestMayStartRefusesTheGate(t *testing.T) {
+	w := newFakeWorld(t)
+	cfg := w.config()
+	cfg.MayStart = func(uid uint32) error { return fmt.Errorf("uid %d is not the fence's", uid) }
+	s := w.newSup(cfg)
+	err := s.Add(context.Background(), addrA, shed("alpha"))
+	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "is not the fence's") {
+		t.Fatalf("Add = %v, want 503 with the reason", err)
+	}
+	if n, _ := w.count(); n != 0 {
+		t.Errorf("%d gates started", n)
+	}
 }
