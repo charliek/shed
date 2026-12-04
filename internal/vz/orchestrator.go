@@ -511,6 +511,11 @@ func (b *vzStarter) CheckNotRunning(_ context.Context, metaRaw orchestrator.Meta
 // NetworkResources (StartShed loads everything from metadata).
 func (b *vzStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHandle, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
 	meta := metaRaw.(*vzMetaHandle).meta
+	// Before vfkit is built: a mode this server cannot fence never boots on
+	// NAT.
+	if err := checkStartableNetwork(meta.Name, meta.NetworkProfile); err != nil {
+		return nil, err
+	}
 
 	dirCreds := vmutil.SelectMounts(b.c.serverCfg, meta.MountSelection)
 	vm := CreateVM(meta, b.c.cfg)
