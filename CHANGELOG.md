@@ -19,9 +19,11 @@ All notable changes to this project will be documented in this file.
   archived charliek/shed-desktop repo.
 -->
 
-## v0.14.0 — 2026-12-04
+## v0.14.1 — 2026-12-04
 
 **Ships:** server, desktop
+
+The first published release of this work: v0.14.0 was tagged but its release build stopped at the macOS linter (two Linux-only helpers in `internal/netpolicy` were unused on macOS; now in the Linux file, #520). Everything below is new since v0.13.0.
 
 A shed's outbound network becomes one setting with four modes, and Firecracker enforces two new ones: `none` (no network) and `gated` (only the hosts in its rule sets, through a new program, `shed-gate`). The egress proxy is removed.
 
@@ -52,6 +54,10 @@ A shed's outbound network becomes one setting with four modes, and Firecracker e
 
 - `tests/integration/test_network_gated.py`, the bypass suite: every probe from an open, a gated and a `none` shed against tripwires on every host address, with two negative controls. Network-namespace cases for every fence rule.
 - New: the [Network](docs/reference/network.md) reference, the desktop [Network](docs/desktop/network.md) page, and the [v0.13 → v0.14 upgrade guide](docs/upgrades/v0.13-to-v0.14.md); the egress page is deleted, and the API, CLI, configuration, security and Firecracker operations pages are updated.
+
+## v0.14.0 — 2026-12-04
+
+Tagged, not published: the release build stopped at the macOS linter. Its changes shipped in v0.14.1.
 
 ## v0.13.0 — 2026-12-02
 
