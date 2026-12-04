@@ -154,7 +154,7 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 		return nil, fmt.Errorf("failed to load existing instances: %w", err)
 	}
 	// And the addresses still reserved for the gate (a failed create's
-	// whose removal was not acknowledged, or a quarantine).
+	// whose removal was not acknowledged).
 	client.loadReservations()
 
 	return client, nil
