@@ -184,7 +184,9 @@ func TestAGateThatExitsAtStartIsQuotedInTheServerLog(t *testing.T) {
 func TestARealGateStartErrorIsInTheServerLog(t *testing.T) {
 	w := newRealWorld(t)
 	cfg := w.config(realGates.binA, realBuildA)
-	// The audit log's name is taken by a directory.
+	// The audit log's name is taken by a directory. The gate's directory is
+	// made as the server makes it (0700), whatever the test's umask.
+	mkdirMode(t, filepath.Dir(cfg.AuditPath), 0o700)
 	mkdirMode(t, cfg.AuditPath, 0o700)
 	s := w.sup(cfg)
 	if err := s.Add(context.Background(), addrA, shed("alpha")); err == nil {
