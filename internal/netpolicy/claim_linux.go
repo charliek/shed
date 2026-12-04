@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -41,3 +43,16 @@ func claimTables(dir, table, server string) (*Claim, error) {
 	}
 	return &Claim{f: f}, nil
 }
+
+// readHolder reads what the holder of a lock wrote: "<pid> <server>".
+func readHolder(path string) (pid int, server string) {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) > 4096 {
+		return 0, ""
+	}
+	first, rest, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
+	pid, _ = strconv.Atoi(first)
+	return pid, rest
+}
+
+func lockPath(dir, table string) string { return filepath.Join(dir, table+".lock") }
