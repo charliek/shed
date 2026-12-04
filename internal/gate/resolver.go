@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -42,26 +44,86 @@ type lookupResult struct {
 // resolver asks the host's upstream resolvers. Its own queries are the
 // gate's, not a shed's: the dial guard does not apply to them.
 type resolver struct {
-	upstreams []string
-	timeout   time.Duration
-	guard     *guard
+	mu        sync.RWMutex
+	upstreams []string // replaced whole by set, never changed in place
+
+	timeout time.Duration
+	guard   *guard
+	// nextOnServfail: a SERVFAIL answer tries the next upstream
+	// (Config.NextUpstreamOnServfail), and each attempt (a transport's
+	// connect and exchange together) is bounded by timeout.
+	nextOnServfail bool
+	// dialControl, when set (tests only), is the upstream dialer's Control
+	// hook.
+	dialControl func(network, address string, c syscall.RawConn) error
 }
 
 var errNoUpstream = errors.New("gate: no upstream resolver answered")
 
+func (r *resolver) current() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.upstreams
+}
+
+func (r *resolver) set(ups []string) {
+	r.mu.Lock()
+	r.upstreams = ups
+	r.mu.Unlock()
+}
+
+// maxUpstreams bounds the upstreams a gate that tries the next one on a
+// SERVFAIL (NextUpstreamOnServfail) is given, so a lookup's budget, which
+// covers each of them, stays bounded.
+const maxUpstreams = 8
+
+// lookupBudget bounds one lookup through the gate's resolver. By default
+// (Firecracker) it is twice UpstreamDNSTimeout, as it always was. A gate
+// that tries the next upstream on a SERVFAIL gets that for each upstream
+// (a UDP query and its TCP retry), so that the last one is reached when
+// the others time out.
+func (g *Gate) lookupBudget() time.Duration {
+	per := 2 * g.lim.UpstreamDNSTimeout
+	if !g.res.nextOnServfail {
+		return per
+	}
+	n := min(max(len(g.res.current()), 1), maxUpstreams)
+	return time.Duration(n) * per
+}
+
+// checkUpstreams checks each upstream is "host:port".
+func checkUpstreams(ups []string) error {
+	for _, u := range ups {
+		if _, _, err := net.SplitHostPort(u); err != nil {
+			return fmt.Errorf("gate: upstream resolver %q: %w", u, err)
+		}
+	}
+	return nil
+}
+
 func (r *resolver) exchange(ctx context.Context, name string) (*dns.Msg, error) {
+	return r.query(ctx, name, dns.TypeA)
+}
+
+// query asks the upstreams, in order, a question the gate built itself:
+// name (fully qualified) and qtype, recursion desired, EDNS0 at 1232 bytes.
+// A failure to reach one (a timeout included) tries the next, and so does
+// a SERVFAIL with nextOnServfail (when every one fails so, the last
+// SERVFAIL is the answer).
+func (r *resolver) query(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
-	m.SetQuestion(name, dns.TypeA)
+	m.SetQuestion(name, qtype)
 	m.RecursionDesired = true
 	m.SetEdns0(1232, false)
 	lastErr := errNoUpstream
-	for _, up := range r.upstreams {
+	var servfail *dns.Msg
+	for _, up := range r.current() {
 		if err := ctx.Err(); err != nil {
 			return nil, err // revoked or timed out: ask no one else
 		}
-		in, err := exchangeOnce(ctx, &dns.Client{Net: "udp", Timeout: r.timeout, UDPSize: 1232}, m, up)
+		in, err := r.attempt(ctx, &dns.Client{Net: "udp", Timeout: r.timeout, UDPSize: 1232}, m, up)
 		if err == nil && in.Truncated {
-			in, err = exchangeOnce(ctx, &dns.Client{Net: "tcp", Timeout: r.timeout}, m, up)
+			in, err = r.attempt(ctx, &dns.Client{Net: "tcp", Timeout: r.timeout}, m, up)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -70,13 +132,37 @@ func (r *resolver) exchange(ctx context.Context, name string) (*dns.Msg, error) 
 			lastErr = err
 			continue
 		}
-		if len(in.Question) != 1 || !strings.EqualFold(in.Question[0].Name, name) || in.Question[0].Qtype != dns.TypeA {
+		if len(in.Question) != 1 || !strings.EqualFold(in.Question[0].Name, name) || in.Question[0].Qtype != qtype {
 			lastErr = fmt.Errorf("gate: upstream %s answered another question", up)
+			continue
+		}
+		if r.nextOnServfail && in.Rcode == dns.RcodeServerFailure {
+			servfail = in
 			continue
 		}
 		return in, nil
 	}
+	if servfail != nil {
+		return servfail, nil
+	}
 	return nil, lastErr
+}
+
+// attempt asks one upstream over c's transport. By default (Firecracker)
+// the connect and the exchange each get the timeout, as they always did.
+// With nextOnServfail one deadline bounds both, so that an upstream costs
+// at most twice the timeout (UDP, then TCP) and lookupBudget reaches the
+// last one.
+func (r *resolver) attempt(ctx context.Context, c *dns.Client, m *dns.Msg, up string) (*dns.Msg, error) {
+	if r.dialControl != nil {
+		c.Dialer = &net.Dialer{Timeout: r.timeout, Control: r.dialControl}
+	}
+	if !r.nextOnServfail {
+		return exchangeOnce(ctx, c, m, up)
+	}
+	actx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	return exchangeOnce(actx, c, m, up)
 }
 
 // exchangeOnce asks one upstream. The DNS library only takes the context's

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"runtime"
 	"slices"
@@ -330,6 +331,12 @@ type GateConfig struct {
 	// Audit allows a gated shed every public host and records what its
 	// rules would have refused (one server-wide switch).
 	Audit bool `yaml:"audit,omitempty"`
+	// Resolvers are the upstream resolvers a VZ server's gate asks, each an
+	// IPv4 address with an optional port (default 53), in place of the
+	// ones macOS reports. VZ only in this release: a Firecracker server's
+	// gate asks the host's resolvers, which its firewall lets the gate
+	// reach, and refuses the key.
+	Resolvers []string `yaml:"resolvers,omitempty"`
 }
 
 // GatePortsConfig are the gate's four ports; 0 takes the default.
@@ -531,6 +538,53 @@ func (c *ServerConfig) GatePorts() GatePorts {
 // GateAudit is network.gate.audit.
 func (c *ServerConfig) GateAudit() bool {
 	return c != nil && c.Network != nil && c.Network.Gate != nil && c.Network.Gate.Audit
+}
+
+// GateResolvers are network.gate.resolvers as "address:port" (port 53 when
+// an entry names none), in the order written; nil when unset. Entries are
+// validated at load; one that does not parse is skipped here.
+func (c *ServerConfig) GateResolvers() []string {
+	if c == nil || c.Network == nil || c.Network.Gate == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range c.Network.Gate.Resolvers {
+		if ap, err := parseGateResolver(r); err == nil {
+			out = append(out, ap.String())
+		}
+	}
+	return out
+}
+
+// maxGateResolvers bounds network.gate.resolvers: the gate tries each in
+// turn within one lookup's budget (the gate's own bound).
+const maxGateResolvers = 8
+
+// parseGateResolver reads one network.gate.resolvers entry: an IPv4
+// address, or an IPv4 address and a port ("192.0.2.53:5353").
+func parseGateResolver(s string) (netip.AddrPort, error) {
+	s = strings.TrimSpace(s)
+	var addr netip.Addr
+	port := uint16(53)
+	if a, err := netip.ParseAddr(s); err == nil {
+		addr = a
+	} else {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return netip.AddrPort{}, errors.New("not an IPv4 address with an optional port")
+		}
+		if ap.Port() == 0 {
+			return netip.AddrPort{}, errors.New("port 0")
+		}
+		addr, port = ap.Addr(), ap.Port()
+	}
+	switch {
+	case !addr.Is4():
+		return netip.AddrPort{}, errors.New("not an IPv4 address")
+	case addr.IsUnspecified(), addr.IsMulticast(), addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}):
+		return netip.AddrPort{}, errors.New("not a unicast address")
+	}
+	return netip.AddrPortFrom(addr, port), nil
 }
 
 // NormalizeRuleNames sorts names and keeps each once (nil for none): the
@@ -906,8 +960,19 @@ func (c *ServerConfig) validateGate() error {
 			return fmt.Errorf("invalid network.gate.ports.%s: %d (must be %d to 65535: the gate runs without privilege)", f.name, f.port, minGatePort)
 		}
 	}
+	if len(g.Resolvers) > maxGateResolvers {
+		return fmt.Errorf("network.gate.resolvers has %d entries (at most %d)", len(g.Resolvers), maxGateResolvers)
+	}
+	for _, r := range g.Resolvers {
+		if _, err := parseGateResolver(r); err != nil {
+			return fmt.Errorf("invalid network.gate.resolvers entry %q: %v (want an IPv4 address with an optional port, such as 192.0.2.53 or 192.0.2.53:5353)", r, err)
+		}
+	}
 	if !c.backendRunsGate() {
 		return nil
+	}
+	if len(g.Resolvers) > 0 {
+		return fmt.Errorf("network.gate.resolvers is not supported on a %s server: its gate asks the host's resolvers, which its firewall lets the gate reach; in this release the setting applies to VZ servers only (remove it)", BackendFirecracker)
 	}
 	p := c.GatePorts()
 	used := map[int]string{}

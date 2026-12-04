@@ -1,10 +1,8 @@
 package gate
 
 import (
-	"errors"
 	"io"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -64,7 +62,7 @@ func (c *meteredConn) Read(p []byte) (int, error) {
 			c.act.touch()
 		}
 		if n == 0 && err != nil && fixed == 0 && c.fixed.Load() == 0 && c.idle > 0 &&
-			errors.Is(err, os.ErrDeadlineExceeded) && time.Since(c.act.since()) < c.idle {
+			deadlineError(err) && time.Since(c.act.since()) < c.idle {
 			continue // the other side moved: not idle
 		}
 		return n, err
@@ -83,36 +81,43 @@ func (c *meteredConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// tcpOf returns the TCP connection under c, if any.
-func tcpOf(c net.Conn) *net.TCPConn {
+// base is the connection under c's meters: what knows how to reset or
+// half-close it.
+func base(c net.Conn) net.Conn {
 	for {
-		switch v := c.(type) {
-		case *net.TCPConn:
-			return v
-		case *meteredConn:
-			c = v.Conn
-		default:
-			return nil
+		m, ok := c.(*meteredConn)
+		if !ok {
+			return c
 		}
+		c = m.Conn
 	}
 }
 
-// reset closes c with an RST (SO_LINGER 0). The kernel completed the
-// guest's handshake before the gate saw the connection, so a plain close
-// would look like a server that accepted and then hung up.
+// reset closes c with an RST. On the listener front end the kernel
+// completed the guest's handshake before the gate saw the connection, so a
+// plain close would look like a server that accepted and then hung up. A
+// guest connection resets itself (GuestConn.Reset); a bare TCP connection
+// is reset with SO_LINGER 0; anything else is closed.
 func reset(c net.Conn) {
 	if c == nil {
 		return
 	}
-	if tc := tcpOf(c); tc != nil {
-		_ = tc.SetLinger(0)
+	switch v := base(c).(type) {
+	case interface{ Reset() }:
+		v.Reset()
+		return
+	case *net.TCPConn:
+		_ = v.SetLinger(0)
 	}
 	_ = c.Close()
 }
 
+// halfCloser is a connection that can end its writing side alone.
+type halfCloser interface{ CloseWrite() error }
+
 func closeWrite(c net.Conn) error {
-	if tc := tcpOf(c); tc != nil {
-		return tc.CloseWrite()
+	if hc, ok := base(c).(halfCloser); ok {
+		return hc.CloseWrite()
 	}
 	return c.Close()
 }
@@ -120,14 +125,19 @@ func closeWrite(c net.Conn) error {
 // gracefulClose ends c after the gate has written its last bytes (a 403):
 // it half-closes, reads what the peer still sends for a short while so the
 // close does not turn into an RST that could discard the answer, then
-// closes.
+// closes. A connection that cannot half-close is closed at once.
 func gracefulClose(c net.Conn) {
 	_ = closeWrite(c)
-	if tc := tcpOf(c); tc != nil {
-		_ = tc.SetReadDeadline(time.Now().Add(time.Second))
-		_, _ = io.CopyN(io.Discard, tc, 256<<10)
+	if b := base(c); isHalfCloser(b) {
+		_ = b.SetReadDeadline(time.Now().Add(time.Second))
+		_, _ = io.CopyN(io.Discard, b, 256<<10)
 	}
 	_ = c.Close()
+}
+
+func isHalfCloser(c net.Conn) bool {
+	_, ok := c.(halfCloser)
+	return ok
 }
 
 // pair is a guest connection and the upstream connection the gate opened
@@ -141,16 +151,36 @@ type pair struct {
 	killed bool
 }
 
-// setUp attaches the upstream connection; false (and up closed) when the
-// pair was killed first.
+// setUp attaches the upstream connection, once: false (and up closed) when
+// the pair was killed first or already has one.
 func (p *pair) setUp(up net.Conn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.killed {
+	if p.killed || p.up != nil {
 		_ = up.Close()
 		return false
 	}
 	p.up = up
+	return true
+}
+
+// dead reports whether the pair was killed.
+func (p *pair) dead() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.killed
+}
+
+// setGuest attaches the guest's connection of a reservation (its endpoint
+// was made after the admission); false when the pair was killed first, and
+// then the caller resets c.
+func (p *pair) setGuest(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.killed {
+		return false
+	}
+	p.guest = c
 	return true
 }
 

@@ -669,3 +669,77 @@ func TestShedNetworkRuleSets(t *testing.T) {
 		}
 	}
 }
+
+// network.gate.resolvers (plan 044 V11, V16): IPv4 addresses with an
+// optional port, checked on every backend, and refused on a server whose
+// gate is Firecracker's.
+func TestGateResolvers(t *testing.T) {
+	detectIsFC := runtime.GOOS == "linux"
+	for _, tt := range []struct {
+		backend string
+		refused bool
+	}{
+		{BackendFirecracker, true},
+		{BackendDetect, detectIsFC},
+		{BackendVZ, false},
+		{BackendRemote, false},
+	} {
+		t.Run(tt.backend, func(t *testing.T) {
+			c := &ServerConfig{DefaultBackend: tt.backend, Network: &NetworkConfig{Gate: &GateConfig{Resolvers: []string{"1.1.1.1", " 192.0.2.53:5353 "}}}}
+			err := c.validateGate()
+			if tt.refused {
+				if err == nil || !strings.Contains(err.Error(), "network.gate.resolvers") || !strings.Contains(err.Error(), "VZ servers only") {
+					t.Fatalf("validateGate = %v, want the key refused naming it", err)
+				}
+			} else if err != nil {
+				t.Fatalf("validateGate = %v", err)
+			}
+			if got := c.GateResolvers(); !slices.Equal(got, []string{"1.1.1.1:53", "192.0.2.53:5353"}) {
+				t.Errorf("GateResolvers = %v", got)
+			}
+			// An unset list is nothing to refuse.
+			if err := (&ServerConfig{DefaultBackend: tt.backend, Network: &NetworkConfig{Gate: &GateConfig{}}}).validateGate(); err != nil {
+				t.Errorf("no resolvers: %v", err)
+			}
+		})
+	}
+	for _, bad := range []string{"", "dns.example.test", "2001:db8::53", "[2001:db8::53]:53", "0.0.0.0", "224.0.0.1", "255.255.255.255", "192.0.2.53:0", "192.0.2.53:70000", "192.0.2.0/24"} {
+		c := &ServerConfig{DefaultBackend: BackendVZ, Network: &NetworkConfig{Gate: &GateConfig{Resolvers: []string{bad}}}}
+		if err := c.validateGate(); err == nil || !strings.Contains(err.Error(), "network.gate.resolvers") {
+			t.Errorf("%q: validateGate = %v, want a refusal naming the key", bad, err)
+		}
+	}
+	if got := (&ServerConfig{}).GateResolvers(); got != nil {
+		t.Errorf("unset: %v", got)
+	}
+}
+
+// The key goes through the strict decode, and a Firecracker server's load
+// refuses it.
+func TestGateResolversAtLoad(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "server.yaml")
+	body := "name: t\ndefault_backend: firecracker\nfirecracker: {}\nnetwork:\n  gate:\n    resolvers: [1.1.1.1]\n"
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadServerConfigForCLI(p); err == nil || !strings.Contains(err.Error(), "network.gate.resolvers") {
+		t.Fatalf("load = %v, want the key refused", err)
+	}
+}
+
+// The gate tries each resolver within one lookup's budget, so the list is
+// bounded.
+func TestGateResolversBounded(t *testing.T) {
+	ups := make([]string, maxGateResolvers+1)
+	for i := range ups {
+		ups[i] = "192.0.2.53"
+	}
+	c := &ServerConfig{DefaultBackend: BackendVZ, Network: &NetworkConfig{Gate: &GateConfig{Resolvers: ups}}}
+	if err := c.validateGate(); err == nil || !strings.Contains(err.Error(), "network.gate.resolvers has 9 entries") {
+		t.Fatalf("validateGate = %v", err)
+	}
+	c.Network.Gate.Resolvers = ups[:maxGateResolvers]
+	if err := c.validateGate(); err != nil {
+		t.Fatalf("validateGate = %v", err)
+	}
+}

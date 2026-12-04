@@ -81,12 +81,23 @@ var ErrClosed = errors.New("gate: closed")
 // shed is one entry of the applied state. It is never changed once built;
 // SetState replaces it.
 type shed struct {
-	ident  ShedIdentity
-	key    string
-	pol    *policy.Policy // nil: refused (closed)
+	ident ShedIdentity
+	key   string
+	// pol is a gated shed's policy, iso an isolated shed's (SetShedStates);
+	// both nil: refused (closed). The listeners and the gated handlers
+	// serve pol alone: to them an isolated shed is closed.
+	pol    *policy.Policy
+	iso    *IsolatedPolicy
 	reason string
 	bucket *bucket
 }
+
+// loaded reports whether s has a policy of either mode.
+func (s *shed) loaded() bool { return s.pol != nil || s.iso != nil }
+
+// quiet reports whether s's decisions go unrecorded: an isolated shed has
+// no audit lines (plan 044 P3).
+func (s *shed) quiet() bool { return s != nil && s.iso != nil }
 
 // tracked is one connection the gate holds: a guest connection (TLS, TCP,
 // an HTTP session or DNS over TCP), an HTTP upstream leg, or an A lookup in
@@ -105,6 +116,11 @@ type tracked struct {
 	kill     func()
 	revoked  bool // set under Gate.mu when SetState closed it
 	released bool
+	// isolated: it belongs to an isolated shed (an opaque connection, DNS
+	// over TCP or a lookup) and is judged by that shed's policy; dst is
+	// the destination an admitted opaque connection carries.
+	isolated bool
+	dst      netip.AddrPort
 }
 
 // verdictFor is what pol says of carrying host:port over proto. A TCP
@@ -193,7 +209,12 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 			res.Sheds[addr] = ShedResult{State: ShedRefused, Reason: s.reason}
 		}
 	}
+	return g.applyLocked(generation, next, res)
+}
 
+// applyLocked applies a built state (setMu held): SetState's and
+// SetShedStates's common part.
+func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res SetStateResult) (SetStateResult, error) {
 	g.mu.Lock()
 	if generation <= g.gen {
 		last := g.gen
@@ -265,6 +286,12 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 // admittedLocked reports whether the current state still admits t.
 func (g *Gate) admittedLocked(t *tracked) bool {
 	s := g.sheds[t.src]
+	if t.isolated {
+		if s == nil || s.key != t.key || s.iso == nil {
+			return false
+		}
+		return !t.admitted || g.guard.policyAllows(t.dst.Addr(), s.iso.AllowCIDRs)
+	}
 	if s == nil || s.key != t.key || s.pol == nil {
 		return false
 	}
@@ -302,17 +329,19 @@ func (g *Gate) Status() map[netip.Addr]ShedStatus {
 	out := make(map[netip.Addr]ShedStatus, len(g.sheds))
 	for addr, s := range g.sheds {
 		st := ShedStatus{Identity: s.ident, State: ShedLoaded, Connections: g.perSrc[addr]}
-		if s.pol == nil {
-			st.State, st.Reason = ShedRefused, s.reason
-		} else {
+		switch {
+		case s.pol != nil:
 			st.Audit = s.pol.Audit
+		case s.iso == nil:
+			st.State, st.Reason = ShedRefused, s.reason
 		}
 		out[addr] = st
 	}
 	return out
 }
 
-// lookup returns the shed at src now, or nil and why the gate refuses it.
+// lookup returns the gated shed at src now, or nil and why the gate
+// refuses it. An isolated shed is closed to the gated paths (no_policy).
 func (g *Gate) lookup(src netip.Addr) (*shed, string) {
 	g.mu.Lock()
 	s := g.sheds[src.Unmap()]
@@ -321,6 +350,21 @@ func (g *Gate) lookup(src netip.Addr) (*shed, string) {
 	case s == nil:
 		return nil, ReasonUnknownSource
 	case s.pol == nil:
+		return s, ReasonNoPolicy
+	}
+	return s, ""
+}
+
+// lookupAny is lookup for a front end that serves both modes (Admit,
+// AnswerDNS): a gated or an isolated shed.
+func (g *Gate) lookupAny(src netip.Addr) (*shed, string) {
+	g.mu.Lock()
+	s := g.sheds[src.Unmap()]
+	g.mu.Unlock()
+	switch {
+	case s == nil:
+		return nil, ReasonUnknownSource
+	case !s.loaded():
 		return s, ReasonNoPolicy
 	}
 	return s, ""
@@ -391,10 +435,48 @@ func (g *Gate) current(t *tracked) *shed {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur := g.sheds[t.src]
-	if t.released || cur == nil || cur.key != t.key || cur.pol == nil {
+	if t.released || cur == nil || cur.key != t.key || !sameMode(cur, t) {
 		return nil
 	}
 	return cur
+}
+
+// sameMode reports whether cur still has the mode t was opened under: a
+// gated policy for a gated connection, an isolated one for an isolated.
+func sameMode(cur *shed, t *tracked) bool {
+	if t.isolated {
+		return cur.iso != nil
+	}
+	return cur.pol != nil
+}
+
+// openIsolated registers a connection or lookup of the isolated shed s at
+// src (not counted toward any cap: plan 044 P3), admitted for dst when dst
+// is valid; nil and the reason when s is not the isolated shed there now.
+func (g *Gate) openIsolated(src netip.Addr, s *shed, dst netip.AddrPort, lookup bool, kill func()) (*tracked, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.sheds[src]
+	switch {
+	case g.closed.Load() || cur == nil || cur.key != s.key:
+		return nil, ReasonRevoked
+	case cur.iso == nil:
+		return nil, ReasonNoPolicy
+	}
+	t := &tracked{src: src, key: s.key, kill: kill, isolated: true, lookup: lookup, dst: dst, admitted: dst.IsValid()}
+	if !g.admittedLocked(t) {
+		return nil, ReasonBlockedAddress
+	}
+	g.conns[t] = struct{}{}
+	return t, ""
+}
+
+// stillAdmitted reports, under the lock SetState takes, whether the
+// current state still admits t (and t was not released).
+func (g *Gate) stillAdmitted(t *tracked) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !t.released && g.admittedLocked(t)
 }
 
 // admit marks t as carrying host:port over proto, after checking again,

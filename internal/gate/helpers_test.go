@@ -13,9 +13,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -629,4 +631,179 @@ func aAddrs(m *dns.Msg) []string {
 		}
 	}
 	return out
+}
+
+// gvConn is a guest connection as the VZ stack's front end gives it to the
+// gate (plan 044 V8): gVisor's gonet connection behind the front end's
+// adapter. It is not a *net.TCPConn and holds none the gate could find (the
+// loopback socket that carries its bytes is unexported), and its errors
+// have gVisor's semantics: a deadline is a net.Error whose Timeout is true
+// but which is not os.ErrDeadlineExceeded, the guest's reset is an error
+// that matches ErrGuestReset but not syscall.ECONNRESET, and any other
+// error keeps only its text (gonet's errors.New(err.String())).
+type gvConn struct {
+	sock *net.TCPConn
+	dst  netip.AddrPort
+	// halfClosed is set by CloseWrite; drained counts what was read after
+	// it (the refusal drain).
+	halfClosed atomic.Bool
+	drained    atomic.Int64
+}
+
+// gvTimeout is gonet's deadline error.
+type gvTimeout struct{}
+
+func (gvTimeout) Error() string   { return "i/o timeout" }
+func (gvTimeout) Timeout() bool   { return true }
+func (gvTimeout) Temporary() bool { return true }
+
+// gvReset is the guest's reset as the adapter reports it.
+type gvReset struct{}
+
+func (gvReset) Error() string        { return "connection reset by peer" }
+func (gvReset) Is(target error) bool { return target == ErrGuestReset }
+func (gvReset) Unwrap() error        { return nil }
+func gvError(op string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, io.EOF):
+		return io.EOF
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return &net.OpError{Op: op, Net: "tcp", Err: gvTimeout{}}
+	case errors.Is(err, syscall.ECONNRESET):
+		return &net.OpError{Op: op, Net: "tcp", Err: gvReset{}}
+	}
+	return &net.OpError{Op: op, Net: "tcp", Err: errors.New(err.Error())}
+}
+
+func (c *gvConn) Read(p []byte) (int, error) {
+	n, err := c.sock.Read(p)
+	if c.halfClosed.Load() {
+		c.drained.Add(int64(n))
+	}
+	return n, gvError("read", err)
+}
+
+func (c *gvConn) Write(p []byte) (int, error) {
+	n, err := c.sock.Write(p)
+	return n, gvError("write", err)
+}
+
+func (c *gvConn) Close() error                         { return gvError("close", c.sock.Close()) }
+func (c *gvConn) LocalAddr() net.Addr                  { return c.sock.LocalAddr() }
+func (c *gvConn) RemoteAddr() net.Addr                 { return c.sock.RemoteAddr() }
+func (c *gvConn) SetDeadline(t time.Time) error        { return c.sock.SetDeadline(t) }
+func (c *gvConn) SetReadDeadline(t time.Time) error    { return c.sock.SetReadDeadline(t) }
+func (c *gvConn) SetWriteDeadline(t time.Time) error   { return c.sock.SetWriteDeadline(t) }
+func (c *gvConn) OriginalDst() (netip.AddrPort, error) { return c.dst, nil }
+func (c *gvConn) CloseWrite() error {
+	c.halfClosed.Store(true)
+	return gvError("shutdown", c.sock.CloseWrite())
+}
+
+// Reset is gVisor's ep.Abort(): an RST.
+func (c *gvConn) Reset() {
+	_ = c.sock.SetLinger(0)
+	_ = c.sock.Close()
+}
+
+var _ GuestConn = (*gvConn)(nil)
+
+// stackGuest is a guest connection made through the stack front end:
+// client is the guest's side, served is closed when Serve returns.
+type stackGuest struct {
+	client *net.TCPConn
+	gv     *gvConn // the gate's side
+	r      *Reservation
+	served chan struct{}
+}
+
+// admitFrom admits a guest connection from src to dst (the stack front
+// end at the guest's SYN); connect calls Connect before the handshake.
+func (e *env) admitFrom(src netip.Addr, dst netip.AddrPort, connect bool) (*Reservation, error) {
+	e.t.Helper()
+	r, err := e.g.Admit(src, dst)
+	if err != nil {
+		return nil, err
+	}
+	if connect {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.Connect(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// handshake makes the guest's endpoint for r (a loopback socket pair) and
+// serves it: the stack front end once the guest's handshake completes.
+func (e *env) handshake(r *Reservation) *stackGuest {
+	e.t.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer l.Close()
+	client, err := net.DialTimeout("tcp4", l.Addr().String(), 2*time.Second)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = client.Close() })
+	srv, err := l.Accept()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	sg := &stackGuest{client: client.(*net.TCPConn), gv: &gvConn{sock: srv.(*net.TCPConn), dst: r.Destination()}, r: r, served: make(chan struct{})}
+	go func() {
+		defer close(sg.served)
+		r.Serve(sg.gv)
+	}()
+	return sg
+}
+
+// viaStack admits a guest connection from the shed at 127.0.0.1 to dst and
+// serves it; the admission's refusal fails the test.
+func (e *env) viaStack(dst netip.AddrPort, connect bool) *stackGuest {
+	e.t.Helper()
+	r, err := e.admitFrom(loopback, dst, connect)
+	if err != nil {
+		e.t.Fatalf("admit %s: %v", dst, err)
+	}
+	return e.handshake(r)
+}
+
+// waitServed waits for sg's Serve to return.
+func (sg *stackGuest) waitServed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-sg.served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+}
+
+// waitServing waits for the env's Serve to be running: a Close before
+// that makes Serve return an error, which the env reports.
+func (e *env) waitServing() {
+	e.t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+		e.g.lnMu.Lock()
+		serving := e.g.serving
+		e.g.lnMu.Unlock()
+		if serving {
+			return
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatal("the gate never served")
+		}
+	}
+}
+
+// closeGate closes the env's gate once its Serve is running.
+func (e *env) closeGate() {
+	e.t.Helper()
+	e.waitServing()
+	_ = e.g.Close()
 }

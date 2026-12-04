@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"os"
 	"time"
 
 	"github.com/charliek/shed/internal/gate/policy"
@@ -23,7 +22,7 @@ func admitReason(verdict string) string {
 // incarnation at its source then, registered (so SetState's revocation
 // reaches it) and counted toward the cap, before its handler runs.
 type accepted struct {
-	raw *net.TCPConn
+	raw GuestConn // nil until a reservation's Serve hands it over
 	src netip.Addr
 	s   *shed           // the incarnation at accept
 	t   *tracked        // its registration
@@ -38,7 +37,7 @@ type accepted struct {
 // runs: it is never served as the next incarnation at that address. On
 // refusal (no shed at the source, a refused policy, the cap) it audits,
 // resets the guest and returns nil.
-func (g *Gate) admitAccepted(raw *net.TCPConn, proto string) *accepted {
+func (g *Gate) admitAccepted(raw GuestConn, proto string) *accepted {
 	port := 0
 	if proto == ProtoTLS {
 		port = 443
@@ -98,7 +97,7 @@ func (g *Gate) handleTLS(a *accepted) {
 		switch {
 		case errors.Is(err, errNoServerName):
 			reason = ReasonNoServerName
-		case errors.Is(err, os.ErrDeadlineExceeded):
+		case deadlineError(err):
 			reason = ReasonTimeout
 		}
 		g.auditConn(s, src, ProtoTLS, VerdictDeny, reason, "", port, netip.AddrPort{})
@@ -172,25 +171,47 @@ func dedicatedPort(port int) bool { return port == 53 || port == 80 || port == 4
 // allowed names whose rule does not list the port, and not_resolved when it
 // was resolved for none.
 func (g *Gate) handleTCP(a *accepted) {
-	raw, src, s, t, p, ctx := a.raw, a.src, a.s, a.t, a.p, a.ctx
-	defer p.cancel()
-	defer g.release(t)
+	defer a.p.cancel()
+	defer g.release(a.t)
 
-	dst, err := g.cfg.OriginalDst(raw)
+	dst, err := a.raw.OriginalDst()
 	if err != nil || !dst.IsValid() {
-		g.auditConn(s, src, ProtoTCP, VerdictDeny, ReasonNoOriginalDestination, "", 0, netip.AddrPort{})
-		reset(raw)
+		g.auditConn(a.s, a.src, ProtoTCP, VerdictDeny, ReasonNoOriginalDestination, "", 0, netip.AddrPort{})
+		reset(a.raw)
 		return
 	}
 	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
-	port := int(dst.Port())
-	if dedicatedPort(port) && !g.cfg.NoDedicatedPortGuard {
-		g.auditConn(s, src, ProtoTCP, VerdictDeny, ReasonWrongListener, "", port, dst)
-		reset(raw)
+	if dedicatedPort(int(dst.Port())) && !g.cfg.NoDedicatedPortGuard {
+		g.auditConn(a.s, a.src, ProtoTCP, VerdictDeny, ReasonWrongListener, "", int(dst.Port()), dst)
+		reset(a.raw)
 		return
 	}
+	d, why := g.decideTCP(a, dst)
+	if why != "" || g.connectTCP(a, &d, a.ctx) != "" {
+		return
+	}
+	g.spliceTCP(a, &d)
+}
+
+// tcpDecision is what decideTCP admitted a connection on another port for,
+// and, once connectTCP has dialled, its upstream.
+type tcpDecision struct {
+	s       *shed
+	dst     netip.AddrPort
+	host    string
+	verdict string
+	up      net.Conn
+}
+
+// decideTCP decides a connection to dst against the shed's current state
+// (handleTCP's rule, R4), before anything is dialled. On a refusal it
+// audits, resets the guest (when the front end has handed it over) and
+// returns the reason.
+func (g *Gate) decideTCP(a *accepted, dst netip.AddrPort) (tcpDecision, string) {
+	s := a.s
+	port := int(dst.Port())
 	now := g.now()
-	cur, host, verdict, reason := g.claim(t, ProtoTCP, port, func(cur *shed) (string, string, string) {
+	cur, host, verdict, reason := g.claim(a.t, ProtoTCP, port, func(cur *shed) (string, string, string) {
 		names := g.mem.names(cur.key, dst.Addr(), now)
 		for _, n := range names {
 			if cur.pol.PortRule(n, port) {
@@ -212,39 +233,56 @@ func (g *Gate) handleTCP(a *accepted) {
 		s = cur
 	}
 	if verdict == VerdictDeny {
-		g.auditConn(s, src, ProtoTCP, VerdictDeny, reason, host, port, dst)
-		reset(raw)
-		return
+		g.auditConn(s, a.src, ProtoTCP, VerdictDeny, reason, host, port, dst)
+		reset(a.raw)
+		return tcpDecision{}, reason
 	}
-	up, err := g.dial(ctx, dst)
+	return tcpDecision{s: s, dst: dst, host: host, verdict: verdict}, ""
+}
+
+// connectTCP dials what decideTCP admitted (the dial bounded by dctx, which
+// is a.ctx or one it ends), checks the state still admits it, attaches the
+// upstream to the pair and audits the admission. On a failure it audits
+// (but not when the pair was killed meanwhile), resets the guest and
+// returns the reason.
+func (g *Gate) connectTCP(a *accepted, d *tcpDecision, dctx context.Context) string {
+	port := int(d.dst.Port())
+	up, err := g.dial(dctx, d.dst)
 	if err != nil {
 		reason := ReasonUpstreamUnreachable
 		var ge *guardError
 		switch {
 		case errors.As(err, &ge):
 			reason = ReasonBlockedAddress
-		case ctx.Err() != nil:
+		case a.ctx.Err() != nil:
 			reason = ReasonRevoked
 		}
-		g.auditConn(s, src, ProtoTCP, VerdictDeny, reason, host, port, dst)
-		reset(raw)
-		return
+		g.auditConn(d.s, a.src, ProtoTCP, VerdictDeny, reason, d.host, port, d.dst)
+		reset(a.raw)
+		return reason
 	}
-	if !g.admit(t, host, port, ProtoTCP) {
+	if !g.admit(a.t, d.host, port, ProtoTCP) {
 		_ = up.Close()
-		g.auditConn(s, src, ProtoTCP, VerdictDeny, ReasonRevoked, host, port, dst)
-		reset(raw)
-		return
+		g.auditConn(d.s, a.src, ProtoTCP, VerdictDeny, ReasonRevoked, d.host, port, d.dst)
+		reset(a.raw)
+		return ReasonRevoked
 	}
-	if !p.setUp(up) {
-		return
+	if !a.p.setUp(up) {
+		return ReasonRevoked
 	}
-	g.auditConn(s, src, ProtoTCP, verdict, admitReason(verdict), host, port, dst)
+	g.auditConn(d.s, a.src, ProtoTCP, d.verdict, admitReason(d.verdict), d.host, port, d.dst)
+	d.up = up
+	return ""
+}
+
+// spliceTCP carries a connection connectTCP connected until both sides end,
+// then writes its close line.
+func (g *Gate) spliceTCP(a *accepted, d *tcpDecision) {
 	start := g.now()
 	act := newActivity()
-	guest := newMetered(raw, g.lim.StreamIdleTimeout, act)
-	upM := newMetered(up, g.lim.StreamIdleTimeout, act)
+	guest := newMetered(a.raw, g.lim.StreamIdleTimeout, act)
+	upM := newMetered(d.up, g.lim.StreamIdleTimeout, act)
 	splice(guest, guest, upM, upM)
-	revoked := g.release(t)
-	g.auditClose(s, src, ProtoTCP, verdict, host, port, dst, upM.wr.Load(), upM.rd.Load(), start, revoked)
+	revoked := g.release(a.t)
+	g.auditClose(d.s, a.src, ProtoTCP, d.verdict, d.host, int(d.dst.Port()), d.dst, upM.wr.Load(), upM.rd.Load(), start, revoked)
 }

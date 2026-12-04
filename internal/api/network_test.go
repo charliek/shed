@@ -63,7 +63,7 @@ func (b *gateFakeBackend) GateShedState(sh *config.Shed) (string, string, bool) 
 	return st.State, st.Reason, true
 }
 
-func (b *gateFakeBackend) GateAuditPath() string { return b.auditPath }
+func (b *gateFakeBackend) GateAuditPath(*config.Shed) string { return b.auditPath }
 
 func (b *gateFakeBackend) FenceShedState(sh *config.Shed) (string, string, bool) {
 	if sh.Status != config.StatusRunning || config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileOpen {

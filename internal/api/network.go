@@ -309,7 +309,7 @@ func (s *Server) networkLogPath(sh *config.Shed) string {
 	if !ok {
 		return ""
 	}
-	return gr.GateAuditPath()
+	return gr.GateAuditPath(sh)
 }
 
 // networkBudget is what one read of the gate's log looks at.

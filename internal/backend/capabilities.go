@@ -81,8 +81,10 @@ type GateReporter interface {
 	// reason for the last two). ok is false for a shed the gate does not
 	// carry: one that is not gated, or not running.
 	GateShedState(sh *config.Shed) (state, reason string, ok bool)
-	// GateAuditPath is the gate's audit log ("" when it has none).
-	GateAuditPath() string
+	// GateAuditPath is the audit log that holds the gated shed sh's lines
+	// ("" when there is none): one gate's log for every shed
+	// (Firecracker), or the shed's own (VZ, plan 044 V17).
+	GateAuditPath(sh *config.Shed) string
 }
 
 // FenceReporter is implemented by a backend that fences guarded sheds on

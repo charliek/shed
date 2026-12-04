@@ -160,6 +160,9 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 		return packDNS(req, resp, udp)
 	}
 	q := req.Question[0]
+	if s.iso != nil {
+		return g.answerIsolated(ctx, s, src, req, resp, udp)
+	}
 	qtype := dns.TypeToString[q.Qtype]
 	name, err := policy.CanonicalName(strings.TrimSuffix(q.Name, "."))
 	if err != nil {
@@ -183,7 +186,7 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 
 	// Decide against the current state; an A lookup is registered first so
 	// that a SetState that takes the name away cancels it.
-	lctx, cancel := context.WithTimeout(ctx, 2*g.lim.UpstreamDNSTimeout)
+	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget())
 	defer cancel()
 	cur, verdict, t := g.claimQuery(s, src, name, q.Qtype == dns.TypeA, cancel)
 	if cur == nil {
@@ -250,7 +253,7 @@ func (g *Gate) ownName(s *shed, src netip.Addr, name string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur := g.sheds[src]
-	if g.closed.Load() || cur == nil || cur.key != s.key || cur.pol == nil {
+	if g.closed.Load() || cur == nil || cur.key != s.key || !sameShedMode(cur, s) {
 		return false
 	}
 	return cur.ident.Name != "" && strings.EqualFold(cur.ident.Name, name)
@@ -331,6 +334,9 @@ func packDNS(req, resp *dns.Msg, udp bool) []byte {
 }
 
 func (g *Gate) auditDNS(s *shed, src netip.Addr, host, qtype, verdict, reason, rcode, addrs string) {
+	if s.quiet() {
+		return
+	}
 	r := Record{
 		Event: EventDecision, Source: src.String(), Protocol: ProtoDNS,
 		Verdict: verdict, Reason: reason, Host: host, QType: qtype, RCode: rcode, Address: addrs,
