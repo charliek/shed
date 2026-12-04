@@ -563,6 +563,12 @@ def test_refusal_rows_wrap_at_the_minimum_window_width(r: Rig):
         r.mock.push_network_line("gated-box", CREATED, _line(long_host, f"2026-12-03T10:00:0{i}Z",
                                                              verdict="would_deny", port=8443))
     d = r.open("gated-box")
+    # The resize is asynchronous on GTK (a loaded host can apply it after the
+    # section has drawn), so wait for the webview to report the new width and
+    # read the section again at that width.
+    r.c.wait_until(lambda: (r.detail() or {}).get("viewport", 10_000) <= 870,
+                   timeout=10, what="the window at its minimum width")
+    d = r.detail()
     assert d["viewport"] <= 870, d["viewport"]
     row = _rows(d)[0]
     assert (row["target"], row["port"], row["count"], row["label"]) == \
