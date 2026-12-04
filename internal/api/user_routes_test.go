@@ -411,6 +411,9 @@ var userRouteClasses = map[string]string{
 	"GET /api/sheds/{name}/sessions":                  "shed:enter",
 	"DELETE /api/sheds/{name}/sessions/{session}":     "shed:enter",
 	"GET /api/sheds/{name}/connect/{port}":            "shed:enter",
+	"GET /api/network/rules":                          "any",
+	"GET /api/sheds/{name}/network":                   "shed:view",
+	"GET /api/sheds/{name}/network/log":               "shed:view",
 }
 
 // routeRequest is the request that exercises a route against alice's things.
@@ -502,6 +505,9 @@ var userRouteAllowed = map[string]int{
 	"GET /api/sheds/{name}/sessions":              http.StatusOK,
 	"DELETE /api/sheds/{name}/sessions/{session}": http.StatusNoContent,
 	"GET /api/sheds/{name}/connect/{port}":        http.StatusServiceUnavailable,
+	"GET /api/network/rules":                      http.StatusOK,
+	"GET /api/sheds/{name}/network":               http.StatusOK,
+	"GET /api/sheds/{name}/network/log":           http.StatusOK,
 }
 
 // TestUserRouteWalk walks every registered route and proves each is guarded

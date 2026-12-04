@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -54,6 +55,21 @@ type Client struct {
 	// Value type so the zero-value Client{} works in tests.
 	shedLocks lockmap.NamedMutexMap
 
+	// tapCreate and tapDelete replace the TAP device calls in tests.
+	tapCreate func(name string, up bool) error
+	tapDelete func(name string) error
+	// tapIndexOf replaces the TAP index lookup, and writeReservationHook
+	// runs before each reservation write (an error fails it), in tests.
+	tapIndexOf func(name string) (int, error)
+	// resolvConf is the file the gate's resolvers follow (the watch reads
+	// it again on every check); "" (tests) never reads one.
+	resolvConf           string
+	writeReservationHook func(r addrReservation) error
+
+	// netpolLockDir is where the claim on the network policy's table name
+	// is taken ("": netpolicy.DefaultLockDir); tests set their own.
+	netpolLockDir string
+
 	// snapshotLocks serializes CreateSnapshot/DeleteSnapshot/CreateShed-
 	// from-snapshot calls by snapshot name. Distinct keyspace from
 	// shedLocks (snapshot names vs shed names).
@@ -81,6 +97,9 @@ type Client struct {
 	// turns every network-policy hook into a no-op.
 	netpol   *netpolicy.Manager
 	netpolSt netpolState
+	// gate runs this server's gate for its gated sheds (nil: none can run;
+	// a zero-value Client in tests).
+	gate gateRunner
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
 	// procRoot is where the network policy reads this server's VM processes
@@ -122,12 +141,21 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 
 		procCmdline: readProcCmdline,
 	}
-	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway())
+	egress := resolveGateEgress(serverCfg)
+	client.resolvConf = gateEgressResolvConf
+	if client.resolvConf == "" {
+		client.resolvConf = "/etc/resolv.conf"
+	}
+	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway(), egress)
+	client.gate = newGate(client, netMgr.Gateway(), egress)
 
 	// Load existing instances to populate CID and IP maps
 	if err := client.loadExistingInstances(); err != nil {
 		return nil, fmt.Errorf("failed to load existing instances: %w", err)
 	}
+	// And the addresses still reserved for the gate (a failed create's
+	// whose removal was not acknowledged).
+	client.loadReservations()
 
 	return client, nil
 }
@@ -322,7 +350,17 @@ func readProcCmdline(ctx context.Context, pid int) (string, error) {
 // from-snapshot spawn), acquire snapshotLock BEFORE createLock to avoid
 // AB-BA deadlock with other code paths.
 func (c *Client) acquireCreateLock(name string) func() {
-	return c.shedLocks.Acquire(name)
+	// Every lifecycle change holds the recovery's lock for reading
+	// (lifecycleMu): a held rebuild's recovery, which takes it for
+	// writing (never waiting), cannot run while one is under way, and
+	// none starts from the recovery's apply until the gate has its push.
+	c.netpolSt.lifecycleMu.RLock()
+	unlock := c.shedLocks.Acquire(name)
+	return func() {
+		c.netpolSt.lifecycleGen.Add(1)
+		unlock()
+		c.netpolSt.lifecycleMu.RUnlock()
+	}
 }
 
 // Close closes the client and releases resources. It runs only at daemon exit.
@@ -349,6 +387,10 @@ func (c *Client) Close() error {
 	closeP9ServerSet(servers)
 
 	c.credMgr.Close()
+	// The gate keeps running (plan 043 Q2); the next server adopts it.
+	if c.gate != nil {
+		c.gate.Close()
+	}
 	return nil
 }
 
@@ -707,28 +749,30 @@ func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 func metadataToShed(meta *Metadata) *config.Shed {
 	owner, user := config.ShedOwnership(meta.Owner, meta.User)
 	return &config.Shed{
-		Name:           meta.Name,
-		ID:             meta.ID,
-		Status:         meta.Status,
-		CreatedAt:      meta.CreatedAt,
-		Repo:           meta.Repo,
-		ContainerID:    fmt.Sprintf("fc-%s", meta.Name),
-		Backend:        meta.Backend,
-		IPAddress:      meta.IPAddress,
-		CPUs:           meta.CPUs,
-		MemoryMB:       meta.MemoryMB,
-		PID:            meta.PID,
-		RootfsPath:     meta.RootfsPath,
-		ProjectMounts:  meta.ProjectMounts,
-		LandingDir:     meta.LandingDir,
-		Image:          meta.Image,
-		ImageDigest:    meta.LowerDigest,
-		FromSnapshot:   meta.FromSnapshot,
-		Owner:          owner,
-		User:           user,
-		Mounts:         config.EffectiveMountSelection(meta.MountSelection),
-		NetworkProfile: config.EffectiveNetworkProfile(meta.NetworkProfile),
-		Delivery:       config.NewShedDelivery(meta.Delivery, time.Now()),
+		Name:               meta.Name,
+		ID:                 meta.ID,
+		Status:             meta.Status,
+		CreatedAt:          meta.CreatedAt,
+		Repo:               meta.Repo,
+		ContainerID:        fmt.Sprintf("fc-%s", meta.Name),
+		Backend:            meta.Backend,
+		IPAddress:          meta.IPAddress,
+		CPUs:               meta.CPUs,
+		MemoryMB:           meta.MemoryMB,
+		PID:                meta.PID,
+		RootfsPath:         meta.RootfsPath,
+		ProjectMounts:      meta.ProjectMounts,
+		LandingDir:         meta.LandingDir,
+		Image:              meta.Image,
+		ImageDigest:        meta.LowerDigest,
+		FromSnapshot:       meta.FromSnapshot,
+		Owner:              owner,
+		User:               user,
+		Mounts:             config.EffectiveMountSelection(meta.MountSelection),
+		NetworkProfile:     config.EffectiveNetworkProfile(meta.NetworkProfile),
+		NetworkRules:       slices.Clone(meta.NetworkRules),
+		NetworkRulesServer: slices.Clone(meta.NetworkRulesServer),
+		Delivery:           config.NewShedDelivery(meta.Delivery, time.Now()),
 	}
 }
 
@@ -912,9 +956,20 @@ func (c *Client) recordStaleStopped(name string, seen *Metadata, held bool) {
 	if err := cur.Save(c.cfg.InstanceDir); err != nil {
 		log.Printf("Warning: failed to save updated metadata for %q: %v", name, err)
 	}
+	// A lifecycle change like a stop: a held scan that read the shed as
+	// running before this is stale, so a recovery discards it rather than
+	// push the shed back to the gate after its removal was queued.
+	c.netpolSt.lifecycleGen.Add(1)
 	// Clean up stale health state for the stopped VM
 	if ht := c.credMgr.HealthTracker(); ht != nil {
 		ht.Remove(name)
+	}
+	// A gated shed's VMM is gone: the gate forgets it (retried until it
+	// acknowledges, or the gate is stopped), as a stop would. Not here:
+	// a read must not wait on the gate, and the lock is held.
+	if isGated(cur.NetworkProfile) && c.gate != nil {
+		c.queueGateStale(cur.Name, cur.CreatedAt)
+		go c.retryGateStale(context.Background())
 	}
 }
 
@@ -1047,13 +1102,20 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	c.credMgr.StopListener(name)
 
 	backend.Status(ctx, "Releasing network...")
-	// The VMM is gone: drop the shed's network-policy entry before its TAP
-	// (and so its IP) can be reused.
+	// The VMM is gone. The gate forgets a gated shed first (acknowledged, or
+	// the gate stopped), then the shed's network-policy entry goes, then its
+	// TAP and address (plan 043 R15): the address is reused by the next shed.
+	if err := c.gateRemove(ctx, meta); err != nil {
+		return fmt.Errorf("delete %s: its address is kept until the gate forgets it: %w", name, err)
+	}
 	c.removeNetworkPolicy(ctx, name)
-	if err := c.netMgr.DeleteTAPDevice(meta.TAPDevice); err != nil {
+	if err := c.deleteTAP(meta.TAPDevice); err != nil {
 		log.Printf("Warning: failed to delete TAP device %s: %v", meta.TAPDevice, err)
 	}
 
+	// The gate acknowledged forgetting a gated shed only after it dropped
+	// what the shed left queued in its sockets (its barrier): the address
+	// is free for the next shed now.
 	c.UnregisterInstance(name, meta.CID, meta.IPAddress)
 
 	backend.Status(ctx, "Removing volume...")
@@ -1210,6 +1272,13 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 	}
 	if verdict.alive {
 		return nil, fmt.Errorf("%w: %s (pid %d)", config.ErrStopIncompleteSentinel, meta.Name, pid)
+	}
+
+	// The VMM is gone: a gated shed's policy leaves the gate (the gate stops
+	// after the last one). The stopped shed keeps its TAP and address, so a
+	// failure here releases nothing; delete tries again before it does.
+	if err := c.gateRemove(ctx, meta); err != nil {
+		log.Printf("Warning: stop %s: %v", meta.Name, err)
 	}
 
 	meta.Status = config.StatusStopped

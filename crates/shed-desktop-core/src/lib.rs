@@ -21,6 +21,9 @@
 /// The app's control-certificate mint over `shed-source` (plan 039 PR B).
 pub mod control_mint;
 pub mod id;
+/// A shed's network as the read-only Network section shows it (plan 043 §3.9): the
+/// mode, rule sets, warnings and folded recent refusals.
+pub mod network;
 pub mod shed_craze;
 pub mod shed_hosts;
 pub mod shed_lanes;

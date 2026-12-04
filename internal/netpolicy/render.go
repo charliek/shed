@@ -3,15 +3,17 @@ package netpolicy
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/charliek/shed/internal/netpolicy/blocklist"
 )
 
 // Shed is one shed's entry in the rule set. Only guarded sheds (a non-open
-// Profile) are rendered; an open shed is in no set. A closed shed (none, and
-// gated until the gate is rendered) is a guarded shed whose address is also
-// in closed4.
+// Profile) are rendered; an open shed is in no set. A closed shed (none) is
+// a guarded shed whose address is also in closed4; a gated one, in gated4.
 type Shed struct {
 	// Name is the shed name (bookkeeping only; never rendered).
 	Name string
@@ -50,6 +52,11 @@ func (s Shed) HostPorts() []uint16 {
 type Config struct {
 	// ServerName is the server's `name:`; it names the tables.
 	ServerName string
+	// Owner is the server's identity on this host (OwnerIdentity of its
+	// state directory), written beside the tables' claim: a server that
+	// finds another's there while the tables exist touches no table. ""
+	// checks nothing (tests).
+	Owner string
 	// Bridge is the Linux bridge the TAPs are attached to.
 	Bridge string
 	// Gateway is the bridge's own IPv4 address (the guests' gateway).
@@ -57,24 +64,94 @@ type Config struct {
 	// AllowCIDRs are IPv4 ranges a guarded shed may reach although they are
 	// in the blocked ranges (network.allow_cidrs). Forwarded traffic only.
 	AllowCIDRs []string
+	// Gate are the gate's ports on the gateway (network.gate.ports), where a
+	// gated shed's traffic is redirected. Needed only when a gated shed is
+	// rendered.
+	Gate GatePorts
+	// GateUID is the gate's user (network.gate.user), whose own traffic
+	// is held to the blocked ranges after the host's NAT (gate_egress).
+	// 0 when that user does not exist: then no gate can run (the server
+	// refuses to start one), and the chain is not rendered. Never root's.
+	GateUID uint32
+	// GateUpstreams are the resolvers the gate asks: its only exceptions
+	// to gate_egress (their address and port, TCP and UDP).
+	GateUpstreams []netip.AddrPort
+}
+
+// GatePorts are the gate's listening ports on the bridge's gateway address
+// (plan 043 R5): TCP to port 80 goes to HTTP, to 443 to TLS, to any other
+// port to TCP, and every port-53 packet (UDP and TCP) to DNS.
+type GatePorts struct {
+	HTTP, TLS, TCP, DNS uint16
+}
+
+// valid checks that every port is set and no two are the same.
+func (p GatePorts) valid() error {
+	ports := []uint16{p.HTTP, p.TLS, p.TCP, p.DNS}
+	for i, a := range ports {
+		if a == 0 {
+			return fmt.Errorf("netpolicy: a gated shed needs the gate's ports (http %d, tls %d, tcp %d, dns %d)", p.HTTP, p.TLS, p.TCP, p.DNS)
+		}
+		for _, b := range ports[i+1:] {
+			if a == b {
+				return fmt.Errorf("netpolicy: the gate's ports must differ (http %d, tls %d, tcp %d, dns %d)", p.HTTP, p.TLS, p.TCP, p.DNS)
+			}
+		}
+	}
+	return nil
+}
+
+// The fence's own redirects carry a connection mark naming the gate's
+// listener they chose, in a bit range of their own (gateMarkMask): set in
+// to_gate with every other bit of the mark kept (other tools use the
+// connection mark too), and required, for that listener's port alone, by
+// gated_in and gated_out. A connection another table redirected to one of
+// the gate's ports (no mark, or another listener's) is refused, also once
+// this server's tables come back after it was made without them: its
+// original port may not be the one that listener is for (a TLS connection
+// put on the generic TCP listener carries any server name).
+//
+// The bits of gateMarkMask are reserved for shed's fence on a Firecracker
+// host (docs/reference/network.md). A host tool that writes, clears or
+// restores them (a save and restore of the whole mark, an unmasked `ct mark
+// set`) makes gated sheds' connections to the gate fail: they are closed,
+// never let through. A guest cannot set a connection mark; only another
+// table on the host (root) can.
+const (
+	gateMarkMask uint32 = 0x0f000000
+	gateMarkDNS  uint32 = 0x01000000
+	gateMarkHTTP uint32 = 0x02000000
+	gateMarkTLS  uint32 = 0x03000000
+	gateMarkTCP  uint32 = 0x04000000
+)
+
+// markSet sets the listener's value in the gate's bits of the connection
+// mark and keeps the others, as nft lists it (it folds the value's bits
+// into the and-mask).
+func markSet(v uint32) string {
+	return fmt.Sprintf("ct mark set ct mark & 0x%08x | 0x%08x", ^gateMarkMask|v, v)
+}
+
+// markIs matches a connection whose gate bits name the listener.
+func markIs(v uint32) string {
+	return fmt.Sprintf("ct mark & 0x%08x == 0x%08x", gateMarkMask, v)
+}
+
+// gateListener is one of the gate's TCP stream listeners: its port and its
+// mark.
+type gateListener struct {
+	port uint16
+	mark uint32
+}
+
+// streamListeners are the gate's HTTP, TLS and generic TCP listeners.
+func (p GatePorts) streamListeners() []gateListener {
+	return []gateListener{{p.HTTP, gateMarkHTTP}, {p.TLS, gateMarkTLS}, {p.TCP, gateMarkTCP}}
 }
 
 // BlockedCIDRs are the IPv4 ranges a guarded shed may not reach through the
-// host: "this network", RFC 1918, CGNAT (and so the tailnet), loopback,
-// link-local (cloud metadata included), IETF protocol assignments,
-// benchmarking, and multicast plus the reserved 240/4 (with broadcast).
-var BlockedCIDRs = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.0.0.0/24",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"224.0.0.0/3",
-}
+// host (blocklist.CIDRs, which the gate's dial guard refuses too).
+var BlockedCIDRs = blocklist.CIDRs
 
 var nonTableByte = regexp.MustCompile(`[^A-Za-z0-9_]`)
 
@@ -165,13 +242,21 @@ func elements(b *strings.Builder, indent string, elems []string) {
 // deleted, then defined: the add makes the delete safe when the table is
 // absent, and the whole script is one transaction). Open sheds are ignored.
 func Render(cfg Config, sheds []Shed) (string, error) {
-	return render(cfg, sheds, false)
+	return render(cfg, sheds, ruleKinds{})
 }
 
-// render is Render; closedRules renders the closed sheds' sets and rules
-// even when sheds has no closed shed (a held Manager compares a kept table's
-// chains with them, see Manager.Hold).
-func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
+// ruleKinds are the optional parts of a rule set that render emits even
+// when sheds has no shed that needs them (a held Manager compares a kept
+// table's chains with them, see Manager.Hold).
+type ruleKinds struct {
+	// closed: closed4 and the closed sheds' rules.
+	closed bool
+	// gated: gated4, the redirect to the gate and the gated sheds' rules.
+	gated bool
+}
+
+// render is Render, with the parts in force rendered whatever sheds holds.
+func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	if !ifnamePattern.MatchString(cfg.Bridge) {
 		return "", fmt.Errorf("netpolicy: invalid bridge name %q", cfg.Bridge)
 	}
@@ -196,7 +281,7 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 		return "", err
 	}
 
-	var ports, ips, macs, addr4, hostAllow, closed, closedPorts, closedHostAllow []string
+	var ports, ips, macs, addr4, hostAllow, closed, closedPorts, closedHostAllow, gated, gatedPorts []string
 	for _, s := range guarded {
 		ports = append(ports, fmt.Sprintf("%q", s.TAP))
 		ips = append(ips, s.IP)
@@ -212,8 +297,18 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 			closedPorts = append(closedPorts, fmt.Sprintf("%q", s.TAP))
 			closedHostAllow = append(closedHostAllow, allowed...)
 		}
+		if s.Profile == Gated {
+			gated = append(gated, s.IP)
+			gatedPorts = append(gatedPorts, fmt.Sprintf("%q", s.TAP))
+		}
 	}
-	anyClosed := closedRules || len(closed) > 0
+	anyClosed := force.closed || len(closed) > 0
+	anyGated := force.gated || len(gated) > 0
+	if anyGated {
+		if err := cfg.Gate.valid(); err != nil {
+			return "", err
+		}
+	}
 
 	table := TableName(cfg.ServerName)
 	br := fmt.Sprintf("%q", cfg.Bridge)
@@ -247,6 +342,11 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 		elements(&b, "\t\t", closedHostAllow)
 		b.WriteString("\t}\n")
 	}
+	if anyGated {
+		b.WriteString("\tset gated_ports {\n\t\ttype ifname\n")
+		elements(&b, "\t\t", gatedPorts)
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("\tchain pre {\n\t\ttype filter hook prerouting priority filter; policy accept;\n")
 	fmt.Fprintf(&b, "\t\tmeta ibrname != %s accept\n", br)
 	b.WriteString("\t\tiifname @guarded_ports jump from_guarded\n")
@@ -275,6 +375,16 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 	b.WriteString("\t\tiifname @guarded_ports drop\n")
 	b.WriteString("\t\toifname @guarded_ports drop\n")
 	b.WriteString("\t}\n")
+	if anyClosed || anyGated {
+		b.WriteString("\tchain post {\n\t\ttype filter hook postrouting priority filter; policy accept;\n")
+		if anyClosed {
+			b.WriteString("\t\toifname @closed_ports jump to_closed\n")
+		}
+		if anyGated {
+			b.WriteString("\t\toifname @gated_ports jump to_gated\n")
+		}
+		b.WriteString("\t}\n")
+	}
 	if anyClosed {
 		// What the bridge sends out of a closed shed's TAP. Postrouting sees
 		// every frame the bridge transmits on a port, the host's own and
@@ -300,15 +410,29 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 		// Everything else is dropped: the host's replies (so a reply to a
 		// request sent while the inet table was missing does not arrive
 		// after the repair), IPv4 broadcast and multicast, and all of IPv6.
-		b.WriteString("\tchain post {\n\t\ttype filter hook postrouting priority filter; policy accept;\n")
-		b.WriteString("\t\toifname @closed_ports jump to_closed\n")
-		b.WriteString("\t}\n")
 		b.WriteString("\tchain to_closed {\n")
 		b.WriteString("\t\tether type arp accept\n")
 		b.WriteString("\t\tether type != ip drop\n")
 		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr . tcp sport @closed_host_allow accept\n", gw)
 		b.WriteString("\t\t" + closedAllowReset + "\n")
 		b.WriteString("\t\t" + closedAllowUnreach + "\n")
+		b.WriteString("\t\tdrop\n")
+		b.WriteString("\t}\n")
+	}
+	if anyGated {
+		// What the bridge sends out of a gated shed's TAP: ARP, and IPv4
+		// unicast to the shed's own MAC and address on its own port (what
+		// the host sends it, which the inet table's gated_out has already
+		// filtered: the gate's replies, its 9P replies and the fence's
+		// refusals). The gate's replies cannot be told apart here: the IP
+		// layer has already rewritten their source to the address the
+		// guest asked for (the reverse of the redirect), so the inet output
+		// chain, which sees them before that, is where they are matched.
+		// Everything else is dropped: IPv4 broadcast and multicast, all of
+		// IPv6, and anything addressed to another MAC or address.
+		b.WriteString("\tchain to_gated {\n")
+		b.WriteString("\t\tether type arp accept\n")
+		b.WriteString("\t\t" + gatedDeliverUnicast + "\n")
 		b.WriteString("\t\tdrop\n")
 		b.WriteString("\t}\n")
 	}
@@ -368,6 +492,35 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 	// rules here are the backstop: the TCP reset, and the refusal of
 	// anything else. The refusal goes to the shed only; nothing more leaves
 	// it. Traffic to a closed shed is otherwise dropped.
+	//
+	// A gated shed (gated4) reaches nothing but the gate. A NAT chain at
+	// dstnat - 10 (before Docker's own rules, so a published container port
+	// is never reached; the first NAT binding sticks) redirects its TCP to
+	// the gate on the gateway (port 80 to the HTTP port, 443 to the TLS
+	// port, any other to the TCP port) and every port-53 packet, UDP or TCP,
+	// whatever address it was sent to (the image's resolver is a public
+	// address), to the DNS port; only its own 9P ports on the gateway are
+	// left alone. Each redirect marks its connection with the listener it
+	// chose (gateMarkMask). The host input chain then accepts from it only
+	// what this fence redirected (ct status dnat, and the mark of the
+	// listener whose port it reaches) and its own 9P ports (gated_in,
+	// before guarded_in's established accept); the rest to the host is
+	// refused, a connection another table redirected to the gate included. Nothing is forwarded from or to it: what it
+	// sends that reaches forward (UDP other than DNS, ICMP, anything sent
+	// while the redirect was missing) is refused there, TCP with a reset and
+	// the rest with an ICMP "administratively prohibited" (so a client that
+	// tries QUIC first, say, falls back at once), and what would be
+	// forwarded to it is dropped, both before the established accept. So,
+	// as for a closed shed, no rule accepts a gated shed's packet because
+	// its connection is established: a connection opened while a table was
+	// missing carries no redirect and is dead once the table is back.
+	// What the host sends a gated shed is filtered in output (gated_out),
+	// where the gate's replies still come from the gate's own ports (the
+	// redirect is reversed after output): those replies (ct status dnat, in
+	// the reply direction, with the mark of the listener whose port they
+	// come from), its own 9P replies and the fence's refusals,
+	// nothing else. gated4 and these chains are rendered only when a gated
+	// shed exists.
 	fmt.Fprintf(&b, "table inet %s {\n", table)
 	b.WriteString("\tset guarded4 {\n\t\ttype ipv4_addr\n")
 	elements(&b, "\t\t", ips)
@@ -385,16 +538,36 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 		elements(&b, "\t\t", closed)
 		b.WriteString("\t}\n")
 	}
+	if anyGated {
+		b.WriteString("\tset gated4 {\n\t\ttype ipv4_addr\n")
+		elements(&b, "\t\t", gated)
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n")
 	b.WriteString("\t\t" + tapIngressDrop + "\n")
 	if anyClosed {
 		fmt.Fprintf(&b, "\t\tiifname %s ip saddr @closed4 jump closed_in\n", br)
+	}
+	if anyGated {
+		fmt.Fprintf(&b, "\t\tiifname %s ip saddr @gated4 jump gated_in\n", br)
 	}
 	fmt.Fprintf(&b, "\t\tiifname %s ip saddr @guarded4 jump guarded_in\n", br)
 	b.WriteString("\t}\n")
 	if anyClosed {
 		b.WriteString("\tchain closed_in {\n")
 		fmt.Fprintf(&b, "\t\tip daddr %s ip saddr . tcp dport @host_allow accept\n", gw)
+		b.WriteString("\t\t" + closedRefuseTCP + "\n")
+		b.WriteString("\t\t" + closedRefuse + "\n")
+		b.WriteString("\t}\n")
+	}
+	if anyGated {
+		g := cfg.Gate
+		b.WriteString("\tchain gated_in {\n")
+		fmt.Fprintf(&b, "\t\tip daddr %s ip saddr . tcp dport @host_allow accept\n", gw)
+		for _, l := range g.streamListeners() {
+			fmt.Fprintf(&b, "\t\tip daddr %s ct status dnat %s tcp dport %d accept\n", gw, markIs(l.mark), l.port)
+		}
+		fmt.Fprintf(&b, "\t\tip daddr %s ct status dnat %s meta l4proto { tcp, udp } th dport %d accept\n", gw, markIs(gateMarkDNS), g.DNS)
 		b.WriteString("\t\t" + closedRefuseTCP + "\n")
 		b.WriteString("\t\t" + closedRefuse + "\n")
 		b.WriteString("\t}\n")
@@ -411,12 +584,82 @@ func render(cfg Config, sheds []Shed, closedRules bool) (string, error) {
 		b.WriteString("\t\tip saddr @closed4 " + closedRefuse + "\n")
 		b.WriteString("\t\tip daddr @closed4 drop\n")
 	}
+	if anyGated {
+		b.WriteString("\t\tip saddr @gated4 " + closedRefuseTCP + "\n")
+		b.WriteString("\t\tip saddr @gated4 " + closedRefuse + "\n")
+		b.WriteString("\t\tip daddr @gated4 drop\n")
+	}
 	b.WriteString("\t\tip daddr @guarded4 ct state established,related accept\n")
 	b.WriteString("\t\tip daddr @guarded4 drop\n")
 	fmt.Fprintf(&b, "\t\tip saddr @guarded4 oifname %s drop\n", br)
 	b.WriteString("\t\tip saddr @guarded4 ip daddr @allow4 accept\n")
 	b.WriteString("\t\tip saddr @guarded4 ip daddr @blocked4 drop\n")
 	b.WriteString("\t}\n")
+	if anyGated {
+		g := cfg.Gate
+		b.WriteString("\tchain gated_pre {\n\t\ttype nat hook prerouting priority dstnat - 10; policy accept;\n")
+		fmt.Fprintf(&b, "\t\tiifname %s ip saddr @gated4 jump to_gate\n", br)
+		b.WriteString("\t}\n")
+		b.WriteString("\tchain to_gate {\n")
+		fmt.Fprintf(&b, "\t\tip daddr %s ip saddr . tcp dport @host_allow return\n", gw)
+		fmt.Fprintf(&b, "\t\tudp dport 53 %s dnat ip to %s:%d\n", markSet(gateMarkDNS), gw, g.DNS)
+		fmt.Fprintf(&b, "\t\ttcp dport 53 %s dnat ip to %s:%d\n", markSet(gateMarkDNS), gw, g.DNS)
+		fmt.Fprintf(&b, "\t\ttcp dport 80 %s dnat ip to %s:%d\n", markSet(gateMarkHTTP), gw, g.HTTP)
+		fmt.Fprintf(&b, "\t\ttcp dport 443 %s dnat ip to %s:%d\n", markSet(gateMarkTLS), gw, g.TLS)
+		fmt.Fprintf(&b, "\t\tmeta l4proto tcp %s dnat ip to %s:%d\n", markSet(gateMarkTCP), gw, g.TCP)
+		b.WriteString("\t}\n")
+		b.WriteString("\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n")
+		fmt.Fprintf(&b, "\t\toifname %s ip daddr @gated4 jump gated_out\n", br)
+		if cfg.GateUID != 0 {
+			fmt.Fprintf(&b, "\t\tmeta skuid %d jump gate_egress\n", cfg.GateUID)
+		}
+		b.WriteString("\t}\n")
+		if cfg.GateUID != 0 {
+			// What the gate itself sends, after the host's NAT (output at
+			// priority filter runs after nat output at dstnat): its
+			// resolvers, and nothing in the blocked ranges, the host's own
+			// addresses or IPv6, whatever address it dialled (an OUTPUT DNAT
+			// on the host can rewrite a public one).
+			//
+			// Only connections the gate opens are judged: a packet in the
+			// reply direction answers a connection a guest opened to the
+			// gate (redirected here by a fence). Its own server's gated
+			// sheds' were decided in gated_out, ahead of this; another
+			// server's gate on this host runs as the same user (the default
+			// gate user is shared), and its replies to its own sheds (in
+			// private addresses this table does not know) pass here.
+			//
+			// A resolver is an exception only as the destination the gate
+			// dialled (the connection's original destination), never as one
+			// a host NAT rewrote a dial to.
+			b.WriteString("\tchain gate_egress {\n")
+			b.WriteString("\t\tct direction reply accept\n")
+			for _, u := range cfg.GateUpstreams {
+				fam := "ip"
+				if !u.Addr().Unmap().Is4() {
+					fam = "ip6"
+				}
+				a := u.Addr().Unmap()
+				fmt.Fprintf(&b, "\t\tct original %s daddr %s %s daddr %s meta l4proto { tcp, udp } th dport %d accept\n", fam, a, fam, a, u.Port())
+			}
+			b.WriteString("\t\tfib daddr type local " + closedRefuseTCP + "\n")
+			b.WriteString("\t\tfib daddr type local " + closedRefuse + "\n")
+			b.WriteString("\t\tip daddr @blocked4 " + closedRefuseTCP + "\n")
+			b.WriteString("\t\tip daddr @blocked4 " + closedRefuse + "\n")
+			b.WriteString("\t\tmeta nfproto ipv6 drop\n")
+			b.WriteString("\t}\n")
+		}
+		b.WriteString("\tchain gated_out {\n")
+		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr . tcp sport @host_allow accept\n", gw)
+		for _, l := range g.streamListeners() {
+			fmt.Fprintf(&b, "\t\tip saddr %s ct status dnat ct direction reply %s tcp sport %d accept\n", gw, markIs(l.mark), l.port)
+		}
+		fmt.Fprintf(&b, "\t\tip saddr %s ct status dnat ct direction reply %s meta l4proto { tcp, udp } th sport %d accept\n", gw, markIs(gateMarkDNS), g.DNS)
+		b.WriteString("\t\t" + closedAllowReset + "\n")
+		b.WriteString("\t\t" + closedAllowUnreach + "\n")
+		b.WriteString("\t\tdrop\n")
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("}\n")
 	return b.String(), nil
 }
@@ -443,6 +686,10 @@ const (
 	closedAllowReset      = "tcp flags & rst == rst accept"
 	closedAllowUnreach    = "icmp type destination-unreachable icmp code admin-prohibited accept"
 )
+
+// gatedDeliverUnicast is the bridge table's to_gated accept: IPv4 unicast
+// to the gated shed's own MAC and address, on its own port.
+const gatedDeliverUnicast = "oifname . ether daddr . ip daddr @addr4 accept"
 
 // RenderTeardown returns one `nft -f -` script that deletes both of the
 // server's tables, and succeeds whether or not they exist. It names no other

@@ -107,6 +107,7 @@ nav = [
     { "Agents pane" = "desktop/rc-sessions.md" },
     { "Agent lanes" = "desktop/agent-lanes.md" },
     { "Cloud sheds" = "desktop/cloud-sheds.md" },
+    { "Network section" = "desktop/network.md" },
     { "IPC" = "desktop/ipc.md" },
     { "shedctl CLI" = "desktop/cli.md" },
     { "Development setup" = "desktop/development-setup.md" },

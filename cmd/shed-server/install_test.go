@@ -196,3 +196,32 @@ func TestGeneratedUnitFillsItsPlaceholders(t *testing.T) {
 		t.Errorf("generated unit still holds a placeholder:\n%s", got)
 	}
 }
+
+// TestUnitsStopOnlyTheServer holds both shipped units to KillMode=process
+// in [Service]: a stop or restart signals shed-server alone, so the sheds'
+// VMMs and the gate (in the service's cgroup though detached from the
+// server's session) survive a restart, and the server adopts the gate.
+func TestUnitsStopOnlyTheServer(t *testing.T) {
+	packaged, err := os.ReadFile(filepath.Join("..", "..", "packaging", "shed-server.service"))
+	if err != nil {
+		t.Fatalf("read the packaged unit: %v", err)
+	}
+	generated := generateUnitFile(&user.User{Username: "pat", Uid: "1000", Gid: "1000", HomeDir: "/home/pat"})
+	for name, unit := range map[string]string{"packaged deb unit": string(packaged), "shed-server install's unit": generated} {
+		section := ""
+		var modes []string
+		for _, line := range unitLines(unit) {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				section = line
+				continue
+			}
+			if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "KillMode" {
+				modes = append(modes, section+" "+strings.TrimSpace(v))
+			}
+		}
+		if len(modes) != 1 || modes[0] != "[Service] process" {
+			t.Errorf("%s: KillMode = %v, want exactly one, process, under [Service]", name, modes)
+		}
+	}
+}

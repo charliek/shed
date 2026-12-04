@@ -353,6 +353,26 @@ fn test_mode_door(env: &Env, op: &str) -> Result<(), (String, String)> {
     Ok(())
 }
 
+/// Whether this is a release build: a compile-time constant, taken by
+/// [`debug_build_door`] as an argument so its test can hold both sides.
+const RELEASE_BUILD: bool = !cfg!(debug_assertions);
+
+/// [`test_mode_door`] AND a debug build: a harness read of what a section rendered
+/// that a SHIPPED app answers for no one, whatever `SHED_TAURI_TEST_MODE` says (the
+/// variable is a runtime switch a release process can be started with). `release` is
+/// [`RELEASE_BUILD`]; in a release build the branch that reads the snapshot is dead
+/// code. Plan 043 B6's `shed_network.dump` is the first (the rendered refusal
+/// destinations); the older dumps stay runtime-gated.
+fn debug_build_door(env: &Env, op: &str, release: bool) -> Result<(), (String, String)> {
+    if release {
+        return Err(err(
+            "not_enabled",
+            format!("{op} is not in a release build"),
+        ));
+    }
+    test_mode_door(env, op)
+}
+
 /// The Sheds pane's cloud doors (plan 041 B2): the event to emit and its payload, or
 /// the refusal. **TEST-MODE ONLY**, the `ui.press_source_use` rule: each is a press
 /// (or a typing) on a control the pane rendered, which it carries out on that control,
@@ -947,6 +967,36 @@ impl Handler {
                 Ok(json!({ "reports": reports, "dropped": dropped }))
             }
             "ui.set_appearance" => self.set_appearance(params),
+            // The main window as a person sizes or closes it (plan 043 B6's Network
+            // cells: its minimum width, and the dashboard closed to the tray, which
+            // pauses the section's reads). Debug build and test mode only.
+            "ui.window_size" => {
+                debug_build_door(&self.env, op, RELEASE_BUILD)?;
+                let dim = |k: &str| {
+                    params
+                        .get(k)
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 10_000.0)
+                        .ok_or_else(|| {
+                            err("bad_request", format!("'{k}' must be a positive number"))
+                        })
+                };
+                let (width, height) = (dim("width")?, dim("height")?);
+                let w = self
+                    .app
+                    .get_webview_window("main")
+                    .ok_or_else(|| err("no_window", "the main window is not open"))?;
+                w.set_size(tauri::LogicalSize::new(width, height))
+                    .map_err(|e| err("action_failed", e.to_string()))?;
+                Ok(json!({ "width": width, "height": height }))
+            }
+            "ui.hide_window" => {
+                debug_build_door(&self.env, op, RELEASE_BUILD)?;
+                if let Some(w) = self.app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+                Ok(json!({}))
+            }
             "ui.show_window" | "app.activate" => {
                 present_main_window(&self.app);
                 Ok(json!({}))
@@ -1314,6 +1364,31 @@ impl Handler {
             "shed.provision" => {
                 let (server, shed) = (req_str(params, "server")?, req_str(params, "shed")?);
                 crate::delivery::shed_provision(&self.backend, server, shed).await
+            }
+            // A shed's network (plan 043 §3.9): read-only, the bodies are
+            // `shed_desktop_core::network`'s, shared with the Tauri commands.
+            "network.show" => {
+                let (server, shed) = (req_str(params, "server")?, req_str(params, "shed")?);
+                let created_at = opt_str(params, "created_at")?;
+                shed_desktop_core::network::show(&self.backend, server, shed, created_at)
+                    .await
+                    .map_err(|e| err(e.code, e.message))
+            }
+            "network.refusals" => {
+                let (server, shed) = (req_str(params, "server")?, req_str(params, "shed")?);
+                let created_at = req_str(params, "created_at")?;
+                let audit = opt_bool(params, "audit")?;
+                shed_desktop_core::network::refusals(&self.backend, server, shed, created_at, audit)
+                    .await
+                    .map_err(|e| err(e.code, e.message))
+            }
+            // What the open shed detail's Network section rendered, read off its own
+            // nodes — TEST-MODE ONLY, the `activity.dump` rule; `null` when none is open.
+            "shed_network.dump" => {
+                debug_build_door(&self.env, op, RELEASE_BUILD)?;
+                Ok(json!({
+                    "detail": self.ui_get("shed_network").unwrap_or(Value::Null),
+                }))
             }
             "activity.server_list" => {
                 let limit = match params.get("limit") {
@@ -3597,6 +3672,36 @@ mod tests {
             assert!(message.contains(op), "{message}");
             assert!(test_mode_door(&test, op).is_ok(), "{op} in test mode");
         }
+    }
+
+    /// **`shed_network.dump` is not in a release build** (plan 043 B6): a release
+    /// build refuses it even with `SHED_TAURI_TEST_MODE=1` set, a debug build answers it
+    /// in test mode only, and the dispatch reads the build's own constant.
+    #[test]
+    fn the_network_dump_is_compiled_out_of_a_release_build() {
+        let src = include_str!("ipc.rs");
+        let mut test = env(None);
+        test.test_mode = true; // what SHED_TAURI_TEST_MODE=1 sets
+        let (code, message) = debug_build_door(&test, "shed_network.dump", true)
+            .expect_err("a release build must refuse the dump whatever the mode says");
+        assert_eq!(code, "not_enabled");
+        assert!(message.contains("release build"), "{message}");
+        assert!(debug_build_door(&test, "shed_network.dump", false).is_ok());
+        for op in ["ui.window_size", "ui.hide_window"] {
+            assert!(debug_build_door(&test, op, true).is_err(), "{op}");
+            assert!(
+                src.contains(&format!("\"{op}\" => {{\n                debug_build_door(&self.env, op, RELEASE_BUILD)?;")),
+                "{op} must be gated on the build"
+            );
+        }
+        let mut prod = env(None);
+        prod.test_mode = false;
+        assert!(debug_build_door(&prod, "shed_network.dump", false).is_err());
+        assert_eq!(RELEASE_BUILD, !cfg!(debug_assertions));
+        assert!(
+            src.contains("\"shed_network.dump\" => {\n                debug_build_door(&self.env, op, RELEASE_BUILD)?;"),
+            "the dispatch must gate the dump on the build"
+        );
     }
 
     /// **The view hold is test-mode only** (Amendment A13's harness door): in

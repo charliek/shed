@@ -1,0 +1,35 @@
+{
+  "created_at": "2026-11-14T09:00:00Z",
+  "lines": [
+    {
+      "address": "198.51.100.20",
+      "event": "decision",
+      "host": "cdn.other.example.test",
+      "port": 443,
+      "protocol": "tls",
+      "reason": "not_in_rules",
+      "ts": "2026-12-03T10:01:03Z",
+      "verdict": "would_deny"
+    },
+    {
+      "event": "decision",
+      "host": "evil.example.test",
+      "port": 443,
+      "protocol": "tls",
+      "reason": "not_in_rules",
+      "ts": "2026-12-03T10:00:56Z",
+      "verdict": "deny"
+    },
+    {
+      "event": "decision",
+      "host": "metadata.example.test",
+      "port": 443,
+      "protocol": "tls",
+      "reason": "blocked_address",
+      "ts": "2026-12-03T10:00:49Z",
+      "verdict": "deny"
+    }
+  ],
+  "name": "box",
+  "truncated": false
+}

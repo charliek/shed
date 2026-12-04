@@ -188,6 +188,24 @@ make -C desktop e2e-tauri       # the hermetic pytest harness (needs a display; 
 - **The server views** (`test_tauri_server_views.py`) run over private mocks with
   `hermetic.mock_url(base, per_server)` naming each server's URL, and cover the four sidebar
   entries, Activity merged across servers, and a shed's delivery detail.
+- **A shed's Network section** (`test_tauri_network.py`, plan 043 B6) runs the same way
+  over two private mocks: one with the `network_rules` feature (`set_network_feature`) and
+  one without (an older server: the mode from the record alone). The cell reads what the
+  section rendered with `shed_network.dump` (test mode only); refusals come from
+  `push_network_line(shed, created_at, line)` and the next five-second refresh picks a new
+  one up, so wait on `reads`, never sleep. `test_mockserver_network.py` holds the mock's
+  answers to `crates/fixtures/network/` byte for byte; like every module here it still
+  needs the session app (the session fixture is autouse), so it runs only under the
+  harness, not as a bare pytest. The mock's network knobs (`network_log_delay`,
+  `network_log_truncated`, `network_answer_as`, `network_gate`, `network_audit`) are reset
+  by `_network_init`. `shed_network.dump`, `ui.window_size` (the minimum-width cell) and
+  `ui.hide_window` (the closed-to-tray cell) answer only in a DEBUG build: a harness run
+  against a release binary gets `not_enabled ... is not in a release build`.
+- **Sibling details must not share a React key.** The cloud, network and delivery
+  sections are siblings in a row's detail; two with the same `key` (each once keyed by the
+  shed's incarnation alone) make React keep the wrong one on close, so the cloud detail's
+  `shed_cloud` report never went null and four `test_tauri_cloud_view.py` cells timed out on
+  "detail closed". Prefix a new section's key (`network:<host>/<name>/<created_at>`).
 - **Updater ops on Linux report `linux_apt`.** `updater.status` → `{os, enabled, reason,
   instantiated}` and `updater.check` exist on both targets (the Sparkle updater is macOS-only;
   Linux ships via apt). On the Linux render gate `updater.status` is

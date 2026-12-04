@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // OriginStamper is a backend that records, per shed, where the shed's user
@@ -154,7 +156,7 @@ func readOriginMigration(path string) (*originMigration, bool, error) {
 // writeOriginMigration writes m to path atomically and durably.
 func writeOriginMigration(path string, m *originMigration) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(m, "", "  ")

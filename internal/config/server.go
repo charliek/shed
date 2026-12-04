@@ -392,7 +392,8 @@ func (c *ServerConfig) NetworkAllowCIDRs() []string {
 }
 
 // validateNetwork checks the network block and every service client's
-// policy.network: known mode names, and allow_cidrs as IPv4 CIDRs. Shared by
+// policy.network and policy.rules: known mode names, allow_cidrs as IPv4
+// CIDRs, and the rule sets and gate (validateNetworkRules). Shared by
 // Validate and ValidateNoHostCoupling; the backend check is separate
 // (validateNetworkBackend), after the backend is resolved.
 func (c *ServerConfig) validateNetwork() error {
@@ -414,7 +415,7 @@ func (c *ServerConfig) validateNetwork() error {
 			}
 		}
 	}
-	return nil
+	return c.validateNetworkRules()
 }
 
 // BackendNetworkModes are the network modes the resolved default_backend
@@ -441,8 +442,8 @@ func (c *ServerConfig) BackendNetworkModes() []string {
 // validateNetworkBackend refuses a network.default_profile, or a service
 // client's policy.network (isolated when unset), that the resolved backend
 // cannot enforce (BackendNetworkModes): VZ offers only "open"; Firecracker
-// open, isolated and none; no backend offers gated yet. Run after
-// default_backend is resolved.
+// all four; remote open and isolated. Run after default_backend is
+// resolved.
 //
 // The remote backend accepts "isolated": there it means isolation by network
 // topology (no route between sheds or to the server host). That holds only
@@ -453,9 +454,6 @@ func (c *ServerConfig) BackendNetworkModes() []string {
 func (c *ServerConfig) validateNetworkBackend() error {
 	modes := c.BackendNetworkModes()
 	enforces := func(p string) bool {
-		if p == NetworkProfileGated {
-			return false
-		}
 		return modes == nil || slices.Contains(modes, p)
 	}
 	backendName := c.DefaultBackend
@@ -463,9 +461,6 @@ func (c *ServerConfig) validateNetworkBackend() error {
 		backendName = "configured"
 	}
 	offered := "it enforces " + JoinChoices(modes)
-	if modes == nil {
-		offered = "no backend enforces " + NetworkProfileGated + " yet"
-	}
 	if p := c.NetworkDefaultProfile(); !enforces(p) {
 		if c.DefaultBackend == BackendRemote && p == NetworkProfileIsolated {
 			if c.Remote.Firewall.Mode != RemoteFirewallAny {
@@ -777,6 +772,18 @@ func (c *ServerConfig) validateNetworkSurface() error {
 		return fmt.Errorf("https_port (%d) must differ from http_port and ssh_port", c.HTTPSPort)
 	}
 	return nil
+}
+
+// ServerStateDir is the directory state_dir names: as set, or (empty)
+// /etc/shed as root and ~/.shed otherwise.
+func (c *ServerConfig) ServerStateDir() string {
+	if c != nil && c.StateDir != "" {
+		return ExpandPath(c.StateDir)
+	}
+	if os.Getuid() == 0 {
+		return "/etc/shed"
+	}
+	return ExpandPath("~/.shed")
 }
 
 // validateStateDir refuses a relative state_dir: it would resolve against
@@ -2278,6 +2285,7 @@ func rejectRemovedKeys(data []byte) error {
 		rejectRemovedImageKeys, rejectRemovedAuthKeys, rejectRemovedNetworkKeys, rejectRemovedEgressKey, rejectRenamedKeys,
 		rejectMiscasedTopLevelKeys,
 		rejectRemovedRemoteKeys,
+		rejectMalformedRuleLists,
 		rejectUnknownClientKeys, rejectUnknownAuthKeys, rejectUnknownNetworkKeys, rejectUnknownRemoteKeys,
 	} {
 		if err := check(data); err != nil {

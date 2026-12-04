@@ -24,6 +24,13 @@ var _ backend.SnapshotStamper = (*FirecrackerBackend)(nil)
 // Compile-time check that FirecrackerBackend counts the records its listing skips.
 var _ backend.CountingLister = (*FirecrackerBackend)(nil)
 
+// Compile-time check: the network routes read the gate through the backend
+// the server holds, and a gated create is checked before it streams.
+var (
+	_ backend.GateReporter      = (*FirecrackerBackend)(nil)
+	_ backend.NetworkPrechecker = (*FirecrackerBackend)(nil)
+)
+
 // Compile-time check: `shed provision` is offered.
 var _ backend.Provisioner = (*FirecrackerBackend)(nil)
 
@@ -103,6 +110,21 @@ func (b *FirecrackerBackend) ResetShed(ctx context.Context, name string) (*confi
 // (backend.Provisioner).
 func (b *FirecrackerBackend) BeginProvision(ctx context.Context, name string) (backend.ProvisionRun, error) {
 	return b.client.BeginProvision(ctx, name)
+}
+
+// GateShedState is the gate's state for a running gated shed
+// (backend.GateReporter).
+func (b *FirecrackerBackend) GateShedState(sh *config.Shed) (state, reason string, ok bool) {
+	return b.client.GateShedState(sh)
+}
+
+// GateAuditPath is the gate's audit log (backend.GateReporter).
+func (b *FirecrackerBackend) GateAuditPath() string { return b.client.GateAuditPath() }
+
+// PrecheckNetwork says whether a create's network mode can be enforced now
+// (backend.NetworkPrechecker).
+func (b *FirecrackerBackend) PrecheckNetwork(ctx context.Context, mode string) (func(), error) {
+	return b.client.PrecheckNetwork(ctx, mode)
 }
 
 // ListSessions returns all tmux sessions in a shed.

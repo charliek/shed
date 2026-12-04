@@ -36,7 +36,8 @@ Client (`shed`) commands only. Server operation (`shed-server setup/serve/instal
 | `--cpus <n>` / `--memory <MB>` | Resource overrides |
 | `--upper-size <size>` | Size of the per-shed writable upper layer, e.g. `5G`, `20G` (default: server config) |
 | `--mounts <all\|none\|a,b>` | Server mounts (the server config's `mounts:`, e.g. `claude`, `gh`) the shed gets; default `all`. `none` or a list needs a server that supports mount selection |
-| `--network <open\|isolated\|gated\|none>` | Network mode, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds (Firecracker and remote servers); `none` = no network at all (Firecracker only; sessions still work over vsock); `gated` is reserved and refused by every server for now |
+| `--network <open\|isolated\|gated\|none>` | Network mode, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds (Firecracker and remote servers); `gated` = only the hosts in its rule sets, through the server's gate (Firecracker only); `none` = no network at all (Firecracker only; sessions still work over vsock) |
+| `--rules <a,b>` | Rule sets a `gated` shed gets (see `shed network rules`; default: the server's `network.default_rules`). Only with `gated` |
 | `--sync-profile <name>` | Profile to sync after create (default `default`) |
 | `--no-sync` / `--no-provision` | Skip sync / skip provisioning hooks |
 | `--timeout <dur>` | Create timeout, e.g. `30s`, `5m`, `30m` (default `10m`) |
@@ -48,6 +49,9 @@ Client (`shed`) commands only. Server operation (`shed-server setup/serve/instal
 | `shed stop <name>` | Stop a running shed (state kept) |
 | `shed delete <name> [--force/-f]` | Delete a shed — destroys the shed and its volume (`--force` skips confirm; required with `--json`) |
 | `shed reset <name> [--force/-f]` | Discard the per-shed writable upper (in-VM changes); keeps the lower image and the workspace. Shed must be stopped |
+| `shed network rules [-s <server>]` | The rule sets a server offers (built in or the server's own), their hosts and ports, and the default sets |
+| `shed network show <name>` | A shed's network mode; for a gated shed its rule sets, any the server no longer has, audit, and the gate's state (`loaded`, or `refused`/`down`: the shed is closed) |
+| `shed network log <name> [--denied] [--limit N] [--since 10m] [-f]` | What the gate allowed and refused for a gated shed, newest last; `--denied` keeps the refusals, `-f` follows (a line "… some lines were skipped" marks where it fell behind the log) |
 
 ```bash
 shed create scratch
@@ -55,6 +59,7 @@ shed create codelens --repo charliek/codelens
 shed create myproj --local-dir ~/projects/myproj
 shed create big --repo org/large-repo --timeout 30m
 shed create untrusted --repo https://github.com/someone/tool.git --mounts none --network isolated   # hardened: no host dirs, internet only (Firecracker)
+shed create agent --repo org/app --mounts none --network gated --rules github,packages   # only GitHub and package registries (Firecracker)
 ```
 
 `shed list -v` shows `OWNER` (a service client, or `-`), `USER` (the person the

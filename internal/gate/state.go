@@ -1,0 +1,423 @@
+package gate
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"github.com/charliek/shed/internal/gate/policy"
+)
+
+// ShedIdentity names one incarnation of a shed: its name and created_at
+// (plan 043 M7, the key the server uses everywhere), and its permanent id
+// where it has one. A shed deleted and created again under the same name is
+// another incarnation and shares nothing with the first.
+type ShedIdentity struct {
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+	ID        string    `json:"id,omitempty"`
+}
+
+// SameIncarnation compares name and created_at (not the id, which an older
+// shed gains at its first provision).
+func (i ShedIdentity) SameIncarnation(o ShedIdentity) bool {
+	return i.Name == o.Name && i.CreatedAt.Equal(o.CreatedAt)
+}
+
+// key is the incarnation as a map key.
+func (i ShedIdentity) key() string {
+	return i.Name + "\x00" + i.CreatedAt.UTC().Format(time.RFC3339Nano)
+}
+
+// ShedState is what the server tells the gate about one running gated shed,
+// keyed by the shed's source IPv4 address: who it is and its resolved
+// policy (policy.Parse's input, version 1).
+type ShedState struct {
+	Identity ShedIdentity    `json:"identity"`
+	Policy   json.RawMessage `json:"policy"`
+}
+
+// Per-shed outcomes of SetState and states of Status.
+const (
+	ShedLoaded  = "loaded"
+	ShedRefused = "refused"
+)
+
+// ShedResult is SetState's answer for one shed.
+type ShedResult struct {
+	// State is ShedLoaded or ShedRefused. A refused shed is closed: the
+	// gate resets its connections and answers none of its DNS queries.
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// SetStateResult is SetState's answer.
+type SetStateResult struct {
+	Generation uint64                    `json:"generation"`
+	Sheds      map[netip.Addr]ShedResult `json:"sheds"`
+	// Closed is how many open connections (or HTTP upstream legs) the new
+	// state no longer admitted; they were closed before SetState returned.
+	Closed int `json:"closed"`
+}
+
+// ShedStatus is Status's answer for one shed.
+type ShedStatus struct {
+	Identity    ShedIdentity `json:"identity"`
+	State       string       `json:"state"`
+	Reason      string       `json:"reason,omitempty"`
+	Audit       bool         `json:"audit"`
+	Connections int          `json:"connections"`
+}
+
+// ErrStaleGeneration is wrapped by SetState's refusal of a generation that
+// is not newer than the last one applied.
+var ErrStaleGeneration = errors.New("gate: stale generation")
+
+// ErrClosed is returned by SetState on a closed gate.
+var ErrClosed = errors.New("gate: closed")
+
+// shed is one entry of the applied state. It is never changed once built;
+// SetState replaces it.
+type shed struct {
+	ident  ShedIdentity
+	key    string
+	pol    *policy.Policy // nil: refused (closed)
+	reason string
+	bucket *bucket
+}
+
+// tracked is one connection the gate holds: a guest connection (TLS, TCP,
+// an HTTP session or DNS over TCP), an HTTP upstream leg, or an A lookup in
+// flight for a query. SetState closes (or cancels) those the new state no
+// longer admits.
+type tracked struct {
+	src     netip.Addr
+	key     string
+	counted bool // counts toward the shed's connection cap
+	lookup  bool // an A lookup, not a connection
+	// Set once admitted (under Gate.mu): what the gate decided to carry.
+	admitted bool
+	host     string
+	port     int
+	proto    string
+	kill     func()
+	revoked  bool // set under Gate.mu when SetState closed it
+	released bool
+}
+
+// verdictFor is what pol says of carrying host:port over proto. A TCP
+// connection on a port other than 80 and 443 needs an exact-host rule that
+// names the port; TLS and HTTP need any rule that covers the name and port;
+// a DNS query needs any rule that covers the name (port unused).
+func verdictFor(pol *policy.Policy, host string, port int, proto string) string {
+	ok := false
+	switch proto {
+	case ProtoTCP:
+		ok = pol.PortRule(host, port)
+	case ProtoDNS:
+		ok = pol.NameAllowed(host)
+	default:
+		_, ok = pol.Match(host, port)
+	}
+	switch {
+	case ok:
+		return VerdictAllow
+	case pol.Audit:
+		return VerdictWouldDeny
+	default:
+		return VerdictDeny
+	}
+}
+
+// SetState replaces the gate's whole state (plan 043 §3.5 set_state):
+// sheds maps each gated shed's source IPv4 address to its identity and
+// resolved policy. It is atomic: every connection and query after it sees
+// the new state and none sees a mix.
+//
+// generation must be greater than the last generation applied; an older
+// or equal one is refused with ErrStaleGeneration and changes nothing. Equal
+// is refused too because two states sent under one number cannot be
+// ordered, so accepting either could restore access the other removed; a
+// retry takes a new number. The first state may carry any generation from
+// 1; Generation tells a restarted server where to continue.
+//
+// Each shed's policy is parsed on its own: a refused one leaves that shed
+// closed (no policy) and is reported with its reason; the others load.
+//
+// Before it returns, SetState closes every open connection the new state no
+// longer admits (R14): its source has no shed, the shed's incarnation
+// changed, its policy was refused, or no rule admits what it carries any
+// more. DNS-over-TCP connections are bound to their incarnation the same
+// way, and an A lookup in flight for a name no longer covered is cancelled
+// and gets no answer. A connection whose rule is still present is left
+// alone. A connection that has not yet named its destination is decided
+// against the state current when it does, before any lookup or dial. It also
+// drops what the resolver remembered for incarnations that are gone and for
+// names whose port rules are gone. So the server's acknowledgement of a
+// SetState means that this is done (R15).
+func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetStateResult, error) {
+	g.setMu.Lock()
+	defer g.setMu.Unlock()
+	if g.closed.Load() {
+		return SetStateResult{}, ErrClosed
+	}
+
+	next := make(map[netip.Addr]*shed, len(sheds))
+	res := SetStateResult{Generation: generation, Sheds: make(map[netip.Addr]ShedResult, len(sheds))}
+	for addr, st := range sheds {
+		s := &shed{ident: st.Identity, key: st.Identity.key()}
+		switch {
+		case !addr.Unmap().Is4():
+			res.Sheds[addr] = ShedResult{State: ShedRefused, Reason: "the source address is not IPv4"}
+			continue
+		case st.Identity.Name == "" || st.Identity.CreatedAt.IsZero():
+			s.reason = "the shed identity needs a name and created_at"
+		default:
+			pol, err := policy.Parse(st.Policy)
+			if err != nil {
+				s.reason = err.Error()
+			} else {
+				s.pol = pol
+			}
+		}
+		a := addr.Unmap()
+		if _, dup := next[a]; dup {
+			return SetStateResult{}, fmt.Errorf("gate: source address %s given twice", a)
+		}
+		next[a] = s
+		if s.pol != nil {
+			res.Sheds[addr] = ShedResult{State: ShedLoaded}
+		} else {
+			res.Sheds[addr] = ShedResult{State: ShedRefused, Reason: s.reason}
+		}
+	}
+
+	g.mu.Lock()
+	if generation <= g.gen {
+		last := g.gen
+		g.mu.Unlock()
+		return SetStateResult{}, fmt.Errorf("%w: %d is not newer than %d", ErrStaleGeneration, generation, last)
+	}
+	removes := false
+	for addr, old := range g.sheds {
+		if s := next[addr]; s == nil || s.key != old.key {
+			removes = true
+			break
+		}
+	}
+	if removes {
+		// The barrier (recycle): what a removed shed left queued in the
+		// gate's sockets is dropped before this state is acknowledged, so
+		// it is never read as a later holder of its address. SetState is
+		// serialized (setMu), so the generation is still older after.
+		g.mu.Unlock()
+		if err := g.recycle(); err != nil {
+			g.fail(err)
+			return SetStateResult{}, err
+		}
+		g.mu.Lock()
+	}
+	byKey := make(map[string]*shed, len(next))
+	for addr, s := range next {
+		if old := g.sheds[addr]; old != nil && old.key == s.key && old.bucket != nil {
+			s.bucket = old.bucket
+		} else {
+			s.bucket = newBucket(g.lim.DNSQueriesPerSecond, g.lim.DNSBurst, g.now())
+		}
+		if s.pol != nil {
+			byKey[s.key] = s
+		}
+	}
+	g.sheds = next
+	g.gen = generation
+	var kills []*tracked
+	closed := 0
+	for t := range g.conns {
+		if g.admittedLocked(t) {
+			continue
+		}
+		t.revoked = true
+		g.dropLocked(t)
+		kills = append(kills, t)
+		if !t.lookup {
+			closed++
+		}
+	}
+	g.mem.prune(func(key, host string) bool {
+		s := byKey[key]
+		return s != nil && (s.pol.Audit || s.pol.RemembersName(host))
+	})
+	g.seen.prune(func(key, host string) bool {
+		s := byKey[key]
+		return s != nil && s.pol.NameAllowed(host)
+	})
+	g.mu.Unlock()
+
+	for _, t := range kills {
+		t.kill()
+	}
+	res.Closed = closed
+	return res, nil
+}
+
+// admittedLocked reports whether the current state still admits t.
+func (g *Gate) admittedLocked(t *tracked) bool {
+	s := g.sheds[t.src]
+	if s == nil || s.key != t.key || s.pol == nil {
+		return false
+	}
+	if !t.admitted {
+		return true
+	}
+	return verdictFor(s.pol, t.host, t.port, t.proto) != VerdictDeny
+}
+
+// dropLocked removes t from the registry (once).
+func (g *Gate) dropLocked(t *tracked) {
+	if t.released {
+		return
+	}
+	t.released = true
+	delete(g.conns, t)
+	if t.counted {
+		if g.perSrc[t.src]--; g.perSrc[t.src] <= 0 {
+			delete(g.perSrc, t.src)
+		}
+	}
+}
+
+// Generation is the last generation applied (0: none yet).
+func (g *Gate) Generation() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.gen
+}
+
+// Status reports each shed of the current state.
+func (g *Gate) Status() map[netip.Addr]ShedStatus {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make(map[netip.Addr]ShedStatus, len(g.sheds))
+	for addr, s := range g.sheds {
+		st := ShedStatus{Identity: s.ident, State: ShedLoaded, Connections: g.perSrc[addr]}
+		if s.pol == nil {
+			st.State, st.Reason = ShedRefused, s.reason
+		} else {
+			st.Audit = s.pol.Audit
+		}
+		out[addr] = st
+	}
+	return out
+}
+
+// lookup returns the shed at src now, or nil and why the gate refuses it.
+func (g *Gate) lookup(src netip.Addr) (*shed, string) {
+	g.mu.Lock()
+	s := g.sheds[src.Unmap()]
+	g.mu.Unlock()
+	switch {
+	case s == nil:
+		return nil, ReasonUnknownSource
+	case s.pol == nil:
+		return s, ReasonNoPolicy
+	}
+	return s, ""
+}
+
+// open registers a new guest connection from src for shed s, which must
+// still be the shed there, within the shed's connection cap.
+func (g *Gate) open(src netip.Addr, s *shed, kill func()) (*tracked, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.sheds[src]
+	switch {
+	case g.closed.Load() || cur == nil || cur.key != s.key:
+		return nil, ReasonRevoked
+	case cur.pol == nil:
+		return nil, ReasonNoPolicy
+	case g.perSrc[src] >= g.lim.MaxConnsPerShed:
+		return nil, ReasonTooManyConnections
+	}
+	t := &tracked{src: src, key: s.key, counted: true, kill: kill}
+	g.conns[t] = struct{}{}
+	g.perSrc[src]++
+	return t, ""
+}
+
+// openLeg registers an HTTP upstream leg of a session (not counted toward
+// the cap) admitted for host:port, before it is resolved or dialled; nil
+// when the current state does not admit it.
+func (g *Gate) openLeg(src netip.Addr, s *shed, host string, port int, kill func()) *tracked {
+	t := &tracked{src: src, key: s.key, kill: kill}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed.Load() {
+		return nil
+	}
+	g.conns[t] = struct{}{}
+	if !g.admitLocked(t, host, port, ProtoHTTP) {
+		g.dropLocked(t)
+		return nil
+	}
+	return t
+}
+
+// claim decides what t may carry against the shed's current state, before
+// the gate resolves or dials anything for it: decide picks the host and
+// verdict from the current shed. When the verdict is not deny, t is marked
+// admitted for host:port over proto under the lock SetState takes, so a
+// state that removes the rule from then on revokes t (and its kill cancels
+// the resolution and dial in flight). cur is nil and reason ReasonRevoked
+// when t's incarnation is no longer served.
+func (g *Gate) claim(t *tracked, proto string, port int, decide func(cur *shed) (host, verdict, reason string)) (cur *shed, host, verdict, reason string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur = g.sheds[t.src]
+	if t.released || cur == nil || cur.key != t.key || cur.pol == nil || g.closed.Load() {
+		return nil, "", VerdictDeny, ReasonRevoked
+	}
+	host, verdict, reason = decide(cur)
+	if verdict != VerdictDeny {
+		t.admitted, t.host, t.port, t.proto = true, host, port, proto
+	}
+	return cur, host, verdict, reason
+}
+
+// current returns t's shed when the current state still serves t's
+// incarnation, else nil.
+func (g *Gate) current(t *tracked) *shed {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.sheds[t.src]
+	if t.released || cur == nil || cur.key != t.key || cur.pol == nil {
+		return nil
+	}
+	return cur
+}
+
+// admit marks t as carrying host:port over proto, after checking again,
+// under the lock SetState takes, that the current state admits it: a state
+// applied between the gate's decision and now is never missed.
+func (g *Gate) admit(t *tracked, host string, port int, proto string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.admitLocked(t, host, port, proto)
+}
+
+func (g *Gate) admitLocked(t *tracked, host string, port int, proto string) bool {
+	if t.released {
+		return false
+	}
+	t.admitted, t.host, t.port, t.proto = true, host, port, proto
+	return g.admittedLocked(t)
+}
+
+// release removes t; it reports whether SetState revoked it.
+func (g *Gate) release(t *tracked) (revoked bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.dropLocked(t)
+	return t.revoked
+}

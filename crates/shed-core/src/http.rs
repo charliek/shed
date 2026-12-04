@@ -1620,12 +1620,26 @@ pub const EXTEND_ATTEMPTS: usize = 3;
 /// The pause before [`Client::extend`] sends its extend again.
 const EXTEND_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
+/// The most bytes [`Client::info_bounded`] reads of `/api/info`.
+const MAX_INFO_BYTES: usize = 256 << 10;
+
 impl Client {
     /// GET a JSON document, bounded, with its refusal's API error.
     async fn get_document<T: serde::de::DeserializeOwned>(
         &self,
         segments: &[&str],
         query: &[(&str, String)],
+    ) -> Result<T, ApiFailure> {
+        self.get_document_capped(segments, query, MAX_DOCUMENT_BYTES)
+            .await
+    }
+
+    /// [`Self::get_document`] with its own bound on the answer's size.
+    async fn get_document_capped<T: serde::de::DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+        max_body: usize,
     ) -> Result<T, ApiFailure> {
         let url = self
             .build_url(segments, query)
@@ -1636,7 +1650,7 @@ impl Client {
                 &url,
                 GET_TIMEOUT,
                 None,
-                MAX_DOCUMENT_BYTES,
+                max_body,
                 MAX_ERROR_BODY_BYTES,
             )
             .await
@@ -1646,6 +1660,14 @@ impl Client {
         }
         serde_json::from_slice(&answer.body)
             .map_err(|e| ApiFailure::local(Some(answer.status), format!("decode error: {e}")))
+    }
+
+    /// `GET /api/info`, read through the bounded reader (at most 256 KiB; a larger
+    /// answer is refused while reading) with its refusal's API error: feature discovery
+    /// for a read that a person opened (plan 043 B6's Network section).
+    pub async fn info_bounded(&self) -> Result<ServerInfo, ApiFailure> {
+        self.get_document_capped(&["api", "info"], &[], MAX_INFO_BYTES)
+            .await
     }
 
     /// `GET /api/sheds/{name}`: the shed document as the server wrote it (its delivery
@@ -1801,6 +1823,49 @@ impl Client {
     /// the service) and the organization's. A server without compute answers `501`.
     pub async fn cloud_usage(&self) -> Result<CloudUsage, ApiFailure> {
         self.get_document(&["api", "cloud", "usage"], &[]).await
+    }
+
+    /// `GET /api/sheds/{name}/network` (plan 043 §3.6): one shed's network status, its
+    /// mode, rule sets, missing sets, audit and gate state. With `created_at` (the shed
+    /// row's own) a shed created again under the name is `404 SHED_NOT_FOUND`, as a shed
+    /// that is gone. Only a server with the `network_rules` feature has the route.
+    pub async fn shed_network(
+        &self,
+        name: &str,
+        created_at: Option<&str>,
+    ) -> Result<crate::network::ShedNetwork, ApiFailure> {
+        let mut query = Vec::new();
+        if let Some(c) = created_at.filter(|c| !c.is_empty()) {
+            query.push(("created_at", c.to_string()));
+        }
+        self.get_document(&["api", "sheds", name, "network"], &query)
+            .await
+    }
+
+    /// `GET /api/sheds/{name}/network/log?verdict=&limit=&created_at=` (plan 043 §3.6):
+    /// the newest of the gate's decisions for the incarnation `created_at` names (R17),
+    /// newest first, at most `limit`, only those whose verdict is in `verdicts` (a comma
+    /// list; empty: every verdict). Never follows. A reused name is `404
+    /// SHED_NOT_FOUND`; too many reads at once `429 NETWORK_LOG_BUSY`.
+    pub async fn shed_network_log(
+        &self,
+        name: &str,
+        created_at: Option<&str>,
+        verdicts: &[&str],
+        limit: Option<u32>,
+    ) -> Result<crate::network::NetworkLog, ApiFailure> {
+        let mut query = Vec::new();
+        if !verdicts.is_empty() {
+            query.push(("verdict", verdicts.join(",")));
+        }
+        if let Some(l) = limit {
+            query.push(("limit", l.to_string()));
+        }
+        if let Some(c) = created_at.filter(|c| !c.is_empty()) {
+            query.push(("created_at", c.to_string()));
+        }
+        self.get_document(&["api", "sheds", name, "network", "log"], &query)
+            .await
     }
 
     async fn provision_stream(
@@ -3583,6 +3648,129 @@ mod tests {
         );
         let e = c.shed_document("gone").await.unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (Some(404), "SHED_NOT_FOUND"));
+    }
+
+    // ---- the network routes (plan 043 B6) ----
+
+    #[tokio::test]
+    async fn feature_discovery_reads_info_bounded() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|w, t| {
+                w.method(GET).path("/api/info");
+                t.status(200).body(format!(
+                    r#"{{"name":"big","version":"0.13.0","features":["network_rules"],"pad":"{}"}}"#,
+                    "x".repeat(MAX_INFO_BYTES)
+                ));
+            })
+            .await;
+        let e = client(&server).info_bounded().await.unwrap_err();
+        assert!(e.message.contains("larger than"), "{}", e.message);
+        let small = MockServer::start_async().await;
+        small
+            .mock_async(|w, t| {
+                w.method(GET).path("/api/info");
+                t.status(200)
+                    .body(r#"{"name":"s","version":"0.13.0","features":["network_rules"]}"#);
+            })
+            .await;
+        let info = client(&small).info_bounded().await.unwrap();
+        assert_eq!(info.features, ["network_rules"]);
+    }
+
+    #[tokio::test]
+    async fn a_sheds_network_status_is_read_for_its_incarnation() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|w, t| {
+                w.method(GET)
+                    .path("/api/sheds/box/network")
+                    .query_param("created_at", "2026-11-14T09:00:00Z");
+                t.status(200)
+                    .body(include_str!("../../fixtures/network/shed-gated.json"));
+            })
+            .await;
+        server
+            .mock_async(|w, t| {
+                w.method(GET)
+                    .path("/api/sheds/box/network")
+                    .query_param("created_at", "2026-11-14T08:00:00Z");
+                t.status(404).body(include_str!(
+                    "../../fixtures/network/log-other-incarnation.json"
+                ));
+            })
+            .await;
+        let c = client(&server);
+        let s = c
+            .shed_network("box", Some("2026-11-14T09:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(s.mode, crate::network::MODE_GATED);
+        assert_eq!(s.rule_sets.len(), 2);
+        let e = c
+            .shed_network("box", Some("2026-11-14T08:00:00Z"))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (Some(404), "SHED_NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn the_network_log_asks_for_refusals_of_one_incarnation() {
+        let server = MockServer::start_async().await;
+        let read = server
+            .mock_async(|w, t| {
+                w.method(GET)
+                    .path("/api/sheds/box/network/log")
+                    .query_param("verdict", "deny,would_deny")
+                    .query_param("limit", "50")
+                    .query_param("created_at", "2026-11-14T09:00:00Z");
+                t.status(200)
+                    .body(include_str!("../../fixtures/network/log-refusals.json"));
+            })
+            .await;
+        server
+            .mock_async(|w, t| {
+                w.method(GET)
+                    .path("/api/sheds/box/network/log")
+                    .query_param("created_at", "2026-11-14T08:00:00Z");
+                t.status(404).body(include_str!(
+                    "../../fixtures/network/log-other-incarnation.json"
+                ));
+            })
+            .await;
+        server
+            .mock_async(|w, t| {
+                w.method(GET).path("/api/sheds/busy/network/log");
+                t.status(429).header("Retry-After", "1").body(
+                    r#"{"error":{"code":"NETWORK_LOG_BUSY","message":"too many reads of network logs at once; try again shortly"}}"#,
+                );
+            })
+            .await;
+        let c = client(&server);
+        let l = c
+            .shed_network_log(
+                "box",
+                Some("2026-11-14T09:00:00Z"),
+                &["deny", "would_deny"],
+                Some(50),
+            )
+            .await
+            .unwrap();
+        read.assert_async().await;
+        assert_eq!(l.lines.len(), 8);
+        let e = c
+            .shed_network_log("box", Some("2026-11-14T08:00:00Z"), &["deny"], Some(50))
+            .await
+            .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (Some(404), "SHED_NOT_FOUND"));
+        let e = c
+            .shed_network_log("busy", None, &["deny"], Some(50))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (Some(429), crate::network::NETWORK_LOG_BUSY)
+        );
     }
 
     #[tokio::test]

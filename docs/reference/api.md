@@ -124,6 +124,9 @@ the route's own `403`, `400` or `501` never appears.
 | POST | `/api/sheds` | Create a shed |
 | GET | `/api/sheds/{name}` | Get shed details |
 | DELETE | `/api/sheds/{name}` | Delete a shed |
+| GET | `/api/sheds/{name}/network` | A shed's network mode, rule sets and gate state |
+| GET | `/api/sheds/{name}/network/log` | The gate's decisions for a gated shed (read or follow) |
+| GET | `/api/network/rules` | The rule sets the server offers |
 | POST | `/api/sheds/{name}/start` | Start a shed |
 | POST | `/api/sheds/{name}/stop` | Stop a shed |
 | POST | `/api/sheds/{name}/assign` | Give a shed with no user to a user (admin) |
@@ -205,8 +208,8 @@ valid certificate, since the listener runs `RequireAndVerifyClientCert`:**
   "https_port": 8443,
   "ca_fingerprint": "sha256:…",
   "ca_not_after": "2036-06-15T00:00:00Z",
-  "features": ["overview", "http_exec", "exec_limits", "mount_selection", "uniform_shed_record", "service_clients", "network_profiles", "network_modes", "source_binding"],
-  "network_modes": ["open", "isolated", "none"],
+  "features": ["overview", "http_exec", "exec_limits", "mount_selection", "uniform_shed_record", "service_clients", "network_profiles", "network_modes", "network_rules", "source_binding"],
+  "network_modes": ["open", "isolated", "gated", "none"],
   "guest_arch": "amd64",
   "exec": {
     "max_stdin_bytes": 1048576,
@@ -241,6 +244,7 @@ never renamed; treat an unknown token as absent.
 | `service_clients` | mtls mode with `auth.clients` configured | This server accepts [service clients](#service-clients) |
 | `network_profiles` | Firecracker; remote unless its `firewall.mode` is `any` | The create request's `network` field (`open` or `isolated`) |
 | `network_modes` | always | The server knows the four [network modes](network.md) (`open`, `isolated`, `gated`, `none`) and this response carries `network_modes`, the ones it enforces |
+| `network_rules` | always | The create request's `network_rules` is read, the shed record carries `network_rules` and `network_rules_missing`, and the [network routes](#network-routes) exist. A server with `network_modes` but not this token accepts `gated` and ignores `network_rules` (the shed would get the server's default sets), so a client must check this token before sending it |
 | `lease` | remote backend | Every shed record carries [`cloud`](#get-apisheds), [`POST /api/sheds/{name}/extend`](#post-apishedsnameextend) and [`GET /api/cloud/usage`](#get-apicloudusage) exist, and a [service client](#service-clients)'s create may carry `lease` |
 | `async_lifecycle` | remote backend | Create, start, stop and delete return before the cloud work is done; see [Remote backend](remote-backend.md) |
 | `delivery` | always | The shed record carries `delivery` (see [Delivery in the shed document](#delivery-in-the-shed-document)); [`POST /api/sheds/{name}/provision`](#post-apishedsnameprovision) and the [delivery routes](#delivery-routes) exist |
@@ -249,8 +253,9 @@ never renamed; treat an unknown token as absent.
 
 The `shed` CLI refuses `--mounts none|<names>` against a server without
 `mount_selection`, `--network isolated` against one without
-`network_profiles`, and `--network gated` or `none` against one without
-`network_modes`, before it sends anything.
+`network_profiles`, `--network gated` or `none` against one without
+`network_modes`, and `--rules` and `shed network` against one without
+`network_rules`, before it sends anything.
 
 `exec` is present exactly when `features` lists `exec_limits` (an older server
 sends neither). It holds the limits of
@@ -353,7 +358,9 @@ Fields like `ip_address`, `cpus`, `memory_mb`, `pid`, `rootfs_path`, `project_mo
 | `user` | string | The [user](configuration.md#users) the shed belongs to. Omitted on a server with no user list, and for a shed with no user (one made before the server had a user list, until [assigned](#post-apishedsnameassign)). A shed has an `owner` or a `user`, never both. `!unresolved` marks a shed whose records disagree about whose it is; only an admin reaches it. |
 | `mounts` | object | The server mounts (top-level `mounts:` in the server config) the shed gets on every start: `{"mode": "all"}` (every server mount, the default) or `{"mode": "selected", "names": [...]}` (only those; no `names` means none). A shed created before mount selection existed reports `{"mode": "all"}`. A remote shed, which mounts nothing, always reports `{"mode": "selected"}`. |
 | `network_profile` | string | `open`, `isolated`, `gated` or `none` (a [network mode](network.md)), fixed at create. A shed created before network profiles existed reports `open`. See [Security › Network profiles](security.md#network-profiles). |
-| `isolation` | string | The isolation in force for this shed: `none` (its profile is `open`), `firewall` (`isolated` or `none`, held by firewall rules the server installs on its own host: Firecracker) or `topology` (`isolated`, held by the network giving the shed no route to another shed or to the server's private network: [remote](remote-backend.md)). It fails closed: an `isolated` shed on a backend that cannot hold isolation now reports `none` (a remote server whose `firewall` config admits more than the server), never the profile's name. It names the kind of isolation the server's configuration provides; it is not a live check that the network isolates the shed at this moment. A client that requires isolation reads this member, not `network_profile`, and treats a record without it (an older server) as not isolated. |
+| `network_rules` | array | The rule-set names a `gated` shed was created with, sorted; omitted for any other mode. Names, never entries: read the entries from [`GET /api/sheds/{name}/network`](#get-apishedsnamenetwork) |
+| `network_rules_missing` | array | The names among `network_rules` that the server no longer has: they give the shed nothing. Omitted when none |
+| `isolation` | string | The isolation in force for this shed: `none` (its profile is `open`), `firewall` (`isolated`, `gated` or `none`, held by firewall rules the server installs on its own host: Firecracker) or `topology` (`isolated`, held by the network giving the shed no route to another shed or to the server's private network: [remote](remote-backend.md)). It fails closed: an `isolated` shed on a backend that cannot hold isolation now reports `none` (a remote server whose `firewall` config admits more than the server), never the profile's name. It names the kind of isolation the server's configuration provides; it is not a live check that the network isolates the shed at this moment. A client that requires isolation reads this member, not `network_profile`, and treats a record without it (an older server) as not isolated. |
 | `arch` | string | The guest's CPU architecture, `amd64` or `arm64`. Firecracker and VZ: the host's. Remote: the architecture of the shed's size in the account service's catalog, stored at create. |
 | `cloud` | object | Remote only (advertised by `lease`): the shed's machine as the account service reported it. See [The `cloud` object](#the-cloud-object). Present on every remote record from its first, and never on another backend's. |
 
@@ -440,7 +447,8 @@ Creates a new shed.
 | `no_provision` | No | `false` | Skip provisioning hooks (repo clone, install hook, first-time auto-sync). |
 | `mounts` | No | every server mount | Which server mounts (top-level `mounts:`) the shed gets. Omitted: every one, as before. `[]`: none. `["claude", "gh"]`: exactly those; each must be a configured mount name (else `400 INVALID_REQUEST`). Stored with the shed and honoured on every later start, including an SSH auto-start. Needs the `mount_selection` feature. |
 | `lease` | No | None | A duration of whole seconds, at least `1m` (`30h`). Remote, [service clients](#service-clients) only: how long the account service keeps the machine. Without it the client's `policy.max_age` applies. Above `max_age` is `403 POLICY_VIOLATION`; anyone else, or a server without the `lease` feature, gets `422 FEATURE_UNSUPPORTED`. A person's lease is the service's own, from its policy. |
-| `network` | No | `network.default_profile` (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only), `none` (no network; Firecracker only) or `gated` (reserved: refused with `422 NETWORK_PROFILE_UNSUPPORTED`). Fixed for the shed's life. `isolated` needs the `network_profiles` feature, the other values `network_modes`. A body that carries `egress` is refused with `400` (egress profiles were removed). |
+| `network` | No | `network.default_profile` (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only), `gated` (only the hosts in its rule sets; Firecracker only) or `none` (no network; Firecracker only). Fixed for the shed's life. `isolated` needs the `network_profiles` feature, the other values `network_modes`. A body that carries `egress` is refused with `400` (egress profiles were removed). |
+| `network_rules` | No | `network.default_rules` (a service client: its `policy.rules`) | Rule-set names, a list of strings. Only with `network` `gated` (a `gated` default included). Each must be a set the server has (built in or under `network.rule_sets`). Stored sorted, each once, and fixed for the shed's life. Needs the `network_rules` feature |
 
 A [service client](#service-clients)'s create is checked against its policy
 first: `mounts` defaults to its `server_mounts`, `network` to its pinned
@@ -504,16 +512,20 @@ Without the `Accept: text/event-stream` header, the endpoint behaves synchronous
 | 400 | `INVALID_LOCAL_DIR` | Invalid local directory path |
 | 400 | `INVALID_REQUEST` | No `image` specified and `default_image` is not configured on the chosen backend, or `upper_size_bytes` is outside the 1–100 GiB range, or `from_snapshot` was passed together with `image`/`repo`, or `mounts` names a mount the server does not have. |
 | 400 | `INVALID_NETWORK_PROFILE` | `network` is not one of the four modes |
+| 400 | `INVALID_NETWORK_RULES` | `network_rules` came with a mode other than `gated`, names a set the server does not have, holds a malformed name, or resolves to more than 1,024 entries. A service client is told only about a malformed name; a well-formed one is compared with its own sets (`403 POLICY_VIOLATION`) |
+| 400 | `NETWORK_RULES_REQUIRED` | A `gated` create named no `network_rules` and the server has no `network.default_rules` (a service client's `policy.rules` counts) |
 | 403 | `FORBIDDEN` | A user who is not an admin asked for an admin-only field (`admin only: local_dir`, and the like), or `from_snapshot` names another user's snapshot as an admin |
 | 403 | `POLICY_VIOLATION` | Service clients only: the request breaks the client's policy; the message names the client and the rule |
 | 404 | `SNAPSHOT_NOT_FOUND` | `from_snapshot` names a snapshot that does not exist or that the caller may not see |
 | 409 | `SHED_ALREADY_EXISTS` | A shed with that name exists, whoever it belongs to |
-| 422 | `NETWORK_PROFILE_UNSUPPORTED` | A mode the backend does not enforce (`gated` anywhere; `isolated` or `none` on VZ; `none` on a remote server) |
+| 422 | `NETWORK_PROFILE_UNSUPPORTED` | A mode the backend does not enforce (`isolated`, `gated` or `none` on VZ; `gated` or `none` on a remote server). The message names the modes the backend does enforce |
 | 422 | `FEATURE_UNSUPPORTED` | The remote backend has no such feature (host directories, mounts, snapshots), or `lease` from a caller that is not a service client |
 | 422 | `SIZE_UNAVAILABLE` | Remote: no size of the account service's catalog has the requested `cpus` and `memory_mb` |
 | 422, 503, 403, 409 | the [cloud codes](#cloud-error-codes) | Remote: the account service refused the create, or could not be asked |
 | 500 | `CLONE_FAILED` / `BACKEND_ERROR` | Backend or clone failure |
-| 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE` | The server could not install or keep the firewall rules an `isolated` or `none` shed needs (including while its start-up rebuild is held), so it refused to create it |
+| 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE` | The server could not install or keep the firewall rules an `isolated`, `gated` or `none` shed needs (including while its start-up rebuild is held), or could not run the gate for a `gated` shed (no `shed-gate` binary or user, the gate not holding the server's state), so it refused to create it. The message gives the reason |
+
+The network refusals are checked in a fixed order, and the first is the answer: the mode's name (`400 INVALID_NETWORK_PROFILE`), then the rule sets (`400 INVALID_NETWORK_RULES`, then `400 NETWORK_RULES_REQUIRED`), then whether the backend enforces the mode (`422 NETWORK_PROFILE_UNSUPPORTED`), then, for a service client, its policy (`403 POLICY_VIOLATION`). `503 NETWORK_ENFORCEMENT_UNAVAILABLE` comes last, before any VM work: for a streamed create it is a plain JSON error, not an `error` event.
 
 With SSE streaming, a refusal that happens before streaming starts
 (validation, policy, network profile) is the ordinary JSON error above; a
@@ -949,6 +961,8 @@ Client requests are deny by default. The whole surface a client can reach:
 | GET | `/api/sheds` | Only the sheds it owns |
 | POST | `/api/sheds` | Checked against its policy; the shed's `owner` is the client |
 | GET | `/api/sheds/{name}` | Owned sheds only |
+| GET | `/api/sheds/{name}/network` | Owned sheds only |
+| GET | `/api/sheds/{name}/network/log` | Owned sheds only |
 | DELETE | `/api/sheds/{name}` | Owned sheds only |
 | POST | `/api/sheds/{name}/start` | Owned sheds only |
 | POST | `/api/sheds/{name}/stop` | Owned sheds only |
@@ -966,7 +980,7 @@ The create policy refuses `local_dir`, `add_dirs`, `from_snapshot`, an `image`
 outside the policy's `images` (empty: only the server default), a name without
 the policy's `name_prefix`, CPUs or memory over the policy's `caps` (compared
 after defaults), a create that would take the client past `max_sheds` (owned
-sheds plus creates in flight), a `network` other than the pinned profile, and a
+sheds plus creates in flight), a `network` or `network_rules` other than the pinned ones, and a
 `mounts` entry outside `server_mounts`. It runs before any other validation
 touches the host, so a refused client learns nothing about the server's
 filesystem. `repo`, `no_provision`, `cpus`, `memory_mb` and
@@ -974,6 +988,125 @@ filesystem. `repo`, `no_provision`, `cpus`, `memory_mb` and
 
 An admin may list, stop, delete and enter a client's shed through the full
 API; a user who is not an admin cannot see it.
+
+## Network routes
+
+Three read-only routes, announced by the `network_rules` [feature](#get-apiinfo). They need the control scope, like the shed routes. Every backend answers them: a shed that is not gated carries its mode alone and has no log lines, since only a Firecracker shed can be gated. See [Network](network.md).
+
+### GET /api/network/rules
+
+The rule sets this server offers. Any signed-in person. A service client may not call it (`403 FORBIDDEN`): it reads its own sheds' sets through the shed route below.
+
+```json
+{
+  "rule_sets": [
+    {"name": "github", "built_in": true,
+     "allow": [{"host": "github.com"}, {"host": "github.com", "ports": [22]}, {"host": "api.github.com"}, ...]},
+    {"name": "staging", "built_in": false,
+     "allow": [{"host": "api.staging.example.test"}, {"host": "db.staging.example.test", "ports": [5432]}]}
+  ],
+  "default_rules": ["github", "packages"],
+  "audit": false
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `rule_sets` | array | Every effective set, sorted by name: the built-in sets the config does not replace and the server's own. Never null |
+| `rule_sets[].name` | string | The set's name |
+| `rule_sets[].built_in` | bool | `true` for a set from the binary |
+| `rule_sets[].replaces_built_in` | bool | `true` (omitted otherwise) for a server set that has a built-in set's name and replaces it |
+| `rule_sets[].allow` | array | The entries, as configured: `host`, and `ports` when given (absent means 80 and 443). Never null |
+| `default_rules` | array | `network.default_rules`; empty when none |
+| `audit` | bool | `network.gate.audit` |
+
+### GET /api/sheds/{name}/network
+
+One shed's network status. The shed's user, an admin, or the service client that owns it; another caller gets `404 SHED_NOT_FOUND`, as for any shed route.
+
+| Query | Description |
+|-------|-------------|
+| `created_at` | Optional, RFC 3339: the shed's `created_at`. When given and the name now holds a shed created at another time, the answer is `404 SHED_NOT_FOUND` (the shed asked about is gone). Pin it to see one incarnation of a reusable name |
+
+```json
+{
+  "name": "bot",
+  "created_at": "2026-12-03T10:15:02Z",
+  "mode": "gated",
+  "rule_sets": [{"name": "github", "built_in": true, "allow": [{"host": "github.com"}]}],
+  "missing_rule_sets": ["old"],
+  "audit": false,
+  "gate": {"state": "loaded"},
+  "fence": {"state": "open"}
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `name`, `created_at` | string | The incarnation described |
+| `mode` | string | One of the four modes, or a stored mode the server does not know (then `policy_error` says the shed is fenced as `none`). A shed that is not `gated` carries `name`, `created_at`, `mode` and, while it runs, `fence` only |
+| `rule_sets` | array | The gated shed's sets the server has, in name order, with their entries as the current config gives them (the shape above, with `replaces_built_in` where it applies) |
+| `missing_rule_sets` | array | Names the server no longer has: they give the shed nothing ([R7](network.md#a-rule-set-the-server-no-longer-has)). Omitted when none |
+| `audit` | bool | Present (`true`) while audit is on |
+| `policy_error` | string | Present when the shed's sets cannot be turned into a policy (more than 1,024 entries): the gate is given none and the shed reaches nothing. Also present when the stored mode is not one the server knows: the shed is fenced as `none` until its record is repaired |
+| `gate` | object | For a running gated shed on a server that runs a gate: `state` is `loaded`, `refused` (with `reason`: the gate refused the shed's policy; the shed is closed) or `down` (the gate does not hold the server's state: it is not running, is restarting or did not acknowledge; the shed is closed) |
+| `fence` | object | For a running shed that is not `open`, on a server that enforces network modes (Firecracker): the host rules' state. `state` is `open` (its rules are applied and verified and its TAP is up) or `closed` (the shed has no network for now), with `reason`, a code for this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for), `tap_down` (its TAP is down for now, for example a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name) or `fence_unverified` (the server's rules are not applied and verified). A client words the code and shows an unknown one as it is; the details are only in the server's log. A closed shed is never unguarded. A client reads an unknown `state` as closed. Added in v0.14; older servers omit it |
+
+### GET /api/sheds/{name}/network/log
+
+The gate's decisions for the shed that holds the name now, matched by name and creation time and never by name alone. Same callers as above, and the same `created_at` parameter.
+
+| Query | Default | Description |
+|-------|---------|-------------|
+| `limit` | `100` | How many lines, 1 or more; above `1000` is taken as `1000`. The **newest** lines that match are returned, newest first |
+| `verdict` | all | `allow`, `deny` or `would_deny`; a comma list, or the parameter repeated. `deny,would_deny` is "what was refused" |
+| `since` | none | RFC 3339: only lines from this time on |
+| `follow` | `false` | `true` streams instead of answering once (below) |
+| `created_at` | none | The shed's `created_at`; see above |
+
+A bad `limit`, `verdict`, `since`, `follow` or `created_at` is `400 INVALID_REQUEST`.
+
+```json
+{
+  "name": "bot",
+  "created_at": "2026-12-03T10:15:02Z",
+  "lines": [
+    {"ts": "2026-12-03T10:21:07Z", "event": "decision", "protocol": "tls",
+     "verdict": "deny", "reason": "not_in_rules", "host": "registry.example.test", "port": 443},
+    {"ts": "2026-12-03T10:20:59Z", "event": "close", "protocol": "tls",
+     "verdict": "allow", "reason": "closed", "host": "github.com", "port": 443,
+     "bytes_up": 1204, "bytes_down": 53210, "duration_ms": 1800}
+  ],
+  "truncated": false
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `lines` | array | Newest first; never null; empty for a shed that is not gated |
+| `lines[].ts` | string | When the gate decided or the connection closed |
+| `lines[].event` | string | `decision` (one per TLS or TCP connection, HTTP request or DNS query) or `close` (a connection the gate carried ended) |
+| `lines[].protocol` | string | `tls`, `http`, `tcp` or `dns` |
+| `lines[].verdict` | string | `allow`, `deny` or `would_deny` (audit on: allowed, and would have been refused) |
+| `lines[].reason` | string | The gate's reason, from a fixed vocabulary ([list](network.md#the-audit-log-and-shed-network-log)) |
+| `lines[].host`, `port` | string, int | The name and port asked for, when known |
+| `lines[].address` | string | The address the gate connected to, or (DNS) the addresses it answered, comma separated |
+| `lines[].qtype`, `rcode` | string | A DNS line's question type and the answer's code |
+| `lines[].bytes_up`, `bytes_down`, `duration_ms` | int | A `close` line's counts (`bytes_up` is shed to destination) |
+| `truncated` | bool | The read stopped at its bound before the start of the log with fewer lines than asked for: older matching lines may exist |
+
+A line carries no request content (no path, header or body) and does not name the shed or the log's own sequence number: the answer's `name` and `created_at` say which shed it is.
+
+**Follow.** With `follow=true` the response is `application/x-ndjson`, one JSON object per line. It starts with the newest `limit` matching lines, **oldest first**, then sends each new line as the gate writes it. The server polls the log about once a second and writes an empty line (`\n`) when nothing was sent for 20 seconds, so a client that went away is noticed. Where lines may be missing (the follow fell behind what one read of the log reaches, or the log rotated past its place or was started again) it writes `{"gap":true}` before the lines that go on from the newest; the ones between were not sent. The stream ends when the client goes, when the caller may no longer see the shed (its certificate expired, its key or client was removed), when the shed is deleted or its name taken again, and at once for a shed with no log. A follow sends no `truncated`.
+
+**Errors.**
+
+| Status | Code | When |
+|--------|------|------|
+| 400 | `INVALID_REQUEST` | A parameter is malformed |
+| 404 | `SHED_NOT_FOUND` | No such shed, a shed the caller may not see, or `created_at` names an earlier incarnation of the name |
+| 429 | `NETWORK_LOG_BUSY` | The server or the caller already runs as many log reads or follows as it may (8 reads and 32 follows at once on the server, 2 and 4 per caller). `Retry-After` is `1` second for a read and `5` for a follow |
+| 500 | `INTERNAL_ERROR` | The gate's audit log could not be read |
 
 ## Snapshots
 

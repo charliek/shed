@@ -10,7 +10,7 @@ This document outlines planned future enhancements for Shed.
 
 Follow-ups to service clients and the [network modes](reference/network.md) (see [Security](reference/security.md)):
 
-- **Gated mode** — a shed that reaches only the hosts in its rule sets, enforced on the host rather than cooperatively. The value `gated` is reserved and refused until a backend enforces it ([#205](https://github.com/charliek/shed/issues/205)).
+- **Gated mode beyond Firecracker, and TLS termination** — `gated` is enforced on Firecracker through the [gate](reference/network.md#gated-sheds). Still ahead: the same fence on VZ, path and method rules and credentials held at the gate (both need the gate to terminate TLS), and rules published by the account service.
 - **MSS clamping** on the host's forwarding path, for container traffic on a reduced-MTU path ([#202](https://github.com/charliek/shed/issues/202)).
 - **Per-certificate revocation** for service clients, by serial, instead of removing the whole client.
 - **Firecracker under its `jailer`** (chroot, namespaces, privilege drop), so a VMM escape is not root on the host.

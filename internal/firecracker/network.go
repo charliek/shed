@@ -109,9 +109,17 @@ func (nm *NetworkManager) Gateway() string {
 // the rare transient and never on the happy path.
 var tapRetryBackoffs = []time.Duration{50 * time.Millisecond, 150 * time.Millisecond}
 
-// CreateTAPDevice creates a TAP device and attaches it to the bridge,
-// retrying the whole sequence on transient netlink errors.
-func (nm *NetworkManager) CreateTAPDevice(name string) error {
+// CreateTAPDevice creates a TAP device, attaches it to the bridge and sets
+// it up, retrying the whole sequence on transient netlink errors.
+func (nm *NetworkManager) CreateTAPDevice(name string) error { return nm.createTAPDevice(name, true) }
+
+// CreateTAPDeviceDown is CreateTAPDevice leaving the device down (a gated
+// shed's, raised once the fence and the gate hold it).
+func (nm *NetworkManager) CreateTAPDeviceDown(name string) error {
+	return nm.createTAPDevice(name, false)
+}
+
+func (nm *NetworkManager) createTAPDevice(name string, up bool) error {
 	// context.Background: the retry waits are tiny and bounded
 	// (tapRetryBackoffs), so honoring a caller cancel mid-setup buys
 	// nothing, and keeping the signature stable avoids churning every
@@ -124,14 +132,14 @@ func (nm *NetworkManager) CreateTAPDevice(name string) error {
 		// attempt would clobber a same-name TAP owned by someone else
 		// (e.g. a peer shed-server on a shared bridge) that LinkAdd should
 		// instead surface as an EEXIST error.
-		return nm.createTAPDeviceOnce(name, attempt > 1)
+		return nm.createTAPDeviceOnce(name, attempt > 1, up)
 	})
 }
 
-// createTAPDeviceOnce performs a single TAP create + attach + up attempt.
+// createTAPDeviceOnce performs a single TAP create + attach (+ up) attempt.
 // On any failure it best-effort-removes the partially-created device so a
 // retry (or the caller) starts from a clean slate.
-func (nm *NetworkManager) createTAPDeviceOnce(name string, cleanLeftover bool) error {
+func (nm *NetworkManager) createTAPDeviceOnce(name string, cleanLeftover, up bool) error {
 	// On a retry, remove a leftover device from our own previous failed
 	// attempt (whose rollback LinkDel may itself have failed) so LinkAdd
 	// doesn't fail with EEXIST. Never on the first attempt: a pre-existing
@@ -181,6 +189,9 @@ func (nm *NetworkManager) createTAPDeviceOnce(name string, cleanLeftover bool) e
 		return fmt.Errorf("failed to attach TAP %s to bridge %s: %w", name, nm.bridgeName, err)
 	}
 
+	if !up {
+		return nil
+	}
 	// Bring up TAP device
 	if err := netlink.LinkSetUp(tapLink); err != nil {
 		cleanup()

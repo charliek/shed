@@ -3,6 +3,7 @@ package netpolicy
 import (
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,29 @@ var update = flag.Bool("update", false, "rewrite the golden files")
 func testConfig() Config {
 	return Config{ServerName: "mini3-dev", Bridge: "shed-br0", Gateway: "172.30.0.1"}
 }
+
+// labConfig is the config of the tests added with the gate (plan 043): a
+// server "lab-dev" with the gate's ports, user and resolver.
+func labConfig() Config {
+	c := withGate(testConfig())
+	c.ServerName = "lab-dev"
+	return c
+}
+
+// withGate is c with the gate's ports, user and resolver.
+func withGate(c Config) Config {
+	c.Gate, c.GateUID, c.GateUpstreams = testGatePorts, testGateUID, testGateUpstreams
+	return c
+}
+
+// testGateUID is the gate's user in the tests, and testGateUpstreams its
+// resolver (a systemd-resolved host's, in a blocked range).
+const testGateUID = 997
+
+var testGateUpstreams = []netip.AddrPort{netip.MustParseAddrPort("127.0.0.53:53")}
+
+// testGatePorts are the gate's default ports (plan 043 R5).
+var testGatePorts = GatePorts{HTTP: 15080, TLS: 15443, TCP: 15000, DNS: 15353}
 
 func mixedSheds() []Shed {
 	return []Shed{
@@ -52,9 +76,28 @@ func closedSheds() []Shed {
 	}
 }
 
+// gatedOnly is one gated shed with a 9P port.
+func gatedOnly() []Shed {
+	return []Shed{{Name: "agent", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: Gated, P9Ports: []uint16{41003}}}
+}
+
+// gatedSheds is a mix of every mode: two gated sheds (one with 9P ports), a
+// none, an isolated and an open one.
+func gatedSheds() []Shed {
+	return []Shed{
+		{Name: "web", TAP: "shed-tap-2", MAC: "02:FC:00:00:02:5A", IP: "172.30.0.4", Profile: Isolated},
+		{Name: "dev", TAP: "shed-tap-1", MAC: "02:FC:00:00:02:59", IP: "172.30.0.3", Profile: Open},
+		{Name: "vault", TAP: "shed-tap-3", MAC: "02:FC:00:00:02:5B", IP: "172.30.0.5", Profile: None, P9Ports: []uint16{41011}},
+		{Name: "agent", TAP: "shed-tap-0", MAC: "02:FC:00:00:02:58", IP: "172.30.0.2", Profile: Gated, P9Ports: []uint16{41007, 41003}},
+		{Name: "crawler", TAP: "shed-tap-4", MAC: "02:FC:00:00:02:5C", IP: "172.30.0.6", Profile: Gated},
+	}
+}
+
 func TestRenderGoldens(t *testing.T) {
 	withAllow := testConfig()
 	withAllow.AllowCIDRs = []string{"192.168.77.5/24", "10.20.0.0/16"}
+	labAllow := labConfig()
+	labAllow.AllowCIDRs = withAllow.AllowCIDRs
 	cases := []struct {
 		golden string
 		cfg    Config
@@ -65,6 +108,8 @@ func TestRenderGoldens(t *testing.T) {
 		{"no_guarded.nft", testConfig(), []Shed{{Name: "dev", TAP: "shed-tap-1", MAC: "02:fc:00:00:02:59", IP: "172.30.0.3", Profile: Open}}},
 		{"none_only.nft", testConfig(), []Shed{{Name: "vault", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: None, P9Ports: []uint16{41003}}}},
 		{"mixed_closed.nft", withAllow, closedSheds()},
+		{"gated_only.nft", labConfig(), gatedOnly()},
+		{"mixed_gated.nft", labAllow, gatedSheds()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.golden, func(t *testing.T) {
@@ -231,8 +276,11 @@ func TestParse(t *testing.T) {
 	if Open.Guarded() || !Isolated.Guarded() || !None.Guarded() || !Gated.Guarded() {
 		t.Error("Guarded")
 	}
-	if Open.Closed() || Isolated.Closed() || !None.Closed() || !Gated.Closed() {
+	if Open.Closed() || Isolated.Closed() || !None.Closed() || Gated.Closed() {
 		t.Error("Closed")
+	}
+	if Open.Strict() || Isolated.Strict() || !None.Strict() || !Gated.Strict() {
+		t.Error("Strict")
 	}
 }
 
@@ -251,26 +299,220 @@ func TestRenderNoClosedShedRendersNoClosedRules(t *testing.T) {
 	}
 }
 
-// A stored gated shed is fenced as none by this build: it is in closed4 (and
-// in every guarded set) and nothing redirects it anywhere.
-func TestRenderGatedIsFencedAsNone(t *testing.T) {
-	gated := Shed{Name: "g", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: Gated}
-	none := gated
-	none.Profile = None
-	a, err := Render(testConfig(), []Shed{gated})
+// A rule set with no gated shed has no gated set, no redirect and no output
+// chain, so every rule set without one is byte for byte what this build
+// rendered before gated sheds were (the older goldens hold the bytes), and
+// needs no gate ports.
+func TestRenderNoGatedShedRendersNoGatedRules(t *testing.T) {
+	noGate := labConfig()
+	noGate.Gate = GatePorts{}
+	for name, sheds := range map[string][]Shed{"isolated": mixedSheds(), "closed": closedSheds(), "none at all": nil} {
+		got, err := Render(noGate, sheds)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, unwanted := range []string{"gated", "gate", "type nat", "dnat", "redirect", "chain output", "15080", "15443", "15000", "15353"} {
+			if strings.Contains(got, unwanted) {
+				t.Errorf("%s: rendered %q with no gated shed", name, unwanted)
+			}
+		}
+	}
+}
+
+// A gated shed is not closed: it is in gated4 (and in every guarded set),
+// never in closed4, and its TCP and DNS are redirected to the gate's ports
+// on the gateway: 9P to its own ports is left alone, port 53 (UDP and TCP)
+// goes to DNS, 80 to HTTP, 443 to TLS and any other TCP to TCP, in that
+// order, at dstnat - 10, keyed on the bridge and the gated sources only.
+func TestRenderGatedRedirectsToTheGate(t *testing.T) {
+	cfg := labConfig()
+	cfg.Gate = GatePorts{HTTP: 25080, TLS: 25443, TCP: 25000, DNS: 25353}
+	script, err := Render(cfg, gatedSheds())
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := Render(testConfig(), []Shed{none})
+	chains := parseChains(t, script)
+	bridgeT, _ := parseTable(script, "bridge", "shed_lab_dev")
+	inetT, _ := parseTable(script, "inet", "shed_lab_dev")
+	if g := inetT.sets["gated4"]; g == nil || !sameElems(g.elems, []string{"172.30.0.2", "172.30.0.6"}) {
+		t.Errorf("gated4 = %v", g)
+	}
+	if g := bridgeT.sets["gated_ports"]; g == nil || !sameElems(g.elems, []string{`"shed-tap-0"`, `"shed-tap-4"`}) {
+		t.Errorf("gated_ports = %v", g)
+	}
+	if c := inetT.sets["closed4"]; c == nil || !sameElems(c.elems, []string{"172.30.0.5"}) {
+		t.Errorf("closed4 = %v; want the none shed only", c)
+	}
+	if g := inetT.sets["guarded4"]; g == nil || !sameElems(g.elems, []string{"172.30.0.2", "172.30.0.4", "172.30.0.5", "172.30.0.6"}) {
+		t.Errorf("guarded4 = %v", g)
+	}
+	if !strings.Contains(script, "type nat hook prerouting priority dstnat - 10; policy accept;") {
+		t.Error("the redirect does not run at dstnat - 10")
+	}
+	if pre := chains["inet shed_lab_dev/gated_pre"]; pre == nil || strings.Join(pre.rules, "|") != `iifname "shed-br0" ip saddr @gated4 jump to_gate` {
+		t.Errorf("gated_pre = %v", pre)
+	}
+	want := []string{
+		"ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow return",
+		"udp dport 53 ct mark set ct mark & 0xf1ffffff | 0x01000000 dnat ip to 172.30.0.1:25353",
+		"tcp dport 53 ct mark set ct mark & 0xf1ffffff | 0x01000000 dnat ip to 172.30.0.1:25353",
+		"tcp dport 80 ct mark set ct mark & 0xf2ffffff | 0x02000000 dnat ip to 172.30.0.1:25080",
+		"tcp dport 443 ct mark set ct mark & 0xf3ffffff | 0x03000000 dnat ip to 172.30.0.1:25443",
+		"meta l4proto tcp ct mark set ct mark & 0xf4ffffff | 0x04000000 dnat ip to 172.30.0.1:25000",
+	}
+	if tg := chains["inet shed_lab_dev/to_gate"]; tg == nil || strings.Join(tg.rules, "|") != strings.Join(want, "|") {
+		t.Errorf("to_gate = %v, want %v", tg, want)
+	}
+	if gi := chains["inet shed_lab_dev/gated_in"]; gi == nil || strings.Join(gi.rules, "|") != strings.Join([]string{
+		"ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept",
+		"ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x02000000 tcp dport 25080 accept",
+		"ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x03000000 tcp dport 25443 accept",
+		"ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x04000000 tcp dport 25000 accept",
+		"ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x01000000 meta l4proto { tcp, udp } th dport 25353 accept",
+		closedRefuseTCP,
+		closedRefuse,
+	}, "|") {
+		t.Errorf("gated_in is not its 9P, the redirected gate ports, then refusals: %v", gi)
+	}
+	if out := chains["inet shed_lab_dev/output"]; out == nil || strings.Join(out.rules, "|") != `oifname "shed-br0" ip daddr @gated4 jump gated_out|meta skuid 997 jump gate_egress` {
+		t.Errorf("output = %v; want the gated shed's delivery, then the gate's own traffic", out)
+	}
+	if g := chains["inet shed_lab_dev/gate_egress"]; g == nil || strings.Join(g.rules, "|") != strings.Join([]string{
+		"ct direction reply accept",
+		"ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept",
+		"fib daddr type local " + closedRefuseTCP,
+		"fib daddr type local " + closedRefuse,
+		"ip daddr @blocked4 " + closedRefuseTCP,
+		"ip daddr @blocked4 " + closedRefuse,
+		"meta nfproto ipv6 drop",
+	}, "|") {
+		t.Errorf("gate_egress is not the replies, its resolver as dialled, then the host's own addresses, the blocked ranges and IPv6 refused: %v", g)
+	}
+	if !strings.Contains(script, "type filter hook output priority filter; policy accept;") {
+		t.Error("output is not a filter chain on the output hook")
+	}
+	if g := chains["inet shed_lab_dev/gated_out"]; g == nil || strings.Join(g.rules, "|") != strings.Join([]string{
+		"ip saddr 172.30.0.1 ip daddr . tcp sport @host_allow accept",
+		"ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x02000000 tcp sport 25080 accept",
+		"ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x03000000 tcp sport 25443 accept",
+		"ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x04000000 tcp sport 25000 accept",
+		"ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x01000000 meta l4proto { tcp, udp } th sport 25353 accept",
+		closedAllowReset,
+		closedAllowUnreach,
+		"drop",
+	}, "|") {
+		t.Errorf("gated_out is not its 9P replies, the gate's replies, the refusals, then a drop: %v", g)
+	}
+	if post := chains["bridge shed_lab_dev/post"]; post == nil || strings.Join(post.rules, "|") != "oifname @closed_ports jump to_closed|oifname @gated_ports jump to_gated" {
+		t.Errorf("post = %v", post)
+	}
+	if tg := chains["bridge shed_lab_dev/to_gated"]; tg == nil || strings.Join(tg.rules, "|") != "ether type arp accept|"+gatedDeliverUnicast+"|drop" {
+		t.Errorf("to_gated is not ARP, unicast to the shed itself, then a drop: %v", tg)
+	}
+	// A gated shed's UDP is not refused by the bridge (its DNS is
+	// redirected): the bridge's UDP refusal is the closed sheds' alone.
+	if vi := chains["bridge shed_lab_dev/verify_ip"]; vi == nil || strings.Contains(strings.Join(vi.rules, "|"), "gated") {
+		t.Errorf("verify_ip = %v", vi)
+	}
+}
+
+// The gate's own traffic (gate_egress): rendered only with a gated shed
+// and a gate user; the replies to connections opened to the gate pass
+// first (another server's gate, as the same user, answering its own sheds);
+// each resolver is an exception as the destination dialled only (an IPv6
+// one in ip6); no gate user renders no chain and no jump (no gate can run
+// then).
+func TestRenderGateEgress(t *testing.T) {
+	if script, err := Render(labConfig(), mixedSheds()); err != nil || strings.Contains(script, "gate_egress") || strings.Contains(script, "skuid") {
+		t.Errorf("no gated shed: gate_egress rendered (%v):\n%s", err, script)
+	}
+	cfg := labConfig()
+	cfg.GateUpstreams = []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:5353"), netip.MustParseAddrPort("[::1]:53")}
+	script, err := Render(cfg, gatedOnly())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a != b {
-		t.Errorf("gated renders differently from none:\n%s", a)
+	chains := parseChains(t, script)
+	g := chains["inet shed_lab_dev/gate_egress"]
+	if g == nil || len(g.rules) != 8 || g.rules[0] != "ct direction reply accept" ||
+		g.rules[1] != "ct original ip daddr 10.0.0.2 ip daddr 10.0.0.2 meta l4proto { tcp, udp } th dport 5353 accept" ||
+		g.rules[2] != "ct original ip6 daddr ::1 ip6 daddr ::1 meta l4proto { tcp, udp } th dport 53 accept" {
+		t.Errorf("gate_egress = %v", g)
 	}
-	for _, unwanted := range []string{"type nat", "redirect", "dnat"} {
-		if strings.Contains(a, unwanted) {
-			t.Errorf("rendered %q for a gated shed", unwanted)
+	cfg.GateUID = 0
+	script, err = Render(cfg, gatedOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(script, "gate_egress") || strings.Contains(script, "skuid") {
+		t.Errorf("no gate user: gate_egress rendered:\n%s", script)
+	}
+}
+
+// The gate's ports must all be set, and differ, when a gated shed is
+// rendered.
+func TestRenderGatedNeedsTheGatePorts(t *testing.T) {
+	for name, p := range map[string]GatePorts{
+		"none":       {},
+		"no dns":     {HTTP: 15080, TLS: 15443, TCP: 15000},
+		"same ports": {HTTP: 15080, TLS: 15080, TCP: 15000, DNS: 15353},
+	} {
+		cfg := labConfig()
+		cfg.Gate = p
+		if _, err := Render(cfg, gatedOnly()); err == nil {
+			t.Errorf("%s: rendered", name)
+		}
+	}
+}
+
+// Each redirect marks its connection with the listener it chose, keeping
+// every other bit of the mark; gated_in and gated_out accept a gate port
+// only with the mark of the listener on that port. So the four listeners
+// have four distinct marks, all in the gate's bits.
+func TestRenderGatedMarksNameTheListener(t *testing.T) {
+	script, err := Render(labConfig(), gatedOnly())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chains := parseChains(t, script)
+	set := map[string]string{} // gate port -> mark the redirect sets
+	for _, r := range chains["inet shed_lab_dev/to_gate"].rules {
+		var mask, val uint32
+		var port string
+		i := strings.Index(r, "ct mark set ")
+		if i < 0 {
+			continue
+		}
+		if _, err := fmt.Sscanf(r[i:], "ct mark set ct mark & 0x%x | 0x%x dnat ip to 172.30.0.1:%s", &mask, &val, &port); err != nil {
+			t.Fatalf("to_gate rule %q: %v", r, err)
+		}
+		if val&^gateMarkMask != 0 || val == 0 || mask != ^gateMarkMask|val {
+			t.Errorf("to_gate rule %q does not set only the gate's bits", r)
+		}
+		mark := fmt.Sprintf("0x%08x", val)
+		if prev, ok := set[port]; ok && prev != mark {
+			t.Errorf("port %s is marked %s and %s", port, prev, mark)
+		}
+		set[port] = mark
+	}
+	want := map[string]string{"15353": "0x01000000", "15080": "0x02000000", "15443": "0x03000000", "15000": "0x04000000"}
+	if fmt.Sprint(set) != fmt.Sprint(want) {
+		t.Fatalf("to_gate marks = %v, want %v", set, want)
+	}
+	for chain, dir := range map[string]string{"gated_in": "dport", "gated_out": "sport"} {
+		got := map[string]string{}
+		for _, r := range chains["inet shed_lab_dev/"+chain].rules {
+			if !strings.Contains(r, "ct status dnat") {
+				continue
+			}
+			_, after, _ := strings.Cut(r, "ct mark & 0x0f000000 == ")
+			mark, rest, _ := strings.Cut(after, " ")
+			_, port, _ := strings.Cut(rest, dir+" ")
+			port, _, _ = strings.Cut(port, " ")
+			got[port] = mark
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s accepts %v, want %v", chain, got, want)
 		}
 	}
 }
@@ -482,6 +724,101 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 	}
 }
 
+// R13 for gated sheds: no rule accepts a gated shed's packet because its
+// connection is established. In every chain, every rule matching @gated4 (or
+// @gated_ports) comes before any rule that accepts established connections
+// (itself or through a jump), the chains they jump to accept nothing
+// established and end in a verdict that stops everything, and forward
+// refuses what a gated shed sends and drops what would reach it before the
+// established accept. gated_in admits only its own 9P ports and what was
+// redirected to the gate.
+func TestRenderGatedRulesPrecedeEstablishedAccepts(t *testing.T) {
+	for name, sheds := range map[string][]Shed{"gated only": gatedOnly(), "mixed": gatedSheds()} {
+		t.Run(name, func(t *testing.T) {
+			script, err := Render(labConfig(), sheds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chains := parseChains(t, script)
+			matched := 0
+			for key, c := range chains {
+				firstEstablished := -1
+				for i, r := range c.rules {
+					if acceptsEstablished(chains, c.table, r, map[string]bool{}) {
+						firstEstablished = i
+						break
+					}
+				}
+				for i, r := range c.rules {
+					if !strings.Contains(r, "@gated4") && !strings.Contains(r, "@gated_ports") {
+						continue
+					}
+					matched++
+					if firstEstablished >= 0 && i > firstEstablished {
+						t.Errorf("%s: rule %d %q comes after the established accept %q", key, i, r, c.rules[firstEstablished])
+					}
+					fields := strings.Fields(r)
+					if len(fields) >= 2 && fields[len(fields)-2] == "jump" {
+						target, ok := chains[c.table+"/"+fields[len(fields)-1]]
+						if !ok {
+							t.Fatalf("%s: %q jumps to a chain that does not exist", key, r)
+						}
+						for _, tr := range target.rules {
+							if acceptsEstablished(chains, c.table, tr, map[string]bool{}) || strings.Contains(tr, "ct state") {
+								t.Errorf("%s: %q jumps to a chain with %q", key, r, tr)
+							}
+						}
+						last := target.rules[len(target.rules)-1]
+						if target.name != "to_gate" && last != "drop" && last != closedRefuse {
+							t.Errorf("%s: %q jumps to %s, which does not end in a verdict that stops everything", key, r, target.name)
+						}
+					}
+				}
+			}
+			if matched < 7 {
+				t.Errorf("only %d rules match the gated sets:\n%s", matched, script)
+			}
+			fwd := chains["inet shed_lab_dev/forward"]
+			var gatedFwd []string
+			for _, r := range fwd.rules {
+				if strings.Contains(r, "@gated4") {
+					gatedFwd = append(gatedFwd, r)
+				}
+			}
+			if strings.Join(gatedFwd, "|") != strings.Join([]string{"ip saddr @gated4 " + closedRefuseTCP, "ip saddr @gated4 " + closedRefuse, "ip daddr @gated4 drop"}, "|") {
+				t.Errorf("forward's gated rules = %v", gatedFwd)
+			}
+			if fwd.rules[0] != tapDrop {
+				t.Errorf("forward does not open with the TAP drop: %v", fwd.rules)
+			}
+			in := chains["inet shed_lab_dev/input"]
+			gi, gu := -1, -1
+			for i, r := range in.rules {
+				if strings.Contains(r, "@gated4 jump gated_in") {
+					gi = i
+				}
+				if strings.Contains(r, "@guarded4 jump guarded_in") {
+					gu = i
+				}
+			}
+			if in.rules[0] != tapDrop || gi < 1 || gu != gi+1 {
+				t.Errorf("input does not drop the TAPs, then reach gated_in just before guarded_in: %v", in.rules)
+			}
+			// Every accept of gated_in and gated_out is its own 9P port, or
+			// a connection this fence redirected to the gate (ct status dnat,
+			// and the gate's bits of the mark) on one of its ports.
+			for _, chain := range []string{"gated_in", "gated_out"} {
+				for _, r := range chains["inet shed_lab_dev/"+chain].rules {
+					if strings.HasSuffix(r, "accept") && !strings.Contains(r, "@host_allow") && !strings.Contains(r, "tcp flags") && !strings.Contains(r, "icmp type") &&
+						(!strings.Contains(r, "ct status dnat") || !strings.Contains(r, "ct mark & 0x0f000000 == ")) {
+						t.Errorf("%s accepts %q", chain, r)
+					}
+				}
+			}
+		})
+	}
+}
+
 // The parser itself sees the established accepts the check relies on.
 func TestParseChainsSeesTheEstablishedAccepts(t *testing.T) {
 	script, err := Render(testConfig(), mixedSheds())
@@ -513,17 +850,19 @@ const tapDrop = `iifname @guarded_ports drop`
 // guarded_ports holds exactly the guarded sheds' TAPs, as the bridge
 // table's does: no wildcard, so an open shed's TAP, another interface of
 // the host and another server's TAPs are not in it. The bridge table's
-// post chain exists only with a closed shed.
+// post chain exists only with a closed or a gated shed.
 func TestRenderDropsTAPIngressFirst(t *testing.T) {
 	withOpen := append(mixedSheds(), Shed{Name: "pub", TAP: "shed-tap-9", MAC: "02:fc:00:00:02:61", IP: "172.30.0.11", Profile: Open})
 	for name, sheds := range map[string][]Shed{
 		"isolated only": withOpen,
 		"none only":     {{Name: "vault", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: None}},
 		"mixed":         closedSheds(),
+		"gated only":    gatedOnly(),
+		"mixed gated":   gatedSheds(),
 		"no guarded":    nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			script, err := Render(testConfig(), sheds)
+			script, err := Render(withGate(testConfig()), sheds)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -546,7 +885,7 @@ func TestRenderDropsTAPIngressFirst(t *testing.T) {
 				if s.Profile.Guarded() {
 					want = append(want, fmt.Sprintf("%q", s.TAP))
 				}
-				closed = closed || s.Profile.Closed()
+				closed = closed || s.Profile.Closed() || s.Profile == Gated
 			}
 			bridgeT, _ := parseTable(script, "bridge", "shed_mini3_dev")
 			inetT, _ := parseTable(script, "inet", "shed_mini3_dev")
@@ -560,7 +899,7 @@ func TestRenderDropsTAPIngressFirst(t *testing.T) {
 				}
 			}
 			if _, ok := chains["bridge shed_mini3_dev/post"]; ok != closed {
-				t.Errorf("post chain rendered = %v, want %v (a closed shed exists)", ok, closed)
+				t.Errorf("post chain rendered = %v, want %v (a closed or gated shed exists)", ok, closed)
 			}
 		})
 	}

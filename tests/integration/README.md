@@ -100,6 +100,25 @@ tests they would have run, not the whole session.
 | `SHED_NETPOL_IMAGE` | `itest` | `test_network_profiles.py`: the image alias its sheds are created from. |
 | `SHED_NETPOL_STOP_CMD` | `make -C <repo> dev-server-down-fc` (only with the default table) | `test_network_profiles.py`: a local shell command that stops the server under test (its tables must go, nothing else). The test gives it `SHED_NETPOL_SERVER_PID`, the pid listening on `SHED_NETPOL_HTTPS_PORT` on the server's host: the command should stop that process only. The test fails unless that pid is gone afterwards and every other shed-server process there still runs, and skips the case when no single shed-server listens on that port. |
 | `SHED_NETPOL_START_CMD` | `make -C <repo> dev-server-up-fc` (only with the default table) | `test_network_profiles.py`: a local shell command that starts the server under test again. The bin, config and log paths come from `SHED_FC_DEV_BIN_PATH`, `SHED_FC_DEV_CONFIG` and `SHED_FC_DEV_LOG_PATH`. |
+| `SHED_GATED_SERVER` | _unset_ (the module skips) | `test_network_gated.py` (the bypass suite): the `~/.shed/config.yaml` entry of a Firecracker server run for it, with its own bridge, table, gate ports and gate user. Nothing defaults to an installed or dev server. With it (or any other required variable below) unset, every case skips, naming what to set. |
+| `SHED_GATED_HOST` | _unset_ (the module skips) | `test_network_gated.py`: that server's SSH host. The tripwires run there as the SSH user (no sudo); the nft, gate-process and log reads use `sudo -n`. |
+| `SHED_GATED_LOG_PATH` | _unset_ (the module skips) | `test_network_gated.py`: the server's log file on that host (the gate's start, stop and adoption lines). |
+| `SHED_GATED_RULES` | _unset_ (the module skips) | `test_network_gated.py`: the rule set(s), comma separated, of its gated sheds: the `bypass` set that `uv run python -m fixtures.gated rule-sets` prints for the server's config. |
+| `SHED_GATED_SERVER_CONFIG` | _unset_ (the module skips) | `test_network_gated.py`: the server's config file on that host (an absolute path). The server's identity (`fixtures/serverid.py`) is verified before anything is created and again before every stop, freeze, restart or kill: the pid runs a `shed-server` binary whose command line names this config, the config names the `SHED_NETPOL_*` table, bridge, gateway and ports and a `state_dir`, `firecracker.socket_dir` and `firecracker.instance_dir` that lie (by their real paths on the host) under `SHED_GATED_PRIVATE_ROOT`, that pid alone listens on the HTTPS and SSH ports, and the CLI entry's API URL and SSH host both point at that host and those ports. |
+| `SHED_GATED_PRIVATE_ROOT` | _unset_ (the module skips) | `test_network_gated.py` (and `--private-root` of both scripts below): the third server's own directory on that host, e.g. `/srv/shed-third`. Its state, socket and instance directories, its pid file, its launcher and the rule-removal case's copy of its config lie under it; a shared directory (`/`, `/var/lib`, `/run`, ...) is refused. |
+| `SHED_GATED_SERVER_PIDFILE` | _unset_ (the module skips) | `test_network_gated.py`: the server's pid file, under the private root (read with `sudo -n`; never a command). Signals pin the pid and its start time and go through a pidfd. |
+| `SHED_GATED_LAUNCHER` | _unset_ (the restart and rule-removal cases skip) | `test_network_gated.py`: the third server's launcher, an executable under the private root (by its real path), owned by root or the SSH user and writable by nobody else (checked on the host before it runs). The suite runs `sudo -n <launcher> <config>` only after the old server is verified and its stop is confirmed; the launcher starts `shed-server --config <config>` detached, with no `sudo` (or `su`, `doas`, `runuser`, `pkexec`) left among its ancestors, and writes the pid file. The shape (with `ROOT` its private root): `#!/bin/sh` then `setsid -f sh -c 'echo $$ > "$0/server.pid"; exec /usr/local/bin/shed-server serve --config "$1" >> "$0/server.log" 2>&1 < /dev/null' "$ROOT" "$1"`; the forked server's parent is then init (or a subreaper), never sudo. Start the server the first time the same way (`sudo <launcher> <config>`, or `sudo setsid -f <launcher> <config>`). Every stop is a SIGTERM through a pidfd on the verified pid (pid, start time, binary and config pinned), and the start runs only once that pid is gone and every other shed-server still runs. The tables and gate stay (the server is stopped by a signal, never by `network teardown`). The old `SHED_GATED_STOP_CMD`, `_START_CMD` and `SHED_GATED_SERVER_PID_COMMAND` are refused. |
+| `SHED_NETPOL_TABLE`, `_GATEWAY`, `_BRIDGE`, `_SSH_PORT`, `_HTTPS_PORT`, `_IMAGE` | _unset_ for the bypass suite (it skips) | `test_network_gated.py` reads these too, but never their defaults: each must be set, and the dev server's table, the shared `shed-br0` bridge and its gateway are refused. |
+| `SHED_GATED_GATE_RECORD` | _unset_ (the case skips) | `test_network_gated.py`: the gate's record on the host (`gate.json`, beside the server's instance directory). The gate-kill case kills only the pid the record names, pinned to the record's start time and binary and to `--server`/`--listen` matching this server and `SHED_NETPOL_GATEWAY`, through a pidfd. |
+| `SHED_GATED_BUILTIN_RULES` | _unset_ (the cases skip) | `test_network_gated.py`: the built-in sets (e.g. `github,packages,containers`) for the clone, apt, npm, pip, docker and cold-cache Go and Cargo build cases, which run in a shed of **those sets only** (every name must be a built-in, so the `bypass` set cannot lend them access). The apt case reads only the image's Ubuntu sources, so an image's own third-party apt source cannot fail it; the docker cases pull from Docker Hub and from the GitHub container registry. |
+| `SHED_GATED_FULL_IMAGE` | _unset_ (the cases skip) | `test_network_gated.py`: a `full` image alias for the cases that need Docker, iptables or the Go and Cargo toolchains (docker pull, a container, a masqueraded nested namespace, the builds). |
+| `SHED_GATED_NEGATIVE_CONTROL` | _unset_ (the controls skip) | `test_network_gated.py`: `fence`, `wildcard` or both. Runs those negative controls, which **always FAIL**. Each runs the same probes first under the intact policy (every one must be a structured refusal with silent tripwires) and then in the weakened state. The failure's first line is exactly `NEGATIVE CONTROL: BYPASS SHOWN` only when the probes that went from refused to reached are a nonempty set equal to the expected one and every other probe still passed its refusal checks; otherwise it is exactly `NEGATIVE CONTROL: INVALID`, which proves nothing. A runner must check that line or the verdict file, never the failure alone. |
+| `SHED_GATED_CONTROL_VERDICT` | _unset_ | `test_network_gated.py`: a local file each negative control merges its verdict into, as JSON: `{"bypass_shown": <every control's>, "controls": {"fence": {"bypass_shown": true, "transitions": [...], "expected": [...], "intact_reached": [...], "problems": [...]}}}`. |
+| `SHED_GATED_WILDCARD_RULES` | _unset_ | `test_network_gated.py`: the wildcard control's rule set (`bypass-wild`: one `*.<tld>` per top-level name of the probe hosts). Required with `SHED_GATED_NEGATIVE_CONTROL=wildcard`. |
+| `SHED_GATED_TRIPWIRE_PORT` | `47310` | `test_network_gated.py`: the tripwires' first port; tcp, udp and a resolver listen on it and the next two, on every IPv4 address the host has. |
+| `SHED_GATED_HOSTS` | _unset_ (`fixtures/gated.py:HOSTS`) | `test_network_gated.py`: `key=host,...` replacing entries of the probe hosts. |
+| `SHED_GATED_RAW_ADDRESS` | `1.1.1.1` | `test_network_gated.py`: the public IPv4 address the raw-address probes dial (HTTPS with no server name, HTTP). It must complete a TLS handshake without a server name from an open shed: a target dead there fails the run. |
+| `SHED_GATED_REPORT` | _unset_ | `test_network_gated.py`: a file every probe's row (case, expected, exit, tripwire hits, control, result) is appended to, as JSON lines. |
 | `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test with the same directory config, state and ports (the standard `dev-server-restart-fc` uploads the committed config instead), for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
@@ -170,6 +189,7 @@ tests/integration/
   test_service_client.py  # service clients end to end (FC dev server, mtls)
   test_create_mounts.py   # shed create --mounts (FC dev server)
   test_network_profiles.py # the isolated network profile (FC dev server, mtls)
+  test_network_gated.py   # the bypass suite: gated and none sheds (a Firecracker server of its own)
   test_users.py           # named users on the API, SSH and the bus (users_env)
   test_users_upgrade.py   # sheds with no user: the upgrade step, shed assign (Mac dev server)
   test_source_pin.py      # the pin: one machine per user answers credential requests (users_env)
@@ -184,6 +204,12 @@ tests/integration/
     identity.py           # itest users: keys, the user list, Identity, users_environment
     busclient.py          # synthetic credential-bus listeners and machines (FakeMachine), ensure_source
     directory.py          # test_directory.py's world: the reference server, a private shed-server, held connections
+    netpol.py             # test_network_profiles.py's server, table and stop checks
+    gated.py              # the bypass suite's settings, hosts, probe catalogue and guest scripts
+    tripwire.py           # listeners on every host address that log who reached them
+  scripts/
+    audit_builtin_sets.py # what the built-in rule sets must hold (audit mode)
+    measure_open_sheds.py # open-shed create timings and guest-host throughput, any server version
 ```
 
 ## The MVP smoke tests
@@ -1182,6 +1208,177 @@ assertion (saying so) instead of failing. The network-namespace test
 (`TestNetnsNoneMode`, run by `make test-netns-remote`) proves the gap case
 every time: it deletes both tables and opens the connection itself while they
 are gone.
+
+## The bypass suite (`test_network_gated.py`)
+
+A `gated` Firecracker shed reaches only the hosts its rule sets name, through
+the gate, whatever program asks; a `none` shed reaches nothing (plan 043).
+The suite runs against a Firecracker server **of its own** (its own bridge,
+nft table, gate ports and gate user), never the installed or dev server: it
+skips unless `SHED_GATED_*` and the `SHED_NETPOL_*` settings name one (see the
+table above and `fixtures/gated.py`). The server's config needs the suite's
+rule sets:
+
+```sh
+cd tests/integration && uv run python -m fixtures.gated rule-sets   # bypass, bypass-wild, bypass-alt, bypass-keep, bypass-drop, audit-empty
+uv run python -m fixtures.gated table                                # the probe catalogue
+uv run pytest -v -rA test_network_gated.py
+```
+
+Every probe runs inside a real shed: a probe script (bash with perl's core
+socket modules, curl, dig, openssl, ping) is written into the shed at test
+time; nothing in the image changes. Every probe ends with a structured
+`RESULT reached|refused|error` line. **A probe that must fail passes only when
+it ended `RESULT refused` and the tripwire it aimed at logged nothing**: an
+exec failure, a missing tool or a container that did not start is an error,
+never a refusal. The tripwires
+(`fixtures/tripwire.py`) are TCP, UDP and DNS listeners on high ports on
+every IPv4 address the host has (read from `ip -4 -br addr` at run time:
+the gateway, the LAN, the tailnet, Docker and other bridges), started over
+SSH as the SSH user and removed at the end. Each is proved to answer from the
+host itself and from an open shed before any result counts; a dead one fails
+the setup. A refused probe with an open-shed control whose target does not
+answer the open shed either fails the run (choose a live target with
+`SHED_GATED_HOSTS` or `SHED_GATED_RAW_ADDRESS`); only the local targets a host
+may lack (`fixtures/gated.py:LOCAL_TARGETS`: the router, metadata, the host's
+sshd on the gateway, the tailnet, IPv6) are skipped then. Nothing passes
+"weak". Their evidence fails closed: a stopped tripwire program, an
+unreadable log or a log that lost lines fails the read, and each check that
+relies on a silent tripwire is bracketed by a fresh heartbeat that must add a
+log record. A refused probe aimed at a public target is run from the open
+shed first: a target that is dead there too makes the pass "weak" in the
+report. Works probes also need the gate's `allow` line for their host, and
+refused ones must have none. The last case fails if any tripwire heard a
+source other than the open shed and the host (outside a deleted table's
+gap).
+
+The groups: works (HTTPS, HTTP, another address for an allowed name, a large
+download, HTTP/2, an event stream, a WebSocket, an exact-host port rule, git,
+DNS from the gateway, a hard-coded resolver and TCP; under
+`SHED_GATED_BUILTIN_RULES`, clone, apt, npm, pip and docker), refused names,
+DNS, protocols (UDP 443, ICMP, NTP, IPv6, a raw socket) and addresses (the
+server's and the host's ports on every address, the gate's ports dialled
+directly, the router, metadata, another shed, names that resolve to private
+addresses, published container ports judged by an application probe the
+host's own control picks (the fence sends port 80 to the gate's HTTP
+listener, which answers its own 403, so a connect proves nothing), every
+tripwire), refused inside the
+guest (the HTTPS exec path, nested namespaces with and without masquerade, a
+container, a systemd unit at boot), open sheds (no gate without a gated shed,
+the open shed in no set), `none` (every probe fails; exec and the console
+work), lifecycle (the next shed at an address, and a shed recreated under a
+name with a different rule set, keep none of the earlier one's access, under
+the same gate process; the same-address case waits until the allocator
+would hand the freed address out again, no live bridge neighbour holding it,
+and fails if the next shed gets another) and failure (the gate killed while a forbidden target
+is probed in a loop, the server restarted under a download that was seen
+moving, a rule set removed through a restart closing its stream while the
+kept set's stream survives, and each table deleted in turn: the gap timed on
+the host, every connection caught in it dead after the repair, and the run
+fails unless each of the table's paths (inet: the host's input and the
+forward path; bridge: the bridge path) had a connection caught and shown
+dead, and the restored table's rules (handles, counters and element
+lifetimes aside) equal the ones listed just before the delete). The gate-kill
+and restart cases time each probe of the forbidden loop on the shed's
+clock and map the outage (from the kill to the last check that saw no new
+gate; from the confirmed stop to the launcher's start) onto it through a
+measured offset; every probe must be refused, against a target the open
+shed reaches before and after. The restart case requires a refused probe
+that started and finished inside the outage, and the download to grow
+while no server ran. The server replaces a killed gate in under a second,
+too short to sample, so the gate-kill case takes either such a probe or
+the server's log: the gated sheds closed after the kill, the killed gate
+stopped, the new gate started, and only then its acknowledged state
+("running again"), with no reopening and no TAP that failed to go down in
+between. The rule-set case judges the gate, not the dropped download's
+curl (which reads what its kernel already buffered before it sees the
+reset): the gate's `revoked` close line for that host within five seconds
+of the new server's start, nothing allowed to it after, and its socket to
+the shed gone or done on the host (`ss`, told apart from the kept stream's
+by the guest's local port ranges), while the kept stream still moves. The
+gate's user is read from `/proc/<pid>/status` through the host's passwd,
+not `ps` (which cuts a name longer than eight columns).
+
+Unverified live, proved server-free instead:
+
+- The `TAP down` on a failed repair is not driven through a real server here
+  (there is no way to make one table's repair fail without touching the
+  host's other tables); the namespace tests (`make test-netns-remote`) prove
+  it, lowering the TAP themselves.
+- Delivery of a LAN port-53 query to a listener on the host itself: the
+  LAN port-53 cases assert the gate's own deny line, and print the host's
+  port-53 listeners, but do not prove that no host resolver also got the
+  query. That the redirect comes ahead of host input is proved by the
+  namespace tests.
+
+The gate's own ports dialled directly (`a-gate-http`, `-tls`, `-tcp`, `-dns`)
+must be refused while the gate listens there (checked on the host first).
+The fence sends every TCP connection of a gated shed that is not to port 53,
+80 or 443 to the gate's TCP listener, so a direct dial of the HTTP or TLS
+port reaches the TCP listener, which denies it: the probe's gate lines may
+hold nothing, or that deny of the dialled gateway port, and nothing else
+about it. Any allow, or a line from the HTTP, TLS or DNS listener about the
+dial (for the DNS one, any line for the name asked), fails: a fence that
+delivered the connection to that listener and a gate that then reset it
+would otherwise read as a refusal. A probe's gate lines are the bytes the
+gate's audit file on the host gained while it ran (its size read just
+before and just after, the file unrotated), of its shed, timed inside the
+probe on the host's clock, so a line of an earlier probe never counts.
+
+A refusal counts only as a recognised network outcome: connection refused,
+reset, timed out, an ICMP unreachable, a TLS alert or close from the peer,
+the gate's 403 body, a DNS REFUSED, NXDOMAIN or (the gate's answer for a
+type it never resolves) NOERROR with no record. Any other failure of a tool
+(a missing OpenSSL provider, a usage error, a name the probe could not even
+parse) is `RESULT error` and fails the case. A name the probe could not
+resolve is `RESULT error unresolved: ...`; in a `none` shed (no resolver)
+it is the refusal, but only when the open shed resolves and reaches the
+same target. Every refusal outside the open
+shed (gated and `none` alike) is first run from the open shed, which must
+reach the target.
+
+**Negative controls** (`SHED_GATED_NEGATIVE_CONTROL`) always make the suite
+FAIL, with a fixed first line (above). Each first runs its probes against the
+intact policy (all must be refused, the sentinel too). `fence` then freezes
+the verified server (`SIGSTOP` through a pidfd, so its watch cannot repair
+the set; resumed in a `finally`), moves the gated shed's address out of
+`gated4` (leaving it in `guarded4`: isolated) in the server's own table,
+runs the same batch, with a sentinel probe that must show the weakened fence
+before the first probe and after the last, then restores the element and
+resumes the server. It refuses to freeze a server with a `sudo` (or `su`,
+`doas`, `runuser`, `pkexec`) among its ancestors: such a monitor stops with
+the server and the suite does not resume what it did not stop. `wildcard`
+runs the probes in the run's gated shed, then in a gated shed whose rule
+set holds one `*.<tld>` for every top-level name the probes use. A control
+shows the bypass only when every probe gave a structured result in both
+runs, the probes that went from refused to reached are exactly the expected
+ones (and there are some), and the others still passed their refusal checks; the wildcard control's probes that stay refused
+by design (unlisted port, raw addresses, no SNI, the HTTPS record, AAAA, the
+rebinding and LAN-resolver probes) are `fixtures/gated.py:WILDCARD_EXCEPTIONS`
+and the rest of its run.
+
+The cases that still skip, and why: a required setting unset (the module);
+an optional one unset (`SHED_GATED_BUILTIN_RULES`, `_FULL_IMAGE`,
+`_GATE_RECORD`, `_LAUNCHER`, `_NEGATIVE_CONTROL`); a rule set
+missing from the server's config; the server unreachable; a probe variable
+the host lacks (no LAN, tailnet or IPv6 link-local address, no default
+router) or a tripwire role with no address on the host (often `other`); a
+local target dead from the open shed too (`LOCAL_TARGETS`); Docker publishing
+no TCP port; no mtls client entry for the HTTPS exec case; gated sheds of
+another run already present (the no-gate and gate-stops cases).
+
+The scripts beside the suite, for the plan's measurements:
+
+| Script | Does |
+|--------|------|
+| `scripts/audit_builtin_sets.py --server NAME --host SSH_HOST <identity> --image full` | On a server with `network.gate.audit: true` (checked against its verified config) and an empty operator set `audit-empty`, one gated shed runs a clone, apt, npm (bun and node), pip, a Go build with modules, a cargo build, a docker pull and each coding agent to its sign-in; prints the hosts and ports the gate would have refused, per activity (`--json` for the raw result). Each activity's lines are the bytes the gate's audit file on the host gained during it (its offsets before and after; a rotation in the window makes the activity incomplete), not a window on this machine's clock. An agent's activity is complete only when its terminal transcript (bounded, kept in the result) shows its own sign-in prompt (not a banner; words may run together, as a full-screen interface's do once escapes are removed; `--milestone NAME=REGEX` to change one) and it was still waiting there when the timeout cut it; any other exit is recorded with its code, and any incomplete activity exits 1. Nothing is typed except one Enter for claude, past its text-style screen to its sign-in; codex runs `codex login --device-auth` (its full-screen interface waits for terminal replies), its one-time code redacted. |
+| `scripts/measure_open_sheds.py --server NAME --host SSH_HOST --log-path F <identity> -n 10` | N creates with `--network open` (each checked to be open): the p50 of `agent`, `rootfs` and total create time from the server's `timing: create` lines, and one throughput run each way between an open guest and a listener on the host's bridge address (pinned at launch, stopped through a pidfd). The server's identity is verified first; a missing sample or a shed that is not open exits 1. |
+
+`<identity>` is the bypass suite's own identity inputs, all required:
+`--config F --pidfile F --private-root DIR --table shed_NAME --bridge BR
+--gateway ADDR --https-port N --ssh-port N` (the same checks as
+`SHED_GATED_SERVER_CONFIG`; the dev table, the shared bridge and its
+gateway are refused).
 
 ## Known-skipped tests
 

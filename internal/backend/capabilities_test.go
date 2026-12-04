@@ -81,7 +81,8 @@ func TestSupportsNetworkProfile(t *testing.T) {
 		{"firecracker open", newFCLike(), config.NetworkProfileOpen, true},
 		{"firecracker isolated", newFCLike(), config.NetworkProfileIsolated, true},
 		{"firecracker none", newFCLike(), config.NetworkProfileNone, true},
-		{"firecracker gated (not yet)", newFCLike(), config.NetworkProfileGated, false},
+		{"firecracker gated", newFCLike(), config.NetworkProfileGated, true},
+		{"vz gated", typedBackend{typ: TypeVZ}, config.NetworkProfileGated, false},
 		{"guarded firecracker none", NewGuard(newFCLike()), config.NetworkProfileNone, true},
 		{"firecracker type without the interface offers open alone", typedBackend{typ: TypeFirecracker}, config.NetworkProfileIsolated, false},
 		{"vz open", typedBackend{typ: TypeVZ}, config.NetworkProfileOpen, true},
@@ -111,7 +112,7 @@ func TestNetworkModes(t *testing.T) {
 		want    []string
 	}{
 		{"nil backend", nil, nil},
-		{"firecracker", NewGuard(newFCLike()), []string{"open", "isolated", "none"}},
+		{"firecracker", NewGuard(newFCLike()), []string{"open", "isolated", "gated", "none"}},
 		{"vz", typedBackend{typ: TypeVZ}, []string{"open"}},
 		{"remote", newRemoteLike(), []string{"open", "isolated"}},
 	} {

@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // FileName is the store's file name in shed-server's backend state
@@ -62,7 +64,7 @@ var _ Bindings = (*FileBindings)(nil)
 // to connect is bound, and each user should check `shed source status` and
 // move it with `shed source use` if it is not the machine they want.
 func OpenFileBindings(path string, opts Options) (fb *FileBindings, created bool, err error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, false, createError(path, err)
 	}
 	lock, err := lockStore(path)
@@ -189,7 +191,7 @@ func writeFileDurable(path string, data []byte) error {
 // writeDurable is writeFileDurable with its two syncs given (tests fail them).
 func writeDurable(path string, data []byte, syncFile func(*os.File) error, syncDirectory func(string) error) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")

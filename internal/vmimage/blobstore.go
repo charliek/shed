@@ -25,6 +25,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // DigestPrefix is the algorithm prefix for image digests. Always "sha256:".
@@ -143,7 +145,7 @@ func SetTag(imagesDir, tag, digest string) error {
 	}
 
 	dir := filepath.Join(imagesDir, tagsDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating tags dir: %w", err)
 	}
 
@@ -292,7 +294,7 @@ func fsyncDir(path string) error {
 // acquireFileLock acquires an exclusive flock on the given path.
 // The lock is automatically released if the process exits or crashes.
 func acquireFileLock(path string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
 

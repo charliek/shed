@@ -36,6 +36,7 @@ import {
 import { RoostLine, RoostConsentDialog, Toast } from "@/components/RoostBootstrap";
 import { DeliveryBadge, ShedDeliveryDetail, provisionRunOf, useShedDelivery, type ShedDeliveryState } from "@/components/ShedDelivery";
 import { readDelivery } from "@/lib/delivery";
+import { ShedNetworkDetail } from "@/components/ShedNetwork";
 import {
   CloudDeleteConfirm, CloudUsageLine, deleteFailureWords, ShedCloudDetail, shedIncarnation, useCloudExtends, useCloudUsage,
   useReportCloudUsage, type CloudExtends,
@@ -431,7 +432,8 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                 const busy = isBusy(s);
                 const dotColor = running ? "var(--shed-ok)" : busy ? "var(--shed-attention)" : "var(--shed-text-muted)";
                 const delivery = readDelivery(s.delivery);
-                // The row's detail: a cloud shed's machine, and its delivery (when it has a record).
+                // The row's detail: a cloud shed's machine, its network (every shed), and its
+                // delivery (when it has a record).
                 const detailShown = dlv.open?.server === s.host && dlv.open?.shed === s.name;
                 const toggleDetail = () => dlv.setOpen(detailShown ? null : { server: s.host, shed: s.name });
                 return (
@@ -447,7 +449,7 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                         {s.image && <ImageChip>{s.image}</ImageChip>}
                         {delivery ? (
                           <DeliveryBadge rec={delivery} open={detailShown} onToggle={toggleDetail} />
-                        ) : cloud && (
+                        ) : (
                           <button
                             type="button"
                             onClick={toggleDetail}
@@ -534,6 +536,13 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
                       run={cloudExtends.runOf(s)}
                       onExtend={(hours) => cloudExtends.extend(s, hours, refresh)}
                     />
+                  )}
+                  {/* The network section (plan 043 §3.9), where the egress pane was: read-only,
+                      for every shed. Keyed by the incarnation, so a shed created again under
+                      its name starts with none of the old one's refusals (the key is
+                      prefixed: a sibling's key must differ from the cloud detail's). */}
+                  {detailShown && (
+                    <ShedNetworkDetail key={`network:${s.host}/${s.name}/${s.created_at ?? ""}`} shed={s} />
                   )}
                   {detailShown && delivery && (
                     <ShedDeliveryDetail

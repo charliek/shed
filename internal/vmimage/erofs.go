@@ -32,6 +32,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 // MintErofsOptions controls what MintRootfsErofs invokes on the
@@ -179,7 +181,7 @@ func MintRootfsErofs(ctx context.Context, opts MintErofsOptions) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("resolving destination blob path: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+	if err := gatepath.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return "", fmt.Errorf("creating blob dir: %w", err)
 	}
 	// Try a rename first (same filesystem fast path); fall back to

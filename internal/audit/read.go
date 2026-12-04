@@ -145,10 +145,24 @@ func ParseCursor(s string) (Cursor, bool) {
 // open file survives its rename, and only the bytes the current file held at
 // the start are read).
 func (l *Log) ReadBack(from Cursor, limit int, b Budget, visit func(at Cursor, seq uint64, line []byte) bool) (next Cursor, more bool, err error) {
+	limit = max(limit, 1)
+	taken := 0
+	return l.ReadBackFunc(from, b, func(at Cursor, seq uint64, line []byte) bool {
+		if visit(at, seq, line) {
+			taken++
+		}
+		return taken >= limit
+	})
+}
+
+// ReadBackFunc is ReadBack where visit decides when the read ends: it
+// returns true to stop after the record it was handed (next is then the
+// place just older than it, as when ReadBack's limit is reached). The read
+// also ends at the end of b or of the log.
+func (l *Log) ReadBackFunc(from Cursor, b Budget, visit func(at Cursor, seq uint64, line []byte) (stop bool)) (next Cursor, more bool, err error) {
 	if l == nil {
 		return Cursor{}, false, nil
 	}
-	limit = max(limit, 1)
 	b.Lines = max(b.Lines, 1)
 	b.Bytes = max(b.Bytes, MinBudgetBytes)
 	files, err := l.snapshot()
@@ -188,7 +202,7 @@ func (l *Log) ReadBack(from Cursor, limit int, b Budget, visit func(at Cursor, s
 	}
 
 	seqBound := from.Seq
-	taken, looked := 0, 0
+	stop, looked := false, 0
 	for i := start; i < len(files); i++ {
 		if i > start {
 			end, mid = files[i].size, false
@@ -235,17 +249,26 @@ func (l *Log) ReadBack(from Cursor, limit int, b Budget, visit func(at Cursor, s
 			case kind == lineRecord && (seqBound == 0 || seq < seqBound):
 				seqBound = seq
 				at := Cursor{Seq: seq, head: head, headLen: headLen, off: ln.start}
-				if visit(at, seq, ln.data) {
-					taken++
-				}
+				stop = visit(at, seq, ln.data)
 			}
-			if taken >= limit || looked >= b.Lines {
+			if stop || looked >= b.Lines {
 				c, ok := place(ln.start, false)
 				return c, ok, nil
 			}
 		}
 	}
 	return Cursor{}, false, nil
+}
+
+// Reader is a Log for reading only: the log another process writes at path,
+// keeping keep old files (path.1 to path.keep), read with ReadBack and
+// ReadBackFunc. Its Record fails. Files that do not exist are read as
+// empty.
+func Reader(path string, keep int) *Log {
+	if keep <= 0 {
+		keep = DefaultKeep
+	}
+	return &Log{path: path, keep: keep}
 }
 
 // olderLines reports whether any of files holds a byte.

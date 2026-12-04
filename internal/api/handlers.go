@@ -213,10 +213,30 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	// the server's filesystem), and before the SSE branch, so a refusal is
 	// always a plain 403.
 	if caller.IsClient() {
-		// A mode it names explicitly must be one this server can give
-		// before it is compared with the client's pinned mode: an unknown
-		// mode is a 400 and an unsupported one a 422, never a 403.
-		if req.Network != "" && !s.networkModeOK(w, req.Network) {
+		// What it names explicitly is checked before it is compared with
+		// the client's policy, so it is never a 403 when it is wrong in
+		// itself. In order: a mode that is not a mode (400), rule-set names
+		// that are malformed or come with another mode (400), a gated shed
+		// with no sets to give it (400 NETWORK_RULES_REQUIRED, R8), a mode
+		// the backend cannot enforce (422). A client may not read the
+		// server's rule sets: a well-formed name is compared with its own
+		// sets alone (403 below), so a set the server has and one it has
+		// not are refused alike.
+		if req.Network != "" && !s.networkModeValid(w, req.Network) {
+			return
+		}
+		mode := req.Network
+		if mode == "" {
+			mode = caller.Client.Policy.NetworkProfile()
+		}
+		if !s.networkRulesRequestOK(w, caller, mode, req.NetworkRules) {
+			return
+		}
+		if mode == config.NetworkProfileGated && len(req.NetworkRules) == 0 && len(s.cfg.ClientNetworkRules(caller.Client.Policy)) == 0 {
+			writeNetworkRulesRequired(w, caller, s.cfg)
+			return
+		}
+		if req.Network != "" && !s.networkModeSupported(w, req.Network) {
 			return
 		}
 		if rule := s.clientCreateRefusal(caller, &req); rule != "" {
@@ -313,7 +333,34 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// The order of plan 043 §3.1, as for a client: the mode's name (400),
+	// the rule sets asked for (400), a gated shed left with none (400), then
+	// whether the backend enforces the mode (422). The rule sets a gated
+	// shed gets are resolved and written back like the mode (none for any
+	// other mode).
+	if !s.networkRulesRequestOK(w, caller, network, req.NetworkRules) {
+		return
+	}
+	rules, ok := s.resolveNetworkRules(w, caller, &req, network)
+	if !ok || !s.networkModeSupported(w, network) {
+		return
+	}
 	req.Network = network
+	req.NetworkRules = rules
+	// A mode the backend enforces but cannot now (a gated shed on a server
+	// whose gate cannot run) is a plain 503 here, before a streamed create
+	// commits its 200 (the stream would carry it only as an error event).
+	// A failure found later in the create still ends the stream with one.
+	if pc, ok := backend.NetworkPrecheckerOf(s.backend); ok {
+		release, err := pc.PrecheckNetwork(r.Context(), network)
+		if err != nil {
+			writeBackendError(w, r.Context(), err)
+			return
+		}
+		// Held until the create has finished (the streamed one included:
+		// streamSSE returns once its work has).
+		defer release()
+	}
 
 	if caller.IsClient() {
 		release, rule, err := s.reserveClientCreate(r.Context(), caller, req.Name)

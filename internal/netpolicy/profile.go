@@ -31,10 +31,11 @@ const (
 	// Isolated gives the guest the internet and nothing else, and guards its
 	// address against spoofing (a "guarded" shed).
 	Isolated Profile = config.NetworkProfileIsolated
-	// Gated will let the guest reach only the hosts in its rule sets,
-	// through the gate. This build renders no gate, so a stored gated shed
-	// (only possible after a rollback from a later build) is fenced as None:
-	// stricter, never looser.
+	// Gated lets the guest reach only the hosts in its rule sets, through
+	// the gate: a guarded shed whose address is also in gated4, so its TCP
+	// and DNS are redirected to the gate, the host accepts from it only
+	// what was redirected there (and its own host_allow ports), and nothing
+	// is forwarded to or from it.
 	Gated Profile = config.NetworkProfileGated
 	// None gives the guest no network: a guarded shed whose address is also
 	// in closed4, so nothing is forwarded to or from it and the host accepts
@@ -62,7 +63,10 @@ func Parse(s string) (Profile, error) {
 // than open).
 func (p Profile) Guarded() bool { return p != Open && p != "" }
 
-// Closed reports whether a shed with mode p is in closed4: none, and gated
-// until the gate is rendered. No rule accepts a packet of a closed shed
-// because its connection is established.
-func (p Profile) Closed() bool { return p == None || p == Gated }
+// Closed reports whether a shed with mode p is in closed4: none.
+func (p Profile) Closed() bool { return p == None }
+
+// Strict reports whether no rule accepts a packet of a shed with mode p
+// because its connection is established (plan 043 R13): none and gated. The
+// table watch runs every second while such a shed exists.
+func (p Profile) Strict() bool { return p == None || p == Gated }

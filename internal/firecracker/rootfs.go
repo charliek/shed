@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/systemprune"
 )
 
@@ -50,7 +51,7 @@ func EnsureUpper(uppersDir, name string, sizeBytes int64) (string, error) {
 		return "", fmt.Errorf("upper size must be positive (got %d)", sizeBytes)
 	}
 	dir := UpperDir(uppersDir, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("failed to create upper directory: %w", err)
 	}
 	path := UpperPath(uppersDir, name)
@@ -149,7 +150,7 @@ func RootfsExists(instanceDir, name string) bool {
 // is called via defer on every CreateShed exit path.
 func writeCreatingMarker(instanceDir, name, lowerDigest string) error {
 	dir := InstanceDir(instanceDir, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := gatepath.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating instance dir for marker: %w", err)
 	}
 	path := filepath.Join(dir, systemprune.InstanceCreatingMarker)

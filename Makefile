@@ -1,4 +1,4 @@
-.PHONY: build build-cli build-server build-agent build-firstboot directory-ref provision-ref build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
+.PHONY: build build-cli build-server build-gate build-agent build-firstboot directory-ref provision-ref build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
 
 GOARCH ?= $(shell go env GOARCH)
 
@@ -8,7 +8,7 @@ BUILD_DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS := -ldflags "-X github.com/charliek/shed/internal/version.Version=$(VERSION) -X github.com/charliek/shed/internal/version.GitCommit=$(GIT_COMMIT) -X github.com/charliek/shed/internal/version.BuildDate=$(BUILD_DATE)"
 
 # Build all binaries
-build: build-cli build-server build-agent build-firstboot
+build: build-cli build-server build-gate build-agent build-firstboot
 
 # Build CLI only
 build-cli:
@@ -17,6 +17,14 @@ build-cli:
 # Build server only
 build-server:
 	go build $(LDFLAGS) -o bin/shed-server ./cmd/shed-server
+
+# Build shed-gate only: the gated network mode's gate, which a Firecracker
+# shed-server starts from beside its own binary (plan 043 §3.5). Linux only
+# (it ships in the deb, never in brew); elsewhere the program only says so.
+# Always CGO_ENABLED=0: it sets no_new_privs on every thread, which the Go
+# runtime refuses in a cgo build (and the gate then refuses to run).
+build-gate:
+	CGO_ENABLED=0 go build $(LDFLAGS) -o bin/shed-gate ./cmd/shed-gate
 
 # Build shed-agent only (for Firecracker VMs)
 build-agent:
@@ -683,6 +691,9 @@ FC_DEV_BIN_PATH  ?= /tmp/shed-server-dev
 FC_DEV_CONFIG    ?= /tmp/shed-server-dev.yaml
 FC_DEV_LOG_PATH  ?= /tmp/shed-server-dev.log
 FC_DEV_PID_PATH  ?= /tmp/shed-server-dev.pid
+# The dev server starts its gate from beside its own binary, under the name
+# shed-gate (plan 043 §3.5).
+FC_DEV_GATE_PATH := $(dir $(FC_DEV_BIN_PATH))shed-gate
 
 # The committed config the FC dev targets upload. It is mtls. It is uploaded
 # untouched unless SHED_DEV_USERS=itest, which renders it with the itest
@@ -730,7 +741,8 @@ build-fc-remote-server:
 	   *)   echo "ERROR: unsupported remote arch on $(FC_REMOTE_HOST): $$ARCH"; exit 1 ;; \
 	 esac; \
 	 echo "Cross-compiling shed-server for linux/$$GOARCH (remote $(FC_REMOTE_HOST) is $$ARCH)..."; \
-	 GOOS=linux GOARCH=$$GOARCH go build $(LDFLAGS) -o bin/shed-server-fc-remote ./cmd/shed-server
+	 GOOS=linux GOARCH=$$GOARCH go build $(LDFLAGS) -o bin/shed-server-fc-remote ./cmd/shed-server && \
+	 CGO_ENABLED=0 GOOS=linux GOARCH=$$GOARCH go build $(LDFLAGS) -o bin/shed-gate-fc-remote ./cmd/shed-gate
 
 # Launch the parallel dev shed-server on the remote via sudo nohup.
 # Refuses to start if a dev server is already running there (PID file
@@ -766,13 +778,16 @@ dev-server-up-fc: check-no-dev-auth-mode check-dev-users build-fc-remote-server
 	echo "Uploading $$RUN_CONFIG..."; \
 	MOUNT_SRCS=$$(grep -E '^[[:space:]]+source:[[:space:]]+/var/lib/shed-dev/mounts/' "$$RUN_CONFIG" | awk '{print $$2}' | tr '\n' ' '); \
 	UPLOAD_BIN=/tmp/shed-server-dev.upload.$$$$; \
+	 UPLOAD_GATE=/tmp/shed-gate-dev.upload.$$$$; \
 	 UPLOAD_CFG=/tmp/shed-server-dev.upload.$$$$.yaml; \
 	 scp bin/shed-server-fc-remote $(FC_REMOTE_HOST):$$UPLOAD_BIN && \
+	 scp bin/shed-gate-fc-remote $(FC_REMOTE_HOST):$$UPLOAD_GATE && \
 	 scp "$$RUN_CONFIG" $(FC_REMOTE_HOST):$$UPLOAD_CFG && \
 	 ssh -o BatchMode=yes $(FC_REMOTE_HOST) "set -e; \
 	   sudo install -m 755 $$UPLOAD_BIN $(FC_DEV_BIN_PATH); \
+	   sudo install -m 755 $$UPLOAD_GATE $(FC_DEV_GATE_PATH); \
 	   sudo install -m 644 $$UPLOAD_CFG $(FC_DEV_CONFIG); \
-	   rm -f $$UPLOAD_BIN $$UPLOAD_CFG; \
+	   rm -f $$UPLOAD_BIN $$UPLOAD_GATE $$UPLOAD_CFG; \
 	   if [ -n \"$$MOUNT_SRCS\" ]; then sudo install -d -m 0755 $$MOUNT_SRCS; fi; \
 	   sudo install -m 644 /dev/null $(FC_DEV_LOG_PATH); \
 	   sudo bash -c 'SHED_BUILD_TOOLS_REF=\"$(RELEASE_BUILD_TOOLS_REF)\" \

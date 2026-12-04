@@ -31,7 +31,9 @@ shedctl (no internal deps)
   `tests/machine_transport_contract.rs` and `tests/craze_ladder.rs` live here.
   Android-clean. `RcKind::Opencode` stays so a passive roost tab can still
   name the tool; there is no opencode adapter.
-- **`shed-core`** — pure shed-server protocol (`http`, `models`, `sse`,
+- **`shed-core`** — pure shed-server protocol (`http`, `models`, `network` (plan 043 B6:
+  a shed's network status and the gate's log lines, decoded against
+  `fixtures/network/`; a log line that does not decode is dropped), `sse`,
   `create`, `tls`, `token`, `csr`, `certuser`, `authfail`, `identityfile`,
   `terminal`, `config` for `servers:` + `default_server` +
   `known_hosts_path()`). Depends on `shed-lane` for `RcSession` and the text
@@ -50,11 +52,18 @@ shedctl (no internal deps)
   `src/bootstrap/source.rs`. Android-clean.
 - **`shed-app`** — toolkit-free shed client core: `Backend`, `AuthModeRegistry`,
   `timefmt`, `extend`, `cloud` (plan 041: a cloud shed's `CloudRow` from its `cloud`, the
-  server's features and an injected now, so every shell only draws it; its refusal words are shed-core's `models::refusal_words`, which the create stream's error uses too). `extend` (an extend with an unknown outcome, every send unanswered or `5xx`, kept per shed incarnation and settled by observation of the listings sent after it was recorded: applied (the end at least the old end plus the hours), not applied (the end still exactly the old end in a listing sent 150 s or more on; elapsed time alone settles nothing, and an end moved by fewer hours waits for the 24 h limit), gone or replaced, 24 h; until then Extend stays unavailable and the shed's extends are refused unsent; an extend takes its shed's turn before it reads the old end; `Backend::extend` and `refresh` drive it). No features. **No `roost-ipc`, no `shed-roost`, no `shed-lane`, no
+  server's features and an injected now, so every shell only draws it; `Backend` also
+  exposes a shed's network calls, `server_features`, `shed_document`, `shed_network` and
+  `shed_network_log` (plan 043 B6); its refusal words are shed-core's `models::refusal_words`, which the create stream's error uses too). `extend` (an extend with an unknown outcome, every send unanswered or `5xx`, kept per shed incarnation and settled by observation of the listings sent after it was recorded: applied (the end at least the old end plus the hours), not applied (the end still exactly the old end in a listing sent 150 s or more on; elapsed time alone settles nothing, and an end moved by fewer hours waits for the 24 h limit), gone or replaced, 24 h; until then Extend stays unavailable and the shed's extends are refused unsent; an extend takes its shed's turn before it reads the old end; `Backend::extend` and `refresh` drive it). No features. **No `roost-ipc`, no `shed-roost`, no `shed-lane`, no
   `saphyr-parser`.**
 - **`shed-desktop-core`** — toolkit-free **shed-only** runtime the Tauri shell
   (and a future iced UI) hosts: `ShedId` (`roost:<server>/<shed>`),
   `ShedHosts`, `ShedCraze` (remote attach-only), `ShedLanes`, `slash`,
+  `network` (plan 043 §3.9: the read-only Network section's words, the reason
+  mapping for every gate reason, refusals folded by destination, port, reason and
+  verdict on the log's original fields, and `show`/`refusals`, which gate on the
+  `network_rules` feature, require the row's `created_at` and call an answer for another
+  incarnation `gone`; failures are fixed words, never the server's text),
   `shutdown_children` (phase 0 runs the source runtime's drain,
   `Shutdown::set_source_drain`), the source runtime (`delivery`, below),
   `control_mint` (the app's control-certificate mint: `shed-source`'s

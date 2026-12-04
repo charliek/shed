@@ -517,6 +517,59 @@ impl Backend {
         client.cloud_usage().await
     }
 
+    // -- a shed's network (plan 043 §3.9) ---------------------------------
+
+    /// The configured server `host` (named exactly), as an [`ApiFailure`] when there is
+    /// none.
+    fn named_client(&self, host: &str) -> Result<&Client, ApiFailure> {
+        self.client_for(Some(host))
+            .map_err(|e| ApiFailure::from_shed(&e))
+    }
+
+    /// `host`'s `/api/info` feature tokens (what it serves; plan 043's
+    /// `network_rules` says it has the network routes), read through the bounded reader.
+    pub async fn server_features(&self, host: &str) -> Result<Vec<String>, ApiFailure> {
+        let client = self.named_client(host)?;
+        client.info_bounded().await.map(|i| i.features)
+    }
+
+    /// `GET /api/sheds/{name}` on `host`, undecoded: the shed's record as its server sends
+    /// it now (an older server's network mode is its `network_profile`).
+    pub async fn shed_document(
+        &self,
+        host: &str,
+        name: &str,
+    ) -> Result<serde_json::Value, ApiFailure> {
+        self.named_client(host)?.shed_document(name).await
+    }
+
+    /// `GET /api/sheds/{name}/network` on `host`, for the incarnation `created_at` names.
+    pub async fn shed_network(
+        &self,
+        host: &str,
+        name: &str,
+        created_at: Option<&str>,
+    ) -> Result<shed_core::network::ShedNetwork, ApiFailure> {
+        self.named_client(host)?
+            .shed_network(name, created_at)
+            .await
+    }
+
+    /// `GET /api/sheds/{name}/network/log` on `host`: the newest `limit` decisions with
+    /// one of `verdicts`, of the incarnation `created_at` names, newest first.
+    pub async fn shed_network_log(
+        &self,
+        host: &str,
+        name: &str,
+        created_at: Option<&str>,
+        verdicts: &[&str],
+        limit: Option<u32>,
+    ) -> Result<shed_core::network::NetworkLog, ApiFailure> {
+        self.named_client(host)?
+            .shed_network_log(name, created_at, verdicts, limit)
+            .await
+    }
+
     // -- create (on the pure shed-core CreateStore) -----------------------
 
     /// Start a create on `host`; the SSE stream runs on `rt` in the background.
@@ -1816,6 +1869,78 @@ mod tests {
         let b = rows.iter().find(|r| r.host == "bad").unwrap();
         assert!(b.usage.is_none());
         assert!(b.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_sheds_network_is_read_from_the_named_server_only() {
+        let a = MockServer::start_async().await;
+        a.mock_async(|w, t| {
+            w.method(GET).path("/api/info");
+            t.status(200)
+                .body(r#"{"name":"a","version":"1","features":["network_modes","network_rules"]}"#);
+        })
+        .await;
+        a.mock_async(|w, t| {
+            w.method(GET)
+                .path("/api/sheds/box/network")
+                .query_param("created_at", "2026-11-14T09:00:00Z");
+            t.status(200)
+                .body(include_str!("../../fixtures/network/shed-gated.json"));
+        })
+        .await;
+        let log = a
+            .mock_async(|w, t| {
+                w.method(GET)
+                    .path("/api/sheds/box/network/log")
+                    .query_param("verdict", "deny")
+                    .query_param("limit", "50")
+                    .query_param("created_at", "2026-11-14T09:00:00Z");
+                t.status(200)
+                    .body(include_str!("../../fixtures/network/log-refusals.json"));
+            })
+            .await;
+        a.mock_async(|w, t| {
+            w.method(GET).path("/api/sheds/box");
+            t.status(200)
+                .body(r#"{"name":"box","network_profile":"isolated"}"#);
+        })
+        .await;
+        let b = MockServer::start_async().await;
+        let backend = backend_with(vec![
+            client_at("a", a.base_url()),
+            client_at("b", b.base_url()),
+        ]);
+        assert!(backend
+            .server_features("a")
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f == shed_core::network::FEATURE_NETWORK_RULES));
+        let s = backend
+            .shed_network("a", "box", Some("2026-11-14T09:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(s.missing_rule_sets, ["old"]);
+        let l = backend
+            .shed_network_log(
+                "a",
+                "box",
+                Some("2026-11-14T09:00:00Z"),
+                &["deny"],
+                Some(50),
+            )
+            .await
+            .unwrap();
+        log.assert_async().await;
+        assert_eq!(l.lines.len(), 8);
+        let doc = backend.shed_document("a", "box").await.unwrap();
+        assert_eq!(doc["network_profile"], "isolated");
+        // A server that is not configured is refused before anything is sent.
+        let e = backend.shed_network("nope", "box", None).await.unwrap_err();
+        assert_eq!(e.status, None);
+        // `b` has no such route: its 404 is the answer, not another server's.
+        let e = backend.shed_network("b", "box", None).await.unwrap_err();
+        assert_eq!(e.status, Some(404));
     }
 
     const THIS_ID: &str = "0123456789abcdef0123456789abcdef";

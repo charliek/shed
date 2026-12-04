@@ -33,6 +33,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/charliek/shed/internal/gatepath"
 )
 
 const (
@@ -157,7 +159,7 @@ func LoadOrGenerateCA(certPath, keyPath string) (CA, error) {
 func lockCA(certPath string) (func(), error) {
 	lockPath := certPath + caLockSuffix
 	if dir := filepath.Dir(lockPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if err := gatepath.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("create CA dir %s: %w", dir, err)
 		}
 	}
@@ -696,7 +698,7 @@ func persistCA(certPath, keyPath string, der []byte, key *ecdsa.PrivateKey) erro
 		if dir == "" || dir == "." {
 			continue
 		}
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		if err := gatepath.MkdirAll(dir, 0700); err != nil {
 			return fmt.Errorf("create CA dir %s: %w", dir, err)
 		}
 	}

@@ -70,6 +70,14 @@ func TestMain(m *testing.M) {
 		os.Exit(helperAwait())
 	case "send":
 		os.Exit(helperSend())
+	case "gate":
+		os.Exit(helperGate())
+	case "resolver":
+		os.Exit(helperResolver())
+	case "talk":
+		os.Exit(helperTalk())
+	case "dnsq":
+		os.Exit(helperDNSQuery())
 	}
 	os.Exit(m.Run())
 }
@@ -79,16 +87,22 @@ func TestMain(m *testing.M) {
 const countQuery = "count?"
 
 // helperListen listens on every address in SHED_NETNS_LISTEN ("tcp4|addr",
-// "tcp6|addr", "echo4|addr", "udp4|addr", "udp6|addr" or "late4|addr|file",
-// comma-separated), prints "ready", and until killed accepts (and closes) TCP
-// connections, echoes what an echo4 connection sends, answers every UDP
-// datagram with itself (countQuery with the number of other datagrams it has
-// received), and answers a late4 connection's first request only once the
-// file exists.
+// "tcp6|addr", "echo4|addr", "udp4|addr", "udp6|addr", "late4|addr|file",
+// "banner4|addr", "reply4|addr" or "http4|addr", comma-separated), prints
+// "ready", and until killed accepts (and closes) TCP connections, echoes
+// what an echo4 connection sends, answers every UDP datagram with itself
+// (countQuery with the number of other datagrams it has received), answers
+// a late4 connection's first request only once the file exists, sends
+// "banner <port>" on a banner4 connection at once, "reached <port>" on a
+// reply4 connection once it has sent anything, and an HTTP 200 on an http4
+// connection once a request's headers came.
 func helperListen() {
 	for _, spec := range strings.Split(os.Getenv(listenEnv), ",") {
 		network, addr, _ := strings.Cut(spec, "|")
 		switch network {
+		case "banner4", "reply4", "http4":
+			listenData(network, addr)
+			continue
 		case "late4":
 			addr, trigger, _ := strings.Cut(addr, "|")
 			ln, err := net.Listen("tcp4", addr)
@@ -403,7 +417,8 @@ func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
 // helperSend sends three UDP datagrams to SHED_NETNS_DIAL (a broadcast
 // address, which Go's UDP sockets may send to, or an IPv6 address with its
-// zone) and exits 0 once they are sent; nothing is awaited.
+// zone) and exits 0 once they are sent, or once the host's own output rules
+// refused one (EPERM: the datagram never left); nothing is awaited.
 func helperSend() int {
 	c, err := net.Dial("udp", os.Getenv(dialEnv))
 	if err != nil {
@@ -413,6 +428,9 @@ func helperSend() int {
 	defer c.Close()
 	for i := 0; i < 3; i++ {
 		if _, err := c.Write([]byte("host-probe")); err != nil {
+			if errors.Is(err, syscall.EPERM) {
+				return 0
+			}
 			fmt.Fprintf(os.Stderr, "send: %v\n", err)
 			return 1
 		}
@@ -454,7 +472,8 @@ func helperAwait() int {
 // helperHold dials SHED_NETNS_DIAL (an echo listener; from SHED_NETNS_SRC
 // when set) and keeps the connection: it prints "connected" (or exits 1),
 // then on each line read from stdin sends a byte and prints "alive" when the
-// echo comes back within 1.5 s and "dead" when it does not.
+// echo comes back within 1.5 s and "dead <why>" when it does not ("dead
+// reset": refused at once; "dead timeout": nothing came back).
 func helperHold() int {
 	d := net.Dialer{Timeout: 1500 * time.Millisecond}
 	if src := os.Getenv(dialSrcEnv); src != "" {
@@ -472,11 +491,11 @@ func helperHold() int {
 	for in.Scan() {
 		_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 		if _, err := c.Write([]byte("x")); err != nil {
-			fmt.Println("dead")
+			fmt.Println("dead " + whyClosed(err))
 			continue
 		}
 		if _, err := c.Read(buf); err != nil {
-			fmt.Println("dead")
+			fmt.Println("dead " + whyClosed(err))
 			continue
 		}
 		fmt.Println("alive")
@@ -662,6 +681,13 @@ func (tp *topo) hold(ns, addr, src string) *held {
 // came back.
 func (h *held) alive(t *testing.T) bool {
 	t.Helper()
+	return h.state(t) == "alive"
+}
+
+// state sends a byte on the held connection and returns "alive", or "dead"
+// and why (helperHold).
+func (h *held) state(t *testing.T) string {
+	t.Helper()
 	if _, err := io.WriteString(h.stdin, "probe\n"); err != nil {
 		t.Fatalf("hold helper: %v", err)
 	}
@@ -669,7 +695,7 @@ func (h *held) alive(t *testing.T) bool {
 	if err != nil {
 		t.Fatalf("hold helper: %v", err)
 	}
-	return strings.TrimSpace(line) == "alive"
+	return strings.TrimSpace(line)
 }
 
 func (h *held) close() {

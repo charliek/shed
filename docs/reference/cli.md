@@ -313,7 +313,8 @@ shed create <name> [flags]
 | `--local-dir` | | None | Mount a local host directory into the guest at `~/<basename>`. The login lands there. Mutually exclusive with `--repo`. Admin only on a server with users. |
 | `--add-dir` | | None | Mount an additional local host directory at `~/<basename>` as a reference sibling. Repeatable. Requires `--local-dir`. Admin only on a server with users. |
 | `--mounts` | | `all` | Which server mounts (the server config's `mounts:`) the shed gets: `all`, `none`, or a comma-separated list of mount names (`claude,gh`). Stored with the shed and applied on every start. `none` and a list need a server that advertises `mount_selection`; the CLI refuses them before creating anything otherwise. On a server with users, server mounts are for admins: for a user who is not an admin `all` gives none, and a named mount is refused. |
-| `--network` | | Server default (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only: no host, LAN, tailnet or other sheds), `none` (no network at all; Firecracker only) or `gated` (only the hosts in its rule sets; not enforced by any server yet, so refused). Fixed for the shed's life. `isolated` needs a server that advertises `network_profiles` (Firecracker, or a [remote](remote-backend.md) server) and `gated` and `none` one that advertises `network_modes`; the CLI refuses them before creating anything otherwise. See [Network](network.md). |
+| `--network` | | Server default (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only: no host, LAN, tailnet or other sheds), `gated` (only the hosts in its rule sets; Firecracker only) or `none` (no network at all; Firecracker only). Fixed for the shed's life. `isolated` needs a server that advertises `network_profiles` (Firecracker, or a [remote](remote-backend.md) server) and `gated` and `none` one that advertises `network_modes`; the CLI refuses them before creating anything otherwise. A backend that does not enforce the mode answers `422 NETWORK_PROFILE_UNSUPPORTED`. See [Network](network.md). |
+| `--rules` | | Server's `network.default_rules` | Rule sets a `gated` shed gets, comma-separated (`github,packages`); see `shed network rules` for the names. Goes only with `--network gated` (or a server whose default mode is `gated`), and needs a server that advertises `network_rules`; the CLI refuses it before creating anything otherwise. With no `--rules` and no server default, a gated create is refused (`NETWORK_RULES_REQUIRED`). Fixed for the shed's life |
 | `--no-provision` | | `false` | Skip the install hook (recorded as skipped, so `shed provision` does not run it later). [Credential delivery](delivery.md) still runs. |
 | `--sync-profile` | | `default` | Profile to sync after creation |
 | `--no-sync` | | `false` | Skip syncing default profile |
@@ -340,6 +341,9 @@ shed create untrusted --repo https://github.com/someone/tool.git --mounts none -
 
 # Only the Claude Code and GitHub CLI mounts
 shed create agent --mounts claude,gh
+
+# Reaches only the hosts in two rule sets (Firecracker)
+shed create bot --repo owner/repo --network gated --rules github,packages
 ```
 
 !!! note "Local directory mounts"
@@ -431,13 +435,13 @@ mcp-test      firecracker  stopped  -                               -           
 | `OWNER` | The service client that created the shed, or `-` for a person's shed |
 | `USER` | The user the shed belongs to (`-` for none). Shown, after `OWNER`, only when a listed shed has a user. |
 | `MOUNTS` | The shed's server-mount selection: `all`, `none`, or the selected names (`claude,gh`); `-` when the server does not report one (an older server) |
-| `NETWORK` | `open`, `isolated` or `none`; `-` when the server does not report one |
+| `NETWORK` | `open`, `isolated`, `gated` or `none`; `-` when the server does not report one |
 | `STATUS` | `running`, `stopped`, `starting`, `stopping` or `error`, followed by the reason in brackets when the server gives one (`stopped (external)`). See [Remote backend › Statuses](remote-backend.md#statuses). |
 | `ID` | The shed's permanent ID. Shown only when a listed shed has one (remote sheds do). |
 | `IMAGE` | Cloud sheds only, after `LEASE`: the image the machine was made from. |
 | `UPTIME` | For a running cloud shed, the time since its machine's last start, as the account service reports it. |
 
-With `-vv`, each shed is displayed as a grouped key-value detail view with network, resources, and runtime sections, plus `Owner:`, `User:` (when it has one), `Server Mounts:` and `Network:` lines. A cloud shed also gets a `Cloud:` block:
+With `-vv`, each shed is displayed as a grouped key-value detail view with network, resources, and runtime sections, plus `Owner:`, `User:` (when it has one), `Server Mounts:` and `Network:` lines. A gated shed also gets a `Rule Sets:` line (its sets), and a `Warning:` line when the server no longer has one of them (those names give the shed nothing; see [Network](network.md#a-rule-set-the-server-no-longer-has)). A cloud shed also gets a `Cloud:` block:
 
 ```text
 Cloud:
@@ -903,6 +907,87 @@ Common uses:
 ```bash
 shed reset my-broken-shed --force
 ```
+
+## Network
+
+These commands read what a server offers and what a shed's network is doing. None of them changes a shed's network: the mode and the rule-set names are fixed when the shed is created. They need a server that advertises the `network_rules` [feature](api.md#get-apiinfo); against an older one they refuse before sending anything. See [Network](network.md).
+
+### shed network rules
+
+Lists the rule sets the server offers, the sets a gated create gets by default, and whether audit is on.
+
+```bash
+shed network rules [--json]
+```
+
+```text
+Default rule sets: github, packages
+
+SET       SOURCE                                    HOST                       PORTS
+github    built in                                  github.com                 80, 443
+                                                    github.com                 22
+packages  built in                                  registry.npmjs.org         80, 443
+staging   this server                               api.staging.example.test   80, 443
+                                                    db.staging.example.test    5432
+```
+
+`SOURCE` is `built in`, `this server`, or `this server (replaces the built-in set)`. With audit on, an `Audit:` line says so. `--json` prints the [`GET /api/network/rules`](api.md#get-apinetworkrules) document.
+
+### shed network show
+
+Prints a shed's network mode, the fence's state for a running shed that is not open, and for a gated shed its rule sets, any missing ones, what it can reach and the gate's state for it.
+
+```bash
+shed network show <shed> [--json]
+```
+
+```text
+Shed:       bot (created 2026-12-03 10:15:02)
+Mode:       gated: only the hosts in its rule sets
+Fence:      open
+Rule sets:  github (built in), staging (this server)
+Reaches:    only the hosts in its rule sets
+Gate:       loaded
+
+SET      HOST                       PORTS
+github   github.com                 80, 443
+...
+```
+
+`Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. A shed that is not gated shows its mode and, while it runs, the fence. `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
+
+### shed network log
+
+Shows what the gate allowed and refused for a gated shed: one line per connection, HTTP request and DNS query, and one when a connection closes. The newest lines are printed last, and only those of the shed that has the name now.
+
+```bash
+shed network log <shed> [--limit N] [--denied] [--since T] [-f] [--json]
+```
+
+| Flag | Short | Default | Description |
+|------|-------|---------|-------------|
+| `--limit` | | `100` | How many of the newest lines to show; at most `1000` (a larger value is taken as it) |
+| `--denied` | | `false` | Only what the gate refused and, with audit on, what it would have refused (`deny` and `would_deny`) |
+| `--since` | | none | Only lines from this time on: a duration back from now (`10m`, `2h`) or an RFC 3339 time |
+| `--follow` | `-f` | `false` | Keep printing new lines as the gate writes them, until Ctrl-C or the shed is deleted. Starts with the newest `--limit` lines |
+
+```bash
+shed network log bot --denied --limit 20
+shed network log bot --since 10m -f
+```
+
+```text
+TIME                 VERDICT     PROTO  DESTINATION                 REASON         DETAIL
+2026-12-03 10:21:07  deny        tls    registry.example.test:443   not_in_rules
+2026-12-03 10:21:09  allow       tls    github.com:443              in_rules       140.82.112.3
+2026-12-03 10:21:11  closed      tls    github.com:443              closed         sent 1204 B, received 53210 B, 1.8s
+```
+
+The `REASON` values are listed under [Network](network.md#the-audit-log-and-shed-network-log). A shed that is not gated has no log: the command says so and prints nothing else. With `--json`, a read prints the [`GET /api/sheds/{name}/network/log`](api.md#get-apishedsnamenetworklog) document, and `-f` prints one JSON line per log line.
+
+**The gap note.** A follow that falls behind what one read of the log reaches, or whose file rotated past its place, prints `… some lines were skipped (the follow fell behind the gate's log)` (with `--json`, the line `{"gap":true}`) and goes on from the newest line. The lines between were not sent; read them with `shed network log` and `--since`. A read whose scan stopped before the start of the log says `Note: the log is long; older lines were not read.` on stderr.
+
+If the server is at its bound of concurrent log reads or follows, the command fails with `NETWORK_LOG_BUSY`; try again shortly.
 
 ## Image Management
 
@@ -1873,6 +1958,7 @@ sudo shed-server setup
 | Directories | Creates `/var/lib/shed/firecracker/` and `/var/run/shed/firecracker/` |
 | Bridge | Creates `shed-br0` bridge network |
 | NAT | Enables IP forwarding and iptables masquerade rules |
+| Gate | Creates the gate's system user (`network.gate.user`, default `shed-gate`: a system user with its own group, no home and no login shell) when it does not exist, and adds an `iptables` input accept at the top of `INPUT` for the gate's four ports (`network.gate.ports`): from the bridge only, only for connections the fence redirected there (the rules carry a `shed-gate <name>` comment). Needed on a host whose input policy is drop; harmless elsewhere. It reads the server config for the user and ports (defaults when none is readable, and then skips the accept). `shed-server network teardown` removes the accept |
 | Capabilities | Sets `CAP_NET_ADMIN` on `shed-server` and `firecracker` binaries |
 
 Linux only. Not available on macOS.
@@ -2044,17 +2130,27 @@ recovery.
 
 Deletes this server's own nftables tables, `bridge shed_<name>` and
 `inet shed_<name>` (from the config's `name:`, with every character outside
-`[A-Za-z0-9_]` replaced by `_`), which enforce the `isolated` and `none` network modes.
+`[A-Za-z0-9_]` replaced by `_`), which enforce the `isolated`, `gated` and `none` network modes, stops this server's gate, and removes the gate's input accept.
 
 ```bash
-sudo shed-server network teardown [--config <path>]
+sudo shed-server network teardown [--config <path>] [--force]
 ```
 
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--force` | `false` | Delete the tables even when another server on this host owns them (their owner file names another state directory). That server's guarded sheds lose their fence: use it only once its VMs are gone |
+
 Nothing else is touched: not the bridge, not the NAT or `FORWARD` rules, not any
-other table. A missing table, or a missing `nft`, counts as success. The
-command lists the `isolated` and `none` sheds found in this server's metadata, because they
-lose their isolation until `shed-server serve` starts again and reinstalls the
+other table, not another server's gate. The command stops the `shed-gate` process this server's record names (and any other `shed-gate` started with this server's control socket), and deletes the gate's input accept that `shed-server setup` added. A missing table, gate or rule, or a missing `nft` or `iptables`, counts as success. The
+command lists the `isolated`, `gated` and `none` sheds found in this server's metadata, because they
+lose their fence until `shed-server serve` starts again and reinstalls the
 tables. Stop `serve` first: a running server puts the tables back within 30 s.
+Tables another server on this host owns are refused without `--force` (see
+[Two servers on one host](fc-operations.md#two-servers-on-one-host)). A process
+the gate record names that answers on the gate's control socket, but not as the
+recorded gate, is not signalled: the command refuses and names its pid. One
+that does not answer there at all is stopped when its start time, user and
+command line (naming this server's control socket) match the record.
 `make dev-server-down-fc` runs it for the parallel dev server.
 
 ## Utility

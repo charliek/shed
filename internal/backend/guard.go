@@ -70,6 +70,10 @@ type Guard struct {
 	// audit is the server's audit log, where the lifecycle events are
 	// written (nil: none). See SetAuditLog.
 	audit atomic.Pointer[audit.Log]
+
+	// missingRules computes a gated shed's network_rules_missing in the
+	// report step (nil: none is computed). See SetNetworkRulesMissing.
+	missingRules atomic.Pointer[func(*config.Shed) []string]
 }
 
 // maskedLogInterval is how often a lookup failure answered as not found is
@@ -101,6 +105,18 @@ func Guarded(b Backend) *Guard {
 		return g
 	}
 	return NewGuard(b)
+}
+
+// SetNetworkRulesMissing sets how the report step finds the rule-set names
+// a shed record names that the server no longer has (its
+// network_rules_missing, plan 043 R7): the server's config answers it
+// (config.ServerConfig.MissingShedNetworkRules). nil computes none.
+func (g *Guard) SetNetworkRulesMissing(fn func(*config.Shed) []string) {
+	if fn == nil {
+		g.missingRules.Store(nil)
+		return
+	}
+	g.missingRules.Store(&fn)
 }
 
 // SetAuditLog attaches the server's audit log. The guard then writes a
@@ -370,6 +386,10 @@ func (g *Guard) shownWith(ctx context.Context, caps Capabilities, shed *config.S
 	}
 	cp := *shed
 	cp.Isolation = IsolationOf(caps, cp.NetworkProfile)
+	cp.NetworkRulesMissing = nil
+	if fn := g.missingRules.Load(); fn != nil && len(cp.NetworkRules) > 0 {
+		cp.NetworkRulesMissing = (*fn)(&cp)
+	}
 	if cp.Arch == "" {
 		cp.Arch = caps.GuestArch
 	}

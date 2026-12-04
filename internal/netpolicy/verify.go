@@ -21,8 +21,10 @@ import (
 //     removed rule changes is caught, without depending on how this nft
 //     version prints every rule. The rules the fence most depends on are
 //     compared one by one all the same (anchoredRule): the TAP ingress drop,
-//     at its position, and every rule of the bridge table's chains for what
-//     it sends to a closed shed.
+//     at its position, every rule of the bridge table's chains for what it
+//     sends to a closed or a gated shed, and every rule of a gated shed's
+//     (its redirect, its input, what the host sends it, and its rules in
+//     forward), each at its position.
 //   - sameRules, a kept table while held: every chain exists and holds the
 //     script's rules, in order, each by its matches and verdict. A kept
 //     table may come from an older rule set, and a count would let another
@@ -46,6 +48,12 @@ const (
 type tableContents struct {
 	sets   map[string]*setContents
 	chains map[string][]string
+	// hooks are the base chains' headers (`type ... hook ... priority ...;
+	// policy ...;`), by chain.
+	hooks map[string]string
+	// family is the table's family (a named priority's number depends on
+	// it).
+	family string
 }
 
 type setContents struct {
@@ -57,7 +65,7 @@ type setContents struct {
 // rendered script or a stateless listing (`nft -s list table`); ok is false
 // when the table is not in it.
 func parseTable(text, family, name string) (tableContents, bool) {
-	tc := tableContents{sets: map[string]*setContents{}, chains: map[string][]string{}}
+	tc := tableContents{sets: map[string]*setContents{}, chains: map[string][]string{}, hooks: map[string]string{}, family: family}
 	header := fmt.Sprintf("table %s %s {", family, name)
 	found := false
 	var (
@@ -109,7 +117,9 @@ func parseTable(text, family, name string) (tableContents, bool) {
 			switch {
 			case line == "}":
 				inChain = false
-			case line == "", strings.HasPrefix(line, "type "), strings.HasPrefix(line, "policy "), strings.HasPrefix(line, "comment "):
+			case strings.HasPrefix(line, "type "):
+				tc.hooks[chain] = line
+			case line == "", strings.HasPrefix(line, "policy "), strings.HasPrefix(line, "comment "):
 			default:
 				tc.chains[chain] = append(tc.chains[chain], line)
 			}
@@ -215,6 +225,10 @@ func (want tableContents) lacks(got tableContents, mode verifyMode) string {
 		switch {
 		case !ok:
 			return fmt.Sprintf("chain %s is missing", name)
+		case want.hooks[name] != "" && got.hooks[name] == "":
+			return fmt.Sprintf("chain %s is not hooked, want %q", name, want.hooks[name])
+		case normHook(want.family, got.hooks[name]) != normHook(want.family, want.hooks[name]):
+			return fmt.Sprintf("chain %s is hooked as %q, want %q", name, got.hooks[name], want.hooks[name])
 		case len(have) != len(wantRules):
 			return fmt.Sprintf("chain %s has %d rules, want %d", name, len(have), len(wantRules))
 		default:
@@ -230,11 +244,35 @@ func (want tableContents) lacks(got tableContents, mode verifyMode) string {
 
 // anchoredRule reports whether a rule of chain is compared by its matches
 // and verdict even in a countRules verification: the TAP ingress drop (the
-// first rule of the inet input and forward chains), and every rule of the
-// bridge table's post and to_closed chains (what the bridge sends out of a
-// closed shed's TAP).
+// first rule of the inet input and forward chains); every rule of the
+// bridge table's post, to_closed and to_gated chains (what the bridge sends
+// out of a closed or a gated shed's TAP); every rule of the gated sheds'
+// own chains (the redirect, their input and what the host sends them); and
+// every rule of another chain that names a gated set (their jumps, and
+// their refusals and drop in forward).
 func anchoredRule(chain, rule string) bool {
-	return rule == tapIngressDrop || chain == "post" || chain == "to_closed"
+	switch chain {
+	case "post", "to_closed", "to_gated", "gated_pre", "to_gate", "gated_in", "output", "gated_out", "gate_egress":
+		return true
+	}
+	return rule == tapIngressDrop || strings.Contains(rule, "@gated4") || strings.Contains(rule, "@gated_ports")
+}
+
+// normHook is a chain's header in the form both a script and nft's listing
+// of it reduce to ("" for a regular chain): words separated by single
+// spaces, and the priorities these chains use as numbers in the table's
+// family (nft prints the names, an older one may print the number; filter
+// is -200 in the bridge family and 0 in inet). Every chain's header is
+// compared in both verification modes: its type, hook, priority and policy
+// (a chain whose rules are all there does nothing on the wrong hook, or on
+// none), and that a regular chain is not hooked.
+func normHook(family, h string) string {
+	h = strings.Join(strings.Fields(h), " ")
+	h = strings.ReplaceAll(h, "priority dstnat - 10;", "priority -110;")
+	if family == "bridge" {
+		return strings.ReplaceAll(h, "priority filter;", "priority -200;")
+	}
+	return strings.ReplaceAll(h, "priority filter;", "priority 0;")
 }
 
 // normRule is a rule in the form both a script and nft's listing of it
@@ -320,24 +358,26 @@ func verifyListing(script string, got reference, table string, mode verifyMode) 
 // this server's tables found at start) lacks ("" when it holds them all):
 // both tables; every element of s's in its sets; and every chain with the
 // rules a current rule set has, in order (sameRules). Which rules a chain
-// has depends only on the configuration and on whether a closed shed is
-// in the set, not on which sheds are, so the rules to compare with are
-// those of s alone with the closed rules rendered when s is closed or the
-// kept table has the closed sheds' sets (the unreadable sheds' entries in
-// it are not s's and are not checked).
+// has depends only on the configuration and on whether a closed and a gated
+// shed are in the set, not on which sheds are, so the rules to compare with
+// are those of s alone with the closed (and the gated) rules rendered when s
+// is closed (gated) or the kept table has the closed (gated) sheds' sets
+// (the unreadable sheds' entries in it are not s's and are not checked).
 func verifyKeptShed(cfg Config, s Shed, ref reference) string {
 	table := TableName(cfg.ServerName)
 	if what := ref.missing(table); what != "" {
 		return what
 	}
-	closed := s.Profile.Closed()
-	if b, ok := parseTable(ref.bridge, "bridge", table); ok && b.sets["closed_ip4"] != nil {
-		closed = true
+	force := ruleKinds{closed: s.Profile.Closed(), gated: s.Profile == Gated}
+	if b, ok := parseTable(ref.bridge, "bridge", table); ok {
+		force.closed = force.closed || b.sets["closed_ip4"] != nil
+		force.gated = force.gated || b.sets["gated_ports"] != nil
 	}
-	if i, ok := parseTable(ref.inet, "inet", table); ok && i.sets["closed4"] != nil {
-		closed = true
+	if i, ok := parseTable(ref.inet, "inet", table); ok {
+		force.closed = force.closed || i.sets["closed4"] != nil
+		force.gated = force.gated || i.sets["gated4"] != nil
 	}
-	script, err := render(cfg, []Shed{s}, closed)
+	script, err := render(cfg, []Shed{s}, force)
 	if err != nil {
 		return err.Error()
 	}

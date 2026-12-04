@@ -786,6 +786,23 @@ export function reportShedDelivery(snapshot: Record<string, unknown> | null): vo
   void invoke("ui_report", { snapshot: { shed_delivery: snapshot } });
 }
 
+/** A shed's network (`network.show`, plan 043 §3.9): its mode, rule sets and warnings,
+ *  for the incarnation `createdAt` names. THROWS a failure to read it. */
+export function getShedNetwork(server: string, shed: string, createdAt: string | null): Promise<unknown> {
+  return invokeStrict("network_show", { server, shed, createdAt });
+}
+
+/** A shed incarnation's recent refusals, folded (`network.refusals`). THROWS a failure
+ *  to read them; `busy` and `gone` are answers. */
+export function getNetworkRefusals(server: string, shed: string, createdAt: string, audit: boolean): Promise<unknown> {
+  return invokeStrict("network_refusals", { server, shed, createdAt, audit });
+}
+
+/** What the open shed detail's Network section rendered (`shed_network.dump`), or null. */
+export function reportShedNetwork(snapshot: Record<string, unknown> | null): void {
+  void invoke("ui_report", { snapshot: { shed_network: snapshot } });
+}
+
 /** Open a shed in the user's chosen terminal (best-effort; a no-op in a browser
  *  and disabled server-side under test mode). A non-empty `session` attaches that
  *  tmux session (the Agents console button → `tmux attach -t rc-<slug>`). */

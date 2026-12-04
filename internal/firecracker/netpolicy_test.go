@@ -54,6 +54,9 @@ type fakeNFT struct {
 	// absent: families whose table is gone from the listings (the other
 	// stays).
 	absent map[string]bool
+	// onRun, when set, sees every call first (tests order it among other
+	// events).
+	onRun func(stdin string, args []string)
 }
 
 // fakeEditSets applies a set edit ("flush set <family> <t> <set>" and "add
@@ -121,6 +124,9 @@ func fakeTableText(script, family string) string {
 }
 
 func (f *fakeNFT) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	if f.onRun != nil {
+		f.onRun(stdin, args)
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, strings.Join(args, " "))
 	hang := f.hang || (f.applyHang && len(args) > 0 && args[0] == "-f" && !strings.HasPrefix(stdin, "flush set "))
@@ -196,13 +202,14 @@ func (f *fakeNFT) callCount() int {
 // records the TAP up/down calls.
 func withFakeNetpol(c *Client, def netpolicy.Profile) (*fakeNFT, *[]string) {
 	f := &fakeNFT{}
-	c.netpol = netpolicy.NewManager(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1"}, f, def)
+	c.netpol = netpolicy.NewManager(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1", Gate: netpolicy.GatePorts{HTTP: 15080, TLS: 15443, TCP: 15000, DNS: 15353}}, f, def)
 	// An empty process table: no VM of this server runs unless a test
 	// says so (fakeVM).
 	// Beside the test's instance directory (inside the test's temporary
 	// directory, so it goes with it); a Client with no configuration never
 	// reads it.
 	if c.cfg != nil {
+		c.netpolLockDir = c.cfg.InstanceDir + ".locks"
 		c.procRoot = c.cfg.InstanceDir + ".proc"
 		if err := os.MkdirAll(c.procRoot, 0o755); err != nil {
 			panic(err)
@@ -292,9 +299,9 @@ func TestNetpolResolveProfileDefaultsToServer(t *testing.T) {
 	if _, err := c.resolveNetworkProfile("proxy-only"); !errors.Is(err, config.ErrInvalidShedRequestSentinel) {
 		t.Errorf("unknown = %v", err)
 	}
-	// gated is known and refused (422): nothing renders the gate yet.
-	if _, err := c.resolveNetworkProfile("gated"); !errors.Is(err, config.ErrNetworkProfileUnsupportedSentinel) {
-		t.Errorf("gated = %v, want the unsupported sentinel", err)
+	// Firecracker enforces gated.
+	if p, err := c.resolveNetworkProfile("gated"); err != nil || p != netpolicy.Gated {
+		t.Errorf("gated = %q, %v", p, err)
 	}
 }
 
@@ -748,9 +755,9 @@ func TestNetpolLoopStopsWithContext(t *testing.T) {
 	}
 }
 
-// none is a guarded shed in closed4; a stored gated shed (a rollback from a
-// later build) is fenced the same way, never as isolated or open.
-func TestNetpolNoneAndStoredGatedAreClosed(t *testing.T) {
+// none is a guarded shed in closed4; a gated shed is in gated4 (redirected
+// to the gate), never closed4, isolated or open; both make the watch fast.
+func TestNetpolNoneAndGatedAreFenced(t *testing.T) {
 	c, cfg := newP9TeardownClient(t)
 	f, links := withFakeNetpol(c, netpolicy.Open)
 	writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 0)
@@ -760,10 +767,16 @@ func TestNetpolNoneAndStoredGatedAreClosed(t *testing.T) {
 	defer cancel()
 	c.StartNetworkPolicy(ctx)
 	script := f.last(t)
-	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3, 172.30.0.2 }") {
-		t.Errorf("closed4 should hold the none and the gated shed only:\n%s", script)
+	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }") {
+		t.Errorf("closed4 should hold the none shed only:\n%s", script)
 	}
-	if got := strings.Join(*links, ","); got != "fc-tap-2 up,fc-tap-1 up,fc-tap-0 up" {
+	if !strings.Contains(script, "set gated4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3 }") ||
+		!strings.Contains(script, "| 0x04000000 dnat ip to 172.30.0.1:15000") {
+		t.Errorf("gated4 should hold the gated shed, redirected to the gate's ports:\n%s", script)
+	}
+	// The gated shed's TAP is set down before the rules apply and not
+	// raised: no gate holds its state.
+	if got := strings.Join(*links, ","); got != "fc-tap-1 down,fc-tap-2 up,fc-tap-0 up" {
 		t.Errorf("links = %q", got)
 	}
 	if !c.netpol.FastWatch() {
@@ -975,7 +988,9 @@ func TestNetpolUnreadableMetadataWithTablesPresentHolds(t *testing.T) {
 	f.mu.Unlock()
 	*links = nil
 	c.checkNetworkPolicy(ctx)
-	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-1 down" {
+	// (The unreadable shed's TAP is also among the kept tables' TAPs, so
+	// it may be set down twice.)
+	if got := strings.Join(slices.Compact(slices.Sorted(slices.Values(*links))), ","); got != "fc-tap-0 down,fc-tap-1 down" {
 		t.Errorf("links = %q, want every held TAP down", got)
 	}
 	if nftApplies(f) != 0 {
@@ -1173,7 +1188,9 @@ func TestNetpolStalledHeldScanDoesNotBlockTheCheck(t *testing.T) {
 	if d := time.Since(start); d > heldScanWait+netpolicy.FastCheckLimit {
 		t.Errorf("the tick took %s", d)
 	}
-	if got := strings.Join(*links, ","); got != "fc-tap-0 down,fc-tap-1 down" {
+	// (The unreadable shed's TAP is also among the kept tables' TAPs, so
+	// it may be set down twice.)
+	if got := strings.Join(slices.Compact(slices.Sorted(slices.Values(*links))), ","); got != "fc-tap-0 down,fc-tap-1 down" {
 		t.Errorf("links = %q, want every held TAP down", got)
 	}
 	c.checkNetworkPolicy(ctx)
@@ -1859,4 +1876,170 @@ func (a *atomicCounter) get() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.n
+}
+
+// A gated shed stores its rule-set names (sorted, each once) in its
+// metadata and reports them on its record; any other mode stores none.
+func TestNetworkRulesStored(t *testing.T) {
+	if got := storedNetworkRules(netpolicy.Gated, []string{"staging", "github", "staging"}); !slices.Equal(got, []string{"github", "staging"}) {
+		t.Errorf("gated: %v", got)
+	}
+	for _, p := range []netpolicy.Profile{netpolicy.Open, netpolicy.Isolated, netpolicy.None} {
+		if got := storedNetworkRules(p, []string{"github"}); got != nil {
+			t.Errorf("%s: %v", p, got)
+		}
+	}
+
+	dir := t.TempDir()
+	meta := &Metadata{Name: "g1", NetworkProfile: "gated", NetworkRules: []string{"github", "staging"}, NetworkRulesServer: []string{"staging"}}
+	if err := meta.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadMetadata(dir, "g1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(loaded.NetworkRules, meta.NetworkRules) || !slices.Equal(loaded.NetworkRulesServer, meta.NetworkRulesServer) {
+		t.Errorf("metadata round trip: %v %v", loaded.NetworkRules, loaded.NetworkRulesServer)
+	}
+	sh := metadataToShed(loaded)
+	if sh.NetworkProfile != "gated" || !slices.Equal(sh.NetworkRules, meta.NetworkRules) || !slices.Equal(sh.NetworkRulesServer, meta.NetworkRulesServer) {
+		t.Errorf("record: %q %v %v", sh.NetworkProfile, sh.NetworkRules, sh.NetworkRulesServer)
+	}
+	// The origins are kept in the metadata, not put on the API record.
+	if b, _ := json.Marshal(sh); strings.Contains(string(b), "network_rules_server") {
+		t.Errorf("API record carries the origins: %s", b)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "g1", "metadata.json"))
+	var stored struct {
+		Server []string `json:"network_rules_server"`
+	}
+	if err != nil || json.Unmarshal(raw, &stored) != nil || !slices.Equal(stored.Server, []string{"staging"}) {
+		t.Errorf("metadata %s %v", raw, err)
+	}
+	// The record's list is its own copy.
+	sh.NetworkRules[0] = "changed"
+	if loaded.NetworkRules[0] != "github" {
+		t.Error("the record shares the metadata's list")
+	}
+
+	open := &Metadata{Name: "o1", NetworkProfile: "open"}
+	if err := open.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "o1", "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "network_rules") {
+		t.Errorf("an open shed's metadata names rules: %s", raw)
+	}
+}
+
+// An invalid non-empty stored mode is fenced as none (closed4: its TAP
+// stays, everything it sends is refused; it is not given to the gate), at
+// the start-up rebuild and at a start; an absent mode is the legacy open.
+func TestNetpolInvalidStoredModeIsFencedAsNone(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, _ := withFakeNetpol(c, netpolicy.Open)
+	logs := captureLog(t)
+	bad := writeNetInstance(t, cfg.InstanceDir, "bad", config.StatusRunning, "gated-ish", 0)
+	writeNetInstance(t, cfg.InstanceDir, "legacy", config.StatusRunning, "", 1)
+	g := &fakeGate{}
+	c.gate = g
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	script := f.last(t)
+	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }") {
+		t.Errorf("the shed with an invalid mode is not fenced as none:\n%s", script)
+	}
+	if strings.Contains(script, "172.30.0.3") {
+		t.Errorf("the shed with no stored mode (open) is in the rules:\n%s", script)
+	}
+	if got := strings.Join(g.callList(), ","); got != "adopt,replace 0" {
+		t.Errorf("gate calls = %s; the invalid mode reached the gate", got)
+	}
+	if !strings.Contains(logs.String(), `invalid stored network mode "gated-ish"`) {
+		t.Errorf("not logged: %s", logs.String())
+	}
+	// A start of it puts it in place as none too.
+	if err := c.ensureGuardedForStart(ctx, bad); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if !strings.Contains(f.last(t), "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }") {
+		t.Errorf("after the start, the shed is not fenced as none:\n%s", f.last(t))
+	}
+}
+
+// A server whose table name another server on the host holds touches no
+// table, keeps its guarded sheds' TAPs down, and refuses a guarded start
+// (503) naming the table; an open shed is unaffected.
+func TestNetpolAnotherServersTableNameIsNotTouched(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	other, err := netpolicy.ClaimTables(c.netpolLockDir, c.netpol.TableName(), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	logs := captureLog(t)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	c.checkNetworkPolicy(ctx)
+	f.mu.Lock()
+	calls := slices.Clone(f.calls)
+	f.mu.Unlock()
+	if len(calls) != 0 {
+		t.Fatalf("nft ran against another server's tables: %v", calls)
+	}
+	if !strings.Contains(logs.String(), "the nftables tables shed_test are held by") {
+		t.Errorf("the log does not name the table and its holder: %s", logs.String())
+	}
+	if !slices.Contains(*links, iso.TAPDevice+" down") || slices.Contains(*links, iso.TAPDevice+" up") {
+		t.Errorf("the guarded shed's TAP is not down: %v", *links)
+	}
+	if err := c.ensureGuardedForStart(ctx, iso); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "shed_test") {
+		t.Errorf("guarded start = %v, want 503 naming the table", err)
+	}
+}
+
+// A held rebuild with a guarded shed's record unreadable and this server's
+// VM processes unreadable too: the TAP the kept tables fence that no
+// readable record explains is set down at once (it cannot be found as an
+// orphan), stays down through the ticks while the process table stays
+// unreadable, and a readable guarded shed's verified TAP is not touched.
+func TestNetpolUnexplainedFenceTAPsGoDownWithoutTheProcessTable(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	f, links := withFakeNetpol(c, netpolicy.Open)
+	iso := writeNetInstance(t, cfg.InstanceDir, "iso", config.StatusRunning, "isolated", 0)
+	lost := writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "gated", 1)
+	keepGatedTables(t, f, networkPolicyShed(iso, netpolicy.Isolated), networkPolicyShed(lost, netpolicy.Gated))
+	writeCorruptInstance(t, cfg.InstanceDir, "lost")
+	c.procRoot = filepath.Join(t.TempDir(), "no-proc")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.StartNetworkPolicy(ctx)
+	if c.netpol.Held() == "" {
+		t.Fatal("not held")
+	}
+	got := strings.Join(*links, ",")
+	if !strings.Contains(got, lost.TAPDevice+" down") {
+		t.Fatalf("the unexplained fenced TAP %s is not down: %s", lost.TAPDevice, got)
+	}
+	if strings.Contains(got, iso.TAPDevice+" down") {
+		t.Errorf("the readable, verified shed's TAP went down: %s", got)
+	}
+	for i := 0; i < 3; i++ {
+		c.checkNetworkPolicy(ctx)
+	}
+	if got := strings.Join(*links, ","); strings.Contains(got, lost.TAPDevice+" up") {
+		t.Errorf("the unexplained TAP came up while held: %s", got)
+	}
+	if !slices.Contains(c.netpol.HeldTAPs(), lost.TAPDevice) {
+		t.Errorf("held TAPs %v lack the fenced TAP %s: a change to the held tables would leave it up", c.netpol.HeldTAPs(), lost.TAPDevice)
+	}
 }

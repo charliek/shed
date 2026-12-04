@@ -1,0 +1,149 @@
+package control
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gate/policy"
+)
+
+// StateShed is one running gated shed for BuildSetState: its source IPv4
+// address and its record (name, created_at, id, mode and rule-set names).
+type StateShed struct {
+	Addr netip.Addr
+	Shed *config.Shed
+}
+
+// BuiltState is a set_state BuildSetState assembled.
+type BuiltState struct {
+	// Message is the encoded request, ready to send.
+	Message []byte
+	// Params is what Message carries.
+	Params *SetStateParams
+	// Missing are, per shed, the rule-set names that gave it nothing (plan
+	// 043 R7): the caller logs them.
+	Missing map[netip.Addr][]string
+	// Unresolved are the sheds whose policy could not be resolved (too many
+	// entries, say). They are left out of the state, so the gate closes
+	// them; the caller reports why.
+	Unresolved map[netip.Addr]error
+}
+
+// policyOverhead bounds the bytes of a policy's fixed members; entryOverhead
+// and setOverhead bound what one allow entry and one set name add besides
+// their host or name and ports.
+const (
+	policyOverhead = 96
+	entryOverhead  = 32
+	setOverhead    = 4
+)
+
+// policyBound bounds the encoded size of p without encoding it. Host names
+// and set names are validated ASCII with nothing JSON escapes; a port is at
+// most five digits and a comma.
+func policyBound(p *policy.Policy) int {
+	n := policyOverhead
+	for _, s := range p.Sets {
+		n += setOverhead + len(s)
+	}
+	for _, e := range p.Allow {
+		n += entryOverhead + len(e.Host) + 6*len(e.Ports)
+	}
+	return n
+}
+
+// BuildSetState assembles the set_state request id with the given
+// generation for the running gated sheds: it resolves each shed's policy
+// against cfg, budgets it against what is left of MaxMessageBytes before it
+// encodes it, and encodes the whole request. Sheds with the same rule-set
+// names share one resolution and one encoded policy. As soon as the state
+// would pass the limit it stops, resolving and encoding nothing more, with a
+// *StateTooLargeError: a state is sent whole or not at all, and the caller
+// must then close the gated sheds' traffic (see StateTooLargeError).
+//
+// A shed whose policy cannot be resolved is left out (closed) and reported
+// in Unresolved. Two sheds at one address are an error.
+func BuildSetState(cfg *config.ServerConfig, id, generation uint64, sheds []StateShed) (*BuiltState, error) {
+	return buildSetState(cfg.ResolveShedNetworkRules, id, generation, sheds, MaxMessageBytes)
+}
+
+// resolved is one resolution, shared by the sheds with the same names.
+type resolved struct {
+	raw     json.RawMessage
+	missing []string
+	err     error
+}
+
+func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), id, generation uint64, sheds []StateShed, limit int) (*BuiltState, error) {
+	order := slices.Clone(sheds)
+	slices.SortFunc(order, func(a, b StateShed) int { return a.Addr.Compare(b.Addr) })
+	out := &BuiltState{
+		Params:     &SetStateParams{Generation: generation, Sheds: make(map[netip.Addr]gate.ShedState, len(order))},
+		Missing:    map[netip.Addr][]string{},
+		Unresolved: map[netip.Addr]error{},
+	}
+	cache := map[string]*resolved{}
+	used := setStateOverhead
+	for i, s := range order {
+		if i > 0 && order[i-1].Addr == s.Addr {
+			return nil, fmt.Errorf("control: set_state: two sheds at %s", s.Addr)
+		}
+		if s.Shed == nil {
+			return nil, fmt.Errorf("control: set_state: no record for the shed at %s", s.Addr)
+		}
+		ident := gate.ShedIdentity{Name: s.Shed.Name, CreatedAt: s.Shed.CreatedAt, ID: s.Shed.ID}
+		identJSON, err := json.Marshal(ident)
+		if err != nil {
+			return nil, fmt.Errorf("control: set_state: %s: %w", s.Addr, err)
+		}
+		key := resolutionKey(s.Shed)
+		r := cache[key]
+		if r == nil {
+			r = &resolved{}
+			pol, missing, err := resolve(s.Shed)
+			r.missing, r.err = missing, err
+			if err == nil {
+				// The budget is checked before the policy is encoded, so a
+				// state over the limit never holds more than one policy
+				// past what fits.
+				if bound := used + shedOverhead + len(s.Addr.String()) + len(identJSON) + policyBound(&pol); bound > limit {
+					return nil, &StateTooLargeError{Bytes: bound, Limit: limit, Sheds: len(order), Assembled: len(out.Params.Sheds)}
+				}
+				if r.raw, err = json.Marshal(pol); err != nil {
+					return nil, fmt.Errorf("control: set_state: %s: %w", s.Addr, err)
+				}
+			}
+			cache[key] = r
+		}
+		if len(r.missing) > 0 {
+			out.Missing[s.Addr] = slices.Clone(r.missing)
+		}
+		if r.err != nil {
+			out.Unresolved[s.Addr] = r.err
+			continue
+		}
+		used += shedOverhead + len(s.Addr.String()) + len(identJSON) + len(r.raw)
+		if used > limit {
+			return nil, &StateTooLargeError{Bytes: used, Limit: limit, Sheds: len(order), Assembled: len(out.Params.Sheds)}
+		}
+		out.Params.Sheds[s.Addr] = gate.ShedState{Identity: ident, Policy: r.raw}
+	}
+	msg, err := encodeSetState(id, out.Params, limit)
+	if err != nil {
+		return nil, err
+	}
+	out.Message = msg
+	return out, nil
+}
+
+// resolutionKey is what a shed's resolution depends on besides the config:
+// its rule-set names and which of them were the server's own at create.
+func resolutionKey(sh *config.Shed) string {
+	return sh.NetworkProfile + "\x00" + strings.Join(config.NormalizeRuleNames(sh.NetworkRules), ",") +
+		"\x00" + strings.Join(config.NormalizeRuleNames(sh.NetworkRulesServer), ",")
+}

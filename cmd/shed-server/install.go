@@ -115,6 +115,12 @@ func getCurrentUser() (*user.User, error) {
 // package's conffile, so dpkg can replace it when the person chooses the
 // package's version.)
 //
+// Like the deb's unit it has KillMode=process: a stop or restart signals
+// shed-server alone, so each shed's firecracker VMM and the gate (shed-gate,
+// detached from the server's session but still in the service's cgroup)
+// keep running, the resume walk re-attaches the VMs and the server adopts
+// the gate; a running download through the gate survives the restart.
+//
 // Like the deb's unit, it reads the optional /etc/shed/server.env (the
 // leading "-": a host without the file starts as before), where a
 // remote-backend server keeps the cloud settings its config names. systemd
@@ -139,6 +145,7 @@ User={user}
 Group={group}
 ExecStart={binary} serve
 EnvironmentFile=-/etc/shed/server.env
+KillMode=process
 Restart=on-failure
 RestartSec=5
 Environment=HOME={home}

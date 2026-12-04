@@ -1,0 +1,161 @@
+{
+  "audit": false,
+  "default_rules": [
+    "github",
+    "packages"
+  ],
+  "rule_sets": [
+    {
+      "allow": [
+        {
+          "host": "registry-1.docker.io"
+        },
+        {
+          "host": "auth.docker.io"
+        },
+        {
+          "host": "production.cloudfront.docker.com"
+        },
+        {
+          "host": "production.cloudflare.docker.com"
+        },
+        {
+          "host": "ghcr.io"
+        },
+        {
+          "host": "pkg-containers.githubusercontent.com"
+        }
+      ],
+      "built_in": true,
+      "name": "containers"
+    },
+    {
+      "allow": [],
+      "built_in": false,
+      "name": "empty"
+    },
+    {
+      "allow": [
+        {
+          "host": "github.com"
+        },
+        {
+          "host": "github.com",
+          "ports": [
+            22
+          ]
+        },
+        {
+          "host": "api.github.com"
+        },
+        {
+          "host": "raw.githubusercontent.com"
+        },
+        {
+          "host": "release-assets.githubusercontent.com"
+        }
+      ],
+      "built_in": true,
+      "name": "github"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.anthropic.com"
+        },
+        {
+          "host": "platform.claude.com"
+        },
+        {
+          "host": "api.openai.com"
+        },
+        {
+          "host": "auth.openai.com"
+        },
+        {
+          "host": "api2.cursor.sh"
+        },
+        {
+          "host": "models.opencode.ai"
+        }
+      ],
+      "built_in": true,
+      "name": "models"
+    },
+    {
+      "allow": [
+        {
+          "host": "archive.ubuntu.com"
+        },
+        {
+          "host": "security.ubuntu.com"
+        },
+        {
+          "host": "ports.ubuntu.com"
+        },
+        {
+          "host": "download.docker.com"
+        },
+        {
+          "host": "cli.github.com"
+        },
+        {
+          "host": "registry.npmjs.org"
+        },
+        {
+          "host": "pypi.org"
+        },
+        {
+          "host": "files.pythonhosted.org"
+        },
+        {
+          "host": "proxy.golang.org"
+        },
+        {
+          "host": "sum.golang.org"
+        },
+        {
+          "host": "index.crates.io"
+        },
+        {
+          "host": "static.crates.io"
+        },
+        {
+          "host": "nodejs.org"
+        },
+        {
+          "host": "dl.google.com"
+        },
+        {
+          "host": "static.rust-lang.org"
+        },
+        {
+          "host": "sh.rustup.rs"
+        },
+        {
+          "host": "mise-versions.jdx.dev"
+        }
+      ],
+      "built_in": true,
+      "name": "packages"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.staging.example.test"
+        },
+        {
+          "host": "*.cdn.example.test"
+        },
+        {
+          "host": "db.staging.example.test",
+          "ports": [
+            5432
+          ]
+        }
+      ],
+      "built_in": false,
+      "name": "staging"
+    }
+  ]
+}

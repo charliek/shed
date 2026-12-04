@@ -1,0 +1,60 @@
+{
+  "audit": true,
+  "created_at": "2026-11-14T09:00:00Z",
+  "fence": {
+    "state": "open"
+  },
+  "gate": {
+    "reason": "policy: the field \"paths\" needs TLS termination",
+    "state": "refused"
+  },
+  "missing_rule_sets": [
+    "old"
+  ],
+  "mode": "gated",
+  "name": "box",
+  "rule_sets": [
+    {
+      "allow": [
+        {
+          "host": "api.anthropic.com"
+        },
+        {
+          "host": "platform.claude.com"
+        },
+        {
+          "host": "api.openai.com"
+        },
+        {
+          "host": "auth.openai.com"
+        },
+        {
+          "host": "api2.cursor.sh"
+        },
+        {
+          "host": "models.opencode.ai"
+        }
+      ],
+      "built_in": true,
+      "name": "models"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.staging.example.test"
+        },
+        {
+          "host": "*.cdn.example.test"
+        },
+        {
+          "host": "db.staging.example.test",
+          "ports": [
+            5432
+          ]
+        }
+      ],
+      "built_in": false,
+      "name": "staging"
+    }
+  ]
+}

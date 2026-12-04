@@ -239,17 +239,57 @@ func (b *fcCreator) AllocateNetwork(ctx context.Context, req config.CreateShedRe
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate network: %w", err)
 	}
+	// A gated shed's fence entry, TAP and address go in its rollback only
+	// once the gate has forgotten it (registerGateCleanup): kept and
+	// reserved otherwise (R15).
+	var rb *gatedRollback
+	if profile == netpolicy.Gated {
+		rb = &gatedRollback{}
+		b.c.netpolSt.mu.Lock()
+		if b.c.netpolSt.rollbacks == nil {
+			b.c.netpolSt.rollbacks = map[string]*gatedRollback{}
+		}
+		b.c.netpolSt.rollbacks[req.Name] = rb
+		b.c.netpolSt.mu.Unlock()
+		name := req.Name
+		cleanup.AddDeferred("forget the gated create", func() error {
+			b.c.netpolSt.mu.Lock()
+			if b.c.netpolSt.rollbacks[name] == rb {
+				delete(b.c.netpolSt.rollbacks, name)
+			}
+			b.c.netpolSt.mu.Unlock()
+			return nil
+		})
+	}
 	cleanup.Register("release IP", func() error {
+		if rb != nil && rb.kept {
+			return errAddressKept
+		}
 		b.c.ReleaseIP(ipAddress)
 		return nil
 	})
 
-	if err := b.c.netMgr.CreateTAPDevice(tapDevice); err != nil {
+	// A gated shed's TAP is created down and held by the create until its
+	// fence entry is verified and the gate has acknowledged its state
+	// (StartVM raises it, R15).
+	if err := b.c.createTAP(tapDevice, profile != netpolicy.Gated); err != nil {
 		return nil, fmt.Errorf("failed to create TAP device: %w", err)
 	}
 	cleanup.Register("delete TAP device", func() error {
-		return b.c.netMgr.DeleteTAPDevice(tapDevice)
+		if rb != nil && rb.kept {
+			return errAddressKept
+		}
+		return b.c.deleteTAP(tapDevice)
 	})
+	if profile == netpolicy.Gated {
+		if err := b.c.closeStartingGatedTAP(&Metadata{Name: req.Name, TAPDevice: tapDevice}); err != nil {
+			return nil, err
+		}
+		cleanup.Register("end the gated start", func() error {
+			b.c.endGatedStart(tapDevice)
+			return nil
+		})
+	}
 
 	// A guarded shed's rules go in before its VM exists, so the guest's very
 	// first frame is already filtered; when they cannot be applied the create
@@ -345,6 +385,12 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		// Always explicit for a new shed; nil (a non-API caller) is "all".
 		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
 		NetworkProfile: string(net.profile),
+		// The names alone, for a gated shed only: its policy is resolved
+		// from the server's config when it starts.
+		NetworkRules: storedNetworkRules(net.profile, req.NetworkRules),
+		// Which of them are the server's own sets, so removing one never
+		// gives the shed a built-in set of the same name.
+		NetworkRulesServer: b.c.serverCfg.ServerRuleSetNames(storedNetworkRules(net.profile, req.NetworkRules)),
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
 	}
@@ -366,6 +412,12 @@ func (b *fcCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	meta := metaRaw.(*fcMetaHandle).meta
 
 	b.c.RegisterInstance(meta.Name, meta.CID, meta.IPAddress)
+
+	// A gated shed's policy is at the gate, acknowledged, and its TAP up
+	// (if the fence's tables are verified) before its VM exists.
+	if err := b.c.startGatedShed(ctx, meta, cleanup); err != nil {
+		return nil, err
+	}
 
 	vm, err := CreateVM(ctx, meta, b.c.cfg, b.c.netMgr)
 	if err != nil {
@@ -607,7 +659,8 @@ func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	meta := metaRaw.(*fcMetaHandle).meta
 
 	// A guarded shed starts only with its rules in place (503 otherwise) and
-	// its TAP up.
+	// its TAP up. The gate's removal is registered before its Add is sent.
+	b.c.registerGateCleanup(cleanup, meta)
 	if err := b.c.ensureGuardedForStart(ctx, meta); err != nil {
 		return nil, err
 	}

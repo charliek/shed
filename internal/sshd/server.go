@@ -23,6 +23,7 @@ import (
 	"github.com/charliek/shed/internal/audit"
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/terminal"
 	"github.com/charliek/shed/internal/users"
 )
@@ -433,7 +434,7 @@ func (s *Server) loadOrGenerateHostKey() (gossh.Signer, error) {
 
 	// Ensure the directory exists.
 	dir := filepath.Dir(s.hostKeyPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := gatepath.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create key directory: %w", err)
 	}
 

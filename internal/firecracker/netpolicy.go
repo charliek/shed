@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/charliek/shed/internal/backend"
@@ -22,8 +25,7 @@ import (
 )
 
 // networkPolicyCheckInterval is how often the table watch runs while the
-// server's tables are needed and no shed is closed (none, or a stored gated
-// one). Something that flushes the ruleset (an `nft flush ruleset`, a
+// server's tables are needed and no shed is none or gated. Something that flushes the ruleset (an `nft flush ruleset`, a
 // firewall reload) leaves guarded sheds unguarded until the next check
 // reapplies them.
 var networkPolicyCheckInterval = 30 * time.Second
@@ -73,20 +75,85 @@ type netpolState struct {
 	// onWake, when set, runs each time the watch's timer fires (tests count
 	// the wakes).
 	onWake func()
+	// gatedMu orders every change of a gated shed's TAP (the gate's
+	// callbacks, their retries, a gated start, the fence raising the
+	// guarded TAPs), so a raise never lands after a lowering it raced. It
+	// is taken before mu, never after.
+	gatedMu sync.Mutex
+	// gatedUp is what the gate last asked of the gated sheds' TAPs: up after
+	// an acknowledged state, down when the gate stops holding the server's
+	// state. gatedPending are the gated TAPs whose change to that failed;
+	// the watch retries them on every tick (retryGatedTAPs), raising only
+	// while the fence and the gate both allow it.
+	gatedUp      bool
+	gatedPending map[string]bool
+	// gatedStarting are the TAPs of the gated sheds being created or
+	// started: set down at the start's beginning, and raised by the start
+	// alone (raiseStartingGatedTAP), once the fence's rules with the shed
+	// are applied and verified and the gate has acknowledged its state
+	// (R15). Nothing else raises them meanwhile: not the gate's callbacks
+	// (an earlier state without the shed may be acknowledged first), not
+	// the fence's recovery, not the watch's retries.
+	gatedStarting map[string]bool
+	// gatedAwaitAck is set when the surviving gated sheds' TAPs were set
+	// down before the fence was installed or reconciled (server start,
+	// entering or leaving the held state; the gate's ports change only at
+	// a start): no gated TAP comes up again until the gate has
+	// acknowledged a state since (gateAcknowledged), whatever was
+	// acknowledged before, and the fence verifies.
+	gatedAwaitAck bool
+	// gateStale are gated sheds whose VMM exited on its own
+	// (recordStaleStopped), by name and created_at: each is still in the
+	// gate's state until a removal is acknowledged. Retried on every watch
+	// tick; dropped when that incarnation is gone or runs again.
+	gateStale map[string]time.Time
+	// gateStaleMu lets one retry of gateStale run at a time.
+	gateStaleMu sync.Mutex
+	// lifecycleMu is held for reading by every shed lifecycle change
+	// (acquireCreateLock: create, start, stop, delete and their rollbacks,
+	// address release among them) and for writing by a held rebuild's
+	// recovery, from its fence apply until the gate has its push
+	// (retryHeldRebuild): no change runs between the two, so the pushed
+	// state is never older than the shed records. The recovery asks for it
+	// with a blocking writer lock in its own goroutine (recoveryLock): new
+	// lifecycle changes then wait (sync.RWMutex blocks new readers behind
+	// a waiting writer), so overlapping changes cannot starve it, and the
+	// watch never waits behind a long create.
+	lifecycleMu sync.RWMutex
+	// lockReq is the recovery's request for lifecycleMu (nil: none).
+	lockReq *lifecycleLockRequest
+	// lifecycleGen counts finished lifecycle changes. A held scan notes it
+	// before it reads; a recovery whose scan saw another count discards it.
+	lifecycleGen atomic.Uint64
+	// reserveMu lets one retry of the address reservations run at a time.
+	reserveMu sync.Mutex
+	// resolversPending: the host's resolvers changed and the gate has not
+	// been given them yet (followResolvers).
+	resolversPending bool
+	// unsaved are the reservations whose write failed, by address: kept
+	// in memory and written again on every retry tick.
+	unsaved map[string]addrReservation
+	// rollbacks are the gated creates under way, by name (gatedRollback).
+	rollbacks map[string]*gatedRollback
 }
 
 // tapOwner is a shed's record, as its metadata says: its incarnation, its
-// TAP, and whether it is open.
+// TAP, and whether it is open; and, for a running gated shed, its record and
+// address for the gate.
 type tapOwner struct {
-	name    string
-	created time.Time
-	open    bool
-	tap     string
+	name     string
+	created  time.Time
+	open     bool
+	tap      string
+	gate     *config.Shed
+	gateAddr netip.Addr
 }
 
 // heldScan is one scan's result: the metadata (see networkPolicySheds) and
 // this server's VM processes (or why they could not be read).
 type heldScan struct {
+	// gen is lifecycleGen when the scan began.
+	gen     uint64
 	sheds   []netpolicy.Shed
 	records map[string]tapOwner
 	problem string
@@ -100,17 +167,26 @@ type heldScan struct {
 var heldScanWait = 250 * time.Millisecond
 
 // newNetworkPolicy builds the server's network-policy Manager.
-func newNetworkPolicy(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, gateway string) *netpolicy.Manager {
+func newNetworkPolicy(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, gateway string, egress gateEgress) *netpolicy.Manager {
 	def, err := netpolicy.Parse(serverCfg.NetworkDefaultProfile())
 	if err != nil {
 		// Validated at load; fail closed if it somehow is not.
 		def = netpolicy.Isolated
 	}
+	gp := serverCfg.GatePorts()
 	return netpolicy.NewManager(netpolicy.Config{
 		ServerName: serverCfg.Name,
+		// Written beside the tables' claim: a server that finds another's
+		// identity there while the tables exist touches none of them.
+		Owner:      netpolicy.OwnerIdentity(serverCfg.ServerStateDir()),
 		Bridge:     cfg.BridgeName,
 		Gateway:    gateway,
 		AllowCIDRs: serverCfg.NetworkAllowCIDRs(),
+		// A gated shed's TCP and DNS are redirected to these.
+		Gate: netpolicy.GatePorts{HTTP: uint16(gp.HTTP), TLS: uint16(gp.TLS), TCP: uint16(gp.TCP), DNS: uint16(gp.DNS)},
+		// The gate's own traffic, held to the blocked ranges after NAT.
+		GateUID:       egress.uid,
+		GateUpstreams: egress.upstreams,
 	}, netpolicy.ExecRunner{Bin: "nft"}, def)
 }
 
@@ -131,6 +207,16 @@ func (c *Client) resolveNetworkProfile(requested string) (netpolicy.Profile, err
 		return "", fmt.Errorf("%w: %q (the firecracker backend enforces %s)", config.ErrNetworkProfileUnsupportedSentinel, p, config.JoinChoices(config.FirecrackerNetworkModes))
 	}
 	return p, nil
+}
+
+// storedNetworkRules are the rule-set names a shed created with profile
+// stores: the request's (the API resolved them), sorted and each once, for a
+// gated shed; none for any other mode.
+func storedNetworkRules(profile netpolicy.Profile, names []string) []string {
+	if string(profile) != config.NetworkProfileGated {
+		return nil
+	}
+	return config.NormalizeRuleNames(names)
 }
 
 // networkPolicyShed is a shed's entry for the rule set (9P ports are added
@@ -185,18 +271,17 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, rec
 			}
 			continue
 		}
-		p, err := netpolicy.Parse(meta.NetworkProfile)
-		if err != nil {
-			// An unknown stored mode fails closed: guard it.
-			if logErrors {
-				log.Printf("Warning: network policy: shed %q has unknown network mode %q; treating it as isolated", name, meta.NetworkProfile)
+		p, invalid := storedProfile(meta.NetworkProfile)
+		if invalid && logErrors {
+			log.Printf("ERROR: network policy: shed %q has an invalid stored network mode %q; it is fenced as none (its TAP stays, everything it sends is refused) until its record is repaired", name, meta.NetworkProfile)
+		}
+		owner := tapOwner{name: meta.Name, created: meta.CreatedAt, open: !p.Guarded(), tap: meta.TAPDevice}
+		if p == netpolicy.Gated && meta.Status == config.StatusRunning {
+			if addr, ok := gateAddr(meta); ok {
+				owner.gate, owner.gateAddr = metadataToShed(meta), addr
 			}
-			p = netpolicy.Isolated
 		}
-		records[meta.Name] = tapOwner{name: meta.Name, created: meta.CreatedAt, open: !p.Guarded(), tap: meta.TAPDevice}
-		if p == netpolicy.Gated && logErrors {
-			log.Printf("Warning: network policy: shed %q is gated, which this build does not enforce; fencing it as none", name)
-		}
+		records[meta.Name] = owner
 		if p.Guarded() {
 			s := networkPolicyShed(meta, p)
 			// A rebuild replaces the whole state: a running shed keeps the
@@ -206,6 +291,10 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, rec
 			sheds = append(sheds, s)
 		}
 	}
+	// A failed gated create whose gate removal is not acknowledged keeps
+	// its address and TAP (reserveForGate): fenced as none, and at start
+	// (logErrors) its TAP set down, until the gate forgets it.
+	sheds = append(sheds, c.reservedSheds(records, logErrors)...)
 	if len(unreadable) > 0 {
 		return sheds, records, fmt.Sprintf("the metadata of shed(s) %s could not be read", strings.Join(unreadable, ", "))
 	}
@@ -373,11 +462,30 @@ func (c *Client) StartNetworkPolicy(ctx context.Context) {
 	if c.netpol == nil {
 		return
 	}
+	// This server's table name is its own on this host while it runs: one
+	// whose name gives the same table name holds it, and this server then
+	// touches no table and refuses guarded modes.
+	if err := c.netpol.Claim(c.netpolLockDir); err != nil {
+		log.Printf("ERROR: network policy: %v. This server applies, repairs and deletes no nftables table, and creates and starts no isolated, gated or none shed (503), until it is renamed or the other stops and it restarts; its guarded sheds' TAPs are set down", err)
+	}
 	sheds, records, problem := c.networkPolicySheds(true)
 	procs, procErr := c.vmProcs(startCheckLimit)
 	problem = joinProblems(problem, c.procProblem(procs, procErr, records))
+	// A gated shed that survived the last process goes down before any
+	// rule is applied or kept: the gate's ports may have changed, and
+	// what listens on them is not known to be the gate until it
+	// acknowledges a state. One that cannot be set down holds the rules
+	// (the tables as they are; with neither table there, that shed fenced
+	// as none, not redirected) until the watch can lower it.
+	failed, lowerErr := c.lowerGatedTAPs(sheds, "the server starts")
+	if lowerErr != nil {
+		problem = joinProblems(problem, lowerErr.Error())
+	}
 	if problem != "" {
-		c.holdNetworkPolicy(ctx, sheds, problem)
+		c.holdNetworkPolicy(ctx, closeUnlowered(sheds, failed), problem)
+		if procErr != nil {
+			c.quarantineUnexplained(records)
+		}
 	} else if err := c.netpol.Rebuild(ctx, sheds); err != nil {
 		log.Printf("ERROR: network policy: could not install tables %s for %d guarded shed(s): %v; setting their TAPs down until the rules apply", c.netpol.TableName(), len(sheds), err)
 		c.setGuardedTAPs(false)
@@ -385,7 +493,11 @@ func (c *Client) StartNetworkPolicy(ctx context.Context) {
 		log.Printf("Network policy: tables bridge/inet %s installed (%d guarded shed(s), default mode %s)", c.netpol.TableName(), len(sheds), c.serverCfg.NetworkDefaultProfile())
 		c.raiseIfVerified()
 	}
+	// The gate: adopt this server's running gate and give it the running
+	// gated sheds' state (none: no gate runs).
+	c.startGate(ctx, records)
 	go c.networkPolicyLoop(ctx, networkPolicyFastInterval, networkPolicyCheckInterval)
+	go c.retryLoop(ctx, networkPolicyFastInterval)
 }
 
 // holdNetworkPolicy holds the rules at start: the Manager keeps this
@@ -416,6 +528,32 @@ func (c *Client) holdNetworkPolicy(ctx context.Context, sheds []netpolicy.Shed, 
 	case res.Applied:
 		log.Printf("ERROR: network policy: tables bridge/inet %s were absent; applied the %d readable guarded shed(s)", c.netpol.TableName(), len(sheds))
 		c.setGuardedTAPs(true)
+	}
+}
+
+// quarantineUnexplained sets down, while held and this server's VM
+// processes cannot be read, every TAP the kept tables fenced that no
+// readable record explains: it may be a guarded shed whose record cannot be
+// read, and with no process table its VM cannot be found either (an orphan
+// would otherwise be found that way). It stays down until the hold ends.
+func (c *Client) quarantineUnexplained(records map[string]tapOwner) {
+	known := map[string]bool{}
+	for _, r := range records {
+		if r.tap != "" {
+			known[r.tap] = true
+		}
+	}
+	for _, tap := range c.netpol.FenceTAPs() {
+		if known[tap] {
+			continue
+		}
+		c.netpolSt.mu.Lock()
+		already := c.netpolSt.lowered[tap]
+		c.netpolSt.mu.Unlock()
+		if !already {
+			log.Printf("ERROR: network policy: the kept tables %s fence %s, which no readable record explains, and this server's VM processes cannot be read; setting it down until the rules are no longer held", c.netpol.TableName(), tap)
+		}
+		c.quarantineTAP(tap)
 	}
 }
 
@@ -532,9 +670,10 @@ func (c *Client) heldScanResult() (res heldScan, ok bool) {
 			if before != nil {
 				before()
 			}
+			gen := c.netpolSt.lifecycleGen.Load()
 			sheds, records, problem := c.networkPolicySheds(false)
 			procs, procErr := listVMProcs(c.procRootDir(), c.cfg.SocketDir)
-			ch <- heldScan{sheds: sheds, records: records, problem: problem, procs: procs, procErr: procErr}
+			ch <- heldScan{gen: gen, sheds: sheds, records: records, problem: problem, procs: procs, procErr: procErr}
 		}()
 	}
 	c.netpolSt.mu.Unlock()
@@ -549,6 +688,68 @@ func (c *Client) heldScanResult() (res heldScan, ok bool) {
 	case <-t.C:
 		return heldScan{}, false
 	}
+}
+
+// lifecycleLockRequest is a held recovery's request for the lifecycle
+// lock for writing: a goroutine waits for it (blocking), and the next watch
+// tick takes it. One the tick does not take within lifecycleHandoff is
+// given back.
+type lifecycleLockRequest struct {
+	state int // lockWaiting, lockGranted, lockTaken, lockAbandoned
+}
+
+const (
+	lockWaiting = iota
+	lockGranted
+	lockTaken
+	lockAbandoned
+)
+
+// lifecycleHandoff is how long a granted lifecycle lock waits for the
+// watch tick to take it before it is given back.
+var lifecycleHandoff = 5 * time.Second
+
+// recoveryLock returns true when the recovery now holds the lifecycle lock
+// for writing (the caller unlocks it). Otherwise it has asked for it: a
+// goroutine waits for it, and a later tick takes it.
+func (c *Client) recoveryLock() bool {
+	c.netpolSt.mu.Lock()
+	req := c.netpolSt.lockReq
+	if req != nil && req.state == lockGranted {
+		req.state = lockTaken
+		c.netpolSt.lockReq = nil
+		c.netpolSt.mu.Unlock()
+		return true
+	}
+	if req != nil {
+		c.netpolSt.mu.Unlock()
+		return false
+	}
+	// Taken at once when no change runs.
+	if c.netpolSt.lifecycleMu.TryLock() {
+		c.netpolSt.mu.Unlock()
+		return true
+	}
+	req = &lifecycleLockRequest{}
+	c.netpolSt.lockReq = req
+	c.netpolSt.mu.Unlock()
+	go func() {
+		c.netpolSt.lifecycleMu.Lock()
+		c.netpolSt.mu.Lock()
+		req.state = lockGranted
+		c.netpolSt.mu.Unlock()
+		time.Sleep(lifecycleHandoff)
+		c.netpolSt.mu.Lock()
+		defer c.netpolSt.mu.Unlock()
+		if req.state == lockGranted {
+			req.state = lockAbandoned
+			if c.netpolSt.lockReq == req {
+				c.netpolSt.lockReq = nil
+			}
+			c.netpolSt.lifecycleMu.Unlock()
+		}
+	}()
+	return false
 }
 
 // retryHeldRebuild ends a hold when every shed can now be read and every VM
@@ -566,6 +767,12 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
+	return c.recoverFromScan(ctx, scan, false)
+}
+
+// recoverFromScan is retryHeldRebuild with a scan; locked: the caller holds
+// the lifecycle lock for writing (and the scan was read under it).
+func (c *Client) recoverFromScan(ctx context.Context, scan heldScan, locked bool) bool {
 	// An orphan whose record reads again is no longer one; one the scan
 	// finds for the first time is set down at once.
 	for _, p := range c.orphanList() {
@@ -576,6 +783,9 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	}
 	// The orphans it finds are set down by the tick (lowerOrphans).
 	c.procProblem(scan.procs, scan.procErr, scan.records)
+	if scan.procErr != nil {
+		c.quarantineUnexplained(scan.records)
+	}
 	if scan.problem != "" || scan.procErr != nil {
 		return false
 	}
@@ -597,6 +807,46 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	c.netpolSt.mu.Lock()
 	c.netpolSt.orphanLog = ""
 	c.netpolSt.mu.Unlock()
+	// No lifecycle change runs from here until the gate has the push: one
+	// between the apply and the push could release an address (a delete
+	// the gate acknowledged) that the push then gives back to the shed
+	// that had it. The lock is asked for (recoveryLock) and taken by a
+	// later tick once granted. One finished since the scan read the
+	// records makes the scan stale: the records are read again under the
+	// lock, where nothing changes them.
+	if !locked {
+		if !c.recoveryLock() {
+			return false
+		}
+		defer c.netpolSt.lifecycleMu.Unlock()
+		if gen := c.netpolSt.lifecycleGen.Load(); gen != scan.gen {
+			log.Printf("Network policy: a shed changed while the held rules' scan ran; scanning again under the lifecycle lock before the hold ends")
+			c.netpolSt.mu.Lock()
+			c.netpolSt.scan = nil
+			c.netpolSt.mu.Unlock()
+			fresh, ok := c.heldScanResult()
+			if !ok {
+				return false
+			}
+			return c.recoverFromScan(ctx, fresh, true)
+		}
+	} else if gen := c.netpolSt.lifecycleGen.Load(); gen != scan.gen {
+		return false
+	}
+	// The gated sheds go down before the rebuild, and come up only once it
+	// verifies and the gate acknowledges the complete state. One that
+	// cannot be set down keeps the rules held (no redirect is added or
+	// changed); the next tick lowers it again before going on.
+	if _, err := c.lowerGatedTAPs(scan.sheds, "the rules are no longer held"); err != nil {
+		c.netpolSt.mu.Lock()
+		repeat := c.netpolSt.endHoldErr == err.Error()
+		c.netpolSt.endHoldErr = err.Error()
+		c.netpolSt.mu.Unlock()
+		if !repeat {
+			log.Printf("ERROR: network policy: %v; the rules of tables %s stay held until it is down (retried every tick)", err, c.netpol.TableName())
+		}
+		return false
+	}
 	if err := c.netpol.EndHold(ctx, scan.sheds, netpolicy.FastCheckLimit); err != nil {
 		c.netpolSt.mu.Lock()
 		repeat := c.netpolSt.endHoldErr == err.Error()
@@ -632,6 +882,9 @@ func (c *Client) retryHeldRebuild(ctx context.Context) bool {
 	c.netpolSt.lowered, c.netpolSt.quarantine = nil, nil
 	c.netpolSt.mu.Unlock()
 	log.Printf("Network policy: every shed can be read again and every VM is accounted for; the rules of tables %s are no longer held", c.netpol.TableName())
+	// The gate now gets every running gated shed (a held start gave it the
+	// readable ones only).
+	c.pushGateState(ctx, scan.records)
 	// The guarded TAPs come up only once the rebuilt tables verify.
 	if c.netpol.Needed() {
 		c.raiseIfVerified()
@@ -692,6 +945,7 @@ func (c *Client) networkPolicyLoop(ctx context.Context, fast, slow time.Duration
 			} else {
 				c.retryOpenRecovery()
 			}
+			c.retryGatedTAPs()
 			reset()
 		}
 	}
@@ -705,7 +959,7 @@ func (c *Client) watchInterval(fast, slow time.Duration) time.Duration {
 		return fast
 	}
 	c.netpolSt.mu.Lock()
-	recovering := len(c.netpolSt.openRecover) > 0
+	recovering := len(c.netpolSt.openRecover) > 0 || len(c.netpolSt.gatedPending) > 0
 	c.netpolSt.mu.Unlock()
 	if recovering {
 		return fast
@@ -733,6 +987,7 @@ func (c *Client) checkNetworkPolicy(ctx context.Context) {
 		return
 	}
 	defer c.retryOpenRecovery()
+	c.followResolvers(ctx)
 	if c.netpol.Held() != "" {
 		if _, err := c.netpol.Check(ctx, netpolicy.FastCheckLimit); err != nil {
 			log.Printf("ERROR: network policy: %v; setting every TAP of tables %s down", err, c.netpol.TableName())
@@ -775,8 +1030,29 @@ func (c *Client) checkNetworkPolicy(ctx context.Context) {
 // tapsDown stays set after a raise that failed for any TAP (other than one
 // that does not exist), so the next check retries it.
 func (c *Client) setGuardedTAPs(up bool) {
+	c.netpolSt.gatedMu.Lock()
+	defer c.netpolSt.gatedMu.Unlock()
 	failed := false
+	// A gated shed comes up only while the gate holds the server's state
+	// and the fence's tables are verified (otherwise the gate's callback or
+	// the watch's retry raises it once they are), and a starting one only
+	// by its start; never while the rules are held; and after a lowering
+	// that waits for the gate's acknowledgement (lowerGatedTAPs), only once
+	// it came.
+	gatedOK := c.gateOpen() && c.netpol.Verified() && c.netpol.Held() == ""
+	c.netpolSt.mu.Lock()
+	starting := maps.Clone(c.netpolSt.gatedStarting)
+	gatedUp := c.netpolSt.gatedUp
+	gatedOK = gatedOK && !c.netpolSt.gatedAwaitAck
+	c.netpolSt.mu.Unlock()
+	deferred := map[string]bool{}
 	c.netpol.EachGuarded(func(s netpolicy.Shed) {
+		if up && s.Profile == netpolicy.Gated && (starting[s.TAP] || !gatedOK) {
+			if !starting[s.TAP] && gatedUp {
+				deferred[s.TAP] = true
+			}
+			return
+		}
 		var notFound netlink.LinkNotFoundError
 		if err := c.linkState(s.TAP, up); err != nil && !errors.As(err, &notFound) {
 			log.Printf("Warning: network policy: set %s (shed %s) up=%v: %v", s.TAP, s.Name, up, err)
@@ -785,6 +1061,12 @@ func (c *Client) setGuardedTAPs(up bool) {
 	})
 	c.netpolSt.mu.Lock()
 	c.netpolSt.tapsDown = !up || failed
+	for tap := range deferred {
+		if c.netpolSt.gatedPending == nil {
+			c.netpolSt.gatedPending = map[string]bool{}
+		}
+		c.netpolSt.gatedPending[tap] = true
+	}
 	c.netpolSt.mu.Unlock()
 }
 
@@ -810,7 +1092,11 @@ func (c *Client) guardNewShed(ctx context.Context, name string, profile netpolic
 	if !profile.Guarded() || c.netpol == nil {
 		return nil
 	}
+	rb := c.gatedRollbackFor(name)
 	cleanup.Register("remove network policy entry", func() error {
+		if rb != nil && rb.kept {
+			return errAddressKept
+		}
 		return c.netpol.Remove(context.Background(), name)
 	})
 	entry := netpolicy.Shed{Name: name, TAP: tap, MAC: generateMACAddress(cid), IP: ip, Profile: profile}
@@ -823,19 +1109,43 @@ func (c *Client) guardNewShed(ctx context.Context, name string, profile netpolic
 // ensureGuardedForStart puts a guarded shed's entry in place before its VM
 // starts (refusing the start when the rules cannot be applied) and makes sure
 // its TAP is up (a failed check may have set it down). Open sheds do nothing.
-func (c *Client) ensureGuardedForStart(ctx context.Context, meta *Metadata) error {
+//
+// A gated shed's TAP is set down first and raised last (R15): only once the
+// fence's rules with it are applied and verified and the gate has
+// acknowledged its state. When the fence is not verified yet, the start goes
+// on with the TAP down and the watch raises it once it is.
+func (c *Client) ensureGuardedForStart(ctx context.Context, meta *Metadata) (err error) {
 	if c.netpol == nil {
 		return nil
 	}
-	p, err := netpolicy.Parse(meta.NetworkProfile)
-	if err != nil {
-		p = netpolicy.Isolated // unknown stored profile: fail closed
+	p, invalid := storedProfile(meta.NetworkProfile)
+	if invalid {
+		log.Printf("ERROR: network policy: shed %q has an invalid stored network mode %q; it starts fenced as none (everything it sends is refused) until its record is repaired", meta.Name, meta.NetworkProfile)
 	}
 	if !p.Guarded() {
 		return nil
 	}
+	if p == netpolicy.Gated {
+		if err := c.closeStartingGatedTAP(meta); err != nil {
+			return fmt.Errorf("start %s: %w", meta.Name, err)
+		}
+		defer func() {
+			if err != nil {
+				c.endGatedStart(meta.TAPDevice)
+			}
+		}()
+	}
 	if err := c.netpol.Upsert(ctx, networkPolicyShed(meta, p)); err != nil {
 		return fmt.Errorf("start %s: %w", meta.Name, err)
+	}
+	if p == netpolicy.Gated {
+		// Its policy is at the gate, acknowledged, before its TAP comes up
+		// (the gate starts with the first gated shed).
+		if err := c.gateAdd(ctx, meta); err != nil {
+			return fmt.Errorf("start %s: %w", meta.Name, err)
+		}
+		c.raiseStartingGatedTAP(meta)
+		return nil
 	}
 	if err := c.linkState(meta.TAPDevice, true); err != nil {
 		log.Printf("Warning: network policy: set %s (shed %s) up: %v", meta.TAPDevice, meta.Name, err)
@@ -867,6 +1177,20 @@ func (c *Client) syncP9Ports(name string) error {
 		return nil
 	}
 	return c.netpol.SetP9Ports(context.Background(), name, c.p9Ports(name))
+}
+
+// storedProfile is the mode a shed's stored network mode stands for. An
+// absent one is a shed from before network modes: open. A non-empty one
+// this server does not know (a damaged record, or one a newer server
+// wrote) is fenced as none, never as a mode that reaches anything: its
+// rules (for a gated shed, the gate's) cannot be told from it. invalid
+// reports that case, for the log and the network route.
+func storedProfile(mode string) (p netpolicy.Profile, invalid bool) {
+	p, err := netpolicy.Parse(mode)
+	if err != nil {
+		return netpolicy.None, true
+	}
+	return p, false
 }
 
 // networkPolicyDeleteRefusal refuses the delete of a guarded shed while the

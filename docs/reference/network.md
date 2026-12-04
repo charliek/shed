@@ -1,6 +1,6 @@
 # Network
 
-Every shed has a **network mode**, chosen when it is created and fixed for its life. The mode says what the shed's processes can reach on the network. This page covers the modes, which backend enforces which, where the setting appears, and how the Firecracker firewall that holds a restricted mode is kept in place.
+Every shed has a **network mode**, chosen when it is created and fixed for its life. The mode says what the shed's processes can reach on the network. This page covers the modes, the rule sets a `gated` shed reads, how a gated shed reaches the internet through the gate, which backend enforces which, where the setting appears, and how the Firecracker firewall that holds a restricted mode is kept in place.
 
 Egress profiles, the egress proxy and the `egress` config block were removed in v0.14; see the [upgrade guide](../upgrades/v0.13-to-v0.14.md).
 
@@ -10,7 +10,7 @@ Egress profiles, the egress proxy and the `egress` config block were removed in 
 |---|---|
 | `open` | No restrictions. The default. |
 | `isolated` | Internet only. On Firecracker the shed cannot reach the host, the local network or other sheds. On a remote server the account service's network keeps machines from reaching one another and lets only the server reach them; outbound is not filtered, so a machine reaches any public address, including a port the server's host exposes to the internet (see [Remote backend](remote-backend.md#ingress-and-the-firewall-modes)). |
-| `gated` | Only the hosts in its rule sets. **Not enforced by any backend yet**: a create or a config that names it is refused with `422 NETWORK_PROFILE_UNSUPPORTED`. |
+| `gated` | Only the hosts in its rule sets, reached through the server's gate. Firecracker only. See [Gated sheds](#gated-sheds). |
 | `none` | No outbound network. |
 
 A shed record that carries no mode (created before network profiles existed) reads as `open`.
@@ -19,41 +19,236 @@ A shed record that carries no mode (created before network profiles existed) rea
 
 | Backend | `open` | `isolated` | `gated` | `none` |
 |---|---|---|---|---|
-| Firecracker | yes | yes | no | yes |
+| Firecracker | yes | yes | yes, while the gate can run | yes |
 | VZ | yes | no | no | no |
 | Remote | yes | yes (held by the network's topology) | no | no |
 
-A server publishes the modes it enforces in `network_modes` of `GET /api/info`. A mode the backend cannot enforce is refused at create and at config load, never accepted and left unenforced.
+A server publishes the modes it enforces in `network_modes` of `GET /api/info`. A mode the backend cannot enforce is refused at create and at config load (`422 NETWORK_PROFILE_UNSUPPORTED` at create), never accepted and left unenforced. A Firecracker server lists `gated` whether or not its gate can run right now: a gated create on a host where the gate cannot start (no `shed-gate` user, for one) is refused with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` and the reason.
 
 ## Where the setting appears
 
 | Place | Name | Values |
 |---|---|---|
 | Create request | `network` | the four modes; omitted means `network.default_profile` |
-| `shed create` | `--network` | the four modes |
+| Create request | `network_rules` | rule-set names; only with `gated`. Omitted means the server's `network.default_rules` (or a service client's `policy.rules`) |
+| `shed create` | `--network`, `--rules` | the four modes; a comma list of rule-set names |
 | Shed record | `network_profile` | the four modes |
+| Shed record | `network_rules` | the rule-set names a gated shed was created with; omitted for any other mode |
+| Shed record | `network_rules_missing` | the names among them the server no longer has ([a missing set](#a-rule-set-the-server-no-longer-has)) |
 | Server config | [`network.default_profile`](configuration.md#network-modes) | the four modes (default `open`) |
+| Server config | [`network.default_rules`, `network.rule_sets`, `network.gate`](configuration.md#network-modes) | the sets a gated create gets, the server's own sets, the gate's user, ports and audit switch |
 | Service client policy | `auth.clients.<name>.policy.network` | the four modes (default `isolated`) |
+| Service client policy | `auth.clients.<name>.policy.rules` | the rule sets every gated shed of the client gets |
 | `GET /api/info` | `network_modes` | the modes this server enforces |
-| `GET /api/info` | feature token `network_modes` | the server knows four modes and publishes the list |
+| `GET /api/info` | feature tokens `network_modes`, `network_rules` | the server knows four modes; it reads `network_rules` and answers the [network routes](api.md#network-routes) |
 
 The wire names keep the word `profile` (`network_profile`, `network.default_profile`); the value is called a network mode.
 
-The CLI refuses `--network gated` and `--network none` against a server that does not advertise the `network_modes` token, before it sends anything.
+The CLI refuses `--network gated` and `--network none` against a server that does not advertise `network_modes`, and `--rules` and the `shed network` commands against one that does not advertise `network_rules`, before it sends anything.
 
 ## Refusals
+
+A create is checked in this order, and the first refusal is the answer: the mode's name, then the rule sets, then the backend, then a service client's policy.
 
 | Code | Status | Meaning |
 |---|---|---|
 | `INVALID_NETWORK_PROFILE` | 400 | `network` is not one of the four modes |
-| `NETWORK_PROFILE_UNSUPPORTED` | 422 | The backend does not enforce the mode (`gated` everywhere for now; anything but `open` on VZ; `none` on a remote server) |
-| `NETWORK_ENFORCEMENT_UNAVAILABLE` | 503 | The server cannot install or keep the firewall rules a restricted mode needs, so it refuses to create or start the shed rather than run it unguarded |
+| `INVALID_NETWORK_RULES` | 400 | `network_rules` came with a mode other than `gated`, names a set the server does not have, is malformed, or the sets together hold more than 1,024 entries |
+| `NETWORK_RULES_REQUIRED` | 400 | A `gated` create named no sets and the server has no `network.default_rules` (a service client's `policy.rules` counts) |
+| `NETWORK_PROFILE_UNSUPPORTED` | 422 | The backend does not enforce the mode (anything but `open` on VZ; `gated` and `none` on a remote server) |
+| `POLICY_VIOLATION` | 403 | A service client asked for a mode or rule sets other than its policy's |
+| `NETWORK_ENFORCEMENT_UNAVAILABLE` | 503 | The server cannot install or keep the firewall rules a restricted mode needs, or cannot run the gate for a `gated` shed, so it refuses to create or start the shed rather than run it unguarded |
+| `NETWORK_LOG_BUSY` | 429 | A read or follow of a shed's [network log](#the-audit-log-and-shed-network-log) is over the server's or the caller's bound; carries `Retry-After` |
 
 A create body that carries an `egress` field is refused with `400`, naming the field: an older client asking for egress profiles would otherwise get an unfiltered shed without knowing.
 
 ## Fixed at create
 
-No route changes a shed's mode. `shed create --from-snapshot` takes the mode afresh, from `--network` or the server default. A service client's sheds always take its `policy.network`, and a create that asks for another is refused.
+No route changes a shed's mode or the rule-set names it was created with. `shed create --from-snapshot` takes the mode afresh, from `--network` or the server default. A service client's sheds always take its `policy.network` (and, when gated, its `policy.rules`), and a create that asks for another is refused. What a set contains is read from the server's config, not stored with the shed: see [Rule sets](#rule-sets).
+
+## Rule sets
+
+A rule set is a named list of hosts a `gated` shed may reach. A shed stores the **names** of its sets, never their entries. The server turns the names into the gate's policy from its current config when the shed starts, and, for running sheds, when the server starts. The config is read when `shed-server` starts and not again: an edited set reaches running sheds at the next server restart, which is cheap, because [the gate keeps running](fc-operations.md#the-gate).
+
+### Format
+
+Sets live under `network.rule_sets` in `server.yaml` (see [Configuration](configuration.md#network-modes)):
+
+```yaml
+network:
+  default_rules: [github, packages]
+  rule_sets:
+    staging:
+      allow:
+        - host: api.staging.example.test
+        - host: "*.cdn.example.test"
+        - host: db.staging.example.test
+          ports: [5432]
+```
+
+| Field | Rule |
+|---|---|
+| Set name | `[a-z0-9][a-z0-9-]{0,39}`: lower-case letters, digits and `-`, not starting with `-`, at most 40 characters |
+| `allow` | A list of entries. An empty list (`allow: []`) is valid: a shed that names only that set is gated and reaches nothing |
+| `host` | A lower-case DNS name, or `*.name`. No address literal, no bare `*`, no `*` anywhere but as the whole first label, no trailing dot. An internationalised name is written in its ASCII (`xn--`) form |
+| `ports` | Optional, each 1 to 65535. Absent means 80 and 443. A port other than 80 and 443 needs an exact host: a wildcard entry may name only 80 and 443. A present `ports` must be a non-empty list |
+| `paths`, `methods` | Refused at load: they would need the gate to terminate TLS, which it does not do |
+| Any other key | Refused at load, naming the set and the entry |
+| Limits | 64 sets, 256 entries per set, 1,024 entries in one shed's resolved policy (more than that and the shed gets no policy: it is closed) |
+
+**Wildcards.** `*.example.test` matches one or more labels to the left of `example.test` (`a.example.test` and `a.b.example.test`) and never `example.test` itself; list both when you need both.
+
+**Ports.** An entry allows a host on its ports, and only those. `host: github.com` allows ports 80 and 443; `host: github.com` with `ports: [22]` allows port 22 and not the web ports; list `[22, 443]` for both. What a port rule admits depends on the port: see [other ports](#other-ports).
+
+### Built-in sets
+
+Shed ships four starter sets, embedded in the binary: `github`, `packages`, `containers` and `models`. `shed network rules` lists them with their entries, and marks each as built in.
+
+No entry is a wildcard: every host was seen exactly, or is named for a reason given below. An entry listed with 80 and 443 has no `ports` (the default).
+
+**`github`**: git hosting (clone, fetch and push over HTTPS and SSH, release downloads, the API).
+
+| Host | Ports |
+|---|---|
+| `github.com` | 80, 443 |
+| `github.com` | 22 |
+| `api.github.com` | 80, 443 |
+| `raw.githubusercontent.com` | 80, 443 |
+| `release-assets.githubusercontent.com` | 80, 443 |
+
+**What `github` admits.** Like any git host, `github` admits arbitrary publishers' content, not only yours: any public repository can be cloned and any release downloaded. Two of its hosts are shared-content hosts with that reach on their own: `raw.githubusercontent.com` serves any file of any public repository, and `release-assets.githubusercontent.com` serves every publisher's release uploads. They are in the set because the recorded runs needed them: a coding agent fetches files from `raw.githubusercontent.com` at start-up, and toolchain installs (mise and the tools it installs) download release assets from `release-assets.githubusercontent.com`. A set meant to admit only trusted publishers should not include `github`; write your own set naming the hosts you need.
+
+**`packages`**: the Ubuntu archive (`ports.ubuntu.com` is the arm64 mirror), the image's Docker and GitHub CLI apt sources, the npm, Python, Go and Rust package registries, and the hosts that install a missing language toolchain.
+
+| Host | Ports |
+|---|---|
+| `archive.ubuntu.com` | 80, 443 |
+| `security.ubuntu.com` | 80, 443 |
+| `ports.ubuntu.com` | 80, 443 |
+| `download.docker.com` | 80, 443 |
+| `cli.github.com` | 80, 443 |
+| `registry.npmjs.org` | 80, 443 |
+| `pypi.org` | 80, 443 |
+| `files.pythonhosted.org` | 80, 443 |
+| `proxy.golang.org` | 80, 443 |
+| `sum.golang.org` | 80, 443 |
+| `index.crates.io` | 80, 443 |
+| `static.crates.io` | 80, 443 |
+| `nodejs.org` | 80, 443 |
+| `dl.google.com` | 80, 443 |
+| `static.rust-lang.org` | 80, 443 |
+| `sh.rustup.rs` | 80, 443 |
+| `mise-versions.jdx.dev` | 80, 443 |
+
+**`containers`**: Docker Hub (its registry, token service and both blob CDNs) and the GitHub container registry with its blob host.
+
+| Host | Ports |
+|---|---|
+| `registry-1.docker.io` | 80, 443 |
+| `auth.docker.io` | 80, 443 |
+| `production.cloudfront.docker.com` | 80, 443 |
+| `production.cloudflare.docker.com` | 80, 443 |
+| `ghcr.io` | 80, 443 |
+| `pkg-containers.githubusercontent.com` | 80, 443 |
+
+**`models`**: the coding agents' model and sign-in endpoints, as far as each agent's sign-in.
+
+| Host | Ports |
+|---|---|
+| `api.anthropic.com` | 80, 443 |
+| `platform.claude.com` | 80, 443 |
+| `api.openai.com` | 80, 443 |
+| `auth.openai.com` | 80, 443 |
+| `api2.cursor.sh` | 80, 443 |
+| `models.opencode.ai` | 80, 443 |
+
+**Known omissions.** These are left out on purpose or were not seen; add any you need in a set of your own:
+
+| Host | Why it is not in a built-in set |
+|---|---|
+| `ab.chatgpt.com` | An experiments and feature-flag endpoint one agent calls at start-up and sign-in: it looks like telemetry, and sign-in was reached without it |
+| `tuf-repo-cdn.sigstore.dev` | Checks a downloaded tool's signed attestation; seen once, not needed for the install to finish |
+| `codeload.github.com`, `objects.githubusercontent.com` | Older archive and release-asset hosts; not seen |
+| An image's own apt sources | A third-party apt repository an image adds is the image's, not shed's: name it in your own set |
+| What an agent calls once signed in | No agent was signed in during the run, so session APIs and any later hosts are not recorded |
+
+
+The contents come from recorded runs: a shed with audit on and an empty rule set ran a clone, package installs, builds, a container pull and each coding agent in the image as far as its sign-in, and the hosts the gate would have refused were reviewed by hand. They are a starting point, not a promise that a tool you use works under them. Anything that looks like telemetry is left out. Read the entries with `shed network rules` before relying on a set, and write your own set for anything else.
+
+### Operator sets and default rules
+
+A set in `network.rule_sets` with a built-in set's name **replaces that built-in whole** (it does not extend it), and the server logs that at start (`Rule set "github": network.rule_sets.github replaces the built-in set of that name`). `shed network rules` marks such a set as the server's own, replacing the built-in.
+
+`network.default_rules` names the sets a `gated` create gets when it names none. With no sets named and no default, a `gated` create is refused with `400 NETWORK_RULES_REQUIRED` (a gated shed that reaches nothing is what `none` is for; an empty set still asks for it on purpose). A service client's gated sheds get its `policy.rules`, or the server's `default_rules` when it names none, and a create that names other sets is refused with `403 POLICY_VIOLATION`.
+
+### Audit mode
+
+`network.gate.audit: true` is one server-wide switch. With it on, a gated shed may reach any **public** host, and every request its rules would have refused is recorded with the verdict `would_deny`. Private, host and metadata addresses stay closed: the gate's address guard still applies. Use it to find what a shed needs, then turn it off. `shed network show` and the desktop's Network section both say when audit is on.
+
+### A rule set the server no longer has
+
+A stored shed that names a set the server no longer has (removed from `rule_sets`, or a malformed name) gets **nothing** from that name, never the old content and never a refusal to start. Missing rules make a shed stricter, not looser. The server logs a warning (`gated shed <name> names rule set(s) … that this server does not have; they give it nothing`), and `shed list -vv`, `shed network show` and the desktop all show the missing names. An operator set that replaced a built-in and is later deleted counts as missing too: the shed does not fall back to the built-in's hosts.
+
+## Gated sheds
+
+A `gated` shed has an address and a link, and everything it sends to the network is carried by **the gate**, `shed-gate`, a small program the server runs on the host (see [Firecracker operations](fc-operations.md#the-gate)). Nothing is configured inside the guest: no proxy variable, no certificate, no change to the image. The server's firewall redirects the guest's packets to the gate, so every process, container and boot-time service in the guest is covered, whatever it does with its own settings.
+
+### How a gated shed reaches the internet
+
+| The guest sends | The gate does |
+|---|---|
+| A DNS query (UDP or TCP port 53, to **any** address, including the guest's configured `8.8.8.8`) | Answers it itself, from the host's resolvers, for names its rules cover. Other names are refused (`REFUSED`). `AAAA`, `HTTPS` and `SVCB` queries for a covered name answer with no records: no IPv6, no encrypted-hello hints. The shed's own name (its guest's hostname, which `sudo` and boot services look up) is answered with the shed's own address, and with no records for other types, without a log line; another shed's name is any other name |
+| TCP to port 443 | Reads the server name from the TLS ClientHello, checks it against the rules, resolves it itself and connects. The bytes are passed through untouched; the gate does not terminate TLS |
+| TCP to port 80 | Reads each request's `Host`, checks every request on the connection against the rules, and passes it on. A refused request is answered `403`, naming the host |
+| TCP to any other port | Allows it only when the rule names that exact host and port, and the address is one the gate itself resolved for that host a short time ago. Otherwise it resets the connection |
+
+Names are resolved **outside** the guest, so the address a guest sends to is never the address the gate connects to: an allowed name sent to a different address still reaches the real host, and a raw address (`curl https://203.0.113.9`) has no name and is refused. A name that resolves to a private, link-local, host or metadata address is refused too.
+
+### Other ports
+
+On ports 80 and 443 the gate decides by **name**. On any other port a rule admits an **address and a port**: the gate cannot see a name inside an unknown protocol, so it allows the connection when the address is one it resolved for the allowed host. Another site served from that address on that port is reachable. Keep such rules to exact hosts that you trust on that port.
+
+### What is refused and how it fails
+
+A refusal is fast, and looks like a refusal rather than a hang:
+
+| What | How it fails |
+|---|---|
+| A TCP connection the gate does not allow (an unlisted name, a raw address, an unlisted port) | The gate **resets** it. The kernel has already completed the guest's handshake, so a plain close would look like success |
+| An unlisted HTTP request | `403` with the host named |
+| An unlisted DNS name | `REFUSED` |
+| Other TCP to the host or beyond, from outside the redirect | Reset by the host |
+| UDP other than port 53, ICMP, and anything else to the host or beyond | ICMP "administratively prohibited" |
+| Traffic to the shed from the network | Dropped |
+| IPv6 | Dropped |
+
+Two limits apply to every shed: a cap on concurrent connections, and ten seconds to produce a server name or a request head. A shed that exceeds its DNS query rate gets no answer to the excess.
+
+### The audit log and `shed network log`
+
+The gate writes one JSON line per decision: the time, the shed's name and incarnation, the verdict (`allow`, `deny` or `would_deny`), a reason, the host, the port and the protocol (`tls`, `http`, `tcp`, `dns`), and a second line when a connection closes, with its byte counts and duration. It records no request content: no path, header or body. The gate rotates the file by size (10 MiB, three rotated files kept; see [Firecracker operations](fc-operations.md#the-gate) for where it lives).
+
+`shed network log <shed>` and the desktop read it through the server, which returns only the lines of **the shed that holds the name now** (matched by name and creation time), so a shed deleted and made again under the same name starts with an empty log. The reasons:
+
+| Reason | Meaning |
+|---|---|
+| `in_rules` | A rule allows it |
+| `not_in_rules` | No rule allows the name and port. With audit on, the verdict is `would_deny` |
+| `blocked_address` | The address is private, link-local, a host address, the metadata address or one of the gate's own ports; or every address the name resolved to is |
+| `no_server_name` | A TLS ClientHello with no server name |
+| `bad_name` | A name that is not a valid host name: an address literal, a trailing dot, non-ASCII |
+| `not_tls`, `not_http` | Bytes that are not a ClientHello, or not HTTP/1.x. A connection the guest closes before sending any byte is not one: it asked for nothing, so it gets a close line (reason `closed`, nothing carried) and no decision, and `--denied` and the desktop do not list it. Clients that race several connections and drop the losers make these |
+| `bad_request` | A request refused whatever the rules: two authorities, an absolute URL that disagrees with `Host`, `CONNECT`, an `h2c` or other non-WebSocket upgrade, or a malformed DNS query |
+| `not_resolved` | Another port, to an address the gate did not resolve for an allowed host (or no longer holds as valid) |
+| `no_address`, `upstream_unreachable` | The name has no usable address, or the gate could not reach it |
+| `unknown_source`, `no_policy` | The source is not a shed of this gate, or the shed's policy was refused: it is closed |
+| `rate_limited`, `too_many_connections`, `timeout` | The shed's limits |
+| `revoked` | A change to the shed's rules no longer admits a connection that was open: the gate closed it |
+| `wrong_listener` | A connection reached the generic TCP port with an original port of 53, 80 or 443: another table's redirect, not this fence's |
+| `no_original_destination` | The redirected connection's original destination could not be read |
+| `closed` | A close line |
+
+A change to a shed's policy takes effect on connections that are already open: the gate closes a connection whose admitting rule is gone. A download whose rule is still present is left alone.
 
 ## `none` on Firecracker
 
@@ -75,18 +270,45 @@ shed create sealed --local-dir ~/src/tool --network none
 shed exec sealed -- curl -sS --max-time 5 https://example.test   # fails: no network
 ```
 
+## The fence for a gated shed
+
+The same two nftables tables that hold `isolated` and `none` hold a `gated` shed. For a gated shed's address the server's rules:
+
+- Drop forwarding from and to it, in both directions. This is the only thing separating it from the other bridges on the host.
+- **Redirect** its TCP to the gate, before Docker's own rules, so a published container port is never reached: port 80 to the gate's HTTP port, 443 to its TLS port, every other port to its generic TCP port. All of its UDP and TCP port 53 traffic, whatever address it was sent to, is redirected to the gate's DNS port.
+- Accept at the host's input only connections that were redirected to the gate's four ports (each carrying that listener's [mark](#the-connection-mark-bits-shed-reserves)), plus the shed's own host-directory (9P) ports. Everything else to the host is refused as for a `none` shed.
+- Accept nothing because a connection is "already established". A connection opened while a table was missing is cut when the table returns.
+- Drop other UDP, ICMP and all IPv6, as for `none`. The bridge table's anti-spoofing is unchanged.
+
+The gate's four listeners bind **only** the bridge's gateway address, on the ports in [`network.gate.ports`](configuration.md#network-modes) (defaults 15080 HTTP, 15443 TLS, 15000 other TCP, 15353 DNS). A shed that is not `gated` is in none of these rules: **an open shed pays nothing**. It uses today's network path, no gate is started for it, and nothing is added to its boot.
+
+A gated shed starts in this order: the fence is installed, the shed's policy is pushed to the gate and acknowledged, and only then does the VM start. It stops in the reverse order: the gate drops the shed's policy and closes its connections, then the fence entry goes, then the address is released. A shed is never running with a fence and no policy the server believes is loaded. While the gate is down (it died, or is being replaced) the gated sheds are **closed** and recover when it is back, with nothing touched in the guest.
+
+**An address is never read as the next holder's while the old shed's traffic waits at the gate.** The gate knows a shed by the address its traffic comes from. Before it acknowledges a state that removes a shed, it replaces its four listening sockets: each successor is bound on the same port (`SO_REUSEPORT`) and served, then the old socket is closed, and its loop is waited for. What the removed shed left queued and unread (a connection in an accept queue, a DNS datagram in the receive queue) goes with the old socket: the kernel resets the connections and drops the datagrams. What was read before was given the removed shed's identity, and the removal revokes it. So the address is free for another shed as soon as the gate acknowledges. The gate refuses to run while `net.ipv4.tcp_migrate_req` is on (the kernel would hand the queue to the successor), and while another socket shares its ports. When a failed create's removal is **not** acknowledged and the gate cannot be verified stopped, the address, the TAP and the fence entry are kept, recorded on disk (`gate-reserved/` beside the instance directory, so a restart keeps them; one whose write fails is written again on every retry), and the removal is retried every second; after a restart the TAP is set down and fenced as `none` until the gate acknowledges.
+
+**The gate's own traffic is fenced too.** The gate connects out on the sheds' behalf, as its own user. Its address guard refuses private, host and metadata addresses before it connects, but a host rule (a Docker or Kubernetes `OUTPUT` DNAT, say) could rewrite a public destination the gate dialled into one of those ranges after the guard has looked. While a gated shed exists, the `inet` table's `output` chain sends every packet of the gate's user (`meta skuid`) through a `gate_egress` chain, which runs after the host's NAT and refuses (a reset for TCP, unreachable otherwise) the host's own addresses and the blocked ranges, and drops IPv6. Replies to connections other hosts opened to the gate (a guest's, on any server's bridge: servers on one host share the default gate user) pass first; only what the gate itself dials is judged. The one exception is the host's resolvers, read from `/etc/resolv.conf` (a systemd-resolved host's `127.0.0.53`, say), on port 53 only and only as the destination the gate dialled (a dial a host rule rewrote to a resolver is refused), so the gate can resolve names. The table watch reads the file again on every check, renders the fence with new resolvers, and then restarts the gate with them. If the gate's user cannot be resolved, the server starts no gate (gated creates answer `503`).
+
+**A stored mode the server does not know is fenced as `none`.** A shed record whose `network_profile` is not one of the four modes (an edited or corrupted record) is not treated as `open`: its TAP is fenced as `none`, the server logs an `ERROR` naming the shed and the mode, and `shed network show` and the API's `policy_error` say so. An empty mode (a shed from before network modes) stays `open`.
+
+**The fence's state is reported beside the gate's.** [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) carries `fence` for a running shed that is not open: `open`, or `closed` with a reason code, about this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for, so its TAP is down), `tap_down` (its TAP is down for now: a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name) or `fence_unverified` (the server's rules are not applied and verified). A shed whose entry the kept tables vouch for stays `open` through a hold. The details (other sheds, processes, TAPs, servers) are only in the server's log. `shed network show` prints it as `Fence:`, and the desktop's Network section shows a closed fence as a warning.
+
 ## How the firewall is kept
 
-The rules live in two nftables tables the server owns (`bridge` and `inet`, named from the server's `name`). While any `isolated` or `none` shed exists the server keeps them in place:
+The rules live in two nftables tables the server owns (`bridge` and `inet`, named from the server's `name`). While any `isolated`, `gated` or `none` shed exists the server keeps them in place:
 
-- **A table watch, every second while a `none` shed exists** (30 seconds when only `isolated` sheds exist; also one second while the rebuild is held). Each tick compares both tables with the listing recorded after the last successful apply, so a deleted table, a flushed chain or a removed set element is found, not only a missing table. A difference is reapplied at once.
+- **A table watch, every second while a `gated` or `none` shed exists** (30 seconds when only `isolated` sheds exist; also one second while the rebuild is held). Each tick compares both tables with the listing recorded after the last successful apply, so a deleted table, a flushed chain or a removed set element is found, not only a missing table. A difference is reapplied at once.
 - **A two-second limit** on the check and on the repair. When either fails or runs out of time, the TAP devices of the guarded sheds are set down, so a shed is cut off rather than left unguarded.
 - **Start-up rebuild.** The server rebuilds the rules from the shed records when it starts. When it cannot list the sheds, cannot read one shed's metadata, or finds one of its own Firecracker VM processes that no readable record explains, it **holds**: it renders nothing from the partial state, and keeps the tables as they are when they are present. A VM is the server's own when its `--api-sock` is in the server's socket directory, so another server's VMs never count, whatever their TAPs are called. The TAP such a VM holds open (read from `/proc`) is set down, and set down again on every tick while the process runs; a kept table is trusted for a readable guarded shed only when it holds that shed's entries and the current rules, one by one, and the shed's TAP is set down otherwise. When the server cannot read `/proc` at all it holds too, and logs why. While held, a create or start of a guarded shed, a delete, and a change to a guarded shed's host directories are refused with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` naming the reason; creates and starts of `open` sheds are unaffected. The rebuild is retried on every watch tick. The hold ends when every shed can be read, every one of the server's VM processes is explained (it has exited, or its record reads again), and the complete rules are applied and verified within the two-second limit; until then the rules stay held and the guarded TAPs stay down. A TAP with no VM process (a create interrupted before its VM started) does not hold anything: the rebuild drops its entries.
 
-`shed-server network teardown` removes the tables; see [Firecracker operations](fc-operations.md).
+`shed-server network teardown` removes the tables and stops the gate; see [Firecracker operations](fc-operations.md#removing-the-tables-and-the-gate).
 
 ### What this does not cover
 
 - While `shed-server` is not running, nothing repairs a deleted table, and a shed keeps whatever access the host's other rules give it. The same holds when `shed-server` cannot start (it cannot read its instance directory, for one): the tables it left stay as they were, but nothing watches or repairs them until it runs again.
 - When a running guarded shed's metadata file is lost, the server finds its VM process (by the server's socket directory and the shed's name) and holds, setting the TAP that VM holds down until the process exits or the record reads again, whatever happens to the tables meanwhile. A stopped shed whose metadata file is lost has no VM and no record: nothing says it was guarded, and a start through the API is refused because the shed is unknown. Keep the instance directory on storage that does not lose files.
-- A host with the `br_netfilter` kernel module loaded is not verified.
+- A host with the `br_netfilter` kernel module loaded is not verified. The server warns when it starts a gated shed there.
+- While a table is missing, a gated shed on a normally set-up host can reach more than the host's own services, because `shed-server setup`'s masquerade and forward accepts cover the whole bridge: the internet and other bridges open too. The one-second watch bounds that window to a few seconds, and connections opened in it are cut when the table returns; while the server is stopped it is unbounded. See [Security › What a gated shed can claim](security.md#what-a-gated-shed-can-and-cannot-claim).
+
+### The connection mark bits shed reserves
+
+On Firecracker hosts, the fence of a `gated` shed reserves the connection-tracking mark bits `0x0f000000`. When it sends a gated shed's connection to the gate, it writes the gate listener's value into those bits (and keeps every other bit of the mark). The host then accepts a connection to the gate, and the gate's replies, only when those bits name the listener on that port. Do not let another host tool write, clear or restore those bits: for example, a firewall that saves and restores the whole conntrack mark, or a rule that sets `ct mark` without a mask. If one does, gated sheds' connections to the gate fail and are closed; they are not let through. A guest cannot set a conntrack mark. Only another table on the host can, which needs root on the host.

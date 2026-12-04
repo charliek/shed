@@ -67,6 +67,27 @@ builds:
       post:
         - ./scripts/release/macos-server-app.sh "{{ .Path }}" "{{ .Os }}" "{{ .Arch }}" "{{ .Version }}"
 
+  # The gated network mode's gate (plan 043 §3.5): started by a Firecracker
+  # shed-server from beside its own binary. Linux only, and in the deb only:
+  # no archive and no brew formula carries it (plan 043 R10).
+  - id: shed-gate
+    binary: shed-gate
+    main: ./cmd/shed-gate
+    env:
+      # Required, not a default: the gate sets no_new_privs on every thread,
+      # which the Go runtime refuses in a cgo build.
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/charliek/shed/internal/version.Version={{.Version}}
+      - -X github.com/charliek/shed/internal/version.GitCommit={{.ShortCommit}}
+      - -X github.com/charliek/shed/internal/version.BuildDate={{.Date}}
+
   - id: shed-agent
     binary: shed-agent
     main: ./cmd/shed-agent
@@ -357,6 +378,8 @@ nfpms:
     ids:
       - shed
       - shed-server
+      # Beside shed-server, where the server looks for it (plan 043 R10).
+      - shed-gate
     # v0.5.2 moved mkfs.erofs into the publisher-side
     # shed-build-tools container. Hosts no longer need erofs-utils
     # — the rootfs erofs ships as a content-addressed OCI blob.

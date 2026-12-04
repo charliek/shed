@@ -11,6 +11,7 @@ pub mod csr;
 pub mod http;
 pub mod identityfile;
 pub mod models;
+pub mod network;
 pub mod sse;
 pub mod terminal;
 #[cfg(test)]

@@ -34,6 +34,11 @@ var clientAllowedRoutes = map[string]bool{
 	// The activity feed: the handler shows a client its own sheds' events
 	// only (plan 039 §3.9).
 	"GET /api/activity": true,
+	// Its own sheds' network status and the gate's decisions for them
+	// (plan 043 §3.6). Not the server's rule sets (GET /api/network/rules):
+	// a person's route; a client sees its sheds' sets on these.
+	"GET /api/sheds/{name}/network":     true,
+	"GET /api/sheds/{name}/network/log": true,
 	// The machines held against the account service's limits: a client
 	// sees the organization's only (plan 041 §3.4). Not extend: a client
 	// cannot extend a lease.

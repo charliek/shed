@@ -50,6 +50,12 @@ const (
 	// it: an older server does not know them. Advertised by every server of
 	// this build with a backend.
 	FeatureNetworkModes = config.FeatureNetworkModes
+	// FeatureNetworkRules signals the create request's "network_rules" and
+	// the network routes (GET /api/network/rules, GET
+	// /api/sheds/{name}/network and .../network/log). Every backend answers
+	// them (a shed that is not gated has its mode alone), so it is
+	// advertised by every server of this build with a backend.
+	FeatureNetworkRules = config.FeatureNetworkRules
 	// FeatureSourceBinding signals the credential bus pin: one machine per
 	// user answers credential requests, every subscribe and respond must
 	// carry X-Shed-Machine-Id and X-Shed-Machine-Name, and the refusals are
@@ -88,7 +94,7 @@ func (s *Server) serverFeatures() []string {
 		features = append(features, FeatureNetworkProfiles)
 	}
 	if s.backend != nil {
-		features = append(features, FeatureNetworkModes)
+		features = append(features, FeatureNetworkModes, FeatureNetworkRules)
 	}
 	if _, ok := backend.IsAsync(s.backend); ok {
 		features = append(features, FeatureAsyncLifecycle)

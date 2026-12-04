@@ -346,6 +346,8 @@ load).
 | VZ | Not offered. A command reaches whatever the host's NAT reaches, including the host, the LAN and other sheds. | `open` only: any other value, the default included, stops the server from starting |
 | Remote | The network gives a shed no route to another shed and no private route to the server's host. Outbound traffic is not filtered: a shed has a public address and reaches any public address, including a port the server's host exposes to the internet. | `isolated` (the default) or `open`; `remote.firewall.mode: any` and `acknowledge_any: true` are refused beside service clients |
 
+On a Firecracker server a client may instead be **gated**: set `policy.network: gated` and `policy.rules` (rule-set names; with none the server's `network.default_rules` apply, and with neither the config does not load). Every shed of that client then reaches only the hosts in those [rule sets](../reference/network.md#rule-sets), and a create that names other sets or another mode is `403 POLICY_VIOLATION`. The client can read its own sheds' rule sets and the gate's decisions with `GET /api/sheds/{name}/network` and `.../network/log` ([API](../reference/api.md#network-routes)); it cannot list the server's sets.
+
 A shed's record says which applies: its `isolation` member is `firewall`
 (Firecracker), `topology` (remote) or `none` (an `open` shed, and an
 `isolated` one whose backend cannot hold isolation now), so a client that

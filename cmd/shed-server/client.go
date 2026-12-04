@@ -19,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/servertls"
 )
 
@@ -155,7 +156,7 @@ func issueClientBundle(cfg *config.ServerConfig, name string, ttl time.Duration)
 	}
 
 	stateDir := serverStateDir(cfg)
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	if err := gatepath.MkdirAll(stateDir, 0o700); err != nil {
 		return clientBundle{}, fmt.Errorf("state dir %s: %w", stateDir, err)
 	}
 	caCertPath, caKeyPath := caCertPaths(stateDir)

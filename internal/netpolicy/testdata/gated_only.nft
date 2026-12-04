@@ -1,0 +1,160 @@
+# shed-server network policy for server "lab-dev" (generated; do not edit)
+add table bridge shed_lab_dev
+delete table bridge shed_lab_dev
+add table inet shed_lab_dev
+delete table inet shed_lab_dev
+
+table bridge shed_lab_dev {
+	set guarded_ports {
+		type ifname
+		elements = { "shed-tap-0" }
+	}
+	set guarded_ip4 {
+		type ipv4_addr
+		elements = { 172.30.0.2 }
+	}
+	set guarded_macs {
+		type ether_addr
+		elements = { 02:fc:00:00:02:58 }
+	}
+	set addr4 {
+		type ifname . ether_addr . ipv4_addr
+		elements = { "shed-tap-0" . 02:fc:00:00:02:58 . 172.30.0.2 }
+	}
+	set gated_ports {
+		type ifname
+		elements = { "shed-tap-0" }
+	}
+	chain pre {
+		type filter hook prerouting priority filter; policy accept;
+		meta ibrname != "shed-br0" accept
+		iifname @guarded_ports jump from_guarded
+		ether saddr @guarded_macs drop
+		ether type arp arp saddr ip @guarded_ip4 jump verify_arp
+		ether type ip ip saddr @guarded_ip4 jump verify_ip
+	}
+	chain from_guarded {
+		ether type arp jump verify_arp
+		ether type ip jump verify_ip
+		drop
+	}
+	chain verify_arp {
+		iifname . ether saddr . arp saddr ip @addr4 accept
+		drop
+	}
+	chain verify_ip {
+		iifname . ether saddr . ip saddr @addr4 accept
+		drop
+	}
+	chain bridged {
+		type filter hook forward priority filter; policy accept;
+		meta ibrname != "shed-br0" accept
+		iifname @guarded_ports drop
+		oifname @guarded_ports drop
+	}
+	chain post {
+		type filter hook postrouting priority filter; policy accept;
+		oifname @gated_ports jump to_gated
+	}
+	chain to_gated {
+		ether type arp accept
+		oifname . ether daddr . ip daddr @addr4 accept
+		drop
+	}
+}
+
+table inet shed_lab_dev {
+	set guarded4 {
+		type ipv4_addr
+		elements = { 172.30.0.2 }
+	}
+	set host_allow {
+		type ipv4_addr . inet_service
+		elements = { 172.30.0.2 . 41003 }
+	}
+	set allow4 {
+		type ipv4_addr
+		flags interval
+	}
+	set blocked4 {
+		type ipv4_addr
+		flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3 }
+	}
+	set guarded_ports {
+		type ifname
+		elements = { "shed-tap-0" }
+	}
+	set gated4 {
+		type ipv4_addr
+		elements = { 172.30.0.2 }
+	}
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname @guarded_ports drop
+		iifname "shed-br0" ip saddr @gated4 jump gated_in
+		iifname "shed-br0" ip saddr @guarded4 jump guarded_in
+	}
+	chain gated_in {
+		ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept
+		ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x02000000 tcp dport 15080 accept
+		ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x03000000 tcp dport 15443 accept
+		ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x04000000 tcp dport 15000 accept
+		ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x01000000 meta l4proto { tcp, udp } th dport 15353 accept
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
+	}
+	chain guarded_in {
+		ct state established,related accept
+		ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept
+		drop
+	}
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		iifname @guarded_ports drop
+		ip saddr @gated4 meta l4proto tcp reject with tcp reset
+		ip saddr @gated4 reject with icmpx admin-prohibited
+		ip daddr @gated4 drop
+		ip daddr @guarded4 ct state established,related accept
+		ip daddr @guarded4 drop
+		ip saddr @guarded4 oifname "shed-br0" drop
+		ip saddr @guarded4 ip daddr @allow4 accept
+		ip saddr @guarded4 ip daddr @blocked4 drop
+	}
+	chain gated_pre {
+		type nat hook prerouting priority dstnat - 10; policy accept;
+		iifname "shed-br0" ip saddr @gated4 jump to_gate
+	}
+	chain to_gate {
+		ip daddr 172.30.0.1 ip saddr . tcp dport @host_allow return
+		udp dport 53 ct mark set ct mark & 0xf1ffffff | 0x01000000 dnat ip to 172.30.0.1:15353
+		tcp dport 53 ct mark set ct mark & 0xf1ffffff | 0x01000000 dnat ip to 172.30.0.1:15353
+		tcp dport 80 ct mark set ct mark & 0xf2ffffff | 0x02000000 dnat ip to 172.30.0.1:15080
+		tcp dport 443 ct mark set ct mark & 0xf3ffffff | 0x03000000 dnat ip to 172.30.0.1:15443
+		meta l4proto tcp ct mark set ct mark & 0xf4ffffff | 0x04000000 dnat ip to 172.30.0.1:15000
+	}
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname "shed-br0" ip daddr @gated4 jump gated_out
+		meta skuid 997 jump gate_egress
+	}
+	chain gate_egress {
+		ct direction reply accept
+		ct original ip daddr 127.0.0.53 ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+		fib daddr type local meta l4proto tcp reject with tcp reset
+		fib daddr type local reject with icmpx admin-prohibited
+		ip daddr @blocked4 meta l4proto tcp reject with tcp reset
+		ip daddr @blocked4 reject with icmpx admin-prohibited
+		meta nfproto ipv6 drop
+	}
+	chain gated_out {
+		ip saddr 172.30.0.1 ip daddr . tcp sport @host_allow accept
+		ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x02000000 tcp sport 15080 accept
+		ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x03000000 tcp sport 15443 accept
+		ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x04000000 tcp sport 15000 accept
+		ip saddr 172.30.0.1 ct status dnat ct direction reply ct mark & 0x0f000000 == 0x01000000 meta l4proto { tcp, udp } th sport 15353 accept
+		tcp flags & rst == rst accept
+		icmp type destination-unreachable icmp code admin-prohibited accept
+		drop
+	}
+}
