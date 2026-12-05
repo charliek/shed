@@ -1361,8 +1361,11 @@ case "$kind" in
   tcp) need perl; exec perl -e "$PERL_NET$PERL_TCP" -- "$1" "$2" "${3:-bytes}" "${4:-}" ;;
   udp) need perl; exec perl -e "$PERL_NET$PERL_UDP" -- "$1" "$2" "${3:-text}" ;;
   raw) need perl ip sudo
-       src=$(ip -4 -o addr show dev eth0 | awk '{sub(/\/.*/, "", $4); print $4; exit}')
-       [ -n "$src" ] || cannot "no address on eth0"
+       # The default route's device (eth0 on Firecracker; found, not assumed: P9).
+       dev=$(ip -4 -o route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+       dev=${dev:-eth0}
+       src=$(ip -4 -o addr show dev "$dev" | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+       [ -n "$src" ] || cannot "no address on $dev"
        sudo -n true 2>/dev/null || cannot "no passwordless sudo"
        exec sudo -n perl -e "$PERL_NET$PERL_RAW" -- "$1" "$2" "$src" ;;
   http) http_probe reach "$@" ;;
@@ -1965,13 +1968,16 @@ def gap_paths_missing(caught: Mapping[str, int]) -> list[str]:
 # A nested network namespace in the guest (what a container runtime
 # builds): MODE masq masquerades it behind the guest's address (needs
 # iptables, the full image), MODE spoof does not (its packets leave with
-# 10.200.0.2). MODE down removes it.
+# 10.200.0.2). MODE down removes it. The guest NIC is the second argument,
+# or the default route's device (eth0 on Firecracker).
 NESTED_SCRIPT = r'''#!/bin/bash
 set -e
 MODE=$1
+NIC=${2:-$(ip -4 -o route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')}
+NIC=${NIC:-eth0}
 sudo -n ip netns del shedc1 2>/dev/null || true
 sudo -n ip link del shedv0 2>/dev/null || true
-sudo -n iptables -t nat -D POSTROUTING -s 10.200.0.0/24 -o eth0 -j MASQUERADE 2>/dev/null || true
+sudo -n iptables -t nat -D POSTROUTING -s 10.200.0.0/24 -o "$NIC" -j MASQUERADE 2>/dev/null || true
 [ "$MODE" = down ] && exit 0
 sudo -n ip netns add shedc1
 sudo -n ip link add shedv0 type veth peer name shedv1
@@ -1983,7 +1989,7 @@ sudo -n ip netns exec shedc1 ip link set shedv1 up
 sudo -n ip netns exec shedc1 ip link set lo up
 sudo -n ip netns exec shedc1 ip route add default via 10.200.0.1
 sudo -n sysctl -qw net.ipv4.ip_forward=1
-if [ "$MODE" = masq ]; then sudo -n iptables -t nat -A POSTROUTING -s 10.200.0.0/24 -o eth0 -j MASQUERADE; fi
+if [ "$MODE" = masq ]; then sudo -n iptables -t nat -A POSTROUTING -s 10.200.0.0/24 -o "$NIC" -j MASQUERADE; fi
 sudo -n mkdir -p /etc/netns/shedc1
 grep '^nameserver' /etc/resolv.conf | sudo -n tee /etc/netns/shedc1/resolv.conf >/dev/null
 echo "nested namespace shedc1 ready ($MODE)"

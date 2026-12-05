@@ -102,7 +102,7 @@ test-integration-units:
 	  echo "Install: brew install uv  (or https://docs.astral.sh/uv/getting-started/installation/)"; \
 	  exit 1; \
 	}
-	cd tests/integration && uv sync && uv run pytest test_smoke_units.py test_fixture_units.py -v
+	cd tests/integration && uv sync && uv run pytest test_smoke_units.py test_fixture_units.py test_vz_fixture_units.py -v
 
 # The integration suite's one self-managed module: a server whose users come
 # from an account service (auth.directory), end to end, on this host
