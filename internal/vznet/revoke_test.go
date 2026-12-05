@@ -416,6 +416,12 @@ func bigUDPPeer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pc.Close() })
+	// macOS refuses a UDP send larger than the socket's send buffer, which
+	// defaults to net.inet.udp.maxdgram (9,216 bytes): without this the
+	// reply is never sent there (EMSGSIZE) and nothing is fragmented.
+	if err := pc.SetWriteBuffer(256 << 10); err != nil {
+		t.Fatal(err)
+	}
 	go func() {
 		buf := make([]byte, 2048)
 		big := make([]byte, 65000)

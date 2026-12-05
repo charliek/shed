@@ -17,3 +17,8 @@ type negativeControl interface {
 }
 
 var negctl negativeControl
+
+// NegativeControlBuilt reports whether this binary carries the admit-all
+// negative control (built with the vznet_negctl tag, which no release or CI
+// archive sets). The helper's child reports it in its build string.
+func NegativeControlBuilt() bool { return negctl != nil }
