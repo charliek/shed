@@ -85,6 +85,11 @@ type Client struct {
 	// shed's record and before it connects (tests: it replaces the shed in
 	// that window). See checkedDialer.
 	beforeVMDial func(name string)
+
+	// fence runs restricted sheds' network helpers (plan 044; fence.go).
+	// nil on a build without the helper, and in tests that make no
+	// restricted shed.
+	fence *fence
 }
 
 // SetDelivery attaches the delivery service, called by shed-server at
@@ -105,6 +110,7 @@ func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, bridge *plu
 
 		procCmdline: readProcCmdline,
 	}
+	client.initFence()
 
 	return client, nil
 }
@@ -356,12 +362,28 @@ func (c *Client) CreateShed(ctx context.Context, req config.CreateShedRequest) (
 		return nil, err
 	}
 
-	// vmnet's NAT belongs to macOS: VZ cannot filter a guest, so it offers
-	// only the open mode (the API refuses earlier with 422; this is the
-	// backend's own refusal, for any other caller, and answers as
-	// VZBackend.SupportsNetworkProfile does).
-	if req.Network != "" && !slices.Contains(config.VZNetworkModes, req.Network) {
-		return nil, fmt.Errorf("%w: %q (the vz backend offers only %q)", config.ErrNetworkProfileUnsupportedSentinel, req.Network, config.NetworkProfileOpen)
+	// The request's network (the API always writes the effective mode); ""
+	// (a non-API caller) is the server's network.default_profile, never
+	// silently open, as on Firecracker. The modes are the build's: all four
+	// with the VZ network helper (darwin/arm64), open alone without (the
+	// API refuses earlier with 422; this is the backend's own refusal, for
+	// any other caller, and answers as VZBackend.SupportsNetworkProfile
+	// does).
+	if req.Network == "" {
+		req.Network = c.serverCfg.NetworkDefaultProfile()
+	}
+	if !slices.Contains(config.VZNetworkModes, req.Network) {
+		return nil, fmt.Errorf("%w: %q (the vz backend enforces %s)", config.ErrNetworkProfileUnsupportedSentinel, req.Network, config.JoinChoices(config.VZNetworkModes))
+	}
+	// A restricted shed's sockets must fit macOS's limit, checked before
+	// anything is made (V12); an open shed gets no new check (V2).
+	if restrictedMode(req.Network) {
+		if err := restrictedPathCheck(c.cfg.SocketDir, req.Name, c.vsockPorts()); err != nil {
+			return nil, err
+		}
+		if err := c.fence.precheck(req.Network); err != nil {
+			return nil, err
+		}
 	}
 
 	if req.FromSnapshot != "" {
@@ -420,7 +442,16 @@ func (c *Client) createLocked(ctx context.Context, req config.CreateShedRequest)
 	// uppers/<name>/ is leftover state from a half-completed run.
 	// Without this, EnsureUpper's strict-rejection would force the
 	// operator to manually `rm -rf` to recover.
-	if _, err := os.Stat(UpperPath(c.cfg.UppersDir, req.Name)); err == nil {
+	_, statErr := os.Stat(UpperPath(c.cfg.UppersDir, req.Name))
+	orphan := statErr == nil
+	// A restricted launch of a shed of this name still recorded (its
+	// teardown kept) holds the name: its files and sockets carry it, so
+	// nothing of it is swept and no shed of the name is made. An existing
+	// shed was answered above, before this.
+	if err := c.fence.checkCreate(req.Name, restrictedMode(req.Network) || orphan); err != nil {
+		return nil, nil, err
+	}
+	if orphan {
 		log.Printf("CreateShed %s: sweeping orphan upper from a prior crashed create", req.Name)
 		if err := DeleteUpper(c.cfg.UppersDir, req.Name); err != nil {
 			return nil, nil, fmt.Errorf("failed to sweep orphan upper for %s: %w", req.Name, err)
@@ -473,6 +504,12 @@ func (c *Client) getShed(ctx context.Context, name string, held bool) (*config.S
 
 	shed := metadataToShed(meta, ipAddress)
 	shed.Status = status // may differ from meta.Status after staleness check
+	// A restricted shed whose forwarding the server cannot show verified or
+	// stopped is an error, never a closed fence (plan 044 P2).
+	if c.restrictedUnverified(meta, status == config.StatusRunning) && c.stillUnverified(name, meta) {
+		shed.Status = config.StatusError
+		shed.StatusReason = config.StatusReasonNetworkUnverified
+	}
 
 	// Populate health data from in-memory tracker for running VMs.
 	if status == config.StatusRunning {
@@ -573,6 +610,28 @@ func (c *Client) listSheds(ctx context.Context) ([]config.Shed, int, error) {
 	return sheds, skipped, nil
 }
 
+// deleteKillFallback is an open shed's delete's last resort when its stop
+// failed: the recorded pid is killed if it is a vfkit. A variable for the
+// tests.
+var deleteKillFallback = func(name string, pid int) {
+	if !isVfkitProcess(pid) {
+		log.Printf("Warning: PID %d is not a vfkit process, skipping SIGKILL during delete of %s", pid, name)
+		return
+	}
+	_ = syscall.Kill(pid, syscall.SIGKILL)
+	if !waitForProcessExit(pid, 2*time.Second) {
+		log.Printf("Warning: PID %d did not exit within timeout during delete of %s", pid, name)
+	}
+}
+
+// fenceTeardownError is a stop's failure in the restricted teardown, after
+// the VM step: the delete retries the verified teardown and never falls
+// back to a pid.
+type fenceTeardownError struct{ err error }
+
+func (e *fenceTeardownError) Error() string { return e.err.Error() }
+func (e *fenceTeardownError) Unwrap() error { return e.err }
+
 // DeleteShed removes a shed.
 func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	// A provision's step in hand finishes first, and its next step gives
@@ -608,15 +667,12 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 			c.mu.Lock()
 			delete(c.vms, name)
 			c.mu.Unlock()
-			if meta.PID > 0 {
-				if !isVfkitProcess(meta.PID) {
-					log.Printf("Warning: PID %d is not a vfkit process, skipping SIGKILL during delete of %s", meta.PID, name)
-				} else {
-					_ = syscall.Kill(meta.PID, syscall.SIGKILL)
-					if !waitForProcessExit(meta.PID, 2*time.Second) {
-						log.Printf("Warning: PID %d did not exit within timeout during delete of %s", meta.PID, name)
-					}
-				}
+			// A restricted shed's VM and helper are stopped by the
+			// verified teardown below (retried, by recorded identity),
+			// never by this pid, which another vfkit may have reused.
+			var fte *fenceTeardownError
+			if !errors.As(err, &fte) && !restrictedMode(meta.NetworkProfile) && meta.PID > 0 {
+				deleteKillFallback(name, meta.PID)
 			}
 		}
 	}
@@ -626,6 +682,14 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	// leftovers); a channel left under this name would be found by the next
 	// shed created with it.
 	c.credMgr.StopListener(name)
+
+	// A restricted shed's recorded helper is torn down whatever the shed's
+	// status (a kept teardown included); one that cannot be verified keeps
+	// the shed, its record and its files (plan 044 P2), and nothing below
+	// runs.
+	if err := c.teardownRestricted(ctx, meta, false); err != nil {
+		return err
+	}
 
 	backend.Status(ctx, "Removing volume...")
 	if err := meta.Delete(c.cfg.InstanceDir); err != nil {
@@ -686,6 +750,17 @@ func (c *Client) StopShed(ctx context.Context, name string) (*config.Shed, error
 	// shed of the name never reaches a replacement's run.
 	c.deliverySvc.EndShed(name, meta.ID)
 
+	// A restricted shed recorded stopped (its VM gone) whose teardown was
+	// kept (P2) has its teardown retried by the stop, under this lock, as
+	// the watch retries it: the shed is kept either way, and its status
+	// shows the error until the teardown is verified.
+	if meta.Status != config.StatusRunning && restrictedMode(meta.NetworkProfile) && c.fence.keptEntry(meta.Name, meta.CreatedAt) {
+		if err := c.teardownRestricted(ctx, meta, false); err != nil {
+			return nil, &fenceTeardownError{err: err}
+		}
+		return metadataToShed(meta, ""), nil
+	}
+
 	return c.stopShedLocked(ctx, meta, stopGraceful)
 }
 
@@ -709,6 +784,11 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 	if vm == nil {
 		vm = &VM{meta: meta, cfg: c.cfg}
 	}
+	// A restricted shed's vfkit with no process handle of this server's
+	// (adopted after a restart) is stopped by the fence alone, by its
+	// recorded identity (pid, start time, NIC argument): never by a pid
+	// checked only by its command name (plan 044 V14).
+	byFence := c.restrictedFenced(meta) && (vm.cmd == nil || vm.cmd.Process == nil)
 
 	switch mode {
 	case stopGraceful:
@@ -719,8 +799,10 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 		// pre-sync state — vfkit does not synchronously flush on SIGTERM.
 		vmutil.RunShutdownSequence(ctx, agent, meta.Name, meta.LandingDir, c.cfg.StopTimeout.Duration(), os.Stdout, os.Stderr)
 		vmutil.SyncFilesystems(ctx, agent, c.cfg.StopTimeout.Duration())
-		if err := vm.Stop(ctx); err != nil {
-			return nil, fmt.Errorf("failed to stop VM: %w", err)
+		if !byFence {
+			if err := vm.Stop(ctx); err != nil {
+				return nil, fmt.Errorf("failed to stop VM: %w", err)
+			}
 		}
 	case stopDestroy:
 		// Delete discards the overlay, so the shutdown hook and the graceful VM
@@ -733,8 +815,10 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 			agent := c.newAgentClient(meta.Name)
 			vmutil.SyncFilesystems(ctx, agent, c.cfg.StopTimeout.Duration())
 		}
-		if err := vm.Kill(ctx); err != nil {
-			return nil, fmt.Errorf("failed to kill VM: %w", err)
+		if !byFence {
+			if err := vm.Kill(ctx); err != nil {
+				return nil, fmt.Errorf("failed to kill VM: %w", err)
+			}
 		}
 	}
 
@@ -743,8 +827,22 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 	// (uninterruptible I/O, kernel hang, etc). Verify before flipping status —
 	// otherwise the next StartShed would find PID=0 in metadata and silently
 	// spawn a second vfkit under the same name.
-	if meta.PID > 0 && vmutil.IsProcessAlive(meta.PID) && isVfkitProcess(meta.PID) {
+	// A shed the fence stops is checked by its teardown instead, by
+	// identity (a pid another vfkit reuses is not this shed's).
+	if !byFence && meta.PID > 0 && vmutil.IsProcessAlive(meta.PID) && isVfkitProcess(meta.PID) {
 		return nil, fmt.Errorf("%w: %s (pid %d)", config.ErrStopIncompleteSentinel, meta.Name, meta.PID)
+	}
+
+	// A restricted shed's teardown verifies vfkit gone by its recorded
+	// identity and removes its vsock sockets, then stops its helper, then
+	// removes their files (plan 044 V14). One that cannot be verified is
+	// kept and reported (P2): the shed's record is left as it is, and the
+	// server retries.
+	if err := c.teardownRestricted(ctx, meta, mode == stopGraceful); err != nil {
+		c.mu.Lock()
+		delete(c.vms, meta.Name)
+		c.mu.Unlock()
+		return nil, &fenceTeardownError{err: err}
 	}
 
 	meta.Status = config.StatusStopped
@@ -808,6 +906,9 @@ func metadataToShed(meta *Metadata, ipAddress string) *config.Shed {
 		Mounts:         config.EffectiveMountSelection(meta.MountSelection),
 		NetworkProfile: config.EffectiveNetworkProfile(meta.NetworkProfile),
 		Delivery:       config.NewShedDelivery(meta.Delivery, time.Now()),
+
+		NetworkRules:       slices.Clone(meta.NetworkRules),
+		NetworkRulesServer: slices.Clone(meta.NetworkRulesServer),
 	}
 }
 
@@ -894,6 +995,13 @@ func (c *Client) ResetShed(ctx context.Context, name string) (*config.Shed, erro
 	}
 	if meta.Status != config.StatusStopped {
 		return nil, fmt.Errorf("%w: %s", config.ErrShedNotStoppedSentinel, name)
+	}
+	// A restricted shed whose last network helper is not verified gone (P2's
+	// error) keeps its files, its upper included (plan 044 V14).
+	if restrictedMode(meta.NetworkProfile) {
+		if err := c.fence.checkNoRecord(meta.Name, meta.CreatedAt, "reset"); err != nil {
+			return nil, err
+		}
 	}
 
 	// Refuse to wipe the upper if the lower blob is gone — see the

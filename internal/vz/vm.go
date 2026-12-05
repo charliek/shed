@@ -36,6 +36,17 @@ type VM struct {
 	cmd              *exec.Cmd
 	waitCh           chan struct{} // closed when cmd.Wait() completes (process reaped)
 	credentialShares []credentialVirtioFS
+
+	// nicArg is a restricted shed's NIC (plan 044 V14): the value of
+	// vfkit's virtio-net --device, a unix socket to the shed's network
+	// helper with the guest's MAC. Empty for an open shed, whose command
+	// line is exactly what it was before (vmnet's NAT, shed.mtu).
+	nicArg string
+	// onSpawn runs once vfkit has spawned, before the health wait, with its
+	// pid: a restricted shed records vfkit's identity and hands it to the
+	// helper there. An error kills vfkit and fails the start. nil for an
+	// open shed.
+	onSpawn func(pid int) error
 }
 
 // CreateVM creates a new VM instance (but does not start it).
@@ -92,7 +103,7 @@ func (vm *VM) Start(ctx context.Context) error {
 	cmd.Stdout = consoleLog
 	cmd.Stderr = consoleLog
 
-	if err := cmd.Start(); err != nil {
+	if err := startVfkitProcess(cmd); err != nil {
 		consoleLog.Close()
 		return fmt.Errorf("failed to start vfkit: %w", err)
 	}
@@ -111,6 +122,16 @@ func (vm *VM) Start(ctx context.Context) error {
 		}
 		close(done)
 	}(cmd, waitCh, consoleLog)
+
+	if vm.onSpawn != nil {
+		if err := vm.onSpawn(vm.meta.PID); err != nil {
+			if kerr := cmd.Process.Signal(syscall.SIGKILL); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) {
+				log.Printf("Warning: [%s] failed to kill vfkit (pid %d) after its network helper refused it: %v", vm.meta.Name, vm.meta.PID, kerr)
+			}
+			vm.waitForReap(2 * time.Second)
+			return err
+		}
+	}
 
 	// Wait for the agent to be healthy
 	dialer := NewVZDialer(vm.cfg.SocketDir, vm.meta.Name)
@@ -181,8 +202,12 @@ func (vm *VM) buildVfkitArgs() (args []string, err error) {
 	// Pass the resolved guest MTU so network-setup lowers enp0s1 to match a
 	// reduced host egress path (e.g. a VPN). Omitted entirely when detection
 	// finds no reduction and no override is set — the guest stays at 1500.
-	if mtu, ok := vmutil.ResolveGuestMTU(vm.cfg.GuestMTU); ok {
-		kernelArgs += fmt.Sprintf(" shed.mtu=%d", mtu)
+	// A restricted shed's network is its helper's, never the host's egress
+	// path, so it gets none (plan 044 V14).
+	if vm.nicArg == "" {
+		if mtu, ok := vmutil.ResolveGuestMTU(vm.cfg.GuestMTU); ok {
+			kernelArgs += fmt.Sprintf(" shed.mtu=%d", mtu)
+		}
 	}
 
 	// Console log for debugging boot issues (writes guest console to a file)
@@ -199,8 +224,14 @@ func (vm *VM) buildVfkitArgs() (args []string, err error) {
 		// Lower: read-only flattened manifest erofs, /dev/vdb.
 		"--device", fmt.Sprintf("virtio-blk,path=%s,readonly", lowerPath),
 	}
+	// An open shed's NIC is vmnet's NAT; a restricted shed's is its network
+	// helper's socket, never NAT.
+	nic := "virtio-net,nat"
+	if vm.nicArg != "" {
+		nic = vm.nicArg
+	}
 	args = append(args,
-		"--device", "virtio-net,nat",
+		"--device", nic,
 		"--device", fmt.Sprintf("virtio-serial,logFilePath=%s", consoleLogPath),
 	)
 
@@ -428,6 +459,10 @@ func waitForProcessExit(pid int, timeout time.Duration) bool {
 
 // isVfkitProcess checks if the given PID belongs to a vfkit process.
 // macOS lacks /proc, so we use ps to check the process name.
+// startVfkitProcess starts vfkit's process: the one place a VM's process
+// is started (the tests count it there).
+var startVfkitProcess = func(cmd *exec.Cmd) error { return cmd.Start() }
+
 func isVfkitProcess(pid int) bool {
 	out, err := exec.Command("ps", "-p", fmt.Sprintf("%d", pid), "-o", "comm=").Output()
 	if err != nil {

@@ -9,8 +9,8 @@ Egress profiles, the egress proxy and the `egress` config block were removed in 
 | Mode | Meaning |
 |---|---|
 | `open` | No restrictions. The default. |
-| `isolated` | Internet only. On Firecracker the shed cannot reach the host, the local network or other sheds. On a remote server the account service's network keeps machines from reaching one another and lets only the server reach them; outbound is not filtered, so a machine reaches any public address, including a port the server's host exposes to the internet (see [Remote backend](remote-backend.md#ingress-and-the-firewall-modes)). |
-| `gated` | Only the hosts in its rule sets, reached through the server's gate. Firecracker only. See [Gated sheds](#gated-sheds). |
+| `isolated` | Internet only. On Firecracker and VZ the shed cannot reach the host, the local network or other sheds. On a remote server the account service's network keeps machines from reaching one another and lets only the server reach them; outbound is not filtered, so a machine reaches any public address, including a port the server's host exposes to the internet (see [Remote backend](remote-backend.md#ingress-and-the-firewall-modes)). |
+| `gated` | Only the hosts in its rule sets, reached through the server's gate. Firecracker and VZ. See [Gated sheds](#gated-sheds). |
 | `none` | No outbound network. |
 
 A shed record that carries no mode (created before network profiles existed) reads as `open`.
@@ -20,10 +20,11 @@ A shed record that carries no mode (created before network profiles existed) rea
 | Backend | `open` | `isolated` | `gated` | `none` |
 |---|---|---|---|---|
 | Firecracker | yes | yes | yes, while the gate can run | yes |
-| VZ | yes | no | no | no |
+| VZ (Apple Silicon builds) | yes | yes | yes | yes |
+| VZ (other builds) | yes | no | no | no |
 | Remote | yes | yes (held by the network's topology) | no | no |
 
-A server publishes the modes it enforces in `network_modes` of `GET /api/info`. A mode the backend cannot enforce is refused at create and at config load (`422 NETWORK_PROFILE_UNSUPPORTED` at create), never accepted and left unenforced. A Firecracker server lists `gated` whether or not its gate can run right now: a gated create on a host where the gate cannot start (no `shed-gate` user, for one) is refused with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` and the reason.
+A server publishes the modes it enforces in `network_modes` of `GET /api/info`. A mode the backend cannot enforce is refused at create and at config load (`422 NETWORK_PROFILE_UNSUPPORTED` at create), never accepted and left unenforced. A VZ server lists all four on an Apple Silicon build and `open` alone on any other (a build without the per-shed network helper). A Firecracker server lists `gated` whether or not its gate can run right now: a gated create on a host where the gate cannot start (no `shed-gate` user, for one) is refused with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` and the reason.
 
 ## Where the setting appears
 
@@ -55,9 +56,9 @@ A create is checked in this order, and the first refusal is the answer: the mode
 | `INVALID_NETWORK_PROFILE` | 400 | `network` is not one of the four modes |
 | `INVALID_NETWORK_RULES` | 400 | `network_rules` came with a mode other than `gated`, names a set the server does not have, is malformed, or the sets together hold more than 1,024 entries |
 | `NETWORK_RULES_REQUIRED` | 400 | A `gated` create named no sets and the server has no `network.default_rules` (a service client's `policy.rules` counts) |
-| `NETWORK_PROFILE_UNSUPPORTED` | 422 | The backend does not enforce the mode (anything but `open` on VZ; `gated` and `none` on a remote server) |
+| `NETWORK_PROFILE_UNSUPPORTED` | 422 | The backend does not enforce the mode (anything but `open` on a VZ build without the network helper; `gated` and `none` on a remote server) |
 | `POLICY_VIOLATION` | 403 | A service client asked for a mode or rule sets other than its policy's |
-| `NETWORK_ENFORCEMENT_UNAVAILABLE` | 503 | The server cannot install or keep the firewall rules a restricted mode needs, or cannot run the gate for a `gated` shed, so it refuses to create or start the shed rather than run it unguarded |
+| `NETWORK_ENFORCEMENT_UNAVAILABLE` | 503 | The server cannot install or keep the firewall rules a restricted mode needs, cannot run the gate for a `gated` shed, or (on VZ) cannot verify a restricted shed's [network helper](vz-operations.md#the-network-helper), so it refuses to create or start the shed rather than run it unguarded |
 | `NETWORK_LOG_BUSY` | 429 | A read or follow of a shed's [network log](#the-audit-log-and-shed-network-log) is over the server's or the caller's bound; carries `Retry-After` |
 
 A create body that carries an `egress` field is refused with `400`, naming the field: an older client asking for egress profiles would otherwise get an unfiltered shed without knowing.
@@ -191,6 +192,8 @@ A stored shed that names a set the server no longer has (removed from `rule_sets
 
 ## Gated sheds
 
+This section describes Firecracker, where the gate is a program on the host. On VZ the same decisions are made inside the shed's [network helper](#restricted-modes-on-vz); the rule sets, audit mode and refusals below are the same.
+
 A `gated` shed has an address and a link, and everything it sends to the network is carried by **the gate**, `shed-gate`, a small program the server runs on the host (see [Firecracker operations](fc-operations.md#the-gate)). Nothing is configured inside the guest: no proxy variable, no certificate, no change to the image. The server's firewall redirects the guest's packets to the gate, so every process, container and boot-time service in the guest is covered, whatever it does with its own settings.
 
 ### How a gated shed reaches the internet
@@ -269,6 +272,51 @@ Give a `none` shed its code from the host, not over the network: `--repo` clones
 shed create sealed --local-dir ~/src/tool --network none
 shed exec sealed -- curl -sS --max-time 5 https://example.test   # fails: no network
 ```
+
+## Restricted modes on VZ
+
+On an Apple Silicon build, VZ holds `isolated`, `gated` and `none` itself, with no firewall rules on the Mac. Each restricted shed gets its own **network helper**: a small process pair the server starts before the VM, which runs a user-mode network stack. The shed's network card is not on vmnet's NAT; it is a socket the helper owns, so every packet the guest sends, from any program, container or boot-time unit, ends in the helper's stack. Nothing is configured inside the guest, and the published images boot as they are. See [VZ operations](vz-operations.md#the-network-helper) for the helper's files, lifecycle and troubleshooting.
+
+An `open` VZ shed is unchanged: it keeps vmnet's NAT, no helper runs for it, and nothing is added to its create, start, stop or delete. As on Firecracker, a shed's mode is fixed at create, so a shed does not change between open and restricted.
+
+The guest sees a private link that is the same for every restricted shed and never routed anywhere:
+
+| | |
+|---|---|
+| Network | `192.168.127.0/24` |
+| Gateway | `192.168.127.1` (the helper) |
+| Guest | `192.168.127.2` |
+| Address, DNS, NTP | Given by the gateway's DHCP server: DNS and NTP are the gateway, MTU 1500, a one-day lease |
+
+The gateway answers DNS and NTP (from the Mac's clock) in every restricted mode, so a guest keeps its time in `none` too.
+
+### What each mode reaches on VZ
+
+| Mode | TCP | DNS (UDP or TCP 53, any address) | Other UDP | ICMP |
+|---|---|---|---|---|
+| `isolated` | Public addresses and `network.allow_cidrs`, every port | To the gateway: the gate's resolver, any public name; an A record inside a blocked range is withheld (other record types pass unchanged; every connection is still checked). To another address: relayed like any UDP | Public addresses and `network.allow_cidrs`, through a relay | Echo to the gateway, and to public addresses and `network.allow_cidrs` through a relay |
+| `gated` | Ports 80 and 443 by `Host` and by TLS server name; other ports by the rules, decided before the guest's handshake completes | The gate's resolver, whatever address the guest asked | Refused (ICMP administratively prohibited) | Echo to the gateway only |
+| `none` | Reset at once | `REFUSED` at once | ICMP port unreachable | Echo to the gateway only |
+
+In every restricted mode the Mac's own addresses, its loopback services, the local network, the tailnet, private ranges and the cloud metadata address are refused, and so is the helper's own `192.168.127.0/24`. The one exception is `isolated`: `network.allow_cidrs` can permit a range it lists (a private or link-local one, the cloud metadata address included, as on Firecracker), but never the Mac's own addresses, loopback or `192.168.127.0/24`. A refusal is immediate (a reset, `REFUSED` or an ICMP error), so a program fails at once instead of waiting out its timeout. The gate's rule sets, built-in sets, [audit mode](#audit-mode), audit log and error codes are the ones a Firecracker `gated` shed uses; `shed network show`, `shed network log` and the desktop's Network section serve VZ unchanged.
+
+A `gated` VZ shed's audit file is `network-audit.jsonl` in the shed's instance directory. It is kept when the shed stops, so `shed network log` still serves it, and removed with the shed. `isolated` and `none` write none.
+
+### What differs from Firecracker
+
+| | Firecracker | VZ |
+|---|---|---|
+| What carries the traffic | nftables tables and the `shed-gate` program on the host | A per-shed helper (user-mode stack) |
+| Throughput | The host's | About 2 Gbit/s at most; a restricted shed is slower than an open one at high rates |
+| ICMP | Echo as the host's firewall lets it | Echo to the gateway, and in `isolated` to public addresses. No traceroute beyond the gateway |
+| IPv6 | Dropped | Absent: the stack is IPv4 only |
+| `isolated` DNS | The guest's chosen resolver, if the firewall lets it | Through the gateway's resolver (any public name; A records in blocked ranges withheld); another public address by relay |
+| Resolvers | The host's, which the firewall lets the gate reach | The Mac's (`scutil --dns`, read every 30 s) or `network.gate.resolvers` |
+| `network.gate.user`, `network.gate.ports` | Apply | Refused at load: the helper runs as the server's own user and listens on no port |
+| `network.gate.resolvers` | Refused at load | Applies |
+| `network.allow_cidrs` | `isolated` only | `isolated` only, and never the Mac's own addresses, loopback or `192.168.127.0/24` |
+
+A restricted create is as fast as an open one: the guest takes its lease about 1.2 s after the VM starts, in the first pass of the image's network setup.
 
 ## The fence for a gated shed
 

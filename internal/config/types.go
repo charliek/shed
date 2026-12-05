@@ -274,8 +274,9 @@ type Shed struct {
 	ID     string `json:"id,omitempty" yaml:"id,omitempty"`
 	Status string `json:"status" yaml:"status"`
 	// StatusReason says why the shed is in Status when that is not the
-	// plain case: one of the StatusReason* constants, or empty. Only the
-	// remote backend sets it.
+	// plain case: one of the StatusReason* constants, or empty. The remote
+	// backend sets it, and VZ for a restricted shed whose network helper it
+	// cannot verify (StatusReasonNetworkUnverified).
 	StatusReason string    `json:"status_reason,omitempty" yaml:"status_reason,omitempty"`
 	CreatedAt    time.Time `json:"created_at" yaml:"created_at"`
 	Repo         string    `json:"repo,omitempty" yaml:"repo,omitempty"`
@@ -394,15 +395,17 @@ const (
 	NetworkProfileOpen = "open"
 	// NetworkProfileIsolated gives the guest the internet and nothing else:
 	// not the host, other guests, private, CGNAT/tailnet, link-local or
-	// multicast ranges, and no IPv6. Firecracker and remote only.
+	// multicast ranges, and no IPv6. Firecracker, remote, and VZ on a build
+	// with its network helper.
 	NetworkProfileIsolated = "isolated"
 	// NetworkProfileGated lets the guest reach only the hosts in its rule
-	// sets, through the gate (plan 043). Firecracker only: its fence
-	// redirects the guest's TCP and DNS to the gate.
+	// sets, through the gate (plan 043). Firecracker (its fence redirects
+	// the guest's TCP and DNS to the gate) and VZ on a build with its
+	// network helper (every guest packet ends in the helper's stack).
 	NetworkProfileGated = "gated"
 	// NetworkProfileNone gives the guest no network at all: an address and a
 	// link, and nothing it can reach but the host directories it was given.
-	// Firecracker only.
+	// Firecracker, and VZ on a build with its network helper.
 	NetworkProfileNone = "none"
 )
 
@@ -414,9 +417,13 @@ var NetworkProfiles = []string{NetworkProfileOpen, NetworkProfileIsolated, Netwo
 // all four (a gated create still answers 503 when the gate cannot run).
 var FirecrackerNetworkModes = []string{NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileGated, NetworkProfileNone}
 
-// VZNetworkModes are the modes the VZ backend enforces: open only (vmnet's
-// NAT belongs to macOS).
-var VZNetworkModes = []string{NetworkProfileOpen}
+// VZNetworkModes are the modes the VZ backend enforces (plan 044 V1): all
+// four on a build that has the VZ network helper (darwin/arm64, where
+// VZFenceInBuild is true: isolated, gated and none get their network from
+// a per-shed user-mode stack), and open alone elsewhere (vmnet's NAT
+// belongs to macOS, and the 422 path stays). Set per build in
+// vz_modes_fence.go and vz_modes_open.go.
+var VZNetworkModes = vzNetworkModes()
 
 // ValidNetworkProfile reports whether p is a known network mode name.
 func ValidNetworkProfile(p string) bool {

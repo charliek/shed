@@ -42,11 +42,13 @@ func (e *guardError) Error() string {
 // upstream resolvers do not pass through it (on a systemd-resolved host the
 // upstream is 127.0.0.53).
 type guard struct {
-	allow    []netip.Prefix
-	listenIP netip.Addr
-	source   func() ([]netip.Addr, error)
-	refresh  time.Duration
-	now      func() time.Time
+	allow       []netip.Prefix
+	unreachable []netip.Prefix
+	listenIP    netip.Addr
+	source      func() ([]netip.Addr, error)
+	refresh     time.Duration
+	uncached    bool
+	now         func() time.Time
 
 	mu       sync.Mutex
 	ownPorts map[uint16]bool
@@ -66,12 +68,14 @@ func newGuard(cfg *Config, now func() time.Time) *guard {
 		refresh = DefaultHostAddrsRefresh
 	}
 	return &guard{
-		allow:    cfg.GuardAllow,
-		listenIP: cfg.ListenIP.Unmap(),
-		source:   src,
-		refresh:  refresh,
-		now:      now,
-		ownPorts: map[uint16]bool{},
+		allow:       cfg.GuardAllow,
+		unreachable: cfg.Unreachable,
+		listenIP:    cfg.ListenIP.Unmap(),
+		source:      src,
+		refresh:     refresh,
+		uncached:    cfg.HostAddrsUncached,
+		now:         now,
+		ownPorts:    map[uint16]bool{},
 	}
 }
 
@@ -86,8 +90,22 @@ func (g *guard) setOwnPorts(ports []uint16) {
 
 // hostAddrs returns the host's addresses, re-read when older than the
 // refresh interval. A read that fails keeps the last good set; with none,
-// the error is returned and every address is refused.
+// the error is returned and every address is refused. Uncached
+// (Config.HostAddrsUncached), they are read at every call and a failed
+// read is returned: every address is refused until a read succeeds.
 func (g *guard) hostAddrsLocked() (map[netip.Addr]bool, error) {
+	if g.uncached {
+		addrs, err := g.source()
+		if err != nil {
+			g.hostErr = err
+			return nil, err
+		}
+		m := make(map[netip.Addr]bool, len(addrs))
+		for _, a := range addrs {
+			m[a.Unmap()] = true
+		}
+		return m, nil
+	}
 	now := g.now()
 	if g.haveHost && now.Sub(g.readAt) < g.refresh {
 		return g.host, nil
@@ -110,12 +128,18 @@ func (g *guard) hostAddrsLocked() (map[netip.Addr]bool, error) {
 
 // addrRefusal says why the gate may not connect a shed to a, or "".
 func (g *guard) addrRefusal(a netip.Addr) string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.addrRefusalLocked(a)
+	return g.addrRefusalWith(a, nil)
 }
 
-func (g *guard) addrRefusalLocked(a netip.Addr) string {
+// addrRefusalWith is addrRefusal with extra exceptions to the blocked
+// ranges: an isolated shed's allow_cidrs (IsolatedPolicy.AllowCIDRs).
+func (g *guard) addrRefusalWith(a netip.Addr, extra []netip.Prefix) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.addrRefusalLocked(a, extra)
+}
+
+func (g *guard) addrRefusalLocked(a netip.Addr, extra []netip.Prefix) string {
 	a = a.Unmap()
 	if !a.Is4() {
 		return "not an IPv4 address"
@@ -127,9 +151,28 @@ func (g *guard) addrRefusalLocked(a netip.Addr) string {
 	if host[a] {
 		return "one of the host's own addresses"
 	}
+	return g.rangeRefusal(a, extra)
+}
+
+// rangeRefusal is the part of the refusal that the ranges decide (not the
+// host's addresses): Unreachable, then the exceptions (GuardAllow, then
+// extra, which never covers neverExempt), then the blocked ranges.
+func (g *guard) rangeRefusal(a netip.Addr, extra []netip.Prefix) string {
+	for _, p := range g.unreachable {
+		if p.Contains(a) {
+			return "in the unreachable range " + p.String()
+		}
+	}
 	for _, p := range g.allow {
 		if p.Contains(a) {
 			return ""
+		}
+	}
+	if len(extra) > 0 && !g.neverExempt(a) {
+		for _, p := range extra {
+			if p.Contains(a) {
+				return ""
+			}
 		}
 	}
 	for _, p := range blockedPrefixes {
@@ -140,34 +183,83 @@ func (g *guard) addrRefusalLocked(a netip.Addr) string {
 	return ""
 }
 
+// neverExempt reports whether a is one an isolated shed's allow_cidrs
+// cannot open: loopback, "this network", multicast and the reserved range,
+// and the gate's own address. Firecracker's allow_cidrs is forwarded by the
+// host and never reaches these either.
+func (g *guard) neverExempt(a netip.Addr) bool {
+	if a == g.listenIP {
+		return true
+	}
+	for _, p := range neverExemptPrefixes {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+var neverExemptPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("224.0.0.0/3"),
+}
+
+// policyAllows reports whether the ranges alone (not the host's addresses,
+// which revocation does not re-read) still allow a with the exceptions
+// extra: SetState's check of an open isolated connection.
+func (g *guard) policyAllows(a netip.Addr, extra []netip.Prefix) bool {
+	a = a.Unmap()
+	return a.Is4() && g.rangeRefusal(a, extra) == ""
+}
+
 // refusal says why the gate may not connect a shed to ap, or "".
 func (g *guard) refusal(ap netip.AddrPort) string {
+	return g.refusalWith(ap, nil)
+}
+
+func (g *guard) refusalWith(ap netip.AddrPort, extra []netip.Prefix) string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	a := ap.Addr().Unmap()
 	if g.ownPorts[ap.Port()] && (a == g.listenIP || a.IsLoopback() || a.IsUnspecified()) {
 		return "the gate's own port"
 	}
-	return g.addrRefusalLocked(a)
+	return g.addrRefusalLocked(a, extra)
 }
 
 func (g *guard) check(ap netip.AddrPort) error {
-	if why := g.refusal(ap); why != "" {
+	return g.checkWith(ap, nil)
+}
+
+func (g *guard) checkWith(ap netip.AddrPort, extra []netip.Prefix) error {
+	if why := g.refusalWith(ap, extra); why != "" {
 		return &guardError{addr: ap, detail: why}
 	}
 	return nil
 }
 
 // control is the dialer's Control hook.
-func (g *guard) control(network, address string, _ syscall.RawConn) error {
-	ap, err := netip.ParseAddrPort(address)
-	if err != nil {
-		return &guardError{detail: fmt.Sprintf("unparseable address %q", address)}
+func (g *guard) control(network, address string, rc syscall.RawConn) error {
+	return g.controlWith(nil)(network, address, rc)
+}
+
+// controlWith is a Control hook with extra exceptions. It checks TCP and
+// UDP dials (the address actually connected to); any other network is
+// refused.
+func (g *guard) controlWith(extra []netip.Prefix) func(network, address string, _ syscall.RawConn) error {
+	return func(network, address string, _ syscall.RawConn) error {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return &guardError{detail: fmt.Sprintf("unparseable address %q", address)}
+		}
+		switch network {
+		case "tcp4", "tcp", "udp4", "udp":
+		default:
+			return &guardError{addr: ap, detail: "network " + network}
+		}
+		return g.checkWith(ap, extra)
 	}
-	if network != "tcp4" && network != "tcp" {
-		return &guardError{addr: ap, detail: "network " + network}
-	}
-	return g.check(ap)
 }
 
 func interfaceAddrs() ([]netip.Addr, error) {

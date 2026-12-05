@@ -63,7 +63,7 @@ func (b *gateFakeBackend) GateShedState(sh *config.Shed) (string, string, bool) 
 	return st.State, st.Reason, true
 }
 
-func (b *gateFakeBackend) GateAuditPath() string { return b.auditPath }
+func (b *gateFakeBackend) GateAuditPath(*config.Shed) string { return b.auditPath }
 
 func (b *gateFakeBackend) FenceShedState(sh *config.Shed) (string, string, bool) {
 	if sh.Status != config.StatusRunning || config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileOpen {
@@ -670,5 +670,35 @@ func TestShedNetworkReportsTheFence(t *testing.T) {
 	be.setShed(plain)
 	if got := get("plain"); got.Fence != nil || got.Gate != nil {
 		t.Errorf("an open shed has a fence or gate: %+v", got)
+	}
+}
+
+// A shed whose forwarding the server can show neither verified nor stopped
+// (plan 044 P2: status error, reason "network enforcement unverified") has
+// its network route answer 503 NETWORK_ENFORCEMENT_UNAVAILABLE, never a
+// closed fence; an error of another reason is answered as before.
+func TestShedNetworkUnverifiedIs503(t *testing.T) {
+	be := newGateFakeBackend(t)
+	_, h := networkTestServer(t, be, false)
+	box := be.sheds["box"]
+	box.Status, box.StatusReason = config.StatusError, config.StatusReasonNetworkUnverified
+	be.setShed(box)
+	r := doAs(h, aliceFP, http.MethodGet, "/api/sheds/box/network", "")
+	if r.code != http.StatusServiceUnavailable || r.errCode(t) != config.ErrNetworkEnforcementUnavailable {
+		t.Fatalf("unverified = %d %s, want 503 NETWORK_ENFORCEMENT_UNAVAILABLE", r.code, r.body)
+	}
+	if strings.Contains(string(r.body), `"fence"`) {
+		t.Errorf("a fence was reported: %s", r.body)
+	}
+	// The record carries the status and its reason.
+	var rec config.Shed
+	_ = json.Unmarshal(doAs(h, aliceFP, http.MethodGet, "/api/sheds/box", "").body, &rec)
+	if rec.Status != config.StatusError || rec.StatusReason != config.StatusReasonNetworkUnverified {
+		t.Errorf("record = %s (%s)", rec.Status, rec.StatusReason)
+	}
+	box.StatusReason = config.StatusReasonCreateFailed
+	be.setShed(box)
+	if r := doAs(h, aliceFP, http.MethodGet, "/api/sheds/box/network", ""); r.code != http.StatusOK {
+		t.Errorf("another error = %d %s", r.code, r.body)
 	}
 }

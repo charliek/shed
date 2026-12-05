@@ -58,7 +58,7 @@ func TestGateShedState(t *testing.T) {
 			t.Errorf("%+v is reported", sh)
 		}
 	}
-	if got, want := c.GateAuditPath(), filepath.Join(filepath.Dir(cfg.InstanceDir), "gate", "audit.jsonl"); got != want {
+	if got, want := c.GateAuditPath(nil), filepath.Join(filepath.Dir(cfg.InstanceDir), "gate", "audit.jsonl"); got != want {
 		t.Errorf("audit path %q, want %q", got, want)
 	}
 }

@@ -36,7 +36,7 @@ Client (`shed`) commands only. Server operation (`shed-server setup/serve/instal
 | `--cpus <n>` / `--memory <MB>` | Resource overrides |
 | `--upper-size <size>` | Size of the per-shed writable upper layer, e.g. `5G`, `20G` (default: server config) |
 | `--mounts <all\|none\|a,b>` | Server mounts (the server config's `mounts:`, e.g. `claude`, `gh`) the shed gets; default `all`. `none` or a list needs a server that supports mount selection |
-| `--network <open\|isolated\|gated\|none>` | Network mode, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds (Firecracker and remote servers); `gated` = only the hosts in its rule sets, through the server's gate (Firecracker only); `none` = no network at all (Firecracker only; sessions still work over vsock) |
+| `--network <open\|isolated\|gated\|none>` | Network mode, fixed at create (default: the server's, usually `open`). `isolated` = internet only, no host/LAN/tailnet/other sheds except ranges the server lists in `network.allow_cidrs` (never the host's own addresses) (Firecracker, VZ on Apple Silicon and remote servers); `gated` = only the hosts in its rule sets, through the server's gate (Firecracker and VZ on Apple Silicon); `none` = no network at all (Firecracker and VZ on Apple Silicon; sessions still work over vsock) |
 | `--rules <a,b>` | Rule sets a `gated` shed gets (see `shed network rules`; default: the server's `network.default_rules`). Only with `gated` |
 | `--sync-profile <name>` | Profile to sync after create (default `default`) |
 | `--no-sync` / `--no-provision` | Skip sync / skip provisioning hooks |

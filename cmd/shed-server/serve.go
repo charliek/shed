@@ -325,6 +325,10 @@ func runServe(cmd *cobra.Command, args []string) error {
 		be = vz.NewBackend(vzClient)
 		backendStateDir = filepath.Dir(vzCfg.InstanceDir)
 		resumeChannels = vzClient.ResumeRunningInstances
+		// Restricted VZ sheds' network helpers are adopted from their
+		// records in the background (plan 044 V15): the hook returns at
+		// once, and does nothing when no restricted shed was launched.
+		startNetPolicy = func(ctx context.Context) { vzClient.StartNetworkFence(ctx, vzFenceBuild()) }
 
 	case config.BackendRemote:
 		var session service.Session

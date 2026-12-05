@@ -43,6 +43,7 @@ nav = [
       { "v0.11 → v0.12" = "upgrades/v0.11-to-v0.12.md" },
       { "v0.12 → v0.13" = "upgrades/v0.12-to-v0.13.md" },
       { "v0.13 → v0.14" = "upgrades/v0.13-to-v0.14.md" },
+      { "v0.14 → v0.15" = "upgrades/v0.14-to-v0.15.md" },
       { "Cloud sheds from the account service" = "upgrades/remote-compute.md" },
     ] },
   ] },

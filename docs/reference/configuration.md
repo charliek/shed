@@ -377,7 +377,7 @@ auth:
 | `auth.clients.<name>.policy.name_prefix` | string | required | Every shed the client creates must start with it. Lowercase letters, digits and hyphens, starting with a letter. |
 | `auth.clients.<name>.policy.max_sheds` | int | required, at least 1 | The most sheds the client may own at once, running or stopped (creates in flight count). |
 | `auth.clients.<name>.policy.max_age` | duration | required, positive | How old an owned shed may get. The server stops and deletes an owned shed once it is older than this (checked at start, then every 60 s). |
-| `auth.clients.<name>.policy.network` | string | `isolated` | The [network mode](network.md) every shed of this client gets (`open`, `isolated`, `gated` or `none`); a create that asks for another is refused. On a VZ server it must be set to `open` explicitly. |
+| `auth.clients.<name>.policy.network` | string | `isolated` | The [network mode](network.md) every shed of this client gets (`open`, `isolated`, `gated` or `none`); a create that asks for another is refused. On a VZ build without the network helper (not Apple Silicon) it must be set to `open` explicitly. |
 | `auth.clients.<name>.policy.rules` | list | `[]` (the server's `network.default_rules`) | The [rule sets](network.md#rule-sets) every gated shed of this client gets, by name (built in or under `network.rule_sets`). Allowed only with `network: gated`. A client that is gated with no `rules` takes `network.default_rules`; with neither, the config is refused at load. A create that names other sets is `403 POLICY_VIOLATION`. A null element, an empty list or a name the server does not have is refused at load |
 | `auth.clients.<name>.policy.server_mounts` | list | `[]` (none) | Names from the top-level `mounts:` the client's sheds may get. A create that omits `mounts` gets exactly these. Each name must exist in `mounts`. |
 | `auth.clients.<name>.policy.images` | list | `[]` | `image_aliases` keys of the active backend the client may ask for. Empty: only the server's `default_image`. Each must be an alias. |
@@ -674,9 +674,10 @@ Each shed has a network mode, fixed at create: `open` (no restrictions, the
 default), `isolated` (the internet and nothing else: not the host, other
 sheds, private, CGNAT/tailnet, link-local or multicast ranges, and no IPv6),
 `gated` (only the hosts in its rule sets, carried by the gate) or `none` (no
-outbound network). `isolated`, `gated` and `none` are Firecracker only, except
-that a remote server also holds `isolated`. Firecracker holds all three with
-nftables tables shed-server owns. See [Network](network.md) for the backends,
+outbound network). Firecracker holds `isolated`, `gated` and `none` with
+nftables tables shed-server owns; VZ (Apple Silicon builds) holds them with a
+per-shed [network helper](vz-operations.md#the-network-helper); a remote
+server holds `isolated` only. See [Network](network.md) for the backends,
 the rule sets, refusals and how the rules are kept, and
 [Security › Network profiles](security.md#network-profiles) for what each
 guarantees and its limits.
@@ -694,31 +695,49 @@ network:
         - host: db.staging.example.test
           ports: [5432]
   gate:                        # every field optional
+    audit: false
+```
+
+On Firecracker the gate also takes its user and ports (refused on VZ):
+
+```yaml
+network:
+  gate:
     user: shed-gate
     ports: {http: 15080, tls: 15443, tcp: 15000, dns: 15353}
     audit: false
 ```
 
+On VZ the gate takes the helper's resolvers instead (refused on Firecracker):
+
+```yaml
+network:
+  gate:
+    resolvers: [192.0.2.53]      # IPv4 upstreams, in place of the Mac's
+    audit: false
+```
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `network.default_profile` | string | `open` | The mode a create that names none gets (`shed create` without `--network`): `open`, `isolated`, `gated` or `none`. A mode the backend does not enforce (`isolated`, `gated` or `none` on VZ; `gated` or `none` on a remote server) is refused at load. A `gated` default with no `default_rules` answers `400 NETWORK_RULES_REQUIRED` to every create that names no sets |
-| `network.allow_cidrs` | list | `[]` | IPv4 CIDRs an isolated shed may reach although they fall in a blocked range (a LAN registry, say). Forwarded traffic only: they never open the host itself or other sheds. |
+| `network.default_profile` | string | `open` | The mode a create that names none gets (`shed create` without `--network`): `open`, `isolated`, `gated` or `none`. A mode the backend does not enforce (`isolated`, `gated` or `none` on a VZ build without the network helper, that is any but Apple Silicon; `gated` or `none` on a remote server) is refused at load. A `gated` default with no `default_rules` answers `400 NETWORK_RULES_REQUIRED` to every create that names no sets |
+| `network.allow_cidrs` | list | `[]` | IPv4 CIDRs an isolated shed may reach although they fall in a blocked range (a LAN registry, say). Forwarded traffic only: they never open the host itself or other sheds. On VZ they apply to `isolated` only (never `gated` or `none`) and never open the Mac's own addresses, loopback or the helper's `192.168.127.0/24`. |
 | `network.default_rules` | list | `[]` | Rule-set names (built in or under `rule_sets`) a `gated` create gets when it names none. Each must be a set this server has: an unknown name is refused at load, as is a null element. |
 | `network.rule_sets` | map | `{}` | The server's own [rule sets](network.md#rule-sets), by name (`[a-z0-9][a-z0-9-]{0,39}`). Each holds `allow`, a list of `{host, ports}` entries (at most 256 per set, 64 sets). A set named like a built-in (`github`, `packages`, `containers`, `models`) replaces it whole, and the server logs that at start. `paths` and `methods` are refused at load, and so is any other key |
-| `network.gate.user` | string | `shed-gate` | The system user the gate runs as. Never `root`, and a plain system user name (lower-case letters, digits, `_` and `-`). `shed-server setup` creates it; without it a `gated` create answers `503 NETWORK_ENFORCEMENT_UNAVAILABLE` saying to run setup |
-| `network.gate.ports.http` | int | `15080` | The gate's listening ports on the bridge's gateway address: `http` carries port 80, `tls` port 443, `tcp` every other TCP port, `dns` the DNS redirect (UDP and TCP). Each 1024 to 65535 (the gate runs without privilege); a server that can run a gate refuses a config where the four are not different from one another and from its own `http_port`, `https_port` and `ssh_port`. Two servers on one host share the bridge and its gateway address, so each needs its own four |
+| `network.gate.user` | string | `shed-gate` | Firecracker only; refused at load on a VZ server (its helper runs as the server's own user). The system user the gate runs as. Never `root`, and a plain system user name (lower-case letters, digits, `_` and `-`). `shed-server setup` creates it; without it a `gated` create answers `503 NETWORK_ENFORCEMENT_UNAVAILABLE` saying to run setup |
+| `network.gate.ports.http` | int | `15080` | Firecracker only; refused at load on a VZ server (the helper listens on no port). The gate's listening ports on the bridge's gateway address: `http` carries port 80, `tls` port 443, `tcp` every other TCP port, `dns` the DNS redirect (UDP and TCP). Each 1024 to 65535 (the gate runs without privilege); a server that can run a gate refuses a config where the four are not different from one another and from its own `http_port`, `https_port` and `ssh_port`. Two servers on one host share the bridge and its gateway address, so each needs its own four |
 | `network.gate.ports.tls` | int | `15443` | |
 | `network.gate.ports.tcp` | int | `15000` | |
 | `network.gate.ports.dns` | int | `15353` | |
 | `network.gate.audit` | bool | `false` | The [audit switch](network.md#audit-mode), server-wide: a gated shed may reach any public host, and what its rules would have refused is recorded as `would_deny`. Read at start: a change reaches running sheds at the next restart |
+| `network.gate.resolvers` | list | `[]` | VZ only; refused at load on Firecracker. IPv4 addresses, each with an optional port (`192.0.2.53` or `192.0.2.53:5353`; at most 8), that the helper asks for names a restricted shed looks up. Empty: the nameservers macOS reports for its default resolver (`scutil --dns`, loopback excluded), re-read every 30 s. The helper tries the next one on `SERVFAIL` or a timeout, and answers `SERVFAIL` when it has none. Set it to a public resolver when the server runs under a LaunchAgent and the Mac's resolver is on the LAN ([Local Network privacy](vz-operations.md#macos-local-network-privacy)). Read at start, like the rest |
 
-Unknown keys under `network:` are refused at load, as are keys under `network.gate`. A server with no `isolated`, `gated` or `none`
+Unknown keys under `network:` are refused at load, as are keys under `network.gate`. On Firecracker, a server with no `isolated`, `gated` or `none`
 sheds and an `open` default installs no rules, starts no gate and needs no `nft` binary; one
 that needs them (a guarded shed exists, or the default is one of those modes) needs
 `nft` on its `PATH` (tested with nftables 1.0.9), run with the server's own
 privileges, so the server must be allowed to change nftables (the deb
 package's unit runs it as root). If it cannot install them, a guarded shed
-is refused (`503 NETWORK_ENFORCEMENT_UNAVAILABLE`), never run unguarded. A `gated` shed also needs the `shed-gate` binary beside `shed-server` (the deb installs it) and the gate's user; see [Firecracker operations](fc-operations.md#the-gate). A service client's
+is refused (`503 NETWORK_ENFORCEMENT_UNAVAILABLE`), never run unguarded. A `gated` shed also needs the `shed-gate` binary beside `shed-server` (the deb installs it) and the gate's user; see [Firecracker operations](fc-operations.md#the-gate). A VZ server needs none of these: each restricted shed's network helper is the `shed-server` binary itself, run as the server's own user (see [VZ operations](vz-operations.md#the-network-helper)). A service client's
 sheds use its `policy.network` (and `policy.rules`) instead of the defaults.
 
 The configuration is read at start. There is no reload: restart `shed-server` to change a rule set, `default_rules` or the audit switch (the gate keeps running, so running sheds and their connections are not dropped).

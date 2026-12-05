@@ -119,6 +119,8 @@ tests they would have run, not the whole session.
 | `SHED_GATED_HOSTS` | _unset_ (`fixtures/gated.py:HOSTS`) | `test_network_gated.py`: `key=host,...` replacing entries of the probe hosts. |
 | `SHED_GATED_RAW_ADDRESS` | `1.1.1.1` | `test_network_gated.py`: the public IPv4 address the raw-address probes dial (HTTPS with no server name, HTTP). It must complete a TLS handshake without a server name from an open shed: a target dead there fails the run. |
 | `SHED_GATED_REPORT` | _unset_ | `test_network_gated.py`: a file every probe's row (case, expected, exit, tripwire hits, control, result) is appended to, as JSON lines. |
+| `SHED_VZGATED_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_RULES`, `_IMAGE` | _unset_ (the module skips) | `test_network_gated_vz.py` (the `[vz]` bypass suite, plan 044): a scratch VZ server of its own on the Mac, run as this user with `HOME` under the private root: its `~/.shed/config.yaml` entry, the private root (a scratch directory: the account's home, `/`, `/tmp`, `/Users`, `/opt/homebrew` and the real `~/.shed`, `~/.config/shed` and `~/.ssh` are refused), its pid file, binary, config, `state_dir`, `vz.socket_dir`, loopback ports, log file, the gated shed's rule set(s) (`bypass`) and image alias (`full` for the guest cases). Every path must lie under the private root. With any unset, or off darwin, every case skips. See [The `[vz]` bypass suite](#the-vz-bypass-suite-test_network_gated_vzpy). |
+| `SHED_VZGATED_BINARY2`, `_CONTROL_BINARY`, `_NEGATIVE_CONTROL`, `_WILDCARD_RULES`, `_BUILTIN_RULES`, `_CONTROL_VERDICT`, `_REPORT`, `_TRIPWIRE_PORT` (47320), `_HOSTS`, `_RAW_ADDRESS`, `_ALLOW_TARGET`, `_A8_CONNECTS` (2000) | _unset_ (their cases skip) | `test_network_gated_vz.py`: a second build of the branch (the different-build restart); a `-tags vznet_negctl` build and `admit`/`wildcard` (the negative controls, which always FAIL); the wildcard set; the built-in sets; the verdict and report files; the tripwires' first port; probe hosts and raw address as `SHED_GATED_HOSTS`/`_RAW_ADDRESS`; `ip:port` of a TCP listener inside `network.allow_cidrs` (the `allow_cidrs` case and the A8 count); the A8 connect count. `fixtures/vzgated.py` has the full table. |
 | `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test with the same directory config, state and ports (the standard `dev-server-restart-fc` uploads the committed config instead), for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
@@ -1379,6 +1381,70 @@ The scripts beside the suite, for the plan's measurements:
 --gateway ADDR --https-port N --ssh-port N` (the same checks as
 `SHED_GATED_SERVER_CONFIG`; the dev table, the shared bridge and its
 gateway are refused).
+
+## The `[vz]` bypass suite (`test_network_gated_vz.py`)
+
+Restricted VZ sheds (`isolated`, `gated`, `none`) reach only what plan 044
+§3.3 lets each reach, from any program, and open VZ sheds pay nothing. The
+suite runs **on the Mac**, against a scratch server of its own, never the
+brew or dev server: every host fact (processes, sockets, the helpers' launch
+records under `<state_dir>/vz-net/`, the tripwires) is read locally, so no
+SSH and no `known_hosts` is involved, and nothing uses `sudo`.
+
+Setup (all under one scratch root, never the real home; the steps use a
+shell variable for it, are run from the repository root, and run the fixture
+modules in a subshell from `tests/integration`):
+
+```sh
+ROOT=/Users/me/vzg   # the scratch root
+```
+
+1. Build the branch: `make build` (and, for the controls, a second build with
+   another version, and `go build -tags vznet_negctl -o "$ROOT/ctl/shed-server" ./cmd/shed-server`).
+   `(cd tests/integration && uv run python -m fixtures.vzgated negctl-marks <binary>)` shows which builds carry the control.
+2. Write a config under the root: `default_backend: vz`, loopback ports,
+   `auth.mode: mtls` (an `https_port` needs it) with an SSH key source (for
+   example `auth.ssh.authorized_keys` listing the public key you sign in with),
+   `state_dir`, `vz.socket_dir` (short: the vsock path limit is 104 bytes) and
+   `vz.instance_dir` (absolute paths) under `$ROOT/home`, and the suite's rule sets
+   (`(cd tests/integration && uv run python -m fixtures.vzgated rule-sets)`). For the `allow_cidrs`
+   case, a LAN listener's `/32` in `network.allow_cidrs`.
+3. Start it with `HOME="$ROOT/home"`, detached, writing its pid file:
+   `HOME="$ROOT/home" nohup <binary> serve --config <config> >> "$ROOT/server.log" 2>&1 & echo $! > "$ROOT/server.pid"`.
+4. With the same `HOME`, register it: `HOME="$ROOT/home" shed server add localhost --ssh-port <ssh> --name vzg`.
+5. Export the `SHED_VZGATED_*` settings above and run, with the same `HOME`:
+
+```sh
+(cd tests/integration && HOME="$ROOT/home" uv run pytest -v -rA test_network_gated_vz.py)
+```
+
+The probe table is 043's (`fixtures/gated.py`) with each probe's expected
+result per mode (`vzgated.expect_in`); the guest's NIC is read in the guest.
+A refused probe passes only on a structured refusal and silent tripwires
+(listeners on every Mac IPv4 address, loopback reached through the
+gateway's address; each proved from the Mac and, except loopback, from an
+open shed first). A leak through a helper arrives from the Mac's own
+address, so a probe's hits are the records beyond the suite's own counted
+contacts, and the last case checks the whole ledger. `none` refusals must be
+immediate. Link services (DHCP lease, SNTP from 192.168.127.1, echo to the
+gateway only) are checked in every restricted mode; isolated's UDP and ICMP
+relays, a spoofed reply to a relay flow, two sheds pinging one address (A7)
+and A8 have cases of their own.
+
+The restart and failure cases verify the server (pid file, binary, config,
+ports held by that pid alone, directories, `HOME`) and each helper (its
+launch record's pid, start time and argv) immediately before any signal. A
+restart is a SIGTERM to the verified pid and a start of the given binary
+with the old process's own environment; the run always goes back to
+`SHED_VZGATED_BINARY` and its config. The simulated sleep SIGSTOPs vfkit,
+the holder and the child for 75 s; nothing ever sleeps the Mac.
+
+`scripts/measure_vz_sheds.py` (same identity flags; `--help`) measures N
+open creates (create, `agent`, `rootfs` p50 from `fixtures/timing.py`),
+guest-to-Mac throughput both ways (a python3 sink bound to the vmnet
+gateway the guest routes through, pinned and stopped by its verified pid;
+`dd` over `/dev/tcp` in the guest), and with `--gated-rules` N gated
+creates for criterion 9. It runs unchanged against a v0.14.1 scratch server.
 
 ## Known-skipped tests
 

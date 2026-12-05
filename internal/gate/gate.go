@@ -25,10 +25,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -162,11 +162,20 @@ type Config struct {
 	// Ports are the listening ports; a zero field takes its default.
 	Ports Ports
 	// Upstreams are the resolvers the gate asks ("host:port"). Empty reads
-	// ResolvConf.
+	// ResolvConf (unless NoResolvConf).
 	Upstreams []string
 	// ResolvConf is the file Upstreams come from when empty (default
 	// /etc/resolv.conf).
 	ResolvConf string
+	// NoResolvConf leaves an empty Upstreams empty instead of reading
+	// ResolvConf: every lookup then fails and every query is answered
+	// SERVFAIL until SetUpstreams gives some (the VZ helper, plan 044 V11:
+	// it never falls back to the host's file). Default false: read it.
+	NoResolvConf bool
+	// NextUpstreamOnServfail makes a SERVFAIL answer try the next upstream,
+	// as a failure to reach one does (VZ, V11). Default false: a SERVFAIL
+	// is the answer.
+	NextUpstreamOnServfail bool
 	// Audit takes the audit lines (nil: discarded). OpenAuditLog gives the
 	// gate's size-rotated file.
 	Audit AuditSink
@@ -181,6 +190,15 @@ type Config struct {
 	// DefaultHostAddrsRefresh).
 	HostAddrs        func() ([]netip.Addr, error)
 	HostAddrsRefresh time.Duration
+	// HostAddrsUncached reads HostAddrs at every check instead (every dial,
+	// every datagram flow, every echo request, every answer's address) and
+	// refuses every address while the read fails, rather than keep the last
+	// good set (VZ, plan 044 V21). Default false: the cached guard.
+	HostAddrsUncached bool
+	// Unreachable are ranges no shed is ever connected to, whatever
+	// GuardAllow or an isolated shed's AllowCIDRs say: a front end's own
+	// link (VZ's helper subnet). Default none.
+	Unreachable []netip.Prefix
 	// Now is the clock (default time.Now). Socket deadlines use the real
 	// clock whatever it is.
 	Now func() time.Time
@@ -189,8 +207,9 @@ type Config struct {
 	// netns suite shows that a connection another table redirected there
 	// passes without it. shed-gate never sets it.
 	NoDedicatedPortGuard bool
-	// OriginalDst reads a redirected connection's original destination
-	// (default SO_ORIGINAL_DST, Linux only).
+	// OriginalDst reads a redirected connection's original destination,
+	// for the listener front end (default SO_ORIGINAL_DST, Linux only). A
+	// reservation's connection carries its own (GuestConn).
 	OriginalDst func(*net.TCPConn) (netip.AddrPort, error)
 	// DialContext, when set, makes the gate's connections to destinations
 	// (tests). The guard has approved the address before it is called; the
@@ -251,10 +270,16 @@ type Gate struct {
 	// admission at accept and its handler.
 	dispatchHook atomic.Pointer[func(proto string)]
 
-	wg        sync.WaitGroup
+	wg sync.WaitGroup
+	// feMu orders a front end's calls (enter) with Close: a call that
+	// registers in wg does so before Close sets closed and waits.
+	feMu      sync.Mutex
 	closed    atomic.Bool
 	closeOnce sync.Once
 	errc      chan error
+
+	// hooks are the reservations' test hooks (nil in production).
+	hooks resHooks
 }
 
 // New checks cfg and returns a gate that has bound nothing yet.
@@ -276,16 +301,28 @@ func New(cfg Config) (*Gate, error) {
 			return nil, fmt.Errorf("gate: port %d is outside 1 to 65535", *f.p)
 		}
 	}
-	if len(cfg.Upstreams) == 0 {
+	if len(cfg.Upstreams) == 0 && !cfg.NoResolvConf {
 		ups, err := ResolvConfUpstreams(cfg.ResolvConf)
 		if err != nil {
 			return nil, err
 		}
 		cfg.Upstreams = ups
 	}
-	for _, u := range cfg.Upstreams {
-		if _, _, err := net.SplitHostPort(u); err != nil {
-			return nil, fmt.Errorf("gate: upstream resolver %q: %w", u, err)
+	if err := checkUpstreams(cfg.Upstreams); err != nil {
+		return nil, err
+	}
+	if cfg.NextUpstreamOnServfail && len(cfg.Upstreams) > maxUpstreams {
+		return nil, fmt.Errorf("gate: %d upstream resolvers (at most %d)", len(cfg.Upstreams), maxUpstreams)
+	}
+	for _, p := range cfg.Unreachable {
+		if !p.IsValid() {
+			return nil, errors.New("gate: an Unreachable range is not a valid prefix")
+		}
+		// The guard checks unmapped IPv4 addresses, which an IPv6 (or
+		// IPv4-mapped) prefix never contains: such a range would refuse
+		// nothing.
+		if !p.Addr().Is4() {
+			return nil, fmt.Errorf("gate: Unreachable range %s is not an IPv4 prefix", p)
 		}
 	}
 	now := cfg.Now
@@ -319,7 +356,7 @@ func New(cfg Config) (*Gate, error) {
 		unknownLog: map[netip.Addr]time.Time{},
 		errc:       make(chan error, 8),
 	}
-	g.res = &resolver{upstreams: cfg.Upstreams, timeout: lim.UpstreamDNSTimeout, guard: g.guard}
+	g.res = &resolver{upstreams: slices.Clone(cfg.Upstreams), timeout: lim.UpstreamDNSTimeout, guard: g.guard, nextOnServfail: cfg.NextUpstreamOnServfail}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
 	return g, nil
 }
@@ -573,7 +610,7 @@ func (g *Gate) acceptLoop(lp *loop, l net.Listener, proto string, handle func(*a
 			_ = c.Close()
 			continue
 		}
-		a := g.admitAccepted(tc, proto)
+		a := g.admitAccepted(g.tcpGuest(tc), proto)
 		if a == nil {
 			continue
 		}
@@ -599,7 +636,9 @@ func (g *Gate) acceptLoop(lp *loop, l net.Listener, proto string, handle func(*a
 // guest ends when the guest's connection is reset.
 func (g *Gate) Close() error {
 	g.closeOnce.Do(func() {
+		g.feMu.Lock()
 		g.closed.Store(true)
+		g.feMu.Unlock()
 		g.cancel()
 		g.lnMu.Lock()
 		for _, l := range g.tcpLns {
@@ -654,8 +693,9 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 	if ctx.Err() != nil {
 		return nil, netip.AddrPort{}, ReasonRevoked
 	}
-	lctx, cancel := context.WithTimeout(ctx, 2*g.lim.UpstreamDNSTimeout)
-	res, err := g.res.lookupA(lctx, name)
+	ups := g.res.current()
+	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget(ups))
+	res, err := g.res.lookupA(lctx, ups, name)
 	cancel()
 	if ctx.Err() != nil {
 		return nil, netip.AddrPort{}, ReasonRevoked
@@ -691,6 +731,9 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 
 // auditConn writes a decision line for a connection.
 func (g *Gate) auditConn(s *shed, src netip.Addr, proto, verdict, reason, host string, port int, addr netip.AddrPort) {
+	if s.quiet() {
+		return
+	}
 	r := Record{
 		Event: EventDecision, Source: src.String(), Protocol: proto,
 		Verdict: verdict, Reason: reason, Host: host, Port: port,
@@ -706,9 +749,10 @@ func (g *Gate) auditConn(s *shed, src netip.Addr, proto, verdict, reason, host s
 
 // abandoned reports whether a connection ended before the guest sent a
 // byte: it closed or reset it with nothing read (read is the count). Such a
-// connection asked for nothing, so nothing was decided.
+// connection asked for nothing, so nothing was decided. The reset is the
+// front end's (ErrGuestReset, GuestConn).
 func abandoned(err error, read int64) bool {
-	return read == 0 && (errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET))
+	return read == 0 && (errors.Is(err, io.EOF) || errors.Is(err, ErrGuestReset))
 }
 
 // auditAbandoned records a connection the guest closed before sending a
@@ -721,6 +765,9 @@ func (g *Gate) auditAbandoned(s *shed, src netip.Addr, proto string, port int, s
 
 // auditClose writes a close line for a carried connection.
 func (g *Gate) auditClose(s *shed, src netip.Addr, proto, verdict, host string, port int, addr netip.AddrPort, up, down int64, start time.Time, revoked bool) {
+	if s.quiet() {
+		return
+	}
 	reason := ReasonClosed
 	if revoked {
 		reason = ReasonRevoked

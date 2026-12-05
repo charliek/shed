@@ -376,6 +376,16 @@ func TestAStaleStoppedGatedShedLeavesTheGate(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// The background pass recordStaleStopped started may still hold the
+	// retry lock (TryLock: a second pass skips rather than waits); wait for
+	// it to finish so the explicit pass below is not that skipped one.
+	for !c.netpolSt.gateStaleMu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("the background retry pass did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.netpolSt.gateStaleMu.Unlock()
 	// Not acknowledged: the retry loop's tick retries it, until it is.
 	n := removes()
 	c.retryGateStale(context.Background())

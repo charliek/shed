@@ -52,10 +52,10 @@ func TestNetworkRoutesThroughTheFirecrackerBackend(t *testing.T) {
 
 	// The gate refused a connection of this shed, and one of a shed of the
 	// same name made earlier (not this one's, R17).
-	if err := os.MkdirAll(filepath.Dir(c.GateAuditPath()), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(c.GateAuditPath(nil)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	l, err := gate.OpenAuditLog(c.GateAuditPath(), 0, 0)
+	l, err := gate.OpenAuditLog(c.GateAuditPath(nil), 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

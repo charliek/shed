@@ -133,6 +133,11 @@ func TestIsolationOf(t *testing.T) {
 // read through GetShed and ListSheds alike. An isolated shed on a backend
 // that holds no isolation reports none (fail closed).
 func TestGuardRecordIsolationPerBackend(t *testing.T) {
+	// VZ holds isolation only on a build with its network helper (plan 044).
+	vzIso := IsolationNone
+	if config.VZFenceInBuild {
+		vzIso = IsolationFirewall
+	}
 	for _, tc := range []struct {
 		name                string
 		typ                 Type
@@ -141,7 +146,7 @@ func TestGuardRecordIsolationPerBackend(t *testing.T) {
 		wantArch, wantOther string
 	}{
 		{"firecracker", TypeFirecracker, false, false, IsolationNone, IsolationFirewall, IsolationNone, runtime.GOARCH, "arm64"},
-		{"vz", TypeVZ, false, false, IsolationNone, IsolationNone, IsolationNone, runtime.GOARCH, "arm64"},
+		{"vz", TypeVZ, false, false, IsolationNone, vzIso, IsolationNone, runtime.GOARCH, "arm64"},
 		{"remote", TypeRemote, true, true, IsolationNone, IsolationTopology, IsolationNone, "", "arm64"},
 		{"remote whose firewall admits more than the server", TypeRemote, true, false, IsolationNone, IsolationNone, IsolationNone, "", "arm64"},
 	} {

@@ -756,8 +756,9 @@ func (c *Client) PrecheckNetwork(ctx context.Context, mode string) (release func
 
 var _ backend.NetworkPrechecker = (*Client)(nil)
 
-// GateAuditPath is the gate's audit log (backend.GateReporter).
-func (c *Client) GateAuditPath() string { return gatePaths(c.cfg).Audit }
+// GateAuditPath is the gate's audit log (backend.GateReporter): one gate
+// carries every gated shed, so the shed does not choose the file.
+func (c *Client) GateAuditPath(*config.Shed) string { return gatePaths(c.cfg).Audit }
 
 var _ backend.GateReporter = (*Client)(nil)
 

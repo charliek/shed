@@ -131,9 +131,22 @@ type Metadata struct {
 	// missing value (an older shed) means every mount.
 	MountSelection *config.MountSelection `json:"mount_selection,omitempty"`
 
-	// NetworkProfile is the shed's network profile. VZ offers only "open";
-	// new sheds store it explicitly and a missing value means open.
+	// NetworkProfile is the shed's network mode: open, or isolated, gated
+	// or none on a build with the VZ network helper (plan 044). New sheds
+	// store it explicitly and a missing value means open; an unknown one is
+	// never started (checkStartableNetwork).
 	NetworkProfile string `json:"network_profile,omitempty"`
+
+	// NetworkRules are the rule-set names a gated shed was created with,
+	// and NetworkRulesServer those that were the server's own sets then
+	// (as Firecracker stores them; config.Shed.NetworkRulesServer).
+	NetworkRules       []string `json:"network_rules,omitempty"`
+	NetworkRulesServer []string `json:"network_rules_server,omitempty"`
+
+	// GuestMAC is a restricted shed's guest MAC (plan 044 P5), derived from
+	// its name and created_at when it is created and kept for its life.
+	// Empty for an open shed (vmnet chooses).
+	GuestMAC string `json:"guest_mac,omitempty"`
 
 	// Delivery is the shed's delivery record (the provision contract's
 	// record shape), saved after each step of a create or a provision. Nil

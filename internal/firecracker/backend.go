@@ -119,7 +119,9 @@ func (b *FirecrackerBackend) GateShedState(sh *config.Shed) (state, reason strin
 }
 
 // GateAuditPath is the gate's audit log (backend.GateReporter).
-func (b *FirecrackerBackend) GateAuditPath() string { return b.client.GateAuditPath() }
+func (b *FirecrackerBackend) GateAuditPath(sh *config.Shed) string {
+	return b.client.GateAuditPath(sh)
+}
 
 // PrecheckNetwork says whether a create's network mode can be enforced now
 // (backend.NetworkPrechecker).

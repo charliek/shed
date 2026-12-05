@@ -1,0 +1,94 @@
+package helper
+
+import (
+	"fmt"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/charliek/shed/internal/gate/control"
+)
+
+// ChildProtocolVersion is the holder↔child pipe protocol (fd 4) this build
+// speaks. The holder opens with hello carrying it; a child of another
+// version exits without answering, and the network stays closed (V5).
+const ChildProtocolVersion = 1
+
+// Pipe message types. Holder to child: hello, state, vfkit, stop. Child to
+// holder: hello, applied, stopped.
+const (
+	msgHello   = "hello"
+	msgState   = "state"
+	msgVfkit   = "vfkit"
+	msgStop    = "stop"
+	msgApplied = "applied"
+	msgStopped = "stopped"
+)
+
+// pipeMsg is one message on the pipe: one JSON object per line (043's
+// framing, control.Reader), its members by type.
+type pipeMsg struct {
+	Type    string `json:"type"`
+	Version int    `json:"version,omitempty"`
+
+	// hello from the holder.
+	HolderPID   int    `json:"holder_pid,omitempty"`
+	HolderStart uint64 `json:"holder_start,omitempty"`
+	Dir         string `json:"dir,omitempty"`
+	GuestMAC    string `json:"guest_mac,omitempty"`
+	AuditPath   string `json:"audit_path,omitempty"`
+	// VfkitPID: hello (when known) and vfkit.
+	VfkitPID int `json:"vfkit_pid,omitempty"`
+
+	// hello from the child.
+	PID   int    `json:"pid,omitempty"`
+	Build string `json:"build,omitempty"`
+
+	// state.
+	State *ShedState `json:"state,omitempty"`
+
+	// applied.
+	Generation uint64 `json:"generation,omitempty"`
+	Active     bool   `json:"active,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// pipe is one end of the holder↔child pipe: writes serialised, reads by one
+// reader.
+type pipe struct {
+	c  net.Conn
+	r  *control.Reader
+	mu sync.Mutex
+}
+
+func newPipe(c net.Conn) *pipe { return &pipe{c: c, r: control.NewReader(c)} }
+
+// send writes one message.
+func (p *pipe) send(m *pipeMsg) error {
+	data, err := control.Encode(m)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_ = p.c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err = p.c.Write(data)
+	_ = p.c.SetWriteDeadline(time.Time{})
+	return err
+}
+
+// recv reads one message.
+func (p *pipe) recv() (*pipeMsg, error) {
+	data, err := p.r.Next()
+	if err != nil {
+		return nil, err
+	}
+	var m pipeMsg
+	if err := decodeStrict(data, &m); err != nil {
+		return nil, fmt.Errorf("pipe: %w", err)
+	}
+	if m.Type == "" {
+		return nil, fmt.Errorf("pipe: a message with no type")
+	}
+	return &m, nil
+}

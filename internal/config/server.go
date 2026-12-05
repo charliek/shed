@@ -420,7 +420,8 @@ func (c *ServerConfig) validateNetwork() error {
 
 // BackendNetworkModes are the network modes the resolved default_backend
 // enforces, in the order of NetworkProfiles: Firecracker's
-// (FirecrackerNetworkModes), VZ's (open only), and on remote open, plus
+// (FirecrackerNetworkModes), VZ's (VZNetworkModes: all four on a build with
+// its network helper, open alone otherwise), and on remote open, plus
 // isolated while the firewall rule admits the server alone. nil for a
 // backend this build does not resolve (no check beyond the mode names). The
 // backends answer the same at create (backend.SupportsNetworkProfile).
@@ -441,9 +442,11 @@ func (c *ServerConfig) BackendNetworkModes() []string {
 
 // validateNetworkBackend refuses a network.default_profile, or a service
 // client's policy.network (isolated when unset), that the resolved backend
-// cannot enforce (BackendNetworkModes): VZ offers only "open"; Firecracker
-// all four; remote open and isolated. Run after default_backend is
-// resolved.
+// cannot enforce (BackendNetworkModes): VZ all four with its network
+// helper and "open" alone without; Firecracker all four; remote open and
+// isolated. It also refuses the gate settings the resolved backend has no
+// use for (validateGateBackend). Run after default_backend is resolved, by
+// both loaders.
 //
 // The remote backend accepts "isolated": there it means isolation by network
 // topology (no route between sheds or to the server host). That holds only
@@ -452,6 +455,9 @@ func (c *ServerConfig) BackendNetworkModes() []string {
 // A remote service client left at the isolated default is refused at create
 // (422), as before, not at load.
 func (c *ServerConfig) validateNetworkBackend() error {
+	if err := c.validateGateBackend(); err != nil {
+		return err
+	}
 	modes := c.BackendNetworkModes()
 	enforces := func(p string) bool {
 		return modes == nil || slices.Contains(modes, p)

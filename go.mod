@@ -1,6 +1,6 @@
 module github.com/charliek/shed
 
-go 1.27.0
+go 1.27.3
 
 require (
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
@@ -23,6 +23,12 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
+	// gVisor's netstack (internal/vznet, the VZ helper's user-mode stack, plan
+	// 044 V18) is pinned to one commit of gVisor's "go" branch, the Go-only
+	// mirror the module is published from. Moving it is a reviewed change:
+	// go get gvisor.dev/gvisor@<commit on the go branch>, then go mod tidy.
+	// Only darwin/arm64 code imports internal/vznet: no Linux binary links it.
+	gvisor.dev/gvisor v0.0.0-20261201024737-dc196e533fb0
 )
 
 require (
@@ -42,6 +48,7 @@ require (
 	github.com/go-openapi/strfmt v0.23.0 // indirect
 	github.com/go-openapi/swag v0.23.0 // indirect
 	github.com/go-openapi/validate v0.24.0 // indirect
+	github.com/google/btree v1.1.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-multierror v1.1.1 // indirect
@@ -60,9 +67,9 @@ require (
 	github.com/u-root/uio v0.0.0-20240224005618-d2acac8f3701 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect
 	go.mongodb.org/mongo-driver v1.14.0 // indirect
-	golang.org/x/exp v0.0.0-20240823005443-9b4947da3948 // indirect
+	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
 	golang.org/x/text v0.43.0 // indirect
-	google.golang.org/grpc v1.71.0 // indirect
+	golang.org/x/time v0.15.0 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 	gotest.tools/v3 v3.5.2 // indirect
 )

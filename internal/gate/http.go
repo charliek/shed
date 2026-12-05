@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +38,7 @@ type httpSession struct {
 	g     *Gate
 	s     *shed
 	src   netip.Addr
-	raw   *net.TCPConn
+	raw   GuestConn
 	guest *meteredConn
 	br    *bufio.Reader
 	gw    *bufio.Writer
@@ -128,7 +127,7 @@ func (h *httpSession) serve() {
 			return
 		case err != nil:
 			reason := ReasonNotHTTP
-			if errors.Is(err, os.ErrDeadlineExceeded) {
+			if deadlineError(err) {
 				reason = ReasonTimeout
 			}
 			g.auditConn(h.s, h.src, ProtoHTTP, VerdictDeny, reason, "", 0, netip.AddrPort{})

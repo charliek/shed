@@ -90,6 +90,14 @@ const (
 	FenceReasonFenceUnverified = "fence_unverified"
 )
 
+// StatusReasonNetworkUnverified is the fixed status_reason of a shed whose
+// status is StatusError because the server cannot show its forwarding
+// stopped (plan 044 P2: a VZ restricted shed whose helper cannot be
+// verified, or whose teardown could not be): never a closed fence. Its
+// network route answers 503 NETWORK_ENFORCEMENT_UNAVAILABLE, its start is
+// refused while it lasts, and the server retries.
+const StatusReasonNetworkUnverified = "network enforcement unverified"
+
 // FenceReasons are the fence's reason codes.
 var FenceReasons = []string{FenceReasonRulesHeld, FenceReasonTAPDown, FenceReasonTablesClaimed, FenceReasonFenceUnverified}
 
