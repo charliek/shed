@@ -1392,7 +1392,8 @@ records under `<state_dir>/vz-net/`, the tripwires) is read locally, so no
 SSH and no `known_hosts` is involved, and nothing uses `sudo`.
 
 Setup (all under one scratch root, never the real home; the steps use a
-shell variable for it, and run the fixture modules from `tests/integration`):
+shell variable for it, are run from the repository root, and run the fixture
+modules in a subshell from `tests/integration`):
 
 ```sh
 ROOT=/Users/me/vzg   # the scratch root
@@ -1400,13 +1401,13 @@ ROOT=/Users/me/vzg   # the scratch root
 
 1. Build the branch: `make build` (and, for the controls, a second build with
    another version, and `go build -tags vznet_negctl -o "$ROOT/ctl/shed-server" ./cmd/shed-server`).
-   `cd tests/integration && uv run python -m fixtures.vzgated negctl-marks <binary>` shows which builds carry the control.
+   `(cd tests/integration && uv run python -m fixtures.vzgated negctl-marks <binary>)` shows which builds carry the control.
 2. Write a config under the root: `default_backend: vz`, loopback ports,
    `auth.mode: mtls` (an `https_port` needs it) with an SSH key source (for
    example `auth.ssh.authorized_keys` listing the public key you sign in with),
    `state_dir`, `vz.socket_dir` (short: the vsock path limit is 104 bytes) and
    `vz.instance_dir` (absolute paths) under `$ROOT/home`, and the suite's rule sets
-   (`cd tests/integration && uv run python -m fixtures.vzgated rule-sets`). For the `allow_cidrs`
+   (`(cd tests/integration && uv run python -m fixtures.vzgated rule-sets)`). For the `allow_cidrs`
    case, a LAN listener's `/32` in `network.allow_cidrs`.
 3. Start it with `HOME="$ROOT/home"`, detached, writing its pid file:
    `HOME="$ROOT/home" nohup <binary> serve --config <config> >> "$ROOT/server.log" 2>&1 & echo $! > "$ROOT/server.pid"`.
@@ -1414,7 +1415,7 @@ ROOT=/Users/me/vzg   # the scratch root
 5. Export the `SHED_VZGATED_*` settings above and run, with the same `HOME`:
 
 ```sh
-cd tests/integration && HOME="$ROOT/home" uv run pytest -v -rA test_network_gated_vz.py
+(cd tests/integration && HOME="$ROOT/home" uv run pytest -v -rA test_network_gated_vz.py)
 ```
 
 The probe table is 043's (`fixtures/gated.py`) with each probe's expected

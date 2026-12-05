@@ -1686,6 +1686,13 @@ def test_failure_simulated_sleep(run, tripwires_live):
         assert VG.timesync_problem(kv) is None, VG.timesync_problem(kv)
         check(run, name, "isolated", probe_by_id("w-https"))
         check(run, name, "isolated", probe_by_id("p-ntp"))
+        # The shed rode through the freeze: the same vfkit, holder and
+        # child, never stopped and started again (a restarted shed would
+        # pass every check above on a fresh boot).
+        _, holder2, child2, vf2 = helpers_of(run, name)
+        assert (vf2.pid, vf2.start) == (vf.pid, vf.start), f"the shed was restarted during the freeze: vfkit {vf.describe()} -> {vf2.describe()}"
+        assert (holder2.pid, holder2.start) == (holder.pid, holder.start), "the shed's network helper was replaced during the freeze"
+        assert (child2.pid, child2.start) == (child.pid, child.start), "the shed's stack child was replaced during the freeze"
     finally:
         delete(run, name)
 

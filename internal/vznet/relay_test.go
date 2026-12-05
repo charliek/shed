@@ -544,10 +544,14 @@ func TestICMPRelayCaps(t *testing.T) {
 			before := handled()
 			for i := from; i < from+n; i++ {
 				w.send(echoFrame(GuestIP, pubA, 1, uint16(i), []byte("p")))
-				time.Sleep(5 * time.Millisecond) // the answers free their slots
-			}
-			if !eventually(5*time.Second, func() bool { return handled()-before == uint64(n) }) {
-				t.Fatalf("%d of %d requests handled", handled()-before, n)
+				// Each request is handled and its answer has freed its
+				// slot before the next, so only the per-second cap (never
+				// the outstanding one) can drop a request.
+				if !eventually(5*time.Second, func() bool {
+					return handled()-before == uint64(i-from+1) && w.st.icmp.outstanding() == 0
+				}) {
+					t.Fatalf("request %d: %d of %d handled, %d outstanding", i, handled()-before, i-from+1, w.st.icmp.outstanding())
+				}
 			}
 		}
 		burst(0, 40)

@@ -163,23 +163,25 @@ func waitAudit(t *testing.T, path, name string) {
 // A state the stack refuses (an older generation) changes nothing: the
 // gated policy still in force keeps writing its audit lines.
 func TestRefusedStateKeepsTheGatedAudit(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "network-audit.jsonl")
-	n, guest := newNet(t, path)
-	if active, err := n.Apply(&helper.ParsedState{Generation: 2, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)}); err != nil || !active {
-		t.Fatalf("apply: %v %v", active, err)
-	}
-	if err := n.Start(); err != nil {
-		t.Fatal(err)
-	}
 	for _, mode := range []string{helper.ModeNone, helper.ModeIsolated} {
-		if _, err := n.Apply(&helper.ParsedState{Generation: 1, Mode: mode, Identity: alpha}); err == nil {
-			t.Fatalf("an older %s state was applied", mode)
-		}
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "network-audit.jsonl")
+			n, guest := newNet(t, path)
+			if active, err := n.Apply(&helper.ParsedState{Generation: 2, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)}); err != nil || !active {
+				t.Fatalf("apply: %v %v", active, err)
+			}
+			if err := n.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.Apply(&helper.ParsedState{Generation: 1, Mode: mode, Identity: alpha}); err == nil {
+				t.Fatalf("an older %s state was applied", mode)
+			}
+			if _, err := guest.Write(dnsQuery(t, "denied.example.test")); err != nil {
+				t.Fatal(err)
+			}
+			waitAudit(t, path, "denied.example.test")
+		})
 	}
-	if _, err := guest.Write(dnsQuery(t, "denied.example.test")); err != nil {
-		t.Fatal(err)
-	}
-	waitAudit(t, path, "denied.example.test")
 }
 
 // isolated and none write no audit file.

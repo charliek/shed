@@ -1297,12 +1297,22 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 		if st.ChildBuild != f.cfg.Build && !connDead(conn) {
 			rctx, cancel := context.WithTimeout(ctx, f.launchTimeout)
 			if rs, err := conn.ReplaceChild(rctx, f.cfg.Executable); err != nil {
-				f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was not replaced: %v; its network is closed", name, st.ChildBuild, err)
-				if helper.Code(err) != "" {
-					// The holder's own answer: no child forwards.
-					f.mu.Lock()
-					e.apply, e.awaitApply = &helper.ApplyResult{Generation: e.gen, Error: err.Error()}, false
-					f.mu.Unlock()
+				f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was not replaced: %v", name, st.ChildBuild, err)
+				if helper.Code(err) != "" && !connDead(conn) {
+					// The holder's own answer. Whether the old child was
+					// retired depends on where it refused (a bad path, a
+					// stopping holder or a child not verified gone: before,
+					// the old child may still forward; a failed start:
+					// after), so the reports follow its status, never the
+					// refusal alone. An unread status leaves them as they
+					// were.
+					sctx, scancel := context.WithTimeout(ctx, f.verifyTimeout)
+					if s, serr := conn.Status(sctx); serr == nil {
+						f.mu.Lock()
+						f.followStatusLocked(e, s)
+						f.mu.Unlock()
+					}
+					scancel()
 				}
 			} else {
 				if err := f.childHint(e, rs); err != nil {
@@ -1311,13 +1321,7 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 				// The reports follow the new child, not the old one's
 				// answer to the push.
 				f.mu.Lock()
-				if rs.StoredGeneration == e.gen {
-					r := &helper.ApplyResult{Generation: rs.AppliedGeneration, PolicyActive: rs.PolicyActive}
-					if !rs.PolicyActive {
-						r.Error = rs.ChildError
-					}
-					e.apply, e.awaitApply = r, false
-				}
+				f.followStatusLocked(e, rs)
 				f.mu.Unlock()
 			}
 			cancel()
@@ -1492,7 +1496,12 @@ func (f *fence) retry(ctx context.Context) {
 			items = append(items, item{k, e.rec.Name, e, false})
 		case e.state == fenceLive && e.pushPending:
 			items = append(items, item{k, e.rec.Name, e, true})
-		case e.state == fenceLive:
+		case e.state == fenceLive && e.awaitApply:
+			// Only a generation stored but not yet applied is read. A
+			// status read of every live helper each pass would time out
+			// on a helper that is stalled (frozen with its VM: a host
+			// under load, a simulated sleep), drop its connection, and
+			// the re-adoption that follows would stop its shed.
 			live = append(live, e)
 		}
 	}
@@ -1563,7 +1572,7 @@ func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	var res *helper.ApplyResult
 	switch {
 	case st.AppliedGeneration == gen:
-		res = &helper.ApplyResult{Generation: gen, PolicyActive: st.PolicyActive}
+		res = appliedFromStatus(gen, st)
 	case !await && !st.PolicyActive:
 		// The holder's own answer: no child forwards.
 		res = &helper.ApplyResult{Generation: gen}
@@ -1577,6 +1586,40 @@ func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	}
 	e.apply = res
 	e.awaitApply = false
+}
+
+// appliedFromStatus is the answer for gen, which st shows applied: active
+// or not, and when not, the holder's reason (a child that applied it
+// closed), so a refusal keeps its cause.
+func appliedFromStatus(gen uint64, st *helper.Status) *helper.ApplyResult {
+	r := &helper.ApplyResult{Generation: gen, PolicyActive: st.PolicyActive}
+	if !st.PolicyActive {
+		r.Error = st.ChildError
+	}
+	return r
+}
+
+// followStatusLocked has e's reports follow the holder's status st (read
+// over e's connection) for the current generation: from it when a child
+// applied it; when none has and none forwards (a replacement that did not
+// start), closed with the holder's reason, read again by the watch until
+// the holder's restarted child applies it. A status of another stored
+// generation, or one still forwarding on an earlier generation, changes
+// nothing. f.mu is held.
+func (f *fence) followStatusLocked(e *fenceEntry, st *helper.Status) {
+	if st.StoredGeneration != e.gen {
+		return
+	}
+	switch {
+	case st.AppliedGeneration == e.gen:
+		e.apply, e.awaitApply = appliedFromStatus(e.gen, st), false
+	case !st.PolicyActive:
+		why := st.ChildError
+		if why == "" {
+			why = "no stack child has applied the current state"
+		}
+		e.apply, e.awaitApply = &helper.ApplyResult{Generation: e.gen, Error: why}, true
+	}
 }
 
 // refreshResolvers reads macOS's resolvers (unless network.gate.resolvers

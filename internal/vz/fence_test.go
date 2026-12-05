@@ -1928,16 +1928,21 @@ func TestFenceAdoptionUndeliveredStateIsUnverified(t *testing.T) {
 	conn.mu.Lock()
 	conn.hangState = false
 	conn.mu.Unlock()
+	// The adoption goes live before it lets go of the shed's lock, and
+	// the retry skips a shed whose lock is busy: wait for the lock.
+	e2.locks.Acquire("box")()
 	e2.f.retry(e2.ctx)
 	if e2.f.unverified("box", fenceT0, true) {
 		t.Error("still P2's error once the state is delivered")
 	}
 }
 
-// A child that stops forwarding (it exited) while the holder's connection
-// stays up is reported closed at the watch's next pass, not open from the
-// last answer; open again once a status shows the state applied.
-func TestFenceReportFollowsChildLoss(t *testing.T) {
+// The watch never reads a live, applied helper's status: a helper that
+// is stalled (frozen with its VM on a loaded host, or a simulated sleep)
+// would time the read out, drop its connection, and the re-adoption that
+// follows would stop its shed (live finding at the PR-review fixes). The
+// shed stays live and its connection up across watch passes.
+func TestFenceWatchLeavesAStalledLiveHelperAlone(t *testing.T) {
 	e := newFenceEnv(t, nil)
 	e.addShed("box", config.NetworkProfileGated, fenceT0)
 	if _, err := e.startShed("box"); err != nil {
@@ -1945,27 +1950,26 @@ func TestFenceReportFollowsChildLoss(t *testing.T) {
 	}
 	rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
 	conn := e.helpers.conn(rec.Holder.PID)
+	conn.mu.Lock()
+	conn.hangStatus = true
+	conn.mu.Unlock()
+	before := conn.statusCalls.Load()
 	sh := e.sheds["box"].Shed
 	sh.Status = config.StatusRunning
+	for i := 0; i < 3; i++ {
+		e.f.retry(e.ctx)
+	}
+	if n := conn.statusCalls.Load() - before; n != 0 {
+		t.Errorf("the watch read a live helper's status %d times", n)
+	}
+	if connDead(conn) || e.entryState("box", fenceT0) != fenceLive {
+		t.Error("a stalled live helper lost its connection or its entry")
+	}
 	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
-		t.Fatalf("fence at start: %q %v", st, ok)
+		t.Errorf("fence of a stalled live helper: %q %v", st, ok)
 	}
-	conn.mu.Lock()
-	conn.inactive = true
-	conn.mu.Unlock()
-	e.f.retry(e.ctx)
-	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateClosed {
-		t.Errorf("fence after the child stopped forwarding: %q %v", st, ok)
-	}
-	if st, _, ok := e.f.gateShedState(sh); !ok || st == config.GateStateLoaded {
-		t.Errorf("gate after the child stopped forwarding: %q %v", st, ok)
-	}
-	conn.mu.Lock()
-	conn.inactive = false
-	conn.mu.Unlock()
-	e.f.retry(e.ctx)
-	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
-		t.Errorf("fence once forwarding again: %q %v", st, ok)
+	if len(e.stopped) != 0 {
+		t.Errorf("the shed was stopped: %v", e.stopped)
 	}
 }
 
@@ -2005,5 +2009,117 @@ func TestFenceReplacementThatDoesNotForwardIsReported(t *testing.T) {
 	}
 	if st, _, ok := e2.f.gateShedState(sh); ok && st == config.GateStateLoaded {
 		t.Error("loaded on the old child's answer after a replacement that does not forward")
+	}
+}
+
+// An adoption whose replacement of a child of another build is refused
+// reports what the holder's status shows, never the refusal alone: a
+// refusal before the old child is retired (a bad path, a stopping holder,
+// the old child not verified gone) leaves it forwarding, reported open; a
+// replacement that did not start (after the retirement) is closed, and the
+// watch follows the holder until its restarted child applies the state.
+func TestFenceRefusedReplacementFollowsTheHolder(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		code    string
+		retires bool
+	}{
+		{"bad path, before the retirement", control.CodeBadRequest, false},
+		{"stopping holder", helper.CodeStopping, false},
+		{"old child not verified gone", control.CodeInternal, false},
+		{"replacement did not start", helper.CodeChildFailed, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			procs := newFakeProcs()
+			helpers := newFakeHelpers(procs)
+			e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+			e1.addShed("box", config.NetworkProfileGated, fenceT0)
+			vfkit, err := e1.startShed("box")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e1.die()
+			var conn *fakeConn
+			helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+				c, err := helpers.adoptLive(id)
+				if err != nil {
+					return nil, err
+				}
+				conn = c.(*fakeConn)
+				conn.build = "older-build"
+				conn.replaceErr = &control.Error{Code: tt.code, Message: "refused"}
+				conn.replaceRetires = tt.retires
+				if tt.retires {
+					conn.childErr = "a stack child did not start"
+				}
+				return c, nil
+			})
+			e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+			e2.addShed("box", config.NetworkProfileGated, fenceT0)
+			e2.setRunning("box", vfkit)
+			e2.f.start(e2.ctx)
+			waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+			e2.locks.Acquire("box")()
+			sh := e2.sheds["box"].Shed
+			sh.Status = config.StatusRunning
+			wantFence, wantGate := config.FenceStateOpen, config.GateStateLoaded
+			if tt.retires {
+				wantFence, wantGate = config.FenceStateClosed, config.GateStateDown
+			}
+			if st, _, ok := e2.f.fenceShedState(sh); !ok || st != wantFence {
+				t.Errorf("fence after the refused replacement: %q %v, want %q", st, ok, wantFence)
+			}
+			if st, _, ok := e2.f.gateShedState(sh); !ok || st != wantGate {
+				t.Errorf("gate after the refused replacement: %q %v, want %q", st, ok, wantGate)
+			}
+			if !tt.retires {
+				return
+			}
+			// The holder's restart loop starts a child on the stored
+			// state: the watch reads it and the reports follow.
+			conn.mu.Lock()
+			conn.applied, conn.childErr = conn.stored, ""
+			conn.mu.Unlock()
+			e2.f.retry(e2.ctx)
+			if st, _, ok := e2.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
+				t.Errorf("fence once the restarted child applied: %q %v", st, ok)
+			}
+			if st, _, ok := e2.f.gateShedState(sh); !ok || st != config.GateStateLoaded {
+				t.Errorf("gate once the restarted child applied: %q %v", st, ok)
+			}
+		})
+	}
+}
+
+// A stored state a child later applied closed keeps the holder's reason
+// (its status's child_error) through the watch's read: refused with the
+// cause, not down with "has not applied".
+func TestFenceStoredStateAppliedClosedKeepsItsCause(t *testing.T) {
+	e := newFenceEnv(t, nil)
+	e.addShed("box", config.NetworkProfileGated, fenceT0)
+	if _, err := e.startShed("box"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
+	conn := e.helpers.conn(rec.Holder.PID)
+	conn.mu.Lock()
+	conn.setStateErr = &control.Error{Code: helper.CodeNoChild, Message: "no child"}
+	conn.mu.Unlock()
+	e.f.pushTo(e.ctx, e.f.entries[fenceKey("box", fenceT0)])
+	const why = "stack child 7 applied generation 3 closed: open the audit file: permission denied"
+	conn.mu.Lock()
+	conn.setStateErr, conn.applied, conn.inactive, conn.childErr = nil, conn.stored, true, why
+	conn.mu.Unlock()
+	sh := e.sheds["box"].Shed
+	sh.Status = config.StatusRunning
+	for pass := range 2 {
+		e.f.retry(e.ctx)
+		if st, reason, ok := e.f.gateShedState(sh); !ok || st != config.GateStateRefused || reason != why {
+			t.Errorf("pass %d: gate %q %q %v, want refused with the holder's reason", pass, st, reason, ok)
+		}
+		if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateClosed {
+			t.Errorf("pass %d: fence %q %v", pass, st, ok)
+		}
 	}
 }

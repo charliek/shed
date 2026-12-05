@@ -294,7 +294,7 @@ The gateway answers DNS and NTP (from the Mac's clock) in every restricted mode,
 
 | Mode | TCP | DNS (UDP or TCP 53, any address) | Other UDP | ICMP |
 |---|---|---|---|---|
-| `isolated` | Public addresses and `network.allow_cidrs`, every port | To the gateway: the gate's resolver, any public name; an answer inside a blocked range is withheld. To another public address: relayed like any UDP | Public addresses, through a relay | Echo to the gateway, and to public addresses through a relay |
+| `isolated` | Public addresses and `network.allow_cidrs`, every port | To the gateway: the gate's resolver, any public name; an answer inside a blocked range is withheld. To another address: relayed like any UDP | Public addresses and `network.allow_cidrs`, through a relay | Echo to the gateway, and to public addresses and `network.allow_cidrs` through a relay |
 | `gated` | Ports 80 and 443 by `Host` and by TLS server name; other ports by the rules, decided before the guest's handshake completes | The gate's resolver, whatever address the guest asked | Refused (ICMP administratively prohibited) | Echo to the gateway only |
 | `none` | Reset at once | `REFUSED` at once | ICMP port unreachable | Echo to the gateway only |
 

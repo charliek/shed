@@ -167,6 +167,10 @@ type fakeConn struct {
 	inactive bool
 	// hangState: SetShedState blocks until its context ends.
 	hangState bool
+	// hangStatus: Status blocks until its context ends, then the
+	// connection ends (as a timed-out call on the real client does).
+	hangStatus  bool
+	statusCalls atomic.Int32
 	// onSet runs at each SetShedState, before it answers.
 	onSet       func()
 	setVfkitErr error
@@ -181,6 +185,13 @@ type fakeConn struct {
 	// onReplace runs at each ReplaceChild, under the connection's lock,
 	// before it answers.
 	onReplace func()
+	// replaceErr: ReplaceChild refuses with it, after retiring the old
+	// child when replaceRetires (no child runs then, as after a
+	// replacement that did not start), else before (the old one runs on).
+	replaceErr     error
+	replaceRetires bool
+	// childErr is the status's child_error.
+	childErr  string
 	stops     int
 	dead      chan struct{}
 	closeOnce sync.Once
@@ -237,10 +248,20 @@ func (c *fakeConn) statusLocked() *helper.Status {
 		v := *c.vfkit
 		s.Vfkit = &v
 	}
+	s.ChildError = c.childErr
 	return s
 }
 
-func (c *fakeConn) Status(context.Context) (*helper.Status, error) {
+func (c *fakeConn) Status(ctx context.Context) (*helper.Status, error) {
+	c.statusCalls.Add(1)
+	c.mu.Lock()
+	hang := c.hangStatus
+	c.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		c.Close()
+		return nil, ctx.Err()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.statusLocked(), nil
@@ -250,6 +271,15 @@ func (c *fakeConn) ReplaceChild(_ context.Context, path string) (*helper.Status,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.replaced = append(c.replaced, path)
+	if c.replaceErr != nil {
+		if c.replaceRetires {
+			if c.procs != nil && c.child > 0 {
+				c.procs.kill(c.child)
+			}
+			c.child, c.applied = 0, 0
+		}
+		return nil, c.replaceErr
+	}
 	if c.procs != nil && c.child > 0 {
 		c.procs.kill(c.child)
 		c.child = c.procs.spawn("shed-server", "vz-net", "stack")
