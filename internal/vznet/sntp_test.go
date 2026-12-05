@@ -39,9 +39,11 @@ func TestSNTPReply(t *testing.T) {
 		"version 0": append([]byte{ntpModeClient}, req[1:]...),
 		"version 7": append([]byte{7<<3 | ntpModeClient}, req[1:]...),
 	} {
-		if _, ok := sntpReply(bad, recv, recv); ok {
-			t.Errorf("%s: answered", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			if _, ok := sntpReply(bad, recv, recv); ok {
+				t.Error("answered")
+			}
+		})
 	}
 }
 
@@ -53,11 +55,17 @@ func TestSNTPThroughTheStack(t *testing.T) {
 	req[0] = 3<<3 | ntpModeClient
 	before := time.Now()
 	w.send(udpFrame(ap(GuestIP, 40123), ap(GatewayIP, ntpPort), req))
-	p, _, ok := w.recvIP(2*time.Second, func(p ipv4Packet) bool { return p.proto == protoUDP && p.src == GatewayIP })
+	p, _, ok := w.recvIP(2*time.Second, func(p ipv4Packet) bool {
+		return p.proto == protoUDP && p.src == GatewayIP && len(p.payload) >= udpHeaderLen &&
+			binary.BigEndian.Uint16(p.payload[0:2]) == ntpPort && binary.BigEndian.Uint16(p.payload[2:4]) == 40123
+	})
 	if !ok {
 		t.Fatal("no answer")
 	}
 	out := p.payload[udpHeaderLen:]
+	if len(out) != ntpPacketLen {
+		t.Fatalf("a %d-byte reply, want %d: % x", len(out), ntpPacketLen, out)
+	}
 	secs := int64(binary.BigEndian.Uint64(out[40:48])>>32) - ntpEpochOffset
 	if secs < before.Unix()-1 || secs > time.Now().Unix()+1 {
 		t.Fatalf("transmit time %d is not the host's clock (%d)", secs, before.Unix())

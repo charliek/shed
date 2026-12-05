@@ -1391,23 +1391,30 @@ brew or dev server: every host fact (processes, sockets, the helpers' launch
 records under `<state_dir>/vz-net/`, the tripwires) is read locally, so no
 SSH and no `known_hosts` is involved, and nothing uses `sudo`.
 
-Setup (all under one scratch root, e.g. `/Users/me/vzg`, never the real home):
+Setup (all under one scratch root, never the real home; the steps use a
+shell variable for it, and run the fixture modules from `tests/integration`):
+
+```sh
+ROOT=/Users/me/vzg   # the scratch root
+```
 
 1. Build the branch: `make build` (and, for the controls, a second build with
-   another version, and `go build -tags vznet_negctl -o <root>/ctl/shed-server ./cmd/shed-server`).
-   `uv run python -m fixtures.vzgated negctl-marks <binary>` shows which builds carry the control.
+   another version, and `go build -tags vznet_negctl -o "$ROOT/ctl/shed-server" ./cmd/shed-server`).
+   `cd tests/integration && uv run python -m fixtures.vzgated negctl-marks <binary>` shows which builds carry the control.
 2. Write a config under the root: `default_backend: vz`, loopback ports,
+   `auth.mode: mtls` (an `https_port` needs it) with an SSH key source (for
+   example `auth.ssh.authorized_keys` listing the public key you sign in with),
    `state_dir`, `vz.socket_dir` (short: the vsock path limit is 104 bytes) and
-   `vz.instance_dir` under `<root>/home`, and the suite's rule sets
-   (`uv run python -m fixtures.vzgated rule-sets`). For the `allow_cidrs`
+   `vz.instance_dir` (absolute paths) under `$ROOT/home`, and the suite's rule sets
+   (`cd tests/integration && uv run python -m fixtures.vzgated rule-sets`). For the `allow_cidrs`
    case, a LAN listener's `/32` in `network.allow_cidrs`.
-3. Start it with `HOME=<root>/home`, detached, writing its pid file:
-   `HOME=<root>/home nohup <binary> serve --config <config> >> <root>/server.log 2>&1 & echo $! > <root>/server.pid`.
-4. With the same `HOME`, register it: `shed server add localhost --ssh-port <ssh> --name vzg`.
+3. Start it with `HOME="$ROOT/home"`, detached, writing its pid file:
+   `HOME="$ROOT/home" nohup <binary> serve --config <config> >> "$ROOT/server.log" 2>&1 & echo $! > "$ROOT/server.pid"`.
+4. With the same `HOME`, register it: `HOME="$ROOT/home" shed server add localhost --ssh-port <ssh> --name vzg`.
 5. Export the `SHED_VZGATED_*` settings above and run, with the same `HOME`:
 
 ```sh
-cd tests/integration && HOME=<root>/home uv run pytest -v -rA test_network_gated_vz.py
+cd tests/integration && HOME="$ROOT/home" uv run pytest -v -rA test_network_gated_vz.py
 ```
 
 The probe table is 043's (`fixtures/gated.py`) with each probe's expected

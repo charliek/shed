@@ -241,10 +241,22 @@ def test_vzgated_target_from_env():
         (_env("/scratch/r", SHED_VZGATED_ALLOW_TARGET="127.0.0.1:80"), "loopback"),
         (_env("/scratch/r", SHED_VZGATED_ALLOW_TARGET="nohost"), "ip:port"),
         (_env("/scratch/r", SHED_VZGATED_A8_CONNECTS="lots"), "A8"),
+        (_env("/scratch/r", SHED_VZGATED_REPORT="/tmp/report.jsonl"), "SHED_VZGATED_REPORT"),
+        (_env("/scratch/r", SHED_VZGATED_CONTROL_VERDICT="/tmp/verdict.json"), "SHED_VZGATED_CONTROL_VERDICT"),
     ]
     for env, word in refused:
         with pytest.raises(ValueError, match=word):
             VG.target_from_env(env, account_home="/home/someone")
+
+
+def test_vzgated_process_scans_fail_loud_when_ps_fails(monkeypatch):
+    """A ps that fails is an error, never an empty process table (which
+    would let the open-pays-nothing case pass unread)."""
+    monkeypatch.setattr(VG.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr="no"))
+    with pytest.raises(RuntimeError, match="ps failed"):
+        VG.vznet_processes()
+    with pytest.raises(RuntimeError, match="ps failed"):
+        VG.vfkit_for("box")
 
 
 def test_vzgated_nothing_defaults_to_a_real_server():
@@ -401,6 +413,11 @@ def test_vz_guest_script_connected_udp_and_connects(tmp_path):
             except OSError:
                 pass
 
+    # a8 times connects with EPOCHREALTIME (bash 5, as the guest image has);
+    # macOS's /bin/bash 3.2 has none, so the case is skipped there.
+    if subprocess.run(["bash", "-c", '[ -n "${EPOCHREALTIME:-}" ]']).returncode != 0:
+        ln.close()
+        pytest.skip("the bash on PATH sets no EPOCHREALTIME (bash 5 or later runs the a8 case)")
     threading.Thread(target=accept, daemon=True).start()
     try:
         r = _vz(tmp_path, "a8", "127.0.0.1", str(ln.getsockname()[1]), "20")
@@ -655,6 +672,13 @@ def test_serverid_mac_cli_dir_and_config_dirs_resolve(tmp_path):
     e = _expect(str(root), state_dir=str(root / "state"), socket_dir=str(root / "s"))
     problems = SM.config_problems(cfg, e)
     assert len(problems) == 1 and "vz.instance_dir" in problems[0], problems
+    # A relative instance directory is the server's working directory's,
+    # not the run's: refused, never resolved against this one.
+    (root / "instances").mkdir()
+    rel = os.path.relpath(root / "instances")
+    cfg = SM.ServerConfig(18443, 12222, str(root / "state"), str(root / "s"), rel, "vz")
+    problems = SM.config_problems(cfg, e)
+    assert len(problems) == 1 and "relative" in problems[0], problems
 
 
 def test_vz_incomplete_control_is_invalid():
@@ -753,6 +777,36 @@ def test_serverid_mac_start_publishes_the_pid(tmp_path, monkeypatch):
     assert [p.name for p in (root / "d").iterdir()] == ["server.pid"]
 
 
+def test_serverid_mac_start_publishes_through_a_symlinked_pid_file(tmp_path, monkeypatch):
+    """A pid file that is a link inside the root is published to its
+    target, the file verify() reads through the link."""
+    root = tmp_path.resolve()
+    (root / "pids").mkdir()
+    (root / "pids" / "active.pid").write_text("1\n")
+    (root / "server.pid").symlink_to(root / "pids" / "active.pid")
+    _, run = _launched(4242)
+    monkeypatch.setattr(SM.subprocess, "run", run)
+    e = _expect(str(root), pid_file=str(root / "server.pid"), log_path=str(root / "server.log"))
+    assert SM.start(e, "/b/shed-server", "/c.yaml", {}) == 4242
+    assert (root / "server.pid").read_text() == "4242\n"
+    assert sorted(p.name for p in (root / "pids").iterdir()) == ["active.pid"]
+
+
+def test_serverid_mac_child_pid_reused_meanwhile_is_refused(monkeypatch):
+    """A child pid from the snapshot that another holder's stack took over
+    before it was read is not taken for this holder's child."""
+    holder = MP.Proc(pid=10, start=1, argv=("/b/shed-server", "vz-net", "holder"), exe="/b/shed-server")
+    child = MP.Proc(pid=11, start=2, argv=("/b/shed-server", "vz-net", "stack"), exe="/b/shed-server")
+    monkeypatch.setattr(SM.MP, "children", lambda pid: [11])
+    monkeypatch.setattr(SM.MP, "read", lambda pid: child)
+    monkeypatch.setattr(SM.MP, "same", lambda p: True)
+    monkeypatch.setattr(SM.MP, "ppids", lambda: {11: 10})
+    assert SM.verified_child(holder) == child
+    monkeypatch.setattr(SM.MP, "ppids", lambda: {11: 20})  # another holder's now
+    with pytest.raises(ValueError, match="changed while it was read"):
+        SM.verified_child(holder)
+
+
 def _nv():
     import test_network_gated_vz as NV  # the suite's helpers; its cases skip off the Mac
     return NV
@@ -799,6 +853,31 @@ def test_vz_negative_control_baseline_that_times_out_is_invalid(monkeypatch, con
     assert len(verdicts) == 1 and verdicts[0].report.startswith(G.CONTROL_INVALID), verdicts
     assert "TimeoutExpired" in verdicts[0].report or "timed out" in verdicts[0].report
     assert restored == []
+
+
+def test_vz_negative_control_cleanup_failure_is_invalid(monkeypatch):
+    """A wildcard control whose shed is not deleted ends in an INVALID
+    verdict naming it, never a bare error with no verdict."""
+    NV = _nv()
+    verdicts = []
+
+    def finish(run, verdict):
+        verdicts.append(verdict)
+        raise _Failed(verdict.report)
+
+    def undeleted(*a):
+        raise AssertionError("still listed")
+    monkeypatch.setattr(NV, "finish_control", finish)
+    monkeypatch.setattr(NV, "control_rows", lambda run, probes: ([], [], {}))
+    monkeypatch.setattr(NV, "run_probes_once", lambda *a: ({}, {}))
+    monkeypatch.setattr(NV, "create", lambda *a: None)
+    monkeypatch.setattr(NV, "delete", undeleted)
+    monkeypatch.setattr(NV, "shed", lambda *a, **kw: subprocess.CompletedProcess(
+        a, 0, stdout=json.dumps({"rule_sets": [{"name": "wild", "allow": [{"host": "*.test"}]}]}), stderr=""))
+    with pytest.raises(_Failed):
+        NV.test_negative_control_wildcard(_control_run(), "g")
+    assert len(verdicts) == 1 and verdicts[0].report.startswith(G.CONTROL_INVALID), verdicts
+    assert "was not deleted" in verdicts[0].report
 
 
 def _identity(exe: str, config: str, pid: int = 7) -> SM.Identity:

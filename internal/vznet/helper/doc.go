@@ -12,8 +12,8 @@
 // passes it on and acknowledges it only once the child has applied it
 // (V5); it restarts a dead child with backoff and the newest state, and
 // replaces a child one at a time (V6); it exits when told to stop, when
-// vfkit exits, or when it has no vfkit identity by its start deadline or
-// its launch connection drops before then (V14).
+// vfkit exits, when it has no vfkit identity by its start deadline, or
+// when its launch connection drops before vfkit's identity arrives (V14).
 //
 // The stack child (`shed-server vz-net stack`, RunChild) gets the NIC socket
 // as fd 3 and a versioned control pipe as fd 4. It runs the user-mode stack

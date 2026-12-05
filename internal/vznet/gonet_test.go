@@ -173,12 +173,17 @@ func TestGonetRefusalIsDrainedNotReset(t *testing.T) {
 		_, _ = c.Write(make([]byte, 200000))
 	}()
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		t.Fatalf("read the refusal: %v", err)
 	}
 	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body(t, resp), "other.example.test") {
 		t.Fatalf("status %d", resp.StatusCode)
+	}
+	// After the 403 the connection ends cleanly (EOF), not with a reset.
+	if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+		t.Fatalf("after the 403: %q, %v; want a clean close", rest, err)
 	}
 	w.sink.wait(t, "refused", isDecision(gate.ProtoHTTP, gate.VerdictDeny, gate.ReasonNotInRules))
 }
@@ -198,7 +203,8 @@ func TestGonetRefusalIsReset(t *testing.T) {
 // The idle cut over gonet's deadlines: an active stream is never cut, an
 // idle one is.
 func TestGonetActiveStreamNotCutIdleOneIs(t *testing.T) {
-	_, g := gatedWeb(t, func(c *gate.Config) { c.Limits.StreamIdleTimeout = 300 * time.Millisecond })
+	const idleCut = 300 * time.Millisecond
+	_, g := gatedWeb(t, func(c *gate.Config) { c.Limits.StreamIdleTimeout = idleCut })
 	c := tls.Client(g.mustDial(t, ap(pubA, 443)), &tls.Config{ServerName: "api.example.test", InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}) //nolint:gosec // test upstream
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(c, "GET /stream HTTP/1.1\r\nHost: api.example.test\r\n\r\n"); err != nil {
@@ -230,7 +236,9 @@ func TestGonetActiveStreamNotCutIdleOneIs(t *testing.T) {
 	if _, err := idle.Read(make([]byte, 1)); err == nil {
 		t.Fatal("the idle connection read data")
 	}
-	if el := time.Since(start); el > 3*time.Second {
-		t.Fatalf("the idle connection lasted %v", el)
+	// Cut at the idle timeout: not at once (a reset after the handshake)
+	// and not long after.
+	if el := time.Since(start); el < idleCut/2 || el > 3*time.Second {
+		t.Fatalf("the idle connection lasted %v, want about the idle cut %v", el, idleCut)
 	}
 }

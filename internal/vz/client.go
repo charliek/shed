@@ -996,6 +996,13 @@ func (c *Client) ResetShed(ctx context.Context, name string) (*config.Shed, erro
 	if meta.Status != config.StatusStopped {
 		return nil, fmt.Errorf("%w: %s", config.ErrShedNotStoppedSentinel, name)
 	}
+	// A restricted shed whose last network helper is not verified gone (P2's
+	// error) keeps its files, its upper included (plan 044 V14).
+	if restrictedMode(meta.NetworkProfile) {
+		if err := c.fence.checkNoRecord(meta.Name, meta.CreatedAt, "reset"); err != nil {
+			return nil, err
+		}
+	}
 
 	// Refuse to wipe the upper if the lower blob is gone — see the
 	// matching guard in firecracker/client.go for rationale.

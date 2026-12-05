@@ -164,18 +164,9 @@ func (c *Client) restrictedStarted(meta *Metadata) {
 // shed (V14): vfkit verified gone, the helper stopped and verified gone, its
 // files removed. An error (503) means everything is kept and reported (P2):
 // the caller must not remove the shed. An open shed returns at once.
-// holds reports whether an entry holds the incarnation's launch.
-func (f *fence) holds(name string, createdAt time.Time) bool {
-	if f == nil {
-		return false
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.entries[fenceKey(name, createdAt)] != nil
-}
-
 // restrictedFenced reports whether the fence holds a launch of meta's
-// incarnation (it then stops its vfkit by the recorded identity).
+// incarnation, or its record cannot be read (it then stops its vfkit by the
+// recorded identity, or refuses: never by a pid).
 func (c *Client) restrictedFenced(meta *Metadata) bool {
 	return restrictedMode(meta.NetworkProfile) && c.fence.holds(meta.Name, meta.CreatedAt)
 }

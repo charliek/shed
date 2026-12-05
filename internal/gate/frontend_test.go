@@ -52,9 +52,11 @@ func TestDeadlineError(t *testing.T) {
 		{"eof", io.EOF, false},
 		{"nil", nil, false},
 	} {
-		if got := deadlineError(c.err); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if got := deadlineError(c.err); got != c.want {
+				t.Errorf("%v, want %v", got, c.want)
+			}
+		})
 	}
 }
 
@@ -502,14 +504,17 @@ func TestAdmitOnAClosedGate(t *testing.T) {
 
 // parkAfterDial makes Connect stop after its dial succeeded, before it
 // publishes the upstream: parked is closed when it stops, and it goes on
-// when release is closed.
-func (e *env) parkAfterDial() (parked, release chan struct{}) {
-	parked, release = make(chan struct{}), make(chan struct{})
-	var once sync.Once
+// when release is called (also at the test's cleanup, so a test that
+// fails early never leaves Connect parked).
+func (e *env) parkAfterDial() (parked chan struct{}, release func()) {
+	parked, gate := make(chan struct{}), make(chan struct{})
+	var once, rel sync.Once
 	e.g.hooks.dialled = func(*Reservation) {
 		once.Do(func() { close(parked) })
-		<-release
+		<-gate
 	}
+	release = func() { rel.Do(func() { close(gate) }) }
+	e.t.Cleanup(release)
 	return parked, release
 }
 
@@ -615,7 +620,7 @@ func TestCancelDuringConnectWins(t *testing.T) {
 	wait(t, "Connect's dial", parked)
 	r.Cancel()
 	waitDone(t, r)
-	close(release)
+	release()
 	if err := <-errc; !errors.Is(err, ErrRefused) || refusalReason(err) == ReasonRevoked {
 		t.Fatalf("Connect after a Cancel: %v", err)
 	}
@@ -649,7 +654,7 @@ func TestRevocationBeforeConnectPublishesWins(t *testing.T) {
 		t.Fatalf("closed %d", res.Closed)
 	}
 	waitDone(t, r)
-	close(release)
+	release()
 	if err := <-errc; refusalReason(err) != ReasonRevoked {
 		t.Fatalf("Connect after a revocation: %v", err)
 	}
@@ -676,7 +681,7 @@ func TestCancelDuringIsolatedConnect(t *testing.T) {
 	go func() { errc <- r.Connect(context.Background()) }()
 	wait(t, "Connect's dial", parked)
 	r.Cancel()
-	close(release)
+	release()
 	if err := <-errc; !errors.Is(err, ErrRefused) {
 		t.Fatalf("Connect after a Cancel: %v", err)
 	}

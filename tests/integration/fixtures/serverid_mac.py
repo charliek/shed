@@ -198,6 +198,11 @@ def config_problems(cfg: ServerConfig, expect: Expect) -> list[str]:
     real_root = os.path.realpath(expect.private_root)
     for what, got in (("state_dir", cfg.state_dir), ("vz.socket_dir", cfg.socket_dir),
                       ("vz.instance_dir", cfg.instance_dir)):
+        # A relative path is the server's working directory's, not this
+        # one's: it cannot be checked from here, so it is refused.
+        if got and not os.path.isabs(got):
+            out.append(f"{what} {got!r} is relative; the scratch config needs absolute paths")
+            continue
         # Resolved: a symlink inside the root to another store is refused.
         if not got or not under(os.path.realpath(got), real_root):
             out.append(f"{what} {got!r} is not under the private root {expect.private_root} (by its real path)")
@@ -314,12 +319,15 @@ def start(expect: Expect, binary: str, config: str, env: Mapping[str, str]) -> i
     log = expect.log_path
     if not under(os.path.realpath(log), os.path.realpath(expect.private_root)):
         raise ValueError(f"the log {log} is not under the private root")
-    pid_dir = os.path.dirname(os.path.realpath(expect.pid_file))
+    # One resolved destination, directory and name both: the file verify()
+    # reads through a symlinked pid file is the one written here.
+    pid_target = os.path.realpath(expect.pid_file)
+    pid_dir, pid_name = os.path.dirname(pid_target), os.path.basename(pid_target)
     if not under(pid_dir, os.path.realpath(expect.private_root)) and pid_dir != os.path.realpath(expect.private_root):
         raise ValueError(f"the pid file {expect.pid_file} is not under the private root")
     # A fresh staging file, created exclusively (never a stale name or a
     # symlink followed), then renamed over the pid file.
-    tmp = os.path.join(pid_dir, f".{os.path.basename(expect.pid_file)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp = os.path.join(pid_dir, f".{pid_name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     pid = None
     try:
@@ -336,7 +344,7 @@ def start(expect: Expect, binary: str, config: str, env: Mapping[str, str]) -> i
                 raise RuntimeError(f"starting {binary}: {r.stdout} {r.stderr}")
             pid = int(r.stdout.strip())
             f.write(f"{pid}\n")
-        os.replace(tmp, os.path.join(pid_dir, os.path.basename(expect.pid_file)))
+        os.replace(tmp, pid_target)
     except BaseException as e:
         _unlink_quiet(tmp)
         if pid is not None:
@@ -608,7 +616,13 @@ def verified_child(holder: MP.Proc) -> MP.Proc:
         raise ValueError(f"the holder {holder.pid} has {len(found)} stack children: {[p.describe() for p in found]}")
     if not MP.same(holder):
         raise ValueError(f"the holder {holder.pid} changed while its child was read")
-    return found[0]
+    # The pid list was a snapshot: the child pinned must still be that
+    # process, and still the holder's (not a pid reused meanwhile by
+    # another holder's stack, whose argv is the same).
+    child = found[0]
+    if MP.ppids().get(child.pid) != holder.pid or not MP.same(child):
+        raise ValueError(f"the holder {holder.pid}'s stack child {child.pid} changed while it was read")
+    return child
 
 
 def vfkit_problem(rec: Record, got: Optional[MP.Proc]) -> Optional[str]:

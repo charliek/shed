@@ -195,6 +195,18 @@ func TestNetworkProfileResolution(t *testing.T) {
 		}
 	})
 	t.Run("vz refuses non-open with 422", func(t *testing.T) {
+		if config.VZFenceInBuild {
+			// This build's VZ enforces every mode (plan 044): isolated reaches it.
+			inner := newClientFakeBackend()
+			_, router := clientTestServer(t, vzClientFake{inner}, defaultTestPolicy())
+			if r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1","network":"isolated"}`); r.code != http.StatusCreated {
+				t.Fatalf("isolated on vz with the network helper = %d %s", r.code, r.body)
+			}
+			if got := lastCreatedNetwork(t, inner); got != config.NetworkProfileIsolated {
+				t.Errorf("network = %q, want isolated", got)
+			}
+			return
+		}
 		inner := newClientFakeBackend()
 		_, router := clientTestServer(t, vzClientFake{inner}, defaultTestPolicy())
 		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"a1","network":"isolated"}`)
@@ -248,8 +260,9 @@ func TestNetworkProfilesFeature(t *testing.T) {
 		t.Errorf("firecracker features %v lack %s", fc.serverFeatures(), FeatureNetworkProfiles)
 	}
 	vz := NewServer(vzClientFake{newClientFakeBackend()}, &config.ServerConfig{Name: "t"}, "", nil, nil)
-	if sliceHas(vz.serverFeatures(), FeatureNetworkProfiles) {
-		t.Errorf("vz advertises %s", FeatureNetworkProfiles)
+	// VZ advertises it only on a build with the network helper (plan 044).
+	if got := sliceHas(vz.serverFeatures(), FeatureNetworkProfiles); got != config.VZFenceInBuild {
+		t.Errorf("vz advertises %s = %v, want %v", FeatureNetworkProfiles, got, config.VZFenceInBuild)
 	}
 	if FeatureNetworkProfiles != config.FeatureNetworkProfiles {
 		t.Error("the CLI's token and the server's differ")
@@ -259,13 +272,17 @@ func TestNetworkProfilesFeature(t *testing.T) {
 // network_modes is advertised by every backend, and /api/info lists the
 // modes the backend enforces, in order.
 func TestNetworkModesInfo(t *testing.T) {
+	vzModes := []string{"open"}
+	if config.VZFenceInBuild {
+		vzModes = []string{"open", "isolated", "gated", "none"}
+	}
 	for _, tt := range []struct {
 		name string
 		be   backend.Backend
 		want []string
 	}{
 		{"firecracker", newClientFakeBackend(), []string{"open", "isolated", "gated", "none"}},
-		{"vz", vzClientFake{newClientFakeBackend()}, []string{"open"}},
+		{"vz", vzClientFake{newClientFakeBackend()}, vzModes},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, router := clientTestServer(t, tt.be, defaultTestPolicy())
@@ -319,14 +336,21 @@ func TestNetworkModesAtCreate(t *testing.T) {
 	s, router = clientTestServer(t, vzClientFake{vz}, defaultTestPolicy())
 	s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
 	for _, mode := range []string{"none", "gated"} {
-		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"v1","network":"`+mode+`"}`)
+		r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"v-`+mode+`","network":"`+mode+`"}`)
+		if config.VZFenceInBuild {
+			// This build's VZ enforces every mode (plan 044).
+			if r.code != http.StatusCreated {
+				t.Errorf("%s on vz with the network helper = %d %s", mode, r.code, r.body)
+			}
+			continue
+		}
 		if r.code != http.StatusUnprocessableEntity || r.errCode(t) != config.ErrNetworkProfileUnsupported ||
 			!strings.Contains(string(r.body), mode) || !strings.Contains(string(r.body), "vz") {
 			t.Errorf("%s on vz = %d %s", mode, r.code, r.body)
 		}
 	}
-	if len(vz.createdSnapshot()) != 0 {
-		t.Error("a refused mode reached the backend")
+	if got := len(vz.createdSnapshot()); config.VZFenceInBuild && got != 2 || !config.VZFenceInBuild && got != 0 {
+		t.Errorf("%d creates reached the vz backend (helper in build: %v)", got, config.VZFenceInBuild)
 	}
 }
 

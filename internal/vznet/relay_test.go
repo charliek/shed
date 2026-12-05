@@ -2,6 +2,7 @@ package vznet
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
@@ -105,7 +106,12 @@ func TestUDPRelayQueue(t *testing.T) {
 	for i := 0; i < udpQueueLen+30; i++ {
 		w.send(udpFrame(ap(GuestIP, 30000), dst, binary.BigEndian.AppendUint16(nil, uint16(i))))
 	}
-	time.Sleep(300 * time.Millisecond)
+	// The dial is held until the stack has taken the whole burst: the
+	// queue's datagrams, and the 30 past it dropped.
+	if !eventually(5*time.Second, func() bool { return w.st.Counters.UDPDropped.Load() == 30 }) {
+		close(release)
+		t.Fatalf("%d datagrams dropped while the dial was held, want 30", w.st.Counters.UDPDropped.Load())
+	}
 	close(release)
 	got := 0
 	buf := make([]byte, 100)
@@ -118,6 +124,31 @@ func TestUDPRelayQueue(t *testing.T) {
 	}
 	if got != udpQueueLen {
 		t.Fatalf("%d datagrams reached the peer, want the queue's %d", got, udpQueueLen)
+	}
+}
+
+// A datagram checked under a state that a change has since replaced opens
+// no flow: it would hold its key against the new state's datagrams until
+// its dial failed.
+func TestStaleDatagramOpensNoFlow(t *testing.T) {
+	w := newWorld(t)
+	dst := ap(pubA, 7777)
+	w.route(dst, "127.0.0.1:9")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	w.mu.Lock()
+	w.hold[dst] = release // every dial stays pending
+	w.mu.Unlock()
+	old := w.state(ModeIsolated)
+	w.up(old)
+	w.apply(w.state(ModeIsolated))
+	w.st.udp.send(old.Generation, 30001, dst, []byte("stale"))
+	if n := w.st.udp.count(); n != 0 {
+		t.Fatalf("%d flows after a datagram of generation %d", n, old.Generation)
+	}
+	w.st.udp.send(w.gen, 30001, dst, []byte("current"))
+	if n := w.st.udp.count(); n != 1 {
+		t.Fatalf("%d flows for the current generation's datagram, want 1", n)
 	}
 }
 
@@ -249,11 +280,22 @@ func TestStateChangeRevokes(t *testing.T) {
 
 // pingRawReplyArrives waits for an echo reply with id and seq.
 func (w *world) pingRawReplyArrives(id, seq uint16, d time.Duration) bool {
-	_, _, ok := w.recvIP(d, func(p ipv4Packet) bool {
+	_, ok := w.pingRawReply(id, seq, d)
+	return ok
+}
+
+// pingRawReply waits for an echo reply with id and seq and returns its
+// payload.
+func (w *world) pingRawReply(id, seq uint16, d time.Duration) ([]byte, bool) {
+	p, _, ok := w.recvIP(d, func(p ipv4Packet) bool {
 		m, ok := parseEcho(p.payload)
 		return p.proto == protoICMP && ok && m.typ == icmpEchoReply && m.id == id && m.seq == seq
 	})
-	return ok
+	if !ok {
+		return nil, false
+	}
+	m, _ := parseEcho(p.payload)
+	return m.payload, true
 }
 
 func TestApplyGenerationsAndRefusals(t *testing.T) {
@@ -278,9 +320,11 @@ func TestApplyGenerationsAndRefusals(t *testing.T) {
 		"nine upstreams":         {Generation: 9, Mode: ModeNone, Upstreams: []string{"1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53"}},
 		"an IPv6 allow range":    {Generation: 9, Mode: ModeIsolated, Identity: alpha, AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("fd00::/8")}},
 	} {
-		if err := w.st.Apply(s); err == nil {
-			t.Errorf("%s: applied", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			if err := w.st.Apply(s); err == nil {
+				t.Error("applied")
+			}
+		})
 	}
 	if active, gen := w.st.PolicyActive(); !active || gen != 1 {
 		t.Fatalf("active %v generation %d after refusals", active, gen)
@@ -400,20 +444,26 @@ func TestNoBufferGrowthOnDroppedUDP(t *testing.T) {
 
 // --- the ICMP relay ---
 
-// Two relays' identical pings never cross: every socket sees every reply,
-// and each relay keeps only its own.
+// Two relays' pings with the same identifier and sequence never cross:
+// every socket sees every reply, and each relay keeps only its own (the
+// payloads tell whose reply each guest got).
 func TestICMPRelaysNeverCross(t *testing.T) {
 	shared := newICMPNet()
 	w1, w2 := newWorldICMP(t, shared), newWorldICMP(t, shared)
 	w1.up(w1.state(ModeIsolated))
 	w2.up(w2.state(ModeIsolated))
+	payload := func(n, i int) []byte { return []byte(fmt.Sprintf("relay %d round %d", n, i)) }
 	for i := 0; i < 10; i++ {
-		for _, w := range []*world{w1, w2} {
-			w.send(echoFrame(GuestIP, pubA, 0x77, uint16(i), []byte("same")))
+		for n, w := range []*world{w1, w2} {
+			w.send(echoFrame(GuestIP, pubA, 0x77, uint16(i), payload(n, i)))
 		}
 		for n, w := range []*world{w1, w2} {
-			if !w.pingRawReplyArrives(0x77, uint16(i), 2*time.Second) {
+			got, ok := w.pingRawReply(0x77, uint16(i), 2*time.Second)
+			if !ok {
 				t.Fatalf("round %d: relay %d got no reply", i, n)
+			}
+			if want := payload(n, i); string(got) != string(want) {
+				t.Fatalf("round %d: relay %d's guest got %q, want %q", i, n, got, want)
 			}
 			if w.pingRawReplyArrives(0x77, uint16(i), 200*time.Millisecond) {
 				t.Fatalf("round %d: relay %d got its reply twice (the other's crossed)", i, n)
@@ -483,17 +533,31 @@ func TestICMPRelayCaps(t *testing.T) {
 	})
 	t.Run("per second", func(t *testing.T) {
 		w := newWorld(t)
+		// The relay's clock stands still: every request falls in one
+		// window until the test moves it.
+		clock := &fakeClock{t: time.Now()}
+		w.st.icmp.now = clock.now
 		w.up(w.state(ModeIsolated))
-		start := time.Now()
-		for i := 0; i < 40; i++ {
-			w.send(echoFrame(GuestIP, pubA, 1, uint16(i), []byte("p")))
-			time.Sleep(5 * time.Millisecond)
-		}
-		time.Sleep(100 * time.Millisecond)
-		if time.Since(start) < time.Second {
-			if n := len(w.icmp.writes()); n > icmpPerSecond {
-				t.Fatalf("%d sent within a second, want at most %d", n, icmpPerSecond)
+		handled := func() uint64 { return w.st.Counters.ICMPRelayed.Load() + w.st.Counters.ICMPDropped.Load() }
+		burst := func(from, n int) {
+			t.Helper()
+			before := handled()
+			for i := from; i < from+n; i++ {
+				w.send(echoFrame(GuestIP, pubA, 1, uint16(i), []byte("p")))
+				time.Sleep(5 * time.Millisecond) // the answers free their slots
 			}
+			if !eventually(5*time.Second, func() bool { return handled()-before == uint64(n) }) {
+				t.Fatalf("%d of %d requests handled", handled()-before, n)
+			}
+		}
+		burst(0, 40)
+		if n := len(w.icmp.writes()); n != icmpPerSecond {
+			t.Fatalf("%d sent within one second, want %d", n, icmpPerSecond)
+		}
+		clock.add(time.Second)
+		burst(40, 5)
+		if n := len(w.icmp.writes()); n != icmpPerSecond+5 {
+			t.Fatalf("%d sent once the next second began, want %d", n, icmpPerSecond+5)
 		}
 	})
 }

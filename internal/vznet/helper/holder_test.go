@@ -41,6 +41,9 @@ type scriptedChild struct {
 	stuck   bool
 	cutPipe bool
 	garbage bool
+	// applyErr, when set, makes it apply each state closed with this
+	// error (as a gated child whose audit file cannot be opened).
+	applyErr string
 	// helloVfkit is the vfkit pid its hello carried.
 	helloVfkit atomic.Int64
 	release    chan struct{}
@@ -102,7 +105,7 @@ func (c *scriptedChild) run() {
 					return
 				}
 			}
-			if err := p.send(&pipeMsg{Type: msgApplied, Generation: m.State.Generation, Active: true}); err != nil {
+			if err := p.send(&pipeMsg{Type: msgApplied, Generation: m.State.Generation, Active: c.applyErr == "", Error: c.applyErr}); err != nil {
 				return
 			}
 		case msgStop:
@@ -473,7 +476,10 @@ func TestServerRefusesAHolderOfAnotherVersion(t *testing.T) {
 		if err != nil {
 			return
 		}
-		req, _ := control.DecodeRequest(msg)
+		req, err := control.DecodeRequest(msg)
+		if err != nil {
+			return
+		}
 		resp, _ := control.NewResult(req.ID, hr)
 		data, _ := control.Encode(resp)
 		_, _ = c.Write(data)
@@ -500,7 +506,10 @@ func TestServerRefusesAHolderOfAnotherVersion(t *testing.T) {
 		defer c.Close()
 		r := control.NewReader(c)
 		msg, _ := r.Next()
-		req, _ := control.DecodeRequest(msg)
+		req, err := control.DecodeRequest(msg)
+		if err != nil {
+			return
+		}
 		var hp HelloParams
 		_ = decodeStrict(req.Params, &hp)
 		resp, _ := control.NewResult(req.ID, HelloResult{Protocol: ProtocolVersion, Nonce: hp.Nonce, Phase: PhaseRunning})
@@ -582,10 +591,12 @@ func TestStaleOrEqualGenerationRefused(t *testing.T) {
 	}
 	<-sp.child(1).states
 	for _, g := range []uint64{5, 4, 1} {
-		_, err := ip.k.SetShedState(ip.ctx(), noneState(g))
-		if Code(err) != control.CodeStaleGeneration {
-			t.Fatalf("generation %d after 5: %v", g, err)
-		}
+		t.Run(fmt.Sprintf("generation %d", g), func(t *testing.T) {
+			_, err := ip.k.SetShedState(ip.ctx(), noneState(g))
+			if Code(err) != control.CodeStaleGeneration {
+				t.Fatalf("generation %d after 5: %v", g, err)
+			}
+		})
 	}
 	select {
 	case g := <-sp.child(1).states:
@@ -865,9 +876,11 @@ func TestNICArgNamesTheSocketExactly(t *testing.T) {
 		{"", false},
 		{"xvirtio-net,unixSocketPath=/tmp/shed/nic.sock", false},
 	} {
-		if got := nicArgNames(tc.arg, nic); got != tc.want {
-			t.Errorf("nicArgNames(%q) = %v, want %v", tc.arg, got, tc.want)
-		}
+		t.Run(tc.arg, func(t *testing.T) {
+			if got := nicArgNames(tc.arg, nic); got != tc.want {
+				t.Errorf("nicArgNames(%q) = %v, want %v", tc.arg, got, tc.want)
+			}
+		})
 	}
 	if nicArgNames("virtio-net,unixSocketPath=/tmp/a,b/nic.sock", "/tmp/a,b/nic.sock") {
 		t.Error("a path with a comma passed")
@@ -1063,7 +1076,13 @@ func TestACallGivesUpOnItsContext(t *testing.T) {
 		_, err := ip.k.SetShedState(ip.ctx(), noneState(1))
 		done <- err
 	}()
-	<-sp.child(1).states
+	select {
+	case <-sp.child(1).states:
+	case err := <-done:
+		t.Fatalf("set_shed_state returned before the child got the state: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the child got no state")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	t0 := time.Now()
@@ -1173,6 +1192,73 @@ func TestVfkitPIDUndeliveredAndChildNotReaped(t *testing.T) {
 	}
 	if sp.count() != 1 {
 		t.Fatalf("%d children started while the first is not reaped", sp.count())
+	}
+	// Asked again before any child has been told: still incomplete.
+	if _, err := ip.k.SetVfkit(ip.ctx(), vp.identity()); Code(err) != CodeChildFailed {
+		t.Fatalf("set_vfkit again with no child told: %v (code %q)", err, Code(err))
+	}
+	// The first child exits; its successor's hello carries vfkit's pid,
+	// and only then is the same registration answered as done.
+	sp.child(1).exit()
+	eventually(t, 5*time.Second, "a successor", func() bool { return sp.count() == 2 && ip.status().ChildPID == sp.child(2).pid })
+	if got := int(sp.child(2).helloVfkit.Load()); got != vp.pid {
+		t.Fatalf("the successor's hello carries vfkit pid %d, want %d", got, vp.pid)
+	}
+	if _, err := ip.k.SetVfkit(ip.ctx(), vp.identity()); err != nil {
+		t.Fatalf("set_vfkit again once a child was told: %v", err)
+	}
+}
+
+// A replacement that starts but applies the stored state closed (a gated
+// child whose audit file it cannot open) is reported so: the answer says
+// it does not forward, and why.
+func TestReplacementThatAppliesClosedIsReported(t *testing.T) {
+	sp := &spawner{configure: func(n int, c *scriptedChild) {
+		if n == 2 {
+			c.applyErr = "the audit file cannot be opened"
+		}
+	}}
+	ip := startInproc(t, sp)
+	if r, err := ip.k.SetShedState(ip.ctx(), noneState(1)); err != nil || !r.PolicyActive {
+		t.Fatalf("set_shed_state: %+v, %v", r, err)
+	}
+	s, err := ip.k.ReplaceChild(ip.ctx(), ip.exe)
+	if err != nil {
+		t.Fatalf("replace_child: %v", err)
+	}
+	if s.ChildPID != sp.child(2).pid || s.PolicyActive || s.AppliedGeneration != 1 || !strings.Contains(s.ChildError, "the audit file cannot be opened") {
+		t.Fatalf("the replacement's answer: %+v", s)
+	}
+}
+
+// A child the holder has reaped but not yet forgotten (its restart has not
+// run) is never reported forwarding.
+func TestReapedChildIsNotReportedForwarding(t *testing.T) {
+	sp := &spawner{}
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	h, err := newHolder(HolderConfig{Dir: shortDir(t), GuestMAC: testMAC.String(), StartDeadline: time.Minute,
+		ChildPath: os.Args[0], Launch: a, Logf: t.Logf, spawn: sp.spawn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.finish("test over") })
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	st := noneState(1)
+	h.state = &st
+	h.setSnap(func(s *Status) { s.StoredGeneration = 1 })
+	if err := h.startChildLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if s := h.snapshot(); !s.PolicyActive {
+		t.Fatalf("the running child: %+v", s)
+	}
+	sp.child(1).exit()
+	<-sp.child(1).exited
+	// opMu is held: the restart, which forgets the child, cannot run.
+	if s := h.snapshot(); s.PolicyActive {
+		t.Fatalf("a reaped child reported forwarding: %+v", s)
 	}
 }
 

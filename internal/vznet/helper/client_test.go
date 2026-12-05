@@ -160,8 +160,26 @@ func TestStopVerifiesTheChildItsAnswerNames(t *testing.T) {
 			t.Fatalf("status: %+v, %v", s, err)
 		}
 		err = stop(k, procs)
-		if err == nil || !strings.Contains(err.Error(), "stack child is not verified gone") {
+		if err == nil || !strings.Contains(err.Error(), "stack child is not verified gone") || !strings.Contains(err.Error(), "process 300 still runs") {
 			t.Fatalf("stop with the stopped child running: %v", err)
+		}
+	})
+	t.Run("called again after the holder's verification ran out", func(t *testing.T) {
+		// The holder answers and exits, but is not seen gone within the
+		// first Stop's time: the answer is kept, and a later Stop verifies
+		// the child it named, not a lost answer.
+		procs := &tableProcs{start: map[int]uint64{holder: 1, stoppedChild: 3}}
+		k := scriptedHolder(t, stopAnswer(StopResult{ChildPID: stoppedChild, ChildStart: 3}), true)
+		if err := stop(k, procs); err == nil || !strings.Contains(err.Error(), "holder is not verified gone") {
+			t.Fatalf("stop with the holder running: %v", err)
+		}
+		procs.set(holder, 0)
+		if err := stop(k, procs); err == nil || !strings.Contains(err.Error(), "process 300 still runs") {
+			t.Fatalf("stop again with the named child running: %v", err)
+		}
+		procs.set(stoppedChild, 0)
+		if err := stop(k, procs); err != nil {
+			t.Fatalf("stop again with the holder and the named child gone: %v", err)
 		}
 	})
 	t.Run("the named child gone", func(t *testing.T) {

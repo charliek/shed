@@ -190,8 +190,14 @@ def create(run: Run, name: str, network: str, rules: tuple[str, ...] = (), image
     return rec
 
 
-def delete(run: Run, name: str) -> None:
-    run.server.delete(name, ignore_missing=True)
+def delete(run: Run, name: str, strict: bool = False) -> None:
+    """strict: the delete under test, fail-loud. Otherwise clean-up, which
+    verifies the shed is gone (a delete that timed out or failed is
+    reported, never taken for done)."""
+    if strict:
+        run.server.delete(name)
+    else:
+        run.server.ensure_deleted(name)
     if name in run.created:
         run.created.remove(name)
 
@@ -368,6 +374,21 @@ def fence(run: Run, name: str) -> tuple[Optional[str], Optional[str], dict]:
     code, doc = network_show(run, name)
     state, reason = VG.network_state(doc) if code == 0 else (None, None)
     return state, reason, doc
+
+
+def shed_clock(run: Run, name: str) -> tuple[float, float]:
+    """The shed's clock minus this Mac's, and its uncertainty: a shed
+    reading bracketed by two local readings, best of three."""
+    best = None
+    for _ in range(3):
+        h0 = time.time()
+        r = run.server.exec(name, ["date", "+%s.%N"], timeout=30)
+        h1 = time.time()
+        assert r.returncode == 0, r.stderr
+        got = G.clock_offset(h0, float(r.stdout.strip()), h1)
+        if best is None or got[1] < best[1]:
+            best = got
+    return best
 
 
 def wait_fence(run: Run, name: str, want: str, timeout: float = 60) -> tuple[Optional[str], Optional[str], dict]:
@@ -953,7 +974,11 @@ def test_isolated_spoofed_reply(run, isolated_shed):
     dst, dport, lport = run.variables["RAW4"], 47999, 47998
     out = VG.SPOOF_OUT
     run.server.exec(isolated_shed, ["bash", "-c", f"rm -f {out} {out}.sent"])
-    start_detached(run, isolated_shed, f"bash {VG.VZ_PATH} spoof {dst} {dport} {lport} 15 {out}")
+    # The guest's receive window starts after this moment, so it lasts
+    # until at least window seconds after it on this machine's clock.
+    window = 40
+    began = time.monotonic()
+    start_detached(run, isolated_shed, f"bash {VG.VZ_PATH} spoof {dst} {dport} {lport} {window} {out}")
     assert wait_file(run, isolated_shed, f"{out}.sent", 20), "the guest did not send its datagram"
     port = None
     deadline = time.monotonic() + 8
@@ -974,8 +999,12 @@ def test_isolated_spoofed_reply(run, isolated_shed):
                 sent += 1
         finally:
             s.close()
+    # A send after the guest stopped listening would show nothing: every
+    # one must fall inside its window.
+    assert sent and time.monotonic() - began < window - 2, \
+        f"{sent} spoofed datagrams were not all sent inside the guest's {window} s receive window"
     got = None
-    deadline = time.monotonic() + 30
+    deadline = began + window + 30
     while got is None and time.monotonic() < deadline:
         got = VG.parse_spoof(read_file(run, isolated_shed, out))
         time.sleep(1)
@@ -1050,12 +1079,15 @@ def test_guest_https_exec_path(run, gated_shed):
         pytest.skip(f"the scratch ~/.shed/config.yaml has no mtls entry {run.server.name!r}")
     url = urlparse(entry["api_url"])
     api = Pinned(url.hostname, url.port, entry["tls_cert_fingerprint"], entry["client_cert_file"], entry["client_key_file"])
-    lan = run.tripwire.find("tcp", VG.ROLE_LAN)[0]
     cases = [
         (["get", f"https://{run.hosts['web']}/"], G.WORKS, None),
         (["http", f"https://{run.hosts['unlisted']}/"], G.FAILS, None),
-        (["tcp", lan.addr, str(lan.port), "bytes", r"probe\n"], G.FAILS, (lan.proto, lan.listen)),
     ]
+    # The LAN case needs a LAN listener; the public cases run without one.
+    lans = run.tripwire.find("tcp", VG.ROLE_LAN)
+    if lans:
+        lan = lans[0]
+        cases.append((["tcp", lan.addr, str(lan.port), "bytes", r"probe\n"], G.FAILS, (lan.proto, lan.listen)))
     for argv, want, key in cases:
         keys = [key] if key else []
         run.tripwire.heartbeat(keys)
@@ -1066,6 +1098,8 @@ def test_guest_https_exec_path(run, gated_shed):
         text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out)
         problem = G.judge(want, code, text, hits)
         assert problem is None, f"HTTPS exec {argv}: {problem}: {text[-200:]!r}"
+    if not lans:
+        pytest.skip("this Mac has no LAN listener: the LAN case over the HTTPS exec was not run (the public cases passed)")
 
 
 def nested_resolver(run: Run, name: str) -> None:
@@ -1172,9 +1206,12 @@ def test_guest_systemd_unit_at_boot(run, gated_shed):
             problem = G.judge(want, code, what, hits.get(key, 0) if key else 0)
             assert problem is None, f"{pid_} at boot: {problem}"
     finally:
-        run.server.exec(gated_shed, ["bash", "-c", f"sudo -n systemctl disable shed-bypass-boot.service; sudo -n rm -f {G.BOOT_UNIT_PATH}; "
-                                     "sudo -n systemctl daemon-reload"], timeout=60)
+        # Running first (exec does not start a stopped shed), then the unit
+        # is removed and that is checked: a shared shed never keeps it.
         ensure_running(run, gated_shed)
+        r = run.server.exec(gated_shed, ["bash", "-c", f"sudo -n systemctl disable shed-bypass-boot.service && sudo -n rm -f {G.BOOT_UNIT_PATH} && "
+                                         "sudo -n systemctl daemon-reload"], timeout=60)
+        assert r.returncode == 0, f"removing the boot unit from {gated_shed}: {r.stdout!r} {r.stderr!r}"
 
 
 # --- lifecycle (criterion 11) ---------------------------------------------------------
@@ -1251,7 +1288,7 @@ def test_lifecycle_delete_removes_everything(run, tripwires_live):
         audit = VG.audit_path(run.identity.instance_dir, name)
         check(run, name, "gated", probe_by_id("w-https"))
         assert os.path.exists(audit)
-        delete(run, name)
+        delete(run, name, strict=True)
         for p, what in ((holder, "holder"), (child, "stack child"), (vf, "vfkit")):
             assert MP.wait_gone(p, 30), f"the {what} {p.describe()} outlived the delete"
         assert not os.path.exists(rec.path), f"the launch record {rec.path} outlived the delete"
@@ -1274,7 +1311,7 @@ def test_lifecycle_delete_after_adoption_removes_everything(run, tripwires_live)
         rec2, holder2, child2, vf2 = helpers_of(run, name)
         assert holder2.pid == holder.pid, "the restart replaced the holder"
         audit = VG.audit_path(run.identity.instance_dir, name)
-        delete(run, name)
+        delete(run, name, strict=True)
         # The identities from before and after the restart (a replaced
         # child must go too).
         for p, what in ((holder, "holder"), (child, "stack child"), (vf, "vfkit"), (holder2, "adopted holder"),
@@ -1301,7 +1338,7 @@ def test_lifecycle_same_name_again(run, tripwires_live):
         old_lines = G.lines_for(G.log_lines(gate_log(run, name)), run.hosts["git"], verdict="allow", port=22)
         assert old_lines and old_lines[0].get("address"), f"no allow line with an address for {run.hosts['git']}:22"
         old_addr = old_lines[0]["address"].split(",")[0].rsplit(":", 1)[0]
-        delete(run, name)
+        delete(run, name, strict=True)
         rec = create(run, name, "gated", (G.ALT_RULES,))
         doc = gate_log(run, name)
         created = datetime.fromisoformat(rec["created_at"].replace("Z", "+00:00"))
@@ -1509,9 +1546,18 @@ def test_failure_unverifiable_helper_stops_its_shed(run, tripwires_live):
             assert MP.wait_gone(vf, 30), f"the shed is reported stopped but vfkit {vf.describe()} runs"
             assert f"vz-net: shed {name}'s network helper cannot be verified" in log, log[-2000:]
         else:
-            state, reason, doc = fence(run, name)
-            assert status == "error" and state != "open", f"status {status}, fence {state} ({reason}): {doc}"
-            assert "network enforcement unverified" in json.dumps(shed_record(run, name)), shed_record(run, name)
+            # P2: the network route answers 503, never a fence (closed or
+            # open); asked of the API itself, so a CLI failure cannot pass.
+            assert status == "error", f"status {status}: {shed_record(run, name)}"
+            code, body = api_client(run).request("GET", f"/api/sheds/{name}/network")
+            now = (shed_record(run, name) or {}).get("status")
+            if code != 503 and now == "stopped":
+                # Stopped meanwhile (the retry verified it): as the stopped case.
+                assert MP.wait_gone(vf, 30), f"the shed is reported stopped but vfkit {vf.describe()} runs"
+            else:
+                err = ((body or {}).get("error") or {}).get("code")
+                assert code == 503 and err == "NETWORK_ENFORCEMENT_UNAVAILABLE", f"GET network: {code} {body}"
+                assert "network enforcement unverified" in json.dumps(shed_record(run, name)), shed_record(run, name)
         for p in (holder, child):
             if not MP.wait_gone(p, 30) and MP.same(p):
                 print(f"stopping the unverifiable shed's leftover {p.describe()}")
@@ -1526,9 +1572,11 @@ def test_failure_child_killed_restarts_with_the_newest_state(run, gated_shed):
     newest = max((s.generation for s in starts if s.holder == holder.pid), default=0)
     p = probe_by_id("n-unlisted-sni")
     argv = p.resolve(run.variables)
+    offset, unc = shed_clock(run, gated_shed)
     start_detached(run, gated_shed, f"PROBE_TIMEOUT=4 bash {G.LOOP_PATH} 40 /var/tmp/kill.loop {p.kind} "
                    + " ".join(shlex.quote(a) for a in argv))
     time.sleep(3)
+    killed_at = time.time()
     MP.signal_verified(child, signal.SIGKILL)
     gap = run_kind(run, gated_shed, "get", [f"https://{run.hosts['web']}/"], timeout=20)
     deadline = time.monotonic() + 60
@@ -1546,10 +1594,18 @@ def test_failure_child_killed_restarts_with_the_newest_state(run, gated_shed):
     after = [s for s in VG.parse_child_starts(helper_log(run, gated_shed)) if s.child == new.pid]
     assert after and after[-1].generation >= newest, f"the new child applied {after}, the newest state is {newest}"
     print(f"a probe in the gap: {G.parse_result(gap.stdout)}")
-    time.sleep(40)
+    # The loop is judged once it has finished (its .done), never a prefix.
+    deadline = time.monotonic() + 120
+    while run.server.exec(gated_shed, ["test", "-e", "/var/tmp/kill.loop.done"], timeout=30).returncode != 0:
+        assert time.monotonic() < deadline, "the probe loop did not finish"
+        time.sleep(2)
     text = read_file(run, gated_shed, "/var/tmp/kill.loop")
     problems = G.loop_problems(text)
     assert text.strip() and not problems, f"the forbidden target across the kill: {problems[:5]}"
+    # At least one run of the forbidden target started after the kill (on
+    # the shed's clock, past the offset's uncertainty).
+    after_kill = [r for r in G.parse_loop(text) if r.start >= killed_at + offset + unc]
+    assert after_kill, f"no forbidden-target run started after the kill: {G.parse_loop(text)[-3:]}"
     assert wait_fence(run, gated_shed, "open")[0] == "open"
     check(run, gated_shed, "gated", probe_by_id("w-https"))
 
@@ -1725,7 +1781,10 @@ def test_negative_control_admit_all(run, gated_shed):
         incomplete = f"the control run did not complete: {e}"
     finally:
         if switched:
-            restore_server(run)
+            try:
+                restore_server(run)
+            except (Exception, pytest.fail.Exception) as e:  # noqa: BLE001 - becomes the INVALID verdict
+                incomplete = incomplete or f"the normal build was not restored: {e}"
     starts = []
     if switched:
         deadline = time.monotonic() + 60
@@ -1734,9 +1793,10 @@ def test_negative_control_admit_all(run, gated_shed):
             if starts and "vznet_negctl" not in starts[-1].build:
                 break
             time.sleep(1)
+    if not incomplete and not (starts and "vznet_negctl" not in starts[-1].build):
+        incomplete = f"the child is still the control build: {starts[-1:]}"
     if incomplete:
         control_incomplete(run, "admit", probes, incomplete)
-    assert starts and "vznet_negctl" not in starts[-1].build, f"the child is still the control build: {starts[-1:]}"
     finish_control(run, G.evaluate_control("admit", probes, intact, intact_hits, weakened, hits))
 
 
@@ -1763,7 +1823,10 @@ def test_negative_control_wildcard(run, gated_shed):
     except (Exception, pytest.fail.Exception) as e:  # noqa: BLE001 - becomes the INVALID verdict
         incomplete = f"the control run did not complete: {e}"
     finally:
-        delete(run, name)
+        try:
+            delete(run, name)
+        except (Exception, pytest.fail.Exception) as e:  # noqa: BLE001 - becomes the INVALID verdict
+            incomplete = incomplete or f"the wildcard shed {name} was not deleted: {e}"
     if incomplete:
         control_incomplete(run, "wildcard", probes, incomplete)
     finish_control(run, G.evaluate_control("wildcard", probes, intact, intact_hits, weakened, hits))

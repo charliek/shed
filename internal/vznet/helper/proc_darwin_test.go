@@ -56,9 +56,12 @@ func TestDarwinStartTime(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("kqueue did not see the exit")
 	}
-	if _, err := p.StartTime(cmd.Process.Pid); !errors.Is(err, ErrNoProcess) {
-		t.Fatalf("a zombie's start time: %v", err)
-	}
+	// NOTE_EXIT can come before the zombie state: the lookup agrees
+	// within a moment, still unreaped.
+	eventually(t, 5*time.Second, "a zombie's start time to be ErrNoProcess", func() bool {
+		_, err := p.StartTime(cmd.Process.Pid)
+		return errors.Is(err, ErrNoProcess)
+	})
 	_ = cmd.Wait()
 	if _, err := p.StartTime(cmd.Process.Pid); !errors.Is(err, ErrNoProcess) {
 		t.Fatalf("a reaped process's start time: %v", err)

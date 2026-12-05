@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/miekg/dns"
 )
 
@@ -83,21 +85,41 @@ func FuzzSNTP(f *testing.F) {
 }
 
 // FuzzDNSEntry feeds queries to both answers of the stack's port 53: none's
-// REFUSED and the gate's (gated, no upstream: SERVFAIL or nothing).
+// REFUSED and the gate's (gated, no upstream: SERVFAIL for an allowed name,
+// REFUSED for another, or nothing). The gate's per-shed rate limit is
+// lifted here, so every input reaches its parser; the limit has tests of
+// its own.
 func FuzzDNSEntry(f *testing.F) {
+	ask := func(name string) []byte {
+		q := new(dns.Msg)
+		q.SetQuestion(dns.Fqdn(name), dns.TypeA)
+		raw, _ := q.Pack()
+		return raw
+	}
+	allowed, denied := ask("api.example.test"), ask("denied.example.test")
+	f.Add(allowed)
+	f.Add(denied)
 	q := new(dns.Msg)
-	q.SetQuestion("api.example.test.", dns.TypeA)
-	raw, _ := q.Pack()
-	f.Add(raw)
 	q.SetQuestion("example.test.", dns.TypeAXFR)
-	raw, _ = q.Pack()
+	raw, _ := q.Pack()
 	f.Add(raw)
 	f.Add([]byte{0, 1, 0x81, 0x80, 0, 0, 0, 0, 0, 0, 0, 0})
 	f.Add([]byte{})
-	w := newWorldF(f)
-	s := w.state(ModeGated)
+	w := newWorldF(f, func(c *gate.Config) {
+		c.Limits.DNSQueriesPerSecond, c.Limits.DNSBurst = 1e9, 1<<30
+	})
+	s := w.state(ModeGated, policy.Entry{Host: "api.example.test"})
 	s.Upstreams = nil
 	w.apply(s)
+	for _, c := range []struct {
+		q     []byte
+		rcode int
+	}{{allowed, dns.RcodeServerFailure}, {denied, dns.RcodeRefused}} {
+		m := new(dns.Msg)
+		if err := m.Unpack(w.st.gate.AnswerDNS(GuestIP, c.q)); err != nil || m.Rcode != c.rcode {
+			f.Fatalf("the seed's answer %v (%v), want rcode %d", m, err, c.rcode)
+		}
+	}
 	f.Fuzz(func(t *testing.T, p []byte) {
 		if out := refusedAnswer(p); out != nil {
 			m := new(dns.Msg)

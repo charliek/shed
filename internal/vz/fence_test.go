@@ -163,6 +163,11 @@ func TestRestrictedSocketPaths(t *testing.T) {
 	if err := checkRestrictedSocketPaths(long, "", nil); err == nil || !strings.Contains(err.Error(), "vz.socket_dir") {
 		t.Fatalf("long socket_dir: %v", err)
 	}
+	// A relative socket_dir, which the helper would refuse after the
+	// create began, is refused before anything is created.
+	if err := checkRestrictedSocketPaths("sockets", "box", ports); !errors.Is(err, config.ErrInvalidShedRequestSentinel) || !strings.Contains(err.Error(), "absolute vz.socket_dir") {
+		t.Fatalf("relative socket_dir: %v", err)
+	}
 }
 
 func TestParseScutilDNS(t *testing.T) {
@@ -202,6 +207,18 @@ resolver #1
 	if got := parseScutilDNS("DNS configuration (for scoped queries)\n\nresolver #1\n  nameserver[0] : 203.0.113.1\n"); got != nil {
 		t.Errorf("scoped only = %v", got)
 	}
+	// More nameservers than a helper's state carries: the first ones.
+	many := "DNS configuration\n\nresolver #1\n"
+	var want []string
+	for i := range helper.MaxUpstreams + 2 {
+		many += fmt.Sprintf("  nameserver[%d] : 192.0.2.%d\n", i, i+1)
+		if i < helper.MaxUpstreams {
+			want = append(want, fmt.Sprintf("192.0.2.%d:53", i+1))
+		}
+	}
+	if got := parseScutilDNS(many); !slices.Equal(got, want) {
+		t.Errorf("%d nameservers = %v, want the first %d", helper.MaxUpstreams+2, got, helper.MaxUpstreams)
+	}
 	// The unscoped section ends at the next header, whatever it is.
 	if got := parseScutilDNS("DNS configuration\n\nresolver #2\n  nameserver[0] : 198.51.100.1\nDNS configuration (other)\nresolver #1\n  nameserver[0] : 203.0.113.3\n"); got != nil {
 		t.Errorf("a following section's resolver #1 = %v", got)
@@ -226,20 +243,23 @@ func TestFenceBuildState(t *testing.T) {
 		{config.NetworkProfileNone, helper.ModeNone, false, false, false},
 		{"something-newer", helper.ModeNone, false, false, true},
 	} {
-		sh.NetworkProfile = tt.mode
-		st, why := e.f.buildState(sh, 4, ups)
-		if st.Mode != tt.want || st.Generation != 4 || st.Identity.Name != "box" || !st.Identity.CreatedAt.Equal(fenceT0) || st.Identity.ID != "id1" {
-			t.Errorf("%s: %+v", tt.mode, st)
-		}
-		if (len(st.AllowCIDRs) > 0) != tt.cidrs || (len(st.Policy) > 0) != tt.pol || (why != "") != tt.err {
-			t.Errorf("%s: cidrs %v policy %s why %q", tt.mode, st.AllowCIDRs, st.Policy, why)
-		}
-		if tt.mode == config.NetworkProfileGated && !st.Audit {
-			t.Errorf("gated: audit not carried")
-		}
-		if tt.mode != config.NetworkProfileNone && tt.want != helper.ModeNone && !slices.Equal(st.Upstreams, ups) {
-			t.Errorf("%s: upstreams %v", tt.mode, st.Upstreams)
-		}
+		t.Run(tt.mode, func(t *testing.T) {
+			sh := *sh
+			sh.NetworkProfile = tt.mode
+			st, why := e.f.buildState(&sh, 4, ups)
+			if st.Mode != tt.want || st.Generation != 4 || st.Identity.Name != "box" || !st.Identity.CreatedAt.Equal(fenceT0) || st.Identity.ID != "id1" {
+				t.Errorf("%s: %+v", tt.mode, st)
+			}
+			if (len(st.AllowCIDRs) > 0) != tt.cidrs || (len(st.Policy) > 0) != tt.pol || (why != "") != tt.err {
+				t.Errorf("%s: cidrs %v policy %s why %q", tt.mode, st.AllowCIDRs, st.Policy, why)
+			}
+			if tt.mode == config.NetworkProfileGated && !st.Audit {
+				t.Errorf("gated: audit not carried")
+			}
+			if tt.mode != config.NetworkProfileNone && tt.want != helper.ModeNone && !slices.Equal(st.Upstreams, ups) {
+				t.Errorf("%s: upstreams %v", tt.mode, st.Upstreams)
+			}
+		})
 	}
 	// A gated shed's sets that resolve to too much is none's state.
 	many := make([]config.RuleEntryConfig, config.MaxResolvedRuleEntries+1)
@@ -697,7 +717,10 @@ func TestFenceTeardownRemovesVsockSockets(t *testing.T) {
 		e.procs.mu.Lock()
 		e.procs.procs[holder].diesWith = nil
 		e.procs.mu.Unlock()
-		helpers.conn(holder).Close()
+		// The shed's lock is held before the connection ends, so the watch
+		// cannot adopt the holder first: the teardown's own adoption is
+		// the one under test.
+		unlock := e.locks.Acquire("box")
 		helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
 			c, err := helpers.adoptLive(id)
 			if err == nil {
@@ -708,8 +731,12 @@ func TestFenceTeardownRemovesVsockSockets(t *testing.T) {
 			}
 			return c, err
 		})
-		unlock := e.locks.Acquire("box")
+		adoptsBefore := helpers.adoptN.Load()
+		helpers.conn(holder).Close()
 		err := e.f.teardown(e.ctx, "box", fenceT0, false)
+		if n := helpers.adoptN.Load() - adoptsBefore; n != 1 {
+			t.Errorf("the teardown adopted the holder %d times, want once", n)
+		}
 		unlock()
 		if err != nil {
 			t.Fatalf("a holder verified gone after a fresh adoption's lost stop answer was kept: %v", err)
@@ -853,6 +880,9 @@ func TestFenceAdoptionUnverifiable(t *testing.T) {
 				s := e2.entryState("box", fenceT0)
 				return s == -1 || s == fenceKept
 			})
+			// The adoption records the stop after it forgets the entry,
+			// under the shed's lock: wait for it to let go.
+			e2.locks.Acquire("box")()
 			if procs.alive(vfkit) || len(e2.signalsTo(vfkit)) == 0 {
 				t.Error("vfkit was not stopped by its record")
 			}
@@ -865,8 +895,11 @@ func TestFenceAdoptionUnverifiable(t *testing.T) {
 			if tt.wantKept && (!e2.f.unverified("box", fenceT0, false) || !exists(e2.recordPath("box", fenceT0))) {
 				t.Error("an unconfirmed stop is not P2 with its record")
 			}
-			if got := len(e2.stopped) == 1; got != tt.wantStopped {
-				t.Errorf("marked stopped = %v", e2.stopped)
+			e2.mu.Lock()
+			stopped := slices.Clone(e2.stopped)
+			e2.mu.Unlock()
+			if got := len(stopped) == 1; got != tt.wantStopped {
+				t.Errorf("marked stopped = %v", stopped)
 			}
 		})
 	}
@@ -943,6 +976,17 @@ func TestFenceAdoptionCases(t *testing.T) {
 		}
 		if !e.logged("another server's directories") {
 			t.Error("not logged")
+		}
+		// Nothing of the launch is verified: the shed stays blocked (P2),
+		// and its vfkit is the fence's to refuse to stop, never a pid's.
+		if err := e.f.checkNoRecord("box", fenceT0, "start"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("start of a shed whose record names other directories: %v", err)
+		}
+		if !e.f.unverified("box", fenceT0, true) || !e.f.holds("box", fenceT0) {
+			t.Error("the shed is not P2's error while its record names other directories")
+		}
+		if err := e.f.teardown(e.ctx, "box", fenceT0, false); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !procs.alive(vfkit) {
+			t.Errorf("teardown of a shed whose record names other directories: %v", err)
 		}
 	})
 }
@@ -1427,6 +1471,9 @@ func TestFenceResolversChangedDuringAdoption(t *testing.T) {
 			})
 			e2.f.start(e2.ctx)
 			waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+			// The adoption is live before it lets go of the shed's lock; the
+			// retry below skips a shed whose lock is busy.
+			e2.locks.Acquire("box")()
 			sent := adopted.sent()
 			if len(sent) != 1 || !slices.Equal(sent[0].Upstreams, []string{"192.0.2.53:53"}) {
 				t.Fatalf("the adoption's state: %+v", sent)
@@ -1470,14 +1517,19 @@ func TestFenceStoredStateAppliedLater(t *testing.T) {
 			if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateClosed {
 				t.Errorf("fence while stored: %q %v", st, ok)
 			}
-			// Not applied yet: a refresh changes nothing.
+			// Stored, not applied yet (as the holder answers no_child): a
+			// refresh changes nothing.
+			gen := conn.states[len(conn.states)-1].Generation
+			if s, _ := conn.Status(e.ctx); s.StoredGeneration != gen || s.AppliedGeneration == gen {
+				t.Fatalf("the holder's status after no_child: stored %d applied %d, want %d stored only", s.StoredGeneration, s.AppliedGeneration, gen)
+			}
 			e.f.retry(e.ctx)
 			if st, _, _ := e.f.fenceShedState(sh); st != config.FenceStateClosed {
 				t.Errorf("fence before the holder applied: %q", st)
 			}
 			// The holder restarts its child and applies the stored state.
 			conn.mu.Lock()
-			conn.setStateErr, conn.stored, conn.inactive = nil, conn.states[len(conn.states)-1].Generation, !active
+			conn.setStateErr, conn.applied, conn.inactive = nil, conn.stored, !active
 			conn.mu.Unlock()
 			e.f.retry(e.ctx)
 			gate, fenceSt := config.GateStateLoaded, config.FenceStateOpen
@@ -1745,5 +1797,213 @@ func TestFenceRescanKeepsTheRecordBlockedUntilHeld(t *testing.T) {
 	e2.f.mu.Unlock()
 	if left != 0 {
 		t.Errorf("%d records still blocked once held", left)
+	}
+}
+
+// A record that cannot be read leaves the incarnation's vfkit the fence's
+// (a stop refuses rather than signal a pid checked by its name).
+func TestFenceHoldsAnUnreadableRecord(t *testing.T) {
+	e := newFenceEnv(t, nil)
+	if e.f.holds("box", fenceT0) {
+		t.Fatal("holds with no record")
+	}
+	if err := os.MkdirAll(e.f.cfg.RecordsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.recordPath("box", fenceT0), []byte("not a record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.f.scan(e.ctx, true)
+	if !e.f.holds("box", fenceT0) {
+		t.Fatal("an unreadable record is not held")
+	}
+}
+
+// vfkit spawned, its record write failed: the rollback's teardown still
+// stops that vfkit by its identity and verifies it gone before it
+// releases the launch.
+func TestFenceVfkitRecordWriteFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	e := newFenceEnv(t, nil)
+	sh := e.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	unlock := e.locks.Acquire("box")
+	defer unlock()
+	if err := e.f.launch(e.ctx, sh); err != nil {
+		t.Fatal(err)
+	}
+	nic := e.f.nicArg("box", fenceT0, sh.GuestMAC)
+	vfkit := e.procs.spawn("vfkit", "--device", nic)
+	if err := os.Chmod(e.f.cfg.RecordsDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	err := e.f.spawned(e.ctx, "box", fenceT0, vfkit, nic)
+	if cerr := os.Chmod(e.f.cfg.RecordsDir, 0o700); cerr != nil {
+		t.Fatal(cerr)
+	}
+	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Fatalf("spawned with the record unwritable: %v", err)
+	}
+	if err := e.f.teardown(e.ctx, "box", fenceT0, false); err != nil {
+		t.Fatalf("teardown: %v", err)
+	}
+	if e.procs.alive(vfkit) || len(e.signalsTo(vfkit)) == 0 {
+		t.Errorf("vfkit outlived the rollback (signals %v)", e.signalsTo(vfkit))
+	}
+}
+
+// A state the holder refuses (bad_request, a stale generation again) is
+// not stored: the holder keeps forwarding on its previous state, so the
+// shed is P2's error, never closed, and the watch pushes again until a
+// state is stored.
+func TestFenceRefusedStateIsUnverified(t *testing.T) {
+	for _, code := range []string{control.CodeBadRequest, control.CodeStaleGeneration} {
+		t.Run(code, func(t *testing.T) {
+			e := newFenceEnv(t, nil)
+			e.addShed("box", config.NetworkProfileGated, fenceT0)
+			if _, err := e.startShed("box"); err != nil {
+				t.Fatal(err)
+			}
+			rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
+			conn := e.helpers.conn(rec.Holder.PID)
+			conn.mu.Lock()
+			conn.setStateErr = &control.Error{Code: code, Message: "refused"}
+			conn.mu.Unlock()
+			e.f.pushTo(e.ctx, e.f.entries[fenceKey("box", fenceT0)])
+			sh := e.sheds["box"].Shed
+			sh.Status = config.StatusRunning
+			if st, _, ok := e.f.fenceShedState(sh); ok && (st == config.FenceStateClosed || st == config.FenceStateOpen) {
+				t.Errorf("fence after a refused state: %q", st)
+			}
+			if !e.f.unverified("box", fenceT0, true) {
+				t.Error("a refused state is not P2's error")
+			}
+			conn.mu.Lock()
+			conn.setStateErr = nil
+			conn.mu.Unlock()
+			e.f.retry(e.ctx)
+			if e.f.unverified("box", fenceT0, true) {
+				t.Error("still P2's error once a state is stored")
+			}
+			if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
+				t.Errorf("fence once stored: %q %v", st, ok)
+			}
+		})
+	}
+}
+
+// An adoption whose push of the current state is not delivered leaves the
+// shed P2's error (the holder still forwards on an earlier server's
+// state) until the watch delivers it.
+func TestFenceAdoptionUndeliveredStateIsUnverified(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1.die()
+	var conn *fakeConn
+	helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+		c, err := helpers.adoptLive(id)
+		if err != nil {
+			return nil, err
+		}
+		conn = c.(*fakeConn)
+		conn.hangState = true // the push gives up on its context, unsent
+		return c, nil
+	})
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e2.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.f.start(e2.ctx)
+	waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+	if !e2.f.unverified("box", fenceT0, true) {
+		t.Fatal("an adoption whose state was not delivered is not P2's error")
+	}
+	conn.mu.Lock()
+	conn.hangState = false
+	conn.mu.Unlock()
+	e2.f.retry(e2.ctx)
+	if e2.f.unverified("box", fenceT0, true) {
+		t.Error("still P2's error once the state is delivered")
+	}
+}
+
+// A child that stops forwarding (it exited) while the holder's connection
+// stays up is reported closed at the watch's next pass, not open from the
+// last answer; open again once a status shows the state applied.
+func TestFenceReportFollowsChildLoss(t *testing.T) {
+	e := newFenceEnv(t, nil)
+	e.addShed("box", config.NetworkProfileGated, fenceT0)
+	if _, err := e.startShed("box"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
+	conn := e.helpers.conn(rec.Holder.PID)
+	sh := e.sheds["box"].Shed
+	sh.Status = config.StatusRunning
+	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
+		t.Fatalf("fence at start: %q %v", st, ok)
+	}
+	conn.mu.Lock()
+	conn.inactive = true
+	conn.mu.Unlock()
+	e.f.retry(e.ctx)
+	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateClosed {
+		t.Errorf("fence after the child stopped forwarding: %q %v", st, ok)
+	}
+	if st, _, ok := e.f.gateShedState(sh); !ok || st == config.GateStateLoaded {
+		t.Errorf("gate after the child stopped forwarding: %q %v", st, ok)
+	}
+	conn.mu.Lock()
+	conn.inactive = false
+	conn.mu.Unlock()
+	e.f.retry(e.ctx)
+	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
+		t.Errorf("fence once forwarding again: %q %v", st, ok)
+	}
+}
+
+// A replacement child that does not forward (its policy replay failed) is
+// reported from its own status, not from the old child's answer.
+func TestFenceReplacementThatDoesNotForwardIsReported(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileGated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1.die()
+	helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+		c, err := helpers.adoptLive(id)
+		if err != nil {
+			return nil, err
+		}
+		conn := c.(*fakeConn)
+		conn.build = "older-build"
+		var once sync.Once
+		conn.onReplace = func() { once.Do(func() { conn.inactive = true }) }
+		return c, nil
+	})
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e2.addShed("box", config.NetworkProfileGated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.f.start(e2.ctx)
+	waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+	sh := e2.sheds["box"].Shed
+	sh.Status = config.StatusRunning
+	if st, _, ok := e2.f.fenceShedState(sh); ok && st == config.FenceStateOpen {
+		t.Error("open on the old child's answer after a replacement that does not forward")
+	}
+	if st, _, ok := e2.f.gateShedState(sh); ok && st == config.GateStateLoaded {
+		t.Error("loaded on the old child's answer after a replacement that does not forward")
 	}
 }

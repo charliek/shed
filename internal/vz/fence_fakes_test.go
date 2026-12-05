@@ -149,12 +149,15 @@ func (p *fakeProcs) WatchExit(pid int, start uint64) (<-chan struct{}, func(), e
 
 // fakeConn is one connection to a fake helper.
 type fakeConn struct {
-	procs  *fakeProcs
-	id     helper.Identity
-	child  int
-	vfkit  *helper.VfkitIdentity
-	build  string
-	stored uint64
+	procs *fakeProcs
+	id    helper.Identity
+	child int
+	vfkit *helper.VfkitIdentity
+	build string
+	// stored and applied are the holder's generations: a state answered
+	// no_child or not_applied is stored, not applied.
+	stored  uint64
+	applied uint64
 
 	mu          sync.Mutex
 	states      []helper.ShedState
@@ -173,8 +176,11 @@ type fakeConn struct {
 	// stopLost: the stop's answer is lost while the holder exits (as
 	// helper.Client.Stop when the holder ends with its vfkit first): Stop
 	// verifies the holder gone, closes the connection and returns it.
-	stopLost  error
-	replaced  []string
+	stopLost error
+	replaced []string
+	// onReplace runs at each ReplaceChild, under the connection's lock,
+	// before it answers.
+	onReplace func()
 	stops     int
 	dead      chan struct{}
 	closeOnce sync.Once
@@ -197,12 +203,15 @@ func (c *fakeConn) SetShedState(ctx context.Context, st helper.ShedState) (*help
 	defer c.mu.Unlock()
 	c.states = append(c.states, st)
 	if err != nil {
+		if code := helper.Code(err); (code == helper.CodeNoChild || code == helper.CodeNotApplied) && st.Generation > c.stored {
+			c.stored = st.Generation
+		}
 		return nil, err
 	}
 	if st.Generation <= c.stored {
 		return nil, &control.Error{Code: control.CodeStaleGeneration, Message: "stale"}
 	}
-	c.stored = st.Generation
+	c.stored, c.applied = st.Generation, st.Generation
 	return &helper.ApplyResult{Generation: st.Generation, PolicyActive: !inactive}, nil
 }
 
@@ -220,7 +229,7 @@ func (c *fakeConn) SetVfkit(_ context.Context, v helper.VfkitIdentity) (*helper.
 }
 
 func (c *fakeConn) statusLocked() *helper.Status {
-	s := &helper.Status{HolderPID: c.id.PID, HolderStart: c.id.StartTime, ChildBuild: c.build, StoredGeneration: c.stored, AppliedGeneration: c.stored, PolicyActive: !c.inactive && c.stored > 0}
+	s := &helper.Status{HolderPID: c.id.PID, HolderStart: c.id.StartTime, ChildBuild: c.build, StoredGeneration: c.stored, AppliedGeneration: c.applied, PolicyActive: !c.inactive && c.stored > 0 && c.applied == c.stored}
 	if c.child > 0 {
 		s.ChildPID, s.ChildStart = c.child, c.procs.start(c.child)
 	}
@@ -247,6 +256,10 @@ func (c *fakeConn) ReplaceChild(_ context.Context, path string) (*helper.Status,
 		c.procs.link(c.child, c.id.PID)
 	}
 	c.build = "this-build"
+	c.applied = c.stored // the new child applies the stored state
+	if c.onReplace != nil {
+		c.onReplace()
+	}
 	return c.statusLocked(), nil
 }
 
@@ -373,7 +386,7 @@ func (h *fakeHelpers) adoptLive(id helper.Identity) (fenceConn, error) {
 		return nil, helper.ErrIdentity
 	}
 	old.mu.Lock()
-	c := &fakeConn{procs: h.procs, id: old.id, child: old.child, vfkit: old.vfkit, build: old.build, stored: old.stored, inactive: old.inactive, dead: make(chan struct{})}
+	c := &fakeConn{procs: h.procs, id: old.id, child: old.child, vfkit: old.vfkit, build: old.build, stored: old.stored, applied: old.applied, inactive: old.inactive, dead: make(chan struct{})}
 	old.mu.Unlock()
 	h.mu.Lock()
 	h.conns[id.PID] = c

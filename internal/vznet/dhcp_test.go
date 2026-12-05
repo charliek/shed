@@ -3,6 +3,7 @@ package vznet
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -85,22 +86,29 @@ func TestDHCPLease(t *testing.T) {
 func TestDHCPRenewRebindExpiry(t *testing.T) {
 	d := srv()
 	g := GuestIP.As4()
-	for name, msg := range map[string][]byte{
-		"renewing":    dhcpMsg(dhcpRequest, 2, g[:]),
-		"rebinding":   dhcpMsg(dhcpRequest, 3, g[:]),
-		"init-reboot": dhcpMsg(dhcpRequest, 4, nil, optAddr(optRequested, GuestIP)),
+	// Renewing and rebinding are the same message (ciaddr set, no server
+	// id); they differ on the wire (unicast or broadcast to the server),
+	// which TestDHCPThroughTheStack covers.
+	for _, c := range []struct {
+		name string
+		msg  []byte
+	}{
+		{"renewing or rebinding", dhcpMsg(dhcpRequest, 2, g[:])},
+		{"init-reboot", dhcpMsg(dhcpRequest, 4, nil, optAddr(optRequested, GuestIP))},
 	} {
-		r, ok := d.reply(msg)
-		if !ok {
-			t.Fatalf("%s: no answer", name)
-		}
-		rep := parseReply(t, r.payload)
-		if rep.mt != dhcpAck || rep.yiaddr != GuestIP {
-			t.Fatalf("%s: %+v", name, rep)
-		}
-		if name != "init-reboot" && (r.broadcast || r.dst != GuestIP) {
-			t.Fatalf("%s: answered broadcast %v to %s, want unicast to the guest", name, r.broadcast, r.dst)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			r, ok := d.reply(c.msg)
+			if !ok {
+				t.Fatal("no answer")
+			}
+			rep := parseReply(t, r.payload)
+			if rep.mt != dhcpAck || rep.yiaddr != GuestIP {
+				t.Fatalf("%+v", rep)
+			}
+			if c.name != "init-reboot" && (r.broadcast || r.dst != GuestIP) {
+				t.Fatalf("answered broadcast %v to %s, want unicast to the guest", r.broadcast, r.dst)
+			}
+		})
 	}
 	// After expiry the client starts again: same offer.
 	r, ok := d.reply(dhcpMsg(dhcpDiscover, 5, nil))
@@ -139,9 +147,11 @@ func TestDHCPMalformedAndHostile(t *testing.T) {
 		"long message type": append(dhcpMsg(dhcpDiscover, 1, nil)[:dhcpFixedLen+4], optMsgType, 2, 1, 1, optEnd),
 	}
 	for name, msg := range ignored {
-		if _, ok := d.reply(msg); ok {
-			t.Errorf("%s: answered", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			if _, ok := d.reply(msg); ok {
+				t.Error("answered")
+			}
+		})
 	}
 	// Another address requested: NAK (broadcast). Another xid: answered
 	// with that xid (the server keeps no per-xid state).
@@ -181,35 +191,62 @@ func dhcpFrame(msg []byte) []byte {
 }
 
 func (w *world) recvDHCP(timeout time.Duration) (parsedReply, bool) {
+	r, _, ok := w.recvDHCPTo(timeout)
+	return r, ok
+}
+
+// recvDHCPTo is recvDHCP that also reports whether the reply was a
+// broadcast, at the IP and Ethernet layers both.
+func (w *world) recvDHCPTo(timeout time.Duration) (parsedReply, bool, bool) {
 	p, f, ok := w.recvIP(timeout, func(p ipv4Packet) bool {
 		return p.proto == protoUDP && len(p.payload) > udpHeaderLen && binary.BigEndian.Uint16(p.payload[2:4]) == dhcpClientPort
 	})
 	if !ok {
-		return parsedReply{}, false
+		return parsedReply{}, false, false
 	}
-	if p.dst == bcast && !bytes.Equal(f[0:6], broadcastMAC[:]) {
+	ethBcast := bytes.Equal(f[0:6], broadcastMAC[:])
+	if p.dst == bcast && !ethBcast {
 		w.t.Fatalf("a broadcast reply to %x", f[0:6])
 	}
-	return parseReply(w.t, p.payload[udpHeaderLen:]), true
+	return parseReply(w.t, p.payload[udpHeaderLen:]), p.dst == bcast && ethBcast, true
 }
 
-// DISCOVER/OFFER, REQUEST/ACK and a unicast renewal through the stack.
+// DISCOVER/OFFER and REQUEST/ACK (broadcast, the guest has no address
+// yet), and a renewal (unicast to the server) and a rebinding (broadcast
+// to any server) answered unicast, through the stack.
 func TestDHCPThroughTheStack(t *testing.T) {
 	w := newWorld(t)
 	w.up(w.state(ModeIsolated))
 	w.send(dhcpFrame(dhcpMsg(dhcpDiscover, 0x21, nil)))
-	if r, ok := w.recvDHCP(2 * time.Second); !ok || r.mt != dhcpOffer || r.xid != 0x21 {
-		t.Fatalf("offer %+v", r)
+	if r, b, ok := w.recvDHCPTo(2 * time.Second); !ok || r.mt != dhcpOffer || r.xid != 0x21 || !b {
+		t.Fatalf("offer %+v (broadcast %v)", r, b)
 	}
 	w.send(dhcpFrame(dhcpMsg(dhcpRequest, 0x21, nil, optAddr(optRequested, GuestIP), optAddr(optServerID, GatewayIP))))
-	if r, ok := w.recvDHCP(2 * time.Second); !ok || r.mt != dhcpAck {
-		t.Fatalf("ack %+v", r)
+	if r, b, ok := w.recvDHCPTo(2 * time.Second); !ok || r.mt != dhcpAck || !b {
+		t.Fatalf("ack %+v (broadcast %v)", r, b)
 	}
 	g := GuestIP.As4()
-	w.send(udpFrame(ap(GuestIP, dhcpClientPort), ap(GatewayIP, dhcpServerPort), dhcpMsg(dhcpRequest, 0x22, g[:])))
-	p, _, ok := w.recvIP(2*time.Second, func(p ipv4Packet) bool { return p.proto == protoUDP && p.dst == GuestIP })
-	if !ok || parseReply(t, p.payload[udpHeaderLen:]).mt != dhcpAck {
-		t.Fatal("no unicast renewal ACK")
+	for _, c := range []struct {
+		name string
+		dst  netip.Addr
+		mac  net.HardwareAddr
+		xid  uint32
+	}{
+		{"renewing", GatewayIP, GatewayMAC, 0x22},
+		{"rebinding", bcast, broadcastMAC[:], 0x23},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ip := ipv4Header(GuestIP, c.dst, protoUDP, 1, 0, false,
+				buildUDP(ap(GuestIP, dhcpClientPort), ap(c.dst, dhcpServerPort), dhcpMsg(dhcpRequest, c.xid, g[:])))
+			w.send(ethFrame(c.mac, ip))
+			p, _, ok := w.recvIP(2*time.Second, func(p ipv4Packet) bool { return p.proto == protoUDP && p.dst == GuestIP })
+			if !ok {
+				t.Fatal("no unicast ACK")
+			}
+			if r := parseReply(t, p.payload[udpHeaderLen:]); r.mt != dhcpAck || r.xid != c.xid {
+				t.Fatalf("answer %+v", r)
+			}
+		})
 	}
 }
 

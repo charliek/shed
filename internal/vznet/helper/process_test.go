@@ -3,6 +3,7 @@ package helper
 import (
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -96,11 +97,12 @@ func TestHolderKilledDuringTrafficClosesTheNetwork(t *testing.T) {
 	if got := len(frameSeqs(readEvents(t, w.events), s.ChildPID)); got != read {
 		t.Fatalf("frames read after the child exited: %d then %d", read, got)
 	}
-	tr.mu.Lock()
-	sendErr := tr.err
-	tr.mu.Unlock()
-	if sendErr == nil {
-		t.Fatal("sends to the NIC still succeed with no holder")
+	// A send made now, after the teardown, fails: an error the traffic
+	// met before the kill does not count.
+	tr.stop()
+	_ = w.vsock.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if _, err := w.vsock.WriteToUnix([]byte("seq=after"), &net.UnixAddr{Name: NICPath(w.dir), Net: "unixgram"}); err == nil {
+		t.Fatal("a send to the NIC still succeeds with no holder")
 	}
 }
 
@@ -108,7 +110,9 @@ func TestHolderKilledDuringTrafficClosesTheNetwork(t *testing.T) {
 // the newest state and forwards nothing before.
 func TestChildKilledBeforeApplyComesBackOnTheNewestState(t *testing.T) {
 	delay := filepath.Join(t.TempDir(), "delay")
-	w := newWorld(t, worldOpts{env: []string{delayFileEnv + "=" + delay, delayForEnv + "=1500ms"}})
+	// The child holds generation 2 far longer than the test takes to kill
+	// it: it cannot have applied it first.
+	w := newWorld(t, worldOpts{env: []string{delayFileEnv + "=" + delay, delayForEnv + "=30s"}})
 	w.apply(1)
 	w.setVfkit()
 	w.connectNIC()
@@ -129,7 +133,9 @@ func TestChildKilledBeforeApplyComesBackOnTheNewestState(t *testing.T) {
 			return e.pid == first.ChildPID && e.kind == "recv" && e.arg == "2"
 		})
 	})
-	if err := syscall.Kill(first.ChildPID, syscall.SIGKILL); err != nil {
+	// ESRCH: the holder's own apply timeout killed it first (a slow
+	// runner); it applied nothing either way.
+	if err := syscall.Kill(first.ChildPID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		t.Fatal(err)
 	}
 	if err := <-done; Code(err) != CodeNotApplied {
@@ -183,6 +189,9 @@ func TestReplaceChildNeverSplitsFrames(t *testing.T) {
 	eventually(t, 5*time.Second, "frames", func() bool { return len(frameSeqs(readEvents(t, w.events), old.ChildPID)) > 50 })
 
 	s, err := w.l.ReplaceChild(w.ctx(), w.exe)
+	// The frames sent from here on were sent after replace_child returned
+	// (but the one in flight as it returned).
+	sentAtReplace := tr.sent() + 1
 	if err != nil {
 		t.Fatalf("replace_child: %v", err)
 	}
@@ -192,7 +201,6 @@ func TestReplaceChildNeverSplitsFrames(t *testing.T) {
 	if alive, err := Alive(w.procs, old.ChildPID, old.ChildStart); err != nil || alive {
 		t.Fatalf("the old child after replace_child: alive %v, %v", alive, err)
 	}
-	sentAtReplace := tr.sent()
 	eventually(t, 5*time.Second, "the new child's frames", func() bool {
 		return len(frameSeqs(readEvents(t, w.events), s.ChildPID)) > 50
 	})

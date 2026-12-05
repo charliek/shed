@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,6 +141,15 @@ func (g *Gate) SetUpstreams(ups []string) error {
 	if err := checkUpstreams(ups); err != nil {
 		return err
 	}
+	// A port out of range would leave the gate with an upstream it can
+	// never ask: refused here, so the list in use stays. (New keeps its
+	// own check: Firecracker's upstreams are unchanged.)
+	for _, u := range ups {
+		_, port, _ := net.SplitHostPort(u)
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return fmt.Errorf("gate: upstream resolver %q: the port must be 1-65535", u)
+		}
+	}
 	if g.res.nextOnServfail && len(ups) > maxUpstreams {
 		return fmt.Errorf("gate: %d upstream resolvers (at most %d)", len(ups), maxUpstreams)
 	}
@@ -178,13 +188,24 @@ func (g *Gate) CheckDestination(src, dst netip.Addr) error {
 		return ErrClosed
 	}
 	defer g.wg.Done()
-	_, extra, err := g.exceptionsFor(src)
+	s, extra, err := g.exceptionsFor(src)
 	if err != nil {
 		return err
 	}
 	ap := netip.AddrPortFrom(dst.Unmap(), 0)
 	if why := g.guard.addrRefusalWith(ap.Addr(), extra); why != "" {
 		return &guardError{addr: ap, detail: why}
+	}
+	// Check again after the host's addresses were read: a state applied
+	// meanwhile (an exception removed, the shed gone) wins.
+	s2, extra2, err := g.exceptionsFor(src)
+	switch {
+	case err != nil:
+		return err
+	case s2.key != s.key:
+		return fmt.Errorf("gate: %s: %s", src.Unmap(), ReasonRevoked)
+	case !g.guard.policyAllows(ap.Addr(), extra2):
+		return &guardError{addr: ap, detail: "no longer allowed for this shed"}
 	}
 	return nil
 }
@@ -244,6 +265,9 @@ func (g *Gate) DialFor(ctx context.Context, src netip.Addr, network string, dst 
 	s2, extra2, err := g.exceptionsFor(src)
 	switch {
 	case err != nil:
+	case ctx.Err() != nil:
+		// The caller gave up during the dial.
+		err = ctx.Err()
 	case s2.key != s.key:
 		err = fmt.Errorf("gate: %s: %s", src.Unmap(), ReasonRevoked)
 	case !g.guard.policyAllows(ap.Addr(), extra2):

@@ -238,8 +238,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = ap.parse_args(argv)
     if sys.platform != "darwin":
         ap.error("runs on the Mac (darwin) only")
-    if not 1024 < args.port < 65536 or args.n < 1 or args.streams < 1 or args.mib < args.streams:
-        ap.error("--port must be a high port, -n and --streams at least 1, --mib at least --streams")
+    if not 1024 < args.port < 65536 or args.n < 1 or args.streams < 1 or args.mib < args.streams \
+            or args.mib % args.streams:
+        ap.error("--port must be a high port, -n and --streams at least 1, --mib a multiple of --streams "
+                 "(each stream moves whole MiB, the same count both ways)")
     root = os.path.normpath(args.private_root)
     bad = SM.root_problem(os.path.realpath(root), os.path.realpath(SM.account_home())) or SM.cli_dir_problem(root)
     if bad:
@@ -280,7 +282,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if row["mode"] != network:
                     break
                 if i < args.n - 1 or network != "open":
-                    server.delete(name, ignore_missing=True)
+                    # Fail-loud between samples: a shed left running would
+                    # share the Mac with the next create.
+                    server.delete(name)
             problems = incomplete(creates, network)
             bad += problems
             result[network] = {"creates": creates, **summary(creates)}
@@ -288,7 +292,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 keep = names[-1]
                 result["throughput"] = [throughput(server, keep, root, args.port, args.mib, args.streams, m)
                                         for m in ("up", "down")]
-                server.delete(keep, ignore_missing=True)
+                server.delete(keep)
     finally:
         for name in names:
             server.delete(name, ignore_missing=True)

@@ -17,13 +17,15 @@ func TestShedStateParse(t *testing.T) {
 		{Generation: 3, Mode: ModeGated, Identity: id, Policy: pol, Audit: true},
 	}
 	for _, s := range ok {
-		p, err := s.Parse()
-		if err != nil {
-			t.Fatalf("%+v: %v", s, err)
-		}
-		if p.Generation != s.Generation || p.Mode != s.Mode || (s.Mode == ModeGated) != (p.Gated != nil) {
-			t.Fatalf("parsed %+v", p)
-		}
+		t.Run(s.Mode, func(t *testing.T) {
+			p, err := s.Parse()
+			if err != nil {
+				t.Fatalf("%+v: %v", s, err)
+			}
+			if p.Generation != s.Generation || p.Mode != s.Mode || (s.Mode == ModeGated) != (p.Gated != nil) {
+				t.Fatalf("parsed %+v", p)
+			}
+		})
 	}
 	bad := map[string]ShedState{
 		"generation 0":          {Mode: ModeNone},
@@ -39,9 +41,11 @@ func TestShedStateParse(t *testing.T) {
 		"too many upstreams":    {Generation: 1, Mode: ModeNone, Upstreams: []string{"192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53", "192.0.2.4:53", "192.0.2.5:53", "192.0.2.6:53", "192.0.2.7:53", "192.0.2.8:53", "192.0.2.9:53"}},
 	}
 	for name, s := range bad {
-		if _, err := s.Parse(); err == nil {
-			t.Errorf("%s: parsed", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			if _, err := s.Parse(); err == nil {
+				t.Error("parsed")
+			}
+		})
 	}
 }
 

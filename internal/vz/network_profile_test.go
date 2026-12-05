@@ -19,17 +19,24 @@ import (
 // on a build without the VZ network helper (plan 044 V1; before plan 044
 // this refused isolated on every build).
 func TestCreateRefusesNonOpenProfile(t *testing.T) {
-	c := &Client{}
-	_, err := c.CreateShed(context.Background(), config.CreateShedRequest{Name: "iso", Network: "something-newer"})
-	if !errors.Is(err, config.ErrNetworkProfileUnsupportedSentinel) {
-		t.Fatalf("unknown mode: err = %v, want ErrNetworkProfileUnsupportedSentinel", err)
-	}
-	if config.VZFenceInBuild {
-		return
-	}
-	_, err = c.CreateShed(context.Background(), config.CreateShedRequest{Name: "iso", Network: config.NetworkProfileIsolated})
-	if !errors.Is(err, config.ErrNetworkProfileUnsupportedSentinel) {
-		t.Fatalf("err = %v, want ErrNetworkProfileUnsupportedSentinel", err)
+	for _, tt := range []struct {
+		name, mode string
+		// helperless: refused only on a build without the helper.
+		helperless bool
+	}{
+		{"unknown mode", "something-newer", false},
+		{"isolated without the helper", config.NetworkProfileIsolated, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.helperless && config.VZFenceInBuild {
+				t.Skip("this build has the VZ network helper")
+			}
+			c := &Client{}
+			_, err := c.CreateShed(context.Background(), config.CreateShedRequest{Name: "iso", Network: tt.mode})
+			if !errors.Is(err, config.ErrNetworkProfileUnsupportedSentinel) {
+				t.Fatalf("err = %v, want ErrNetworkProfileUnsupportedSentinel", err)
+			}
+		})
 	}
 }
 

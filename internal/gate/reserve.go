@@ -277,10 +277,11 @@ func (r *Reservation) Connect(ctx context.Context) error {
 	if h := g.hooks.dialled; h != nil {
 		h(r)
 	}
-	// Publish the upstream unless a Cancel (state done) or a revocation
-	// (the pair killed) came first; then the upstream is closed here.
+	// Publish the upstream unless a Cancel (state done), the caller's
+	// context ending or a revocation (the pair killed) came first; then the
+	// upstream is closed here.
 	r.mu.Lock()
-	cancelled := r.state != resConnecting
+	cancelled := r.state != resConnecting || ctx.Err() != nil
 	won := !cancelled && !a.p.dead()
 	if won {
 		r.tcp, r.opaqueUp = d, up

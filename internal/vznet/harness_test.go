@@ -103,12 +103,17 @@ func (h *hostAddrs) count() int {
 type memSink struct {
 	mu   sync.Mutex
 	recs []gate.Record
+	// discard keeps nothing (a fuzz target's world, which would otherwise
+	// grow without bound).
+	discard bool
 }
 
 func (m *memSink) Record(v any) error {
 	if r, ok := v.(gate.Record); ok {
 		m.mu.Lock()
-		m.recs = append(m.recs, r)
+		if !m.discard {
+			m.recs = append(m.recs, r)
+		}
 		m.mu.Unlock()
 	}
 	return nil
@@ -204,8 +209,18 @@ func newWorld(t *testing.T, tweak ...func(*gate.Config)) *world {
 	return newWorldTB(t, t, tweak...)
 }
 
-// newWorldF is newWorld for a fuzz target.
-func newWorldF(f *testing.F) *world { return newWorldTB(f, nil) }
+// newWorldF is newWorld for a fuzz target: its audit sink and its ICMP
+// sockets keep nothing, so a long run does not grow them.
+func newWorldF(f *testing.F, tweak ...func(*gate.Config)) *world {
+	w := newWorldTB(f, nil, tweak...)
+	w.sink.mu.Lock()
+	w.sink.discard = true
+	w.sink.mu.Unlock()
+	w.icmp.mu.Lock()
+	w.icmp.discard = true
+	w.icmp.mu.Unlock()
+	return w
+}
 
 func newWorldTB(tb testing.TB, t *testing.T, tweak ...func(*gate.Config)) *world {
 	tb.Helper()
@@ -577,6 +592,8 @@ type icmpNet struct {
 	// (a socket under backpressure); blocked counts the sends that did.
 	block   bool
 	blocked atomic.Int32
+	// discard records no send (a fuzz target's world).
+	discard bool
 }
 
 type icmpSent struct {
@@ -658,7 +675,9 @@ func (c *fakeICMP) WriteTo(msg []byte, dst netip.Addr) error {
 		}
 	}
 	n.mu.Lock()
-	n.sent = append(n.sent, icmpSent{dst: dst, msg: append([]byte(nil), msg...)})
+	if !n.discard {
+		n.sent = append(n.sent, icmpSent{dst: dst, msg: append([]byte(nil), msg...)})
+	}
 	answer, delay := n.answer, n.delay
 	n.mu.Unlock()
 	if !answer {

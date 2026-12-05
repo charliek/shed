@@ -44,12 +44,14 @@ func TestSetStateRefusesIsolated(t *testing.T) {
 		t.Fatalf("result on the wire: %s", out)
 	}
 
-	for _, bad := range []string{
-		`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"isolated":{}}}}`,
-		`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"},"Isolated":{"AllowCIDRs":["10.0.0.0/8"]}}}}`,
+	for _, c := range []struct{ name, bad string }{
+		{"lowercase isolated", `{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"isolated":{}}}}`},
+		{"Go field name beside a policy", `{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"},"Isolated":{"AllowCIDRs":["10.0.0.0/8"]}}}}`},
 	} {
-		if _, err := DecodeSetStateParams([]byte(bad)); err == nil || !strings.Contains(err.Error(), "unknown member") {
-			t.Errorf("%s: %v, want an unknown member refused", bad, err)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := DecodeSetStateParams([]byte(c.bad)); err == nil || !strings.Contains(err.Error(), "unknown member") {
+				t.Errorf("%s: %v, want an unknown member refused", c.bad, err)
+			}
+		})
 	}
 }

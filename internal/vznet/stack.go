@@ -299,8 +299,10 @@ func (st *Stack) Apply(s State) error {
 	if err == nil {
 		err = st.gate.SetUpstreams(s.Upstreams)
 	}
-	// The handshakes the new state revoked end (an RST) before Apply
-	// returns, so their forwarder slots are free for the next SYN.
+	// The handshakes the new state revoked are waited for (an RST), at
+	// most revokeWait, so their forwarder slots are normally free for the
+	// next SYN when Apply returns; past the bound it is logged, not an
+	// error (a revoked handshake forwards nothing either way).
 	st.waitHandshakes(false)
 	refused := ""
 	if err == nil {

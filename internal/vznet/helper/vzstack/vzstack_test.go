@@ -144,6 +144,44 @@ func TestGatedWritesItsAuditFileWithTheIncarnation(t *testing.T) {
 	}
 }
 
+// waitAudit waits for an audit line naming name.
+func waitAudit(t *testing.T, path, name string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, _ := os.ReadFile(path)
+		if bytes.Contains(data, []byte(name)) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no audit line for %s; the file holds %q", name, data)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A state the stack refuses (an older generation) changes nothing: the
+// gated policy still in force keeps writing its audit lines.
+func TestRefusedStateKeepsTheGatedAudit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "network-audit.jsonl")
+	n, guest := newNet(t, path)
+	if active, err := n.Apply(&helper.ParsedState{Generation: 2, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)}); err != nil || !active {
+		t.Fatalf("apply: %v %v", active, err)
+	}
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{helper.ModeNone, helper.ModeIsolated} {
+		if _, err := n.Apply(&helper.ParsedState{Generation: 1, Mode: mode, Identity: alpha}); err == nil {
+			t.Fatalf("an older %s state was applied", mode)
+		}
+	}
+	if _, err := guest.Write(dnsQuery(t, "denied.example.test")); err != nil {
+		t.Fatal(err)
+	}
+	waitAudit(t, path, "denied.example.test")
+}
+
 // isolated and none write no audit file.
 func TestIsolatedAndNoneWriteNoAuditFile(t *testing.T) {
 	for _, mode := range []string{helper.ModeIsolated, helper.ModeNone} {
@@ -169,17 +207,20 @@ func TestIsolatedAndNoneWriteNoAuditFile(t *testing.T) {
 // A gated state with no audit path, or an audit file that cannot be
 // opened, is not applied: the shed stays closed.
 func TestGatedWithoutAnAuditFileStaysClosed(t *testing.T) {
-	n, _ := newNet(t, "")
-	active, err := n.Apply(&helper.ParsedState{Generation: 1, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)})
-	if err == nil || active {
-		t.Fatalf("a gated state with no audit path: %v %v", active, err)
-	}
-	if err := n.Start(); err == nil {
-		t.Fatal("the stack reads with no state applied")
-	}
-	n2, _ := newNet(t, filepath.Join(t.TempDir(), "missing", "dir", "audit.jsonl"))
-	if active, err := n2.Apply(&helper.ParsedState{Generation: 1, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)}); err == nil || active {
-		t.Fatalf("an audit file that cannot be opened: %v %v", active, err)
+	for name, path := range map[string]func(t *testing.T) string{
+		"no audit path":                  func(*testing.T) string { return "" },
+		"an audit file that cannot open": func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing", "dir", "audit.jsonl") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, _ := newNet(t, path(t))
+			active, err := n.Apply(&helper.ParsedState{Generation: 1, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)})
+			if err == nil || active {
+				t.Fatalf("a gated state: %v %v", active, err)
+			}
+			if err := n.Start(); err == nil {
+				t.Fatal("the stack reads with no state applied")
+			}
+		})
 	}
 }
 
@@ -189,10 +230,12 @@ func TestGenerationsThroughTheStack(t *testing.T) {
 	if active, err := n.Apply(&helper.ParsedState{Generation: 2, Mode: helper.ModeNone}); err != nil || !active {
 		t.Fatalf("apply: %v %v", active, err)
 	}
-	for _, g := range []uint64{2, 1} {
-		if _, err := n.Apply(&helper.ParsedState{Generation: g, Mode: helper.ModeNone}); err == nil {
-			t.Fatalf("generation %d after 2 applied", g)
-		}
+	for name, g := range map[string]uint64{"equal": 2, "older": 1} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := n.Apply(&helper.ParsedState{Generation: g, Mode: helper.ModeNone}); err == nil {
+				t.Fatalf("generation %d after 2 applied", g)
+			}
+		})
 	}
 	if active, err := n.Apply(&helper.ParsedState{Generation: 3, Mode: helper.ModeIsolated, Identity: alpha,
 		AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}}); err != nil || !active {

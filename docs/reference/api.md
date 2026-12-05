@@ -518,7 +518,7 @@ Without the `Accept: text/event-stream` header, the endpoint behaves synchronous
 | 403 | `POLICY_VIOLATION` | Service clients only: the request breaks the client's policy; the message names the client and the rule |
 | 404 | `SNAPSHOT_NOT_FOUND` | `from_snapshot` names a snapshot that does not exist or that the caller may not see |
 | 409 | `SHED_ALREADY_EXISTS` | A shed with that name exists, whoever it belongs to |
-| 422 | `NETWORK_PROFILE_UNSUPPORTED` | A mode the backend does not enforce (`isolated`, `gated` or `none` on VZ; `gated` or `none` on a remote server). The message names the modes the backend does enforce |
+| 422 | `NETWORK_PROFILE_UNSUPPORTED` | A mode the backend does not enforce (`isolated`, `gated` or `none` on a VZ server built without the network helper, such as the `darwin/amd64` build; `gated` or `none` on a remote server). The message names the modes the backend does enforce |
 | 422 | `FEATURE_UNSUPPORTED` | The remote backend has no such feature (host directories, mounts, snapshots), or `lease` from a caller that is not a service client |
 | 422 | `SIZE_UNAVAILABLE` | Remote: no size of the account service's catalog has the requested `cpus` and `memory_mb` |
 | 422, 503, 403, 409 | the [cloud codes](#cloud-error-codes) | Remote: the account service refused the create, or could not be asked |

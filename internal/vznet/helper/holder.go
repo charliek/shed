@@ -123,6 +123,10 @@ type Holder struct {
 	stopping  bool
 	backoff   time.Duration
 	unwatch   func()
+	// vfkitUntold: vfkit's identity is stored but the running child was
+	// neither told its pid nor replaced (set_vfkit answered child_failed);
+	// cleared once a child starts with it in its hello.
+	vfkitUntold bool
 
 	// replyMu: a stop's answer is decided and written under it, and
 	// shutdown closes the connections only outside it, so the stop's
@@ -132,6 +136,9 @@ type Holder struct {
 
 	mu   sync.Mutex
 	snap Status
+	// snapExited is closed once the child snap names is reaped: until the
+	// holder forgets it, the status names it, never forwarding.
+	snapExited <-chan struct{}
 	// childPath is the last executable the server gave (under mu).
 	childPath string
 	conns     map[net.Conn]struct{}
@@ -166,8 +173,8 @@ type childProc struct {
 var errChildExited = errors.New("the stack child exited")
 
 // RunHolder runs a holder until it is told to stop, vfkit exits, it has no
-// vfkit identity by its deadline, its launch connection drops before then,
-// or ctx ends. It returns why it ended (an error when it could not start).
+// vfkit identity by its deadline, its launch connection drops before vfkit's
+// identity arrives, or ctx ends. It returns why it ended (an error when it could not start).
 func RunHolder(ctx context.Context, cfg HolderConfig) (string, error) {
 	h, err := newHolder(cfg)
 	if err != nil {
@@ -460,8 +467,21 @@ func (h *Holder) snapshot() Status {
 		s.Vfkit = &v
 	}
 	s.PolicyActive = s.ChildPID != 0 && s.StoredGeneration != 0 &&
-		s.AppliedGeneration == s.StoredGeneration && s.PolicyActive
+		s.AppliedGeneration == s.StoredGeneration && s.PolicyActive && !closedChan(h.snapExited)
 	return s
+}
+
+// closedChan reports whether c (nil: never) is closed.
+func closedChan(c <-chan struct{}) bool {
+	if c == nil {
+		return false
+	}
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *Holder) setSnap(f func(*Status)) {
@@ -645,6 +665,7 @@ func (h *Holder) startChildLocked() error {
 	c.build = m.Build
 	var applied uint64
 	active := false
+	applyErr := ""
 	if st := h.state; st != nil {
 		if err := c.pipe.send(&pipeMsg{Type: msgState, State: st}); err != nil {
 			return fail(err)
@@ -655,13 +676,20 @@ func (h *Holder) startChildLocked() error {
 		}
 		applied, active = r.Generation, r.Active && r.Error == ""
 		if r.Error != "" {
-			h.logf("stack child %d applied generation %d closed: %s", c.pid, r.Generation, r.Error)
+			// It runs, closed: the status says why (a replacement's
+			// answer carries it with policy_active false).
+			applyErr = fmt.Sprintf("stack child %d applied generation %d closed: %s", c.pid, r.Generation, r.Error)
+			h.logf("%s", applyErr)
 		}
 	}
 	h.child = c
+	if vfkitPID != 0 {
+		h.vfkitUntold = false // its hello carried vfkit's pid
+	}
 	h.setSnap(func(s *Status) {
-		s.ChildPID, s.ChildStart, s.ChildBuild, s.ChildError = c.pid, c.start, c.build, ""
+		s.ChildPID, s.ChildStart, s.ChildBuild, s.ChildError = c.pid, c.start, c.build, applyErr
 		s.AppliedGeneration, s.PolicyActive = applied, active
+		h.snapExited = c.exited
 	})
 	h.logf("stack child %d started from %s (build %q), generation %d applied", c.pid, path, c.build, applied)
 	return nil
@@ -723,6 +751,7 @@ func (h *Holder) clearChildLocked(c *childProc) {
 	h.setSnap(func(s *Status) {
 		s.ChildPID, s.ChildStart, s.ChildBuild = 0, 0, ""
 		s.AppliedGeneration, s.PolicyActive = 0, false
+		h.snapExited = nil
 	})
 }
 
@@ -1065,6 +1094,9 @@ func (h *Holder) setVfkit(v VfkitIdentity) (any, *control.Error, string) {
 		return nil, cerr(CodeStopping, "the holder is stopping"), ""
 	}
 	if cur := h.snapshot().Vfkit; cur != nil {
+		if *cur == v && h.vfkitUntold {
+			return nil, cerr(CodeChildFailed, "vfkit's identity is stored, but no running stack child has been told it yet: the network is closed"), ""
+		}
 		if *cur == v {
 			return h.snapshot(), nil, ""
 		}
@@ -1138,7 +1170,8 @@ func (h *Holder) setVfkit(v VfkitIdentity) (any, *control.Error, string) {
 			if !h.reap(c) {
 				// Neither told nor replaced: the identity is kept (the
 				// next child's hello carries it), and the registration is
-				// reported incomplete, the network closed.
+				// reported incomplete, the network closed, until then.
+				h.vfkitUntold = true
 				return nil, cerr(CodeChildFailed, "vfkit's identity is stored, but %s",
 					h.unreaped(c, fmt.Sprintf("could not be told vfkit's pid (%v)", err))), ""
 			}

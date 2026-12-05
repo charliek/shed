@@ -54,6 +54,12 @@ var restrictedPathCheck = checkRestrictedSocketPaths
 // before this plan (a pre-existing bug for names of 61 characters and more
 // on the default socket_dir, S0 A3).
 func checkRestrictedSocketPaths(socketDir, name string, ports []uint32) error {
+	if !filepath.IsAbs(socketDir) {
+		// The helper refuses a relative socket directory: refused here,
+		// before anything is created.
+		return fmt.Errorf("%w: shed %q: a restricted shed needs an absolute vz.socket_dir (now %s)",
+			config.ErrInvalidShedRequestSentinel, name, socketDir)
+	}
 	for _, p := range restrictedSocketPaths(socketDir, name, ports) {
 		if len(p) >= sunPathMax {
 			return fmt.Errorf("%w: shed %q: its socket path %s is %d bytes, longer than macOS allows a socket (%d); a restricted shed needs a shorter name or a shorter vz.socket_dir (now %s)",

@@ -61,15 +61,22 @@ type stackNet struct {
 // state, none's is applied at the requested generation instead, so the
 // generation reported applied is the one the stack runs, and the earlier
 // state (an isolated one, say) does not go on forwarding under it.
+//
+// The audit file is switched off only once a state that is not gated has
+// been applied: a gated policy still in force (a refused state changes
+// nothing) keeps writing its lines.
 func (n *stackNet) Apply(ps *helper.ParsedState) (bool, error) {
-	if err := n.sink.setMode(ps.Mode); err != nil {
-		if _, gen := n.st.PolicyActive(); gen > 0 {
-			if aerr := n.st.Apply(vznet.State{Generation: ps.Generation, Mode: vznet.ModeNone}); aerr != nil {
-				return false, errors.Join(err, aerr)
+	if ps.Mode == helper.ModeGated {
+		if err := n.sink.setMode(ps.Mode); err != nil {
+			if _, gen := n.st.PolicyActive(); gen > 0 {
+				if aerr := n.st.Apply(vznet.State{Generation: ps.Generation, Mode: vznet.ModeNone}); aerr != nil {
+					return false, errors.Join(err, aerr)
+				}
 			}
+			return false, err
 		}
-		return false, err
 	}
+	defer n.sinkFollows(ps.Generation, ps.Mode)
 	err := n.st.Apply(vznet.State{
 		Generation: ps.Generation,
 		Mode:       vznet.Mode(ps.Mode),
@@ -81,6 +88,15 @@ func (n *stackNet) Apply(ps *helper.ParsedState) (bool, error) {
 	})
 	active, _ := n.st.PolicyActive()
 	return active, err
+}
+
+// sinkFollows switches the audit file off once the stack runs mode, not
+// gated, at gen; a state not applied leaves it as it was.
+func (n *stackNet) sinkFollows(gen uint64, mode string) {
+	if _, applied := n.st.PolicyActive(); applied != gen || mode == helper.ModeGated {
+		return
+	}
+	_ = n.sink.setMode(mode)
 }
 
 func (n *stackNet) Start() error        { return n.st.Start() }

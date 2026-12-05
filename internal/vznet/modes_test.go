@@ -347,18 +347,20 @@ func TestGatedDNSAnyAddress(t *testing.T) {
 	g := w.startGuest(w.state(ModeGated, policy.Entry{Host: "api.example.test"}))
 
 	for _, dst := range []netip.Addr{GatewayIP, pubDNS, private} {
-		m, err := lookup(t, g, dst, "api.example.test", dns.TypeA)
-		if err != nil || len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "203.0.113.10" {
-			t.Fatalf("UDP 53 at %s: %v, %v", dst, m, err)
-		}
-		m, err = lookup(t, g, dst, "other.example.test", dns.TypeA)
-		if err != nil || len(m.Answer) != 0 {
-			t.Fatalf("UDP 53 at %s for a name outside the rules: %v, %v", dst, m, err)
-		}
-		m = tcpQuery(t, g.mustDial(t, ap(dst, 53)), "api.example.test", dns.TypeA)
-		if len(m.Answer) != 1 {
-			t.Fatalf("TCP 53 at %s: %v", dst, m)
-		}
+		t.Run(dst.String(), func(t *testing.T) {
+			m, err := lookup(t, g, dst, "api.example.test", dns.TypeA)
+			if err != nil || len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "203.0.113.10" {
+				t.Fatalf("UDP 53: %v, %v", m, err)
+			}
+			m, err = lookup(t, g, dst, "other.example.test", dns.TypeA)
+			if err != nil || len(m.Answer) != 0 {
+				t.Fatalf("UDP 53 for a name outside the rules: %v, %v", m, err)
+			}
+			m = tcpQuery(t, g.mustDial(t, ap(dst, 53)), "api.example.test", dns.TypeA)
+			if len(m.Answer) != 1 {
+				t.Fatalf("TCP 53: %v", m)
+			}
+		})
 	}
 	w.sink.wait(t, "a dns line", func(r gate.Record) bool { return r.Protocol == gate.ProtoDNS && r.Shed == "alpha" })
 }
@@ -367,6 +369,9 @@ func TestGatedDNSAnyAddress(t *testing.T) {
 // gated | ICMP: echo to the gateway only.
 func TestGatedUDPAndICMP(t *testing.T) {
 	w := newWorld(t)
+	// The error bucket's clock stands still until the test moves it.
+	clock := &fakeClock{t: time.Now()}
+	w.st.now = clock.now
 	w.udpEcho(ap(pubA, 443))
 	w.up(w.state(ModeGated, policy.Entry{Host: "api.example.test"}))
 	src := ap(GuestIP, 40000)
@@ -386,18 +391,28 @@ func TestGatedUDPAndICMP(t *testing.T) {
 	if w.st.udp.count() != 0 || w.st.Counters.UDPFlows.Load() != 0 {
 		t.Fatal("gated made a UDP flow")
 	}
-	// Rate limit: a burst far past it gets at most the bucket.
+	// Rate limit: a burst far past it, with the clock still, gets the
+	// bucket exactly. The gateway's answer to a ping sent after the burst
+	// shows the burst was read (frames are read in order).
 	for i := 0; i < 400; i++ {
 		w.send(udpFrame(ap(GuestIP, uint16(41000+i)), ap(pubA, 443), []byte("q")))
 	}
-	time.Sleep(300 * time.Millisecond)
-	if n := w.st.Counters.ICMPErrors.Load(); n > icmpErrBurst+40 {
-		t.Fatalf("%d ICMP errors for 401 datagrams: not rate-limited", n)
-	}
-	drain(w)
 	if !w.pingRaw(GatewayIP, 3, 3, []byte("gw"), 2*time.Second) {
 		t.Fatal("the gateway did not answer")
 	}
+	if n := w.st.Counters.ICMPErrors.Load(); n != icmpErrBurst {
+		t.Fatalf("%d ICMP errors for 401 datagrams in one instant, want the bucket's %d", n, icmpErrBurst)
+	}
+	// A second later the bucket has refilled.
+	clock.add(time.Second)
+	w.send(udpFrame(ap(GuestIP, 42000), ap(pubA, 443), []byte("q")))
+	if !w.pingRaw(GatewayIP, 5, 5, []byte("gw"), 2*time.Second) {
+		t.Fatal("the gateway did not answer")
+	}
+	if n := w.st.Counters.ICMPErrors.Load(); n != icmpErrBurst+1 {
+		t.Fatalf("%d ICMP errors after the refill, want %d", n, icmpErrBurst+1)
+	}
+	drain(w)
 	if w.pingRaw(pubA, 4, 4, []byte("out"), 500*time.Millisecond) {
 		t.Fatal("a public address answered in gated")
 	}

@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -289,10 +290,12 @@ func TestIsolatedDNSEveryRecordType(t *testing.T) {
 		{"mix.example.test", dns.TypeHTTPS},
 		{"_svc._tcp.example.test", dns.TypeSRV},
 	} {
-		in := askGate(t, e.g, c.name, c.qtype)
-		if in.Rcode != dns.RcodeSuccess || len(in.Answer) != 1 || in.Answer[0].Header().Rrtype != c.qtype {
-			t.Errorf("%s %s: %v", dns.TypeToString[c.qtype], c.name, in)
-		}
+		t.Run(dns.TypeToString[c.qtype], func(t *testing.T) {
+			in := askGate(t, e.g, c.name, c.qtype)
+			if in.Rcode != dns.RcodeSuccess || len(in.Answer) != 1 || in.Answer[0].Header().Rrtype != c.qtype {
+				t.Errorf("%s %s: %v", dns.TypeToString[c.qtype], c.name, in)
+			}
+		})
 	}
 	if in := askGate(t, e.g, "example.test", dns.TypeAXFR); in.Rcode != dns.RcodeRefused {
 		t.Errorf("AXFR: %v", in)
@@ -511,13 +514,15 @@ func TestGuardExceptions(t *testing.T) {
 		{"240.0.0.1", all, false},
 		{"203.0.113.9", nil, true},
 	} {
-		why := g.addrRefusalWith(netip.MustParseAddr(c.addr), c.extra)
-		if (why == "") != c.ok {
-			t.Errorf("%s with %v: %q", c.addr, c.extra, why)
-		}
-		if c.ok != g.policyAllows(netip.MustParseAddr(c.addr), c.extra) {
-			t.Errorf("%s with %v: policyAllows disagrees", c.addr, c.extra)
-		}
+		t.Run(fmt.Sprintf("%s with %v", c.addr, c.extra), func(t *testing.T) {
+			why := g.addrRefusalWith(netip.MustParseAddr(c.addr), c.extra)
+			if (why == "") != c.ok {
+				t.Errorf("%s with %v: %q", c.addr, c.extra, why)
+			}
+			if c.ok != g.policyAllows(netip.MustParseAddr(c.addr), c.extra) {
+				t.Errorf("%s with %v: policyAllows disagrees", c.addr, c.extra)
+			}
+		})
 	}
 	// The gate's own address, through an isolated range, from a guard
 	// with no GuardAllow.
@@ -536,11 +541,13 @@ func TestGuardExceptions(t *testing.T) {
 func TestUnreachableMustBeIPv4(t *testing.T) {
 	base := Config{ListenIP: loopback, Upstreams: []string{"127.0.0.1:53"}, HostAddrs: (&addrSource{}).read}
 	for _, p := range []string{"::ffff:192.168.127.0/120", "fd00::/8"} {
-		cfg := base
-		cfg.Unreachable = []netip.Prefix{netip.MustParsePrefix(p)}
-		if _, err := New(cfg); err == nil {
-			t.Errorf("Unreachable %s was taken", p)
-		}
+		t.Run(p, func(t *testing.T) {
+			cfg := base
+			cfg.Unreachable = []netip.Prefix{netip.MustParsePrefix(p)}
+			if _, err := New(cfg); err == nil {
+				t.Errorf("Unreachable %s was taken", p)
+			}
+		})
 	}
 	cfg := base
 	cfg.Unreachable = []netip.Prefix{netip.MustParsePrefix("192.168.127.0/24")}
@@ -710,10 +717,11 @@ func TestDialForChecksAgainAfterTheDial(t *testing.T) {
 // stop until it is released (the read an isolated answer's filtering
 // does).
 type pausingHostAddrs struct {
-	mu      sync.Mutex
-	armed   bool
-	paused  chan struct{}
-	release chan struct{}
+	mu       sync.Mutex
+	armed    bool
+	paused   chan struct{}
+	release  chan struct{}
+	released bool
 }
 
 func (p *pausingHostAddrs) read() ([]netip.Addr, error) {
@@ -730,8 +738,19 @@ func (p *pausingHostAddrs) read() ([]netip.Addr, error) {
 
 func (p *pausingHostAddrs) arm() {
 	p.mu.Lock()
-	p.armed, p.paused, p.release = true, make(chan struct{}), make(chan struct{})
+	p.armed, p.paused, p.release, p.released = true, make(chan struct{}), make(chan struct{}), false
 	p.mu.Unlock()
+}
+
+// unpause lets the paused read go on; once per arm (the test's cleanup
+// calls it too, so a test that fails early never leaves the read paused).
+func (p *pausingHostAddrs) unpause() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.release != nil && !p.released {
+		p.released = true
+		close(p.release)
+	}
 }
 
 // A state applied while an isolated answer is filtered is the one the
@@ -753,6 +772,7 @@ func TestIsolatedAnswerFollowsAStateAppliedWhileFiltering(t *testing.T) {
 				t.Fatalf("with the range: %v", got)
 			}
 			hosts.arm()
+			t.Cleanup(hosts.unpause)
 			m := new(dns.Msg)
 			m.SetQuestion("priv.example.test.", dns.TypeA)
 			raw, _ := m.Pack()
@@ -764,7 +784,7 @@ func TestIsolatedAnswerFollowsAStateAppliedWhileFiltering(t *testing.T) {
 			} else {
 				e.setState(map[netip.Addr]ShedState{})
 			}
-			close(hosts.release)
+			hosts.unpause()
 			var answer []byte
 			select {
 			case answer = <-out:
@@ -824,7 +844,14 @@ func TestLookupBudgetReachesTheLastUpstream(t *testing.T) {
 	if err != nil || len(aAddrs(m)) != 1 {
 		t.Fatalf("gated: %v %v", m, err)
 	}
-	if err := e.g.SetUpstreams(make([]string, maxUpstreams+1)); err == nil {
+	var many []string
+	for i := range maxUpstreams + 1 {
+		many = append(many, fmt.Sprintf("192.0.2.%d:53", i+1))
+	}
+	if err := e.g.SetUpstreams(many[:maxUpstreams]); err != nil {
+		t.Fatalf("%d upstreams: %v", maxUpstreams, err)
+	}
+	if err := e.g.SetUpstreams(many); err == nil {
 		t.Fatal("more upstreams than the budget covers")
 	}
 
@@ -954,10 +981,12 @@ func stallingUpstream(t *testing.T, delay time.Duration) string {
 // With NextUpstreamOnServfail each transport attempt is one deadline: an
 // upstream that answers UDP late and truncated, connects slowly over TCP
 // and then stalls costs at most twice the timeout, so a fourth upstream
-// that works is reached within the lookup's budget.
+// that works is reached within the lookup's budget. Each stalling
+// upstream must have been asked over TCP: a UDP answer that overran its
+// deadline (a slow runner) would skip the TCP attempt and prove nothing.
 func TestEachUpstreamAttemptIsOneDeadline(t *testing.T) {
-	const timeout = 300 * time.Millisecond
-	slow := 95 * timeout / 100
+	const timeout = 500 * time.Millisecond
+	slow := 90 * timeout / 100
 	bad := map[string]bool{}
 	var ups []string
 	for range 3 {
@@ -973,8 +1002,13 @@ func TestEachUpstreamAttemptIsOneDeadline(t *testing.T) {
 		cfg.Limits.UpstreamDNSTimeout = timeout
 	})
 	// A slow TCP connect to the stalling upstreams.
+	var tcpMu sync.Mutex
+	tcpAsked := map[string]bool{}
 	e.g.res.dialControl = func(network, address string, _ syscall.RawConn) error {
 		if strings.HasPrefix(network, "tcp") && bad[address] {
+			tcpMu.Lock()
+			tcpAsked[address] = true
+			tcpMu.Unlock()
 			time.Sleep(slow)
 		}
 		return nil
@@ -990,5 +1024,109 @@ func TestEachUpstreamAttemptIsOneDeadline(t *testing.T) {
 	}
 	if q := good.queries(); len(q) != 1 {
 		t.Fatalf("the fourth upstream was asked %v", q)
+	}
+	tcpMu.Lock()
+	defer tcpMu.Unlock()
+	for _, a := range ups {
+		if !tcpAsked[a] {
+			t.Errorf("stalling upstream %s was never asked over TCP (its UDP answer overran the deadline)", a)
+		}
+	}
+}
+
+// CheckDestination follows a state applied while it read the host's
+// addresses: an exception removed meanwhile refuses the destination.
+func TestCheckDestinationFollowsAStateAppliedDuringItsHostRead(t *testing.T) {
+	hosts := &pausingHostAddrs{}
+	e := newEnv(t, func(cfg *Config) {
+		cfg.HostAddrs = hosts.read
+		cfg.HostAddrsUncached = true
+	})
+	e.loadIsolated("10.0.0.0/8")
+	dst := netip.MustParseAddr("10.0.0.5")
+	if err := e.g.CheckDestination(loopback, dst); err != nil {
+		t.Fatalf("with the range: %v", err)
+	}
+	hosts.arm()
+	t.Cleanup(hosts.unpause)
+	errc := make(chan error, 1)
+	go func() { errc <- e.g.CheckDestination(loopback, dst) }()
+	wait(t, "the check's host read", hosts.paused)
+	e.loadIsolated()
+	hosts.unpause()
+	select {
+	case err := <-errc:
+		if !IsGuardRefusal(err) {
+			t.Fatalf("CheckDestination after the range was removed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no return")
+	}
+}
+
+// A DialFor whose caller gave up during the dial returns no socket, even
+// when the dial itself completed.
+func TestDialForCallerCancelledDuringTheDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var dialled net.Conn
+	e := newEnv(t, func(cfg *Config) {
+		cfg.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			// The caller gives up; this dial completes regardless.
+			cancel()
+			c, err := net.Dial("udp4", "127.0.0.1:9")
+			dialled = c
+			return c, err
+		}
+	})
+	e.loadIsolated()
+	c, err := e.g.DialFor(ctx, loopback, "udp4", netip.MustParseAddrPort("127.0.0.9:53"))
+	if c != nil {
+		_ = c.Close()
+		t.Fatal("a socket was returned to a caller that gave up")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DialFor: %v", err)
+	}
+	if dialled == nil {
+		t.Fatal("the dial never ran")
+	}
+	if _, werr := dialled.Write([]byte("x")); !errors.Is(werr, net.ErrClosed) {
+		t.Fatalf("the dialled socket is still open: write = %v", werr)
+	}
+}
+
+// A Connect whose caller gave up during the dial refuses and closes the
+// upstream it dialled.
+func TestConnectCallerCancelledDuringTheDial(t *testing.T) {
+	e := newEnv(t)
+	e.loadIsolated()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.g.hooks.dialled = func(*Reservation) { cancel() }
+	r, err := e.g.Admit(loopback, netip.MustParseAddrPort("127.0.0.9:5432"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Connect(ctx); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Connect for a caller that gave up: %v", err)
+	}
+	upstreamClosed(t, r)
+	waitDone(t, r)
+}
+
+// A resolver list with a port out of range is refused, and the list in
+// use stays.
+func TestSetUpstreamsRefusesAPortOutOfRange(t *testing.T) {
+	e := newEnv(t, func(cfg *Config) { cfg.Upstreams = []string{"192.0.2.1:53"} })
+	for _, bad := range []string{"192.0.2.2:65536", "192.0.2.2:0", "192.0.2.2:dns"} {
+		t.Run(bad, func(t *testing.T) {
+			if err := e.g.SetUpstreams([]string{"192.0.2.3:53", bad}); err == nil {
+				t.Fatal("taken")
+			}
+			if got := e.g.Upstreams(); !slices.Equal(got, []string{"192.0.2.1:53"}) {
+				t.Fatalf("upstreams now %v", got)
+			}
+		})
 	}
 }

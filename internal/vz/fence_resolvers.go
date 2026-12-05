@@ -11,12 +11,16 @@ import (
 	"net/netip"
 	"os/exec"
 	"strings"
+
+	"github.com/charliek/shed/internal/vznet/helper"
 )
 
 // parseScutilDNS reads `scutil --dns` output: the nameservers of resolver
 // #1 of its unscoped section (the header exactly "DNS configuration"; the
 // default resolver), IPv4 only, loopback and unspecified addresses
-// dropped, as "address:53", each once, in order. Any other section (the
+// dropped, as "address:53", each once, in order, at most
+// helper.MaxUpstreams of them (the first ones: a helper refuses a state
+// with more). Any other section (the
 // scoped queries' one, before or after it) is never read, and the read
 // stops at the next section header.
 func parseScutilDNS(out string) []string {
@@ -61,6 +65,9 @@ func parseScutilDNS(out string) []string {
 		if !seen[s] {
 			seen[s] = true
 			ups = append(ups, s)
+			if len(ups) == helper.MaxUpstreams {
+				return ups
+			}
 		}
 	}
 	return ups

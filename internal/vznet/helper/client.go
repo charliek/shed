@@ -273,6 +273,11 @@ type Client struct {
 	dead     chan struct{}
 	deadOnce sync.Once
 	deadErr  error
+
+	// stopped is the holder's answer to a stop, kept so that a Stop
+	// called again (its verification ran out of time) verifies the child
+	// that answer named, the connection having ended with the holder.
+	stopped *StopResult
 }
 
 func newClient(c net.Conn, id Identity, procs Procs) *Client {
@@ -549,10 +554,16 @@ func (k *Client) ReplaceChild(ctx context.Context, path string) (*Status, error)
 // only once it reaped the child it stopped, so a child restarted after a
 // status is still the one checked. Without that answer (the holder failed
 // to verify its child, or the connection ended first) Stop returns an
-// error: the child cannot be verified.
+// error: the child cannot be verified. An answer is kept: Stop called
+// again verifies the child it named.
 func (k *Client) Stop(ctx context.Context) error {
 	var r StopResult
-	stopErr := k.do(ctx, CallStop, nil, &r, false)
+	var stopErr error
+	if k.stopped != nil {
+		r = *k.stopped
+	} else if stopErr = k.do(ctx, CallStop, nil, &r, false); stopErr == nil {
+		k.stopped = &r
+	}
 	if err := WaitGone(ctx, k.procs, k.id.PID, k.id.StartTime); err != nil {
 		return fmt.Errorf("vz-net helper: the holder is not verified gone: %w (stop: %v)", err, stopErr)
 	}

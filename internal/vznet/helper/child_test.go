@@ -3,6 +3,7 @@ package helper
 import (
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -159,9 +160,11 @@ func TestChildReadsTheNICOnlyAfterAnActiveState(t *testing.T) {
 		t.Fatalf("applied: %+v", m)
 	}
 	_ = cr.p.send(&pipeMsg{Type: msgState, State: &ShedState{Generation: 4, Mode: ModeNone}})
-	cr.recv(t)
+	if m := cr.recv(t); m.Type != msgApplied || m.Generation != 4 || !m.Active || m.Error != "" {
+		t.Fatalf("applied: %+v", m)
+	}
 	want := []string{"apply", "apply", "start", "apply"}
-	if got := n.entries(); len(got) != len(want) || got[2] != "start" {
+	if got := n.entries(); !slices.Equal(got, want) {
 		t.Fatalf("stack calls %v, want %v (start once, after the first active state)", got, want)
 	}
 	_ = cr.p.send(&pipeMsg{Type: msgVfkit, VfkitPID: 7})

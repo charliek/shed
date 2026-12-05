@@ -133,6 +133,15 @@ func (r *udpRelay) send(gen uint64, guestPort uint16, dst netip.AddrPort, payloa
 	}
 	isNew := f == nil
 	if isNew {
+		// A datagram checked under a state a change has since replaced
+		// (applying is set before closeAll takes r.mu) opens no flow: one
+		// would hold its key against the new state's datagrams until its
+		// dial failed. The stack's lock is never held while r.mu is taken.
+		if mode, cur, ok := r.st.snapshot(); !ok || cur != gen || mode != ModeIsolated {
+			r.mu.Unlock()
+			r.st.Counters.UDPDropped.Add(1)
+			return
+		}
 		if len(r.flows) >= udpMaxFlows {
 			r.mu.Unlock()
 			r.st.Counters.UDPDropped.Add(1)

@@ -319,6 +319,9 @@ func TestRestrictedStartThroughTheClient(t *testing.T) {
 // the create's rollback leaves nothing: no vfkit spawned, the holder and
 // its child gone, no record, no socket directory, no fence entry.
 func TestRestrictedCreatePolicyNeverActiveLeavesNothing(t *testing.T) {
+	if !config.VZFenceInBuild {
+		t.Skip("the restricted modes need the VZ network helper (darwin/arm64)")
+	}
 	e := newClientEnv(t, nil)
 	meta := e.writeShed("iso", config.NetworkProfileIsolated)
 	e.helpers.prepare = func(c *fakeConn) { c.inactive = true }
@@ -391,6 +394,12 @@ func TestKeptTeardownThroughTheClient(t *testing.T) {
 	}
 	if _, err := e.c.CreateSnapshot(e.ctx, config.SnapshotCreateRequest{Name: "snap", SourceShed: "iso"}); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Errorf("snapshot: %v", err)
+	}
+	if _, err := e.c.ResetShed(e.ctx, "iso"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("reset: %v", err)
+	}
+	if !exists(meta.UpperPath) {
+		t.Error("the upper was removed while the teardown is kept")
 	}
 	if err := e.c.DeleteShed(e.ctx, "iso"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Errorf("delete: %v", err)
@@ -587,8 +596,12 @@ func TestNetworkRoutesThroughTheVZBackend(t *testing.T) {
 	if _, err := b.PrecheckNetwork(e.ctx, config.NetworkProfileOpen); err != nil {
 		t.Errorf("precheck open: %v", err)
 	}
-	if info := get("/api/info"); !strings.Contains(info.Body.String(), `"isolated"`) || !strings.Contains(info.Body.String(), `"gated"`) {
-		t.Errorf("info: %s", info.Body)
+	// /api/info lists the restricted modes only on a build with the helper
+	// (darwin/arm64).
+	if config.VZFenceInBuild {
+		if info := get("/api/info"); !strings.Contains(info.Body.String(), `"isolated"`) || !strings.Contains(info.Body.String(), `"gated"`) {
+			t.Errorf("info: %s", info.Body)
+		}
 	}
 }
 
@@ -601,8 +614,13 @@ func TestRestrictedStartVfkitFailures(t *testing.T) {
 		meta := e.writeShed("iso", config.NetworkProfileIsolated)
 		e.cfg.VfkitPath = filepath.Join(t.TempDir(), "no-vfkit")
 		cleanup := &backend.Cleanup{}
-		if _, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup); err == nil {
+		_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup)
+		if err == nil {
 			t.Fatal("started")
+		}
+		// The failure is vfkit's spawn, after the helper was prepared.
+		if n := e.vfkitStarts.Load(); n != 1 || !strings.Contains(err.Error(), "no-vfkit") {
+			t.Fatalf("vfkit starts %d, err %v: not the spawn's failure", n, err)
 		}
 		cleanup.Run()
 		if exists(e.recordPath("iso", fenceT0)) || exists(e.socketDir("iso", fenceT0)) {
@@ -893,5 +911,54 @@ func TestAdoptedRestrictedShedLeavesNoVsockSockets(t *testing.T) {
 				t.Errorf("vsock sockets left after the %s: %v", op, left)
 			}
 		})
+	}
+}
+
+// A running restricted shed whose launch record cannot be read, with no
+// process handle of this server's (after a restart): the stop never takes
+// the pid path (which also removes the vsock sockets before anything is
+// verified); it answers 503 and keeps everything (P2).
+func TestRestrictedStopWithAnUnreadableRecordTakesNoPIDPath(t *testing.T) {
+	e := newClientEnv(t, nil)
+	meta := e.writeShed("iso", config.NetworkProfileIsolated)
+	// A process of the test's own stands in for the shed's vfkit pid (its
+	// command is not vfkit, so no path would signal it).
+	stand := exec.Command(e.cfg.VfkitPath)
+	if err := stand.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stand.Process.Kill(); _ = stand.Wait() })
+	meta.Status, meta.PID = config.StatusRunning, stand.Process.Pid
+	if err := meta.Save(e.cfg.InstanceDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(e.f.cfg.RecordsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.recordPath("iso", fenceT0), []byte("not a record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.f.scan(e.ctx, true)
+	var socks []string
+	for _, p := range e.f.cfg.VsockPorts {
+		path := vsockSocketPath(e.cfg.SocketDir, "iso", p)
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		socks = append(socks, path)
+	}
+	if _, err := e.c.StopShed(e.ctx, "iso"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Fatalf("stop: %v", err)
+	}
+	for _, p := range socks {
+		if !exists(p) {
+			t.Errorf("%s was removed: the stop took the pid path", p)
+		}
+	}
+	if m, err := LoadMetadata(e.cfg.InstanceDir, "iso"); err != nil || m.Status != config.StatusRunning {
+		t.Fatalf("the shed was recorded stopped: %+v %v", m, err)
+	}
+	if !exists(e.recordPath("iso", fenceT0)) {
+		t.Error("the record was removed")
 	}
 }

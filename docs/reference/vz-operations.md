@@ -191,7 +191,7 @@ Open sheds are not checked and keep an older limit: on the default `socket_dir`,
 
 ### macOS Local Network privacy
 
-When `shed-server` runs under a LaunchAgent (`brew services`), macOS may block the helper's connections to addresses on your local network until the server is allowed in **System Settings → Privacy & Security → Local Network**. The visible effect is on a resolver that is itself on the LAN (a router or a home DNS server): lookups from a restricted shed fail (the server logs `resolver_unavailable`). A restricted shed never reaches more because of it: the fail is closed. Either allow the server under Local Network, or set `network.gate.resolvers` to a public resolver:
+When `shed-server` runs under a LaunchAgent (`brew services`), macOS may block the helper's connections to addresses on your local network until the server is allowed in **System Settings → Privacy & Security → Local Network**. The visible effect is on a resolver that is itself on the LAN (a router or a home DNS server): lookups from a restricted shed fail (`SERVFAIL`). The server logs nothing for this case: its `resolver_unavailable` warning means only that it could not read macOS's resolver list or found no usable nameserver in it. A restricted shed never reaches more because of it: the fail is closed. Either allow the server under Local Network, or set `network.gate.resolvers` to a public resolver:
 
 ```yaml
 network:
@@ -203,7 +203,7 @@ Without `resolvers` the helper asks the nameservers macOS reports for its defaul
 
 ### Sheds from an older server
 
-A shed's mode never changes. A server that cannot enforce a shed's stored mode (a build without the helper, or a mode it does not know) refuses to start that shed with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` rather than start it open. See the [v0.14 to v0.15 guide](../upgrades/v0.14-to-v0.15.md#rolling-back) before rolling a server back.
+A shed's mode never changes. A server of this release or later that cannot enforce a shed's stored mode (a build without the helper, or a mode it does not know) refuses to start that shed with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` rather than start it open. An older release (every v0.14 release and earlier) has no such check: it starts a restricted VZ shed open. See the [v0.14 to v0.15 guide](../upgrades/v0.14-to-v0.15.md#rolling-back) before rolling a server back.
 
 ## Docker Inside VZ
 

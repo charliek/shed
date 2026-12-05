@@ -18,6 +18,17 @@ import (
 // directory, as the holder binds it.
 func nicWorld(t *testing.T, vfkitPID int) (*world, string, string) {
 	t.Helper()
+	w, dir, nic := nicWorldUnread(t, vfkitPID)
+	if err := w.st.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return w, dir, nic
+}
+
+// nicWorldUnread is nicWorld with a state applied but nothing read yet:
+// datagrams sent now queue in the socket, in order, until Start.
+func nicWorldUnread(t *testing.T, vfkitPID int) (*world, string, string) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "vzn")
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +48,7 @@ func nicWorld(t *testing.T, vfkitPID int) (*world, string, string) {
 	}
 	w.st = st
 	t.Cleanup(st.Stop)
-	w.up(w.state(ModeNone))
+	w.apply(w.state(ModeNone))
 	return w, dir, nic
 }
 
@@ -109,7 +120,7 @@ func TestP7WrongFirstBytesAndWrongPeers(t *testing.T) {
 		msg  string
 	}{
 		"a frame first":       {filepath.Join(dir, vfkitName(pid)), string(dhcpFrame(dhcpMsg(dhcpDiscover, 1, nil)))},
-		"VFKT and more":       {filepath.Join(dir, vfkitName(pid)) + "x", "VFKTX"},
+		"VFKT and more":       {filepath.Join(dir, fmt.Sprintf("vfkit-%x-%x.sock", pid, 0xabc)), "VFKTX"},
 		"vfkt":                {filepath.Join(dir, "vfkit-1a2b-1.sock"), "vfkt"},
 		"another directory":   {filepath.Join(other, vfkitName(pid)), vfkitHello},
 		"another pid":         {filepath.Join(dir, vfkitName(pid+1)), vfkitHello},
@@ -149,21 +160,31 @@ func TestP7WrongFirstBytesAndWrongPeers(t *testing.T) {
 }
 
 // Once the peer is set, a stranger's datagram (one queued before the
-// connect included) is dropped.
+// connect included) is dropped. The stack starts reading only once both
+// are queued, so vfkit's hello connects the socket before the stranger's
+// DISCOVER is read: it meets the connected socket's filter, not the
+// pre-hello one.
 func TestP7StrangerAfterThePeer(t *testing.T) {
 	const pid = 0x77
-	w, dir, nic := nicWorld(t, 0)
+	w, dir, nic := nicWorldUnread(t, pid)
 	v := sender(t, filepath.Join(dir, vfkitName(pid)), nic)
 	stranger := sender(t, filepath.Join(dir, "x.sock"), nic)
-	_, _ = v.Write([]byte(vfkitHello))
-	time.Sleep(100 * time.Millisecond)
-	// Queued before the connect: the stranger's DISCOVER.
+	if _, err := v.Write([]byte(vfkitHello)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := stranger.Write(dhcpFrame(dhcpMsg(dhcpDiscover, 0x51, nil))); err != nil {
 		t.Fatal(err)
 	}
-	w.st.SetVfkitPID(pid)
+	if err := w.st.Start(); err != nil {
+		t.Fatal(err)
+	}
 	if !eventually(2*time.Second, func() bool { _, ok := w.st.Link.Peer(); return ok }) {
 		t.Fatal("no peer")
+	}
+	// The hello (counted as it is taken) and the stranger's frame, read
+	// after the connect.
+	if !eventually(2*time.Second, func() bool { return w.st.Link.Stats.PeerDropped.Load() == 2 }) {
+		t.Fatalf("%d datagrams dropped, want the hello and the stranger's", w.st.Link.Stats.PeerDropped.Load())
 	}
 	if (&world{t: t, peer: v}).recvDHCPOK(300 * time.Millisecond) {
 		t.Fatal("the stranger's queued frame was served")
@@ -177,20 +198,25 @@ func (w *world) recvDHCPOK(d time.Duration) bool { _, ok := w.recvDHCP(d); retur
 
 func TestVfkitPIDFromPath(t *testing.T) {
 	dir := "/s/n/0123456789abcdef"
-	for path, want := range map[string]int{
-		dir + "/vfkit-1a2b-beef.sock":      0x1a2b,
-		dir + "/vfkit-1-0.sock":            1,
-		dir + "/vfkit-0-1.sock":            0,
-		dir + "/../x/vfkit-1-1.sock":       0,
-		"/elsewhere/vfkit-1-1.sock":        0,
-		dir + "/vfkit-1-1.sockx":           0,
-		dir + "/vfkit--1.sock":             0,
-		dir + "/vfkit-ffffffffffff-1.sock": 0,
-		"":                                 0,
+	for _, c := range []struct {
+		name, path string
+		want       int
+	}{
+		{"pid and rand", dir + "/vfkit-1a2b-beef.sock", 0x1a2b},
+		{"rand zero", dir + "/vfkit-1-0.sock", 1},
+		{"pid zero", dir + "/vfkit-0-1.sock", 0},
+		{"another directory by dots", dir + "/../x/vfkit-1-1.sock", 0},
+		{"another directory", "/elsewhere/vfkit-1-1.sock", 0},
+		{"suffix after sock", dir + "/vfkit-1-1.sockx", 0},
+		{"no pid", dir + "/vfkit--1.sock", 0},
+		{"pid too large", dir + "/vfkit-ffffffffffff-1.sock", 0},
+		{"empty", "", 0},
 	} {
-		got, ok := vfkitPIDFromPath(dir, path)
-		if got != want || ok != (want != 0) {
-			t.Errorf("%q: %d %v, want %d", path, got, ok, want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := vfkitPIDFromPath(dir, c.path)
+			if got != c.want || ok != (c.want != 0) {
+				t.Errorf("%q: %d %v, want %d", c.path, got, ok, c.want)
+			}
+		})
 	}
 }

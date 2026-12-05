@@ -162,7 +162,12 @@ type fenceEntry struct {
 	// or not applied yet); apply is its answer then, and the watch reads
 	// the holder's status until it shows gen applied.
 	awaitApply bool
-	why        string
+	// stale: the holder has not stored the server's current state (an
+	// adoption's push not delivered, or a state the holder refused), so it
+	// may still forward on an older one: the shed is P2's error until a
+	// push is stored, which the watch retries.
+	stale bool
+	why   string
 }
 
 // fence is the server's VZ fence.
@@ -391,6 +396,19 @@ func (f *fence) checkCreate(name string, strict bool) error {
 	return nil
 }
 
+// holds reports whether an entry holds the incarnation's launch, or its
+// record cannot be read: either way its vfkit is the fence's to stop, by
+// the recorded identity, or to refuse to stop (P2); never by a pid.
+func (f *fence) holds(name string, createdAt time.Time) bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fenceKey(name, createdAt)
+	return f.entries[key] != nil || f.blockedLocked(key) != ""
+}
+
 // checkNoRecord refuses what (a start, a snapshot) of the incarnation while
 // a restricted launch of it is recorded: a kept teardown (P2), or an
 // adoption under way. A start would launch over a helper or a VM not
@@ -574,6 +592,14 @@ func (f *fence) spawned(ctx context.Context, name string, createdAt time.Time, p
 	}
 	v := helper.VfkitIdentity{PID: pid, StartTime: start, NICArg: nicArg}
 	if err := f.updateRecord(e, func(r *fenceRecord) { r.Vfkit = &v }); err != nil {
+		// Kept in memory all the same: the rollback's teardown stops this
+		// vfkit by its identity and verifies it gone before anything of
+		// the launch is released.
+		f.mu.Lock()
+		r := *e.rec
+		r.Vfkit = &v
+		e.rec = &r
+		f.mu.Unlock()
 		return fenceUnavailable("shed %s: %v", name, err)
 	}
 	sctx, cancel := context.WithTimeout(ctx, f.policyTimeout)
@@ -982,23 +1008,33 @@ func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) e
 		// connection stays up was never written (every failure after the
 		// write ends the connection, and its re-adoption sends the state
 		// again): the state is not delivered, so it stays pending and the
-		// watch pushes it again.
-		delivered := err == nil || helper.Code(err) != "" || connDead(conn)
+		// watch pushes it again. A state the holder refused (bad_request,
+		// or still stale) was not stored: the holder keeps its previous
+		// one, so the shed is P2's error and the watch pushes again.
+		code := helper.Code(err)
+		stored := err == nil || code == helper.CodeNoChild || code == helper.CodeNotApplied
+		refused := code != "" && !stored
 		f.mu.Lock()
 		e.gen = gen
-		if delivered {
+		switch {
+		case refused:
+			e.pushPending, e.stale = true, true
+		case stored || connDead(conn):
 			// The policy error describes the state the holder has; an
 			// undelivered one leaves the previous answer.
 			e.policyErr = policyErr
 			e.pushPending, e.upRev = false, rev
-		} else {
+			if stored {
+				e.stale = false
+			}
+		default:
 			e.pushPending = true
 		}
 		e.awaitApply = false
 		switch {
 		case res != nil:
 			e.apply = res
-		case helper.Code(err) != "":
+		case stored && err != nil:
 			// The holder's own answer: stored, not applied; it forwards
 			// nothing until it is. The watch reads its status until it
 			// shows gen applied (refreshApply).
@@ -1094,6 +1130,7 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 		return
 	}
 	f.listErr = ""
+	prev := f.unreadable
 	unreadable := map[string]string{}
 	for key, b := range bad {
 		if f.unreadable[key] == "" {
@@ -1112,7 +1149,14 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 	for _, r := range recs {
 		key := r.key()
 		if !f.ownRecord(r) {
-			f.logf("ERROR: vz-net: the record of shed %s names another server's directories (%s, %s); it is not acted on", r.Name, r.SocketDir, r.InstanceDir)
+			// Not acted on, and its shed stays blocked (P2) until the
+			// directories this server is configured with name it again,
+			// or the record is removed: nothing of the launch is verified.
+			why := foreignRecord(r)
+			if prev[key] != why {
+				f.logf("ERROR: vz-net: the record of shed %s names another server's directories (%s, %s); it is not acted on, and the shed is reported %s until it is", r.Name, r.SocketDir, r.InstanceDir, config.StatusReasonNetworkUnverified)
+			}
+			f.unreadable[key] = why
 			continue
 		}
 		if _, ok := f.entries[key]; ok {
@@ -1155,6 +1199,8 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 			delete(f.unreadable, key)
 		case err != nil:
 			f.unreadable[key] = err.Error()
+		case fresh.key() == key && !f.ownRecord(fresh):
+			f.unreadable[key] = foreignRecord(fresh)
 		case !f.ownRecord(fresh) || fresh.key() != key:
 			delete(f.unreadable, key)
 			f.logf("ERROR: vz-net: the record of shed %s names another server's directories (%s, %s); it is not acted on", fresh.Name, fresh.SocketDir, fresh.InstanceDir)
@@ -1235,7 +1281,9 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 
 	if aerr == nil && ourVM && vfkitAlive && st.Vfkit != nil && *st.Vfkit == *rec.Vfkit {
 		f.mu.Lock()
-		e.conn, e.kill, e.gen = conn, nil, st.StoredGeneration
+		// Stale until the current state is stored: the holder forwards on
+		// the state an earlier server gave it meanwhile.
+		e.conn, e.kill, e.gen, e.stale = conn, nil, st.StoredGeneration, true
 		f.mu.Unlock()
 		if !config.ValidNetworkProfile(info.Shed.NetworkProfile) {
 			f.logf("ERROR: vz-net: shed %s has an unknown stored network mode %q; its helper is given none's state (everything it sends is refused) until its record is repaired", name, info.Shed.NetworkProfile)
@@ -1244,14 +1292,33 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 		err := f.pushState(pctx, e, info.Shed)
 		cancel()
 		if err != nil {
-			f.logf("ERROR: vz-net: shed %s: the current state did not apply on adoption: %v; it forwards nothing until it does", name, err)
+			f.logf("ERROR: vz-net: shed %s: the current state did not apply on adoption: %v; until it does the shed is reported %s", name, err, config.StatusReasonNetworkUnverified)
 		}
 		if st.ChildBuild != f.cfg.Build && !connDead(conn) {
 			rctx, cancel := context.WithTimeout(ctx, f.launchTimeout)
 			if rs, err := conn.ReplaceChild(rctx, f.cfg.Executable); err != nil {
 				f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was not replaced: %v; its network is closed", name, st.ChildBuild, err)
-			} else if err := f.childHint(e, rs); err != nil {
-				f.logf("Warning: vz-net: shed %s: %v", name, err)
+				if helper.Code(err) != "" {
+					// The holder's own answer: no child forwards.
+					f.mu.Lock()
+					e.apply, e.awaitApply = &helper.ApplyResult{Generation: e.gen, Error: err.Error()}, false
+					f.mu.Unlock()
+				}
+			} else {
+				if err := f.childHint(e, rs); err != nil {
+					f.logf("Warning: vz-net: shed %s: %v", name, err)
+				}
+				// The reports follow the new child, not the old one's
+				// answer to the push.
+				f.mu.Lock()
+				if rs.StoredGeneration == e.gen {
+					r := &helper.ApplyResult{Generation: rs.AppliedGeneration, PolicyActive: rs.PolicyActive}
+					if !rs.PolicyActive {
+						r.Error = rs.ChildError
+					}
+					e.apply, e.awaitApply = r, false
+				}
+				f.mu.Unlock()
 			}
 			cancel()
 		}
@@ -1356,6 +1423,11 @@ func (f *fence) ownRecord(r *fenceRecord) bool {
 	return r.SocketDir == fenceSocketDir(f.cfg.SocketDir, r.key()) && r.InstanceDir == f.cfg.InstanceDir
 }
 
+// foreignRecord is why a record naming other directories blocks its shed.
+func foreignRecord(r *fenceRecord) string {
+	return fmt.Sprintf("it names other directories (%s, %s) than this server's", r.SocketDir, r.InstanceDir)
+}
+
 // idleLocked: nothing for the watch (no launch, and no record it cannot
 // read). f.mu is held.
 func (f *fence) idleLocked() bool {
@@ -1412,7 +1484,7 @@ func (f *fence) retry(ctx context.Context) {
 		push bool
 	}
 	var items []item
-	var awaiting []*fenceEntry
+	var live []*fenceEntry
 	f.mu.Lock()
 	for k, e := range f.entries {
 		switch {
@@ -1420,12 +1492,12 @@ func (f *fence) retry(ctx context.Context) {
 			items = append(items, item{k, e.rec.Name, e, false})
 		case e.state == fenceLive && e.pushPending:
 			items = append(items, item{k, e.rec.Name, e, true})
-		case e.state == fenceLive && e.awaitApply:
-			awaiting = append(awaiting, e)
+		case e.state == fenceLive:
+			live = append(live, e)
 		}
 	}
 	f.mu.Unlock()
-	for _, e := range awaiting {
+	for _, e := range live {
 		f.refreshApply(ctx, e)
 	}
 	for _, it := range items {
@@ -1467,14 +1539,17 @@ func (f *fence) retry(ctx context.Context) {
 	}
 }
 
-// refreshApply reads the holder's status, over the entry's own
-// authenticated connection, for a generation it stored but had not
-// applied: once the status shows that generation applied, the reporters
-// answer from it (forwarding when it is active, closed when it confirms it
-// is not). A status of another connection or generation changes nothing.
+// refreshApply reads a live entry's holder status, over the entry's own
+// authenticated connection, and has the reporters follow it. For a
+// generation the holder stored but had not applied: once the status shows
+// that generation applied, they answer from it (forwarding when it is
+// active, closed when it confirms it is not). Otherwise a status that
+// shows no child forwarding (one exited, say) is closed until a status
+// shows the generation applied and active again. A status of another
+// connection or generation changes nothing.
 func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	f.mu.Lock()
-	conn, gen := e.conn, e.gen
+	conn, gen, await := e.conn, e.gen, e.awaitApply
 	f.mu.Unlock()
 	if conn == nil || connDead(conn) {
 		return
@@ -1482,15 +1557,25 @@ func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	sctx, cancel := context.WithTimeout(ctx, f.verifyTimeout)
 	st, err := conn.Status(sctx)
 	cancel()
-	if err != nil || st.AppliedGeneration != gen {
+	if err != nil {
+		return
+	}
+	var res *helper.ApplyResult
+	switch {
+	case st.AppliedGeneration == gen:
+		res = &helper.ApplyResult{Generation: gen, PolicyActive: st.PolicyActive}
+	case !await && !st.PolicyActive:
+		// The holder's own answer: no child forwards.
+		res = &helper.ApplyResult{Generation: gen}
+	default:
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if e.conn != conn || e.gen != gen || !e.awaitApply {
+	if e.conn != conn || e.gen != gen || e.awaitApply != await || e.state != fenceLive {
 		return
 	}
-	e.apply = &helper.ApplyResult{Generation: gen, PolicyActive: st.PolicyActive}
+	e.apply = res
 	e.awaitApply = false
 }
 
@@ -1602,7 +1687,7 @@ func (f *fence) unverified(name string, createdAt time.Time, running bool) bool 
 	case fenceLive:
 		// A teardown under way (under the lifecycle lock) is answered by
 		// its result: verified and forgotten, or kept.
-		return !e.tearing && connDead(e.conn)
+		return !e.tearing && (connDead(e.conn) || e.stale)
 	}
 	return true
 }

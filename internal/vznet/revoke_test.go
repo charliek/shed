@@ -3,6 +3,7 @@ package vznet
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -47,7 +48,10 @@ func TestRevocationEndsPendingHandshakes(t *testing.T) {
 	w := newWorld(t)
 	w.tcpEcho(ap(pubA, 7))
 	w.up(w.state(ModeIsolated))
-	for i := 0; i < tcpMaxInFlight; i++ {
+	// The first handshake's SYN-ACK is kept: its final ACK, sent after the
+	// change, is the one that would have completed it.
+	isn := w.synAckISN(ap(GuestIP, 10000), ap(pubA, 7))
+	for i := 1; i < tcpMaxInFlight; i++ {
 		w.send(tcpSYN(ap(GuestIP, uint16(10000+i)), ap(pubA, 7)))
 	}
 	if !eventually(20*time.Second, func() bool { return w.st.pendingHandshakes() == tcpMaxInFlight }) {
@@ -74,7 +78,7 @@ func TestRevocationEndsPendingHandshakes(t *testing.T) {
 		t.Fatalf("a SYN after the change: %q, want an immediate reset", got)
 	}
 	// An old handshake's final ACK, sent now, is reset.
-	w.send(tcpSeg(ap(GuestIP, 10000), ap(pubA, 7), 1001, 1, 0x10))
+	w.send(tcpSeg(ap(GuestIP, 10000), ap(pubA, 7), 1001, isn+1, 0x10))
 	if !w.resetFor(10000, 2*time.Second) {
 		t.Fatal("the withheld ACK, sent after the change, was not reset")
 	}
@@ -102,18 +106,21 @@ func TestStopEndsPendingHandshakes(t *testing.T) {
 
 // A handshake the guest never completes ends at handshakeWait.
 func TestHandshakeTimeIsBounded(t *testing.T) {
+	const wait, slack = 200 * time.Millisecond, 400 * time.Millisecond
 	w := newWorld(t)
-	w.st.handshakeWait = 200 * time.Millisecond
+	w.st.handshakeWait = wait
 	w.tcpEcho(ap(pubA, 7))
 	w.up(w.state(ModeIsolated))
-	if got := w.answerToSYN(ap(GuestIP, 40100), ap(pubA, 7)); got != "synack" {
-		t.Fatalf("%q", got)
-	}
+	start := time.Now()
+	isn := w.synAckISN(ap(GuestIP, 40100), ap(pubA, 7))
 	if !eventually(2*time.Second, func() bool { return w.st.pendingHandshakes() == 0 }) {
 		t.Fatal("the handshake outlived handshakeWait")
 	}
+	if el := time.Since(start); el > wait+slack {
+		t.Fatalf("the handshake ended after %v, want about the configured %v", el, wait)
+	}
 	drain(w)
-	w.send(tcpSeg(ap(GuestIP, 40100), ap(pubA, 7), 1001, 1, 0x10))
+	w.send(tcpSeg(ap(GuestIP, 40100), ap(pubA, 7), 1001, isn+1, 0x10))
 	if !w.resetFor(40100, 2*time.Second) {
 		t.Fatal("the late ACK was not reset")
 	}
@@ -152,6 +159,14 @@ func TestBlockedICMPSendDoesNotBlockApplyOrStop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Stop blocked behind an ICMP send")
 	}
+	// The second echo's send is cut short too (it ends, dropped), and
+	// nothing reaches the socket after Stop.
+	if !eventually(2*time.Second, func() bool { return w.st.Counters.ICMPDropped.Load() == 2 }) {
+		t.Fatalf("%d echoes dropped, want both blocked sends cut short", w.st.Counters.ICMPDropped.Load())
+	}
+	if len(w.icmp.writes()) != 0 || w.st.Counters.ICMPRelayed.Load() != 0 {
+		t.Fatal("the echo blocked at Stop was relayed")
+	}
 }
 
 // blockConn is a flow's socket whose sends block (a socket under
@@ -167,6 +182,9 @@ type blockConn struct {
 
 	mu sync.Mutex
 	dl time.Time
+	// firstAt and firstDL are when the first send began and the write
+	// deadline it was given.
+	firstAt, firstDL time.Time
 }
 
 func newBlockConn(deadlines bool) *blockConn {
@@ -174,17 +192,18 @@ func newBlockConn(deadlines bool) *blockConn {
 }
 
 func (c *blockConn) Write(b []byte) (int, error) {
-	c.entered.Add(1)
+	first := c.entered.Add(1) == 1
+	c.mu.Lock()
+	dl := c.dl
+	if first {
+		c.firstAt, c.firstDL = time.Now(), dl
+	}
+	c.mu.Unlock()
 	var timeout <-chan time.Time
-	if c.deadlines {
-		c.mu.Lock()
-		dl := c.dl
-		c.mu.Unlock()
-		if !dl.IsZero() {
-			t := time.NewTimer(time.Until(dl))
-			defer t.Stop()
-			timeout = t.C
-		}
+	if c.deadlines && !dl.IsZero() {
+		t := time.NewTimer(time.Until(dl))
+		defer t.Stop()
+		timeout = t.C
 	}
 	select {
 	case <-c.done:
@@ -263,6 +282,12 @@ func TestUDPSendBoundedByTheNextCheck(t *testing.T) {
 	w.send(udpFrame(ap(GuestIP, 30000), dst, []byte("two")))
 	if !eventually(2*time.Second, func() bool { return bc.entered.Load() == 2 }) {
 		t.Fatal("the first send did not time out")
+	}
+	bc.mu.Lock()
+	given := bc.firstDL.Sub(bc.firstAt)
+	bc.mu.Unlock()
+	if given <= 0 || given > w.st.udp.recheck {
+		t.Fatalf("the first send's deadline was %v away, want at most the configured check interval %v", given, w.st.udp.recheck)
 	}
 	if w.st.Counters.UDPDropped.Load() < 1 || w.st.udp.count() != 1 {
 		t.Fatalf("dropped %d, flows %d", w.st.Counters.UDPDropped.Load(), w.st.udp.count())
@@ -471,15 +496,13 @@ func TestBlockedFragmentedReplyDoesNotHoldTheChange(t *testing.T) {
 			if !eventually(3*time.Second, func() bool { return w.st.Link.Stats.Retries.Load() > retries+100 }) {
 				t.Fatal("the reply is not being written")
 			}
-			start := time.Now()
-			if how == "apply" {
-				w.apply(w.state(ModeNone))
-			} else {
+			w.boundedBehindNIC(t, how+" behind a blocked reply", 500*time.Millisecond, func() error {
+				if how == "apply" {
+					return w.st.Apply(w.state(ModeNone))
+				}
 				w.st.Stop()
-			}
-			if el := time.Since(start); el > 500*time.Millisecond {
-				t.Fatalf("%s took %v behind a blocked reply", how, el)
-			}
+				return nil
+			})
 			if strayFrom(w, pubA, time.Second) {
 				t.Fatal("a fragment of the stale reply reached the guest")
 			}
@@ -491,6 +514,14 @@ func TestBlockedFragmentedReplyDoesNotHoldTheChange(t *testing.T) {
 // stack holds the connection.
 func (w *world) establish(src, dst netip.AddrPort) {
 	w.t.Helper()
+	isn := w.synAckISN(src, dst)
+	w.send(tcpSeg(src, dst, 1001, isn+1, 0x10))
+}
+
+// synAckISN sends the guest's SYN and returns the stack's initial sequence
+// number from its SYN-ACK.
+func (w *world) synAckISN(src, dst netip.AddrPort) uint32 {
+	w.t.Helper()
 	w.send(tcpSYN(src, dst))
 	p, _, ok := w.recvIP(2*time.Second, func(p ipv4Packet) bool {
 		return p.proto == protoTCP && binary.BigEndian.Uint16(p.payload[2:4]) == src.Port() && tcpFlags(p)&0x12 == 0x12
@@ -498,35 +529,71 @@ func (w *world) establish(src, dst netip.AddrPort) {
 	if !ok {
 		w.t.Fatalf("no SYN-ACK for %s", src)
 	}
-	isn := binary.BigEndian.Uint32(p.payload[4:8])
-	w.send(tcpSeg(src, dst, 1001, isn+1, 0x10))
+	return binary.BigEndian.Uint32(p.payload[4:8])
+}
+
+// boundedBehindNIC runs op (Apply or Stop against a blocked NIC) and
+// fails unless it returns within limit. One that does not return at all is
+// reported after a few seconds, and the NIC is then drained so that op,
+// and the fixture's cleanup, can end.
+func (w *world) boundedBehindNIC(t *testing.T, what string, limit time.Duration, op func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- op() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if el := time.Since(start); el > limit {
+			t.Fatalf("%s took %v", what, el)
+		}
+	case <-time.After(5 * time.Second):
+		stop := make(chan struct{})
+		go func() {
+			buf := make([]byte, MaxDatagram)
+			for !closed(stop) {
+				_ = w.peer.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				_, _ = w.peer.Read(buf)
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+		close(stop)
+		t.Fatalf("%s did not return within 5s", what)
+	}
 }
 
 // Revoking established connections against a blocked NIC (their resets
-// cannot be written) does not hold the change either.
+// cannot be written) holds neither Apply nor Stop. Each has its own
+// fixture, with every connection established when the NIC fills.
 func TestRevokingConnectionsAgainstABlockedNIC(t *testing.T) {
-	w := newWorld(t)
-	w.tcpEcho(ap(pubA, 7))
-	w.up(w.state(ModeIsolated))
-	const n = 20
-	for i := 0; i < n; i++ {
-		w.establish(ap(GuestIP, uint16(12000+i)), ap(pubA, 7))
-	}
-	if !eventually(3*time.Second, func() bool {
-		return w.st.pendingHandshakes() == 0 && w.st.S.Stats().TCP.CurrentEstablished.Value() == n
-	}) {
-		t.Fatalf("%d established, want %d", w.st.S.Stats().TCP.CurrentEstablished.Value(), n)
-	}
-	fillNIC(t, w.st.Link)
-	start := time.Now()
-	w.apply(w.state(ModeNone))
-	if el := time.Since(start); el > 500*time.Millisecond {
-		t.Fatalf("Apply took %v revoking %d connections against a blocked NIC", el, n)
-	}
-	start = time.Now()
-	w.st.Stop()
-	if el := time.Since(start); el > 500*time.Millisecond {
-		t.Fatalf("Stop took %v", el)
+	for _, how := range []string{"apply", "stop"} {
+		t.Run(how, func(t *testing.T) {
+			w := newWorld(t)
+			w.tcpEcho(ap(pubA, 7))
+			w.up(w.state(ModeIsolated))
+			const n = 20
+			for i := 0; i < n; i++ {
+				w.establish(ap(GuestIP, uint16(12000+i)), ap(pubA, 7))
+			}
+			if !eventually(3*time.Second, func() bool {
+				return w.st.pendingHandshakes() == 0 && w.st.S.Stats().TCP.CurrentEstablished.Value() == n
+			}) {
+				t.Fatalf("%d established, want %d", w.st.S.Stats().TCP.CurrentEstablished.Value(), n)
+			}
+			fillNIC(t, w.st.Link)
+			w.boundedBehindNIC(t, fmt.Sprintf("%s revoking %d connections against a blocked NIC", how, n), 500*time.Millisecond, func() error {
+				if how == "apply" {
+					return w.st.Apply(w.state(ModeNone))
+				}
+				w.st.Stop()
+				return nil
+			})
+		})
 	}
 }
 
@@ -550,9 +617,26 @@ func TestQueuedDatagramsNotSentAfterExpiry(t *testing.T) {
 	}
 	// The writer is paused in its first send with two queued; the clock
 	// passes the idle timeout; the writer resumes.
-	time.Sleep(100 * time.Millisecond)
+	queued := func() int {
+		w.st.udp.mu.Lock()
+		defer w.st.udp.mu.Unlock()
+		f := w.st.udp.flows[flowKey{guestPort: 30000, dst: dst}]
+		if f == nil {
+			return 0
+		}
+		return len(f.q)
+	}
+	if !eventually(2*time.Second, func() bool { return queued() == 2 }) {
+		t.Fatalf("%d datagrams queued behind the paused send, want 2", queued())
+	}
 	clock.add(udpIdle + time.Second)
-	bc.release <- struct{}{}
+	select {
+	case bc.release <- struct{}{}:
+	case <-bc.done:
+		t.Fatal("the flow's socket closed before the paused send was released")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the paused send did not take its release")
+	}
 	if !eventually(2*time.Second, func() bool { return bc.isClosed() && w.st.udp.count() == 0 }) {
 		t.Fatal("the expired flow stayed")
 	}
@@ -608,11 +692,16 @@ type slowCloseConn struct {
 	closing chan struct{} // closed when Close is entered
 	release chan struct{}
 	enter   sync.Once
+	free    sync.Once
 }
 
 func newSlowCloseConn() *slowCloseConn {
 	return &slowCloseConn{blockConn: newBlockConn(false), closing: make(chan struct{}), release: make(chan struct{})}
 }
+
+// unblock lets Close finish (idempotent: the test's path and its cleanup
+// both call it).
+func (c *slowCloseConn) unblock() { c.free.Do(func() { close(c.release) }) }
 
 func (c *slowCloseConn) Close() error {
 	c.enter.Do(func() { close(c.closing) })
@@ -642,7 +731,7 @@ func TestRetiringUDPFlowVisibleToRevocation(t *testing.T) {
 			t.Fatal("closeAll returned with a retiring flow's socket still open")
 		case <-time.After(200 * time.Millisecond):
 		}
-		close(sc.release)
+		sc.unblock()
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
@@ -657,6 +746,7 @@ func TestRetiringUDPFlowVisibleToRevocation(t *testing.T) {
 		w.st.udp.recheck = 50 * time.Millisecond
 		dst := ap(pubA, 9999)
 		sc := newSlowCloseConn()
+		t.Cleanup(sc.unblock) // a failed assertion never leaves the reader blocked in Close
 		w.fakeConn(dst, sc)
 		w.up(w.state(ModeIsolated))
 		w.send(udpFrame(ap(GuestIP, 30000), dst, []byte("one")))
@@ -673,6 +763,7 @@ func TestRetiringUDPFlowVisibleToRevocation(t *testing.T) {
 		w.st.udp.recheck = time.Hour
 		dst := ap(pubA, 9999)
 		sc := newSlowCloseConn()
+		t.Cleanup(sc.unblock) // a failed assertion never leaves the reader blocked in Close
 		w.fakeConn(dst, sc)
 		w.up(w.state(ModeIsolated))
 		src := ap(GuestIP, 30000)

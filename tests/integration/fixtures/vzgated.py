@@ -198,8 +198,8 @@ def target_from_env(env: Mapping[str, str] = os.environ, account_home: Optional[
         log_path=path("SHED_VZGATED_LOG_PATH"), rules=rules, image=env["SHED_VZGATED_IMAGE"].strip(),
         binary2=binary2, control_binary=control_binary, controls=controls, wildcard_rules=wildcard,
         builtin_rules=_rules(env, "SHED_VZGATED_BUILTIN_RULES"),
-        control_verdict=env.get("SHED_VZGATED_CONTROL_VERDICT", "").strip() or None,
-        report_path=env.get("SHED_VZGATED_REPORT", "").strip() or None, tripwire_port=trip_port,
+        control_verdict=path("SHED_VZGATED_CONTROL_VERDICT", required=False),
+        report_path=path("SHED_VZGATED_REPORT", required=False), tripwire_port=trip_port,
         allow_target=allow, a8_connects=int(a8) if a8 else 2000,
     )
 
@@ -998,6 +998,8 @@ def mac_default_router() -> Optional[str]:
 def vfkit_for(name: str) -> list[MP.Proc]:
     """The vfkit processes whose kernel command line names shed `name`."""
     r = subprocess.run(["ps", "-ax", "-o", "pid=,comm="], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"ps failed with status {r.returncode}: {r.stderr.strip()}")
     out = []
     for line in r.stdout.splitlines():
         f = line.split(None, 1)
@@ -1015,6 +1017,8 @@ def vfkit_for(name: str) -> list[MP.Proc]:
 def vznet_processes() -> list[MP.Proc]:
     """Every process whose argv is `<exe> vz-net holder|stack ...`."""
     r = subprocess.run(["ps", "-ax", "-o", "pid="], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"ps failed with status {r.returncode}: {r.stderr.strip()}")
     out = []
     for line in r.stdout.split():
         if not line.isdigit():
