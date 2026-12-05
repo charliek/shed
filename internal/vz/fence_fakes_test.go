@@ -170,10 +170,14 @@ type fakeConn struct {
 	stopErr     error
 	// stopNoKill: Stop answers without the holder exiting.
 	stopNoKill bool
-	replaced   []string
-	stops      int
-	dead       chan struct{}
-	closeOnce  sync.Once
+	// stopLost: the stop's answer is lost while the holder exits (as
+	// helper.Client.Stop when the holder ends with its vfkit first): Stop
+	// verifies the holder gone, closes the connection and returns it.
+	stopLost  error
+	replaced  []string
+	stops     int
+	dead      chan struct{}
+	closeOnce sync.Once
 }
 
 func (c *fakeConn) Identity() helper.Identity { return c.id }
@@ -249,7 +253,7 @@ func (c *fakeConn) ReplaceChild(_ context.Context, path string) (*helper.Status,
 func (c *fakeConn) Stop(ctx context.Context) error {
 	c.mu.Lock()
 	c.stops++
-	err, noKill := c.stopErr, c.stopNoKill
+	err, noKill, lost := c.stopErr, c.stopNoKill, c.stopLost
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -261,7 +265,7 @@ func (c *fakeConn) Stop(ctx context.Context) error {
 		return err
 	}
 	c.Close()
-	return nil
+	return lost
 }
 
 func (c *fakeConn) Dead() <-chan struct{} { return c.dead }

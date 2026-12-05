@@ -319,6 +319,11 @@ def test_vz_expectations_per_mode_follow_section_3_3():
     assert not any(VG.runs_in(p, "isolated") for p in ps.values() if "builtin" in p.needs)
     with pytest.raises(ValueError):
         VG.expect_in(ps["w-https"], "open")
+    # The gate's redial-by-name probes run only in gated: isolated dials the
+    # address the guest asked (P3), and has no expectation for them.
+    assert not VG.runs_in(ps["w-other-address"], "isolated") and VG.runs_in(ps["w-other-address"], "gated")
+    with pytest.raises(ValueError):
+        VG.expect_in(ps["w-other-address"], "isolated")
 
 
 def test_vz_local_targets_and_at_once():

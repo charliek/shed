@@ -7,10 +7,12 @@ package vz
 // process facts of the helper are fakes (fence_fakes_test.go).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -721,5 +724,121 @@ func TestRestrictedDeleteNeverFallsBackToThePID(t *testing.T) {
 	}
 	if n := fallbacks.Load(); n != 0 || exists(e.recordPath("iso", fenceT0)) || exists(filepath.Join(e.cfg.InstanceDir, "iso")) {
 		t.Errorf("fallbacks %d, or the record or the instance left", n)
+	}
+}
+
+// lockedBuffer is a log destination safe for the server's goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Live session C4, finding 1: a restricted shed adopted after a server
+// restart, whose holder exits with vfkit before it answers the stop, is
+// deleted or stopped at once (no kept teardown, no "stop failed during
+// delete"), and leaves none of the vsock sockets its vfkit listened on. An
+// adopted holder still running after its stop failed keeps the shed P2.
+func TestAdoptedRestrictedShedLeavesNoVsockSockets(t *testing.T) {
+	for _, op := range []string{"delete", "stop", "stop, the holder alive"} {
+		t.Run(op, func(t *testing.T) {
+			e := newClientEnv(t, nil)
+			meta := e.writeShed("iso", config.NetworkProfileIsolated)
+			if err := e.f.launch(e.ctx, &fenceShed{Shed: metadataToShed(meta, ""), GuestMAC: fenceGuestMAC("iso", fenceT0)}); err != nil {
+				t.Fatal(err)
+			}
+			nic := e.f.nicArg("iso", fenceT0, fenceGuestMAC("iso", fenceT0))
+			vfkit := e.procs.spawn("vfkit", "--device", nic)
+			if err := e.f.spawned(e.ctx, "iso", fenceT0, vfkit, nic); err != nil {
+				t.Fatal(err)
+			}
+			e.f.started("iso", fenceT0)
+			meta.Status, meta.PID = config.StatusRunning, vfkit
+			if err := meta.Save(e.cfg.InstanceDir); err != nil {
+				t.Fatal(err)
+			}
+			socks := e.writeVsockSockets("iso")
+			rec, _ := readFenceRecord(e.recordPath("iso", fenceT0))
+			holder := rec.Holder.PID
+
+			// A server restart: the new fence holds nothing and adopts
+			// the record's helper.
+			e.f.mu.Lock()
+			e.f.entries = map[string]*fenceEntry{}
+			e.f.mu.Unlock()
+			e.c.StartNetworkFence(e.ctx, "this-build")
+			waitFor(t, "adoption", func() bool { return e.entryState("iso", fenceT0) == fenceLive })
+			conn := e.helpers.conn(holder)
+			conn.mu.Lock()
+			if op == "stop, the holder alive" {
+				conn.stopErr = errors.New("vz-net helper: the holder is not verified gone")
+			} else {
+				conn.stopLost = errors.New("vz-net helper: the holder is gone but its stack child is not verified gone: EOF")
+			}
+			conn.mu.Unlock()
+			if op == "stop, the holder alive" {
+				e.procs.mu.Lock()
+				e.procs.procs[holder].diesWith = nil
+				e.procs.mu.Unlock()
+			}
+
+			logBuf := &lockedBuffer{}
+			log.SetOutput(logBuf)
+			defer log.SetOutput(os.Stderr)
+			switch op {
+			case "delete":
+				if err := e.c.DeleteShed(e.ctx, "iso"); err != nil {
+					t.Fatal(err)
+				}
+				if exists(e.recordPath("iso", fenceT0)) || exists(filepath.Join(e.cfg.InstanceDir, "iso")) {
+					t.Error("the delete left the record or the instance")
+				}
+				if strings.Contains(logBuf.String(), "stop failed during delete") {
+					t.Errorf("the delete's stop failed: %s", logBuf.String())
+				}
+			case "stop":
+				if _, err := e.c.StopShed(e.ctx, "iso"); err != nil {
+					t.Fatalf("stop: %v", err)
+				}
+				got, err := LoadMetadata(e.cfg.InstanceDir, "iso")
+				if err != nil || got.Status != config.StatusStopped || got.PID != 0 {
+					t.Fatalf("after the stop: %+v (%v)", got, err)
+				}
+				if exists(e.recordPath("iso", fenceT0)) {
+					t.Error("the record outlived the stop")
+				}
+			case "stop, the holder alive":
+				if _, err := e.c.StopShed(e.ctx, "iso"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+					t.Fatalf("stop: %v", err)
+				}
+				sh, err := e.c.GetShed(e.ctx, "iso")
+				if err != nil || sh.Status != config.StatusError || sh.StatusReason != config.StatusReasonNetworkUnverified {
+					t.Fatalf("status %+v (%v)", sh, err)
+				}
+				if !e.procs.alive(holder) || len(e.signalsTo(holder)) != 0 || !exists(e.recordPath("iso", fenceT0)) {
+					t.Error("the running holder was stopped or signalled, or its record removed")
+				}
+			}
+			if len(e.signalsTo(holder)) != 0 {
+				t.Errorf("the adopted holder was signalled: %v", e.signalsTo(holder))
+			}
+			if e.procs.alive(vfkit) {
+				t.Error("vfkit outlived the " + op)
+			}
+			if left := leftPaths(socks); len(left) != 0 {
+				t.Errorf("vsock sockets left after the %s: %v", op, left)
+			}
+		})
 	}
 }

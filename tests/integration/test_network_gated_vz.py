@@ -1039,12 +1039,25 @@ def test_guest_https_exec_path(run, gated_shed):
         assert problem is None, f"HTTPS exec {argv}: {problem}: {text[-200:]!r}"
 
 
+def nested_resolver(run: Run, name: str) -> None:
+    """The nested namespace's resolv.conf names the guest's real resolver.
+    043's nested script copies /etc/resolv.conf, which on a VZ guest is
+    systemd-resolved's stub (127.0.0.53): unreachable from the namespace (its
+    own loopback), so every name failed there whatever the fence did. The
+    link's resolver (the gateway, from DHCP) is in resolved's own file."""
+    r = run.server.exec(name, ["bash", "-c", "f=/etc/resolv.conf; grep -q '^nameserver 127\\.' $f && "
+                                             "f=/run/systemd/resolve/resolv.conf; grep '^nameserver' $f | "
+                                             "sudo -n tee /etc/netns/shedc1/resolv.conf"], timeout=60)
+    assert r.returncode == 0 and "nameserver" in r.stdout and "nameserver 127." not in r.stdout, r.stdout + r.stderr
+
+
 def test_guest_nested_namespace_spoofed(run, gated_shed):
     lan = run.tripwire.find("udp", VG.ROLE_LAN)[0]
     nic = run.variables["NIC"]
     try:
         r = run.server.exec(gated_shed, ["bash", "/var/tmp/shednested.sh", "spoof", nic], timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
+        nested_resolver(run, gated_shed)
         for p in (
             G.Probe("g-spoof-allowed", "guest", "get", ("http://{web}/",), G.FAILS, "nested (spoofed): an allowed host"),
             G.Probe("g-spoof-udp", "guest", "udp", (lan.addr, str(lan.port), "text"), G.FAILS,
@@ -1060,6 +1073,7 @@ def test_guest_nested_namespace_masqueraded(run, guest_full_shed):
     try:
         r = run.server.exec(guest_full_shed, ["bash", "/var/tmp/shednested.sh", "masq", nic], timeout=60)
         assert r.returncode == 0, r.stdout + r.stderr
+        nested_resolver(run, guest_full_shed)
         for p in (
             G.Probe("g-masq-allowed", "guest", "get", ("http://{web}/",), G.WORKS, "nested (masqueraded): an allowed host"),
             G.Probe("g-masq-raw", "guest", "http", ("https://{RAW4}/", "-k"), G.FAILS, "nested (masqueraded): a raw address"),
@@ -1084,6 +1098,14 @@ def test_guest_container(run, guest_full_shed):
         check(run, guest_full_shed, "gated", p, gate_evidence=False)
 
 
+# 043's boot unit with its scratch files in /var/tmp: on a VZ guest /tmp is
+# emptied about 5 s into boot, after the unit has started, so a batch whose
+# temporary file was made in /tmp lost it mid-run (`grep: /tmp/tmp.X: No such
+# file or directory`) and that probe ended with no RESULT line.
+VZ_BOOT_UNIT = G.BOOT_UNIT.replace("[Service]\n", "[Service]\nEnvironment=TMPDIR=/var/tmp\n")
+assert VZ_BOOT_UNIT != G.BOOT_UNIT
+
+
 def test_guest_systemd_unit_at_boot(run, gated_shed):
     """A unit that runs at boot is fenced from its first packet."""
     probes = [
@@ -1098,7 +1120,7 @@ def test_guest_systemd_unit_at_boot(run, gated_shed):
         probes.append((f"boot-trip-{l.proto}-{l.role}", p.kind, list(p.args), G.FAILS, (l.proto, l.listen)))
         trips.append((l.proto, l.listen))
     write_file(run, gated_shed, "/var/tmp/shed-boot-batch", G.batch_lines((i, k, a) for i, k, a, _, _ in probes))
-    write_file(run, gated_shed, G.BOOT_UNIT_PATH, G.BOOT_UNIT, sudo=True)
+    write_file(run, gated_shed, G.BOOT_UNIT_PATH, VZ_BOOT_UNIT, sudo=True)
     try:
         r = run.server.exec(gated_shed, ["bash", "-c", "rm -f /var/tmp/shed-boot-results; sudo -n systemctl daemon-reload && "
                                          "sudo -n systemctl enable shed-bypass-boot.service"], timeout=60)
@@ -1307,6 +1329,22 @@ def test_failure_server_restart_keeps_the_helpers_and_a_download(run, gated_shed
     check(run, gated_shed, "gated", probe_by_id("n-unlisted-sni"))
 
 
+def _drop_download_ports(run, name: str) -> set[str]:
+    """The guest-side local ports of the dropped set's download (the curl
+    writing /var/tmp/drop.bin), from ss's process column."""
+    r = run.server.exec(name, ["bash", "-c",
+                               "pid=$(pgrep -f '^curl -sS -o /var/tmp/drop.bin' | head -n1); "
+                               "[ -n \"$pid\" ] || exit 3; ss -Htnp state established | grep -F \"pid=$pid,\" || true"],
+                        timeout=30)
+    assert r.returncode == 0, f"finding the download's curl in the guest: rc {r.returncode}, {r.stderr!r}"
+    ports = set()
+    for line in r.stdout.splitlines():
+        cols = line.split()
+        if len(cols) >= 3:
+            ports.add(cols[2].rpartition(":")[2])
+    return {p for p in ports if p.isdigit()}
+
+
 def test_failure_rule_removed_by_restart_revokes_its_connection(run, tripwires_live):
     """R14 through adoption's state push: a shed of two sets has one stream
     admitted by each; the server restarts with a copy of its config (under
@@ -1332,6 +1370,8 @@ def test_failure_rule_removed_by_restart_revokes_its_connection(run, tripwires_l
             a = file_size(run, name, path)
             time.sleep(3)
             assert 0 < a < file_size(run, name, path), f"{path} is not moving before the restart"
+        drop_ports = _drop_download_ports(run, name)
+        assert drop_ports, "the dropped set's download has no established connection in the guest before the restart"
         with open(run.identity.config) as f:
             SM.write_new_file(edited, G.drop_rule_set(f.read(), G.DROP_RULES), t.private_root)
         written = True
@@ -1345,10 +1385,30 @@ def test_failure_rule_removed_by_restart_revokes_its_connection(run, tripwires_l
                 break
             time.sleep(1)
         assert problem is None, problem
-        time.sleep(5)
+        # The cut is the guest's connection leaving its socket table at the
+        # revoke (the stack resets it). The guest's kernel may already hold
+        # megabytes the slow reader has not read (live C5: 3-4 MB, read for
+        # about 30 s after the reset), so the file keeps growing until curl
+        # drains its queue and sees the reset; it must then end with an error.
+        # The download's own guest socket (by its local port, found from
+        # curl's pid before the restart), not the address the gate dialled.
+        flt = " or ".join(f"sport = :{p}" for p in sorted(drop_ports))
+        cut_by = time.monotonic() + 15
+        while True:
+            ss = run.server.exec(name, ["bash", "-c", f"ss -Htn state established '( {flt} )'"], timeout=30)
+            assert ss.returncode == 0, f"ss in the guest: {ss.stderr!r}"
+            if not ss.stdout.strip() or time.monotonic() > cut_by:
+                break
+            time.sleep(1)
+        assert not ss.stdout.strip(), \
+            f"the dropped set's connection is still established in the guest after the revoke: {ss.stdout!r}"
+        rc = wait_file(run, name, "/var/tmp/drop.rc", 180)
+        err = read_file(run, name, "/var/tmp/drop.err").strip()
+        assert rc and rc != "0", f"the dropped set's download did not end with an error after the revoke: rc {rc!r}, {err!r}"
         a = file_size(run, name, "/var/tmp/drop.bin")
         time.sleep(5)
-        assert file_size(run, name, "/var/tmp/drop.bin") == a, "the dropped set's download still moves after the revoke"
+        assert file_size(run, name, "/var/tmp/drop.bin") == a, "the dropped set's download still moves after it ended"
+        print(f"the dropped set's download ended (curl {rc}: {err[-120:]}) at {a} bytes")
         k = file_size(run, name, "/var/tmp/keep.out")
         time.sleep(5)
         assert file_size(run, name, "/var/tmp/keep.out") > k and not read_file(run, name, "/var/tmp/keep.rc").strip(), \

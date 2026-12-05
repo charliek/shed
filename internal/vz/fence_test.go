@@ -586,6 +586,216 @@ func TestFenceAdoptionAfterARestart(t *testing.T) {
 	}
 }
 
+// writeVsockSockets stands in for the vsock sockets a vfkit of name listens
+// on (a killed vfkit leaves them) and returns their paths.
+func (e *fenceEnv) writeVsockSockets(name string) []string {
+	e.t.Helper()
+	var paths []string
+	for _, p := range e.f.cfg.VsockPorts {
+		path := vsockSocketPath(e.f.cfg.SocketDir, name, p)
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			e.t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+func leftPaths(paths []string) []string {
+	var left []string
+	for _, p := range paths {
+		if exists(p) {
+			left = append(left, p)
+		}
+	}
+	return left
+}
+
+// Live session C4, finding 1: a restricted shed's teardown removes the
+// vsock sockets its vfkit listened on whichever server launched vfkit and
+// whichever caller finishes the teardown: a stop of a launch of this
+// server, a delete after an adoption whose holder exits with vfkit before
+// answering the stop (the first teardown kept, the retry verifying it),
+// and an adoption's own stop. Another shed's sockets stay.
+func TestFenceTeardownRemovesVsockSockets(t *testing.T) {
+	adopted := func(t *testing.T, adopt func(context.Context, helper.Identity) (fenceConn, error)) (*fenceEnv, *fakeHelpers, int, int, []string) {
+		root := t.TempDir()
+		procs := newFakeProcs()
+		helpers := newFakeHelpers(procs)
+		e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+		e1.addShed("box", config.NetworkProfileIsolated, fenceT0)
+		vfkit, err := e1.startShed("box")
+		if err != nil {
+			t.Fatal(err)
+		}
+		socks := e1.writeVsockSockets("box")
+		rec, _ := readFenceRecord(e1.recordPath("box", fenceT0))
+		e1.die()
+		if adopt != nil {
+			helpers.setAdopt(adopt)
+		}
+		e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+		e2.addShed("box", config.NetworkProfileIsolated, fenceT0)
+		e2.setRunning("box", vfkit)
+		return e2, helpers, vfkit, rec.Holder.PID, socks
+	}
+
+	t.Run("launched here, stopped", func(t *testing.T) {
+		e := newFenceEnv(t, nil)
+		e.addShed("box", config.NetworkProfileGated, fenceT0)
+		if _, err := e.startShed("box"); err != nil {
+			t.Fatal(err)
+		}
+		socks := e.writeVsockSockets("box")
+		other := e.writeVsockSockets("other")
+		if err := e.f.teardown(e.ctx, "box", fenceT0, true); err != nil {
+			t.Fatal(err)
+		}
+		if left := leftPaths(socks); len(left) != 0 {
+			t.Errorf("vsock sockets left: %v", left)
+		}
+		if left := leftPaths(other); len(left) != len(other) {
+			t.Errorf("another shed's sockets were removed: %v left of %v", left, other)
+		}
+	})
+
+	t.Run("adopted, deleted, the stop's answer lost", func(t *testing.T) {
+		e, helpers, vfkit, holder, socks := adopted(t, nil)
+		e.f.start(e.ctx)
+		waitFor(t, "adoption", func() bool { return e.entryState("box", fenceT0) == fenceLive })
+		c := helpers.conn(holder)
+		c.mu.Lock()
+		c.stopLost = errors.New("vz-net helper: the holder is gone but its stack child is not verified gone: EOF")
+		c.mu.Unlock()
+		unlock := e.locks.Acquire("box")
+		err := e.f.teardown(e.ctx, "box", fenceT0, false)
+		unlock()
+		if err != nil {
+			t.Fatalf("a holder verified gone after its lost stop answer was kept: %v", err)
+		}
+		if e.procs.alive(vfkit) || e.procs.alive(holder) {
+			t.Fatal("vfkit or the holder outlived the teardown")
+		}
+		if len(e.signalsTo(holder)) != 0 {
+			t.Errorf("the adopted holder was signalled: %v", e.signalsTo(holder))
+		}
+		if left := leftPaths(socks); len(left) != 0 || exists(e.recordPath("box", fenceT0)) || e.entryState("box", fenceT0) != -1 {
+			t.Errorf("vsock sockets %v, the record or the entry left", left)
+		}
+		if e.logged("Warning") || e.logged("ERROR") {
+			t.Error("a verified teardown logged a warning or an error")
+		}
+	})
+
+	// The adopted connection is gone at the stop: the holder is adopted
+	// afresh, and that stop's answer is lost too.
+	t.Run("adopted afresh at the stop, the answer lost", func(t *testing.T) {
+		e, helpers, vfkit, holder, socks := adopted(t, nil)
+		e.f.start(e.ctx)
+		waitFor(t, "adoption", func() bool { return e.entryState("box", fenceT0) == fenceLive })
+		e.procs.mu.Lock()
+		e.procs.procs[holder].diesWith = nil
+		e.procs.mu.Unlock()
+		helpers.conn(holder).Close()
+		helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+			c, err := helpers.adoptLive(id)
+			if err == nil {
+				fc := c.(*fakeConn)
+				fc.mu.Lock()
+				fc.stopLost = errors.New("vz-net helper: the holder is gone but its stack child is not verified gone: EOF")
+				fc.mu.Unlock()
+			}
+			return c, err
+		})
+		unlock := e.locks.Acquire("box")
+		err := e.f.teardown(e.ctx, "box", fenceT0, false)
+		unlock()
+		if err != nil {
+			t.Fatalf("a holder verified gone after a fresh adoption's lost stop answer was kept: %v", err)
+		}
+		if e.procs.alive(vfkit) || e.procs.alive(holder) {
+			t.Fatal("vfkit or the holder outlived the teardown")
+		}
+		if left := leftPaths(socks); len(left) != 0 || exists(e.recordPath("box", fenceT0)) {
+			t.Errorf("vsock sockets %v or the record left", left)
+		}
+	})
+
+	// A lost answer is verified by the record's holder and child; a record
+	// naming no child cannot show the child gone, so the stop is kept.
+	t.Run("adopted, the answer lost, the record names no child", func(t *testing.T) {
+		e, helpers, _, holder, _ := adopted(t, nil)
+		e.f.start(e.ctx)
+		waitFor(t, "adoption", func() bool { return e.entryState("box", fenceT0) == fenceLive })
+		e.f.mu.Lock()
+		en := e.f.entries[fenceKey("box", fenceT0)]
+		r := *en.rec
+		r.Child = nil
+		en.rec = &r
+		e.f.mu.Unlock()
+		c := helpers.conn(holder)
+		c.mu.Lock()
+		c.stopLost = errors.New("vz-net helper: the holder is gone but its stack child is not verified gone: EOF")
+		c.mu.Unlock()
+		unlock := e.locks.Acquire("box")
+		err := e.f.teardown(e.ctx, "box", fenceT0, false)
+		unlock()
+		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Fatalf("teardown: %v", err)
+		}
+		if !e.f.kept("box", fenceT0) || !exists(e.recordPath("box", fenceT0)) {
+			t.Error("an unverifiable child is not kept (P2) with its record")
+		}
+	})
+
+	t.Run("adopted, stopped by the adoption", func(t *testing.T) {
+		e, _, vfkit, _, socks := adopted(t, func(context.Context, helper.Identity) (fenceConn, error) {
+			return nil, helper.ErrUnsupportedVersion
+		})
+		e.f.start(e.ctx)
+		waitFor(t, "the adoption's stop", func() bool { return e.entryState("box", fenceT0) == -1 })
+		if e.procs.alive(vfkit) {
+			t.Fatal("vfkit outlived the adoption's stop")
+		}
+		if left := leftPaths(socks); len(left) != 0 {
+			t.Errorf("vsock sockets left: %v", left)
+		}
+	})
+
+	// An adopted holder that still runs after its stop failed is kept
+	// (P2) and never signalled; vfkit, verified gone, takes its sockets.
+	t.Run("adopted, the holder alive after a failed stop", func(t *testing.T) {
+		e, helpers, vfkit, holder, socks := adopted(t, nil)
+		e.f.start(e.ctx)
+		waitFor(t, "adoption", func() bool { return e.entryState("box", fenceT0) == fenceLive })
+		e.procs.mu.Lock()
+		e.procs.procs[holder].diesWith = nil
+		e.procs.mu.Unlock()
+		c := helpers.conn(holder)
+		c.mu.Lock()
+		c.stopErr = errors.New("vz-net helper: the holder is not verified gone")
+		c.mu.Unlock()
+		unlock := e.locks.Acquire("box")
+		err := e.f.teardown(e.ctx, "box", fenceT0, false)
+		unlock()
+		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Fatalf("teardown: %v", err)
+		}
+		if !e.f.kept("box", fenceT0) || !e.f.unverified("box", fenceT0, false) || !exists(e.recordPath("box", fenceT0)) {
+			t.Error("a holder still running is not kept (P2) with its record")
+		}
+		if !e.procs.alive(holder) || len(e.signalsTo(holder)) != 0 {
+			t.Errorf("the adopted holder was stopped or signalled: %v", e.signalsTo(holder))
+		}
+		if e.procs.alive(vfkit) {
+			t.Error("vfkit outlived the teardown")
+		}
+		if left := leftPaths(socks); len(left) != 0 {
+			t.Errorf("vsock sockets left: %v", left)
+		}
+	})
+}
+
 // V15: a helper that cannot be verified (another credential, another
 // version) is never signalled; the shed is stopped by its vfkit, verified
 // by the record, and while that cannot be confirmed the shed is P2.
@@ -596,9 +806,15 @@ func TestFenceAdoptionUnverifiable(t *testing.T) {
 		wantKept    bool
 		adoptErr    error
 		wantStopped bool
+		// typedNil: the failed adoption hands back a nil *fakeConn inside
+		// a non-nil fenceConn, as helper.Adopt's *Client once did (live-c5
+		// finding: the server panicked on every start).
+		typedNil bool
 	}{
-		{"another version: stopped, helper exits with vfkit", true, false, helper.ErrUnsupportedVersion, true},
-		{"unauthenticated: helper never exits, kept", false, true, helper.ErrUnauthenticated, false},
+		{"another version: stopped, helper exits with vfkit", true, false, helper.ErrUnsupportedVersion, true, false},
+		{"unauthenticated: helper never exits, kept", false, true, helper.ErrUnauthenticated, false, false},
+		{"unauthenticated, typed nil: helper exits with vfkit", true, false, helper.ErrUnauthenticated, true, true},
+		{"holder gone, typed nil", true, false, helper.ErrNoProcess, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -618,7 +834,13 @@ func TestFenceAdoptionUnverifiable(t *testing.T) {
 				procs.mu.Unlock()
 			}
 			e1.die()
-			helpers.setAdopt(func(context.Context, helper.Identity) (fenceConn, error) { return nil, tt.adoptErr })
+			helpers.setAdopt(func(context.Context, helper.Identity) (fenceConn, error) {
+				if tt.typedNil {
+					var c *fakeConn
+					return c, tt.adoptErr
+				}
+				return nil, tt.adoptErr
+			})
 			e2 := newFenceEnvAt(t, root, nil, procs, helpers)
 			e2.addShed("box", config.NetworkProfileIsolated, fenceT0)
 			e2.setRunning("box", vfkit)
@@ -1365,4 +1587,28 @@ func TestFenceRescanRevalidates(t *testing.T) {
 			t.Errorf("%d records still blocked", left)
 		}
 	})
+}
+
+// systemHelpers.Adopt never hands back a nil *helper.Client inside a
+// non-nil fenceConn: a holder that is gone answers a nil interface.
+func TestSystemHelpersAdoptFailureIsNilConn(t *testing.T) {
+	procs := newFakeProcs()
+	id := helper.Identity{
+		SocketDir:  t.TempDir(),
+		Credential: make([]byte, helper.CredentialSize),
+		PID:        424242,
+		StartTime:  1,
+		Argv:       []string{"shed-server", "vz-net", "holder"},
+	}
+	conn, err := systemHelpers{procs: procs}.Adopt(context.Background(), id)
+	if err == nil {
+		t.Fatal("adopting a holder that does not exist succeeded")
+	}
+	if conn != nil {
+		t.Fatalf("a failed adoption returned a non-nil connection %#v", conn)
+	}
+	conn, err = systemHelpers{procs: procs}.Adopt(context.Background(), helper.Identity{})
+	if err == nil || conn != nil {
+		t.Fatalf("an incomplete record: conn %#v, err %v", conn, err)
+	}
 }

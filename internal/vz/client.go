@@ -823,17 +823,15 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 	}
 
 	// A restricted shed's teardown verifies vfkit gone by its recorded
-	// identity, then its helper, then removes their files (plan 044 V14).
-	// One that cannot be verified is kept and reported (P2): the shed's
-	// record is left as it is, and the server retries.
+	// identity and removes its vsock sockets, then stops its helper, then
+	// removes their files (plan 044 V14). One that cannot be verified is
+	// kept and reported (P2): the shed's record is left as it is, and the
+	// server retries.
 	if err := c.teardownRestricted(ctx, meta, mode == stopGraceful); err != nil {
 		c.mu.Lock()
 		delete(c.vms, meta.Name)
 		c.mu.Unlock()
 		return nil, &fenceTeardownError{err: err}
-	}
-	if byFence {
-		vm.cleanupSockets()
 	}
 
 	meta.Status = config.StatusStopped

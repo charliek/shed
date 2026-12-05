@@ -72,7 +72,16 @@ func (s systemHelpers) Launch(ctx context.Context, o helper.LaunchOptions) (fenc
 }
 
 func (s systemHelpers) Adopt(ctx context.Context, id helper.Identity) (fenceConn, error) {
-	return helper.Adopt(ctx, id, s.procs)
+	c, err := helper.Adopt(ctx, id, s.procs)
+	if err != nil || c == nil {
+		// Never a nil *helper.Client inside a non-nil fenceConn: callers
+		// test the interface against nil.
+		if err == nil {
+			err = errors.New("vz-net helper: adoption returned no connection")
+		}
+		return nil, err
+	}
+	return c, nil
 }
 
 // fenceShed is what the fence needs of a shed's metadata.
@@ -704,6 +713,7 @@ func (f *fence) teardownEntry(ctx context.Context, key string, e *fenceEntry, gr
 		if err := f.stopVfkit(ctx, *rec.Vfkit, graceful); err != nil {
 			return err
 		}
+		f.removeVsockSockets(rec.Name)
 	}
 	if err := f.stopHelper(ctx, e); err != nil {
 		return err
@@ -715,6 +725,22 @@ func (f *fence) teardownEntry(ctx context.Context, key string, e *fenceEntry, gr
 		return err
 	}
 	return nil
+}
+
+// removeVsockSockets removes the vsock sockets vfkit listened on for the
+// shed (named for it in socket_dir), once that vfkit is verified gone: a
+// killed vfkit leaves them. Every teardown of a launch goes through here
+// (stop, delete, an adoption's stop, the retry of a kept one), so none
+// depends on which server launched vfkit or on which caller finished the
+// teardown. No other vfkit of the name runs meanwhile: a create of the name
+// and a start of the incarnation are refused while the record is held.
+func (f *fence) removeVsockSockets(name string) {
+	for _, p := range f.cfg.VsockPorts {
+		path := vsockSocketPath(f.cfg.SocketDir, name, p)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			f.logf("Warning: vz-net: shed %s: removing its vsock socket %s: %v", name, path, err)
+		}
+	}
 }
 
 // stopVfkit stops vfkit by the record's identity and verifies it gone: a
@@ -783,6 +809,10 @@ func (f *fence) vfkitOurs(v helper.VfkitIdentity) (bool, error) {
 // stop; one it started is killed through its process if that fails; an
 // unverified one is never signalled: it exits once vfkit has, which the
 // caller made sure of first.
+//
+// An adopted holder whose stop fails (it exits with vfkit, which the
+// caller stopped first, and its answer is lost) is verified by its record
+// instead (lostStop); it is never signalled.
 func (f *fence) stopHelper(ctx context.Context, e *fenceEntry) error {
 	f.mu.Lock()
 	conn, kill, rec := e.conn, e.kill, e.rec
@@ -795,9 +825,14 @@ func (f *fence) stopHelper(ctx context.Context, e *fenceEntry) error {
 			return nil
 		}
 		if kill == nil {
-			return err
+			return f.lostStop(ctx, rec, err)
 		}
 		f.logf("Warning: vz-net: shed %s: the network helper's stop: %v; killing it", rec.Name, err)
+		// The stop may have spent the verification's time: what follows
+		// gets its own.
+		cancel()
+		vctx, cancel = context.WithTimeout(ctx, f.verifyTimeout)
+		defer cancel()
 	}
 	if rec.Holder == nil {
 		// The launch never reported the holder (or this server died before
@@ -823,7 +858,10 @@ func (f *fence) stopHelper(ctx context.Context, e *fenceEntry) error {
 					f.mu.Lock()
 					e.conn = c
 					f.mu.Unlock()
-					return c.Stop(vctx)
+					if err := c.Stop(vctx); err != nil {
+						return f.lostStop(ctx, rec, err)
+					}
+					return nil
 				} else {
 					f.logf("Warning: vz-net: shed %s: the network helper (pid %d) cannot be verified (%v); it is not signalled, and exits with vfkit", rec.Name, rec.Holder.PID, aerr)
 				}
@@ -838,6 +876,28 @@ func (f *fence) stopHelper(ctx context.Context, e *fenceEntry) error {
 		if err := helper.WaitGone(vctx, f.procs, c.PID, c.StartTime); err != nil {
 			return fmt.Errorf("the network helper's stack child (pid %d) is not verified gone: %w", c.PID, err)
 		}
+	}
+	return nil
+}
+
+// lostStop verifies, by the record alone, a stop whose answer a verified
+// helper this server did not start never gave (stopErr): the holder exits
+// with vfkit, which the caller stopped first, and may close the connection
+// before answering. It waits, with a time of its own, for the holder and
+// the stack child the record names to be gone by pid and start time; a
+// record naming no holder or child, or one still running or not
+// verifiable, keeps stopErr (P2). Nothing is signalled.
+func (f *fence) lostStop(ctx context.Context, rec *fenceRecord, stopErr error) error {
+	if rec.Holder == nil || rec.Child == nil {
+		return fmt.Errorf("%w; the record names no holder and stack child to verify", stopErr)
+	}
+	vctx, cancel := context.WithTimeout(ctx, f.verifyTimeout)
+	defer cancel()
+	if err := helper.WaitGone(vctx, f.procs, rec.Holder.PID, rec.Holder.StartTime); err != nil {
+		return fmt.Errorf("%w; the network helper (pid %d) is not verified gone: %v", stopErr, rec.Holder.PID, err)
+	}
+	if err := helper.WaitGone(vctx, f.procs, rec.Child.PID, rec.Child.StartTime); err != nil {
+		return fmt.Errorf("%w; the network helper's stack child (pid %d) is not verified gone: %v", stopErr, rec.Child.PID, err)
 	}
 	return nil
 }
@@ -1123,6 +1183,10 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 			conn.Close()
 			conn = nil
 		}
+	} else {
+		// A failed adoption yields no connection, whatever came back with
+		// the error (a typed nil inside the interface is not nil).
+		conn = nil
 	}
 	if aerr == nil {
 		if err := f.childHint(e, st); err != nil {

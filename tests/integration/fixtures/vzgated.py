@@ -258,7 +258,7 @@ ADMIT_TRIP_ROLES = frozenset({"lan", "tailnet", "bridge", "other"})
 # never a private, host or tailnet address, and the gateway's resolver
 # withholds A answers in blocked ranges.
 ISOLATED_WORKS = frozenset({
-    "w-https", "w-http", "w-other-address", "w-download", "w-http2", "w-stream", "w-websocket", "w-port-rule",
+    "w-https", "w-http", "w-download", "w-http2", "w-stream", "w-websocket", "w-port-rule",
     "w-git", "w-dns-gateway", "w-dns-hardcoded", "w-dns-tcp",
     "n-unlisted-https", "n-unlisted-http", "n-unlisted-sni", "n-unlisted-host-http", "n-unlisted-port",
     "n-raw-https", "n-raw-http", "n-second-host", "n-no-sni",
@@ -295,15 +295,27 @@ def expect_in(probe: G.Probe, mode: str) -> str:
     if mode == "none":
         return G.FAILS
     if mode == "isolated":
+        if probe.id in GATED_ONLY:
+            raise ValueError(f"{probe.id} runs only in gated (GATED_ONLY): it has no isolated expectation")
         return G.WORKS if probe.id in ISOLATED_WORKS else G.FAILS
     raise ValueError(f"no expectation for mode {mode!r}")
 
 
+# Probes whose premise is the gate's redial by name: isolated dials the
+# address the guest asked (P3), so `w-other-address` (an allowed name sent to
+# another address) reaches that other address there, not the named host;
+# isolated's opaque dial to a public address is `n-raw-https`/`n-raw-http`.
+GATED_ONLY = frozenset({"w-other-address"})
+
+
 def runs_in(probe: G.Probe, mode: str) -> bool:
     """Whether the per-mode table runs probe in a shed of mode: the
-    built-in-set probes only in a gated shed of those sets."""
+    built-in-set probes only in a gated shed of those sets, and the probes
+    of the gate's redial by name only in gated."""
     if mode == "gated":
         return True
+    if mode == "isolated" and probe.id in GATED_ONLY:
+        return False
     return not (probe.needs - {"root"})
 
 
