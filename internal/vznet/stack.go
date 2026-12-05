@@ -407,13 +407,21 @@ func (st *Stack) revokeOutput() {
 // generation N is never written once N+1 is applied. It reports whether
 // it was written.
 func (st *Stack) emitFor(gen uint64, src, dst netip.Addr, proto uint8, payload []byte) bool {
+	return st.emitUnder(gen, ModeIsolated, src, dst, proto, payload)
+}
+
+// emitUnder writes a reply to the guest only while the state it was
+// checked under (gen, mode) still holds, under the state-change barrier:
+// the relays' replies (isolated) and the gate's DNS answers (isolated and
+// gated). It reports whether it was written.
+func (st *Stack) emitUnder(gen uint64, mode Mode, src, dst netip.Addr, proto uint8, payload []byte) bool {
 	if hook := beforeRelayEmit.Load(); hook != nil {
 		(*hook)()
 	}
 	st.emitMu.RLock()
 	defer st.emitMu.RUnlock()
-	mode, g, ok := st.snapshot()
-	if !ok || g != gen || mode != ModeIsolated {
+	m, g, ok := st.snapshot()
+	if !ok || g != gen || m != mode {
 		return false
 	}
 	return st.emit(st.guestMAC, src, dst, proto, payload, st.outCancel)
@@ -739,13 +747,13 @@ func (st *Stack) udpIn(src, dst netip.AddrPort, payload, quote []byte) {
 		st.icmpError(codePortUnreachable, quote)
 	case ModeGated:
 		if dst.Port() == 53 {
-			st.answerDNS(src, dst, payload)
+			st.answerDNS(gen, mode, src, dst, payload)
 			return
 		}
 		st.icmpError(codeAdminProhibited, quote)
 	case ModeIsolated:
 		if dst.Port() == 53 && dst.Addr() == GatewayIP {
-			st.answerDNS(src, dst, payload)
+			st.answerDNS(gen, mode, src, dst, payload)
 			return
 		}
 		st.udp.send(gen, src.Port(), dst, payload)
@@ -790,8 +798,10 @@ func (st *Stack) serveSNTP(src netip.AddrPort, payload []byte) {
 }
 
 // answerDNS answers a guest's query through the gate's resolver, off the
-// link's read loop; the answer comes from the address the guest asked.
-func (st *Stack) answerDNS(src, dst netip.AddrPort, q []byte) {
+// link's read loop; the answer comes from the address the guest asked, and
+// is written only while the state it was asked under (gen, mode) holds:
+// none after a change (to none, say) has been applied.
+func (st *Stack) answerDNS(gen uint64, mode Mode, src, dst netip.AddrPort, q []byte) {
 	select {
 	case st.dnsSem <- struct{}{}:
 	default:
@@ -802,7 +812,7 @@ func (st *Stack) answerDNS(src, dst netip.AddrPort, q []byte) {
 	go func() {
 		defer func() { <-st.dnsSem }()
 		if resp := st.gate.AnswerDNS(src.Addr(), q); resp != nil {
-			st.emitUDP(dst, src, resp)
+			st.emitUnder(gen, mode, dst.Addr(), src.Addr(), protoUDP, buildUDP(dst, src, resp))
 		}
 	}()
 }

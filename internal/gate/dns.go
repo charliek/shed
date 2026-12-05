@@ -186,7 +186,8 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 
 	// Decide against the current state; an A lookup is registered first so
 	// that a SetState that takes the name away cancels it.
-	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget())
+	ups := g.res.current()
+	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget(ups))
 	defer cancel()
 	cur, verdict, t := g.claimQuery(s, src, name, q.Qtype == dns.TypeA, cancel)
 	if cur == nil {
@@ -204,7 +205,7 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 		return packDNS(req, resp, udp)
 	}
 
-	res, err := g.res.lookupA(lctx, name)
+	res, err := g.res.lookupA(lctx, ups, name)
 	now := g.now()
 	lifetime := clampDur(time.Duration(res.ttl)*time.Second, g.lim.MemoryMinTTL, g.lim.MemoryMaxTTL)
 	if err != nil {

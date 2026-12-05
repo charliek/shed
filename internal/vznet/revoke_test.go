@@ -600,3 +600,89 @@ func TestHandshakeRegistrationAfterRevocation(t *testing.T) {
 		t.Fatal("the handshake registered")
 	}
 }
+
+// slowCloseConn is a blockConn whose Close waits for the test: a flow's
+// socket caught being closed.
+type slowCloseConn struct {
+	*blockConn
+	closing chan struct{} // closed when Close is entered
+	release chan struct{}
+	enter   sync.Once
+}
+
+func newSlowCloseConn() *slowCloseConn {
+	return &slowCloseConn{blockConn: newBlockConn(false), closing: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (c *slowCloseConn) Close() error {
+	c.enter.Do(func() { close(c.closing) })
+	<-c.release
+	return c.blockConn.Close()
+}
+
+// A flow being retired (its peer no longer allowed, or idle past its
+// timeout) stays visible to a state change until its socket is closed:
+// closeAll does not return while a retiring flow's socket is still open,
+// so no queued datagram leaves after the change.
+func TestRetiringUDPFlowVisibleToRevocation(t *testing.T) {
+	closeAllWaits := func(t *testing.T, w *world, sc *slowCloseConn) {
+		t.Helper()
+		select {
+		case <-sc.closing:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the flow was not retired")
+		}
+		done := make(chan struct{})
+		go func() {
+			w.st.udp.closeAll()
+			close(done)
+		}()
+		select {
+		case <-done:
+			t.Fatal("closeAll returned with a retiring flow's socket still open")
+		case <-time.After(200 * time.Millisecond):
+		}
+		close(sc.release)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("closeAll did not return once the socket closed")
+		}
+		if !sc.isClosed() {
+			t.Fatal("the retired flow's socket is open")
+		}
+	}
+	t.Run("peer no longer allowed", func(t *testing.T) {
+		w := newWorld(t)
+		w.st.udp.recheck = 50 * time.Millisecond
+		dst := ap(pubA, 9999)
+		sc := newSlowCloseConn()
+		w.fakeConn(dst, sc)
+		w.up(w.state(ModeIsolated))
+		w.send(udpFrame(ap(GuestIP, 30000), dst, []byte("one")))
+		if !eventually(2*time.Second, func() bool { return sc.entered.Load() == 1 }) {
+			t.Fatal("the send did not start")
+		}
+		w.hosts.set(pubA) // the checker retires the flow
+		closeAllWaits(t, w, sc)
+	})
+	t.Run("idle past its timeout", func(t *testing.T) {
+		w := newWorld(t)
+		clock := &fakeClock{t: time.Now()}
+		w.st.udp.now = clock.now
+		w.st.udp.recheck = time.Hour
+		dst := ap(pubA, 9999)
+		sc := newSlowCloseConn()
+		w.fakeConn(dst, sc)
+		w.up(w.state(ModeIsolated))
+		src := ap(GuestIP, 30000)
+		w.send(udpFrame(src, dst, []byte("one")))
+		if !eventually(2*time.Second, func() bool { return sc.entered.Load() == 1 }) {
+			t.Fatal("the send did not start")
+		}
+		w.fakeConn(dst, newBlockConn(false)) // the replacement flow's socket
+		clock.add(udpIdle + time.Second)
+		w.send(udpFrame(src, dst, []byte("two"))) // retires the idle flow
+		closeAllWaits(t, w, sc)
+	})
+}

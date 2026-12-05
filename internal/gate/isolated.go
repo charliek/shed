@@ -327,14 +327,15 @@ func (g *Gate) answerIsolated(ctx context.Context, s *shed, src netip.Addr, req,
 	// The lookup is registered so that a state that takes the shed away
 	// (or makes it no longer isolated) cancels it, and gets no answer. It
 	// stays registered until the answer is packed.
-	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget())
+	ups := g.res.current()
+	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget(ups))
 	defer cancel()
 	t, _ := g.openIsolated(src, s, netip.AddrPort{}, true, cancel)
 	if t == nil {
 		return nil
 	}
 	defer g.release(t)
-	in, err := g.res.query(lctx, dns.Fqdn(q.Name), q.Qtype)
+	in, err := g.res.query(lctx, ups, dns.Fqdn(q.Name), q.Qtype)
 	// Filter under the current exceptions, then check they still hold: a
 	// state applied while filtering (which may read the host's addresses)
 	// is filtered for again, and a shed gone or no longer isolated gets no

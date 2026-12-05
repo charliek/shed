@@ -55,11 +55,19 @@ type stackNet struct {
 }
 
 // Apply applies ps through the stack. A gated state opens the shed's audit
-// file first: if it cannot be opened, nothing is applied (the shed stays as
-// it was: closed at start), as the gate refuses to run without its audit
-// log.
+// file first: if it cannot be opened, the gated policy is not applied, as
+// the gate refuses to run without its audit log. With no state applied yet
+// nothing is (the stack stays closed and reads nothing); after an earlier
+// state, none's is applied at the requested generation instead, so the
+// generation reported applied is the one the stack runs, and the earlier
+// state (an isolated one, say) does not go on forwarding under it.
 func (n *stackNet) Apply(ps *helper.ParsedState) (bool, error) {
 	if err := n.sink.setMode(ps.Mode); err != nil {
+		if _, gen := n.st.PolicyActive(); gen > 0 {
+			if aerr := n.st.Apply(vznet.State{Generation: ps.Generation, Mode: vznet.ModeNone}); aerr != nil {
+				return false, errors.Join(err, aerr)
+			}
+		}
 		return false, err
 	}
 	err := n.st.Apply(vznet.State{

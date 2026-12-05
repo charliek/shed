@@ -750,6 +750,17 @@ func (c *Client) StopShed(ctx context.Context, name string) (*config.Shed, error
 	// shed of the name never reaches a replacement's run.
 	c.deliverySvc.EndShed(name, meta.ID)
 
+	// A restricted shed recorded stopped (its VM gone) whose teardown was
+	// kept (P2) has its teardown retried by the stop, under this lock, as
+	// the watch retries it: the shed is kept either way, and its status
+	// shows the error until the teardown is verified.
+	if meta.Status != config.StatusRunning && restrictedMode(meta.NetworkProfile) && c.fence.keptEntry(meta.Name, meta.CreatedAt) {
+		if err := c.teardownRestricted(ctx, meta, false); err != nil {
+			return nil, &fenceTeardownError{err: err}
+		}
+		return metadataToShed(meta, ""), nil
+	}
+
 	return c.stopShedLocked(ctx, meta, stopGraceful)
 }
 

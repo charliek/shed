@@ -42,8 +42,31 @@ func TestRealSubcommandSpawnsAHolder(t *testing.T) {
 		t.Fatalf("launch: %v", err)
 	}
 	defer func() {
-		_ = l.Stop(ctx)
-		<-l.Exited
+		// Bounded, on a context of its own (the test's may be spent): a
+		// holder still running is stopped, then killed through its own
+		// process if it does not exit, and never waited for without end.
+		select {
+		case <-l.Exited:
+			return
+		default:
+		}
+		cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer ccancel()
+		if err := l.Stop(cctx); err != nil {
+			t.Errorf("cleanup: stopping the holder: %v", err)
+		}
+		select {
+		case <-l.Exited:
+			return
+		case <-time.After(10 * time.Second):
+		}
+		t.Errorf("cleanup: the holder did not exit after its stop; killing it")
+		l.Kill()
+		select {
+		case <-l.Exited:
+		case <-time.After(10 * time.Second):
+			t.Errorf("cleanup: the holder was not reaped after SIGKILL")
+		}
 	}()
 	s, err := l.Status(ctx)
 	if err != nil || s.ChildPID == 0 || s.ChildBuild != vzstack.Build() || s.ChildPath != bin {

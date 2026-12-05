@@ -210,3 +210,47 @@ func TestNoNegativeControlInThisBuild(t *testing.T) {
 		t.Fatalf("build %q", Build())
 	}
 }
+
+// A gated state whose audit file cannot be opened, after an isolated one:
+// the generation reported is the one the stack runs, and it is none's (DNS
+// at the gateway REFUSED), not the isolated state going on under it.
+func TestFailedGatedApplyAfterIsolatedRunsNone(t *testing.T) {
+	n, guest := newNet(t, filepath.Join(t.TempDir(), "missing", "dir", "audit.jsonl"))
+	if active, err := n.Apply(&helper.ParsedState{Generation: 1, Mode: helper.ModeIsolated, Identity: alpha}); err != nil || !active {
+		t.Fatalf("isolated: %v %v", active, err)
+	}
+	if err := n.Start(); err != nil {
+		t.Fatal(err)
+	}
+	active, err := n.Apply(&helper.ParsedState{Generation: 2, Mode: helper.ModeGated, Identity: alpha, Gated: gatedPolicy(t)})
+	if err == nil || active {
+		t.Fatalf("a gated state with no audit file: %v %v", active, err)
+	}
+	if _, gen := n.(*stackNet).st.PolicyActive(); gen != 2 {
+		t.Fatalf("the stack runs generation %d, the holder is told 2", gen)
+	}
+	if _, err := guest.Write(dnsQuery(t, "any.example.test")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_ = guest.SetReadDeadline(deadline)
+		k, err := guest.Read(buf)
+		if err != nil {
+			t.Fatalf("no answer to the query: %v", err)
+		}
+		if k < 14+20+8 || buf[12] != 0x08 || buf[13] != 0x00 || buf[14+9] != 17 {
+			continue // not UDP over IPv4 (DHCP, ARP)
+		}
+		ihl := int(buf[14]&0x0f) * 4
+		m := new(dns.Msg)
+		if m.Unpack(buf[14+ihl+8:k]) != nil || !m.Response {
+			continue
+		}
+		if m.Rcode != dns.RcodeRefused {
+			t.Fatalf("the gateway answered %s, not none's REFUSED", dns.RcodeToString[m.Rcode])
+		}
+		return
+	}
+}

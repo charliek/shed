@@ -318,6 +318,12 @@ func New(cfg Config) (*Gate, error) {
 		if !p.IsValid() {
 			return nil, errors.New("gate: an Unreachable range is not a valid prefix")
 		}
+		// The guard checks unmapped IPv4 addresses, which an IPv6 (or
+		// IPv4-mapped) prefix never contains: such a range would refuse
+		// nothing.
+		if !p.Addr().Is4() {
+			return nil, fmt.Errorf("gate: Unreachable range %s is not an IPv4 prefix", p)
+		}
 	}
 	now := cfg.Now
 	if now == nil {
@@ -687,8 +693,9 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 	if ctx.Err() != nil {
 		return nil, netip.AddrPort{}, ReasonRevoked
 	}
-	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget())
-	res, err := g.res.lookupA(lctx, name)
+	ups := g.res.current()
+	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget(ups))
+	res, err := g.res.lookupA(lctx, ups, name)
 	cancel()
 	if ctx.Err() != nil {
 		return nil, netip.AddrPort{}, ReasonRevoked

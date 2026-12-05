@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1610,5 +1611,139 @@ func TestSystemHelpersAdoptFailureIsNilConn(t *testing.T) {
 	conn, err = systemHelpers{procs: procs}.Adopt(context.Background(), helper.Identity{})
 	if err == nil || conn != nil {
 		t.Fatalf("an incomplete record: conn %#v, err %v", conn, err)
+	}
+}
+
+// A resolver change whose push cannot read the shed's metadata (a
+// transient failure) stays pending: the watch pushes it once the metadata
+// reads, though the resolvers have not changed again.
+func TestFenceResolverPushRetriedAfterAMetadataFailure(t *testing.T) {
+	e := newFenceEnv(t, nil)
+	e.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	if _, err := e.startShed("box"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
+	conn := e.helpers.conn(rec.Holder.PID)
+	info := e.f.shedInfo
+	var fail atomic.Bool
+	e.f.shedInfo = func(name string) (*fenceShed, error) {
+		if fail.Load() {
+			return nil, errors.New("metadata: input/output error")
+		}
+		return info(name)
+	}
+	fail.Store(true)
+	e.mu.Lock()
+	e.scutil = "DNS configuration\n\nresolver #1\n  nameserver[0] : 203.0.113.9\n"
+	e.mu.Unlock()
+	e.f.refreshResolvers(e.ctx)
+	if n := len(conn.sent()); n != 1 {
+		t.Fatalf("pushed %d states with the metadata unreadable", n)
+	}
+	fail.Store(false)
+	e.f.refreshResolvers(e.ctx) // the same list: no change
+	e.f.retry(e.ctx)
+	s := conn.sent()
+	if len(s) != 2 || !slices.Equal(s[1].Upstreams, []string{"203.0.113.9:53"}) {
+		t.Fatalf("the pending push was not made: %+v", s)
+	}
+	e.f.retry(e.ctx)
+	if n := len(conn.sent()); n != 2 {
+		t.Errorf("pushed again once delivered: %d states", n)
+	}
+}
+
+// A state that never reached the holder (the call gave up before its
+// request was written, the connection still up) is not recorded as
+// delivered: it stays pending and the watch sends it; the fence is not
+// reported open on the older generation meanwhile.
+func TestFenceUndeliveredStateStaysPending(t *testing.T) {
+	e := newFenceEnv(t, nil)
+	e.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	if _, err := e.startShed("box"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
+	conn := e.helpers.conn(rec.Holder.PID)
+	conn.mu.Lock()
+	conn.hangState = true // the call gives up on its context, unsent
+	conn.mu.Unlock()
+	e.mu.Lock()
+	e.scutil = "DNS configuration\n\nresolver #1\n  nameserver[0] : 203.0.113.9\n"
+	e.mu.Unlock()
+	e.f.refreshResolvers(e.ctx)
+	e.f.mu.Lock()
+	en := e.f.entries[fenceKey("box", fenceT0)]
+	pending := en.pushPending
+	e.f.mu.Unlock()
+	if !pending {
+		t.Fatal("an undelivered state was recorded as delivered")
+	}
+	sh := &config.Shed{Name: "box", CreatedAt: fenceT0, NetworkProfile: config.NetworkProfileIsolated, Status: config.StatusRunning}
+	if st, _, ok := e.f.fenceShedState(sh); ok && st == config.FenceStateOpen {
+		t.Error("reported open on a generation the server has moved past")
+	}
+	conn.mu.Lock()
+	conn.hangState = false
+	conn.mu.Unlock()
+	e.f.retry(e.ctx)
+	s := conn.sent()
+	if len(s) != 2 || !slices.Equal(s[1].Upstreams, []string{"203.0.113.9:53"}) {
+		t.Fatalf("the pending state was not sent: %+v", s)
+	}
+	if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
+		t.Errorf("after delivery: %q %v", st, ok)
+	}
+}
+
+// A record a rescan reads again (once unreadable, or listed while the
+// records directory was not) stays blocked until the rescan holds it under
+// its shed's lock: a start in between is refused, never launched over the
+// helper the record names.
+func TestFenceRescanKeepsTheRecordBlockedUntilHeld(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := e1.recordPath("box", fenceT0)
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1.die()
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e2.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.f.start(e2.ctx)
+	if err := os.WriteFile(path, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Between the rescan's listing and its lock: what a start sees.
+	prev := e2.f.tryLock
+	var between error
+	e2.f.tryLock = func(name string) (func(), bool) {
+		between = e2.f.checkNoRecord("box", fenceT0, "start")
+		return prev(name)
+	}
+	e2.f.retry(e2.ctx)
+	e2.f.tryLock = prev
+	if !errors.Is(between, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("a start between the rescan's read and its hold: %v", between)
+	}
+	waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+	e2.f.mu.Lock()
+	left := len(e2.f.unreadable)
+	e2.f.mu.Unlock()
+	if left != 0 {
+		t.Errorf("%d records still blocked once held", left)
 	}
 }

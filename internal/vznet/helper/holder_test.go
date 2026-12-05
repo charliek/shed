@@ -34,6 +34,13 @@ type scriptedChild struct {
 	// hello; mute makes it never answer the hello.
 	deaf bool
 	mute bool
+	// stuck: SIGKILL does not end it (it is never reaped). cutPipe: after
+	// its hello it closes its end of the pipe and keeps running. garbage:
+	// after its hello it sends a message the holder cannot read and keeps
+	// reading its pipe.
+	stuck   bool
+	cutPipe bool
+	garbage bool
 	// helloVfkit is the vfkit pid its hello carried.
 	helloVfkit atomic.Int64
 	release    chan struct{}
@@ -69,6 +76,16 @@ func (c *scriptedChild) run() {
 	if c.deaf {
 		<-c.exited
 		return
+	}
+	if c.cutPipe {
+		_ = c.conn.Close()
+		<-c.exited
+		return
+	}
+	if c.garbage {
+		if err := p.send(&pipeMsg{}); err != nil { // a message with no type
+			return
+		}
 	}
 	for {
 		m, err := p.recv()
@@ -133,7 +150,11 @@ func (s *spawner) spawn(h *Holder, path string) (*childProc, error) {
 	}
 	s.children = append(s.children, sc)
 	go sc.run()
-	c := &childProc{pid: sc.pid, start: 1, path: path, pipe: newPipe(a), exited: sc.exited, kill: sc.exit, startedAt: time.Now()}
+	kill := sc.exit
+	if sc.stuck {
+		kill = func() {}
+	}
+	c := &childProc{pid: sc.pid, start: 1, path: path, pipe: newPipe(a), exited: sc.exited, kill: kill, startedAt: time.Now()}
 	c.readPipe()
 	go func() {
 		<-sc.exited
@@ -1072,5 +1093,113 @@ func TestACallGivesUpOnItsContext(t *testing.T) {
 	case g := <-sp.child(1).states:
 		t.Fatalf("the child got generation %d", g)
 	default:
+	}
+}
+
+// A stop owns its answer: vfkit exiting between the stop's decision and
+// the write of its answer (the server stops vfkit first) does not close
+// the connection before the answer naming the child it reaped is written.
+func TestStopAnswerWrittenBeforeShutdownClosesIt(t *testing.T) {
+	sp := &spawner{}
+	var vp *vfkitProcs
+	ip := startInproc(t, sp, func(c *HolderConfig) {
+		vp = newVfkitProcs("virtio-net,unixSocketPath=" + NICPath(c.Dir))
+		c.Procs = vp
+	})
+	if _, err := ip.k.SetVfkit(ip.ctx(), vp.identity()); err != nil {
+		t.Fatalf("set_vfkit: %v", err)
+	}
+	testHookStopAnswered = func() {
+		close(vp.exit)                     // vfkit exits now
+		time.Sleep(300 * time.Millisecond) // the holder's shutdown runs meanwhile
+	}
+	t.Cleanup(func() { testHookStopAnswered = nil })
+	var r StopResult
+	if err := ip.k.do(ip.ctx(), CallStop, nil, &r, false); err != nil {
+		t.Fatalf("the stop's answer was lost: %v", err)
+	}
+	if r.ChildPID != sp.child(1).pid {
+		t.Fatalf("the stop's answer names child %d, want %d", r.ChildPID, sp.child(1).pid)
+	}
+	if _, ok := ip.waitEnded(5 * time.Second); !ok {
+		t.Fatal("the holder did not end")
+	}
+}
+
+// A child whose control pipe the holder can no longer read (it sent what
+// does not parse) is retired, by the pipe's close, and a successor takes
+// the stored state; never two at once.
+func TestChildWithABrokenPipeIsRetired(t *testing.T) {
+	sp := &spawner{configure: func(n int, c *scriptedChild) { c.garbage = n == 1 }}
+	ip := startInproc(t, sp, func(c *HolderConfig) { c.BackoffMin, c.BackoffMax = 20*time.Millisecond, 20*time.Millisecond })
+	select {
+	case <-sp.child(1).exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the child whose pipe broke still runs")
+	}
+	eventually(t, 5*time.Second, "a successor", func() bool { return sp.count() == 2 && ip.status().ChildPID == sp.child(2).pid })
+	r, err := ip.k.SetShedState(ip.ctx(), noneState(1))
+	if err != nil || !r.PolicyActive {
+		t.Fatalf("the successor's state: %+v, %v", r, err)
+	}
+	if sp.overlap {
+		t.Fatal("two children ran at once")
+	}
+}
+
+// A child that could not be told vfkit's pid and is not reaped after
+// SIGKILL: the registration is reported incomplete (an error, the network
+// closed), the identity kept for the next child's hello.
+func TestVfkitPIDUndeliveredAndChildNotReaped(t *testing.T) {
+	sp := &spawner{configure: func(n int, c *scriptedChild) {
+		if n == 1 {
+			c.cutPipe, c.stuck = true, true
+			t.Cleanup(c.exit)
+		}
+	}}
+	var vp *vfkitProcs
+	ip := startInproc(t, sp, func(c *HolderConfig) {
+		vp = newVfkitProcs("virtio-net,unixSocketPath=" + NICPath(c.Dir))
+		c.Procs = vp
+		c.reapWait = 100 * time.Millisecond
+	})
+	_, err := ip.k.SetVfkit(ip.ctx(), vp.identity())
+	if Code(err) != CodeChildFailed {
+		t.Fatalf("set_vfkit with the child neither told nor reaped: %v (code %q)", err, Code(err))
+	}
+	s := ip.status()
+	if s.PolicyActive || s.ChildError == "" || s.Vfkit == nil || s.Vfkit.PID != vp.pid {
+		t.Fatalf("status: %+v", s)
+	}
+	if sp.count() != 1 {
+		t.Fatalf("%d children started while the first is not reaped", sp.count())
+	}
+}
+
+// A child that does not apply a state and is not reaped after SIGKILL is
+// not reported killed: the answer and the status say it is not verified
+// gone, and no successor starts.
+func TestApplyTimeoutWithTheChildNotReaped(t *testing.T) {
+	sp := &spawner{configure: func(n int, c *scriptedChild) {
+		if n == 1 {
+			c.hold, c.stuck = true, true
+			t.Cleanup(c.exit)
+		}
+	}}
+	ip := startInproc(t, sp, func(c *HolderConfig) {
+		c.ApplyTimeout = 200 * time.Millisecond
+		c.reapWait = 100 * time.Millisecond
+	})
+	_, err := ip.k.SetShedState(ip.ctx(), noneState(1))
+	if Code(err) != CodeNotApplied || !strings.Contains(err.Error(), "not verified gone") {
+		t.Fatalf("set_shed_state: %v", err)
+	}
+	s := ip.status()
+	if s.PolicyActive || !strings.Contains(s.ChildError, "not verified gone") || s.ChildPID != sp.child(1).pid {
+		t.Fatalf("status: %+v", s)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if sp.count() != 1 {
+		t.Fatalf("%d children started while the first is not reaped", sp.count())
 	}
 }

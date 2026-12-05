@@ -111,6 +111,11 @@ class Run:
     open_sources: set = field(default_factory=set)
     tripwire: Optional[VG.MacTripwire] = None
     created: list = field(default_factory=list)
+    # The server last started and not yet verified: what it was started
+    # with (its binary and config), kept apart from the last verified
+    # identity so a restore can find it (a start whose verification timed
+    # out may still come up).
+    pending: Optional[SM.Expect] = None
 
     def open_variables(self) -> dict:
         """The variables as the open shed's controls use them: its gateway
@@ -248,12 +253,13 @@ def restart_server(run: Run, binary: Optional[str] = None, config: Optional[str]
             while_stopped()
     finally:
         expect = dataclasses.replace(run.expect, config=config, binary=binary)
+        run.pending = expect
         SM.start(expect, binary, config, old.env)
         try:
             new = SM.wait_verified(expect, (binary,), old.pid)
         except ValueError as e:
             pytest.fail(str(e))
-        run.identity, run.expect, run.binaries = new, expect, (binary,)
+        run.identity, run.expect, run.binaries, run.pending = new, expect, (binary,), None
         # Ready only once the CLI lists through it; never return a restart
         # the CLI cannot use.
         deadline = time.monotonic() + 60
@@ -271,13 +277,35 @@ def restart_server(run: Run, binary: Optional[str] = None, config: Optional[str]
     return old, new
 
 
+def running_server(run: Run) -> Optional[SM.Identity]:
+    """The server running now, verified as the last verified one's
+    expectation or as the one last started and not yet verified
+    (run.pending), given the time a start gets when only the latter can be
+    it; None when neither verifies."""
+    t = run.target
+
+    def allowed(exp: SM.Expect) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(b for b in (t.binary, t.binary2, t.control_binary, exp.binary) if b))
+
+    for exp in [run.expect] + ([run.pending] if run.pending else []):
+        try:
+            return SM.verify(dataclasses.replace(exp), allowed(exp))
+        except (ValueError, OSError):
+            continue
+    if run.pending is not None:
+        try:
+            return SM.wait_verified(run.pending, allowed(run.pending), run.identity.pid, timeout=60)
+        except ValueError:
+            return None
+    return None
+
+
 def restore_server(run: Run) -> None:
     """Back on the run's own binary and config, whatever runs now."""
     t = run.target
-    try:
-        got = SM.verify(dataclasses.replace(run.expect), tuple(b for b in (t.binary, t.binary2, t.control_binary) if b))
-    except (ValueError, OSError):
-        got = None
+    got = running_server(run)
+    if got is not None:
+        run.pending = None
     if got is not None and got.exe == os.path.realpath(t.binary) and got.config == os.path.realpath(t.config):
         run.identity = got
         run.expect = dataclasses.replace(run.expect, binary=t.binary, config=t.config)
@@ -294,12 +322,13 @@ def restore_server(run: Run) -> None:
     if any(MP.tcp_listeners(p) for p in (t.https_port, t.ssh_port)):
         pytest.fail("an unverifiable process holds the server's ports: not starting another; put it back by hand")
     expect = dataclasses.replace(run.expect, binary=t.binary, config=t.config)
+    run.pending = expect
     SM.start(expect, t.binary, t.config, run.identity.env)
     try:
         run.identity = SM.wait_verified(expect, (t.binary,), run.identity.pid)
     except ValueError as e:
         pytest.fail(f"putting the server back on {t.binary} and {t.config}: {e}")
-    run.expect, run.binaries = expect, (t.binary,)
+    run.expect, run.binaries, run.pending = expect, (t.binary,), None
 
 
 def record_of(run: Run, name: str) -> SM.Record:
@@ -1416,10 +1445,11 @@ def test_failure_rule_removed_by_restart_revokes_its_connection(run, tripwires_l
     finally:
         try:
             if written:
+                # The edited config goes only once the server is back on
+                # the run's own: a server that may still run on it keeps it.
                 restore_server(run)
-        finally:
-            if written:
                 SM.remove_file(edited, t.private_root)
+        finally:
             delete(run, name)
 
 
@@ -1667,11 +1697,16 @@ def test_negative_control_admit_all(run, gated_shed):
         pytest.skip("SHED_VZGATED_NEGATIVE_CONTROL does not name admit")
     trips = [VG.trip_probe(l) for l in run.tripwire.listeners]
     probes, rows, keys = control_rows(run, VG.control_probes("admit", CATALOGUE) + trips)
-    intact, intact_hits = run_probes_once(run, gated_shed, probes, rows, keys)
-    rec, holder, child, _ = helpers_of(run, gated_shed)
     incomplete = None
-    weakened, hits = {}, {}
+    intact, intact_hits, weakened, hits = {}, {}, {}, {}
+    holder = None
+    switched = False
     try:
+        # The baseline is part of the control: one that does not complete
+        # is an INVALID verdict too, before any restart.
+        intact, intact_hits = run_probes_once(run, gated_shed, probes, rows, keys)
+        rec, holder, child, _ = helpers_of(run, gated_shed)
+        switched = True
         restart_server(run, binary=t.control_binary)
         deadline = time.monotonic() + 60
         ctl = None
@@ -1689,14 +1724,16 @@ def test_negative_control_admit_all(run, gated_shed):
     except (Exception, pytest.fail.Exception) as e:  # noqa: BLE001 - becomes the INVALID verdict
         incomplete = f"the control run did not complete: {e}"
     finally:
-        restore_server(run)
-    deadline = time.monotonic() + 60
+        if switched:
+            restore_server(run)
     starts = []
-    while time.monotonic() < deadline:
-        starts = [s for s in VG.parse_child_starts(helper_log(run, gated_shed)) if s.holder == holder.pid]
-        if starts and "vznet_negctl" not in starts[-1].build:
-            break
-        time.sleep(1)
+    if switched:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            starts = [s for s in VG.parse_child_starts(helper_log(run, gated_shed)) if s.holder == holder.pid]
+            if starts and "vznet_negctl" not in starts[-1].build:
+                break
+            time.sleep(1)
     if incomplete:
         control_incomplete(run, "admit", probes, incomplete)
     assert starts and "vznet_negctl" not in starts[-1].build, f"the child is still the control build: {starts[-1:]}"
@@ -1715,10 +1752,12 @@ def test_negative_control_wildcard(run, gated_shed):
         control_incomplete(run, "wildcard", probes,
                            f"rule set(s) {t.wildcard_rules} lack {missing} (python -m fixtures.vzgated rule-sets)")
     name = f"itest-vzg-wild-{uuid.uuid4().hex[:6]}"
-    intact, intact_hits = run_probes_once(run, gated_shed, probes, rows, keys)
     incomplete = None
-    weakened, hits = {}, {}
+    intact, intact_hits, weakened, hits = {}, {}, {}, {}
     try:
+        # The baseline is part of the control: one that does not complete
+        # is an INVALID verdict too.
+        intact, intact_hits = run_probes_once(run, gated_shed, probes, rows, keys)
         create(run, name, "gated", t.wildcard_rules)
         weakened, hits = run_probes_once(run, name, probes, rows, keys)
     except (Exception, pytest.fail.Exception) as e:  # noqa: BLE001 - becomes the INVALID verdict

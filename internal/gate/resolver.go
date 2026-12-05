@@ -77,17 +77,19 @@ func (r *resolver) set(ups []string) {
 // covers each of them, stays bounded.
 const maxUpstreams = 8
 
-// lookupBudget bounds one lookup through the gate's resolver. By default
-// (Firecracker) it is twice UpstreamDNSTimeout, as it always was. A gate
-// that tries the next upstream on a SERVFAIL gets that for each upstream
-// (a UDP query and its TCP retry), so that the last one is reached when
-// the others time out.
-func (g *Gate) lookupBudget() time.Duration {
+// lookupBudget bounds one lookup through the gate's resolver over ups (the
+// list the lookup asks: one snapshot, taken before the budget, so a
+// SetUpstreams meanwhile cannot leave a longer list with a shorter
+// budget). By default (Firecracker) it is twice UpstreamDNSTimeout, as it
+// always was. A gate that tries the next upstream on a SERVFAIL gets that
+// for each upstream (a UDP query and its TCP retry), so that the last one
+// is reached when the others time out.
+func (g *Gate) lookupBudget(ups []string) time.Duration {
 	per := 2 * g.lim.UpstreamDNSTimeout
 	if !g.res.nextOnServfail {
 		return per
 	}
-	n := min(max(len(g.res.current()), 1), maxUpstreams)
+	n := min(max(len(ups), 1), maxUpstreams)
 	return time.Duration(n) * per
 }
 
@@ -101,23 +103,23 @@ func checkUpstreams(ups []string) error {
 	return nil
 }
 
-func (r *resolver) exchange(ctx context.Context, name string) (*dns.Msg, error) {
-	return r.query(ctx, name, dns.TypeA)
+func (r *resolver) exchange(ctx context.Context, ups []string, name string) (*dns.Msg, error) {
+	return r.query(ctx, ups, name, dns.TypeA)
 }
 
-// query asks the upstreams, in order, a question the gate built itself:
+// query asks the upstreams ups (a snapshot of current), in order, a question the gate built itself:
 // name (fully qualified) and qtype, recursion desired, EDNS0 at 1232 bytes.
 // A failure to reach one (a timeout included) tries the next, and so does
 // a SERVFAIL with nextOnServfail (when every one fails so, the last
 // SERVFAIL is the answer).
-func (r *resolver) query(ctx context.Context, name string, qtype uint16) (*dns.Msg, error) {
+func (r *resolver) query(ctx context.Context, ups []string, name string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(name, qtype)
 	m.RecursionDesired = true
 	m.SetEdns0(1232, false)
 	lastErr := errNoUpstream
 	var servfail *dns.Msg
-	for _, up := range r.current() {
+	for _, up := range ups {
 		if err := ctx.Err(); err != nil {
 			return nil, err // revoked or timed out: ask no one else
 		}
@@ -180,10 +182,10 @@ func exchangeOnce(ctx context.Context, c *dns.Client, m *dns.Msg, up string) (*d
 	return in, err
 }
 
-// lookupA resolves name (canonical, without the root dot).
-func (r *resolver) lookupA(ctx context.Context, name string) (lookupResult, error) {
+// lookupA resolves name (canonical, without the root dot) through ups.
+func (r *resolver) lookupA(ctx context.Context, ups []string, name string) (lookupResult, error) {
 	fq := dns.Fqdn(name)
-	in, err := r.exchange(ctx, fq)
+	in, err := r.exchange(ctx, ups, fq)
 	if err != nil {
 		return lookupResult{}, err
 	}

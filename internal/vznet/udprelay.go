@@ -124,9 +124,11 @@ func (r *udpRelay) send(gen uint64, guestPort uint16, dst netip.AddrPort, payloa
 	}
 	if f != nil && !f.touch(now, r.idle) {
 		// Idle past its timeout (a sleep, say): the old flow ends before
-		// this datagram counts, and the datagram opens a new one.
+		// this datagram counts, and the datagram opens a new one. Its
+		// socket is closed before it leaves the map, so a state change's
+		// closeAll never misses a socket still open.
+		f.shut()
 		delete(r.flows, key)
-		go f.shut()
 		f = nil
 	}
 	isNew := f == nil
@@ -151,14 +153,17 @@ func (r *udpRelay) send(gen uint64, guestPort uint16, dst netip.AddrPort, payloa
 	}
 }
 
-// remove forgets f (if it is still the flow at its key) and shuts it.
+// remove shuts f and then forgets it (if it is still the flow at its key):
+// while its socket may be open it stays where closeAll finds it (whose
+// shut then waits for this one's), so a state change never returns with a
+// retiring flow's socket open.
 func (r *udpRelay) remove(f *flow) {
+	f.shut()
 	r.mu.Lock()
 	if r.flows[f.key] == f {
 		delete(r.flows, f.key)
 	}
 	r.mu.Unlock()
-	f.shut()
 }
 
 // open dials f's destination through the guard and starts it, if the

@@ -681,3 +681,167 @@ def test_vz_tripwire_child_is_reaped_when_startup_fails(tmp_path, monkeypatch):
     assert tw._popen.poll() is not None, "the unpinned tripwire child still runs"
     tw.stop()
     assert not os.path.exists(tw.dir)
+
+
+# --- the server's start and restore (review findings 16-18) ---------------------
+
+
+def _start_expect(root: Path, pid_dir: Path) -> SM.Expect:
+    return _expect(str(root), pid_file=str(pid_dir / "server.pid"), log_path=str(root / "server.log"))
+
+
+def _launched(pid: int):
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{pid}\n", stderr="")
+    return calls, run
+
+
+def test_serverid_mac_start_refuses_before_launch_when_the_pid_file_cannot_be_written(tmp_path, monkeypatch):
+    """A pid directory that cannot be written stops the start before the
+    server is launched: never a new server behind a stale pid file."""
+    root = tmp_path.resolve()
+    calls, run = _launched(4242)
+    monkeypatch.setattr(SM.subprocess, "run", run)
+    with pytest.raises(OSError):
+        SM.start(_start_expect(root, root / "missing"), "/b/shed-server", "/c.yaml", {})
+    assert calls == []
+
+
+def test_serverid_mac_start_stops_the_server_when_publication_fails(tmp_path, monkeypatch):
+    """The pid is published by rename; a rename that fails after the launch
+    stops the server just started (verified as that process), leaves no
+    staging file and re-raises."""
+    root = tmp_path.resolve()
+    (root / "d").mkdir()
+    binary, config = "/b/shed-server", "/c.yaml"
+    calls, run = _launched(4242)
+    monkeypatch.setattr(SM.subprocess, "run", run)
+
+    def no_rename(src, dst):
+        raise OSError("rename refused")
+    monkeypatch.setattr(SM.os, "replace", no_rename)
+    proc = MP.Proc(pid=4242, start=1, argv=(binary, "serve", "--config", config), exe=binary)
+    monkeypatch.setattr(SM.MP, "read", lambda pid: proc)
+    monkeypatch.setattr(SM.MP, "executable", lambda pid: binary)
+    stopped = []
+    monkeypatch.setattr(SM.MP, "stop_verified", lambda p, timeout=30.0: stopped.append(p))
+    with pytest.raises(OSError, match="rename refused"):
+        SM.start(_start_expect(root, root / "d"), binary, config, {})
+    assert len(calls) == 1 and stopped == [proc]
+    assert list((root / "d").iterdir()) == []
+
+    # Another process at the pid: nothing is signalled, and the error says so.
+    stopped.clear()
+    other = MP.Proc(pid=4242, start=1, argv=("/usr/bin/other",), exe="/usr/bin/other")
+    monkeypatch.setattr(SM.MP, "read", lambda pid: other)
+    monkeypatch.setattr(SM.MP, "executable", lambda pid: "/usr/bin/other")
+    with pytest.raises(RuntimeError, match="not signalled"):
+        SM.start(_start_expect(root, root / "d"), binary, config, {})
+    assert stopped == [] and list((root / "d").iterdir()) == []
+
+
+def test_serverid_mac_start_publishes_the_pid(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    (root / "d").mkdir()
+    _, run = _launched(4242)
+    monkeypatch.setattr(SM.subprocess, "run", run)
+    assert SM.start(_start_expect(root, root / "d"), "/b/shed-server", "/c.yaml", {}) == 4242
+    assert (root / "d" / "server.pid").read_text() == "4242\n"
+    assert [p.name for p in (root / "d").iterdir()] == ["server.pid"]
+
+
+def _nv():
+    import test_network_gated_vz as NV  # the suite's helpers; its cases skip off the Mac
+    return NV
+
+
+class _Failed(Exception):
+    pass
+
+
+def _control_run(**target):
+    from types import SimpleNamespace
+    t = SimpleNamespace(controls=frozenset({"admit", "wildcard"}), control_binary="/b/ctl", wildcard_rules=("wild",),
+                        binary="/b/shed-server", binary2=None, config="/c.yaml", https_port=1, ssh_port=2,
+                        report_path="", control_verdict="", **target)
+    return SimpleNamespace(target=t, tripwire=SimpleNamespace(listeners=[]), hosts={"a": "x.test"}, variables={})
+
+
+@pytest.mark.parametrize("control", ["admit", "wildcard"])
+def test_vz_negative_control_baseline_that_times_out_is_invalid(monkeypatch, control):
+    """A baseline probe run that does not complete is the control's INVALID
+    verdict (not a bare error), and the admit control restores nothing it
+    did not switch."""
+    NV = _nv()
+    verdicts, restored = [], []
+
+    def finish(run, verdict):
+        verdicts.append(verdict)
+        raise _Failed(verdict.report)
+
+    def timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(["probe"], 30)
+    monkeypatch.setattr(NV, "finish_control", finish)
+    monkeypatch.setattr(NV, "control_rows", lambda run, probes: ([], [], {}))
+    monkeypatch.setattr(NV, "run_probes_once", timeout)
+    monkeypatch.setattr(NV, "restore_server", lambda run: restored.append(run))
+    monkeypatch.setattr(NV, "restart_server", lambda run, **kw: pytest.fail("restarted"))
+    monkeypatch.setattr(NV, "create", lambda *a: pytest.fail("created"))
+    monkeypatch.setattr(NV, "delete", lambda *a: None)
+    monkeypatch.setattr(NV, "shed", lambda *a, **kw: subprocess.CompletedProcess(
+        a, 0, stdout=json.dumps({"rule_sets": [{"name": "wild", "allow": [{"host": "*.test"}]}]}), stderr=""))
+    case = NV.test_negative_control_admit_all if control == "admit" else NV.test_negative_control_wildcard
+    with pytest.raises(_Failed):
+        case(_control_run(), "g")
+    assert len(verdicts) == 1 and verdicts[0].report.startswith(G.CONTROL_INVALID), verdicts
+    assert "TimeoutExpired" in verdicts[0].report or "timed out" in verdicts[0].report
+    assert restored == []
+
+
+def _identity(exe: str, config: str, pid: int = 7) -> SM.Identity:
+    return SM.Identity(proc=MP.Proc(pid=pid, start=1, argv=(exe, "serve", "--config", config), exe=exe), exe=exe,
+                       config=config, home="/h", env={}, cfg=None)
+
+
+def test_vz_restore_finds_the_server_started_but_not_verified(monkeypatch):
+    """A restart whose verification timed out leaves its expectation
+    pending: a restore verifies the server against it (not only the last
+    verified one) rather than taking it for an unverifiable process."""
+    NV = _nv()
+    run = _control_run()
+    t = run.target
+    run.expect = _expect("/s0", binary="/b/other", config="/c-edited.yaml")
+    run.pending = _expect("/s0", binary=t.binary, config=t.config)
+    run.identity = _identity("/b/other", "/c-edited.yaml", pid=5)
+    run.binaries = ("/b/other",)
+    seen = []
+
+    def verify(exp, binaries=()):
+        seen.append(exp.config)
+        if exp.config == t.config:
+            return _identity(t.binary, t.config, pid=9)
+        raise ValueError("not this one")
+    monkeypatch.setattr(NV.SM, "verify", verify)
+    monkeypatch.setattr(NV.SM, "start", lambda *a: pytest.fail("started another server"))
+    monkeypatch.setattr(NV.MP, "tcp_listeners", lambda port: {9})
+    monkeypatch.setattr(NV.os.path, "realpath", lambda p: p)
+    NV.restore_server(run)
+    assert seen == ["/c-edited.yaml", "/c.yaml"]
+    assert run.identity.pid == 9 and run.pending is None and run.expect.config == t.config
+
+    # Not up yet when the restore looks: it waits for the pending start.
+    run.expect = _expect("/s0", binary="/b/other", config="/c-edited.yaml")
+    run.pending = _expect("/s0", binary=t.binary, config=t.config)
+    run.identity = _identity("/b/other", "/c-edited.yaml", pid=5)
+    monkeypatch.setattr(NV.SM, "verify", lambda exp, binaries=(): (_ for _ in ()).throw(ValueError("down")))
+    waited = []
+
+    def wait_verified(exp, binaries, not_pid, timeout=90.0):
+        waited.append((exp.config, not_pid))
+        return _identity(t.binary, t.config, pid=11)
+    monkeypatch.setattr(NV.SM, "wait_verified", wait_verified)
+    NV.restore_server(run)
+    assert waited == [("/c.yaml", 5)] and run.identity.pid == 11 and run.pending is None

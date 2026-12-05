@@ -303,21 +303,17 @@ def stop(ident: Identity, timeout: float = 60.0) -> None:
 
 def start(expect: Expect, binary: str, config: str, env: Mapping[str, str]) -> int:
     """Start binary with config, detached in its own session, with env,
-    appending to the log; writes the pid file. Returns the pid."""
+    appending to the log; writes the pid file. Returns the pid.
+
+    The pid file's publication is prepared (its directory checked, a fresh
+    staging file created) before the server starts, so a pid directory that
+    cannot be written never leaves a new server running behind a pid file
+    that names the stopped one; a publication that still fails after the
+    start stops the server just started (verified as that process) before
+    the error is raised."""
     log = expect.log_path
     if not under(os.path.realpath(log), os.path.realpath(expect.private_root)):
         raise ValueError(f"the log {log} is not under the private root")
-    launcher = ("import os, subprocess, sys\n"
-                "binary, config, log = sys.argv[1:4]\n"
-                "out = open(log, 'ab')\n"
-                "p = subprocess.Popen([binary, 'serve', '--config', config], stdin=subprocess.DEVNULL, stdout=out,\n"
-                "                     stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)\n"
-                "print(p.pid)\n")
-    r = subprocess.run([sys.executable, "-c", launcher, binary, config, log], env=dict(env),
-                       capture_output=True, text=True, timeout=60)
-    if r.returncode != 0 or not r.stdout.strip().isdigit():
-        raise RuntimeError(f"starting {binary}: {r.stdout} {r.stderr}")
-    pid = int(r.stdout.strip())
     pid_dir = os.path.dirname(os.path.realpath(expect.pid_file))
     if not under(pid_dir, os.path.realpath(expect.private_root)) and pid_dir != os.path.realpath(expect.private_root):
         raise ValueError(f"the pid file {expect.pid_file} is not under the private root")
@@ -325,17 +321,63 @@ def start(expect: Expect, binary: str, config: str, env: Mapping[str, str]) -> i
     # symlink followed), then renamed over the pid file.
     tmp = os.path.join(pid_dir, f".{os.path.basename(expect.pid_file)}.{os.getpid()}.{time.monotonic_ns()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    pid = None
     try:
         with os.fdopen(fd, "w") as f:
+            launcher = ("import os, subprocess, sys\n"
+                        "binary, config, log = sys.argv[1:4]\n"
+                        "out = open(log, 'ab')\n"
+                        "p = subprocess.Popen([binary, 'serve', '--config', config], stdin=subprocess.DEVNULL, stdout=out,\n"
+                        "                     stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)\n"
+                        "print(p.pid)\n")
+            r = subprocess.run([sys.executable, "-c", launcher, binary, config, log], env=dict(env),
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode != 0 or not r.stdout.strip().isdigit():
+                raise RuntimeError(f"starting {binary}: {r.stdout} {r.stderr}")
+            pid = int(r.stdout.strip())
             f.write(f"{pid}\n")
         os.replace(tmp, os.path.join(pid_dir, os.path.basename(expect.pid_file)))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+    except BaseException as e:
+        _unlink_quiet(tmp)
+        if pid is not None:
+            problem = stop_started(pid, binary, config)
+            if problem:
+                raise RuntimeError(f"publishing the pid of the server just started failed ({e!r}), "
+                                   f"and it was not stopped: {problem}") from e
         raise
     return pid
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def stop_started(pid: int, binary: str, config: str, timeout: float = 60.0) -> str:
+    """Stop the server start() just launched as pid, once it is verified as
+    that process (`binary serve --config config`); "" when it is stopped
+    (or already gone), otherwise why it was not."""
+    try:
+        proc = MP.read(pid)
+    except MP.NoProcess:
+        return ""
+    except (OSError, ValueError) as e:
+        return f"pid {pid} cannot be read ({e}); not signalled"
+    try:
+        exe = MP.executable(pid)
+    except (MP.NoProcess, OSError, ValueError) as e:
+        # The process is there (read above): an executable that cannot be
+        # read is not proof it is gone.
+        return f"pid {pid}'s executable cannot be read ({e}); not signalled"
+    if os.path.realpath(exe) != os.path.realpath(binary) or argv_config(proc.argv) != config:
+        return f"pid {pid} is not `{binary} serve --config {config}` ({proc.describe()}); not signalled"
+    try:
+        MP.stop_verified(proc, timeout=timeout)
+    except (ValueError, RuntimeError) as e:
+        return str(e)
+    return ""
 
 
 def wait_verified(expect: Expect, binaries: tuple[str, ...], not_pid: int, timeout: float = 90.0) -> Identity:

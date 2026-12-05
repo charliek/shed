@@ -530,6 +530,29 @@ func TestGuardExceptions(t *testing.T) {
 	}
 }
 
+// An Unreachable range the guard could never match (an IPv6 or an
+// IPv4-mapped prefix: the guard checks unmapped IPv4 addresses) is refused
+// at New; an IPv4 one is taken.
+func TestUnreachableMustBeIPv4(t *testing.T) {
+	base := Config{ListenIP: loopback, Upstreams: []string{"127.0.0.1:53"}, HostAddrs: (&addrSource{}).read}
+	for _, p := range []string{"::ffff:192.168.127.0/120", "fd00::/8"} {
+		cfg := base
+		cfg.Unreachable = []netip.Prefix{netip.MustParsePrefix(p)}
+		if _, err := New(cfg); err == nil {
+			t.Errorf("Unreachable %s was taken", p)
+		}
+	}
+	cfg := base
+	cfg.Unreachable = []netip.Prefix{netip.MustParsePrefix("192.168.127.0/24")}
+	g, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why := g.guard.addrRefusal(netip.MustParseAddr("192.168.127.2")); why == "" {
+		t.Error("the IPv4 Unreachable range refused nothing")
+	}
+}
+
 // The guard's Control hook checks UDP dials as it checks TCP ones, and
 // refuses other networks.
 func TestGuardControlUDP(t *testing.T) {
@@ -789,7 +812,7 @@ func TestLookupBudgetReachesTheLastUpstream(t *testing.T) {
 		cfg.NextUpstreamOnServfail = true
 		cfg.Limits.UpstreamDNSTimeout = timeout
 	})
-	if b := e.g.lookupBudget(); b != 6*timeout {
+	if b := e.g.lookupBudget(e.g.Upstreams()); b != 6*timeout {
 		t.Fatalf("budget %v for three upstreams", b)
 	}
 	e.loadIsolated()
@@ -809,8 +832,55 @@ func TestLookupBudgetReachesTheLastUpstream(t *testing.T) {
 		cfg.Upstreams = append(slices.Clone(silent), up.addr)
 		cfg.Limits.UpstreamDNSTimeout = timeout
 	})
-	if b := def.g.lookupBudget(); b != 2*timeout {
+	if b := def.g.lookupBudget(def.g.Upstreams()); b != 2*timeout {
 		t.Fatalf("default budget %v", b)
+	}
+}
+
+// A lookup asks the list its budget was computed from: a SetUpstreams
+// between the two (a resolver change on VZ) neither stretches a
+// one-upstream budget over a longer list nor sends the lookup to upstreams
+// it was not budgeted for.
+func TestLookupAsksTheListItWasBudgetedFor(t *testing.T) {
+	var silent []string
+	var silentConns []net.PacketConn
+	for range 2 {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		silent = append(silent, pc.LocalAddr().String())
+		silentConns = append(silentConns, pc)
+	}
+	up := newTypedDNS(t)
+	up.set("api.example.test. 60 IN A 127.0.0.1")
+	const timeout = 300 * time.Millisecond
+	e := newEnv(t, func(cfg *Config) {
+		cfg.Upstreams = []string{up.addr}
+		cfg.NextUpstreamOnServfail = true
+		cfg.Limits.UpstreamDNSTimeout = timeout
+	})
+	ups := e.g.res.current()
+	budget := e.g.lookupBudget(ups)
+	if budget != 2*timeout {
+		t.Fatalf("budget %v for one upstream", budget)
+	}
+	// The resolvers change after the budget: two silent ones first.
+	if err := e.g.SetUpstreams(append(slices.Clone(silent), up.addr)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	res, err := e.g.res.lookupA(ctx, ups, "api.example.test")
+	if err != nil || len(res.addrs) != 1 {
+		t.Fatalf("lookup over the budgeted list: %+v %v", res, err)
+	}
+	for _, pc := range silentConns {
+		_ = pc.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, _, err := pc.ReadFrom(make([]byte, 512)); err == nil {
+			t.Fatalf("%s, not in the budgeted list, was asked", pc.LocalAddr())
+		}
 	}
 }
 
@@ -915,7 +985,7 @@ func TestEachUpstreamAttemptIsOneDeadline(t *testing.T) {
 	if !slices.Equal(got, []string{"127.0.0.1"}) {
 		t.Fatalf("answer %v after %v: the fourth upstream was not reached", got, time.Since(start))
 	}
-	if el, b := time.Since(start), e.g.lookupBudget(); el > b {
+	if el, b := time.Since(start), e.g.lookupBudget(e.g.Upstreams()); el > b {
 		t.Fatalf("took %v, budget %v", el, b)
 	}
 	if q := good.queries(); len(q) != 1 {

@@ -132,7 +132,16 @@ func newClientEnv(t *testing.T, srv *config.ServerConfig) *clientEnv {
 	script := filepath.Join(root, "vfkit")
 	q := shellQuote(argsFile)
 	qtmp := shellQuote(argsFile + ".tmp")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+qtmp+" && mv "+qtmp+" "+q+"\nexec sleep 30\n"), 0o755); err != nil {
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+qtmp+" && mv "+qtmp+" "+q+"\n[ \"$1\" = prime ] && exit 0\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The first exec of a new script can wait on macOS's policy check for
+	// longer than the 1 s start timeout below, and the fake vfkit would be
+	// stopped before it wrote its argv: run it once now.
+	if out, err := exec.Command(script, "prime").CombinedOutput(); err != nil {
+		t.Fatalf("priming the fake vfkit: %v: %s", err, out)
+	}
+	if err := os.Remove(argsFile); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &config.VZConfig{
@@ -400,6 +409,50 @@ func TestKeptTeardownThroughTheClient(t *testing.T) {
 	}
 	if exists(e.recordPath("iso", fenceT0)) || exists(filepath.Join(e.cfg.InstanceDir, "iso")) {
 		t.Error("the delete left the record or the instance")
+	}
+}
+
+// A stopped restricted shed whose teardown was kept (P2): a stop retries
+// the teardown under the shed's lock (not "not running"), keeps the shed
+// either way, and answers 503 while it still cannot be verified.
+func TestStopRetriesAKeptTeardownOfAStoppedShed(t *testing.T) {
+	e := newClientEnv(t, nil)
+	meta := e.writeShed("iso", config.NetworkProfileIsolated)
+	if err := e.f.launch(e.ctx, &fenceShed{Shed: metadataToShed(meta, ""), GuestMAC: fenceGuestMAC("iso", fenceT0)}); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e.recordPath("iso", fenceT0))
+	conn := e.helpers.conn(rec.Holder.PID)
+	conn.stopErr = errors.New("stop: no answer")
+	e.f.mu.Lock()
+	e.f.entries[fenceKey("iso", fenceT0)].kill = func() {}
+	e.f.mu.Unlock()
+	if err := e.f.teardown(e.ctx, "iso", fenceT0, false); err == nil {
+		t.Fatal("teardown verified")
+	}
+	if _, err := e.c.StopShed(e.ctx, "iso"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Fatalf("stop with the teardown still unverified: %v", err)
+	}
+	if !exists(e.recordPath("iso", fenceT0)) {
+		t.Fatal("the record was removed")
+	}
+	e.procs.kill(rec.Holder.PID)
+	sh, err := e.c.StopShed(e.ctx, "iso")
+	if err != nil || sh.Status != config.StatusStopped {
+		t.Fatalf("stop once the holder is gone: %+v, %v", sh, err)
+	}
+	if exists(e.recordPath("iso", fenceT0)) {
+		t.Error("the verified teardown left the record")
+	}
+	if _, err := LoadMetadata(e.cfg.InstanceDir, "iso"); err != nil {
+		t.Fatalf("the stop removed the shed: %v", err)
+	}
+	if got, err := e.c.GetShed(e.ctx, "iso"); err != nil || got.Status != config.StatusStopped {
+		t.Errorf("status after the retried stop: %+v, %v", got, err)
+	}
+	// Nothing kept any more: a stop is "not running" again.
+	if _, err := e.c.StopShed(e.ctx, "iso"); !errors.Is(err, config.ErrShedNotRunningSentinel) {
+		t.Errorf("a second stop: %v", err)
 	}
 }
 

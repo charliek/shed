@@ -967,13 +967,33 @@ func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) e
 		if err != nil && helper.Code(err) == control.CodeStaleGeneration && attempt == 0 {
 			s, serr := conn.Status(ctx)
 			if serr != nil {
+				if !connDead(conn) {
+					// Not delivered either: pushed again by the watch.
+					f.mu.Lock()
+					e.pushPending = true
+					f.mu.Unlock()
+				}
 				return serr
 			}
 			gen = s.StoredGeneration + 1
 			continue
 		}
+		// A call that ended with no answer from the holder while its
+		// connection stays up was never written (every failure after the
+		// write ends the connection, and its re-adoption sends the state
+		// again): the state is not delivered, so it stays pending and the
+		// watch pushes it again.
+		delivered := err == nil || helper.Code(err) != "" || connDead(conn)
 		f.mu.Lock()
-		e.gen, e.policyErr, e.pushPending, e.upRev = gen, policyErr, false, rev
+		e.gen = gen
+		if delivered {
+			// The policy error describes the state the holder has; an
+			// undelivered one leaves the previous answer.
+			e.policyErr = policyErr
+			e.pushPending, e.upRev = false, rev
+		} else {
+			e.pushPending = true
+		}
 		e.awaitApply = false
 		switch {
 		case res != nil:
@@ -1099,6 +1119,10 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 			continue
 		}
 		if !initial {
+			// Blocked until it is read again under its shed's lock and
+			// held (or found gone): a start meanwhile must not pass the
+			// record checks and launch over a holder that may still run.
+			f.unreadable[key] = "it is being read again under its shed's lifecycle lock"
 			later = append(later, r)
 			continue
 		}
@@ -1114,23 +1138,33 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 			f.mu.Lock()
 			if f.entries[key] == nil {
 				f.unreadable[key] = "a lifecycle operation of its shed is under way; it is read again on the next retry"
+			} else {
+				// Held by an entry since: the entry decides from here.
+				delete(f.unreadable, key)
 			}
 			f.mu.Unlock()
 			continue
 		}
 		fresh, err := readFenceRecord(fenceRecordPath(f.cfg.RecordsDir, key))
 		f.mu.Lock()
+		// Decided under the lock: still unreadable, or no longer blocked
+		// (held by an entry from here, known gone, or not this server's).
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			// Torn down since it was listed: nothing to adopt.
+			delete(f.unreadable, key)
 		case err != nil:
 			f.unreadable[key] = err.Error()
 		case !f.ownRecord(fresh) || fresh.key() != key:
+			delete(f.unreadable, key)
 			f.logf("ERROR: vz-net: the record of shed %s names another server's directories (%s, %s); it is not acted on", fresh.Name, fresh.SocketDir, fresh.InstanceDir)
 		case f.entries[key] == nil:
 			e := &fenceEntry{rec: fresh, state: fenceAdopting}
 			f.entries[key] = e
+			delete(f.unreadable, key)
 			jobs = append(jobs, job{key, fresh.Name, e})
+		default:
+			delete(f.unreadable, key)
 		}
 		f.mu.Unlock()
 		unlock()
@@ -1516,8 +1550,22 @@ func (f *fence) pushTo(ctx context.Context, e *fenceEntry) {
 		return
 	}
 	info, err := f.shedInfo(rec.Name)
-	if err != nil || !info.Shed.CreatedAt.Equal(rec.CreatedAt) {
+	switch {
+	case errors.Is(err, errFenceNoShed):
+		return // deleted: its teardown follows
+	case err != nil:
+		// Not read now (a transient failure): the push stays pending, and
+		// the watch makes it once the metadata reads.
+		f.mu.Lock()
+		was := e.pushPending
+		e.pushPending = true
+		f.mu.Unlock()
+		if !was {
+			f.logf("Warning: vz-net: shed %s: its metadata cannot be read (%v); its new state is pushed once it can be", rec.Name, err)
+		}
 		return
+	case !info.Shed.CreatedAt.Equal(rec.CreatedAt):
+		return // another incarnation of the name: never pushed this one's state
 	}
 	pctx, cancel := context.WithTimeout(ctx, f.adoptTimeout)
 	defer cancel()

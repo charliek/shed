@@ -94,6 +94,8 @@ type HolderConfig struct {
 
 	// spawn starts a child (default: exec, spawnChild).
 	spawn func(h *Holder, path string) (*childProc, error)
+	// reapWait bounds reap's wait after SIGKILL (default 10 s; tests).
+	reapWait time.Duration
 }
 
 // Holder is one shed's holder. RunHolder makes and runs one.
@@ -121,6 +123,12 @@ type Holder struct {
 	stopping  bool
 	backoff   time.Duration
 	unwatch   func()
+
+	// replyMu: a stop's answer is decided and written under it, and
+	// shutdown closes the connections only outside it, so the stop's
+	// connection is not closed (vfkit exiting meanwhile) before the answer
+	// that names the child it verified gone is written.
+	replyMu sync.Mutex
 
 	mu   sync.Mutex
 	snap Status
@@ -245,6 +253,7 @@ func newHolder(cfg HolderConfig) (*Holder, error) {
 	def(&cfg.BackoffMin, DefaultBackoffMin)
 	def(&cfg.BackoffMax, DefaultBackoffMax)
 	def(&cfg.HandshakeTimeout, DefaultHandshakeTimeout)
+	def(&cfg.reapWait, 10*time.Second)
 	if cfg.spawn == nil {
 		cfg.spawn = spawnChild
 	}
@@ -430,11 +439,13 @@ func (h *Holder) shutdown() {
 		h.unwatch()
 	}
 	h.opMu.Unlock()
+	h.replyMu.Lock()
 	h.mu.Lock()
 	for c := range h.conns {
 		_ = c.Close()
 	}
 	h.mu.Unlock()
+	h.replyMu.Unlock()
 	h.release()
 }
 
@@ -541,7 +552,10 @@ func socketpair() (*os.File, *os.File, error) {
 }
 
 // readPipe starts the child's reader: its messages to msgs, closed when the
-// pipe ends.
+// pipe ends. A pipe the holder can no longer read is closed: the child,
+// which exits at once on the pipe's end (V5), is retired that way, reaped
+// and restarted on the stored state, rather than left running unable to
+// take a new one.
 func (c *childProc) readPipe() {
 	c.msgs = make(chan *pipeMsg, 16)
 	go func() {
@@ -549,6 +563,7 @@ func (c *childProc) readPipe() {
 		for {
 			m, err := c.pipe.recv()
 			if err != nil {
+				_ = c.pipe.c.Close()
 				return
 			}
 			c.msgs <- m
@@ -660,10 +675,20 @@ func (h *Holder) reap(c *childProc) bool {
 	select {
 	case <-c.exited:
 		return true
-	case <-time.After(10 * time.Second):
-		h.logf("stack child %d not reaped 10 s after SIGKILL", c.pid)
+	case <-time.After(h.cfg.reapWait):
+		h.logf("stack child %d not reaped %s after SIGKILL", c.pid, h.cfg.reapWait)
 		return false
 	}
+}
+
+// unreaped records that c, sent SIGKILL, is not verified gone: it stays the
+// holder's child (no other starts until its exit is seen) and the network
+// is reported closed, not forwarding, with why.
+func (h *Holder) unreaped(c *childProc, why string) string {
+	msg := fmt.Sprintf("stack child %d %s; it was sent SIGKILL and is not verified gone: no other child starts until it is", c.pid, why)
+	h.setSnap(func(s *Status) { s.PolicyActive, s.ChildError = false, msg })
+	h.logf("%s", msg)
+	return msg
 }
 
 // stopChildLocked stops c (gracefully: told to stop, so it resets its guest
@@ -801,6 +826,10 @@ func (h *Holder) acceptLoop() {
 	}
 }
 
+// testHookStopAnswered, when set (tests), runs between a stop's decision
+// and the write of its answer.
+var testHookStopAnswered func()
+
 // serveConn serves one control connection: the challenge, then calls.
 // serverPID is the peer's pid as this side sees it: the socket's peer, or
 // for the launch connection the launching server (the holder's parent).
@@ -830,6 +859,12 @@ func (h *Holder) serveConn(c net.Conn, r *control.Reader, serverPID int, launch 
 			_ = h.write(c, control.NewError(0, control.CodeBadRequest, err.Error()))
 			return
 		}
+		// A stop owns its answer: shutdown (vfkit exiting meanwhile, or
+		// another stop) closes no connection until it is written.
+		stopCall := req.Call == CallStop
+		if stopCall {
+			h.replyMu.Lock()
+		}
 		result, cerr, after := h.dispatch(req)
 		var resp *control.Response
 		if cerr != nil {
@@ -837,7 +872,13 @@ func (h *Holder) serveConn(c net.Conn, r *control.Reader, serverPID int, launch 
 		} else if resp, err = control.NewResult(req.ID, result); err != nil {
 			resp = control.NewError(req.ID, control.CodeInternal, err.Error())
 		}
+		if stopCall && testHookStopAnswered != nil {
+			testHookStopAnswered()
+		}
 		werr := h.write(c, resp)
+		if stopCall {
+			h.replyMu.Unlock()
+		}
 		if after != "" {
 			h.finish(after)
 			return
@@ -992,17 +1033,21 @@ func (h *Holder) setShedState(st *ShedState) (*ApplyResult, *control.Error) {
 		return nil, cerr(CodeNoChild, "generation %d stored; no stack child runs, so the network is closed until one applies it", st.Generation)
 	}
 	if err := c.pipe.send(&pipeMsg{Type: msgState, State: h.state}); err != nil {
-		if h.reap(c) {
-			h.clearChildLocked(c)
+		if !h.reap(c) {
+			return nil, cerr(CodeNotApplied, "generation %d stored; %s", st.Generation,
+				h.unreaped(c, fmt.Sprintf("could not be sent generation %d (%v)", st.Generation, err)))
 		}
+		h.clearChildLocked(c)
 		h.wakeRestart()
 		return nil, cerr(CodeNotApplied, "generation %d stored; the stack child could not be sent it (%v) and was killed", st.Generation, err)
 	}
 	r, err := c.waitMsg(msgApplied, st.Generation, h.cfg.ApplyTimeout)
 	if err != nil {
-		if h.reap(c) {
-			h.clearChildLocked(c)
+		if !h.reap(c) {
+			return nil, cerr(CodeNotApplied, "generation %d stored; %s", st.Generation,
+				h.unreaped(c, fmt.Sprintf("did not apply generation %d (%v)", st.Generation, err)))
 		}
+		h.clearChildLocked(c)
 		h.wakeRestart()
 		return nil, cerr(CodeNotApplied, "generation %d stored; the stack child %d did not apply it (%v) and was killed: the restarted child applies it before it forwards", st.Generation, c.pid, err)
 	}
@@ -1076,20 +1121,6 @@ func (h *Holder) setVfkit(v VfkitIdentity) (any, *control.Error, string) {
 	h.snap.Vfkit, h.snap.Phase = &id, PhaseRunning
 	h.mu.Unlock()
 	h.unwatch = stop
-	if c := h.liveChildLocked(); c != nil {
-		if err := c.pipe.send(&pipeMsg{Type: msgVfkit, VfkitPID: v.PID}); err != nil {
-			// The child may not know vfkit's pid: it is retired
-			// (verified gone first) and a new one started, whose hello
-			// carries the stored pid.
-			h.logf("telling stack child %d vfkit's pid: %v; replacing it", c.pid, err)
-			if h.reap(c) {
-				h.clearChildLocked(c)
-				if err := h.startChildLocked(); err != nil {
-					h.wakeRestart()
-				}
-			}
-		}
-	}
 	go func() {
 		select {
 		case <-exited:
@@ -1098,6 +1129,25 @@ func (h *Holder) setVfkit(v VfkitIdentity) (any, *control.Error, string) {
 		}
 	}()
 	h.logf("vfkit is pid %d", v.PID)
+	if c := h.liveChildLocked(); c != nil {
+		if err := c.pipe.send(&pipeMsg{Type: msgVfkit, VfkitPID: v.PID}); err != nil {
+			// The child may not know vfkit's pid: it is retired
+			// (verified gone first) and a new one started, whose hello
+			// carries the stored pid.
+			h.logf("telling stack child %d vfkit's pid: %v; replacing it", c.pid, err)
+			if !h.reap(c) {
+				// Neither told nor replaced: the identity is kept (the
+				// next child's hello carries it), and the registration is
+				// reported incomplete, the network closed.
+				return nil, cerr(CodeChildFailed, "vfkit's identity is stored, but %s",
+					h.unreaped(c, fmt.Sprintf("could not be told vfkit's pid (%v)", err))), ""
+			}
+			h.clearChildLocked(c)
+			if err := h.startChildLocked(); err != nil {
+				h.wakeRestart()
+			}
+		}
+	}
 	return h.snapshot(), nil, ""
 }
 

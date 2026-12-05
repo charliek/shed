@@ -277,3 +277,16 @@ func storedNetworkRules(mode string, names []string) []string {
 	}
 	return config.NormalizeRuleNames(names)
 }
+
+// keptEntry reports whether an entry holds the incarnation in the kept
+// state (a teardown that could not be verified), not merely a record that
+// is blocked from being read.
+func (f *fence) keptEntry(name string, createdAt time.Time) bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e := f.entries[fenceKey(name, createdAt)]
+	return e != nil && e.state == fenceKept
+}

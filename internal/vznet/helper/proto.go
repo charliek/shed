@@ -45,7 +45,9 @@ const (
 	// was stored and is applied by the next child.
 	CodeNoChild = "no_child"
 	// CodeNotApplied: the child did not apply the state in time and was
-	// killed; the state is stored and the restarted child gets it first.
+	// killed (or, when it is not reaped, sent SIGKILL and reported not
+	// verified gone, the network closed); the state is stored and the next
+	// child gets it first.
 	CodeNotApplied = "not_applied"
 	// CodeChildFailed: a new child could not be started (the network is
 	// closed).
