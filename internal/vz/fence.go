@@ -1548,17 +1548,16 @@ func (f *fence) retry(ctx context.Context) {
 	}
 }
 
-// refreshApply reads a live entry's holder status, over the entry's own
-// authenticated connection, and has the reporters follow it. For a
-// generation the holder stored but had not applied: once the status shows
-// that generation applied, they answer from it (forwarding when it is
-// active, closed when it confirms it is not). Otherwise a status that
-// shows no child forwarding (one exited, say) is closed until a status
-// shows the generation applied and active again. A status of another
-// connection or generation changes nothing.
+// refreshApply reads the holder's status, over the entry's own
+// authenticated connection, for a generation it stored but had not
+// applied: once the status shows that generation applied, the reporters
+// answer from it (forwarding when it is active, closed with the holder's
+// reason when it is not). A status of another connection or generation
+// changes nothing. Only such an entry is read (see retry): a live, applied
+// helper is never polled, so a stalled one keeps its connection.
 func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	f.mu.Lock()
-	conn, gen, await := e.conn, e.gen, e.awaitApply
+	conn, gen := e.conn, e.gen
 	f.mu.Unlock()
 	if conn == nil || connDead(conn) {
 		return
@@ -1569,22 +1568,15 @@ func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	if err != nil {
 		return
 	}
-	var res *helper.ApplyResult
-	switch {
-	case st.AppliedGeneration == gen:
-		res = appliedFromStatus(gen, st)
-	case !await && !st.PolicyActive:
-		// The holder's own answer: no child forwards.
-		res = &helper.ApplyResult{Generation: gen}
-	default:
+	if st.AppliedGeneration != gen {
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if e.conn != conn || e.gen != gen || e.awaitApply != await || e.state != fenceLive {
+	if e.conn != conn || e.gen != gen || !e.awaitApply || e.state != fenceLive {
 		return
 	}
-	e.apply = res
+	e.apply = appliedFromStatus(gen, st)
 	e.awaitApply = false
 }
 

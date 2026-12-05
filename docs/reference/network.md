@@ -294,7 +294,7 @@ The gateway answers DNS and NTP (from the Mac's clock) in every restricted mode,
 
 | Mode | TCP | DNS (UDP or TCP 53, any address) | Other UDP | ICMP |
 |---|---|---|---|---|
-| `isolated` | Public addresses and `network.allow_cidrs`, every port | To the gateway: the gate's resolver, any public name; an answer inside a blocked range is withheld. To another address: relayed like any UDP | Public addresses and `network.allow_cidrs`, through a relay | Echo to the gateway, and to public addresses and `network.allow_cidrs` through a relay |
+| `isolated` | Public addresses and `network.allow_cidrs`, every port | To the gateway: the gate's resolver, any public name; an A record inside a blocked range is withheld (other record types pass unchanged; every connection is still checked). To another address: relayed like any UDP | Public addresses and `network.allow_cidrs`, through a relay | Echo to the gateway, and to public addresses and `network.allow_cidrs` through a relay |
 | `gated` | Ports 80 and 443 by `Host` and by TLS server name; other ports by the rules, decided before the guest's handshake completes | The gate's resolver, whatever address the guest asked | Refused (ICMP administratively prohibited) | Echo to the gateway only |
 | `none` | Reset at once | `REFUSED` at once | ICMP port unreachable | Echo to the gateway only |
 
@@ -310,7 +310,7 @@ A `gated` VZ shed's audit file is `network-audit.jsonl` in the shed's instance d
 | Throughput | The host's | About 2 Gbit/s at most; a restricted shed is slower than an open one at high rates |
 | ICMP | Echo as the host's firewall lets it | Echo to the gateway, and in `isolated` to public addresses. No traceroute beyond the gateway |
 | IPv6 | Dropped | Absent: the stack is IPv4 only |
-| `isolated` DNS | The guest's chosen resolver, if the firewall lets it | Through the gateway's resolver (any public name; answers in blocked ranges withheld); another public address by relay |
+| `isolated` DNS | The guest's chosen resolver, if the firewall lets it | Through the gateway's resolver (any public name; A records in blocked ranges withheld); another public address by relay |
 | Resolvers | The host's, which the firewall lets the gate reach | The Mac's (`scutil --dns`, read every 30 s) or `network.gate.resolvers` |
 | `network.gate.user`, `network.gate.ports` | Apply | Refused at load: the helper runs as the server's own user and listens on no port |
 | `network.gate.resolvers` | Refused at load | Applies |
