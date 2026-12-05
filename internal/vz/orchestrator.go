@@ -225,8 +225,13 @@ func (b *vzCreator) AllocateUpper(ctx context.Context, req config.CreateShedRequ
 	if err != nil {
 		return nil, fmt.Errorf("failed to create upper: %w", err)
 	}
-	shedName := req.Name
+	shedName, mode := req.Name, req.Network
 	cleanup.Register("delete upper layer", func() error {
+		// A restricted shed whose teardown was kept keeps its files (plan
+		// 044 P2).
+		if b.c.keptRestricted(mode, shedName) {
+			return errTeardownKept
+		}
 		return DeleteUpper(b.c.cfg.UppersDir, shedName)
 	})
 
@@ -291,11 +296,23 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 			return nil, err
 		}
 	}
+	// The request's network, resolved by CreateShed ("" from a caller that
+	// skipped it is the server's default, never silently open).
+	network := req.Network
+	if network == "" {
+		network = b.c.serverCfg.NetworkDefaultProfile()
+	}
+	rules := storedNetworkRules(network, req.NetworkRules)
+	createdAt := time.Now()
+	guestMAC := ""
+	if restrictedMode(network) {
+		guestMAC = fenceGuestMAC(req.Name, createdAt).String()
+	}
 	meta := &Metadata{
 		Name:           req.Name,
 		ID:             id,
 		Status:         config.StatusStopped,
-		CreatedAt:      time.Now(),
+		CreatedAt:      createdAt,
 		Backend:        config.BackendVZ,
 		CPUs:           pre.cpus,
 		MemoryMB:       pre.memoryMB,
@@ -315,9 +332,14 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		UserOrigin: b.c.serverCfg.UserOrigin(req.User),
 		// Always explicit for a new shed; nil (a non-API caller) is "all".
 		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
-		NetworkProfile: config.NetworkProfileOpen,
+		NetworkProfile: network,
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
+
+		NetworkRules: rules,
+		// Which of them were the server's own sets (as Firecracker).
+		NetworkRulesServer: b.c.serverCfg.ServerRuleSetNames(rules),
+		GuestMAC:           guestMAC,
 	}
 
 	// Register BEFORE Save: Save's `os.MkdirAll` runs first, so a
@@ -326,6 +348,11 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 	// see vz/metadata.go:PreserveConsoleLog).
 	cleanup.Register("preserve console log + delete instance dir", func() error {
 		b.c.preserveConsoleLog(meta)
+		// A restricted shed whose teardown was kept keeps its metadata
+		// (plan 044 P2): never meta.Delete over a helper not verified gone.
+		if b.c.keptRestricted(meta.NetworkProfile, meta.Name) {
+			return errTeardownKept
+		}
 		return meta.Delete(b.c.cfg.InstanceDir)
 	})
 	if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
@@ -340,6 +367,11 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 // meta.Save and CreateVM).
 func (b *vzCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.UpperInfo, _ orchestrator.NetworkResources, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
 	meta := metaRaw.(*vzMetaHandle).meta
+	// The same guard as a start (plan 044 A2): a mode this build cannot
+	// fence never boots on NAT.
+	if err := checkStartableNetwork(meta.Name, meta.NetworkProfile); err != nil {
+		return nil, err
+	}
 
 	// vfkit needs every VirtioFS share declared up front before the
 	// VM boots; SetupCredentials post-Start only handles the guest-
@@ -349,6 +381,24 @@ func (b *vzCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	vm := CreateVM(meta, b.c.cfg)
 	vm.credentialShares = buildCredentialShares(dirCreds)
 
+	return b.c.startVM(ctx, meta, vm, cleanup)
+}
+
+// startVM starts vm for both StartVM paths: an open shed's exactly as
+// before (vmnet's NAT, the "stop VM" cleanup); a restricted shed's after its
+// network helper is launched and applied, with the teardown registered first
+// (plan 044 V14).
+func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
+	if restrictedMode(meta.NetworkProfile) {
+		if err := c.prepareRestrictedVM(ctx, meta, vm, cleanup); err != nil {
+			return nil, err
+		}
+		if err := vm.Start(ctx); err != nil {
+			return nil, fmt.Errorf("failed to start VM: %w", err)
+		}
+		c.restrictedStarted(meta)
+		return vzVMHandle{vm: vm}, nil
+	}
 	if err := vm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start VM: %w", err)
 	}
@@ -512,7 +562,7 @@ func (b *vzStarter) CheckNotRunning(_ context.Context, metaRaw orchestrator.Meta
 func (b *vzStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHandle, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
 	meta := metaRaw.(*vzMetaHandle).meta
 	// Before vfkit is built: a mode this server cannot fence never boots on
-	// NAT.
+	// NAT (see checkStartableNetwork for the rollback floor, plan 044 P6).
 	if err := checkStartableNetwork(meta.Name, meta.NetworkProfile); err != nil {
 		return nil, err
 	}
@@ -521,13 +571,7 @@ func (b *vzStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	vm := CreateVM(meta, b.c.cfg)
 	vm.credentialShares = buildCredentialShares(dirCreds)
 
-	if err := vm.Start(ctx); err != nil {
-		return nil, fmt.Errorf("failed to start VM: %w", err)
-	}
-	cleanup.Register("stop VM", func() error {
-		return vm.Stop(context.Background())
-	})
-	return vzVMHandle{vm: vm}, nil
+	return b.c.startVM(ctx, meta, vm, cleanup)
 }
 
 // PersistRunningState flips the metadata to Running, re-saves, and

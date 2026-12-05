@@ -239,6 +239,13 @@ func (c *Client) CreateSnapshot(ctx context.Context, req config.SnapshotCreateRe
 	if srcMeta.Status == config.StatusRunning {
 		return nil, fmt.Errorf("%w: %s", config.ErrSnapshotSourceRunningSentinel, req.SourceShed)
 	}
+	// A restricted shed whose last network helper is not verified gone (P2's
+	// error) is not snapshotted (plan 044 A2).
+	if restrictedMode(srcMeta.NetworkProfile) {
+		if err := c.fence.checkNoRecord(srcMeta.Name, srcMeta.CreatedAt, "snapshot"); err != nil {
+			return nil, err
+		}
+	}
 
 	if len(srcMeta.ProjectMounts) != 0 {
 		backend.Phase(ctx, "snapshot")

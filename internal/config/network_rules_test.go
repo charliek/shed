@@ -743,3 +743,72 @@ func TestGateResolversBounded(t *testing.T) {
 		t.Fatalf("validateGate = %v", err)
 	}
 }
+
+// On a VZ server (default_backend resolved, detect included) the settings
+// only a Firecracker gate uses are refused at load, naming them (plan 044
+// V16); network.gate.audit and network.gate.resolvers apply. Firecracker
+// and remote are unchanged.
+func TestGateUserAndPortsRefusedOnVZ(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		backend string
+		gate    *GateConfig
+		wantErr string
+	}{
+		{"vz user", BackendVZ, &GateConfig{User: "shed-gate"}, "network.gate.user"},
+		{"vz ports", BackendVZ, &GateConfig{Ports: GatePortsConfig{DNS: 15353}}, "network.gate.ports"},
+		{"vz audit and resolvers", BackendVZ, &GateConfig{Audit: true, Resolvers: []string{"1.1.1.1"}}, ""},
+		{"vz no gate block", BackendVZ, nil, ""},
+		{"firecracker user and ports", BackendFirecracker, &GateConfig{User: "shed-gate", Ports: GatePortsConfig{DNS: 15353}}, ""},
+		{"remote user", BackendRemote, &GateConfig{User: "shed-gate"}, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &ServerConfig{DefaultBackend: tt.backend, Network: &NetworkConfig{Gate: tt.gate}}
+			if tt.backend == BackendRemote {
+				c.Remote = &RemoteConfig{Firewall: RemoteFirewallConfig{Mode: RemoteFirewallStatic}}
+			}
+			err := c.validateNetworkBackend()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "vz server") {
+				t.Fatalf("err = %v, want a refusal naming %s on a vz server", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The loader refuses them, after default_backend is resolved (the strict
+// loader refuses a VZ server off macOS before it gets there); audit and
+// resolvers load on a VZ server.
+func TestGateUserAndPortsRefusedOnVZAtLoad(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		gate    string
+		refused string // the key named in the refusal; "" loads
+	}{
+		{"user", "network:\n  gate:\n    user: shed-gate\n", "network.gate.user"},
+		{"ports", "network:\n  gate:\n    ports:\n      tcp: 15001\n", "network.gate.ports"},
+		{"audit and resolvers", "network:\n  gate:\n    audit: true\n    resolvers: [1.1.1.1]\n", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "server.yaml")
+			if err := os.WriteFile(p, []byte("name: t\ndefault_backend: vz\nvz: {}\n"+tt.gate), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadServerConfigForCLI(p)
+			if tt.refused == "" {
+				if err != nil {
+					t.Fatalf("load: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.refused) {
+				t.Errorf("load = %v, want %s refused", err, tt.refused)
+			}
+		})
+	}
+}

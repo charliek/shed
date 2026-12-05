@@ -78,6 +78,72 @@ func TestIsolatedTCP(t *testing.T) {
 	}
 }
 
+// V16: allow_cidrs never open the host's own addresses, loopback or the
+// shed link 192.168.127.0/24 (the gateway included), even when they name
+// them: a SYN to them is never answered by a SYN-ACK, and the
+// guard the datagram relays ask refuses them too. A public address and a
+// private one the ranges cover are the control.
+func TestIsolatedAllowCIDRsNeverOpenHostLoopbackOrLink(t *testing.T) {
+	hostLAN := netip.MustParseAddr("10.9.0.5") // a host address inside an allow range
+	link9 := netip.MustParseAddr("192.168.127.9")
+	loop := netip.MustParseAddr("127.0.0.1")
+	refused := []netip.Addr{hostPub, hostLAN, loop, link9, GatewayIP}
+	world := func(t *testing.T) (*world, State) {
+		w := newWorld(t)
+		w.hosts.set(hostPub, hostLAN)
+		for _, a := range append([]netip.Addr{pubA, allowed}, refused...) {
+			w.tcpEcho(ap(a, 7))
+		}
+		s := w.state(ModeIsolated)
+		s.AllowCIDRs = []netip.Prefix{
+			netip.PrefixFrom(hostPub, 32),
+			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("127.0.0.0/8"),
+			netip.MustParsePrefix("192.168.127.0/24"),
+		}
+		return w, s
+	}
+	t.Run("raw SYN", func(t *testing.T) {
+		// Raw frames, as a guest that ignores martian rules sends them
+		// (a gVisor guest drops a loopback destination itself).
+		w, s := world(t)
+		w.up(s)
+		for i, a := range refused {
+			// The stack drops a loopback destination as a martian before
+			// the gate (no answer); every other one is a reset.
+			want := "rst"
+			if a == loop {
+				want = ""
+			}
+			if got := w.answerToSYN(ap(GuestIP, uint16(40100+i)), ap(a, 7)); got != want {
+				t.Errorf("a SYN to %s: %q, want %q", a, got, want)
+			}
+			if err := w.st.gate.CheckDestination(GuestIP, a); !gate.IsGuardRefusal(err) {
+				t.Errorf("the datagram guard for %s: %v", a, err)
+			}
+		}
+		for i, a := range []netip.Addr{pubA, allowed} {
+			if got := w.answerToSYN(ap(GuestIP, uint16(40200+i)), ap(a, 7)); got != "synack" {
+				t.Errorf("a SYN to %s: %q, want a SYN-ACK", a, got)
+			}
+			if err := w.st.gate.CheckDestination(GuestIP, a); err != nil {
+				t.Errorf("the datagram guard for %s: %v", a, err)
+			}
+		}
+	})
+	t.Run("guest dials", func(t *testing.T) {
+		w, s := world(t)
+		g := w.startGuest(s)
+		echoOnce(t, g.mustDial(t, ap(pubA, 7)), "public")
+		echoOnce(t, g.mustDial(t, ap(allowed, 7)), "allow_cidrs")
+		for _, a := range refused {
+			if a != loop {
+				refusedDial(t, g, ap(a, 7))
+			}
+		}
+	})
+}
+
 // isolated | TCP: DNS over TCP to the gateway is the gate's resolver; TCP
 // 53 elsewhere is an opaque dial.
 func TestIsolatedTCPDNS(t *testing.T) {

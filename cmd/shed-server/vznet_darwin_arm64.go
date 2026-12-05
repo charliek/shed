@@ -51,3 +51,7 @@ func init() {
 	vzNetCmd.AddCommand(vzNetHolderCmd, vzNetStackCmd)
 	rootCmd.AddCommand(vzNetCmd)
 }
+
+// vzFenceBuild is the stack child's build string, as a child reports it:
+// the VZ backend replaces an adopted helper's child of another build.
+func vzFenceBuild() string { return vzstack.Build() }

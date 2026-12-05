@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -87,6 +88,15 @@ func TestValidateNetworkBackend(t *testing.T) {
 	}
 	staticFirewall := &RemoteConfig{Firewall: RemoteFirewallConfig{Mode: RemoteFirewallStatic}}
 	anyFirewall := &RemoteConfig{Firewall: RemoteFirewallConfig{Mode: RemoteFirewallAny, AcknowledgeAny: true}}
+	// VZ enforces every mode on a build with its network helper
+	// (darwin/arm64, plan 044 V1) and refuses all but open elsewhere: these
+	// rows pinned VZ to open before plan 044 and now follow the build.
+	vzRefuses := func(want string) string {
+		if VZFenceInBuild {
+			return ""
+		}
+		return want
+	}
 	tests := []struct {
 		name    string
 		backend string
@@ -101,9 +111,9 @@ func TestValidateNetworkBackend(t *testing.T) {
 		// create, not a refusal at load).
 		{"fc gated default", BackendFirecracker, &NetworkConfig{DefaultProfile: "gated"}, nil, nil, ""},
 		{"fc client gated", BackendFirecracker, nil, clientWith("gated"), nil, ""},
-		{"vz none default", BackendVZ, &NetworkConfig{DefaultProfile: "none"}, nil, nil, "vz backend"},
-		{"vz gated default", BackendVZ, &NetworkConfig{DefaultProfile: "gated"}, nil, nil, "vz backend"},
-		{"vz client none", BackendVZ, nil, clientWith("none"), nil, "set network: open"},
+		{"vz none default", BackendVZ, &NetworkConfig{DefaultProfile: "none"}, nil, nil, vzRefuses("vz backend")},
+		{"vz gated default", BackendVZ, &NetworkConfig{DefaultProfile: "gated"}, nil, nil, vzRefuses("vz backend")},
+		{"vz client none", BackendVZ, nil, clientWith("none"), nil, vzRefuses("set network: open")},
 		{"remote none default", BackendRemote, &NetworkConfig{DefaultProfile: "none"}, nil, staticFirewall, "remote backend"},
 		{"remote gated default", BackendRemote, &NetworkConfig{DefaultProfile: "gated"}, nil, staticFirewall, "remote backend"},
 		{"remote client none", BackendRemote, nil, clientWith("none"), staticFirewall, "cannot enforce"},
@@ -114,9 +124,9 @@ func TestValidateNetworkBackend(t *testing.T) {
 		{"unresolved backend, none default", "", &NetworkConfig{DefaultProfile: "none"}, nil, nil, ""},
 		{"vz no network block", BackendVZ, nil, nil, nil, ""},
 		{"vz open default", BackendVZ, &NetworkConfig{DefaultProfile: "open"}, nil, nil, ""},
-		{"vz isolated default", BackendVZ, &NetworkConfig{DefaultProfile: "isolated"}, nil, nil, "vz backend"},
-		{"vz client default is isolated", BackendVZ, nil, clientWith(""), nil, "set network: open"},
-		{"vz client isolated", BackendVZ, nil, clientWith("isolated"), nil, "set network: open"},
+		{"vz isolated default", BackendVZ, &NetworkConfig{DefaultProfile: "isolated"}, nil, nil, vzRefuses("vz backend")},
+		{"vz client default is isolated", BackendVZ, nil, clientWith(""), nil, vzRefuses("set network: open")},
+		{"vz client isolated", BackendVZ, nil, clientWith("isolated"), nil, vzRefuses("set network: open")},
 		{"vz client open", BackendVZ, nil, clientWith("open"), nil, ""},
 		// Remote accepts isolated: there it is isolation by topology.
 		{"remote no network block", BackendRemote, nil, nil, staticFirewall, ""},
@@ -176,8 +186,8 @@ func TestNetworkConfigFromYAML(t *testing.T) {
 		}
 	}
 
-	// gated is a Firecracker mode (VZ and remote refuse it:
-	// TestValidateNetworkBackend).
+	// gated is a Firecracker mode, and a VZ one on a build with its network
+	// helper (remote refuses it: TestValidateNetworkBackend).
 	cfg, err = LoadServerConfigForCLI(write(base + "network:\n  default_profile: gated\n  default_rules: [github]\n"))
 	if err != nil {
 		t.Fatalf("gated default on firecracker: %v", err)
@@ -208,5 +218,24 @@ func TestNetworkConfigFromYAML(t *testing.T) {
 	}
 	if cc, _ := cfg.ServiceClient("nocturn"); cc.Policy.NetworkProfile() != NetworkProfileIsolated {
 		t.Errorf("client network default = %q, want isolated", cc.Policy.NetworkProfile())
+	}
+}
+
+// VZ's network modes follow the build (plan 044 V1, S0 A2): all four only
+// where the VZ network helper is built (darwin/arm64), open alone
+// elsewhere, so a server without the helper keeps the 422 path.
+func TestVZNetworkModesFollowTheBuild(t *testing.T) {
+	if VZFenceInBuild != (runtime.GOOS == "darwin" && runtime.GOARCH == "arm64") {
+		t.Fatalf("VZFenceInBuild = %v on %s/%s", VZFenceInBuild, runtime.GOOS, runtime.GOARCH)
+	}
+	want := []string{NetworkProfileOpen}
+	if VZFenceInBuild {
+		want = NetworkProfiles
+	}
+	if !slices.Equal(VZNetworkModes, want) {
+		t.Fatalf("VZNetworkModes = %v, want %v", VZNetworkModes, want)
+	}
+	if got := (&ServerConfig{DefaultBackend: BackendVZ}).BackendNetworkModes(); !slices.Equal(got, want) {
+		t.Fatalf("BackendNetworkModes = %v, want %v", got, want)
 	}
 }

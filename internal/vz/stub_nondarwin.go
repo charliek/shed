@@ -38,6 +38,9 @@ func (c *Client) SetDelivery(_ *delivery.Service) {}
 // ResumeRunningInstances is a no-op for the stub client.
 func (c *Client) ResumeRunningInstances(_ context.Context) {}
 
+// StartNetworkFence is a no-op for the stub client.
+func (c *Client) StartNetworkFence(_ context.Context, _ string) {}
+
 // VZBackend is a stub for non-darwin builds.
 type VZBackend struct{}
 

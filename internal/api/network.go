@@ -254,6 +254,14 @@ func (s *Server) handleShedNetwork(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A shed whose forwarding the server can show neither verified nor
+	// stopped has no network status to give (plan 044 P2): never a closed
+	// fence.
+	if sh.Status == config.StatusError && sh.StatusReason == config.StatusReasonNetworkUnverified {
+		writeError(w, http.StatusServiceUnavailable, config.ErrNetworkEnforcementUnavailable,
+			"shed "+sh.Name+": "+config.StatusReasonNetworkUnverified+"; the server is retrying (see its log)")
+		return
+	}
 	writeJSON(w, http.StatusOK, s.shedNetwork(sh))
 }
 

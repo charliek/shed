@@ -354,3 +354,71 @@ func TestCreateRefusesTheRemovedEgressMember(t *testing.T) {
 		t.Errorf("create = %d %s", r.code, r.body)
 	}
 }
+
+// vzFenceDownFake is a VZ server whose fence passes the precheck but whose
+// helper never reaches policy_active: the create fails after a streamed
+// create has committed its 200 (plan 044 criterion 8).
+type vzFenceDownFake struct {
+	*clientFakeBackend
+	prechecked *int
+}
+
+func (vzFenceDownFake) Type() backend.Type { return backend.TypeVZ }
+
+func (vzFenceDownFake) SupportsNetworkProfile(p string) bool {
+	return slices.Contains([]string{config.NetworkProfileOpen, config.NetworkProfileIsolated, config.NetworkProfileGated, config.NetworkProfileNone}, p)
+}
+
+func (f vzFenceDownFake) PrecheckNetwork(context.Context, string) (func(), error) {
+	*f.prechecked++
+	return func() {}, nil
+}
+
+func (vzFenceDownFake) CreateShed(context.Context, config.CreateShedRequest) (*config.Shed, error) {
+	return nil, fmt.Errorf("start x: %w: shed x: the network helper did not apply the shed's state within 5s: no_child", config.ErrNetworkEnforcementUnavailableSentinel)
+}
+
+// Criterion 8: a restricted create whose helper never reaches
+// policy_active is a 503 NETWORK_ENFORCEMENT_UNAVAILABLE over JSON, and a
+// streamed create (200 committed after the precheck) ends with an error
+// event carrying the same code; neither answers a shed.
+func TestCreateFenceNeverActive(t *testing.T) {
+	for _, accept := range []string{"application/json", "text/event-stream"} {
+		t.Run(accept, func(t *testing.T) {
+			n := 0
+			be := vzFenceDownFake{newClientFakeBackend(), &n}
+			_, router := clientTestServer(t, be, defaultTestPolicy())
+			r := do(router, adminLeaf(), "POST", "/api/sheds", `{"name":"x","network":"isolated"}`, "Accept", accept)
+			if n != 1 {
+				t.Fatalf("prechecked %d times", n)
+			}
+			if accept == "application/json" {
+				if r.code != http.StatusServiceUnavailable || r.errCode(t) != config.ErrNetworkEnforcementUnavailable {
+					t.Fatalf("create = %d %s", r.code, r.body)
+				}
+				return
+			}
+			if r.code != http.StatusOK {
+				t.Fatalf("streamed create = %d %s, want the stream's 200", r.code, r.body)
+			}
+			var errData string
+			for _, block := range strings.Split(string(r.body), "\n\n") {
+				if strings.HasPrefix(block, "event: complete") {
+					t.Fatalf("the stream completed: %s", r.body)
+				}
+				if strings.HasPrefix(block, "event: error\n") {
+					errData = strings.TrimPrefix(strings.SplitN(block, "\n", 2)[1], "data: ")
+				}
+			}
+			var ev struct {
+				Error config.APIErrorDetail `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(errData), &ev); err != nil {
+				t.Fatalf("no error event (%v): %s", err, r.body)
+			}
+			if ev.Error.Code != config.ErrNetworkEnforcementUnavailable {
+				t.Errorf("error event %q, want %s", errData, config.ErrNetworkEnforcementUnavailable)
+			}
+		})
+	}
+}

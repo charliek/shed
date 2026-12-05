@@ -817,6 +817,28 @@ func (c *ServerConfig) backendRunsGate() bool {
 	return err == nil && b == BackendFirecracker
 }
 
+// validateGateBackend refuses, on a VZ server (default_backend resolved,
+// detect included), the gate settings only a Firecracker gate uses (plan
+// 044 V16): network.gate.user (VZ's helper runs as the server's own user)
+// and network.gate.ports (it listens on no port: every guest connection
+// ends in its stack). A setting the server would ignore hides a wrong
+// config, so it is refused, naming it. network.gate.audit and
+// network.gate.resolvers apply on VZ. Run after default_backend is
+// resolved.
+func (c *ServerConfig) validateGateBackend() error {
+	if c.DefaultBackend != BackendVZ || c.Network == nil || c.Network.Gate == nil {
+		return nil
+	}
+	g := c.Network.Gate
+	if g.User != "" {
+		return fmt.Errorf("network.gate.user is not supported on a %s server: its network helper runs as the server's own user (remove it)", BackendVZ)
+	}
+	if g.Ports != (GatePortsConfig{}) {
+		return fmt.Errorf("network.gate.ports is not supported on a %s server: its network helper listens on no port (remove it)", BackendVZ)
+	}
+	return nil
+}
+
 // ResolveShedNetworkRules is ResolveShedNetworkPolicy's typed policy,
 // without encoding it: for a caller that bounds the encoded size first
 // (control.BuildSetState).
