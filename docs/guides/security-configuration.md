@@ -229,15 +229,17 @@ shed list -v      # the MOUNTS column shows none, NETWORK shows isolated
   (none for a user who is not an admin, on a server with users). The choice
   is stored and applied on every start. See [Security › Mount
   selection](../reference/security.md#mount-selection).
-- **`--network isolated`** (Firecracker only) lets the shed reach the internet
+- **`--network isolated`** (Firecracker and VZ on Apple Silicon) lets the shed reach the internet
   and nothing else: not the host on any of its addresses (except the shed's own
   9P ports on the gateway), other sheds, the LAN (RFC 1918),
   the tailnet (`100.64.0.0/10`), link-local addresses and the cloud metadata
-  service, and no IPv6. shed-server enforces it with its own nftables tables,
-  so a process in the guest cannot opt out. Something on the host can remove
-  them (`nft flush ruleset`, a firewall reload), and the shed is then open for
-  up to 30 s, until shed-server's check puts them back. See [Security › Network
-  profiles](../reference/security.md#network-profiles).
+  service, and no IPv6. On Firecracker shed-server enforces it with its own
+  nftables tables, so a process in the guest cannot opt out. Something on the
+  host can remove them (`nft flush ruleset`, a firewall reload), and the shed
+  is then open for up to 30 s, until shed-server's check puts them back. On VZ
+  a per-shed network helper holds the guest's network card, with no nftables
+  rules to flush; see [VZ operations](../reference/vz-operations.md#the-network-helper).
+  See [Security › Network profiles](../reference/security.md#network-profiles).
 - **Use both.** On Firecracker, an `open` shed with no mounts can still reach
   another running shed's 9P port on the bridge, so leaving out mounts is not a
   boundary by itself.
@@ -265,15 +267,13 @@ network:
 `allow_cidrs` opens only routed destinations. It never opens the host itself
 or other sheds.
 
-**Requirements.** An isolated shed needs the `nft` binary on the server's
+**Requirements (Firecracker).** An isolated shed needs the `nft` binary on the server's
 `PATH` and shed-server running as root, which the deb package's systemd unit
 does. Without them the create or start is refused with
 `503 NETWORK_ENFORCEMENT_UNAVAILABLE`; a server with only open sheds needs
 neither. See [Firecracker setup › Prerequisites](../getting-started/fc-setup.md#prerequisites).
 
-**VZ (macOS) supports only `open`.** `--network isolated` and `none` are refused there
-(`422 NETWORK_PROFILE_UNSUPPORTED`), and a VZ server refuses
-`network.default_profile: isolated` or `none` at load. `--mounts` works on both backends.
+**VZ (macOS).** On an Apple Silicon build VZ holds `isolated`, `gated` and `none` with a per-shed network helper, with no `nft` and no root; see [Network](../reference/network.md#restricted-modes-on-vz) and [VZ operations](../reference/vz-operations.md#the-network-helper). A VZ build without the helper supports only `open`: `--network isolated` and `none` are refused there (`422 NETWORK_PROFILE_UNSUPPORTED`), and the server refuses `network.default_profile: isolated` or `none` at load. `--mounts` works on both backends.
 
 **`--network none` (Firecracker) goes further.** The shed has no outbound network at all; console, `shed exec` and SSH still work over vsock. See [Network](../reference/network.md).
 
@@ -345,8 +345,8 @@ and exits):
 | `invalid auth.clients name …`, or `auth.clients.<name>.policy.name_prefix is required` (likewise `max_sheds is required and must be at least 1`, `max_age is required and must be positive`) | a client name that is not lowercase letters, digits and hyphens, or a required policy field missing or zero | Fix the name, or set the field (see [Configuration › Service clients](../reference/configuration.md#service-clients)). |
 | `auth.clients.<name>.policy.server_mounts names "…", which is not in mounts` (or `policy.images names "…", which is not an image alias of the … backend`) | a policy that names a mount or an image alias the server does not define | Add it to `mounts:` or the backend's `image_aliases`, or remove it from the policy. |
 | `auth.clients: … field … not found` (or `network: … field … not found`) | an unknown key, usually a typo, under `auth.clients` or `network:` | Correct the key the message names. |
-| `network.default_profile: isolated is not supported by the vz backend` | an isolated default on a VZ (macOS) server | Use `default_profile: open` (or leave it out); VZ supports only `open`. |
-| `auth.clients.<name>.policy.network is isolated (the default when unset), which the vz backend cannot enforce; set network: open` | a service client on a VZ server with no `policy.network` | Set `network: open` in that client's policy. |
+| `network.default_profile: isolated is not supported by the vz backend` | an isolated default on a VZ server build without the network helper (not Apple Silicon) | Use `default_profile: open` (or leave it out); that build supports only `open`. |
+| `auth.clients.<name>.policy.network is isolated (the default when unset), which the vz backend cannot enforce; set network: open` | a service client on a VZ server build without the network helper, with no `policy.network` | Set `network: open` in that client's policy. |
 | `invalid network.default_profile: …` or `invalid network.allow_cidrs entry …` | a profile other than `open`/`isolated`, or an `allow_cidrs` entry that is not an IPv4 CIDR | Use `open` or `isolated`, and CIDRs such as `192.168.1.0/24`. |
 | `state_dir must be an absolute path or start with ~/` | a relative `state_dir` | Use an absolute path (`/var/lib/shed/state`) or one under `~/`. |
 | `invalid audit.exec_argv: …` | a value other than `""` or `full` | Leave it empty (argv[0] and the count) or set `full`. |

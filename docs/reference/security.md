@@ -44,7 +44,7 @@ snapshots, the [credential bus](#credential-bus) and the one machine that
 answers it for each user, [service clients](#service-clients) (orchestrators
 limited to their own sheds), [mount selection](#mount-selection) (which host
 directories a shed gets) and [network profiles](#network-profiles) (on
-Firecracker, an `isolated` shed reaches the internet and, beyond it, only its
+Firecracker and VZ, an `isolated` shed reaches the internet and, beyond it, only its
 own ports on the gateway and any `network.allow_cidrs`, a `gated` shed reaches
 only the hosts in its rule sets, through the gate, and a `none` shed reaches
 nothing on the network).
@@ -1188,7 +1188,7 @@ shed. Of the ways a person (an admin) can reach into one:
   client's, and the certificate gives no admin route and no SSH. What a command
   run in its sheds can reach is a separate question, answered by the shed's
   network profile and mounts: with the default `isolated` profile, only the
-  internet (see [Network profiles](#network-profiles)); with `policy.network: open` (required on VZ), whatever the host's
+  internet (see [Network profiles](#network-profiles)); with `policy.network: open`, whatever the host's
   NAT reaches, including the host, the LAN and other open sheds; and the host
   directories in the client's `server_mounts`. Store the bundle as a secret,
   and keep `cert_max_ttl` short.
@@ -1238,7 +1238,7 @@ create and fixed for its life: `open`, `isolated`, `gated` or `none`.
 
 - **`open`** (the default): today's network. The guest reaches whatever the
   host's NAT reaches, including the host, the LAN and other sheds.
-- **`isolated`** (Firecracker only): the internet and nothing else. Not the
+- **`isolated`** (Firecracker, and VZ on Apple Silicon): the internet and nothing else. Not the
   host (on any of its addresses, the gateway included, except the shed's own
   ports there; see [How it is enforced](#how-it-is-enforced)), other sheds, RFC 1918,
   CGNAT and tailnet (`100.64.0.0/10`), link-local and cloud metadata
@@ -1248,17 +1248,19 @@ create and fixed for its life: `open`, `isolated`, `gated` or `none`.
   on the internet, so name resolution works. The host still reaches the
   guest: `shed exec`, the HTTPS exec, tunnels and the agent's health checks
   run over vsock, not the network.
-- **`gated`** (Firecracker only): only the hosts in the shed's [rule sets](network.md#rule-sets). The shed's traffic is redirected to the gate, which decides by host name; see [What a gated shed can and cannot claim](#what-a-gated-shed-can-and-cannot-claim).
-- **`none`** (Firecracker only): no outbound network. The same drops as
+- **`gated`** (Firecracker, and VZ on Apple Silicon): only the hosts in the shed's [rule sets](network.md#rule-sets). The shed's traffic is redirected to the gate, which decides by host name; see [What a gated shed can and cannot claim](#what-a-gated-shed-can-and-cannot-claim).
+- **`none`** (Firecracker, and VZ on Apple Silicon): no outbound network. The same drops as
   `isolated` for forwarding, host input (except the shed's own 9P ports) and
   IPv6, with no route to the internet either. Sessions (console, exec, SSH)
   still work: they run over vsock. See [Network](network.md#none-on-firecracker)
   for what it blocks and [how the rules are kept](network.md#how-the-firewall-is-kept).
 
+The bullets above describe Firecracker. VZ on Apple Silicon holds the same three modes with its own mechanism; see [What a restricted VZ shed can and cannot claim](#what-a-restricted-vz-shed-can-and-cannot-claim).
+
 Choose it per shed with `shed create --network isolated`, for every create
 without a `--network` with `network.default_profile`, or for a service client
 with its `policy.network` (isolated unless set). VZ answers
-`422 NETWORK_PROFILE_UNSUPPORTED` for anything but `open`, and so does a remote server for `gated` and `none`.
+`422 NETWORK_PROFILE_UNSUPPORTED` for anything but `open` on a build without the network helper (not Apple Silicon), and so does a remote server for `gated` and `none`.
 
 ### How it is enforced
 
@@ -1347,6 +1349,33 @@ This is the whole claim, for a `gated` Firecracker shed, and where it stops.
 **The gate runs with no privilege.** `shed-gate` runs as a system user (`shed-gate` by default), never root and with no supplementary groups. Its inheritable, permitted, effective and ambient capability sets are empty and `no_new_privs` is set on every thread, so the bounding set it inherits from the host cannot be used: neither it nor anything it runs can gain a capability. It binds only ports above 1023 on the bridge's gateway address. The gate is the one program that carries a gated shed's traffic, so it holds no more authority than an unprivileged user on the host.
 
 **The connection-mark reservation.** The fence tags each redirected connection with the listener it was sent to, in conntrack mark bits `0x0f000000`, and the host accepts a connection to the gate only when the mark matches. Another host tool that writes, clears or restores those bits can make gated sheds' connections to the gate fail (closed, never let through). See [Network](network.md#the-connection-mark-bits-shed-reserves).
+
+### What a restricted VZ shed can and cannot claim
+
+The Firecracker bullets above describe nftables rules; on VZ (Apple Silicon) `isolated`, `gated` and `none` are held by a per-shed [network helper](vz-operations.md#the-network-helper) and the claim is its own. The scope is the guest's **network card**. The channels shed itself carries over vsock (the agent, `shed exec`, sessions, `-L` forwards and tunnels into the guest, VirtioFS host directories, credential delivery and the plugin bridge) are authorised channels that do not pass through the card, exactly as on Firecracker.
+
+**It can claim:**
+
+- Every packet the guest sends on its card, from any program, container or boot-time unit, ends in the helper's stack. Nothing is configured inside the guest.
+- `gated` reaches only its rule sets' hosts, by name, with the gate's address guard. `none` reaches nothing beyond the link services (DHCP, DNS refusal, NTP and ping at the gateway).
+- The Mac's own addresses, its loopback services, the local network, the tailnet, private ranges and the cloud metadata address are refused in every restricted mode. The one exception is `isolated`: `network.allow_cidrs` can permit a private range, but never the Mac's own addresses, loopback or the helper's `192.168.127.0/24`. The guard reads the Mac's addresses at every TCP dial, every new UDP flow and every ping, and refuses when it cannot read them.
+- A crash of the stack child closes the network until the child restarts with the shed's state; it never opens it. A holder's death closes it until the shed restarts.
+- A server restart keeps verified helpers (and pushes them the current config) and stops a shed whose helper it cannot verify; the shed is then reported `network enforcement unverified`, never `closed`.
+
+**It cannot claim:**
+
+| Limit | What it means |
+|---|---|
+| **Rolling back** | A server older than this release has no guard: it starts a restricted VZ shed with vmnet's NAT, open. Delete or recreate restricted VZ sheds as `open` before a rollback ([upgrade guide](../upgrades/v0.14-to-v0.15.md#rolling-back)) |
+| **The helper parses guest traffic as the logged-in user** | The stack child reads the guest's frames with the privileges of the user running `shed-server`, and has no sandbox profile yet. A flaw in the stack that a guest could trigger would run with that user's rights |
+| **A malicious process of the same macOS user** | Out of scope. Such a process can signal the helper, read its files and the server's own, and reach the Mac as that user without the helper |
+| **The Mac's resolver** | The guest can make the Mac's resolver (or `network.gate.resolvers`) look up any name, private zones included |
+| **A UDP check-to-send window** | The address check on a live UDP flow is repeated once a second, so a peer that becomes one of the Mac's addresses may be reachable for up to a second |
+| **VPN routes** | A public range the Mac routes over a VPN looks public to the guard and is reachable from `isolated`, as on Firecracker |
+| **The Mac's packet filter** | A redirect that the Mac's own packet filter applies to the helper's connections is not seen by the guard |
+| **Fronting and shared addresses** | A gated host on a shared CDN or behind domain fronting admits whatever that front serves; a rule for another port admits an address and a port, not a name; audit mode admits every public host by design |
+| **IPv6** | Absent in every restricted mode |
+| **Throughput** | About 2 Gbit/s at most |
 
 ## Removed in v0.10.0
 

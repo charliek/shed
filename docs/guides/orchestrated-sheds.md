@@ -518,7 +518,7 @@ Firecracker reaches the internet, the server's `network.allow_cidrs` and its own
 gateway ports (server mounts), not the rest of the host or the
 LAN (the full rule is in [Security › Network
 profiles](../reference/security.md#network-profiles)), while with `policy.network:
-open` (required on VZ) a command reaches whatever the host's NAT reaches,
+open` a command reaches whatever the host's NAT reaches,
 including the host, the LAN and other open sheds; the client's
 `server_mounts` are host directories it can read and, unless read-only, write.
 See [Security › Service clients](../reference/security.md#residual-risks).

@@ -133,13 +133,77 @@ VZ uses NAT networking provided by Apple's Virtualization.framework. The guest o
 
 From the host, `shed` commands communicate with the VM over vsock (Unix sockets), not TCP. `shed list` and the API still report a `127.0.0.1` IP for running VZ sheds (so the field has a sensible value in JSON output), but service traffic itself routes through `DialService`'s vsock TCP-proxy hop rather than that IP.
 
-VZ supports only the `open` [network mode](network.md). A
-guest reaches whatever the Mac's NAT reaches, including the Mac itself and its
-LAN. `shed create --network isolated` (and `none`) is refused
-(`422 NETWORK_PROFILE_UNSUPPORTED`), `network.default_profile` must stay `open`
-(an `isolated` or `none` default is refused at load), and a [service
-client](security.md#service-clients) on a VZ server needs `policy.network: open`
-in its policy. `--mounts` works on VZ as on Firecracker.
+An `open` shed uses this NAT. On an Apple Silicon build the other [network modes](network.md#restricted-modes-on-vz) (`isolated`, `gated` and `none`) are held by a per-shed [network helper](#the-network-helper) instead. A guest in `open` reaches whatever the Mac's NAT reaches, including the Mac itself and its LAN. `--mounts` works on VZ as on Firecracker.
+
+## The network helper
+
+A shed created `isolated`, `gated` or `none` has a **network helper**, started by `shed-server` before the VM and gone when the shed stops. It is the same `shed-server` binary run as a hidden subcommand (`shed-server vz-net holder` and `shed-server vz-net stack`; nothing to install or sign), as two processes in their own process group:
+
+- the **holder** binds the VM's network socket and keeps it for the shed's life, and answers the server's control connection;
+- the **stack child**, which the holder starts and restarts, runs the user-mode network stack and applies the shed's mode.
+
+The helpers outlive `shed-server`, as the VMs do. An `open` shed has none: no process, socket, record or file is made for it.
+
+### Files
+
+| What | Where |
+|---|---|
+| Launch record (0600), one per restricted shed | `<state_dir>/vz-net/<16 hex>.json` |
+| Socket directory (0700): the VM's network socket, the control socket and vfkit's own socket | `<socket_dir>/n/<16 hex>/` |
+| Helper log | `vz-net.log` in the shed's instance directory |
+| A `gated` shed's audit file | `network-audit.jsonl` in the shed's instance directory (kept across stop, removed with the shed) |
+
+The 16 hex digits identify one shed's incarnation; the record names the shed. The server is the only writer of the record, and it acts on a helper only after checking the record against the helper's process (pid, start time and arguments) and a challenge on the control socket. Do not edit or remove these files by hand while the shed exists.
+
+### Lifecycle
+
+| Event | What happens |
+|---|---|
+| Create, start | The server writes the record, starts the helper, pushes the shed's state (mode, rule sets, `allow_cidrs`, resolvers) and starts the VM only once the helper forwards under that state. A helper that is not forwarding within 5 s fails the start; nothing falls back to open |
+| Stop, delete | The VM, the holder and the child are stopped and verified gone before the record, the socket directory and the shed's vsock sockets are removed. A `gated` shed's audit file is kept on stop |
+| Server restart | The helpers keep running. The server adopts each one from its record (in the background, 2 s per helper, so open sheds and requests are never delayed), pushes it the state resolved from the current config (a removed rule set or a changed audit switch takes effect at once, closing connections it no longer allows) and replaces its stack child if it is another build |
+| A helper that cannot be verified | The shed is stopped (its VM, then what can be verified of the helper), and reported as an [error](#network-enforcement-unverified) |
+| Stack child dies | The network is closed (nothing is forwarded) until the holder restarts the child with the shed's state. A guest connection is reset when the child is told to stop; a killed child cannot, so those connections hang until their application times out |
+| Holder dies | The network stays closed until the shed restarts |
+| Mac sleeps | Nothing to do: the lease is one day, and the guest's time service takes the Mac's time from the gateway |
+
+### Network enforcement unverified
+
+When the server cannot show that a restricted shed's forwarding is held (its helper cannot be verified, a teardown could not be completed, or a launch record cannot be read), it does not claim the fence is closed. The shed's status is `error` with the reason `network enforcement unverified`. Its network route answers `503 NETWORK_ENFORCEMENT_UNAVAILABLE`, and a start or snapshot of it is refused with the same code. The server keeps the record and the files, retries the teardown every few seconds, and a read of the records again on each retry; no shed is touched on the strength of a record it cannot read.
+
+To find the cause and recover:
+
+1. Read the server log for lines beginning `vz-net:` (`ERROR: vz-net: shed <name>: ...` names the shed and what could not be verified), and the shed's `vz-net.log` in its instance directory.
+2. List the helper processes: `ps -axo pid,ppid,pgid,command | grep 'vz-net'`. A holder and its child per running restricted shed is normal.
+3. Wait for a retry. A cause that is only a delay (a process still exiting) clears on its own.
+4. If it persists, stop the shed. When the server can verify the holder and child gone from the record (by pid and start time), the record and files are removed and the shed can start again. Restarting `shed-server` re-reads every record.
+5. As a last resort, delete the shed: the delete is refused until the helper is verified gone, and removes nothing it cannot verify. Do not kill a helper by pid by hand unless its record has already been removed.
+
+### Memory
+
+Each helper is two copies of the `shed-server` binary, about 22 to 32 MB resident each: **about 45 to 55 MB per restricted shed**, on top of the VM's own vfkit process. An idle helper uses next to no CPU. Open sheds have none.
+
+### Name and `socket_dir` length
+
+A Unix socket path on macOS is at most 104 bytes, and every socket a restricted shed uses must fit. A restricted create whose paths would overflow is refused up front with `400 INVALID_REQUEST` naming `vz.socket_dir`, and nothing is left behind. The longest path is the shed's vsock socket, `<socket_dir>/<name>-<port>.sock` (the port is four digits), and it must stay under 104 bytes: the shorter `vz.socket_dir` is, the longer a name may be. Keep `vz.socket_dir` short (a path under the home directory is plenty).
+
+Open sheds are not checked and keep an older limit: on the default `socket_dir`, a name of 61 characters or more makes the create fail after about a minute with "agent health check failed", with nothing logged about the path. Keep shed names short in any mode.
+
+### macOS Local Network privacy
+
+When `shed-server` runs under a LaunchAgent (`brew services`), macOS may block the helper's connections to addresses on your local network until the server is allowed in **System Settings → Privacy & Security → Local Network**. The visible effect is on a resolver that is itself on the LAN (a router or a home DNS server): lookups from a restricted shed fail (the server logs `resolver_unavailable`). A restricted shed never reaches more because of it: the fail is closed. Either allow the server under Local Network, or set `network.gate.resolvers` to a public resolver:
+
+```yaml
+network:
+  gate:
+    resolvers: ["1.1.1.1"]
+```
+
+Without `resolvers` the helper asks the nameservers macOS reports for its default resolver (`scutil --dns`, loopback excluded), re-read every 30 s so a change of network is followed. With none, lookups answer `SERVFAIL`.
+
+### Sheds from an older server
+
+A shed's mode never changes. A server that cannot enforce a shed's stored mode (a build without the helper, or a mode it does not know) refuses to start that shed with `503 NETWORK_ENFORCEMENT_UNAVAILABLE` rather than start it open. See the [v0.14 to v0.15 guide](../upgrades/v0.14-to-v0.15.md#rolling-back) before rolling a server back.
 
 ## Docker Inside VZ
 
