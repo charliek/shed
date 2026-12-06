@@ -9,6 +9,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/charliek/shed/internal/gate"
 )
 
 // NetConfig is what the child gives its stack.
@@ -203,8 +205,15 @@ func RunChild(cfg ChildConfig) int {
 			} else {
 				r.Generation = m.State.Generation
 				ps, err := m.State.Parse()
+				if err == nil && ps.Credentials != nil && ps.Credentials.Keep {
+					// The holder merges "keep" before it stores a state.
+					err = errors.New("shed state: credentials \"keep\" reached the stack child")
+				}
 				if err == nil {
 					r.Active, err = n.Apply(ps)
+				}
+				if cn, ok := n.(interface{ CredentialNames() []string }); ok {
+					r.Credentials = cn.CredentialNames()
 				}
 				if err == nil && r.Active && !started {
 					// Only now is fd 3 read: the stack holds the newest
@@ -246,7 +255,12 @@ type ChildMainOptions struct {
 // ChildMain is `shed-server vz-net stack`: the NIC socket on fd 3, the pipe
 // on fd 4. It returns the exit code.
 func ChildMain(opts ChildMainOptions) int {
-	log.SetPrefix(fmt.Sprintf("[vz-net stack %d] ", os.Getpid()))
+	// The child terminates TLS: its own lines go through a logger of its
+	// own, and the global one (where net/http writes upstream bytes and
+	// debug header values) is discarded (plan 045 P18d).
+	logger := log.New(os.Stderr, fmt.Sprintf("[vz-net stack %d] ", os.Getpid()), log.LstdFlags)
+	gate.QuietGlobalLog()
+	log := logger
 	nicFile := os.NewFile(3, "nic")
 	pipeFile := os.NewFile(4, "pipe")
 	if nicFile == nil || pipeFile == nil {
@@ -270,5 +284,5 @@ func ChildMain(opts ChildMainOptions) int {
 		log.Printf("fd 4: %v", err)
 		return ChildExitSetup
 	}
-	return RunChild(ChildConfig{Pipe: pc, NIC: nic, NewNet: opts.NewNet, Build: opts.Build})
+	return RunChild(ChildConfig{Pipe: pc, NIC: nic, NewNet: opts.NewNet, Build: opts.Build, Logf: logger.Printf})
 }

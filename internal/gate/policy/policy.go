@@ -10,7 +10,14 @@
 //
 //	{"version": 1, "mode": "gated", "audit": false,
 //	 "sets": ["github", "staging"],
-//	 "allow": [{"host": "github.com"}, {"host": "db.staging.example.test", "ports": [5432]}]}
+//	 "allow": [{"host": "github.com"}, {"host": "db.staging.example.test", "ports": [5432]}],
+//	 "credentials": [{"name": "github", "placeholder": "shedgate_...",
+//	   "rules": [{"host": "api.github.com", "header": "Authorization", "scheme": "bearer"}]}]}
+//
+// The optional credentials member (plan 045 G9) names the gate credentials
+// bound to the shed: names, placeholders and rules, never a value. A host
+// one of its rules names is terminated by the gate (when the rules allow
+// it on 443); the values travel beside the policy, in the shed's state.
 package policy
 
 import (
@@ -20,6 +27,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/charliek/shed/internal/gate/strictjson"
 )
 
 // The policy's fixed values and limits.
@@ -44,8 +53,8 @@ const (
 var WebPorts = []int{80, 443}
 
 // ErrNeedsTermination is wrapped by the refusal of a policy that carries a
-// credential, a path rule or a method rule: each needs TLS termination,
-// which this gate does not do (plan 043 Q1).
+// path rule or a method rule: each needs the request checks on a terminated
+// connection, which this gate does not do yet (plan 045 C1b).
 var ErrNeedsTermination = errors.New("needs TLS termination, which this gate does not do")
 
 // Entry allows one host pattern on some ports.
@@ -97,34 +106,27 @@ type Policy struct {
 	// Sets names the rule sets the allow list came from (information only).
 	Sets  []string `json:"sets,omitempty"`
 	Allow []Entry  `json:"allow"`
+	// Credentials are the gate credentials bound to the shed (names,
+	// placeholders and rules; never a value).
+	Credentials []Credential `json:"credentials,omitempty"`
 }
 
 var (
-	policyKeys = map[string]bool{"version": true, "mode": true, "audit": true, "sets": true, "allow": true}
-	entryKeys  = map[string]bool{"host": true, "ports": true}
+	policyKeys = []string{"version", "mode", "audit", "sets", "allow", "credentials"}
 )
 
 // Parse decodes and validates a resolved policy. It refuses the whole
 // policy for an unknown member (member names are matched exactly, not
-// case-folded), a "credentials" member, an entry with "paths" or "methods",
-// a version other than 1, a mode other than "gated", or any entry that
-// Validate refuses. An absent or null "allow" is an empty list: a gated shed
-// that reaches nothing.
+// case-folded), an entry with "paths" or "methods", a version other than 1,
+// a mode other than "gated", or any entry or credential that Validate
+// refuses. An absent or null "allow" is an empty list: a gated shed that
+// reaches nothing. An absent "credentials" is none; a null one is refused.
 func Parse(data []byte) (*Policy, error) {
-	var top map[string]json.RawMessage
-	if err := strictUnmarshal(data, &top); err != nil {
+	// Exact names, each once (a repeated credentials member is refused,
+	// never read as its last copy); the errors quote no unknown name.
+	top, err := strictjson.Members(data, policyKeys...)
+	if err != nil {
 		return nil, fmt.Errorf("policy: %w", err)
-	}
-	if top == nil {
-		return nil, errors.New("policy: not a JSON object")
-	}
-	if _, ok := top["credentials"]; ok {
-		return nil, fmt.Errorf("policy: a credentials member %w", ErrNeedsTermination)
-	}
-	for k := range top {
-		if !policyKeys[k] {
-			return nil, fmt.Errorf("policy: unknown member %q", k)
-		}
 	}
 	var p Policy
 	raw, ok := top["version"]
@@ -165,6 +167,13 @@ func Parse(data []byte) (*Policy, error) {
 			p.Allow = append(p.Allow, e)
 		}
 	}
+	if raw, ok := top["credentials"]; ok {
+		creds, err := parseCredentials(raw)
+		if err != nil {
+			return nil, err
+		}
+		p.Credentials = creds
+	}
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -172,21 +181,13 @@ func Parse(data []byte) (*Policy, error) {
 }
 
 func parseEntry(raw json.RawMessage) (Entry, error) {
-	var m map[string]json.RawMessage
-	if err := strictUnmarshal(raw, &m); err != nil {
+	m, err := strictjson.Members(raw, "host", "ports", "paths", "methods")
+	if err != nil {
 		return Entry{}, err
-	}
-	if m == nil {
-		return Entry{}, errors.New("not a JSON object")
 	}
 	for _, k := range []string{"paths", "methods"} {
 		if _, ok := m[k]; ok {
 			return Entry{}, fmt.Errorf("a %s rule %w", k, ErrNeedsTermination)
-		}
-	}
-	for k := range m {
-		if !entryKeys[k] {
-			return Entry{}, fmt.Errorf("unknown member %q", k)
 		}
 	}
 	var e Entry
@@ -246,7 +247,7 @@ func (p *Policy) Validate() error {
 			return fmt.Errorf("policy: allow[%d]: %w", i, err)
 		}
 	}
-	return nil
+	return validateCredentials(p.Credentials)
 }
 
 // ValidateEntry checks one entry: its host pattern, and its ports (1 to

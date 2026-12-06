@@ -647,7 +647,7 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 	// socket. It is signalled only once it answers as that gate on that
 	// socket (the peer is its pid and user, and hello answers the recorded
 	// token), whatever its settings: one that does not is left alone.
-	conn, build, generation, hsReason := s.handshake(ctx, rec.Socket, id, rec.Instance)
+	conn, build, generation, hsReason, legacy := s.handshake(ctx, rec.Socket, id, rec.Instance)
 	if hsReason != "" {
 		pg.proc.Release()
 		s.addSuspect(id, rec, hsReason)
@@ -657,6 +657,10 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 	// answer.
 	reason := ""
 	switch {
+	case legacy:
+		// It answered the recorded token in the earlier protocol (an
+		// upgrade): this server cannot give it a state, so it is replaced.
+		reason = fmt.Sprintf("it speaks control protocol %d and this server %d; replacing it", channel.LegacyProtocolVersion, control.ProtocolVersion)
 	case uerr != nil:
 		reason = fmt.Sprintf("the gate user %q cannot be resolved (%v)", s.cfg.User, uerr)
 	case uid != rec.UID:
@@ -670,7 +674,7 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 	case !slices.Equal(rec.Args, s.cfg.ExtraArgs):
 		reason = fmt.Sprintf("it was started with %q and this server gives it %q (the host's resolvers changed); replacing it", rec.Args, s.cfg.ExtraArgs)
 	}
-	if reason != "" {
+	if reason != "" && conn != nil {
 		conn.Close()
 	}
 	if reason != "" {
@@ -692,50 +696,93 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 // handshake connects to the gate at socket and checks that it is id: the
 // socket's peer is id's pid and user, hello answers instance and the
 // protocol. It returns the connection, the gate's build and last generation,
-// or the reason it is not that gate (and no connection).
-func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent, instance string) (*channel.Conn, string, uint64, string) {
-	conn, build, gen, reason, _ := handshakeAt(ctx, s.cfg.Dial, s.cfg.AckTimeout, socket, id, instance)
-	return conn, build, gen, reason
+// or the reason it is not that gate (and no connection). legacy is a gate
+// that is id by the same checks but speaks the earlier control protocol: it
+// comes with no connection, and is only ever stopped.
+func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent, instance string) (*channel.Conn, string, uint64, string, bool) {
+	h := handshakeAt(ctx, s.cfg.Dial, s.cfg.AckTimeout, socket, filepath.Dir(s.cfg.SocketPath), id, instance)
+	return h.conn, h.build, h.generation, h.reason, h.legacy
 }
 
-// handshakeAt is handshake with its dialler and time limit. answered is
-// false when nothing answered on socket (the connection failed).
-func handshakeAt(ctx context.Context, dial func(context.Context, string) (*channel.Conn, error), limit time.Duration, socket string, id procIdent, instance string) (conn *channel.Conn, build string, generation uint64, reason string, answered bool) {
+// shake is a handshake's outcome. answered is false when nothing answered
+// on the socket (the connection failed).
+type shake struct {
+	conn       *channel.Conn
+	build      string
+	generation uint64
+	reason     string
+	answered   bool
+	legacy     bool
+}
+
+// handshakeAt is handshake with its dialler and time limit. A gate that
+// refuses the hello as a protocol it does not speak is asked again, on a
+// new connection, in the earlier protocol (an upgrade left the earlier
+// gate running), but only when its socket is in this deployment's runtime
+// directory (home: the configured socket's directory), so a record copied
+// from another deployment never has its gate authenticated or signalled
+// that way: every check is made again (the peer's pid and user, the
+// recorded token), and a gate that passes them is legacy.
+func handshakeAt(ctx context.Context, dial func(context.Context, string) (*channel.Conn, error), limit time.Duration, socket, home string, id procIdent, instance string) shake {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	conn, err := dial(ctx, socket)
 	if err != nil {
-		return nil, "", 0, fmt.Sprintf("cannot connect to %s (%v)", socket, err), false
+		return shake{reason: fmt.Sprintf("cannot connect to %s (%v)", socket, err)}
 	}
-	build, generation, reason = checkHandshake(ctx, conn, id, instance)
+	build, generation, reason, older := checkHandshake(ctx, conn, id, instance, control.ProtocolVersion)
+	if older {
+		if filepath.Clean(filepath.Dir(socket)) != filepath.Clean(home) {
+			return shake{reason: fmt.Sprintf("it speaks control protocol %d on %s, outside this server's runtime directory %s", channel.LegacyProtocolVersion, socket, home), answered: true}
+		}
+		conn, err = dial(ctx, socket)
+		if err != nil {
+			return shake{reason: fmt.Sprintf("cannot connect to %s again (%v)", socket, err), answered: true}
+		}
+		_, _, reason, _ = checkHandshake(ctx, conn, id, instance, channel.LegacyProtocolVersion)
+		if reason != "" {
+			return shake{reason: reason, answered: true}
+		}
+		conn.Close()
+		return shake{answered: true, legacy: true}
+	}
 	if reason != "" {
-		return nil, "", 0, reason, true
+		return shake{reason: reason, answered: true}
 	}
-	return conn, build, generation, "", true
+	return shake{conn: conn, build: build, generation: generation, answered: true}
 }
 
-// checkHandshake checks that conn is id's and answers instance (closing it
-// when not).
-func checkHandshake(ctx context.Context, conn *channel.Conn, id procIdent, instance string) (string, uint64, string) {
+// checkHandshake checks that conn is id's and answers instance in protocol
+// (closing it when not). older is a gate whose peer is id's that refused
+// protocol as one it does not speak (the connection closed, no reason).
+// In the earlier protocol it asks hello only.
+func checkHandshake(ctx context.Context, conn *channel.Conn, id procIdent, instance string, protocol int) (build string, generation uint64, reason string, older bool) {
 	if p := conn.Peer(); p.PID != id.pid || p.UID != id.uid {
 		conn.Close()
-		return "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid)
+		return "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid), false
 	}
-	hello, err := conn.Hello(ctx)
+	hello, err := conn.HelloAs(ctx, protocol)
 	if err != nil {
 		conn.Close()
-		return "", 0, fmt.Sprintf("hello failed (%v)", err)
+		var ce *control.Error
+		if protocol == control.ProtocolVersion && errors.As(err, &ce) && ce.Code == control.CodeUnsupportedVersion {
+			return "", 0, "", true
+		}
+		return "", 0, fmt.Sprintf("hello failed (%v)", err), false
 	}
 	if hello.Instance != instance {
 		conn.Close()
-		return "", 0, "it answered another instance token"
+		return "", 0, "it answered another instance token", false
+	}
+	if protocol != control.ProtocolVersion {
+		return hello.Build, 0, "", false
 	}
 	st, err := conn.Status(ctx)
 	if err != nil {
 		conn.Close()
-		return "", 0, fmt.Sprintf("status failed (%v)", err)
+		return "", 0, fmt.Sprintf("status failed (%v)", err), false
 	}
-	return hello.Build, st.Generation, ""
+	return hello.Build, st.Generation, "", false
 }
 
 // sweepLocked stops every gate of this server (a shed-gate with this
@@ -786,14 +833,16 @@ func (s *Supervisor) resolveSuspectsLocked() {
 			s.logf("Gate: pid %d, which did not answer as the gate, is gone", u.id.pid)
 			continue
 		}
-		conn, _, _, why := s.handshake(context.Background(), u.socket, pg.id, u.instance)
+		conn, _, _, why, _ := s.handshake(context.Background(), u.socket, pg.id, u.instance)
 		if why != "" {
 			pg.proc.Release()
 			u.why = why
 			left = append(left, u)
 			continue
 		}
-		conn.Close()
+		if conn != nil {
+			conn.Close()
+		}
 		s.logf("Gate: pid %d now answers as the recorded gate; stopping it", u.id.pid)
 		if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
 			pg.proc.Release()
@@ -850,11 +899,13 @@ func (s *Supervisor) resolveLocked() error {
 				}
 				if ok {
 					// Signalled only once it answers as the recorded gate.
-					if conn, _, _, why := s.handshake(context.Background(), rec.Socket, pg.id, rec.Instance); why != "" {
+					if conn, _, _, why, _ := s.handshake(context.Background(), rec.Socket, pg.id, rec.Instance); why != "" {
 						pg.proc.Release()
 						s.addSuspect(pg.id, rec, why)
 					} else {
-						conn.Close()
+						if conn != nil {
+							conn.Close()
+						}
 						if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
 							pg.proc.Release()
 						} else {
@@ -1344,7 +1395,10 @@ func (s *Supervisor) ensureLocked(ctx context.Context) error {
 	// The child is stopped through its own handle: never through its pid,
 	// which another process may have by now.
 	id := procIdent{pid: sp.pid, start: sp.start, uid: uid}
-	conn, build, generation, reason := s.handshake(ctx, s.cfg.SocketPath, id, token)
+	conn, build, generation, reason, legacy := s.handshake(ctx, s.cfg.SocketPath, id, token)
+	if legacy {
+		reason = fmt.Sprintf("it speaks control protocol %d, and this server %d", channel.LegacyProtocolVersion, control.ProtocolVersion)
+	}
 	if reason != "" {
 		s.discardChildLocked(sp, uid)
 		return unavailable("the started gate (pid %d) is not usable: %s", sp.pid, reason)
@@ -1630,10 +1684,11 @@ func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error)
 			return nil, fmt.Errorf("read pid %d, which the gate record names: %w", rec.PID, err)
 		}
 		if ok {
-			conn, _, _, why, answered := handshakeAt(context.Background(), teardownDial, teardownHandshakeLimit, rec.Socket, g.id, rec.Instance)
-			if conn != nil {
-				conn.Close()
+			h := handshakeAt(context.Background(), teardownDial, teardownHandshakeLimit, rec.Socket, filepath.Dir(socket), g.id, rec.Instance)
+			if h.conn != nil {
+				h.conn.Close()
 			}
+			why, answered := h.reason, h.answered
 			if why != "" && answered {
 				g.proc.Release()
 				skip[g.id.pid] = true

@@ -7,12 +7,15 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/gate/strictjson"
 )
 
 // ChildProtocolVersion is the holder↔child pipe protocol (fd 4) this build
 // speaks. The holder opens with hello carrying it; a child of another
 // version exits without answering, and the network stays closed (V5).
-const ChildProtocolVersion = 1
+// Version 2 (plan 045) carries a gated state's credentials and ca, and the
+// credential names in applied.
+const ChildProtocolVersion = 2
 
 // Pipe message types. Holder to child: hello, state, vfkit, stop. Child to
 // holder: hello, applied, stopped.
@@ -51,7 +54,13 @@ type pipeMsg struct {
 	Generation uint64 `json:"generation,omitempty"`
 	Active     bool   `json:"active,omitempty"`
 	Error      string `json:"error,omitempty"`
+	// Credentials: applied's credential names (never a value).
+	Credentials []string `json:"credentials,omitempty"`
 }
+
+// pipeMsgMembers are pipeMsg's members.
+var pipeMsgMembers = []string{"type", "version", "holder_pid", "holder_start", "dir", "guest_mac", "audit_path",
+	"vfkit_pid", "pid", "build", "state", "generation", "active", "error", "credentials"}
 
 // pipe is one end of the holder↔child pipe: writes serialised, reads by one
 // reader.
@@ -82,6 +91,11 @@ func (p *pipe) recv() (*pipeMsg, error) {
 	data, err := p.r.Next()
 	if err != nil {
 		return nil, err
+	}
+	// The envelope exactly (strictjson): no error quotes a name that is
+	// not a member, nor a value.
+	if _, err := strictjson.Members(data, pipeMsgMembers...); err != nil {
+		return nil, fmt.Errorf("pipe: %w", err)
 	}
 	var m pipeMsg
 	if err := decodeStrict(data, &m); err != nil {

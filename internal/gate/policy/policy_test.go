@@ -47,8 +47,7 @@ func TestParseRefuses(t *testing.T) {
 		name, body  string
 		termination bool
 	}{
-		{"credentials member", `{"version":1,"mode":"gated","allow":[],"credentials":[]}`, true},
-		{"credentials null", `{"version":1,"mode":"gated","allow":[],"credentials":null}`, true},
+		{"credentials null", `{"version":1,"mode":"gated","allow":[],"credentials":null}`, false},
 		{"paths", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/x"]}]}`, true},
 		{"methods", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","methods":["GET"]}]}`, true},
 		{"unknown top member", `{"version":1,"mode":"gated","allow":[],"rules":[]}`, false},

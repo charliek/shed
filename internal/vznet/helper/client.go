@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/control"
 )
 
@@ -135,7 +136,8 @@ func Launch(ctx context.Context, o LaunchOptions) (*Launched, error) {
 	}
 	cmd := exec.Command(exe, argv[1:]...)
 	cmd.Args = argv
-	cmd.Env = append(os.Environ(), o.Env...)
+	// Nor to the holder, whose environment its child inherits (gate.ScrubEnv).
+	cmd.Env = gate.ScrubEnv(append(os.Environ(), o.Env...))
 	cmd.ExtraFiles = []*os.File{holderEnd}
 	if o.Log != nil {
 		cmd.Stdout, cmd.Stderr = o.Log, o.Log

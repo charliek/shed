@@ -117,6 +117,9 @@ func (g *Gate) handleTLS(a *accepted) {
 		if v == VerdictDeny {
 			return name, v, ReasonNotInRules
 		}
+		// Under the lock SetState takes: a state that turns the host
+		// between passed through and terminated cuts the connection.
+		t.terminated = terminates(cur, name)
 		return name, v, ""
 	})
 	if cur != nil {
@@ -125,6 +128,10 @@ func (g *Gate) handleTLS(a *accepted) {
 	if verdict == VerdictDeny {
 		g.auditConn(s, src, ProtoTLS, VerdictDeny, reason, name, port, netip.AddrPort{})
 		reset(raw)
+		return
+	}
+	if t.terminated {
+		g.serveTerminated(a, s, name, guest, hello, act)
 		return
 	}
 	up, ap, reason := g.dialName(ctx, name, port)

@@ -382,10 +382,23 @@ func (k *Conn) newID() uint64 {
 // that speaks another protocol answers unsupported_version, which is
 // returned as a *control.Error.
 func (k *Conn) Hello(ctx context.Context) (control.HelloResult, error) {
+	return k.HelloAs(ctx, control.ProtocolVersion)
+}
+
+// LegacyProtocolVersion is the control protocol before plan 045. The
+// server speaks it only to authenticate a gate of that protocol (its hello
+// answers the recorded instance token) so that it can stop and replace it;
+// it never sends such a gate a state.
+const LegacyProtocolVersion = 1
+
+// HelloAs is Hello, offering protocol: ProtocolVersion, or
+// LegacyProtocolVersion to authenticate an earlier gate. The answer must
+// name the same protocol.
+func (k *Conn) HelloAs(ctx context.Context, protocol int) (control.HelloResult, error) {
 	k.callMu.Lock()
 	defer k.callMu.Unlock()
 	id := k.newID()
-	req, err := control.NewRequest(id, control.CallHello, control.HelloParams{Protocol: control.ProtocolVersion})
+	req, err := control.NewRequest(id, control.CallHello, control.HelloParams{Protocol: protocol})
 	if err != nil {
 		return control.HelloResult{}, err
 	}
@@ -405,9 +418,9 @@ func (k *Conn) Hello(ctx context.Context) (control.HelloResult, error) {
 		k.end(fmt.Errorf("%w: %v", ErrConnDead, err))
 		return control.HelloResult{}, err
 	}
-	if res.Protocol != control.ProtocolVersion {
+	if res.Protocol != protocol {
 		return res, &control.Error{Code: control.CodeUnsupportedVersion,
-			Message: fmt.Sprintf("the gate speaks control protocol %d, this server %d", res.Protocol, control.ProtocolVersion)}
+			Message: fmt.Sprintf("the gate speaks control protocol %d, this server %d", res.Protocol, protocol)}
 	}
 	return res, nil
 }

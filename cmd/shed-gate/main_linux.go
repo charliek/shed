@@ -43,6 +43,12 @@ import (
 const instanceEnv = "SHED_GATE_INSTANCE"
 
 func main() {
+	// The gate terminates TLS for sheds: its own lines go through run's
+	// logger, and the global logger, where net/http writes an upstream's
+	// bytes and (with GODEBUG=http2debug) header values, is discarded (plan
+	// 045 P18d). The supervisor starts it with an environment of its own,
+	// which carries no GODEBUG.
+	gate.QuietGlobalLog()
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 

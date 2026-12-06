@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/gate/strictjson"
 )
 
 // ShedIdentity names one incarnation of a shed: its name and created_at
@@ -18,6 +19,49 @@ type ShedIdentity struct {
 	Name      string    `json:"name"`
 	CreatedAt time.Time `json:"created_at"`
 	ID        string    `json:"id,omitempty"`
+}
+
+// UnmarshalJSON reads {"name", "created_at", "id"} exactly (each at most
+// once, spelled exactly; null is the member's zero), created_at an RFC 3339
+// time. Its errors are fixed: a malformed time is never quoted.
+func (i *ShedIdentity) UnmarshalJSON(data []byte) error {
+	return strictjson.Fixed(i.unmarshal(data))
+}
+
+func (i *ShedIdentity) unmarshal(data []byte) error {
+	m, err := strictjson.Members(data, "name", "created_at", "id")
+	if err != nil {
+		return fmt.Errorf("identity: %w", err)
+	}
+	str := func(member string) (string, error) {
+		raw, ok := m[member]
+		if !ok || strictjson.IsNull(raw) {
+			return "", nil
+		}
+		v, err := strictjson.String(raw)
+		if err != nil {
+			return "", fmt.Errorf("identity: %s is not a string", member)
+		}
+		return v, nil
+	}
+	var out ShedIdentity
+	if out.Name, err = str("name"); err != nil {
+		return err
+	}
+	if out.ID, err = str("id"); err != nil {
+		return err
+	}
+	at, err := str("created_at")
+	if err != nil {
+		return err
+	}
+	if at != "" {
+		if out.CreatedAt, err = time.Parse(time.RFC3339Nano, at); err != nil {
+			return errors.New("identity: created_at is not an RFC 3339 time")
+		}
+	}
+	*i = out
+	return nil
 }
 
 // SameIncarnation compares name and created_at (not the id, which an older
@@ -33,10 +77,19 @@ func (i ShedIdentity) key() string {
 
 // ShedState is what the server tells the gate about one running gated shed,
 // keyed by the shed's source IPv4 address: who it is and its resolved
-// policy (policy.Parse's input, version 1).
+// policy (policy.Parse's input, version 1); and, beside the policy (plan
+// 045 G9), the values of the gate credentials the policy names and the
+// shed's CA.
 type ShedState struct {
 	Identity ShedIdentity    `json:"identity"`
 	Policy   json.RawMessage `json:"policy"`
+	// Credentials are the values: "keep" (the values the gate holds for
+	// the same incarnation, filtered to the policy's names; none for
+	// another incarnation) or a list. Absent: none. A value whose name the
+	// policy does not bind is dropped.
+	Credentials *CredentialSet `json:"credentials,omitempty"`
+	// CA is the shed's CA (absent: none; a terminated host is then reset).
+	CA *CAMaterial `json:"ca,omitempty"`
 }
 
 // Per-shed outcomes of SetState and states of Status.
@@ -69,6 +122,9 @@ type ShedStatus struct {
 	Reason      string       `json:"reason,omitempty"`
 	Audit       bool         `json:"audit"`
 	Connections int          `json:"connections"`
+	// Credentials are the names of the gate credentials the gate holds a
+	// value for, sorted; never a value.
+	Credentials []string `json:"credentials,omitempty"`
 }
 
 // ErrStaleGeneration is wrapped by SetState's refusal of a generation that
@@ -90,6 +146,14 @@ type shed struct {
 	iso    *IsolatedPolicy
 	reason string
 	bucket *bucket
+	// sec are a gated shed's credential values and CA (plan 045).
+	sec shedSecrets
+	// leaves are the leaves its CA signed (nil: no CA); up its upstream
+	// transports for terminated connections (nil: its policy binds no
+	// credential). Both are carried to the next state of the same
+	// incarnation (leaves only for the same CA).
+	leaves *leafCache
+	up     *upstream
 }
 
 // loaded reports whether s has a policy of either mode.
@@ -121,6 +185,14 @@ type tracked struct {
 	// the destination an admitted opaque connection carries.
 	isolated bool
 	dst      netip.AddrPort
+	// terminated: a TLS connection (or a request on one) the gate
+	// terminated; binds: the credential bindings a WebSocket's upgrade was
+	// swapped by (the rule and the value). A state change that turns the
+	// host from terminated to passed through (or back), or removes or
+	// changes one of binds (the rule, or the value), revokes it (R14, plan
+	// 045 P9).
+	terminated bool
+	binds      []boundHeader
 }
 
 // verdictFor is what pol says of carrying host:port over proto. A TCP
@@ -181,7 +253,9 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 	}
 
 	next := make(map[netip.Addr]*shed, len(sheds))
+	origOf := make(map[netip.Addr]netip.Addr, len(sheds))
 	res := SetStateResult{Generation: generation, Sheds: make(map[netip.Addr]ShedResult, len(sheds))}
+	held := g.heldValues()
 	for addr, st := range sheds {
 		s := &shed{ident: st.Identity, key: st.Identity.key()}
 		switch {
@@ -196,6 +270,7 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 				s.reason = err.Error()
 			} else {
 				s.pol = pol
+				g.loadSecrets(s, st.Credentials, st.CA, held)
 			}
 		}
 		a := addr.Unmap()
@@ -203,13 +278,36 @@ func (g *Gate) SetState(generation uint64, sheds map[netip.Addr]ShedState) (SetS
 			return SetStateResult{}, fmt.Errorf("gate: source address %s given twice", a)
 		}
 		next[a] = s
+		origOf[a] = addr
 		if s.pol != nil {
 			res.Sheds[addr] = ShedResult{State: ShedLoaded}
 		} else {
 			res.Sheds[addr] = ShedResult{State: ShedRefused, Reason: s.reason}
 		}
 	}
+	refuseSharedIdentities(next, origOf, &res)
 	return g.applyLocked(generation, next, res)
+}
+
+// reasonSharedIdentity: two addresses name one incarnation.
+const reasonSharedIdentity = "the shed's identity is given for another address too"
+
+// refuseSharedIdentities refuses every shed whose incarnation another
+// address of the same state names too, whether or not either one's policy
+// was valid: an incarnation is one shed at one address, and its leaves,
+// its upstream pools and its held values are its own (plan 045 P8).
+func refuseSharedIdentities(next map[netip.Addr]*shed, origOf map[netip.Addr]netip.Addr, res *SetStateResult) {
+	count := map[string]int{}
+	for _, s := range next {
+		count[s.key]++
+	}
+	for a, s := range next {
+		// One already refused keeps its own reason.
+		if count[s.key] > 1 && s.loaded() {
+			s.pol, s.iso, s.sec, s.reason = nil, nil, shedSecrets{}, reasonSharedIdentity
+			res.Sheds[origOf[a]] = ShedResult{State: ShedRefused, Reason: s.reason}
+		}
+	}
 }
 
 // applyLocked applies a built state (setMu held): SetState's and
@@ -241,6 +339,16 @@ func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res Set
 		g.mu.Lock()
 	}
 	byKey := make(map[string]*shed, len(next))
+	// The last state's loaded entry of each incarnation (one at most: a
+	// state never loads one incarnation at two addresses); a refused
+	// entry holds no pool or leaves, and never hides the loaded one's.
+	oldByKey := make(map[string]*shed, len(g.sheds))
+	oldSheds := g.sheds
+	for _, old := range oldSheds {
+		if old.pol != nil {
+			oldByKey[old.key] = old
+		}
+	}
 	for addr, s := range next {
 		if old := g.sheds[addr]; old != nil && old.key == s.key && old.bucket != nil {
 			s.bucket = old.bucket
@@ -266,6 +374,44 @@ func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res Set
 			closed++
 		}
 	}
+	// The terminated path's per-incarnation parts, attached to each entry
+	// of the new state (P8): the leaves follow the same CA; the upstream
+	// pools follow the same incarnation, host by host, and a host the new
+	// state no longer terminates loses its pool (idle connections
+	// included, whether or not a guest connection to it is open). What is
+	// not carried is closed once the lock is released.
+	var closeUps []*upstream
+	var trims []func()
+	carried := map[*upstream]bool{}
+	for _, s := range next {
+		if s.pol == nil {
+			continue
+		}
+		old := oldByKey[s.key]
+		if s.sec.ca != nil {
+			if old != nil && old.leaves != nil && old.leaves.ca.same(s.sec.ca) {
+				s.leaves = old.leaves
+			} else {
+				s.leaves = newLeafCache(s.sec.ca, g.certNow)
+			}
+		}
+		if old != nil && old.up != nil && !carried[old.up] {
+			s.up = old.up
+			carried[old.up] = true
+			cur := s
+			trims = append(trims, func() { cur.up.closeHosts(func(host string) bool { return terminates(cur, host) }) })
+		} else if len(s.pol.Credentials) > 0 {
+			s.up = g.newUpstream()
+		}
+	}
+	// Every pool of the last state that this one does not carry, from
+	// every entry (not one per incarnation).
+	for _, old := range oldSheds {
+		if old.up != nil && !carried[old.up] {
+			carried[old.up] = true
+			closeUps = append(closeUps, old.up)
+		}
+	}
 	g.mem.prune(func(key, host string) bool {
 		s := byKey[key]
 		return s != nil && (s.pol.Audit || s.pol.RemembersName(host))
@@ -279,8 +425,44 @@ func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res Set
 	for _, t := range kills {
 		t.kill()
 	}
+	for _, u := range closeUps {
+		u.close()
+	}
+	for _, trim := range trims {
+		trim()
+	}
 	res.Closed = closed
 	return res, nil
+}
+
+// heldValues returns the credential values the gate holds, by incarnation
+// key (for "keep").
+func (g *Gate) heldValues() map[string]map[string]Secret {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make(map[string]map[string]Secret, len(g.sheds))
+	for _, s := range g.sheds {
+		if s.pol != nil && len(s.sec.values) > 0 {
+			out[s.key] = s.sec.values
+		}
+	}
+	return out
+}
+
+// loadSecrets checks and sets a gated shed's values and CA (s.pol set);
+// on a refusal it closes the shed (pol nil) with a reason that names the
+// member or the credential, never a value or the key. held are the values
+// the gate holds by incarnation, which "keep" takes for the same one.
+func (g *Gate) loadSecrets(s *shed, set *CredentialSet, ca *CAMaterial, held map[string]map[string]Secret) {
+	values, why := buildValues(s.pol, set, held[s.key])
+	if why == "" {
+		s.sec.ca, why = parseCA(ca)
+	}
+	if why != "" {
+		s.pol, s.sec, s.reason = nil, shedSecrets{}, why
+		return
+	}
+	s.sec.values = values
 }
 
 // admittedLocked reports whether the current state still admits t.
@@ -298,7 +480,18 @@ func (g *Gate) admittedLocked(t *tracked) bool {
 	if !t.admitted {
 		return true
 	}
-	return verdictFor(s.pol, t.host, t.port, t.proto) != VerdictDeny
+	if verdictFor(s.pol, t.host, t.port, t.proto) == VerdictDeny {
+		return false
+	}
+	if t.proto == ProtoTLS && t.terminated != terminates(s, t.host) {
+		return false
+	}
+	for _, b := range t.binds {
+		if !s.pol.HasBinding(t.host, b.b) || string(s.sec.values[b.b.Credential]) != b.value {
+			return false
+		}
+	}
+	return true
 }
 
 // dropLocked removes t from the registry (once).
@@ -332,6 +525,7 @@ func (g *Gate) Status() map[netip.Addr]ShedStatus {
 		switch {
 		case s.pol != nil:
 			st.Audit = s.pol.Audit
+			st.Credentials = s.sec.names()
 		case s.iso == nil:
 			st.State, st.Reason = ShedRefused, s.reason
 		}

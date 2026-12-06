@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/control"
 )
 
@@ -468,6 +469,12 @@ func (h *Holder) snapshot() Status {
 	}
 	s.PolicyActive = s.ChildPID != 0 && s.StoredGeneration != 0 &&
 		s.AppliedGeneration == s.StoredGeneration && s.PolicyActive && !closedChan(h.snapExited)
+	// The names a running child's gate holds (never a value).
+	if s.ChildPID == 0 || closedChan(h.snapExited) {
+		s.Credentials = nil
+	} else {
+		s.Credentials = slices.Clone(s.Credentials)
+	}
 	return s
 }
 
@@ -518,7 +525,9 @@ func spawnChild(h *Holder, path string) (*childProc, error) {
 		return nil, err
 	}
 	cmd := exec.Command(path, h.cfg.ChildArgs...)
-	cmd.Env = append(os.Environ(), h.cfg.ChildEnv...)
+	// The child terminates TLS: no HTTP debug setting reaches it (plan
+	// 045 P18d; gate.ScrubEnv).
+	cmd.Env = gate.ScrubEnv(append(os.Environ(), h.cfg.ChildEnv...))
 	cmd.ExtraFiles = []*os.File{h.nicFile, childEnd}
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -664,6 +673,7 @@ func (h *Holder) startChildLocked() error {
 	}
 	c.build = m.Build
 	var applied uint64
+	var creds []string
 	active := false
 	applyErr := ""
 	if st := h.state; st != nil {
@@ -674,7 +684,7 @@ func (h *Holder) startChildLocked() error {
 		if err != nil {
 			return fail(fmt.Errorf("generation %d not applied: %w", st.Generation, err))
 		}
-		applied, active = r.Generation, r.Active && r.Error == ""
+		applied, active, creds = r.Generation, r.Active && r.Error == "", r.Credentials
 		if r.Error != "" {
 			// It runs, closed: the status says why (a replacement's
 			// answer carries it with policy_active false).
@@ -688,7 +698,7 @@ func (h *Holder) startChildLocked() error {
 	}
 	h.setSnap(func(s *Status) {
 		s.ChildPID, s.ChildStart, s.ChildBuild, s.ChildError = c.pid, c.start, c.build, applyErr
-		s.AppliedGeneration, s.PolicyActive = applied, active
+		s.AppliedGeneration, s.PolicyActive, s.Credentials = applied, active, creds
 		h.snapExited = c.exited
 	})
 	h.logf("stack child %d started from %s (build %q), generation %d applied", c.pid, path, c.build, applied)
@@ -750,7 +760,7 @@ func (h *Holder) clearChildLocked(c *childProc) {
 	}
 	h.setSnap(func(s *Status) {
 		s.ChildPID, s.ChildStart, s.ChildBuild = 0, 0, ""
-		s.AppliedGeneration, s.PolicyActive = 0, false
+		s.AppliedGeneration, s.PolicyActive, s.Credentials = 0, false, nil
 		h.snapExited = nil
 	})
 }
@@ -1042,7 +1052,8 @@ func (h *Holder) dispatch(req *control.Request) (result any, e *control.Error, a
 // child that does not apply it within the apply timeout is killed and
 // restarted on it.
 func (h *Holder) setShedState(st *ShedState) (*ApplyResult, *control.Error) {
-	if _, err := st.Parse(); err != nil {
+	ps, err := st.Parse()
+	if err != nil {
 		return nil, cerr(control.CodeBadRequest, "%v", err)
 	}
 	h.opMu.Lock()
@@ -1053,7 +1064,10 @@ func (h *Holder) setShedState(st *ShedState) (*ApplyResult, *control.Error) {
 	if h.state != nil && st.Generation <= h.state.Generation {
 		return nil, cerr(control.CodeStaleGeneration, "generation %d is not newer than %d", st.Generation, h.state.Generation)
 	}
-	stored := *st
+	// "keep" takes the stored state's values for the same incarnation
+	// (P2): what is stored, and replayed to a restarted child, is the
+	// merged list.
+	stored := mergeKeep(st, h.state, ps)
 	h.state = &stored
 	h.setSnap(func(s *Status) { s.StoredGeneration = st.Generation })
 	c := h.liveChildLocked()
@@ -1081,8 +1095,10 @@ func (h *Holder) setShedState(st *ShedState) (*ApplyResult, *control.Error) {
 		return nil, cerr(CodeNotApplied, "generation %d stored; the stack child %d did not apply it (%v) and was killed: the restarted child applies it before it forwards", st.Generation, c.pid, err)
 	}
 	active := r.Active && r.Error == ""
-	h.setSnap(func(s *Status) { s.AppliedGeneration, s.PolicyActive = r.Generation, active })
-	return &ApplyResult{Generation: r.Generation, PolicyActive: active, Error: r.Error}, nil
+	h.setSnap(func(s *Status) {
+		s.AppliedGeneration, s.PolicyActive, s.Credentials = r.Generation, active, r.Credentials
+	})
+	return &ApplyResult{Generation: r.Generation, PolicyActive: active, Error: r.Error, Credentials: r.Credentials}, nil
 }
 
 // setVfkit takes vfkit's identity (V14) and watches it: armed, then

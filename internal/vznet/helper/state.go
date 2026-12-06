@@ -8,6 +8,7 @@ import (
 
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/gate/strictjson"
 )
 
 // The restricted modes a helper serves (an open shed has none).
@@ -45,6 +46,13 @@ type ShedState struct {
 	// Upstreams are the resolvers ("ip:port", IPv4); empty answers every
 	// lookup SERVFAIL (V11).
 	Upstreams []string `json:"upstreams,omitempty"`
+	// Credentials are a gated shed's gate credential values (plan 045 G9):
+	// "keep" or a list, as the Firecracker gate's. The holder stores no
+	// "keep": it merges the values of its stored state for the same
+	// incarnation (P2), so a child is only ever given a list. Absent: none.
+	Credentials *gate.CredentialSet `json:"credentials,omitempty"`
+	// CA is a gated shed's CA (absent: none).
+	CA *gate.CAMaterial `json:"ca,omitempty"`
 }
 
 // ParsedState is a validated ShedState in Go types.
@@ -56,6 +64,10 @@ type ParsedState struct {
 	Audit      bool
 	AllowCIDRs []netip.Prefix
 	Upstreams  []string
+	// Credentials and CA are a gated state's, as given (Keep only before
+	// the holder merged it).
+	Credentials *gate.CredentialSet
+	CA          *gate.CAMaterial
 }
 
 // Parse validates s and returns it in Go types.
@@ -84,25 +96,107 @@ func (s *ShedState) Parse() (*ParsedState, error) {
 		}
 		p.Gated = pol
 	}
+	if s.Mode != ModeGated && (s.Credentials != nil || s.CA != nil) {
+		return nil, errors.New("shed state: credentials and a CA apply to gated only")
+	}
+	// The gate's own checks (shared, secret-free reasons): an explicit list
+	// is filtered to the policy's names and its values checked, so what the
+	// holder stores is what the child's gate would hold; a CA that the gate
+	// would refuse is refused here.
+	if s.Credentials != nil {
+		if s.Credentials.Keep {
+			p.Credentials = &gate.CredentialSet{Keep: true}
+		} else {
+			kept, why := gate.CheckValues(p.Gated, s.Credentials.Values)
+			if why != "" {
+				return nil, fmt.Errorf("shed state: %s", why)
+			}
+			p.Credentials = &gate.CredentialSet{Values: kept}
+		}
+	}
+	if s.CA != nil {
+		if why := gate.CheckCA(s.CA); why != "" {
+			return nil, fmt.Errorf("shed state: %s", why)
+		}
+		ca := *s.CA
+		p.CA = &ca
+	}
 	if s.Mode != ModeIsolated && len(s.AllowCIDRs) > 0 {
 		return nil, errors.New("shed state: allow_cidrs apply to isolated only")
 	}
-	for _, c := range s.AllowCIDRs {
+	// The errors name an entry by its index, never its text (P18d).
+	for i, c := range s.AllowCIDRs {
 		pfx, err := netip.ParsePrefix(c)
 		if err != nil || !pfx.Addr().Is4() {
-			return nil, fmt.Errorf("shed state: allow range %q is not an IPv4 prefix", c)
+			return nil, fmt.Errorf("shed state: allow_cidrs[%d] is not an IPv4 prefix", i)
 		}
 		p.AllowCIDRs = append(p.AllowCIDRs, pfx.Masked())
 	}
 	if len(s.Upstreams) > MaxUpstreams {
 		return nil, fmt.Errorf("shed state: %d upstream resolvers (at most %d)", len(s.Upstreams), MaxUpstreams)
 	}
-	for _, u := range s.Upstreams {
+	for i, u := range s.Upstreams {
 		ap, err := netip.ParseAddrPort(u)
 		if err != nil || !ap.Addr().Unmap().Is4() || ap.Port() == 0 {
-			return nil, fmt.Errorf("shed state: upstream resolver %q is not an IPv4 address and port", u)
+			return nil, fmt.Errorf("shed state: upstreams[%d] is not an IPv4 address and port", i)
 		}
 	}
 	p.Upstreams = append([]string(nil), s.Upstreams...)
 	return p, nil
+}
+
+// mergeKeep returns st as the holder stores it (plan 045 P2): an explicit
+// list is the one Parse kept (filtered to the policy's names, checked); a
+// "keep" credentials member is replaced by the values of prev, the stored
+// state, when prev is the same incarnation, filtered to the names st's
+// policy binds; by none otherwise. The word "keep" is never stored. ps is
+// st parsed.
+func mergeKeep(st *ShedState, prev *ShedState, ps *ParsedState) ShedState {
+	out := *st
+	pol := ps.Gated
+	if st.Credentials == nil || !st.Credentials.Keep {
+		out.Credentials = ps.Credentials
+		return out
+	}
+	kept := []gate.CredentialValue{}
+	if prev != nil && pol != nil && prev.Credentials != nil && !prev.Credentials.Keep &&
+		prev.Identity.SameIncarnation(st.Identity) {
+		for _, v := range prev.Credentials.Values {
+			if pol.HasCredential(v.Name) {
+				kept = append(kept, v)
+			}
+		}
+	}
+	out.Credentials = &gate.CredentialSet{Values: kept}
+	return out
+}
+
+// shedStateMembers are ShedState's members: the wire is read exactly
+// (strictjson), so a repeated or case-variant member (a "credentials" given
+// twice, say) is refused rather than read as one of its copies.
+var shedStateMembers = []string{"generation", "mode", "identity", "policy", "audit", "allow_cidrs", "upstreams", "credentials", "ca"}
+
+// UnmarshalJSON reads a shed state exactly: each member once and spelled
+// exactly, the identity's too. No error quotes an unknown name or a value.
+func (s *ShedState) UnmarshalJSON(data []byte) error {
+	return strictjson.Fixed(s.unmarshal(data))
+}
+
+func (s *ShedState) unmarshal(data []byte) error {
+	m, err := strictjson.Members(data, shedStateMembers...)
+	if err != nil {
+		return fmt.Errorf("shed state: %w", err)
+	}
+	if id, ok := m["identity"]; ok && !strictjson.IsNull(id) {
+		if _, err := strictjson.Members(id, "name", "created_at", "id"); err != nil {
+			return fmt.Errorf("shed state: identity: %w", err)
+		}
+	}
+	type plain ShedState
+	var p plain
+	if err := decodeStrict(data, &p); err != nil {
+		return fmt.Errorf("shed state: %w", err)
+	}
+	*s = ShedState(p)
+	return nil
 }

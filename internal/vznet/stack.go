@@ -905,3 +905,9 @@ func (b *bucket) take(now time.Time) bool {
 	b.tokens--
 	return true
 }
+
+// CredentialNames are the names of the gate credentials the shed's gate
+// holds a value for, sorted (plan 045); never a value.
+func (st *Stack) CredentialNames() []string {
+	return st.gate.Status()[GuestIP].Credentials
+}
