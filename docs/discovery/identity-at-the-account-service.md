@@ -400,7 +400,9 @@ Done when:
    message that names the command to run, and every other command works.
 3. The service refuses a create, an extend and a delivery for a person when
    the server presents no token from that person. A test with the server's own
-   token alone is refused.
+   token alone is refused. One exception: a delivery at a shed's start is
+   accepted on the grant the service recorded when it accepted that person's
+   create, for that shed only and inside the grant's period (criterion 5).
 4. A person removes a device on the service's pages, or an operator disables
    the person: tokens stop at once.
 5. A shed stopped and started again still receives its credentials, without

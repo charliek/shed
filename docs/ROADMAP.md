@@ -160,8 +160,13 @@ ranges, states it through the compute contract, and a server offers
 `isolated` only while the statement holds.
 
 Done when the bypass suite's cases for `isolated` pass against a real
-machine. Still to check: whether the cloud's own metadata resolver can be
-closed.
+machine, and the metadata address is settled. A firewall rule does not cover
+that address: in the spike it kept answering HTTP, DNS, NTP and DHCP under a
+rule that named its range. The plan states what a guest can reach or learn
+through each of the four, closes what breaks the promise of `isolated`, and
+records why anything left open (a machine needs DHCP for its address) does
+not. A test covers each. If the promise cannot be kept, a cloud server does
+not offer `isolated`.
 
 ### 6. People sign in at the account service
 
@@ -188,7 +193,9 @@ Done when:
 
 - a person signs in from a headless machine and creates a cloud shed;
 - the service refuses a create, an extend or a delivery for a person whose
-  device is not signed in, even when the server asks;
+  device is not signed in, even when the server asks, with one exception: a
+  delivery when a shed starts is accepted on the grant the service recorded
+  at that person's create, for that shed and inside the grant's period;
 - a session that has ended refuses the next create and leaves running sheds
   and SSH sessions alone;
 - rule 1 holds.

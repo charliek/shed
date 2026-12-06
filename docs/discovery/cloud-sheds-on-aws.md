@@ -122,8 +122,10 @@ The gate:
 The contract's `exclusive` judgement is simpler than on Google. The adapter
 reads a few facts exactly: the machines' group has one inbound rule naming
 shed-server, no rule names the group itself, the shed subnets hold no other
-interfaces, and no subnet assigns public addresses. Anything unreadable still
-answers 503.
+interfaces, and no subnet assigns public addresses. The cloud adds up the
+rules of every group attached to an interface, so the adapter reads all the
+groups on each shed interface, or shows that only the machines' group is
+attached. Anything unreadable still answers 503.
 
 ### Leases and the backstop
 
@@ -289,7 +291,7 @@ What identifies whom today, from the code:
 | Between | Today | Weak point |
 |---|---|---|
 | A person and shed-server | An SSH key the account service lists, exchanged for a 24-hour client certificate | The root is a long-lived key on a laptop; no sign-in. |
-| A service client and shed-server | A certificate bundle lasting up to 90 days | Revoked by editing config and restarting; issued certificates not recorded. |
+| A service client and shed-server | A certificate bundle lasting 90 days by default, longer where `cert_max_ttl` is raised | Revoked by editing config and restarting; issued certificates not recorded. |
 | shed-server and the account service | The enrolment key buys 10-minute tokens; the server names each machine's owner | The service never learns that the person asked. A stolen server identity can act for any listed person. |
 | shed-server and a machine | One SSH key per server opens every machine; the host key is whatever the guest published first | One theft exposes every shed; rotation reaches only new machines. |
 | The guest and who is acting | Nothing; every session is the same user | A person entering their own shed leaves no audit line. |
@@ -341,7 +343,7 @@ Recorded on 2026-12-02. Notes are the owner's, lightly edited.
 | A27 | What shed-server presents to a machine | A short-lived certificate per connection, signed by a CA the machine trusts, naming the actor, shed and request. | Better, and it uses the industry's concepts. It may also help performance and identity later. |
 | A28 | Who holds the CA that signs those certificates | The account service (left to the assistant). | Decide this; either is fine. I expected the account service, since the data mostly comes from there and it is the extension point for companies, rather than forking shed. Get the change out first; it can change later. |
 | A29 | How people prove who they are | Sign-in at the account service for the CLI, beside SSH keys. | Likely a good change, with SSH keys kept. |
-| A30 | How the account service learns who asked | Now: the server states the actor on every call and to the guest. With A29: the person's token is forwarded and required. | Keep the change manageable; mark the rest as roadmap. |
+| A30 | How the account service learns who asked | Now: the server states the actor on every call and to the guest. With A29: the person's token is forwarded and required. Changed later: identity decision I11 keeps the actor on calls to the service and leaves the guest until link certificates (roadmap step 9). | Keep the change manageable; mark the rest as roadmap. |
 | A31 | How a shed is identified to the gate and outside parties | By its private address; a signed token only when something outside the network must know it. | |
 
 Readings behind four of them:
