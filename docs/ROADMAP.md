@@ -48,7 +48,7 @@ and what it may reach.
 | 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
 | 2 | Restricted modes on VZ | 044 | Merged. Ships in v0.15 |
 | 3 | Credentials at the gate, from the desktop app | 045 | Being built. Ships in v0.15 |
-| 4 | Service clients at the account service | next | Designed, decisions recorded |
+| 4 | Service clients at the account service | 046 | Being planned |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
 | 6 | People sign in at the account service | | Designed, decisions recorded |
 | 7 | Credentials at the gate, from the account service | | Not designed |
@@ -77,8 +77,13 @@ Everything is built and proven on the existing cloud deployment first.
 - **Steps 7 and 8 finish the egress work** for linked Firecracker and VZ
   servers. They need the gate (steps 1 to 3) and nothing in the cloud.
 - **Step 9 is last** before any second cloud. Its design depends on what a
-  shared cloud gate needs from a machine's identity, which is decided first
-  (see [Gated cloud sheds](#gated-cloud-sheds)).
+  shared cloud gate needs from a machine's identity. A short discovery after
+  step 6 writes that down (see [Gated cloud sheds](#gated-cloud-sheds)).
+
+Running the three identity steps straight through (4, 6, 9) and the egress
+steps after them was considered. It is no easier to build: step 5 reuses the
+contract step 4 has just written, and step 7 needs step 6 in either order. It
+would also design step 9 before the cloud gate's needs are known.
 
 ### 1. One network setting, the gate, restricted modes on Firecracker
 
@@ -225,7 +230,15 @@ In no fixed order. Each needs its own discovery or plan.
 
 `gated` on a cloud machine needs a gate the account service runs beside the
 machines, and an egress firewall that allows only that gate. A deployment
-without one offers `open` and `isolated`. Requirements already recorded:
+without one offers `open` and `isolated`.
+
+A discovery follows step 6: what a small gate costs to run, where it can run,
+and what it needs from a machine's identity. The expected outcome is a gate
+proven end to end on the cloud deployment and optional per deployment, so
+that a deployment can turn it off and fall back to `open` and `isolated`.
+Whether it is built before or after step 9 is decided there.
+
+Requirements already recorded:
 
 - A credential is bound to one incarnation of one shed, never to an address
   alone. The service updates the gate's map before an address can be released
@@ -249,8 +262,11 @@ discovery.
 ### Smaller items
 
 - **The phone app signs in**, after step 6.
-- **Sign-in for all access.** SSH certificates issued on sign-in, so a
-  person's SSH key alone opens nothing on a linked server.
+- **Sign-in for all access.** A first half: on a linked server a person's
+  API certificate is exchanged for a token from a signed-in device, over the
+  route step 4 builds for service clients, in place of their SSH key. The
+  second half: SSH certificates issued on sign-in, so a person's SSH key
+  alone opens nothing on a linked server.
 - **Admin pages at the account service** for service clients, events and
   health, with an admin role separate from a person's own use of sheds.
 

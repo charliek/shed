@@ -516,8 +516,9 @@ Recorded on 2026-12-06.
   (SSH certificates issued on sign-in, option 2 of decision I7), which stays
   on the roadmap. Plan B is built so that step is small later: a signed-in
   device already holds a key the service has approved. Plan A adds a route
-  that exchanges a service token for a certificate; plan B may reuse it for
-  people if the owner chooses, which is an open question on the roadmap.
+  that exchanges a service token for a certificate. Reusing it for people is
+  the first half of sign-in for all access. The owner decided on 2026-12-06
+  to keep the SSH key exchange for now and to keep that reuse possible.
 
 ## Not confirmed
 
