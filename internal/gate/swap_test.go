@@ -204,8 +204,9 @@ func FuzzTerminatedRequestChecks(f *testing.F) {
 		}
 		ws, reason := checkTerminatedRequest(r, "api.example.test")
 		if reason != "" {
-			if reason != ReasonBadRequest {
-				t.Fatalf("reason %q", reason)
+			// CONNECT is a method refused; anything else a bad request.
+			if want := ReasonBadRequest; r.Method == http.MethodConnect && reason != ReasonMethodRefused || r.Method != http.MethodConnect && reason != want {
+				t.Fatalf("%s: reason %q", r.Method, reason)
 			}
 			return
 		}

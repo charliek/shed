@@ -231,10 +231,16 @@ func (g *Gate) decideTCP(a *accepted, dst netip.AddrPort) (tcpDecision, string) 
 			}
 			return "", VerdictDeny, ReasonNotResolved
 		}
-		if cur.pol.Audit {
-			return names[0], VerdictWouldDeny, ReasonNotInRules
+		// Audit mode lets the connection through as would_deny, but not
+		// to a host an entry with paths or methods names (verdictFor:
+		// such a host is reached over TLS on 443 alone, plan 045 P9), and
+		// the refusal comes before anything is dialled.
+		for _, n := range names {
+			if verdictFor(cur.pol, n, port, ProtoTCP) == VerdictDeny {
+				return n, VerdictDeny, ReasonNotInRules
+			}
 		}
-		return names[0], VerdictDeny, ReasonNotInRules
+		return names[0], VerdictWouldDeny, ReasonNotInRules
 	})
 	if cur != nil {
 		s = cur

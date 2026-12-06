@@ -15,9 +15,14 @@
 //	   "rules": [{"host": "api.github.com", "header": "Authorization", "scheme": "bearer"}]}]}
 //
 // The optional credentials member (plan 045 G9) names the gate credentials
-// bound to the shed: names, placeholders and rules, never a value. A host
-// one of its rules names is terminated by the gate (when the rules allow
-// it on 443); the values travel beside the policy, in the shed's state.
+// bound to the shed: names, placeholders and rules, never a value. An entry
+// may carry paths and methods (plan 045 G7, requests.go):
+//
+//	{"host": "api.github.com", "ports": [443], "paths": ["/repos/acme/*"], "methods": ["GET"]}
+//
+// A host a credential rule or an entry with paths or methods names is
+// terminated by the gate (when the rules allow it on 443); the values
+// travel beside the policy, in the shed's state.
 package policy
 
 import (
@@ -52,26 +57,34 @@ const (
 // name no other port.
 var WebPorts = []int{80, 443}
 
-// ErrNeedsTermination is wrapped by the refusal of a policy that carries a
-// path rule or a method rule: each needs the request checks on a terminated
-// connection, which this gate does not do yet (plan 045 C1b).
-var ErrNeedsTermination = errors.New("needs TLS termination, which this gate does not do")
+// terminatedPorts are the ports an entry with paths or methods allows.
+var terminatedPorts = []int{TerminatedPort}
 
-// Entry allows one host pattern on some ports.
+// Entry allows one host pattern on some ports, and, with paths or methods,
+// only the requests they name (requests.go).
 type Entry struct {
 	// Host is a lower-case DNS name in its ASCII form, or "*.name" (one or
 	// more labels to the left of name, never name itself).
 	Host string `json:"host"`
-	// Ports lists the allowed ports; empty means 80 and 443.
+	// Ports lists the allowed ports; empty means 80 and 443 (443 alone for
+	// an entry with paths or methods).
 	Ports []int `json:"ports,omitempty"`
+	// Paths are path patterns; empty allows every path.
+	Paths []string `json:"paths,omitempty"`
+	// Methods are the methods allowed; empty allows every method.
+	Methods []string `json:"methods,omitempty"`
 }
 
 // Wildcard reports whether the entry is a "*.name" pattern.
 func (e Entry) Wildcard() bool { return strings.HasPrefix(e.Host, "*.") }
 
-// EffectivePorts is Ports, or 80 and 443 when Ports is empty.
+// EffectivePorts is Ports, or when Ports is empty 80 and 443 (443 alone for
+// an entry with paths or methods: plaintext would bypass them, P9).
 func (e Entry) EffectivePorts() []int {
 	if len(e.Ports) == 0 {
+		if e.HasRequestRules() {
+			return terminatedPorts
+		}
 		return WebPorts
 	}
 	return e.Ports
@@ -117,7 +130,7 @@ var (
 
 // Parse decodes and validates a resolved policy. It refuses the whole
 // policy for an unknown member (member names are matched exactly, not
-// case-folded), an entry with "paths" or "methods", a version other than 1,
+// case-folded), an empty or null "paths" or "methods", a version other than 1,
 // a mode other than "gated", or any entry or credential that Validate
 // refuses. An absent or null "allow" is an empty list: a gated shed that
 // reaches nothing. An absent "credentials" is none; a null one is refused.
@@ -185,11 +198,6 @@ func parseEntry(raw json.RawMessage) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	for _, k := range []string{"paths", "methods"} {
-		if _, ok := m[k]; ok {
-			return Entry{}, fmt.Errorf("a %s rule %w", k, ErrNeedsTermination)
-		}
-	}
 	var e Entry
 	hr, ok := m["host"]
 	if !ok {
@@ -205,6 +213,29 @@ func parseEntry(raw json.RawMessage) (Entry, error) {
 		if len(e.Ports) == 0 {
 			return Entry{}, errors.New("ports is empty: omit it for 80 and 443")
 		}
+	}
+	for _, f := range []struct {
+		k   string
+		dst *[]string
+	}{{"paths", &e.Paths}, {"methods", &e.Methods}} {
+		r, ok := m[f.k]
+		if !ok {
+			continue
+		}
+		if bytes.Equal(bytes.TrimSpace(r), []byte("null")) {
+			return Entry{}, fmt.Errorf("%s is null: omit it to allow every one", f.k)
+		}
+		if err := strictUnmarshal(r, f.dst); err != nil {
+			return Entry{}, fmt.Errorf("%s is not a list of strings", f.k)
+		}
+		if len(*f.dst) == 0 {
+			return Entry{}, fmt.Errorf("%s is empty: omit it to allow every one", f.k)
+		}
+	}
+	// An entry with paths or methods omits ports or gives [443]: a null
+	// does not stand for either.
+	if pr, ok := m["ports"]; ok && e.HasRequestRules() && bytes.Equal(bytes.TrimSpace(pr), []byte("null")) {
+		return Entry{}, errors.New("ports is null: an entry with paths or methods omits ports or gives [443]")
 	}
 	return e, nil
 }
@@ -250,8 +281,9 @@ func (p *Policy) Validate() error {
 	return validateCredentials(p.Credentials)
 }
 
-// ValidateEntry checks one entry: its host pattern, and its ports (1 to
-// 65535; a wildcard entry only 80 and 443).
+// ValidateEntry checks one entry: its host pattern, its ports (1 to 65535;
+// a wildcard entry only 80 and 443), and its paths and methods (an exact
+// host, port 443 only; requests.go).
 func ValidateEntry(e Entry) error {
 	if err := ValidateHost(e.Host); err != nil {
 		return err
@@ -264,7 +296,7 @@ func ValidateEntry(e Entry) error {
 			return fmt.Errorf("%s: a wildcard entry may name only ports 80 and 443, not %d", e.Host, port)
 		}
 	}
-	return nil
+	return validateRequestRules(e)
 }
 
 // ValidateSetName checks a rule-set name: [a-z0-9][a-z0-9-]{0,39}.
@@ -387,10 +419,24 @@ func numericLabel(l string) bool {
 }
 
 // Match returns the first entry that allows name on port. name must be
-// canonical (CanonicalName).
+// canonical (CanonicalName). An entry with paths or methods allows its host
+// on 443 only for the requests it names: a terminated request is decided by
+// AllowRequest.
 func (p *Policy) Match(name string, port int) (Entry, bool) {
 	for _, e := range p.Allow {
 		if e.MatchesName(name) && e.hasPort(port) {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// MatchPlain is Match among the entries without paths or methods: what
+// may carry plaintext (an entry with request rules admits only TLS on 443,
+// where each request is checked).
+func (p *Policy) MatchPlain(name string, port int) (Entry, bool) {
+	for _, e := range p.Allow {
+		if !e.HasRequestRules() && e.MatchesName(name) && e.hasPort(port) {
 			return e, true
 		}
 	}
@@ -408,12 +454,12 @@ func (p *Policy) NameAllowed(name string) bool {
 	return false
 }
 
-// PortRule reports whether an exact-host entry for name lists port
-// explicitly: what the gate's listener for ports other than 80 and 443
-// requires.
+// PortRule reports whether an exact-host entry for name, without paths or
+// methods, lists port explicitly: what the gate's listener for ports other
+// than 80 and 443 requires.
 func (p *Policy) PortRule(name string, port int) bool {
 	for _, e := range p.Allow {
-		if e.Wildcard() || e.Host != name || len(e.Ports) == 0 {
+		if e.Wildcard() || e.Host != name || len(e.Ports) == 0 || e.HasRequestRules() {
 			continue
 		}
 		for _, q := range e.Ports {

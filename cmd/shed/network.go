@@ -22,6 +22,7 @@ import (
 
 	"github.com/charliek/shed/internal/clienttoken"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gate/policy"
 )
 
 // `shed network`: the rule sets a server offers, a shed's network status,
@@ -245,6 +246,23 @@ func entryPorts(ports []int) string {
 	return strings.Join(parts, ", ")
 }
 
+// entryAllows is an entry's ports, and its path patterns and methods when
+// it names any: "443; paths /acme/*, /user; methods GET".
+func entryAllows(e config.NetworkRuleEntry) string {
+	ports := e.Ports
+	if len(ports) == 0 && (len(e.Paths) > 0 || len(e.Methods) > 0) {
+		ports = []int{policy.TerminatedPort} // such an entry admits 443 alone
+	}
+	out := entryPorts(ports)
+	if len(e.Paths) > 0 {
+		out += "; paths " + termSafe(strings.Join(e.Paths, ", "))
+	}
+	if len(e.Methods) > 0 {
+		out += "; methods " + termSafe(strings.Join(e.Methods, ", "))
+	}
+	return out
+}
+
 // renderRuleSetEntries is one table of rule sets and their entries: one row
 // per entry, the set's name and source on its first row.
 func renderRuleSetEntries(out io.Writer, sets []config.NetworkRuleSet, withSource bool) {
@@ -269,7 +287,7 @@ func renderRuleSetEntries(out io.Writer, sets []config.NetworkRuleSet, withSourc
 			if i == 0 {
 				row = first
 			}
-			fmt.Fprintln(w, strings.Join(append(slices.Clone(row), termSafe(e.Host), entryPorts(e.Ports)), "\t"))
+			fmt.Fprintln(w, strings.Join(append(slices.Clone(row), termSafe(e.Host), entryAllows(e)), "\t"))
 		}
 	}
 	w.Flush()
@@ -628,6 +646,15 @@ func networkLogDetail(l config.NetworkLogLine) string {
 			parts = append(parts, (time.Duration(*l.DurationMS) * time.Millisecond).String())
 		}
 		return strings.Join(parts, ", ")
+	}
+	if l.Method != "" {
+		parts = append(parts, logField(l.Method, 32))
+	}
+	if l.Rule != "" {
+		parts = append(parts, "rule "+logField(l.Rule, 64))
+	}
+	if l.Credential != "" {
+		parts = append(parts, "credential "+logField(l.Credential, 64))
 	}
 	if l.QType != "" {
 		parts = append(parts, logField(l.QType, 10))

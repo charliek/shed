@@ -172,6 +172,42 @@ func TestRenderNetworkRules(t *testing.T) {
 	}
 }
 
+// A terminated request's method, rule and credential names are shown in
+// its line's detail (plan 045 G12).
+func TestRenderNetworkLogTerminatedRequest(t *testing.T) {
+	var buf bytes.Buffer
+	renderNetworkLog(&buf, []config.NetworkLogLine{
+		{Event: config.NetworkEventDecision, Verdict: "allow", Reason: "in_rules", Protocol: "tls", Host: "api.example.test", Port: 443, Method: "POST", Rule: "/acme/*", Credential: "forge"},
+		{Event: config.NetworkEventDecision, Verdict: "deny", Reason: "method_refused", Protocol: "tls", Host: "api.example.test", Port: 443, Method: "DELETE"},
+	}, false)
+	out := buf.String()
+	for _, want := range []string{"POST rule /acme/* credential forge", "method_refused", "DELETE"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+// An entry with paths and methods shows them beside its port (plan 045).
+func TestRenderRuleEntryPathsAndMethods(t *testing.T) {
+	var buf bytes.Buffer
+	renderRuleSetEntries(&buf, []config.NetworkRuleSet{{Name: "forge", Allow: []config.NetworkRuleEntry{
+		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/acme/*", "/user"}, Methods: []string{"GET", "POST"}},
+		{Host: "git.example.test", Ports: []int{443}, Methods: []string{"GET"}},
+		// No ports given: such an entry admits 443 alone.
+		{Host: "raw.example.test", Paths: []string{"/x"}},
+	}}}, false)
+	out := buf.String()
+	for _, want := range []string{"443; paths /repos/acme/*, /user; methods GET, POST", "443; methods GET", "443; paths /x"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "80, 443") {
+		t.Errorf("a request-rule entry shows port 80:\n%s", out)
+	}
+}
+
 func TestRenderShedNetwork(t *testing.T) {
 	cases := map[string][]string{
 		"shed-gated.json": {

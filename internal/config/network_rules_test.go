@@ -93,8 +93,54 @@ func TestRuleSetGrammar(t *testing.T) {
 		{"wildcard other port", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: \"*.example.test\"\n          ports: [5432]\n", "wildcard entry may name only ports 80 and 443"},
 		{"empty ports", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n          ports: []\n", "ports is empty"},
 		{"ports not numbers", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n          ports: [https]\n", `network.rule_sets.s.allow[0] (a.example.test): ports[0]: "https" (str) is not a port`},
-		{"paths", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n          paths: [/v1]\n", "network.rule_sets.s.allow[0] (a.example.test): paths needs TLS termination, which this server does not do yet"},
-		{"methods", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n        - host: b.example.test\n          methods: [GET]\n", "allow[1] (b.example.test): methods needs TLS termination"},
+		// Paths and methods (plan 045 C1b).
+		{"paths", rq("paths: [/v1]"), ""},
+		{"paths and methods", rq("paths: [\"/acme/*\", /user, \"/*\", /, /a/b/]\n          methods: [GET, POST, PATCH, M-SEARCH, X_Y2]"), ""},
+		{"methods alone", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n        - host: b.example.test\n          methods: [GET]\n", ""},
+		{"paths with port 443", rq("ports: [443]\n          paths: [/v1]"), ""},
+		{"paths with a pchar set", rq("paths: [\"/a-._~!$&'()+,=:@/*\"]"), ""},
+		{"paths on a wildcard", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: \"*.example.test\"\n          paths: [/v1]\n", `allow[0] (*.example.test): an entry with paths or methods must name an exact host`},
+		{"methods on a wildcard", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: \"*.example.test\"\n          methods: [GET]\n", "must name an exact host"},
+		{"paths with port 80", rq("ports: [80]\n          paths: [/v1]"), "admits port 443 only"},
+		{"paths with 80 and 443", rq("ports: [80, 443]\n          paths: [/v1]"), "admits port 443 only"},
+		{"methods with another port", rq("ports: [8443]\n          methods: [GET]"), "admits port 443 only"},
+		{"path relative", rq("paths: [v1]"), `paths[0] "v1": a path must start with '/'`},
+		{"path empty", rq("paths: [\"\"]"), `paths[0] "": an empty path`},
+		{"path inner star", rq("paths: [\"/a/*/b\"]"), `paths[0] "/a/*/b": '*' is allowed only as the last segment`},
+		{"path star not a segment", rq("paths: [\"/acme*\"]"), "'*' is allowed only"},
+		{"path double star", rq("paths: [\"/acme/**\"]"), "'*' is allowed only"},
+		{"path query", rq("paths: [\"/a?b=1\"]"), "no query"},
+		{"path fragment", rq("paths: [\"/a#b\"]"), "no query or fragment"},
+		{"path percent", rq("paths: [/a%2Fb]"), "percent-encoded"},
+		{"path semicolon", rq("paths: [\"/a;b\"]"), "';'"},
+		{"path dot segment", rq("paths: [/a/./b]"), "dot segment"},
+		{"path dot-dot segment", rq("paths: [/a/../b]"), "dot segment"},
+		{"path dot-dot prefix", rq("paths: [\"/a/../*\"]"), "dot segment"},
+		{"path empty segment", rq("paths: [//a]"), "empty segment"},
+		{"path empty inner segment", rq("paths: [\"/a//*\"]"), "empty segment"},
+		{"path space", rq("paths: [\"/a b\"]"), "a path character outside"},
+		{"path non-ASCII", rq("paths: [\"/caf\u00e9\"]"), "a path character outside"},
+		{"path backslash", rq("paths: [\"/a\\\\b\"]"), "a path character outside"},
+		{"path too long", rq("paths: [/" + strings.Repeat("a", 256) + "]"), "longer than 256"},
+		{"path twice", rq("paths: [/a, /a]"), `paths[1] "/a" is given twice`},
+		{"paths empty", rq("paths: []"), "paths is empty (leave paths out for every path)"},
+		{"paths null", rq("paths: null"), "paths: null is not a list of paths"},
+		{"paths not a list", rq("paths: /v1"), "is not a list of paths"},
+		{"path not a string", rq("paths: [5]"), `paths[0]: "5" (int) is not a string`},
+		{"too many paths", rq("paths: [" + manyPaths(65) + "]"), "65 paths, more than 64"},
+		{"64 paths", rq("paths: [" + manyPaths(64) + "]"), ""},
+		{"method lower case", rq("methods: [get]"), `methods[0] "get": a method is an HTTP token in upper case`},
+		{"method mixed case", rq("methods: [Get]"), "a method is an HTTP token in upper case"},
+		{"method connect", rq("methods: [CONNECT]"), "CONNECT, TRACE and TRACK are never allowed"},
+		{"method trace", rq("methods: [GET, TRACE]"), `methods[1] "TRACE"`},
+		{"method digit first", rq("methods: [1GET]"), ""},
+		{"method token punctuation", rq("methods: [\"M+X\", \"A.B\", \"X!\"]"), ""},
+		{"method slash", rq("methods: [\"A/B\"]"), "a method is an HTTP token in upper case"},
+		{"method track", rq("methods: [TRACK]"), "CONNECT, TRACE and TRACK are never allowed"},
+		{"method too long", rq("methods: [" + strings.Repeat("A", 33) + "]"), "1 to 32 characters"},
+		{"method twice", rq("methods: [GET, GET]"), "is given twice"},
+		{"methods empty", rq("methods: []"), "methods is empty"},
+		{"too many methods", rq("methods: [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q]"), "17 methods, more than 16"},
 		{"unknown entry key", "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n          port: 22\n", `allow[0] (a.example.test): unknown key "port"`},
 		{"entry not a mapping", "network:\n  rule_sets:\n    s:\n      allow:\n        - a.example.test\n", "network.rule_sets.s.allow[0]: an entry is a mapping"},
 		{"unknown set key", "network:\n  rule_sets:\n    s:\n      allow: []\n      deny: []\n", `network.rule_sets.s: unknown key "deny"`},
@@ -118,6 +164,21 @@ func TestRuleSetGrammar(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rq is a rule-set document whose one entry, for a.example.test, adds the
+// lines in extra (indented under the entry).
+func rq(extra string) string {
+	return "network:\n  rule_sets:\n    s:\n      allow:\n        - host: a.example.test\n          " + extra + "\n"
+}
+
+// manyPaths is n distinct path patterns, comma separated.
+func manyPaths(n int) string {
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, fmt.Sprintf("/p%d", i))
+	}
+	return strings.Join(out, ", ")
 }
 
 func TestRuleSetLimits(t *testing.T) {
@@ -450,6 +511,92 @@ func TestResolveNetworkRules(t *testing.T) {
 	}
 	if _, _, err := cfg.ResolveNetworkRules([]string{"big0", "big1", "big2", "big3"}); err != nil {
 		t.Errorf("1,024 entries: %v", err)
+	}
+}
+
+// Two rule sets that give one host different paths or methods both keep
+// their entry (plan 045 P9: entryKey includes paths and methods), so the
+// gate allows their union; an entry with paths or methods resolves to port
+// 443; equal entries (paths and methods in any order) are kept once; and a
+// plain entry for the same host stays beside them.
+func TestResolveNetworkRulesPathsAndMethods(t *testing.T) {
+	cfg, err := loadNetworkYAML(t, `network:
+  rule_sets:
+    forge-acme:
+      allow:
+        - host: api.example.test
+          paths: ["/repos/acme/*", /user]
+          methods: [POST, GET]
+        - host: git.example.test
+          paths: ["/acme/*"]
+    forge-other:
+      allow:
+        - host: api.example.test
+          ports: [443]
+          paths: ["/repos/other/*"]
+        - host: api.example.test
+          paths: [/user, "/repos/acme/*"]
+          methods: [GET, POST]
+        - host: api.example.test
+          methods: [GET]
+    forge-plain:
+      allow:
+        - host: api.example.test
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol, missing, err := cfg.ResolveNetworkRules([]string{"forge-acme", "forge-other", "forge-plain"})
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("resolve: %v missing %v", err, missing)
+	}
+	want := []policy.Entry{
+		{Host: "api.example.test"},
+		{Host: "api.example.test", Ports: []int{443}, Methods: []string{"GET"}},
+		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/acme/*", "/user"}, Methods: []string{"GET", "POST"}},
+		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/other/*"}},
+		{Host: "git.example.test", Ports: []int{443}, Paths: []string{"/acme/*"}},
+	}
+	gotJSON, _ := json.Marshal(pol.Allow)
+	wantJSON, _ := json.Marshal(want)
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("resolved\n got %s\nwant %s", gotJSON, wantJSON)
+	}
+	// The gate reads what the server resolved.
+	data, _ := json.Marshal(pol)
+	parsed, err := policy.Parse(data)
+	if err != nil {
+		t.Fatalf("the gate refuses the resolved policy: %v", err)
+	}
+	// Without the plain set: the union of the paths entries, 443 only.
+	pol, _, _ = cfg.ResolveNetworkRules([]string{"forge-acme", "forge-other"})
+	for _, c := range []struct {
+		method, path string
+		port         int
+		want         bool
+	}{
+		{"GET", "/repos/acme/x", 443, true},
+		{"POST", "/repos/acme/x", 443, true},
+		{"DELETE", "/repos/acme/x", 443, false},
+		{"DELETE", "/repos/other/x", 443, true}, // the second set's entry has no methods
+		{"GET", "/elsewhere", 443, true},        // the methods-only entry
+		{"POST", "/elsewhere", 443, false},
+		{"GET", "/repos/acme/x", 80, false},
+	} {
+		if got := pol.AllowRequest("api.example.test", c.port, c.method, c.path).Allowed; got != c.want {
+			t.Errorf("%s %s on %d: %v, want %v", c.method, c.path, c.port, got, c.want)
+		}
+	}
+	if _, ok := pol.Match("api.example.test", 80); ok {
+		t.Error("port 80 allowed to a host only paths entries name")
+	}
+	if !parsed.Terminates("git.example.test") || parsed.Terminates("other.example.test") {
+		t.Error("termination wrong")
+	}
+	// The API reports a configured entry with its one port.
+	set, _ := cfg.NetworkRuleSet("forge-acme")
+	if !slices.Equal(set.Allow[1].Ports, []int{443}) || !slices.Equal(set.Allow[1].Paths, []string{"/acme/*"}) {
+		t.Errorf("rule set entry %+v", set.Allow[1])
 	}
 }
 

@@ -305,9 +305,13 @@ func forbiddenHeader(h string) bool {
 	return strings.HasPrefix(l, "proxy-")
 }
 
-// Terminates reports whether a credential rule names host (canonical): the
-// gate terminates TLS to it (when the rules allow it on 443).
+// Terminates reports whether a credential rule, or an entry with paths or
+// methods, names host (canonical): the gate terminates TLS to it (when the
+// rules allow it on 443).
 func (p *Policy) Terminates(host string) bool {
+	if p.RequestRulesFor(host) {
+		return true
+	}
 	for _, c := range p.Credentials {
 		for _, r := range c.Rules {
 			if r.Host == host {

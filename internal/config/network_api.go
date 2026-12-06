@@ -12,10 +12,13 @@ import (
 
 // NetworkRuleEntry is one entry of a rule set: a host (an exact name, or
 // "*.name" for every name below it) and, when given, its ports (absent:
-// 80 and 443).
+// 80 and 443), and its path patterns and methods (absent: every one; an
+// entry with either reports its one port, 443).
 type NetworkRuleEntry struct {
-	Host  string `json:"host"`
-	Ports []int  `json:"ports,omitempty"`
+	Host    string   `json:"host"`
+	Ports   []int    `json:"ports,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Methods []string `json:"methods,omitempty"`
 }
 
 // NetworkRuleSet is one rule set as the API reports it.
@@ -201,6 +204,13 @@ type NetworkLogLine struct {
 	BytesUp    *int64 `json:"bytes_up,omitempty"`
 	BytesDown  *int64 `json:"bytes_down,omitempty"`
 	DurationMS *int64 `json:"duration_ms,omitempty"`
+	// Method, Credential and Rule are a terminated request's (plan 045
+	// G12): its method, the names of the credentials the gate swapped into
+	// it, and the path pattern of the rule that allowed it (the rule's own
+	// text, never the request's path).
+	Method     string `json:"method,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	Rule       string `json:"rule,omitempty"`
 }
 
 // NetworkLogGapLine is the line a follow (GET

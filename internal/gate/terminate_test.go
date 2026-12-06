@@ -134,10 +134,17 @@ type credEnv struct {
 
 	cmu  sync.Mutex
 	got  []credReq
+	wire []wireReq // every request the upstream got, before routing
 	logs []string
 	// stall is closed when the test ends (the stalling handlers wait on
 	// it).
 	stall chan struct{}
+}
+
+// wireReq is a request as the upstream got it: its method and its target
+// as sent on the wire (path and query, escaped as sent).
+type wireReq struct {
+	method, target string
 }
 
 func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
@@ -238,6 +245,17 @@ func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
 		_ = brw.Flush()
 		<-ce.stall
 	})
+	// /flood answers with bytes until the write fails or the request ends.
+	mux.HandleFunc("/flood", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		chunk := make([]byte, 16<<10)
+		for r.Context().Err() == nil {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
+	})
 	mux.HandleFunc("/stall-head", func(w http.ResponseWriter, r *http.Request) {
 		record(r)
 		select {
@@ -258,7 +276,12 @@ func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
 	})
 	var connN int
 	var connMu sync.Mutex
-	ce.up = httptest.NewUnstartedServer(mux)
+	ce.up = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ce.cmu.Lock()
+		ce.wire = append(ce.wire, wireReq{method: r.Method, target: r.RequestURI})
+		ce.cmu.Unlock()
+		mux.ServeHTTP(w, r)
+	}))
 	ce.up.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 		connMu.Lock()
 		connN++
@@ -293,6 +316,13 @@ func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
 		ce.dns.setA(n, 300, "127.0.0.1")
 	}
 	return ce
+}
+
+// wireGot is every request the upstream got, as it got it.
+func (ce *credEnv) wireGot() []wireReq {
+	ce.cmu.Lock()
+	defer ce.cmu.Unlock()
+	return append([]wireReq(nil), ce.wire...)
 }
 
 func (ce *credEnv) upGot() []credReq {

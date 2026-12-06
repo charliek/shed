@@ -25,16 +25,17 @@ import (
 	"github.com/charliek/shed/internal/gate/policy"
 )
 
-// TLS termination (plan 045 G8, P7, P8, P18). A gated shed's port-443
-// connection to a host that one of its credential rules names, and that
-// its rules allow on 443, is terminated: the gate completes the guest's
-// handshake with a leaf its shed's CA signed (leaf.go), serves the
-// connection with net/http (h2 or HTTP/1.1; HTTP/1.1 when the guest offers
-// no ALPN), checks every request, swaps the credentials the request
-// carries placeholders for (swap.go), and sends it on to the server name
-// over the shed's own upstream transport, through the guard, to the
-// address the gate resolved for that name. Every other allowed connection
-// on 443 passes through untouched, as before.
+// TLS termination (plan 045 G7, G8, P7, P8, P9, P18). A gated shed's
+// port-443 connection to a host that one of its credential rules, or an
+// entry with paths or methods, names, and that its rules allow on 443, is
+// terminated: the gate completes the guest's handshake with a leaf its
+// shed's CA signed (leaf.go), serves the connection with net/http (h2 or
+// HTTP/1.1; HTTP/1.1 when the guest offers no ALPN), checks every request
+// (its path and method against the rules for the host included), swaps the
+// credentials the request carries placeholders for (swap.go), and sends it
+// on to the server name over the shed's own upstream transport, through the
+// guard, to the address the gate resolved for that name. Every other
+// allowed connection on 443 passes through untouched, as before.
 //
 // The outbound URL's host, its Host header and the address dialled all
 // come from the server name the guest sent (and the gate's resolution),
@@ -66,8 +67,9 @@ const (
 var discardLog = log.New(io.Discard, "", 0)
 
 // terminates reports whether s terminates TLS to host: one of its
-// credential rules names the host and its rules allow it on 443 (a host
-// allowed only as audit's would_deny is not terminated).
+// credential rules, or an entry with paths or methods, names the host, and
+// its rules allow it on 443 (a host allowed only as audit's would_deny is
+// not terminated).
 func terminates(s *shed, host string) bool {
 	return s != nil && s.pol != nil && s.pol.Terminates(host) && verdictFor(s.pol, host, 443, ProtoTLS) == VerdictAllow
 }
@@ -726,7 +728,10 @@ func (g *Gate) serveTerminated(a *accepted, s *shed, name string, guest *metered
 		MaxHeaderBytes:    maxHead,
 		ErrorLog:          discardLog,
 		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: termMaxStreams},
-		BaseContext:       func(net.Listener) context.Context { return a.ctx },
+		// "OPTIONS *" goes to the handler too, which refuses it
+		// (path_refused, audited), not net/http's own empty 200.
+		DisableGeneralOptionsHandler: true,
+		BaseContext:                  func(net.Listener) context.Context { return a.ctx },
 		ConnState: func(_ net.Conn, st http.ConnState) {
 			switch st {
 			case http.StateClosed:
@@ -772,7 +777,7 @@ func randomToken() string {
 // passes).
 func checkTerminatedRequest(r *http.Request, name string) (ws bool, reason string) {
 	if r.Method == http.MethodConnect {
-		return false, ReasonBadRequest
+		return false, ReasonMethodRefused
 	}
 	if !authorityIs(r.Host, name) {
 		return false, ReasonBadRequest
@@ -853,6 +858,41 @@ func authorityIs(a, name string) bool {
 	return err == nil && n == name
 }
 
+// requestPath is the escaped path r forwards: the path of the outbound
+// request line (the query never takes part).
+func requestPath(r *http.Request) string {
+	if p := r.URL.EscapedPath(); p != "" {
+		return p
+	}
+	return "/"
+}
+
+// checkRequestRules checks a terminated request's path and method (P7d,
+// P9): its method must not be one the gate always refuses (TRACE and TRACK
+// would echo a swapped value back to the guest; CONNECT is refused before),
+// and the escaped path it forwards (path) must pass policy.CheckRequestPath
+// and, with the request's method as it is, be allowed by the union of the
+// shed's entries for name on 443. It returns the decision (the pattern
+// that allowed it, and its entry) and the audit reason of a refusal (""
+// when it passes). r must have passed checkTerminatedRequest.
+func checkRequestRules(pol *policy.Policy, name string, r *http.Request) (path string, d policy.RequestDecision, reason string) {
+	path = requestPath(r)
+	if policy.RefusedMethod(r.Method) {
+		return path, d, ReasonMethodRefused
+	}
+	if policy.CheckRequestPath(path) != nil {
+		return path, d, ReasonPathRefused
+	}
+	d = pol.AllowRequest(name, 443, r.Method, path)
+	switch {
+	case d.Allowed:
+		return path, d, ""
+	case d.MethodRefused:
+		return path, d, ReasonMethodRefused
+	}
+	return path, d, ReasonPathRefused
+}
+
 // methodOf is the request's method for an audit line, bounded.
 func methodOf(r *http.Request) string {
 	m := sanitize(r.Method)
@@ -863,12 +903,13 @@ func methodOf(r *http.Request) string {
 }
 
 // auditRequest writes a terminated request's decision line: the method,
-// and the names of the credentials swapped into it (none: "").
-func (g *Gate) auditRequest(s *shed, src netip.Addr, verdict, reason, host, method string, creds []string) {
+// the names of the credentials swapped into it (none: "") and the path
+// pattern of the rule that allowed it (none: "").
+func (g *Gate) auditRequest(s *shed, src netip.Addr, verdict, reason, host, method, rule string, creds []string) {
 	r := Record{
 		Event: EventDecision, Source: src.String(), Protocol: ProtoTLS,
 		Verdict: verdict, Reason: reason, Host: host, Port: 443,
-		Method: method, Credential: strings.Join(creds, ","),
+		Method: method, Credential: strings.Join(creds, ","), Rule: rule,
 	}
 	stamp(&r, &s.ident)
 	g.aud.write(r)
@@ -892,10 +933,14 @@ const errStaleShed = "stale"
 
 // openRequest registers a request on a terminated connection to host as a
 // connection of its own (counted toward the shed's cap: an h2 stream is
-// one), admitted for host on 443 and terminated, carrying binds (a
-// WebSocket's swapped bindings; a state change that removes or changes one
-// cuts it). cur must still be the shed at src: errStaleShed otherwise.
-func (g *Gate) openRequest(src netip.Addr, cur *shed, host string, binds []boundHeader, kill func()) (*tracked, string) {
+// one), admitted for host on 443 and terminated, carrying its method and
+// path (a state change whose rules no longer allow them cuts it), and for a
+// WebSocket binds (its swapped bindings; a state change that removes or
+// changes one cuts it) and auth (the entry that admitted its upgrade; a
+// state change that removes it cuts it, even when another entry still
+// covers the path; nil: none kept). cur must still be the shed at src:
+// errStaleShed otherwise.
+func (g *Gate) openRequest(src netip.Addr, cur *shed, host, method, path string, binds []boundHeader, auth *policy.Entry, kill func()) (*tracked, string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.sheds[src]
@@ -911,7 +956,8 @@ func (g *Gate) openRequest(src netip.Addr, cur *shed, host string, binds []bound
 		return nil, ReasonTooManyConnections
 	}
 	t := &tracked{src: src, key: cur.key, counted: true, kill: kill,
-		admitted: true, host: host, port: 443, proto: ProtoTLS, terminated: true, binds: binds}
+		admitted: true, host: host, port: 443, proto: ProtoTLS, terminated: true, binds: binds,
+		request: true, method: method, path: path, auth: auth}
 	if !g.admittedLocked(t) {
 		return nil, ReasonNotInRules
 	}
@@ -1042,18 +1088,52 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		t    *tracked
 		used []boundHeader
 		ws   bool
+		rule string
 	)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	var timedOut atomic.Bool
-	reasonOf := func(err error) string { return upstreamReason(err, a.ctx, ctx, timedOut.Load()) }
+	var timedOut, revoked atomic.Bool
+	reasonOf := func(err error) string {
+		if revoked.Load() {
+			// A state change cut this request (on h2 its stream alone).
+			return ReasonRevoked
+		}
+		return upstreamReason(err, a.ctx, ctx, timedOut.Load())
+	}
+	// The answer's writer (set before the upstream exchange starts), and
+	// whether this handler still runs: an h2 stream is reset through w
+	// only while it does (net/http drops w's stream when it returns).
+	var (
+		wmu  sync.Mutex
+		aw   *activeWriter
+		live = true
+	)
+	defer func() {
+		wmu.Lock()
+		live = false
+		wmu.Unlock()
+	}()
 	kill := func() {
 		cancel()
 		if ws || ss.h1 {
 			// A WebSocket, or the only request of an HTTP/1.1
 			// connection: the guest's connection goes too.
 			a.p.kill()
+			return
 		}
+		// An h2 stream whose answer has begun: cancelling the upstream
+		// exchange does not stop a write blocked on the guest's flow
+		// control window (whose queued bytes would drain later), so the
+		// stream is reset now, by a write deadline in the past.
+		wmu.Lock()
+		defer wmu.Unlock()
+		if live && aw != nil && aw.started.Load() {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(-time.Second))
+		}
+	}
+	revoke := func() {
+		revoked.Store(true)
+		kill()
 	}
 	for attempt := 0; ; attempt++ {
 		var why string
@@ -1063,35 +1143,48 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s == nil || s.key != a.s.key {
 				s = a.s
 			}
-			g.auditRequest(s, a.src, VerdictDeny, ReasonRevoked, name, method, nil)
+			g.auditRequest(s, a.src, VerdictDeny, ReasonRevoked, name, method, "", nil)
 			respondFixed(w, r, http.StatusForbidden, msgRefused)
 			return
 		}
-		var reason string
+		var (
+			reason, path string
+			d            policy.RequestDecision
+		)
 		ws, reason = checkTerminatedRequest(r, name)
-		if !pumped {
+		if !pumped && reason != ReasonMethodRefused {
+			// (CONNECT, which the pump refuses for its authority form,
+			// is refused as a method all the same.)
 			reason = ReasonBadRequest
 		}
 		if reason == "" && !terminates(cur, name) {
 			// R14: the policy at this request, not the connection's.
 			reason = ReasonNotInRules
 		}
+		if reason == "" {
+			// The path and method, by the rules at this request (P7d, P9).
+			path, d, reason = checkRequestRules(cur.pol, name, r)
+			rule = d.Rule
+		}
 		bound := bindingsFor(cur, name)
 		if reason == "" && duplicateBound(r.Header, bound) {
 			reason = ReasonBadRequest
 		}
 		if reason != "" {
-			g.auditRequest(cur, a.src, VerdictDeny, reason, name, method, nil)
+			g.auditRequest(cur, a.src, VerdictDeny, reason, name, method, "", nil)
 			respondFixed(w, r, http.StatusForbidden, msgRefused)
 			return
 		}
 		hdr := r.Header.Clone()
 		used = swapHeaders(hdr, bound)
-		var held []boundHeader
+		var (
+			held []boundHeader
+			auth *policy.Entry
+		)
 		if ws {
-			held = used
+			held, auth = used, &d.Entry
 		}
-		t, why = g.openRequest(a.src, cur, name, held, kill)
+		t, why = g.openRequest(a.src, cur, name, r.Method, path, held, auth, revoke)
 		if why == errStaleShed && attempt < 3 {
 			continue
 		}
@@ -1099,7 +1192,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if why == errStaleShed {
 				why = ReasonRevoked
 			}
-			g.auditRequest(cur, a.src, VerdictDeny, why, name, method, nil)
+			g.auditRequest(cur, a.src, VerdictDeny, why, name, method, "", nil)
 			if why == ReasonTooManyConnections {
 				respondFixed(w, r, http.StatusServiceUnavailable, msgUnavailable)
 			} else {
@@ -1111,11 +1204,11 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		break
 	}
 	defer g.release(t)
-	g.auditRequest(cur, a.src, VerdictAllow, ReasonInRules, name, method, credentialNames(used))
+	g.auditRequest(cur, a.src, VerdictAllow, ReasonInRules, name, method, rule, credentialNames(used))
 
 	pool, err := cur.up.pool(name)
 	if err != nil {
-		g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, nil)
+		g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", nil)
 		respondFixed(w, r, http.StatusBadGateway, msgUpstream)
 		return
 	}
@@ -1124,7 +1217,9 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		tr = pool.ws
 	}
 	act := newActivity()
-	aw := &activeWriter{ResponseWriter: w, act: act}
+	wmu.Lock()
+	aw = &activeWriter{ResponseWriter: w, act: act}
+	wmu.Unlock()
 	go ss.watch(ctx, act, ws, func() {
 		timedOut.Store(true)
 		if aw.started.Load() || ss.hijacked.Load() {
@@ -1141,6 +1236,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = activeBody{ReadCloser: r.Body, act: act}
 	}
+	ended := false // ErrorHandler wrote this request's last line
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// The server name, never the request's own authority (P18a).
@@ -1162,10 +1258,19 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, nil)
+			ended = true
+			g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", nil)
 			respondFixed(w, r, http.StatusBadGateway, msgUpstream)
 		},
 	}
+	// A request revoked after its answer began ends outside ErrorHandler
+	// (the proxy aborts the copy, by a panic on the server): it gets its
+	// one revoked line here, as the handler ends either way.
+	defer func() {
+		if revoked.Load() && !ended {
+			g.auditRequest(cur, a.src, VerdictDeny, ReasonRevoked, name, method, "", nil)
+		}
+	}()
 	// A WebSocket: the proxy closes the hijacked connection when the
 	// splice ends; the session ends with it, even if the proxy panics.
 	defer func() {

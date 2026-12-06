@@ -100,13 +100,22 @@ const (
 	// ReasonTLSHandshake: the guest's TLS handshake with the gate on a
 	// terminated connection failed.
 	ReasonTLSHandshake = "tls_handshake"
+	// ReasonPathRefused: a terminated request whose path the gate refuses
+	// whatever the rules (a percent-encoded '.', '/' or '\', a ';', a dot
+	// or empty segment), or that no rule for the host allows (plan 045
+	// G12).
+	ReasonPathRefused = "path_refused"
+	// ReasonMethodRefused: a terminated request whose path a rule for the
+	// host allows, but not with its method.
+	ReasonMethodRefused = "method_refused"
 )
 
 // Record is one audit line. It names the shed by its incarnation (name and
 // created_at, plus id where set; plan 043 R17 and M7) and carries no request
 // content: no path, no header, no query, no body. A request on a terminated
-// connection adds its method and the names of the credentials swapped into
-// it (plan 045 G12). The sink adds the time ("ts").
+// connection adds its method, the names of the credentials swapped into it
+// and the path pattern of the rule that allowed it (the rule's own text,
+// never the request's path; plan 045 G12). The sink adds the time ("ts").
 type Record struct {
 	Event         string `json:"event"`
 	Shed          string `json:"shed,omitempty"`
@@ -135,6 +144,10 @@ type Record struct {
 	// when a swap happened). Never a value.
 	Method     string `json:"method,omitempty"`
 	Credential string `json:"credential,omitempty"`
+	// Rule is the path pattern of the rule that allowed a terminated
+	// request, as the rule writes it (set only when a path rule allowed
+	// it). Never the request's path.
+	Rule string `json:"rule,omitempty"`
 }
 
 // Incarnation is the shed identity the record names (ok false when it names

@@ -36,16 +36,21 @@ type BuiltState struct {
 
 // policyOverhead bounds the bytes of a policy's fixed members; entryOverhead
 // and setOverhead bound what one allow entry and one set name add besides
-// their host or name and ports.
+// their host or name and ports; listOverhead what an entry's paths or
+// methods member adds besides its items, and itemOverhead what one item
+// adds besides its text.
 const (
 	policyOverhead = 96
 	entryOverhead  = 32
 	setOverhead    = 4
+	listOverhead   = 16
+	itemOverhead   = 4
 )
 
 // policyBound bounds the encoded size of p without encoding it. Host names
 // and set names are validated ASCII with nothing JSON escapes; a port is at
-// most five digits and a comma.
+// most five digits and a comma; the only character of a path pattern or a
+// method that JSON escapes is '&' (six bytes).
 func policyBound(p *policy.Policy) int {
 	n := policyOverhead
 	for _, s := range p.Sets {
@@ -53,6 +58,18 @@ func policyBound(p *policy.Policy) int {
 	}
 	for _, e := range p.Allow {
 		n += entryOverhead + len(e.Host) + 6*len(e.Ports)
+		if len(e.Paths) > 0 {
+			n += listOverhead
+		}
+		for _, path := range e.Paths {
+			n += itemOverhead + len(path) + 5*strings.Count(path, "&")
+		}
+		if len(e.Methods) > 0 {
+			n += listOverhead
+		}
+		for _, m := range e.Methods {
+			n += itemOverhead + len(m) + 5*strings.Count(m, "&")
+		}
 	}
 	return n
 }

@@ -2,7 +2,6 @@ package policy
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -108,9 +107,6 @@ func TestCredentialRefusals(t *testing.T) {
 			if err == nil {
 				t.Fatalf("accepted %s", creds)
 			}
-			if errors.Is(err, ErrNeedsTermination) {
-				t.Fatalf("%v is ErrNeedsTermination", err)
-			}
 			for _, s := range []string{"SENTINEL", "sentinel", testPH, "api.example.test", "Authorization"} {
 				if strings.Contains(err.Error(), s) {
 					t.Fatalf("the error %q says %q", err, s)
@@ -152,10 +148,6 @@ func TestValidateCredentials(t *testing.T) {
 	p.Credentials[0].Rules[0].Header = "Authorization"
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
-	}
-	// Paths and methods on an allow rule still need C1b.
-	if _, err := Parse([]byte(`{"version":1,"mode":"gated","allow":[{"host":"a.example.test","methods":["GET"]}]}`)); !errors.Is(err, ErrNeedsTermination) {
-		t.Fatalf("methods: %v", err)
 	}
 }
 

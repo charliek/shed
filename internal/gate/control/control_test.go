@@ -306,12 +306,12 @@ func TestStrictDecoding(t *testing.T) {
 // A policy is opaque to the channel: its members are the gate's to refuse,
 // one shed at a time, not a reason to refuse the whole state.
 func TestPolicyIsOpaque(t *testing.T) {
-	p, err := DecodeSetStateParams([]byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/"]}]}}}}`))
+	p, err := DecodeSetStateParams([]byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/a/./b"]}]}}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := policy.Parse(p.Sheds[mustAddr("172.30.0.5")].Policy); !errors.Is(err, policy.ErrNeedsTermination) {
-		t.Fatalf("the gate's parse: %v", err)
+	if _, err := policy.Parse(p.Sheds[mustAddr("172.30.0.5")].Policy); err == nil {
+		t.Fatal("the gate's parse accepted a dot segment")
 	}
 }
 

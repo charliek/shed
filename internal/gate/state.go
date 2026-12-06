@@ -150,8 +150,8 @@ type shed struct {
 	sec shedSecrets
 	// leaves are the leaves its CA signed (nil: no CA); up its upstream
 	// transports for terminated connections (nil: its policy binds no
-	// credential). Both are carried to the next state of the same
-	// incarnation (leaves only for the same CA).
+	// credential and has no paths or methods). Both are carried to the
+	// next state of the same incarnation (leaves only for the same CA).
 	leaves *leafCache
 	up     *upstream
 }
@@ -193,12 +193,29 @@ type tracked struct {
 	// 045 P9).
 	terminated bool
 	binds      []boundHeader
+	// request: a request on a terminated connection, with its method and
+	// the escaped path it forwards; a state change whose rules no longer
+	// allow them revokes it (R14, plan 045 P9).
+	request bool
+	method  string
+	path    string
+	// auth is the entry that admitted a WebSocket's upgrade: a state that
+	// no longer holds it revokes the WebSocket, even when another entry
+	// still covers its path (P9).
+	auth *policy.Entry
 }
 
 // verdictFor is what pol says of carrying host:port over proto. A TCP
 // connection on a port other than 80 and 443 needs an exact-host rule that
-// names the port; TLS and HTTP need any rule that covers the name and port;
-// a DNS query needs any rule that covers the name (port unused).
+// names the port; TLS needs any rule that covers the name and port; HTTP
+// (plaintext) needs a rule without paths or methods that covers the name
+// and port, and is never carried to port 443; a DNS query needs any rule
+// that covers the name (port unused).
+//
+// An entry with paths or methods admits TLS on 443 alone, where the gate
+// checks each request (plan 045 P9): plaintext to its host, on any port,
+// needs a plain entry of its own, and audit mode never loosens that (nor
+// plaintext to port 443), so neither becomes a would_deny.
 func verdictFor(pol *policy.Policy, host string, port int, proto string) string {
 	ok := false
 	switch proto {
@@ -206,12 +223,19 @@ func verdictFor(pol *policy.Policy, host string, port int, proto string) string 
 		ok = pol.PortRule(host, port)
 	case ProtoDNS:
 		ok = pol.NameAllowed(host)
+	case ProtoHTTP:
+		if port == policy.TerminatedPort {
+			return VerdictDeny
+		}
+		_, ok = pol.MatchPlain(host, port)
 	default:
 		_, ok = pol.Match(host, port)
 	}
 	switch {
 	case ok:
 		return VerdictAllow
+	case pol.Audit && (proto == ProtoHTTP || proto == ProtoTCP) && pol.RequestRulesFor(host):
+		return VerdictDeny
 	case pol.Audit:
 		return VerdictWouldDeny
 	default:
@@ -400,7 +424,7 @@ func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res Set
 			carried[old.up] = true
 			cur := s
 			trims = append(trims, func() { cur.up.closeHosts(func(host string) bool { return terminates(cur, host) }) })
-		} else if len(s.pol.Credentials) > 0 {
+		} else if s.pol.TerminatesAny() {
 			s.up = g.newUpstream()
 		}
 	}
@@ -490,6 +514,12 @@ func (g *Gate) admittedLocked(t *tracked) bool {
 		if !s.pol.HasBinding(t.host, b.b) || string(s.sec.values[b.b.Credential]) != b.value {
 			return false
 		}
+	}
+	if t.request && !s.pol.AllowRequest(t.host, t.port, t.method, t.path).Allowed {
+		return false
+	}
+	if t.auth != nil && !s.pol.HasEntry(*t.auth) {
+		return false
 	}
 	return true
 }

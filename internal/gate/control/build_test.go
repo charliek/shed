@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/charliek/shed/internal/config"
@@ -138,6 +139,13 @@ func TestPolicyBound(t *testing.T) {
 		{Version: 1, Mode: "gated", Audit: true, Sets: []string{"a", "bb"}, Allow: []policy.Entry{{Host: "*.example.test"}}},
 		{Version: 1, Mode: "gated", Sets: []string{"big"}, Allow: []policy.Entry{
 			{Host: "a.example.test", Ports: ports}, {Host: "b.example.test", Ports: []int{1, 22, 65535}},
+		}},
+		// Paths and methods (plan 045 C1b): '&' is the one character JSON
+		// escapes in a pattern.
+		{Version: 1, Mode: "gated", Allow: []policy.Entry{
+			{Host: "a.example.test", Ports: []int{443}, Paths: []string{"/&&&&/*", "/" + strings.Repeat("&", 200), "/x"}, Methods: []string{"GET", "PATCH", "&&&&&&&&"}},
+			{Host: "b.example.test", Methods: []string{"POST"}},
+			{Host: "c.example.test", Paths: []string{"/"}},
 		}},
 	}
 	for i := range cases {
