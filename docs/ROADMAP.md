@@ -48,7 +48,7 @@ and what it may reach.
 | 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
 | 2 | Restricted modes on VZ | 044 | Merged. Ships in v0.15 |
 | 3 | Credentials at the gate, from the desktop app | 045 | Being built. Ships in v0.15 |
-| 4 | Service clients at the account service | 046 | Being planned |
+| 4 | Service clients at the account service | 046 | Planned; the build follows plan 045 |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
 | 6 | People sign in at the account service | | Designed, decisions recorded |
 | 7 | Credentials at the gate, from the account service | | Not designed |
