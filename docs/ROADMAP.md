@@ -1,6 +1,258 @@
 # Shed Roadmap
 
-This document outlines planned future enhancements for Shed.
+One roadmap for shed. It holds the order of the work in progress, what each
+step is for and when it is done, and the backlog of smaller items. Where a
+discovery page states an order of its own, this page wins.
+
+Last changed: 2026-12-06.
+
+## Where shed is going
+
+Shed gives a developer or an agent an isolated session: a microVM on a
+Firecracker or VZ host, or a cloud machine supplied by an account service.
+Two kinds of deployment are supported and both stay first class:
+
+- **A standalone server.** One person or a small team, a config file, no
+  account service and no outbound connection. This is how most people outside
+  a company will run shed.
+- **A linked server.** A server enrolled with an account service
+  (`auth.directory`). The service holds the company's users, policy, stored
+  credentials and, for cloud sheds, the machines.
+
+The work below makes restricted networking and credentials at the gate work
+on every backend, then moves identity and policy for linked servers to the
+account service, so that a company can see and control who made each shed
+and what it may reach.
+
+## Rules every step keeps
+
+1. **A standalone server keeps working.** It never asks for a sign-in and
+   never contacts anything. The integration suite passes against a standalone
+   Firecracker server and a standalone VZ server with no test changed.
+2. **An open shed pays nothing.** Today's network path, no helper, no gate,
+   nothing added to boot. Each step that touches networking measures create
+   time and throughput for open sheds.
+3. **A clean break.** A step deletes the interface it replaces, in the same
+   plan. A contract's next version sits beside the old one only while that
+   plan is being built and deployed.
+4. **The running cloud deployment keeps working.** A step that changes what a
+   server, the account service or a service client does ships all sides
+   together, with the deployment order written in the plan.
+5. **Shed names no cloud and no product.** The account service is a role.
+   What it runs on is its own business.
+
+## The order of work
+
+| # | Step | Plan | Status |
+|---|---|---|---|
+| 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
+| 2 | Restricted modes on VZ | 044 | Merged. Ships in v0.15 |
+| 3 | Credentials at the gate, from the desktop app | 045 | Being built. Ships in v0.15 |
+| 4 | Service clients at the account service | next | Designed, decisions recorded |
+| 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
+| 6 | People sign in at the account service | | Designed, decisions recorded |
+| 7 | Credentials at the gate, from the account service | | Not designed |
+| 8 | Rules from the account service | | Rule format drafted |
+| 9 | Link certificates | | Outline, constraints recorded |
+
+Steps 1 to 3 and 5, 7 and 8 come from
+[Egress control and credentials at the gate](discovery/egress-and-credentials.md).
+Steps 4, 6 and 9 are plans A, B and C of
+[Identity at the account service](discovery/identity-at-the-account-service.md).
+Everything is built and proven on the existing cloud deployment first.
+[Cloud sheds on AWS](discovery/cloud-sheds-on-aws.md) follows this list.
+
+### Why this order
+
+- **Step 4 follows the gate work directly** because it is the first step that
+  changes the cloud deployment, and it rewrites the compute contract once.
+  Version 2 of that contract carries the caller's token, the actor, and the
+  network mode of a create, so steps 5 and 9 and a later cloud gate add
+  members to a contract that already has their place.
+- **Step 5 needs step 4's contract** and is small. It gives every cloud shed
+  made by a service client a stated limit on what it can reach.
+- **Step 6 is the largest step** and changes how a person's stored
+  credentials are released. It comes before step 7, so that the service hands
+  a credential to a gate only when the person asked.
+- **Steps 7 and 8 finish the egress work** for linked Firecracker and VZ
+  servers. They need the gate (steps 1 to 3) and nothing in the cloud.
+- **Step 9 is last** before any second cloud. Its design depends on what a
+  shared cloud gate needs from a machine's identity, which is decided first
+  (see [Gated cloud sheds](#gated-cloud-sheds)).
+
+### 1. One network setting, the gate, restricted modes on Firecracker
+
+Done. A shed's network is one setting with four modes: `open`, `isolated`,
+`gated` and `none`. An unprivileged `shed-gate` process decides by host name
+for gated sheds and outlives a server restart. The old proxy, egress profiles
+and expression rules are removed. See [Network](reference/network.md).
+
+### 2. Restricted modes on VZ
+
+Done, not yet released. A restricted VZ shed runs a helper of its own with a
+user-mode network stack and the same gate. An open VZ shed is unchanged.
+
+Left open: the resolver shared with Firecracker accepts a DNS reply of the
+wrong class, and the helper protocol has no request IDs, so a helper that
+stalls during a control call is stopped.
+
+### 3. Credentials at the gate, from the desktop app
+
+In progress. A credential held by the desktop app can be marked to be added
+at the gate. The guest gets a placeholder. For the hosts named, the gate
+terminates TLS with a certificate authority made for that shed and swaps the
+placeholder for the value, after the request has passed the shed's rules.
+`paths` and `methods` rules use the same termination. Provision contract v3
+is added for machine sources.
+
+Done when an agent in a gated shed pushes to a private repository and calls a
+model, and a search of the guest finds no real token.
+
+Not in this step: credentials from the account service (step 7), service
+clients, and cloud sheds.
+
+### 4. Service clients at the account service
+
+A service client of a cloud server becomes an identity the account service
+issues and can switch off, with all of its policy held there. Today such a
+client is a name in the server's config file with a certificate that lasts up
+to a year, and the service acts on the server's word.
+
+- A client is registered at the service and enrols a key with a one-time
+  code. It exchanges a ten-minute token from the service for a client
+  certificate from the server, valid one hour, and sends a fresh token with
+  each create. The server keeps one way of recognising a caller.
+- The service holds the client's lease maximum and default, machine limit,
+  name prefix, images, sizes and servers allowed, and the network modes it
+  may use with a default.
+- Compute contract v2: the caller's token on create and extend, the actor on
+  every call, the network mode on create, and the modes the service enforces.
+  v1 is deleted when both sides are deployed.
+- The orchestrator that uses a service client today is updated in the same
+  plan.
+- Removed: `auth.clients` on a remote-backend server, the leftovers of token
+  mode, and the server's own enforcement of client limits for cloud sheds. A
+  Firecracker or VZ server keeps `auth.clients`, linked or not.
+
+Done when:
+
+- a client with no entry in any server config creates, runs and deletes a
+  cloud shed;
+- switching the client off at the service refuses its next create at once
+  and its API calls within the hour, with no restart;
+- the service refuses a create that names a client without that client's own
+  token;
+- both audit logs name the actor on every call;
+- the orchestrator runs a task end to end on the cloud deployment;
+- rule 1 holds.
+
+### 5. `isolated` means the same on a cloud machine
+
+On Firecracker and VZ an `isolated` shed reaches the internet and no private
+address. On a cloud machine today the mode covers only who can reach the
+machine. The account service adds an egress rule that denies the private
+ranges, states it through the compute contract, and a server offers
+`isolated` only while the statement holds.
+
+Done when the bypass suite's cases for `isolated` pass against a real
+machine. Still to check: whether the cloud's own metadata resolver can be
+closed.
+
+### 6. People sign in at the account service
+
+A person proves to the account service that they asked for a cloud shed, for
+more time on one, and for their stored credentials. Today the service takes
+the server's word for all three.
+
+- `shed login` (name proposed) approves the device: the CLI shows a code and
+  a link, the person signs in through the company's identity provider in any
+  browser on any machine, and the CLI polls. There is no local callback, so
+  it works over SSH on a machine with no browser.
+- The device's session lasts a period the organisation sets, 30 days by
+  default.
+- The person's token goes with create, extend and the delivery of stored
+  credentials. Start, stop and delete stay on the server's word, with the
+  actor recorded, so an admin can still stop or delete any shed.
+- SSH keys stay the way into a server and its sheds.
+- The desktop app signs in the same way. The phone app follows in a plan of
+  its own; until then it cannot create or extend a cloud shed.
+- The hosted source moves to provision contract v3 with the person's grant,
+  and v2 is deleted.
+
+Done when:
+
+- a person signs in from a headless machine and creates a cloud shed;
+- the service refuses a create, an extend or a delivery for a person whose
+  device is not signed in, even when the server asks;
+- a session that has ended refuses the next create and leaves running sheds
+  and SSH sessions alone;
+- rule 1 holds.
+
+### 7. Credentials at the gate, from the account service
+
+A credential a person stores at the account service can be marked for the
+gate, as one on the desktop can after step 3. On a linked Firecracker or VZ
+server it reaches the gate and never the guest.
+
+This step starts with a short discovery of one more question: whether the
+service should also hold the secrets of a service client, and how other
+products do it.
+
+### 8. Rules from the account service
+
+An organisation publishes rule sets, defaults and locks once, through the
+directory contract's `rules` member. Every linked server enforces them.
+
+Done when a rule set published once is enforced on Firecracker and VZ, and on
+cloud machines where a cloud gate exists.
+
+### 9. Link certificates
+
+A cloud machine trusts a certificate authority in place of the server's one
+key, and each connection from the server carries a short-lived certificate
+that names the actor, the shed and the request. The actor then reaches the
+guest's own log.
+
+Two constraints are recorded. The trusted key arrives at create and is not
+baked into the image. And signing by the account service must not make
+reaching a running machine depend on the service being up.
+
+## After this list
+
+In no fixed order. Each needs its own discovery or plan.
+
+### Gated cloud sheds
+
+`gated` on a cloud machine needs a gate the account service runs beside the
+machines, and an egress firewall that allows only that gate. A deployment
+without one offers `open` and `isolated`. Requirements already recorded:
+
+- A credential is bound to one incarnation of one shed, never to an address
+  alone. The service updates the gate's map before an address can be released
+  or reused, and the gate refuses an unknown source.
+- A credential the machine holds for itself (a link certificate, or a token
+  issued at create) can be a second check.
+- The values must reach the service's gate, not the server.
+
+### A second cloud
+
+[Cloud sheds on AWS](discovery/cloud-sheds-on-aws.md): one EC2 instance per
+shed behind the account service, in a private network. Its decisions are
+recorded and its first spikes are run. It waits for the list above.
+
+### More than one server copy
+
+A store interface with files for local servers and Postgres for the cloud
+backend, then several copies of a cloud server. Recorded with the AWS
+discovery.
+
+### Smaller items
+
+- **The phone app signs in**, after step 6.
+- **Sign-in for all access.** SSH certificates issued on sign-in, so a
+  person's SSH key alone opens nothing on a linked server.
+- **Admin pages at the account service** for service clients, events and
+  health, with an admin role separate from a person's own use of sheds.
 
 ## Firecracker Hardening
 
@@ -8,11 +260,10 @@ This document outlines planned future enhancements for Shed.
 
 ## Shed Hardening and Orchestration
 
-Follow-ups to service clients and the [network modes](reference/network.md) (see [Security](reference/security.md)):
+Follow-ups to service clients and the [network modes](reference/network.md) (see [Security](reference/security.md)). The restricted modes, credentials at the gate and rules from the account service are in [the order of work](#the-order-of-work) above.
 
-- **Gated mode beyond Firecracker, and TLS termination** — `gated` is enforced on Firecracker through the [gate](reference/network.md#gated-sheds). Still ahead: the same fence on VZ, path and method rules and credentials held at the gate (both need the gate to terminate TLS), and rules published by the account service.
 - **MSS clamping** on the host's forwarding path, for container traffic on a reduced-MTU path ([#202](https://github.com/charliek/shed/issues/202)).
-- **Per-certificate revocation** for service clients, by serial, instead of removing the whole client.
+- **Per-certificate revocation** for service clients in a server's config file, by serial, instead of removing the whole client. Clients of a cloud server stop needing it at [step 4](#4-service-clients-at-the-account-service).
 - **Firecracker under its `jailer`** (chroot, namespaces, privilege drop), so a VMM escape is not root on the host.
 - **9P over vsock**, so a shed's server mounts are not reachable on the bridge by other open sheds.
 - **Restore the bridge and NAT at `serve` start**, so creates work after a host reboot without re-running `shed-server setup` ([#413](https://github.com/charliek/shed/issues/413)).
