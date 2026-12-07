@@ -15,8 +15,8 @@
 use std::fmt;
 
 use shed_provision::{
-    format_time, Base, Command, Context, Contribution, Draft, GateCredential, GateRule, GateScheme,
-    GitSection, Mode, ProblemCode, Reader,
+    format_time, limits::MAX_FILE_BYTES, Base, Command, Context, Contribution, Draft,
+    GateCredential, GateRule, GateScheme, GitSection, Mode, ProblemCode, Protected, Reader,
 };
 
 use crate::common::{desktop_provider, file_draft, gathered, one_line, run, Redacted};
@@ -54,7 +54,8 @@ desktop_provider!(
     /// The `github` provider.
     Github,
     GithubSettings,
-    bind = bind
+    bind = bind,
+    protect = protect
 );
 
 /// The gate credential the token is bound as.
@@ -137,28 +138,122 @@ pub fn gather(
     ctx: &Context<'_>,
     reader: &dyn Reader,
 ) -> Gathered<Inputs> {
-    let mut protected = shed_provision::Protected::default();
+    let mut protected = Protected::default();
     let mut g = gathered(ask_gh(settings, ctx, reader, &mut protected));
     if settings.at_gate {
+        protect_hosts(settings, reader, &mut protected);
         g.protected.extend(protected);
     }
     g
+}
+
+/// gh's own file of signed-in accounts, which a `files` entry may copy,
+/// where gh keeps it by default ([`hosts_yml_path`]).
+pub const HOSTS_YML: &str = "~/.config/gh/hosts.yml";
+
+/// Where gh keeps `hosts.yml`, found as gh finds its config directory:
+/// `GH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gh`, else `~/.config/gh`, from
+/// the environment the reader's commands (`gh` among them) inherit.
+pub fn hosts_yml_path(reader: &dyn Reader) -> std::path::PathBuf {
+    if let Some(dir) = reader.var("GH_CONFIG_DIR") {
+        return std::path::PathBuf::from(dir).join("hosts.yml");
+    }
+    if let Some(dir) = reader.var("XDG_CONFIG_HOME") {
+        return std::path::PathBuf::from(dir).join("gh").join("hosts.yml");
+    }
+    reader.expand(HOSTS_YML)
+}
+
+/// Protects every token gh's `hosts.yml` holds ([`hosts_yml_path`]), and every
+/// token in each file a `files` entry copies under the name `hosts.yml`,
+/// for every host and every account in it, not only the one `gh auth token`
+/// gives: a copy of the file would carry them all (R0). Each is read past
+/// the budget (a bounded local read) through the same reader a copy is, so
+/// in one assembly the file inspected is the file delivered. Each
+/// `oauth_token:` value is protected as written and trimmed of quotes and
+/// of a comment. A file that cannot be read protects nothing: a copy of it
+/// gets the same failure.
+fn protect_hosts(settings: &GithubSettings, reader: &dyn Reader, protected: &mut Protected) {
+    let paths = std::iter::once(hosts_yml_path(reader))
+        .chain(settings.hosts_copies.iter().map(|p| reader.expand(p)));
+    for path in paths {
+        if let Ok(f) = reader.read_file(&path, MAX_FILE_BYTES) {
+            protect_tokens_in(&f.bytes, protected);
+        }
+    }
+}
+
+/// Protects each `oauth_token:` value of a `hosts.yml`'s bytes.
+fn protect_tokens_in(bytes: &[u8], protected: &mut Protected) {
+    for line in bytes.split(|&b| b == b'\n' || b == b'\r') {
+        let line = line.trim_ascii();
+        let Some(rest) = line.strip_prefix(b"oauth_token:") else {
+            continue;
+        };
+        for chunk in rest.utf8_chunks() {
+            let v = chunk.valid().trim();
+            protected.add(v);
+            let v = v.split(" #").next().unwrap_or(v).trim();
+            protected.add(v);
+            protected.add(v.trim_matches(|c| c == '"' || c == '\''));
+        }
+    }
+}
+
+/// Protects what `gh auth token` printed, when it could be a token: a word
+/// of no white space, at most 1,024 bytes.
+fn protect_token(stdout: &[u8], protected: &mut Protected) {
+    if let Some(t) = one_line(stdout).map(str::trim) {
+        if !t.is_empty() && t.len() <= 1024 && !t.bytes().any(|c| c.is_ascii_whitespace()) {
+            protected.add(t);
+        }
+    }
+}
+
+/// With `at_gate` on, the token `gh auth token` prints and every token in
+/// gh's `hosts.yml` ([`protect_hosts`]), protected when github is not asked
+/// (its `only` leaves the delivery out, or the budget ran out first) or
+/// stopped part way: another provider may still copy `hosts.yml`, or have
+/// drafted an item holding the token (R0). Only the token is asked for. A
+/// run that exits non-zero is gh saying it has no token for github.com
+/// (signed out), and what it printed is protected all the same. A run that
+/// could not be made at all (no `gh`, a failure to start, a timeout, too
+/// much output, or the budget already out: no command is run past it)
+/// leaves the token unknown, and `None` has the builder leave every item
+/// out (fail closed).
+pub fn protect(
+    settings: &GithubSettings,
+    ctx: &Context<'_>,
+    reader: &dyn Reader,
+) -> Option<Protected> {
+    let mut protected = Protected::default();
+    if !settings.at_gate {
+        return Some(protected);
+    }
+    protect_hosts(settings, reader, &mut protected);
+    let gh = settings.gh.as_deref().unwrap_or("gh");
+    let token_cmd = Command::new(gh, ["auth", "token", "--hostname", HOST]);
+    let out = run(ctx, reader, &token_cmd, "gh auth token").ok()?;
+    protect_token(&out.stdout, &mut protected);
+    Some(protected)
 }
 
 fn ask_gh(
     settings: &GithubSettings,
     ctx: &Context<'_>,
     reader: &dyn Reader,
-    protected: &mut shed_provision::Protected,
+    protected: &mut Protected,
 ) -> Result<Inputs, Contribution> {
     let gh = settings.gh.as_deref().unwrap_or("gh");
     let token_cmd = Command::new(gh, ["auth", "token", "--hostname", HOST]);
-    let out = run(ctx, reader, &token_cmd, "gh auth token")?;
-    if let Some(t) = one_line(&out.stdout).map(str::trim) {
-        if !t.is_empty() && t.len() <= 1024 && !t.bytes().any(|c| c.is_ascii_whitespace()) {
-            protected.add(t);
+    let out = run(ctx, reader, &token_cmd, "gh auth token").map_err(|mut c| {
+        // The token could not be read: with `at_gate`, it is unknown.
+        for p in &mut c.problems {
+            p.leaves_marks_unread |= settings.at_gate;
         }
-    }
+        c
+    })?;
+    protect_token(&out.stdout, protected);
     if !out.success() {
         return Err(Contribution::problem(
             ProblemCode::SignedOut,

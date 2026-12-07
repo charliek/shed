@@ -5429,9 +5429,14 @@ def test_delivery_refsource_argv_uses_only_its_flags():
     assert argv[:3] == ["/bin/ref", "--server", "https://127.0.0.1:1"]
     assert argv[argv.index("--delay") + 1] == "8s"
     assert argv[argv.index("--answer-cert") + 1:argv.index("--answer-cert") + 4] == ["/c2", "--answer-key", "/k2"]
-    plain = dlv.refsource_argv("/bin/ref", ident, refuse_fixture="/f.json")
+    v2 = dc.REPO_ROOT / "tests" / "provision-contract" / "v2" / "fixtures" / "answers" / "refuse" / "path-dot-segment.json"
+    plain = dlv.refsource_argv("/bin/ref", ident, refuse_fixture=str(v2))
     assert "--refuse-fixture" in plain and "--items" not in plain and "--silent" not in plain
-    assert not any(a.startswith(("--versions", "--answer-", "--gate-")) for a in plain)
+    # A refuse fixture's answer goes as written: the stream offers only its version.
+    assert plain[plain.index("--versions") + 1] == "2"
+    assert not any(a.startswith(("--answer-", "--gate-")) for a in plain)
+    asked = dlv.refsource_argv("/bin/ref", ident, refuse_fixture=str(v2), versions="2,3")
+    assert asked[asked.index("--versions") + 1] == "2,3"
     with pytest.raises(ValueError):
         dlv.refsource_argv("/bin/ref", ident, items_file="/i", refuse_fixture="/f")
 

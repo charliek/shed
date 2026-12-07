@@ -309,3 +309,61 @@ func TestStartMarkPrecedesPublication(t *testing.T) {
 		t.Fatalf("at the gate's add: mark on disk %v, status %q", *markAtAdd, statusAtAdd)
 	}
 }
+
+// Branch review (neon #10): a create that fails after its delivery loaded
+// gate values keeps none of them in the server's memory: the rollback
+// forgets the shed's gate credentials before its instance dir goes.
+func TestFailedCreateForgetsItsGateValues(t *testing.T) {
+	c, _, cfg := gcredClient(t)
+	ctx := context.Background()
+	cleanup := backend.NewCleanup()
+	unlock := c.acquireCreateLock("box")
+	h, err := (&fcCreator{c: c}).BuildAndPersistMetadata(ctx, config.CreateShedRequest{Name: "box", User: "alice", Network: "gated"},
+		&fcPreFlight{cpus: 2, memoryMB: 512}, fcUpper{path: filepath.Join(t.TempDir(), "upper.ext4")},
+		fcNet{cid: 101, ipAddress: "172.30.0.3", tapDevice: "fc-tap-1", profile: "gated"}, cleanup)
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc := incOf(h.(*fcMetaHandle).meta)
+	if err := c.gcred.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
+		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	seq := c.gcred.Store().Begin(inc)
+	c.gcred.Store().Load(inc, seq, []gatecred.Value{{Name: "github", Value: "held-by-a-failed-create"}})
+	if loaded, v := c.gcred.Store().Values(inc); !loaded || len(v) != 1 {
+		t.Fatalf("the seed did not hold: loaded=%v values=%d", loaded, len(v))
+	}
+	cleanup.Run()
+	if _, err := os.Stat(InstanceDir(cfg.InstanceDir, "box")); !os.IsNotExist(err) {
+		t.Fatalf("the instance dir outlived the rollback: %v", err)
+	}
+	if _, v := c.gcred.Store().Values(inc); len(v) != 0 {
+		t.Fatalf("%d gate value(s) outlived the failed create", len(v))
+	}
+}
+
+// Branch re-review G2: after an assign is saved, the gate's supervisor is
+// given the shed's saved record (the new user's), so a push it builds for
+// another shed never checks the new owner's credentials against the old
+// record.
+func TestAssignGivesTheGateTheSavedRecord(t *testing.T) {
+	c, g, cfg := gcredClient(t)
+	meta := gcredAssignable(t, c, cfg)
+	if _, err := c.AssignUser(context.Background(), "box", config.AssignShedRequest{User: "bob", AllowHostResources: true}); err != nil {
+		t.Fatal(err)
+	}
+	addr, ok := gateAddrOf(meta.IPAddress)
+	if !ok {
+		t.Fatal("no address")
+	}
+	g.mu.Lock()
+	last := g.added[addr]
+	g.mu.Unlock()
+	if last == nil || last.User != "bob" {
+		t.Fatalf("the gate's last record of the shed: %+v, want bob's", last)
+	}
+}

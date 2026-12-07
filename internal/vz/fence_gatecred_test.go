@@ -389,3 +389,73 @@ func TestFenceStoredStateShowsTheChildError(t *testing.T) {
 		t.Fatalf("gate state %q %q %v", state, reason, ok)
 	}
 }
+
+// Branch review (neon #9): a helper found gone with its child while the
+// VM runs (a closed fence, at adoption) says its values are gone, as a
+// teardown does: the server keeps none and shows none held.
+func TestFenceClosedAtAdoptionSaysTheValuesAreGone(t *testing.T) {
+	e := newFenceEnv(t, nil)
+	var mu sync.Mutex
+	var gone []string
+	e.f.gateGone = func(name string, _ time.Time) {
+		mu.Lock()
+		gone = append(gone, name)
+		mu.Unlock()
+	}
+	e.addShed("box", config.NetworkProfileIsolated, fenceT0)
+	if _, err := e.startShed("box"); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e.recordPath("box", fenceT0))
+	holder := rec.Holder.PID
+	procs := e.procs
+	procs.mu.Lock()
+	procs.procs[holder].diesWith = nil
+	procs.mu.Unlock()
+	procs.kill(holder)
+	e.helpers.conn(holder).Close()
+	waitFor(t, "closed", func() bool { return e.entryState("box", fenceT0) == fenceClosed })
+	waitFor(t, "gone", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Equal(gone, []string{"box"})
+	})
+}
+
+// Branch re-review G1 on VZ: a state that withheld the shed's gate
+// credentials is reported (gatePushed, Withheld) once its child applied
+// it, and not when the helper did not apply it.
+func TestFenceWithheldAppliedReportsPushed(t *testing.T) {
+	e, conn, sh, _ := gcredFence(t)
+	var mu sync.Mutex
+	var pushed []bool
+	e.f.gateAttach = func(*config.Shed) *control.ShedGate { return &control.ShedGate{Withheld: true} }
+	e.f.gatePushed = func(_ *config.Shed, g *control.ShedGate) {
+		mu.Lock()
+		pushed = append(pushed, g.Withheld)
+		mu.Unlock()
+	}
+	got := func() []bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(pushed)
+	}
+	conn.mu.Lock()
+	conn.setStateErr = &control.Error{Code: helper.CodeNoChild, Message: "no stack child"}
+	conn.mu.Unlock()
+	if err := e.f.repush(e.ctx, sh); err == nil {
+		t.Fatal("a state stored with no child reported active")
+	}
+	if p := got(); len(p) != 0 {
+		t.Fatalf("withholding reported before it applied: %v", p)
+	}
+	conn.mu.Lock()
+	conn.setStateErr = nil
+	conn.mu.Unlock()
+	if err := e.f.repush(e.ctx, sh); err != nil {
+		t.Fatal(err)
+	}
+	if p := got(); !slices.Equal(p, []bool{true}) {
+		t.Fatalf("withholding reported %v once applied", p)
+	}
+}

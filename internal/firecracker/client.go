@@ -800,6 +800,14 @@ func (c *Client) CreateShed(ctx context.Context, req config.CreateShedRequest) (
 	if err := config.ValidateShedOwnership(req.Owner, req.User); err != nil {
 		return nil, err
 	}
+	// The request's network (the API always writes the effective mode); ""
+	// (a non-API caller) is the server's network.default_profile, never
+	// silently open, and is written back so every later step of the create
+	// (the clone's env_file decision above all) sees the mode the shed gets,
+	// as on VZ.
+	if req.Network == "" {
+		req.Network = c.serverCfg.NetworkDefaultProfile()
+	}
 
 	if req.FromSnapshot != "" {
 		if req.Image != "" || req.Repo != "" {

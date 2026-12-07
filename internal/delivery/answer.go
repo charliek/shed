@@ -284,7 +284,9 @@ func parseAnswer(body []byte, req *Request) (*Answer, *node, *Refusal) {
 	if len(body) > MaxBodyBytes {
 		return nil, nil, refuse(RuleBodyTooLarge, "")
 	}
-	root, r := parseDocument(body)
+	// The refusals' locations use the request's version's vocabulary: a
+	// version 3 name in an answer to a version 2 request is written *.
+	root, r := parseDocumentIn(body, knownNamesFor(version))
 	if r != nil {
 		return nil, nil, r
 	}

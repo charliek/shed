@@ -182,9 +182,13 @@ pub(crate) fn env_draft(name: &str, variable: &str, value: &str) -> Draft {
 /// The desktop's provider over one settings table: `name()` is the module's
 /// `NAME`, `only()` the table's, and `provide` the module's `gather` then
 /// `build`, then, when given, `bind = <fn>(&settings, &inputs, &mut
-/// contribution)`: the gate credentials the settings bind.
+/// contribution)`: the gate credentials the settings bind; and, when given,
+/// `protect = <fn>(&settings, ctx, reader)`: the values the settings mark
+/// for the gate, protected when the provider is not asked (its `only`
+/// leaves the delivery out, or the budget ran out first); `None` when they
+/// could not be read in time ([`shed_provision::Provider::protect`]).
 macro_rules! desktop_provider {
-    ($(#[$doc:meta])* $ty:ident, $settings:ty $(, bind = $bind:path)?) => {
+    ($(#[$doc:meta])* $ty:ident, $settings:ty $(, bind = $bind:path, protect = $protect:path)?) => {
         $(#[$doc])*
         #[derive(Debug, Clone)]
         pub struct $ty {
@@ -220,6 +224,16 @@ macro_rules! desktop_provider {
                     },
                 )
             }
+
+            $(
+            fn protect(
+                &self,
+                ctx: &shed_provision::Context<'_>,
+                reader: &dyn shed_provision::Reader,
+            ) -> Option<shed_provision::Protected> {
+                $protect(&self.settings, ctx, reader)
+            }
+            )?
         }
     };
 }

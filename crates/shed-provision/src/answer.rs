@@ -8,7 +8,7 @@ use crate::gate::{
     across_refusal, forms_of, holds_any_value, raw_rule_rule, GateCredential, GateRule, GateScheme,
 };
 use crate::json::{
-    check_members, check_types, index, join, parse_document, write_string, Kind, Node,
+    check_members_in, check_types, index, join, parse_document_in, write_string, Kind, Names, Node,
 };
 use crate::limits::{
     HOME_DIR, MAX_BODY_BYTES, MAX_ENV_FILE_BYTES, MAX_FILE_BYTES, MAX_GATE_CREDENTIALS,
@@ -544,13 +544,16 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     if body.len() > MAX_BODY_BYTES {
         return Err(Refusal::new(Rule::BodyTooLarge, ""));
     }
-    let root = parse_document(body)?;
+    // A refusal is located in its version's names: in a v2 answer a v3 name
+    // (`gate`, `host`) is a source's own text, written `*` as v2 writes it.
+    let names = answer_names(version);
+    let root = parse_document_in(body, names)?;
     let allowed = if version >= VERSION_3 {
         ANSWER_MEMBERS_V3
     } else {
         ANSWER_MEMBERS
     };
-    check_members(&root, "", allowed, ANSWER_MEMBERS)?;
+    check_members_in(&root, "", allowed, ANSWER_MEMBERS, names)?;
     check_types(&root, "", ANSWER_TYPES)?;
     if !crate::limits::VERSIONS.contains(&version)
         || root.get("version").map(|v| v.text.as_str()) != Some(version.to_string().as_str())
@@ -578,7 +581,7 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     }
     let mut items = Vec::with_capacity(item_nodes.len());
     for (i, n) in item_nodes.iter().enumerate() {
-        items.push(parse_item(n, &index("items", i), project_dir)?);
+        items.push(parse_item(n, &index("items", i), project_dir, names)?);
     }
     check_across(&items, project_dir)?;
     if env_file_size(&items) > MAX_ENV_FILE_BYTES {
@@ -586,7 +589,7 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     }
     let mut problems = Vec::with_capacity(problem_nodes.len());
     for (i, n) in problem_nodes.iter().enumerate() {
-        problems.push(parse_problem(n, &index("problems", i))?);
+        problems.push(parse_problem(n, &index("problems", i), names)?);
     }
     let mut gate: Vec<GateCredential> = Vec::with_capacity(gate_nodes.len());
     for (i, n) in gate_nodes.iter().enumerate() {
@@ -602,6 +605,15 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
         problems,
         gate,
     })
+}
+
+/// The names an answer in `version` locates a refusal by.
+fn answer_names(version: u32) -> Names {
+    if version >= VERSION_3 {
+        Names::V3Answer
+    } else {
+        Names::Base
+    }
 }
 
 /// Judges `body` as the server judges an answer to `request` (contract v3,
@@ -628,7 +640,7 @@ pub fn judge_answer(
         return Ok(a);
     }
     // Parsed already: the document's order of members, for the leftover rule.
-    let root = parse_document(body)?;
+    let root = parse_document_in(body, answer_names(a.version))?;
     let pairs: Vec<(String, String)> = a
         .gate
         .iter()
@@ -888,7 +900,13 @@ fn parse_credential(n: &Node, at: &str) -> Result<GateCredential, Refusal> {
     if n.kind != Kind::Object {
         return Err(Refusal::new(Rule::WrongType, at));
     }
-    check_members(n, at, CREDENTIAL_MEMBERS, CREDENTIAL_MEMBERS)?;
+    check_members_in(
+        n,
+        at,
+        CREDENTIAL_MEMBERS,
+        CREDENTIAL_MEMBERS,
+        Names::V3Answer,
+    )?;
     check_types(n, at, CREDENTIAL_TYPES)?;
     let s = |name: &str| n.get(name).map(|v| v.text.clone()).unwrap_or_default();
     let name = s("name");
@@ -912,7 +930,13 @@ fn parse_credential(n: &Node, at: &str) -> Result<GateCredential, Refusal> {
         if r.kind != Kind::Object {
             return Err(Refusal::new(Rule::WrongType, rat));
         }
-        check_members(r, &rat, GATE_RULE_MEMBERS, GATE_RULE_REQUIRED)?;
+        check_members_in(
+            r,
+            &rat,
+            GATE_RULE_MEMBERS,
+            GATE_RULE_REQUIRED,
+            Names::V3Answer,
+        )?;
         check_types(r, &rat, GATE_RULE_TYPES)?;
         let rs = |name: &str| r.get(name).map(|v| v.text.clone()).unwrap_or_default();
         let (host, header, scheme) = (rs("host"), rs("header"), rs("scheme"));
@@ -930,11 +954,16 @@ fn parse_credential(n: &Node, at: &str) -> Result<GateCredential, Refusal> {
     Ok(GateCredential { name, value, rules })
 }
 
-fn parse_item(n: &Node, at: &str, project_dir: Option<&str>) -> Result<Item, Refusal> {
+fn parse_item(
+    n: &Node,
+    at: &str,
+    project_dir: Option<&str>,
+    names: Names,
+) -> Result<Item, Refusal> {
     if n.kind != Kind::Object {
         return Err(Refusal::new(Rule::WrongType, at));
     }
-    check_members(n, at, ITEM_ALL, &[])?;
+    check_members_in(n, at, ITEM_ALL, &[], names)?;
     // The kind decides the rest.
     let kind = match n.get("kind") {
         None => return Err(Refusal::new(Rule::MissingMember, join(at, "kind"))),
@@ -959,7 +988,7 @@ fn parse_item(n: &Node, at: &str, project_dir: Option<&str>) -> Result<Item, Ref
         .chain(own.iter())
         .copied()
         .collect();
-    check_members(n, at, ITEM_ALL, &required)?;
+    check_members_in(n, at, ITEM_ALL, &required, names)?;
     check_types(n, at, ITEM_TYPES)?;
     let s = |name: &str| n.get(name).map(|v| v.text.clone()).unwrap_or_default();
 
@@ -1145,11 +1174,12 @@ pub fn valid_message(m: &str) -> bool {
     m.len() <= MAX_MESSAGE_BYTES && printable(m)
 }
 
-pub(crate) fn parse_problem(n: &Node, at: &str) -> Result<Problem, Refusal> {
+/// One problem, an unknown member located in `names` (the document's).
+pub(crate) fn parse_problem(n: &Node, at: &str, names: Names) -> Result<Problem, Refusal> {
     if n.kind != Kind::Object {
         return Err(Refusal::new(Rule::WrongType, at));
     }
-    check_members(n, at, PROBLEM_MEMBERS, PROBLEM_MEMBERS)?;
+    check_members_in(n, at, PROBLEM_MEMBERS, PROBLEM_MEMBERS, names)?;
     check_types(n, at, PROBLEM_TYPES)?;
     let s = |name: &str| n.get(name).map(|v| v.text.clone()).unwrap_or_default();
     let provider = s("provider");

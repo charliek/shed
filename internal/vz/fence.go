@@ -584,6 +584,14 @@ func (f *fence) launch(ctx context.Context, sh *fenceShed) error {
 // child applied is active (active): a child that applied it closed holds
 // none of them.
 func (f *fence) reportApplied(sh *config.Shed, g *control.ShedGate, held []string, active bool) {
+	if g != nil && g.Withheld {
+		// A state that withheld them, applied (active or closed, the
+		// child holds none): they count as withheld from now on.
+		if f.gatePushed != nil {
+			f.gatePushed(sh, g)
+		}
+		return
+	}
 	if g == nil || g.Values == nil {
 		return
 	}
@@ -1692,6 +1700,11 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 			f.mu.Lock()
 			e.state, e.conn = fenceClosed, nil
 			f.mu.Unlock()
+			// The helper is gone, and the shed's gate credentials'
+			// values with it (plan 045 G10), as at a teardown.
+			if f.gateGone != nil {
+				f.gateGone(name, rec.CreatedAt)
+			}
 			f.logf("ERROR: vz-net: shed %s's network helper is gone; its network is closed until the shed restarts", name)
 			return
 		}

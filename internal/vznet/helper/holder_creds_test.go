@@ -208,6 +208,52 @@ func TestHolderMergesKeep(t *testing.T) {
 	}
 }
 
+// Branch review #1: the holder's "keep" carries a value only to a
+// credential bound exactly as in the stored state (the same placeholder
+// and rules): the same name with another host loses its value, so the old
+// value never goes to the credential's new host (and a restarted server's
+// refresh asks for it again); an unchanged credential keeps its own.
+func TestHolderKeepDropsAValueWhoseBindingChanged(t *testing.T) {
+	sp := &spawner{}
+	ip := startInproc(t, sp)
+	set := func(st ShedState) {
+		t.Helper()
+		if _, err := ip.k.SetShedState(ip.ctx(), st); err != nil {
+			t.Fatalf("generation %d: %v", st.Generation, err)
+		}
+		<-sp.child(1).states
+	}
+	set(credState(t, 1, credID, values("forge", credVal, "model", credVal2), "forge", "model"))
+	// forge now names another host; model is unchanged.
+	p := policy.Policy{Version: 1, Mode: policy.ModeGated,
+		Allow: []policy.Entry{{Host: "api.example.test"}, {Host: "new.example.test"}},
+		Credentials: []policy.Credential{
+			{Name: "forge", Placeholder: credPH, Rules: []policy.CredentialRule{{Host: "new.example.test", Header: "x-forge", Scheme: "raw"}}},
+			{Name: "model", Placeholder: credPH2, Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "x-model", Scheme: "raw"}}},
+		}}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := credState(t, 2, credID, keep(), "forge", "model")
+	st.Policy = raw
+	set(st)
+	if got := heldValues(t, lastGot(t, sp, 1)); got != "model="+credVal2 {
+		t.Fatalf("after a keep that moved forge the child got %q", got)
+	}
+	if s := ip.status(); strings.Join(s.Credentials, ",") != "model" {
+		t.Fatalf("status %+v", s)
+	}
+	// And it stays gone: keep again under the same (moved) policy.
+	st = credState(t, 3, credID, keep(), "forge", "model")
+	st.Policy = raw
+	set(st)
+	if got := heldValues(t, lastGot(t, sp, 1)); got != "model="+credVal2 {
+		t.Fatalf("forge came back: %q", got)
+	}
+	noHolderSecrets(t, ip)
+}
+
 type logCapture struct {
 	mu    sync.Mutex
 	lines []string

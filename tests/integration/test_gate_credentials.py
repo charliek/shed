@@ -1354,27 +1354,41 @@ def test_p6_server_env_stays_out_and_the_shorthand_clones(sut):
 def test_p6_a_named_server_mount_on_a_gated_shed(sut):
     """P6's other half: an admin's gated shed made with `--mounts <one
     configured name>` stores that one name, gets that mount (a mount point
-    in the guest, unless its source is absent on the host, which the
-    server skips), and no other server mount."""
+    in the guest), and no other server mount. The name is a configured
+    mount whose source directory exists on the server's host (the server
+    skips one whose source is absent, which would prove nothing); with
+    none, the case skips. A source that cannot be checked fails it."""
     s = sut
     admin = s.users.admin
     mounts = GC.server_mounts(s.server_config_text())
-    pick = GC.pick_mount(mounts)
-    if pick is None:
+    if not mounts:
         pytest.skip(f"{s.run.server.name} has no server mount configured (`mounts:` in its config): the named half "
                     f"of P6 has nothing to name (the unnamed half runs in the case above)")
+    exists = {n: _host_dir_exists(s, src) for n, (src, _) in mounts.items()}
+    unknown = GC.unknown_mount_sources(exists)
+    if unknown:
+        pytest.fail(f"the sources of the server mounts {unknown} could not be checked on the server's host "
+                    f"(sudo, ssh or the server's HOME): the case cannot tell a mount the server skips from one it lost")
+    pick = GC.pick_mount(mounts, exists)
+    if pick is None:
+        pytest.skip(f"no server mount of {s.run.server.name} has a source directory on its host "
+                    f"({', '.join(f'{n}: {mounts[n][0]}' for n in sorted(mounts))}): the server skips each, "
+                    f"so naming one proves nothing; create one of them on the host")
     name = f"itest-gc-mnt-{uuid.uuid4().hex[:6]}"
     try:
         s.create(name, "gated", who=admin, extra=("--mounts", pick))
         points = _check_server_mounts(s, name, admin, mounts, (pick,))
         source, target = mounts[pick]
         if target not in points:
-            exists = _host_dir_exists(s, source)
-            if exists:
+            now = _host_dir_exists(s, source)
+            if now is None:
+                pytest.fail(f"the named mount {pick} ({target}) is not a mount point in {name}, and its source "
+                            f"{source} could not be checked on the server's host")
+            if now:
                 pytest.fail(f"the named mount {pick} ({target}) is not a mount point in {name} though its source "
                             f"{source} exists on the server's host")
-            print(f"the named mount {pick}'s source {source} is {'absent' if exists is False else 'unknown'} on the "
-                  f"host: not mounted (the server skips a missing source)")
+            pytest.fail(f"the named mount {pick}'s source {source} existed on the host before the create and is "
+                        f"gone now: the case proves nothing; run it again")
     finally:
         if name in s.sheds:
             s.delete(name)
@@ -1392,7 +1406,16 @@ def test_p13_owner_change_and_assign_clear_the_values(sut):
     show`), an admin assigns it to alice, her `shed network show` holds
     none, and her next API request carries the placeholder. The clearing
     is seen first at the restart (the check on use), then through the
-    assign."""
+    assign.
+
+    The assign's own clearing (values held at the moment of the assign)
+    cannot be set up live, since an assignable shed holds no value past the
+    restarted server's first push. The Go unit tests prove it:
+    internal/firecracker/gatecred_test.go TestAssignClearsValuesHeldAtTheAssign
+    (values seeded just before AssignUser, with a gate and without one) and,
+    for VZ, internal/vz/gatecred_darwin_test.go
+    TestAssignFailedHelperPushStopsTheShed (the assign's clear pushes a state
+    without the value, or stops the shed when the helper refuses it)."""
     s = sut
     if s.fc:
         TNG.require_launcher(s.run)

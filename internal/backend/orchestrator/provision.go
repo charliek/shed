@@ -375,18 +375,24 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, b 
 			return fmt.Errorf("a newer answer was applied while the request was out: %w", gatecred.ErrStale)
 		}
 	}
-	if err := store.Replace(inc, gatecred.Owner{User: user, Origin: origin}, metas); err != nil {
+	owner := gatecred.Owner{User: user, Origin: origin}
+	if !gated {
+		return store.Replace(inc, owner, metas)
+	}
+	// The metadata and the values as one change: a push built meanwhile
+	// (another shed's, on Firecracker) never pairs the new rules with the
+	// old values or the old rules with the new (branch review #1).
+	// The values are numbered applied from then on: the replace made
+	// every request out stale (a start's or refresh's begun meanwhile).
+	_, applied, err := store.ReplaceAndLoad(inc, owner, metas, seq, b.GateValues())
+	if err != nil {
 		return err
 	}
-	if !gated {
-		return nil
-	}
-	store.Load(inc, seq, b.GateValues())
 	if h.cur.EnsureTermination == nil {
 		return nil
 	}
 	if err := h.cur.EnsureTermination(ctx); err != nil {
-		store.Unpushed(inc, seq)
+		store.Unpushed(inc, applied)
 		return err
 	}
 	return nil

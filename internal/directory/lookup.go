@@ -738,9 +738,11 @@ func (l *Lookup) publication(s *snapshot) Publication {
 // server it does two things: close the sockets of the SSH connections of
 // users the new state no longer has (sshd's CloseConnectionsExcept, which
 // closes every such socket first and leaves its log lines to a goroutine of
-// their own, so a blocked log writer holds no publication), and, when the
-// state is trusted, start the pushes of the gate credentials withheld while
-// it was not (the gate credentials manager's ListTrusted, which takes a
+// their own, so a blocked log writer holds no publication), and, trusted
+// or not, start the checks of the gated sheds of that service's users (the
+// gate credentials manager's ListPublished: a removal clears their gate
+// credentials, a list not trusted withholds them, a trusted one pushes
+// again those withheld; it takes a
 // lock held only for bookkeeping, never across disk or network I/O, and
 // starts one goroutine that does the rest).
 func (l *Lookup) SetPublicationHook(fn func(Publication)) {

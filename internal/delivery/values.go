@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
 )
 
@@ -18,8 +19,9 @@ import (
 // asked: the account service and a version 2 stream cannot carry gate
 // credentials. The answer is judged by the whole contract; its items and
 // problems are dropped as it is judged, before anything could write or log
-// them, and only its gate member goes on, filtered to the names the shed
-// has. It never touches the shed's delivery record.
+// them, and only its gate member goes on, filtered to the credentials the
+// shed has, each with the rules the shed has for it (valuesFor). It never
+// touches the shed's delivery record.
 
 // ErrNoGateSource is a start or refresh request with nobody to ask: the
 // user's source is the account service, or a machine whose stream is not
@@ -42,9 +44,9 @@ func NewValuesRequester(svc *Service, shed func(name string) (RequestShed, error
 }
 
 // RequestValues sends r's request and, when its answer is accepted, hands
-// its gate values for r's names to r.Apply (which checks the shed again
-// under its lock and applies them only for the newest request). An error
-// is no answer (or Apply's): the values stay missing.
+// its gate values for r's credentials (valuesFor) to r.Apply (which checks
+// the shed again under its lock and applies them only for the newest
+// request). An error is no answer (or Apply's): the values stay missing.
 func (v *ValuesRequester) RequestValues(ctx context.Context, r gatecred.ValuesRequest) error {
 	s := v.svc
 	if s == nil || v.shed == nil {
@@ -149,14 +151,40 @@ func (v *ValuesRequester) RequestValues(ctx context.Context, r gatecred.ValuesRe
 	if b.answer == nil || b.answer.Version != VersionGate {
 		return ErrNoGateSource
 	}
-	var values []gatecred.Value
-	for _, val := range b.GateValues() {
-		if slices.Contains(r.Names, val.Name) {
-			values = append(values, val)
-		}
-	}
+	values := valuesFor(b.GateCredentials(), r.Credentials, func(name string) {
+		log.Printf("delivery: %s request for shed %q%s: the source binds gate credential %s to other rules than the shed has: no value is taken for it until the next shed provision",
+			reason, r.Shed.Name, forUser(r.User), name)
+	})
 	b.DropGateValues()
 	return r.Apply(ctx, values)
+}
+
+// valuesFor are the values of answered (an answer's gate credentials) for
+// the shed's credentials have: each only for a credential of the same
+// name whose rules equal the stored ones as a set (policy.SameRules). A
+// name the shed has whose rules the source changed is left without a
+// value, and changed is told its name (never anything else); a name the
+// shed lacks waits for the next create or provision. have is what the
+// request read when it was numbered; a delivery that replaced the set
+// since makes the request stale (gatecred.Store.Replace), so an answer
+// that is applied was always judged against the shed's current set.
+func valuesFor(answered []GateCredential, have []gatecred.Meta, changed func(name string)) []gatecred.Value {
+	var values []gatecred.Value
+	for _, c := range answered {
+		if c.Value == "" {
+			continue
+		}
+		i := slices.IndexFunc(have, func(m gatecred.Meta) bool { return m.Name == c.Name })
+		if i < 0 {
+			continue
+		}
+		if !policy.SameRules(c.Rules, have[i].Rules) {
+			changed(c.Name)
+			continue
+		}
+		values = append(values, gatecred.Value{Name: c.Name, Value: c.Value})
+	}
+	return values
 }
 
 // errNoValuesSlot is a start or refresh request that had no slot by its

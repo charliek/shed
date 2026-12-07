@@ -1418,3 +1418,695 @@ fn gate_settings_are_refused_where_wrong() {
         assert!(!e.to_string().contains("SENTINEL"), "{e}");
     }
 }
+
+/// Branch review item 3(a): a provider that marks values for the gate
+/// protects them though its `only` leaves the delivery out. api-keys and
+/// github are limited to `acme/*`, the shed is `example/widgets`, and an
+/// unrestricted `files` entry copies the env file and gh's `hosts.yml`:
+/// neither copy goes, on v3 or v2, and no answer holds the key or the token
+/// in any form the source searches for. The other file still goes, and
+/// with no gate entry the copy goes as before.
+#[test]
+fn a_provider_its_only_leaves_out_still_protects_its_marked_values() {
+    let r = FakeReader::new(HOME)
+        .command(
+            &["gh", "auth", "token", "--hostname", "github.com"],
+            0,
+            &format!("{TOKEN}\n"),
+        )
+        .file(
+            "~/.config/shed/keys.env",
+            format!("ANTHROPIC_API_KEY={ANTHROPIC}\nPLAIN=nothing-secret\n"),
+            0o600,
+        )
+        .file(
+            "~/.config/gh/hosts.yml",
+            format!("github.com:\n    oauth_token: {TOKEN}\n"),
+            0o600,
+        )
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    let settings = r#"
+[github]
+enabled = true
+at_gate = true
+[github.only]
+repos = ["acme/*"]
+
+[api-keys]
+enabled = true
+craze_providers = false
+env_files = ["~/.config/shed/keys.env"]
+[api-keys.only]
+repos = ["acme/*"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/shed/keys.env"
+to = ".config/keys-copy"
+[[files.file]]
+from = "~/.config/gh/hosts.yml"
+to = ".config/gh-copy/hosts.yml"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(settings, &r, &req);
+        let ran: Vec<(&str, bool)> = b
+            .preview
+            .providers
+            .iter()
+            .map(|p| (p.provider.as_str(), p.ran))
+            .collect();
+        assert_eq!(
+            ran,
+            vec![("github", false), ("api-keys", false), ("files", true)]
+        );
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["files..config-app-other"], "v{}", req.version);
+        assert!(b.answer.gate.is_empty(), "v{}", req.version);
+        let json = b.answer.to_json();
+        for v in [ANTHROPIC, TOKEN] {
+            assert!(!source_holds(&json, v), "v{}", req.version);
+        }
+        no_sentinel_outside_items(&b);
+    }
+    // Nothing marked: the copies go, as before plan 045.
+    let unmarked = settings
+        .replace("at_gate = true", "at_gate = false")
+        .replace("[[api-keys.gate]]\nvariable = \"ANTHROPIC_API_KEY\"\n", "");
+    let b = build_with(&unmarked, &r, &v3(widgets()));
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "files..config-keys-copy",
+            "files..config-gh-copy-hosts.yml",
+            "files..config-app-other"
+        ]
+    );
+}
+
+/// A reader over [`FakeReader`] whose one file is rewritten at each read:
+/// the first read gets `versions[0]`, the next `versions[1]`, and so on.
+/// `alias`, when set, is a link to it.
+struct Rewritten {
+    inner: FakeReader,
+    path: std::path::PathBuf,
+    alias: Option<std::path::PathBuf>,
+    versions: Vec<Vec<u8>>,
+    reads: std::cell::Cell<usize>,
+}
+
+impl shed_provision::Reader for Rewritten {
+    fn home(&self) -> &std::path::Path {
+        self.inner.home()
+    }
+    fn resolve(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        if path == self.path || self.alias.as_deref() == Some(path) {
+            return Some(self.path.clone());
+        }
+        self.inner.resolve(path)
+    }
+    fn read_file(
+        &self,
+        path: &std::path::Path,
+        limit: usize,
+    ) -> Result<shed_provision::FileData, ReadError> {
+        if path != self.path && self.alias.as_deref() != Some(path) {
+            return self.inner.read_file(path, limit);
+        }
+        let n = self.reads.get();
+        self.reads.set(n + 1);
+        let bytes = self.versions[n.min(self.versions.len() - 1)].clone();
+        if bytes.len() > limit {
+            return Err(ReadError::TooLarge);
+        }
+        Ok(shed_provision::FileData { bytes, mode: 0o600 })
+    }
+    fn run(
+        &self,
+        command: &shed_provision::Command,
+    ) -> Result<shed_provision::CommandOutput, RunError> {
+        self.inner.run(command)
+    }
+}
+
+/// Branch review item 3(b): the env file is rotated between api-keys' read
+/// and `files`' read in one assembly. Both see the first bytes: on v3 the
+/// key bound at the gate is the old one and the copy holds that one (for
+/// the server to put its placeholder in), never the new key; on v2 the copy
+/// is left out. No answer holds the new key in any form. The same holds when
+/// `files` copies it through a link (branch re-review: aliases), since a
+/// link and its target are one file.
+#[test]
+fn a_file_rewritten_during_an_assembly_is_read_once() {
+    let old = "sk-ant-SENTINELbefore-rotation01";
+    let new = "sk-ant-SENTINELafter-rotation002";
+    let body = |k: &str| format!("ANTHROPIC_API_KEY={k}\n").into_bytes();
+    let settings = r#"
+[api-keys]
+enabled = true
+craze_providers = false
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/shed/keys.env"
+to = ".config/keys-copy"
+"#;
+    let through_link = settings.replace(
+        "from = \"~/.config/shed/keys.env\"",
+        "from = \"~/dotfiles/keys.env\"",
+    );
+    for (settings, req) in [
+        (settings, v3(widgets())),
+        (settings, widgets()),
+        (through_link.as_str(), v3(widgets())),
+        (through_link.as_str(), widgets()),
+    ] {
+        let r = Rewritten {
+            inner: FakeReader::new(HOME),
+            path: std::path::PathBuf::from(format!("{HOME}/.config/shed/keys.env")),
+            alias: Some(std::path::PathBuf::from(format!(
+                "{HOME}/dotfiles/keys.env"
+            ))),
+            versions: vec![body(old), body(new)],
+            reads: std::cell::Cell::new(0),
+        };
+        let s = Settings::parse(settings).unwrap();
+        let b = build_answer(&s, &req, "work", NOW, None, &r, &key()).unwrap();
+        assert_eq!(
+            r.reads.get(),
+            1,
+            "v{}: the file was read again",
+            req.version
+        );
+        let json = b.answer.to_json();
+        assert!(!source_holds(&json, new), "v{}", req.version);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        if req.version == 3 {
+            let gate: Vec<&str> = b.answer.gate.iter().map(|c| c.value.as_str()).collect();
+            assert_eq!(gate, vec![old]);
+            assert_eq!(
+                names,
+                vec!["api-keys.anthropic_api_key", "files..config-keys-copy"]
+            );
+            let ItemBody::File(f) = &b.answer.items[1].body else {
+                panic!()
+            };
+            assert_eq!(f.content, body(old));
+        } else {
+            assert!(b.answer.gate.is_empty());
+            assert!(names.is_empty(), "{names:?}");
+            assert!(!source_holds(&json, old));
+        }
+        no_sentinel_outside_items(&b);
+    }
+}
+
+/// Branch review (neon 3): a marked key written in a shape dotenv readers
+/// take (a byte order mark on line 1, an inline comment, a trailing `;`,
+/// quotes) is protected as the bare key. A `files` copy of the env file, and
+/// of another file holding the bare key, are left out, on v3 and v2, and no
+/// answer holds a key in any form the source searches for.
+#[test]
+fn a_marked_key_in_any_dotenv_shape_is_protected() {
+    let k1 = "sk-ant-SENTINELbom-shape-0001";
+    let k2 = "sk-SENTINELcomment-shape-0002";
+    let k3 = "sk-SENTINELsemicolon-shp-0003";
+    let settings = r#"
+[api-keys]
+enabled = true
+craze_providers = false
+env_files = ["~/.config/shed/keys.env", "~/.config/shed/more.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+[[api-keys.gate]]
+variable = "OPENAI_API_KEY"
+[[api-keys.gate]]
+variable = "CODEX_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/shed/keys.env"
+to = ".config/keys-copy"
+[[files.file]]
+from = "~/.config/app/conf"
+to = ".config/app/conf"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    let r = FakeReader::new(HOME)
+        .file(
+            "~/.config/shed/keys.env",
+            format!("\u{feff}ANTHROPIC_API_KEY={k1}\nPLAIN=nothing-secret\n"),
+            0o600,
+        )
+        .file(
+            "~/.config/shed/more.env",
+            format!("OPENAI_API_KEY=\"{k2}\" # prod\nexport CODEX_API_KEY='{k3}';\n"),
+            0o600,
+        )
+        .file(
+            "~/.config/app/conf",
+            format!("openai: {k2}\ncodex: {k3}\n"),
+            0o600,
+        )
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(settings, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["api-keys.plain", "files..config-app-other"],
+            "v{}",
+            req.version
+        );
+        let json = b.answer.to_json();
+        for k in [k1, k2, k3] {
+            assert!(!source_holds(&json, k), "v{}: {k}", req.version);
+        }
+        no_sentinel_outside_items(&b);
+    }
+}
+
+/// A reader over [`FakeReader`] that takes `sleep` over one file or one
+/// command (by its first argument), as a slow disk or a slow `gh` would.
+struct Slowed {
+    inner: FakeReader,
+    path: Option<std::path::PathBuf>,
+    arg: Option<&'static str>,
+    sleep: std::time::Duration,
+}
+
+impl shed_provision::Reader for Slowed {
+    fn home(&self) -> &std::path::Path {
+        self.inner.home()
+    }
+    fn resolve(&self, path: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.inner.resolve(path)
+    }
+    fn read_file(
+        &self,
+        path: &std::path::Path,
+        limit: usize,
+    ) -> Result<shed_provision::FileData, ReadError> {
+        if self.path.as_deref() == Some(path) {
+            std::thread::sleep(self.sleep);
+        }
+        self.inner.read_file(path, limit)
+    }
+    fn run(
+        &self,
+        command: &shed_provision::Command,
+    ) -> Result<shed_provision::CommandOutput, RunError> {
+        if command.args.first().map(String::as_str) == self.arg {
+            std::thread::sleep(self.sleep);
+        }
+        self.inner.run(command)
+    }
+}
+
+/// Branch review (neon 5): github delivers `hosts.yml`, and the budget runs
+/// out while it does, so api-keys starts too late. The token is also a key
+/// api-keys marks for the gate: api-keys still reads its env file past the
+/// budget (a bounded local read) and protects it, so github's item holding
+/// it is left out, on v3 and v2.
+#[test]
+fn a_provider_too_late_to_start_still_protects_what_it_marks() {
+    use std::time::{Duration, Instant};
+    let settings = r#"
+[github]
+enabled = true
+
+[api-keys]
+enabled = true
+craze_providers = false
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "GH_SHARED_TOKEN"
+host = "api.example.test"
+header = "x-key"
+scheme = "raw"
+"#;
+    let s = Settings::parse(settings).unwrap();
+    for req in [v3(widgets()), widgets()] {
+        let r = Slowed {
+            inner: home().file(
+                "~/.config/shed/keys.env",
+                format!("GH_SHARED_TOKEN={TOKEN}\n"),
+                0o600,
+            ),
+            path: None,
+            arg: Some("api"),
+            sleep: Duration::from_millis(300),
+        };
+        let budget = Instant::now() + Duration::from_millis(100);
+        let b = build_answer(&s, &req, "work", NOW, Some(budget), &r, &key()).unwrap();
+        let ran: Vec<(&str, bool)> = b
+            .preview
+            .providers
+            .iter()
+            .map(|p| (p.provider.as_str(), p.ran))
+            .collect();
+        assert_eq!(ran, vec![("github", true), ("api-keys", false)]);
+        assert!(b.answer.items.iter().all(|i| i.name != "github"));
+        assert!(b.answer.gate.is_empty());
+        assert!(
+            !source_holds(&b.answer.to_json(), TOKEN),
+            "v{}",
+            req.version
+        );
+        no_sentinel_outside_items(&b);
+    }
+}
+
+/// Branch review (neon 5): ssh-key delivers its key, and the budget runs out
+/// while it reads it, so github, holding its token at the gate, starts too
+/// late. The token needs `gh`, a command not run past the budget, so it is
+/// not known: every item is left out (fail closed), with a `timed_out`
+/// problem saying so. Without `at_gate`, ssh-key's items go.
+#[test]
+fn a_late_provider_that_cannot_read_what_it_marks_fails_closed() {
+    use std::time::{Duration, Instant};
+    let settings = r#"
+[ssh-key]
+enabled = true
+key_file = "~/.ssh/id_ed25519"
+
+[github]
+enabled = true
+at_gate = true
+"#;
+    let run = |settings: &str, req: &Request| {
+        let r = Slowed {
+            inner: home(),
+            path: Some(std::path::PathBuf::from(format!(
+                "{HOME}/.ssh/id_ed25519.pub"
+            ))),
+            arg: None,
+            sleep: Duration::from_millis(300),
+        };
+        let s = Settings::parse(settings).unwrap();
+        let budget = Instant::now() + Duration::from_millis(100);
+        build_answer(&s, req, "work", NOW, Some(budget), &r, &key()).unwrap()
+    };
+    for req in [v3(widgets()), widgets()] {
+        let b = run(settings, &req);
+        assert!(b.answer.items.is_empty(), "v{}", req.version);
+        assert!(b.answer.gate.is_empty());
+        assert!(
+            b.answer.problems.iter().any(|p| p.provider == "github"
+                && p.code == ProblemCode::TimedOut
+                && p.message == shed_provision::UNREAD_PROBLEM),
+            "{:?}",
+            b.answer.problems
+        );
+        let off = settings.replace("at_gate = true", "at_gate = false");
+        let b = run(&off, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["ssh-key", "ssh-key.pub"], "v{}", req.version);
+    }
+}
+
+/// Branch re-review (4/5): with `at_gate` on and no `gh` to read the token,
+/// the token cannot be kept out of other items, so no item goes (fail
+/// closed), whether github is asked (no `only`) or left out by its `only`,
+/// on v3 and v2. A `gh` that answers it is signed out is an answer: the
+/// other items go, and a copy of `hosts.yml` still holding a token stays out.
+#[test]
+fn github_protection_that_cannot_be_established_fails_closed() {
+    let hosts = format!("github.com:\n    oauth_token: {TOKEN}\n    user: ada-example\n");
+    let settings = r#"
+[github]
+enabled = true
+at_gate = true
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/gh/hosts.yml"
+to = ".config/gh-copy/hosts.yml"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    let excluded = settings.replace(
+        "at_gate = true\n",
+        "at_gate = true\n[github.only]\nrepos = [\"acme/*\"]\n",
+    );
+    let no_gh = FakeReader::new(HOME)
+        .file("~/.config/gh/hosts.yml", hosts.clone(), 0o600)
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    for s in [settings, excluded.as_str()] {
+        for req in [v3(widgets()), widgets()] {
+            let b = build_with(s, &no_gh, &req);
+            assert!(b.answer.items.is_empty(), "v{}", req.version);
+            assert!(b.answer.gate.is_empty());
+            assert!(
+                b.answer.problems.iter().any(|p| p.provider == "github"
+                    && p.code == ProblemCode::Unreadable
+                    && p.message == shed_provision::UNREAD_PROBLEM),
+                "{:?}",
+                b.answer.problems
+            );
+            assert!(!source_holds(&b.answer.to_json(), TOKEN));
+            no_sentinel_outside_items(&b);
+        }
+    }
+    // Signed out: gh says so, and that is an answer.
+    let signed_out = FakeReader::new(HOME)
+        .command(&["gh", "auth", "token", "--hostname", "github.com"], 1, "")
+        .file("~/.config/gh/hosts.yml", hosts, 0o600)
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    for s in [settings, excluded.as_str()] {
+        for req in [v3(widgets()), widgets()] {
+            let b = build_with(s, &signed_out, &req);
+            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, vec!["files..config-app-other"], "v{}", req.version);
+            assert!(!source_holds(&b.answer.to_json(), TOKEN));
+        }
+    }
+}
+
+/// Branch re-review (4/5): with `at_gate` on, every token gh's `hosts.yml`
+/// holds is protected, not only the one `gh auth token` gives: a second
+/// account's and another host's. A copy of `hosts.yml`, and another file
+/// holding the second token, stay out, whether github is asked or left out
+/// by its `only`, on v3 and v2.
+#[test]
+fn every_token_in_hosts_yml_is_protected() {
+    let second = "gho_SENTINELsecond-account01";
+    let enterprise = "ghp_SENTINELenterprise-host2";
+    let hosts = format!(
+        "github.com:\n    users:\n        ada-example:\n            oauth_token: {TOKEN}\n        bob-example:\n            oauth_token: \"{second}\"\n    git_protocol: https\n    oauth_token: {TOKEN}\n    user: ada-example\nghe.example.test:\n    oauth_token: {enterprise} # work\n    user: ada\n"
+    );
+    let r = gate_home()
+        .file("~/.config/gh/hosts.yml", hosts, 0o600)
+        .file("~/.config/app/conf", format!("token={second}\n"), 0o600)
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    let settings = r#"
+[github]
+enabled = true
+at_gate = true
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/gh/hosts.yml"
+to = ".config/gh-copy/hosts.yml"
+[[files.file]]
+from = "~/.config/app/conf"
+to = ".config/app/conf"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    let excluded = settings.replace(
+        "at_gate = true\n",
+        "at_gate = true\n[github.only]\nrepos = [\"acme/*\"]\n",
+    );
+    for (s, asked) in [(settings, true), (excluded.as_str(), false)] {
+        for req in [v3(widgets()), widgets()] {
+            let b = build_with(s, &r, &req);
+            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+            let want = if asked && req.version == 3 {
+                vec!["github", "files..config-app-other", GIT_CONFIG_NAME]
+            } else if asked {
+                vec!["files..config-app-other", GIT_CONFIG_NAME]
+            } else {
+                vec!["files..config-app-other"]
+            };
+            assert_eq!(names, want, "asked {asked} v{}", req.version);
+            let json = b.answer.to_json();
+            for t in [second, enterprise] {
+                assert!(!source_holds(&json, t), "asked {asked} v{}", req.version);
+            }
+            no_sentinel_outside_items(&b);
+        }
+    }
+}
+
+/// Branch fix round 4, R3: github read its token (`at_gate` on) and only
+/// `gh api user` ran out of time. It read all it marks, so it is not asked
+/// to protect again (which, with no time left, could only fail closed): the
+/// items already drafted go, the token stays protected and github says its
+/// login timed out.
+#[test]
+fn a_provider_that_read_what_it_marks_is_not_asked_again() {
+    use std::time::{Duration, Instant};
+    let settings = r#"
+[ssh-key]
+enabled = true
+key_file = "~/.ssh/id_ed25519"
+
+[github]
+enabled = true
+at_gate = true
+"#;
+    let user = [
+        "gh",
+        "api",
+        "user",
+        "--hostname",
+        "github.com",
+        "--jq",
+        ".login",
+    ];
+    let s = Settings::parse(settings).unwrap();
+    for req in [v3(widgets()), widgets()] {
+        let r = Slowed {
+            inner: home().command_error(&user, RunError::TimedOut),
+            path: None,
+            arg: Some("api"),
+            sleep: Duration::from_millis(300),
+        };
+        let budget = Instant::now() + Duration::from_millis(100);
+        let b = build_answer(&s, &req, "work", NOW, Some(budget), &r, &key()).unwrap();
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["ssh-key", "ssh-key.pub"], "v{}", req.version);
+        assert!(b.answer.gate.is_empty());
+        assert_eq!(
+            problems(&b),
+            vec![("github".to_string(), ProblemCode::TimedOut)],
+            "{:?}",
+            b.answer.problems
+        );
+        assert!(b
+            .answer
+            .problems
+            .iter()
+            .all(|p| p.message != shed_provision::UNREAD_PROBLEM));
+        assert!(!source_holds(&b.answer.to_json(), TOKEN));
+        no_sentinel_outside_items(&b);
+    }
+}
+
+/// Round 4, R6: gh's `hosts.yml` is found where gh finds it
+/// (`GH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gh`, else `~/.config/gh`), in
+/// the environment gh would run in; and any `files` entry copying a file
+/// named `hosts.yml` has its tokens protected too. Each case's other token
+/// stays out of the answer, through a copy of another file holding it, on
+/// v3 and v2, whether github is asked or left out by its `only`.
+#[test]
+fn hosts_yml_is_found_where_gh_keeps_it_and_where_files_copies_it() {
+    let other = "gho_SENTINELmoved-config-01";
+    let hosts = |t: &str| format!("github.com:\n    oauth_token: {t}\n    user: ada-example\n");
+    let settings = |extra: &str| {
+        format!(
+            r#"
+[github]
+enabled = true
+at_gate = true
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/app/conf"
+to = ".config/app/conf"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+{extra}"#
+        )
+    };
+    let base = || {
+        gate_home()
+            .file("~/.config/app/conf", format!("token={other}\n"), 0o600)
+            .file("~/.config/app/other", "nothing to hide\n", 0o600)
+    };
+    // gh's config directory from the environment; GH_CONFIG_DIR first.
+    let readers = [
+        base()
+            .var("GH_CONFIG_DIR", "/home/ada/gh-alt")
+            .var("XDG_CONFIG_HOME", "/home/ada/xdg")
+            .file("/home/ada/gh-alt/hosts.yml", hosts(other), 0o600)
+            .file("/home/ada/xdg/gh/hosts.yml", hosts(TOKEN), 0o600),
+        base().var("XDG_CONFIG_HOME", "/home/ada/xdg").file(
+            "/home/ada/xdg/gh/hosts.yml",
+            hosts(other),
+            0o600,
+        ),
+    ];
+    let plain = settings("");
+    let excluded = plain.replace(
+        "at_gate = true\n",
+        "at_gate = true\n[github.only]\nrepos = [\"acme/*\"]\n",
+    );
+    for r in &readers {
+        for s in [&plain, &excluded] {
+            for req in [v3(widgets()), widgets()] {
+                let b = build_with(s, r, &req);
+                assert!(
+                    b.answer
+                        .items
+                        .iter()
+                        .all(|i| i.name != "files..config-app-conf"),
+                    "v{}",
+                    req.version
+                );
+                assert!(!source_holds(&b.answer.to_json(), other));
+            }
+        }
+    }
+    // A `files` entry copying a file named hosts.yml, wherever it is.
+    let r = base().file("~/backup/gh/hosts.yml", hosts(other), 0o600);
+    let copying = settings(
+        "[[files.file]]\nfrom = \"~/backup/gh/hosts.yml\"\nto = \".config/gh-backup/hosts.yml\"\n",
+    );
+    let copying_excluded = copying.replace(
+        "at_gate = true\n",
+        "at_gate = true\n[github.only]\nrepos = [\"acme/*\"]\n",
+    );
+    for s in [&copying, &copying_excluded] {
+        for req in [v3(widgets()), widgets()] {
+            let b = build_with(s, &r, &req);
+            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+            assert!(
+                names.contains(&"files..config-app-other")
+                    && !names.contains(&"files..config-app-conf")
+                    && !names.contains(&"files..config-gh-backup-hosts.yml"),
+                "v{}: {names:?}",
+                req.version
+            );
+            assert!(!source_holds(&b.answer.to_json(), other));
+        }
+    }
+    // Without at_gate, nothing of this holds anything back.
+    let off = copying.replace("at_gate = true", "at_gate = false");
+    let b = build_with(&off, &r, &v3(widgets()));
+    assert!(b
+        .answer
+        .items
+        .iter()
+        .any(|i| i.name == "files..config-gh-backup-hosts.yml"));
+}

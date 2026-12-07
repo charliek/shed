@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
 )
 
@@ -42,7 +43,8 @@ func (p *swappingPin) DeliveryStream(user string) (Stream, bool) {
 func valuesReq(user, shedID string, apply func(context.Context, []gatecred.Value) error) gatecred.ValuesRequest {
 	return gatecred.ValuesRequest{
 		Shed: gatecred.Incarnation{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
-		ID:   shedID, User: user, Origin: OriginLocal, Reason: gatecred.ReasonStart, Seq: 1, Names: []string{"github"}, Apply: apply,
+		ID:   shedID, User: user, Origin: OriginLocal, Reason: gatecred.ReasonStart, Seq: 1, Apply: apply,
+		Credentials: []gatecred.Meta{{Name: "github", Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}},
 	}
 }
 

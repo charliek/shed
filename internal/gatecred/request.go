@@ -26,8 +26,14 @@ type ValuesRequest struct {
 	// Seq is the request's sequence number (Store.Begin): its answer
 	// applies only if no newer one did.
 	Seq uint64
-	// Names are the gate credentials' names in the shed's metadata.
-	Names []string
+	// Credentials are the shed's gate credentials as its metadata holds
+	// them (names and rules): an answer's value is taken only for a
+	// credential of the same name whose rules equal these exactly (as a
+	// set). A credential the source now binds to other rules (its host
+	// changed, say) gets no value until the next create or provision
+	// (plan 045 G10, P2; branch review #2), so a value is never bound to a
+	// rule the source no longer gives it.
+	Credentials []Meta
 	// Live, when set, reports whether the request is still worth sending:
 	// the shed in the boot it was made for and the request still the
 	// newest. The requester asks it once the request is admitted (its

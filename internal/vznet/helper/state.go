@@ -148,9 +148,11 @@ func (s *ShedState) Parse() (*ParsedState, error) {
 // mergeKeep returns st as the holder stores it (plan 045 P2): an explicit
 // list is the one Parse kept (filtered to the policy's names, checked); a
 // "keep" credentials member is replaced by the values of prev, the stored
-// state, when prev is the same incarnation, filtered to the names st's
-// policy binds; by none otherwise. The word "keep" is never stored. ps is
-// st parsed.
+// state, when prev is the same incarnation, each only while st's policy
+// binds its credential exactly as prev's did (gate.KeepsValue: the same
+// placeholder and rules; a credential rebound under its name loses its
+// value); by none otherwise. The word "keep" is never stored. ps is st
+// parsed.
 func mergeKeep(st *ShedState, prev *ShedState, ps *ParsedState) ShedState {
 	out := *st
 	pol := ps.Gated
@@ -160,10 +162,14 @@ func mergeKeep(st *ShedState, prev *ShedState, ps *ParsedState) ShedState {
 	}
 	kept := []gate.CredentialValue{}
 	if prev != nil && pol != nil && prev.Credentials != nil && !prev.Credentials.Keep &&
-		prev.Identity.SameIncarnation(st.Identity) {
-		for _, v := range prev.Credentials.Values {
-			if pol.HasCredential(v.Name) {
-				kept = append(kept, v)
+		prev.Identity.SameIncarnation(st.Identity) && len(prev.Policy) > 0 {
+		// The stored state was validated when it was stored; one whose
+		// policy does not parse now keeps nothing.
+		if prevPol, err := policy.Parse(prev.Policy); err == nil {
+			for _, v := range prev.Credentials.Values {
+				if gate.KeepsValue(prevPol, pol, v.Name) {
+					kept = append(kept, v)
+				}
 			}
 		}
 	}

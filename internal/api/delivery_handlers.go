@@ -363,6 +363,9 @@ func (s *Server) handleDeliveryAnswer(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(delivery.AnswerReadTimeout))
 	body, err := io.ReadAll(io.LimitReader(r.Body, delivery.MaxBodyBytes+1))
+	// Whatever was read is cleared on every way out (a read error and a
+	// body too large included), not only after the judge.
+	defer clear(body)
 	switch {
 	case err != nil:
 		refuse(delivery.RuleNotJSON, "")

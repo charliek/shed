@@ -468,11 +468,24 @@ class VzSwitcher:
         if got != self.digests[label]:
             raise RuntimeError(f"the started server runs {self.ident.exe} ({got}), not {label}'s binary")
         self.expect, self.current = expect, label
-        deadline = time.monotonic() + 60
-        while subprocess.run(["shed", "-s", self.server_name, "list"],
-                             capture_output=True, timeout=30).returncode != 0 and time.monotonic() < deadline:
-            time.sleep(1)
+        self.wait_ready(label)
         self.log(f"server on {label}: pid {self.ident.pid} ({binary})")
+
+    def wait_ready(self, label: str, timeout: float = 60, sleep: Callable[[float], None] = time.sleep,
+                   now: Callable[[], float] = time.monotonic,
+                   probe: Optional[Callable[[], bool]] = None) -> None:
+        """Waits until the server answers `shed list`; raises RuntimeError
+        when it has not by timeout (a measurement against a server that
+        never came up is no measurement)."""
+        if probe is None:
+            def probe() -> bool:
+                return subprocess.run(["shed", "-s", self.server_name, "list"],
+                                      capture_output=True, timeout=30).returncode == 0
+        deadline = now() + timeout
+        while not probe():
+            if now() >= deadline:
+                raise RuntimeError(f"the server on {label} did not answer `shed list` within {timeout:.0f} s")
+            sleep(1)
 
 
 # --- gated creates with and without gate credentials ------------------------------------------

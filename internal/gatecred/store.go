@@ -64,6 +64,9 @@ type Store struct {
 	// fault, when set, is asked before each file is written (tests): its
 	// error fails the write, and nothing is written.
 	fault func(path string) error
+	// replaced, when set (tests), runs inside ReplaceAndLoad between its
+	// replace and its load, with s.mu held.
+	replaced func()
 }
 
 // entry is one incarnation's state.
@@ -94,14 +97,19 @@ type entry struct {
 	// are not reported held, and that request is still due (Pending),
 	// until a push carrying them is acknowledged (Pushed).
 	unpushed bool
-	// withheld: the last push built for inc carried none of its gate
-	// credentials because its user could not be checked (the account
-	// service's list not trusted): the gate holds no value of them, even
-	// once the values are loaded, until a push carries them again.
+	// withheld: the gate acknowledged a push for inc that carried none of
+	// its gate credentials because its user could not be checked (the
+	// account service's list not trusted): the gate holds no value of
+	// them, even once the values are loaded, until a push carries them
+	// again (branch re-review G1: counted only once acknowledged).
 	withheld bool
+	// withholding: a push withholding them was built and is not
+	// acknowledged yet (Withholding): until it is (WithheldAcked), the gate
+	// may still hold them.
+	withholding bool
 	// owed is the request (gatecred.ReasonStart or ReasonRefresh) that was
 	// not sent because the gate credentials were withheld ("" none): it is
-	// sent once they no longer are (lifecycle's ListTrusted).
+	// sent once they no longer are (lifecycle's ListPublished).
 	owed string
 	// unwritten: a Clear emptied the record in memory but could not write
 	// it, so the file may still name the old owner and credentials: the
@@ -287,9 +295,13 @@ func (s *Store) Credentials(inc Incarnation) (Owner, []Meta, error) {
 
 // Replace writes inc's metadata (plan 045 P2): the owner and origin it is
 // delivered for and the gate credentials, at create and every accepted
-// delivery (internal/delivery). The CA stays. A value whose name is gone is
-// dropped from memory. metas are checked as the gate checks a policy's
-// credentials: an error names a credential, never anything else.
+// delivery (internal/delivery). The CA stays. A value whose name is gone,
+// or whose credential's rules or placeholder changed, is dropped from
+// memory (it is then missing: a value never follows its credential to a
+// rule the value was not delivered for). Every request out is made stale
+// (staleLocked): its answer was asked for the set replaced. metas are
+// checked as the gate checks a policy's credentials: an error names a
+// credential, never anything else.
 func (s *Store) Replace(inc Incarnation, owner Owner, metas []Meta) error {
 	if err := CheckMetas(metas); err != nil {
 		return err
@@ -300,7 +312,59 @@ func (s *Store) Replace(inc Incarnation, owner Owner, metas []Meta) error {
 	if err != nil {
 		return err
 	}
+	if err := s.replaceLocked(e, owner, metas); err != nil {
+		return err
+	}
+	staleLocked(e)
+	return nil
+}
+
+// ReplaceAndLoad is Replace then Load as one change (a delivery's: the
+// metadata and its answer's values, the request numbered seq), under one
+// hold of the store's lock: a push built meanwhile (Gate) sees either the
+// old metadata with the old values or the new with the new, never one
+// with the other. The record is written first; when it cannot be, nothing
+// changes. loaded reports whether the values were applied (Load). As
+// Replace, it makes every other request out stale, so the values applied
+// are then numbered applied (the newest handed out, seq or later): the
+// number Unpushed and Pushed take for them.
+func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, metas []Meta, seq uint64, values []Value) (loaded bool, applied uint64, err error) {
+	if err := CheckMetas(metas); err != nil {
+		return false, 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		return false, 0, err
+	}
+	if err := s.replaceLocked(e, owner, metas); err != nil {
+		return false, 0, err
+	}
+	if s.replaced != nil {
+		s.replaced()
+	}
+	loaded = loadLocked(e, seq, values)
+	staleLocked(e)
+	return loaded, e.applied, nil
+}
+
+// staleLocked makes every request handed out so far stale (applied moves
+// to next), after the credential set was replaced: a start or refresh
+// request begun before (with the names and rules it read then) neither
+// applies its answer over the new set, nor is sent, retried or reported
+// failed (source_offline) once the delivery's own answer is in (branch
+// review, neon #4). The caller holds s.mu.
+func staleLocked(e *entry) {
+	if e.next > e.applied {
+		e.applied = e.next
+	}
+}
+
+// replaceLocked is Replace's change, with e read. The caller holds s.mu.
+func (s *Store) replaceLocked(e *entry, owner Owner, metas []Meta) error {
 	rec := e.rec
+	prev := e.rec.Credentials
 	rec.Owner, rec.Credentials, rec.NotAsked = owner, cloneMetas(metas), false
 	if len(metas) == 0 {
 		rec.Owner, rec.Credentials = Owner{}, nil
@@ -308,7 +372,7 @@ func (s *Store) Replace(inc Incarnation, owner Owner, metas []Meta) error {
 	if err := s.writeLocked(e, rec); err != nil {
 		return err
 	}
-	e.values = filterValues(e.values, metas)
+	e.values = keepBound(e.values, prev, metas)
 	return nil
 }
 
@@ -347,7 +411,7 @@ func (s *Store) Clear(inc Incarnation) error {
 	defer s.mu.Unlock()
 	e, err := s.entryLocked(inc)
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
-	e.withheld, e.owed = false, ""
+	e.withheld, e.withholding, e.owed = false, false, ""
 	e.applied = e.next
 	if err != nil {
 		return err
@@ -396,6 +460,11 @@ func (s *Store) Load(inc Incarnation, seq uint64, values []Value) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, _ := s.entryLocked(inc)
+	return loadLocked(e, seq, values)
+}
+
+// loadLocked is Load's change. The caller holds s.mu.
+func loadLocked(e *entry, seq uint64, values []Value) bool {
 	if seq == 0 || seq <= e.applied || seq > e.next {
 		return false
 	}
@@ -535,6 +604,34 @@ func (s *Store) Pending(inc Incarnation, seq uint64) bool {
 	return seq > e.applied || e.unpushed
 }
 
+// keepBound keeps, of the values held for the credentials prev, the first
+// of each name metas has whose credential is bound exactly as in prev (the
+// same placeholder and rules, policy.SameBinding), in metas' order: a value
+// was delivered for its credential's rules, and never follows the name to
+// other ones (branch review #1).
+func keepBound(values []Value, prev, metas []Meta) []Value {
+	if values == nil {
+		return nil
+	}
+	var same []Meta
+	for _, m := range metas {
+		for _, p := range prev {
+			if p.Name == m.Name && sameBinding(p, m) {
+				same = append(same, m)
+				break
+			}
+		}
+	}
+	return filterValues(values, same)
+}
+
+// sameBinding reports whether a and b bind a value alike (the same
+// placeholder and rules as a set).
+func sameBinding(a, b Meta) bool {
+	return policy.SameBinding(policy.Credential{Placeholder: a.Placeholder, Rules: a.Rules},
+		policy.Credential{Placeholder: b.Placeholder, Rules: b.Rules})
+}
+
 // filterValues keeps the first value of each name metas has, in metas'
 // order.
 func filterValues(values []Value, metas []Meta) []Value {
@@ -579,7 +676,7 @@ func (s *Store) Drop(inc Incarnation) {
 func dropLocked(e *entry) {
 	e.boot++
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
-	e.withheld, e.owed = false, ""
+	e.withheld, e.withholding, e.owed = false, false, ""
 	e.installed, e.installFailed = "", false
 	e.applied = e.next
 }
@@ -637,6 +734,34 @@ func (s *Store) CA(inc Incarnation) (cert string, key Secret, ok bool) {
 		return "", "", false
 	}
 	return e.ca.cert, e.ca.key, true
+}
+
+// Gate is what one push carries of inc, read under one hold of the
+// store's lock (Store.Gate): the metadata and the values together, never
+// one from before a delivery's change (ReplaceAndLoad) and the other from
+// after it.
+type Gate struct {
+	Owner       Owner
+	Credentials []Meta
+	// Loaded: the values are known (Values, possibly none); otherwise a
+	// push asks the gate to keep what it holds. Seq is the request whose
+	// answer they are (Loaded's).
+	Loaded bool
+	Values []Value
+	Seq    uint64
+}
+
+// Gate returns inc's metadata and values as one read (Gate). The error is
+// the record's (Credentials'): the metadata is then none.
+func (s *Store) Gate(inc Incarnation) (Gate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	g := Gate{Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), Loaded: e.loaded, Seq: e.applied}
+	if e.loaded {
+		g.Values = slices.Clone(e.values)
+	}
+	return g, err
 }
 
 // Values returns inc's values: loaded with the set (possibly empty), or
@@ -732,14 +857,49 @@ func (s *Store) SetNotAsked(inc Incarnation, notAsked bool) error {
 	return s.writeLocked(e, rec)
 }
 
-// SetWithheld records whether the push being built for inc withholds its
-// gate credentials (its user could not be checked): while it does, they are
-// not reported held.
+// SetWithheld records whether the gate holds none of inc's gate
+// credentials' values because they are withheld (true: a close took the
+// shed from its gate), or that the push being built for inc carries them
+// again (false, which also ends a withholding not acknowledged).
 func (s *Store) SetWithheld(inc Incarnation, withheld bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.sheds[inc.key()]; e != nil {
-		e.withheld = withheld
+		e.withheld, e.withholding = withheld, false
+	}
+}
+
+// HoldsNone reports whether the gate holds none of inc's gate credentials'
+// values by the server's account: they are loaded as none (a stop, a VZ
+// helper gone: Drop), and the push of that was not refused (not unpushed).
+// Values not loaded (after a server restart) may still be held.
+func (s *Store) HoldsNone(inc Incarnation) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	return e != nil && e.loaded && len(e.values) == 0 && !e.unpushed
+}
+
+// Withholding records that the push being built for inc withholds its gate
+// credentials (its user could not be checked). They count as withheld only
+// once the gate acknowledges it (WithheldAcked): until then the gate may
+// still hold them.
+func (s *Store) Withholding(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil {
+		e.withholding = true
+	}
+}
+
+// WithheldAcked takes the gate's acknowledgement of a push that withheld
+// inc's gate credentials (Withholding): from now on they are withheld, and
+// not reported held.
+func (s *Store) WithheldAcked(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil && e.withholding {
+		e.withheld, e.withholding = true, false
 	}
 }
 
@@ -769,15 +929,40 @@ func (s *Store) TakeOwed(inc Incarnation) (reason string, ok bool) {
 // Withheld lists the incarnations whose last push withheld their gate
 // credentials, or that are owed a request.
 func (s *Store) Withheld() []Incarnation {
+	return s.Recheck("")
+}
+
+// Recheck lists the incarnations a publication of the account service's
+// list checks again (lifecycle's ListPublished): those whose last push
+// withheld their gate credentials, those owed a request, and, when origin
+// is not "", every one whose credentials were delivered under origin (the
+// account service's users': a list without its user clears them, one not
+// trusted withholds them from the gate).
+func (s *Store) Recheck(origin string) []Incarnation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Incarnation
 	for _, e := range s.sheds {
-		if e.withheld || e.owed != "" {
+		owned := origin != "" && e.rec.Owner.Origin == origin && len(e.rec.Credentials) > 0
+		if e.withheld || e.withholding || e.owed != "" || owned {
 			out = append(out, e.inc)
 		}
 	}
 	return out
+}
+
+// WithheldState reports whether the gate acknowledged a push that withheld
+// inc's gate credentials (withheld), whether one that withholds them is
+// built and not acknowledged (withholding), and whether a request is owed
+// (Owe).
+func (s *Store) WithheldState(inc Incarnation) (withheld, withholding, owed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil {
+		return false, false, false
+	}
+	return e.withheld, e.withholding, e.owed != ""
 }
 
 // SetInstalled records that the guest was given cert this boot.
@@ -817,8 +1002,8 @@ type State struct {
 	Held   []string
 	// Unpushed: the loaded values' push failed (Store.Unpushed).
 	Unpushed bool
-	// Withheld: the last push built withheld the gate credentials
-	// (Store.SetWithheld).
+	// Withheld: the gate acknowledged a push that withheld the gate
+	// credentials (Store.WithheldAcked).
 	Withheld bool
 	// NotAsked: the last start asked for no values (Store.SetNotAsked).
 	NotAsked      bool

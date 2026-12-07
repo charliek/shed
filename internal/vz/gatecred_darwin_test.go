@@ -3,12 +3,15 @@
 package vz
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/gate/policy"
@@ -177,5 +180,37 @@ func TestGateCloseUnreadableRecordStopsTheHelper(t *testing.T) {
 	}
 	if e.procs.alive(rec.Holder.PID) {
 		t.Fatal("the helper outlived the close with the VM still up")
+	}
+}
+
+// Branch review (neon #10): a create that fails after its delivery loaded
+// gate values keeps none of them in the server's memory: the rollback
+// forgets the shed's gate credentials before its instance dir goes.
+func TestFailedCreateForgetsItsGateValues(t *testing.T) {
+	dir := t.TempDir()
+	c := newUserTestClient(t, dir)
+	c.serverCfg = &config.ServerConfig{}
+	c.initGateCredentials()
+	cleanup := backend.NewCleanup()
+	h, err := (&vzCreator{c: c}).BuildAndPersistMetadata(context.Background(), config.CreateShedRequest{Name: "box", User: "alice"},
+		&vzPreFlight{cpus: 2, memoryMB: 512}, vzUpper{path: filepath.Join(t.TempDir(), "upper.img")}, vzNet{}, cleanup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc := incOf(h.(*vzMetaHandle).meta)
+	if err := c.gcred.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
+		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	seq := c.gcred.Store().Begin(inc)
+	c.gcred.Store().Load(inc, seq, []gatecred.Value{{Name: "github", Value: "held-by-a-failed-create"}})
+	if loaded, v := c.gcred.Store().Values(inc); !loaded || len(v) != 1 {
+		t.Fatalf("the seed did not hold: loaded=%v values=%d", loaded, len(v))
+	}
+	cleanup.Run()
+	if _, v := c.gcred.Store().Values(inc); len(v) != 0 {
+		t.Fatalf("%d gate value(s) outlived the failed create", len(v))
 	}
 }

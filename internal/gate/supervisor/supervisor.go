@@ -1249,15 +1249,15 @@ func (s *Supervisor) pushLocked(ctx context.Context) error {
 }
 
 // reportPushedLocked tells OnPushed, for each shed whose acknowledged
-// state carried its values (not keep) and was not refused, what Attach
-// gave it.
+// state carried its values (not keep) or withheld them (branch re-review
+// G1), and was not refused, what Attach gave it.
 func (s *Supervisor) reportPushedLocked(sheds []control.StateShed, b *control.BuiltState, res *control.SetStateResult) {
 	if s.cfg.OnPushed == nil {
 		return
 	}
 	for _, st := range sheds {
 		g := st.Gate
-		if g == nil || g.Values == nil || g.Values.Keep {
+		if g == nil || (!g.Withheld && (g.Values == nil || g.Values.Keep)) {
 			continue
 		}
 		if _, sent := b.Params.Sheds[st.Addr]; !sent {

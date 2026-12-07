@@ -5,6 +5,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"sync"
@@ -367,5 +368,40 @@ func TestCloseIsBoundedByACallUnderWay(t *testing.T) {
 	case <-g.exited:
 		t.Error("the gate exited")
 	default:
+	}
+}
+
+// Branch re-review G1 (FC side): a state that withheld a shed's gate
+// credentials is reported (OnPushed, Withheld) only once the gate
+// acknowledged it, and not for a shed the gate refused (whose old state
+// the server cannot count as gone by that push).
+func TestOnPushedForAcknowledgedWithholding(t *testing.T) {
+	w := newFakeWorld(t)
+	w.be = func() *fakeBackend {
+		return &fakeBackend{refuse: map[netip.Addr]string{addrA: "policy: refused"}}
+	}
+	cfg := w.config()
+	cfg.Attach = func(sh *config.Shed) *control.ShedGate {
+		return &control.ShedGate{Withheld: true}
+	}
+	var mu sync.Mutex
+	var pushed []string
+	cfg.OnPushed = func(sh *config.Shed, g *control.ShedGate) {
+		mu.Lock()
+		pushed = append(pushed, fmt.Sprintf("%s:%v", sh.Name, g.Withheld))
+		mu.Unlock()
+	}
+	s := w.newSup(cfg)
+	ctx := context.Background()
+	if err := s.Add(ctx, addrA, shed("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(ctx, addrB, shed("bravo")); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if p := strings.Join(pushed, ","); p != "bravo:true" {
+		t.Fatalf("OnPushed for %q, want bravo:true alone", p)
 	}
 }

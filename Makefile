@@ -1297,18 +1297,23 @@ test-integration-dev-fc: check-no-dev-auth-mode
 	  SHED_ITEST_USERS_DIR="$$SHED_ITEST_USERS_DIR" \
 	  $(MAKE) test-integration
 
-# Cross-compile for release
+# Cross-compile for release. Each build clears GOFLAGS and reads no go env
+# file (GOENV=off), as .goreleaser.server.yaml's builds do: a GOFLAGS of
+# -tags=gatetest in the environment or `go env -w` would otherwise put the
+# gate's test seam in a release binary (plan 045 criterion 12;
+# scripts/check-release-symbols.sh checks this recipe too).
+RELEASE_GOENV := GOFLAGS= GOENV=off
 release:
-	GOOS=darwin GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-darwin-amd64 ./cmd/shed
-	GOOS=darwin GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-darwin-arm64 ./cmd/shed
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-linux-amd64 ./cmd/shed
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-linux-arm64 ./cmd/shed
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-server-linux-amd64 ./cmd/shed-server
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-server-linux-arm64 ./cmd/shed-server
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-agent-linux-amd64 ./cmd/shed-agent
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-agent-linux-arm64 ./cmd/shed-agent
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-firstboot-linux-amd64 ./cmd/shed-firstboot
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-firstboot-linux-arm64 ./cmd/shed-firstboot
+	$(RELEASE_GOENV) GOOS=darwin GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-darwin-amd64 ./cmd/shed
+	$(RELEASE_GOENV) GOOS=darwin GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-darwin-arm64 ./cmd/shed
+	$(RELEASE_GOENV) GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-linux-amd64 ./cmd/shed
+	$(RELEASE_GOENV) GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-linux-arm64 ./cmd/shed
+	$(RELEASE_GOENV) GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-server-linux-amd64 ./cmd/shed-server
+	$(RELEASE_GOENV) GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-server-linux-arm64 ./cmd/shed-server
+	$(RELEASE_GOENV) GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-agent-linux-amd64 ./cmd/shed-agent
+	$(RELEASE_GOENV) GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-agent-linux-arm64 ./cmd/shed-agent
+	$(RELEASE_GOENV) GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o dist/shed-firstboot-linux-amd64 ./cmd/shed-firstboot
+	$(RELEASE_GOENV) GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o dist/shed-firstboot-linux-arm64 ./cmd/shed-firstboot
 
 # Local goreleaser snapshot of a goreleaser release component — the pre-CI
 # proof that .goreleaser.<component>.yaml still builds its targets and renders

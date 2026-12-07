@@ -93,7 +93,20 @@ impl Settings {
             out.push(Box::new(ssh_key::SshKey::new(s.clone())));
         }
         if let Some(s) = self.github.as_ref().filter(|s| s.enabled) {
-            out.push(Box::new(github::Github::new(s.clone())));
+            let mut s = s.clone();
+            // Every `files` entry copying a file named `hosts.yml`, enabled
+            // or not, whatever its scope: github protects its tokens.
+            s.hosts_copies = self
+                .files
+                .iter()
+                .flat_map(|f| &f.files)
+                .filter(|e| {
+                    std::path::Path::new(&e.from).file_name()
+                        == Some(std::ffi::OsStr::new("hosts.yml"))
+                })
+                .map(|e| e.from.clone())
+                .collect();
+            out.push(Box::new(github::Github::new(s)));
         }
         if let Some(s) = self.api_keys.as_ref().filter(|s| s.enabled) {
             out.push(Box::new(api_keys::ApiKeys::new(s.clone())));

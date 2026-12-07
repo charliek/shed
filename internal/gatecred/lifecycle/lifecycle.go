@@ -76,11 +76,14 @@ type Manager struct {
 	// by Close, bounds the requests' wait for an answer.
 	retry      []time.Duration
 	closeRetry []time.Duration
-	drain      time.Duration
-	done       chan struct{}
-	ctx        context.Context
-	cancel     context.CancelFunc
-	closeOnce  sync.Once
+	// withholdRetry is the wait before a withholding that neither a push
+	// nor a close got to the gate is tried again (WithholdRetryDelay).
+	withholdRetry time.Duration
+	drain         time.Duration
+	done          chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closeOnce     sync.Once
 	// closed (under mu, set by Close before it waits): no work is started
 	// from then on, so wg.Add never runs while Close waits.
 	closed bool
@@ -90,12 +93,12 @@ type Manager struct {
 	// runs per incarnation.
 	closeBusy  map[string]bool
 	closeAgain map[string]*config.Shed
-	// revalBusy are the incarnations with a push after the list became
-	// trusted again (ListTrusted) in flight, and revalAgain those asked
-	// for again meanwhile.
+	// revalBusy are the incarnations with a check after a publication of
+	// the account service's list (ListPublished) in flight, and revalAgain
+	// those asked for again meanwhile.
 	revalBusy  map[string]bool
 	revalAgain map[string]bool
-	// trustEpoch counts ListTrusted's calls, each before its scan: a writer
+	// trustEpoch counts ListPublished's calls, each before its scan: a writer
 	// that records an incarnation withheld or owed reads it before its
 	// owner check and after the record, and when it moved, the scan may
 	// have missed the record, so the writer revalidates that incarnation
@@ -125,6 +128,12 @@ var RetryDelays = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.M
 // from the record it was given.
 var CloseRetryDelays = []time.Duration{time.Second, 5 * time.Second}
 
+// WithholdRetryDelay is the wait before a shed whose gate credentials are
+// to be withheld (the account service's list not trusted) is pushed again
+// when neither the push withholding them nor the close after it was
+// acknowledged: tried until one is.
+const WithholdRetryDelay = 5 * time.Second
+
 // closeTimeout bounds the fail-closed push after an owner change found at
 // a push, and, on its own, the close after it; and the push of an
 // answer's values.
@@ -152,7 +161,7 @@ func New(store *gatecred.Store, cfg *config.ServerConfig, host Host, logf func(s
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{store: store, cfg: cfg, host: host, logf: logf, req: gatecred.NopRequester{},
-		retry: RetryDelays, closeRetry: CloseRetryDelays, drain: closeDrainTimeout,
+		retry: RetryDelays, closeRetry: CloseRetryDelays, withholdRetry: WithholdRetryDelay, drain: closeDrainTimeout,
 		done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		closeBusy: map[string]bool{}, closeAgain: map[string]*config.Shed{},
 		revalBusy: map[string]bool{}, revalAgain: map[string]bool{}}
@@ -411,11 +420,23 @@ func (m *Manager) credentials(sh *config.Shed) (gatecred.Owner, []gatecred.Meta)
 // checkedCredentials is credentials with whether they were withheld (the
 // metadata names some, and the owner check could not run).
 func (m *Manager) checkedCredentials(sh *config.Shed) (gatecred.Owner, []gatecred.Meta, bool) {
-	inc := Inc(sh)
-	owner, metas, err := m.store.Credentials(inc)
+	owner, metas, err := m.store.Credentials(Inc(sh))
 	if err != nil {
 		m.logf("Warning: gate credentials of %s: %v", sh.Name, err)
 	}
+	return m.checkOwner(sh, owner, metas, true)
+}
+
+// checkOwner is checkedCredentials' owner check on owner and metas, read
+// from the store by the caller. fresh: sh is the shed's record read under
+// its lock (checkedCredentials' callers). Attach's is not (another shed's
+// push builds this one's state from the record the gate's supervisor
+// keeps, which may predate an assign): a mismatch there sends none of the
+// credentials and clears nothing; the check is made again under the shed's
+// lock on its current record (closeLater), which clears them only if it
+// still fails (branch re-review G2).
+func (m *Manager) checkOwner(sh *config.Shed, owner gatecred.Owner, metas []gatecred.Meta, fresh bool) (gatecred.Owner, []gatecred.Meta, bool) {
+	inc := Inc(sh)
 	if len(metas) == 0 {
 		return owner, metas, false
 	}
@@ -446,6 +467,10 @@ func (m *Manager) checkedCredentials(sh *config.Shed) (gatecred.Owner, []gatecre
 			m.logf("Warning: gate credentials: the account service's user list is not trusted now (none pulled yet, or its trust time ended); the gate credentials of its users' sheds are withheld from their gates, not cleared, until it is")
 		}
 		return gatecred.Owner{}, nil, true
+	}
+	if !fresh {
+		m.closeLater(sh)
+		return gatecred.Owner{}, nil, false
 	}
 	if err := m.store.Clear(inc); err != nil {
 		m.logf("Warning: gate credentials of %s could not be cleared on disk on an owner change (they are cleared in memory, and the write is tried again): %v", sh.Name, err)
@@ -540,6 +565,25 @@ func (m *Manager) closeOnce1(sh *config.Shed, inc gatecred.Incarnation, last boo
 		if cur == nil || !gated(cur.Shed) {
 			return true
 		}
+		// The owner check again, on the current record under its lock: a
+		// push built from an older record (Attach's) found the mismatch,
+		// which may be that record's alone (an assign since). Cleared only
+		// when it still fails; otherwise pushed again, which carries them
+		// and gives the gate the current record (branch re-review G2).
+		owner, metas, rerr := m.store.Credentials(inc)
+		if rerr == nil && len(metas) > 0 && m.ownerOK(cur.Shed, owner) != ownerChanged {
+			if err := m.push(ctx, cur.Shed); err != nil {
+				m.logf("Warning: shed %s: its gate credentials were left out of a push built from an older record of it; the push of its current record failed: %v", inc.Name, err)
+			}
+			return true
+		}
+		if len(metas) > 0 {
+			if err := m.store.Clear(inc); err != nil {
+				m.logf("Warning: gate credentials of %s could not be cleared on disk on an owner change (they are cleared in memory, and the write is tried again): %v", inc.Name, err)
+			} else {
+				m.logf("gate credentials of %s cleared: its user or the user's origin changed", inc.Name)
+			}
+		}
 		if err := m.pushOrClose(ctx, cur.Shed); err != nil {
 			m.logf("ERROR: shed %s: %v", inc.Name, err)
 		}
@@ -624,19 +668,32 @@ func (m *Manager) Attach(sh *config.Shed) *control.ShedGate {
 	}
 	inc := Inc(sh)
 	epoch := m.trustEpoch.Load()
-	_, metas, withheld := m.checkedCredentials(sh)
-	m.store.SetWithheld(inc, withheld)
-	if withheld {
-		m.withheldAfter(inc, epoch)
+	// The metadata and the values in one read: a delivery's change
+	// (ReplaceAndLoad) between two reads would pair one's rules with the
+	// other's values (branch review #1). Another shed's push builds this
+	// one's state too (Firecracker), without its lock.
+	snap, err := m.store.Gate(inc)
+	if err != nil {
+		m.logf("Warning: gate credentials of %s: %v", sh.Name, err)
 	}
-	g := &control.ShedGate{Credentials: gatecred.Credentials(metas)}
+	_, metas, withheld := m.checkOwner(sh, snap.Owner, snap.Credentials, false)
+	if withheld {
+		// Withheld once the gate acknowledges this state (Pushed): a push
+		// that fails, or a whole-gate push the gate refuses, leaves what
+		// it held (branch re-review G1).
+		m.store.Withholding(inc)
+		m.withheldAfter(inc, epoch)
+	} else {
+		m.store.SetWithheld(inc, false)
+	}
+	g := &control.ShedGate{Credentials: gatecred.Credentials(metas), Withheld: withheld}
 	if len(metas) > 0 {
-		if loaded, values, seq := m.store.Loaded(inc); loaded {
-			set := &gate.CredentialSet{Values: make([]gate.CredentialValue, 0, len(values))}
-			for _, v := range values {
+		if snap.Loaded {
+			set := &gate.CredentialSet{Values: make([]gate.CredentialValue, 0, len(snap.Values))}
+			for _, v := range snap.Values {
 				set.Values = append(set.Values, gate.CredentialValue{Name: v.Name, Value: gate.Secret(v.Value)})
 			}
-			g.Values, g.Seq = set, seq
+			g.Values, g.Seq = set, snap.Seq
 		} else {
 			g.Values = &gate.CredentialSet{Keep: true}
 		}
@@ -644,25 +701,38 @@ func (m *Manager) Attach(sh *config.Shed) *control.ShedGate {
 	if cert, key, ok := m.store.CA(inc); ok && m.terminates(sh, metas) {
 		g.CA = &gate.CAMaterial{Cert: cert, Key: gate.Secret(key)}
 	}
-	if g.Credentials == nil && g.Values == nil && g.CA == nil {
+	if g.Credentials == nil && g.Values == nil && g.CA == nil && !g.Withheld {
 		return nil
 	}
 	return g
 }
 
-// ListTrusted is told that the account service's list is trusted (a
-// publication of a trusted list; shed-server's publication hook): each
-// running gated shed whose last push withheld its gate credentials, or
-// that is owed a request because they were withheld, is pushed again in
-// the background under its lock, as a delivery's first stage pushes
-// (EnsureTermination: the CA made when the policy now terminates, the
-// state pushed, the CA installed in the guest), and the request owed (a
-// start's, or a refresh) is sent then. At most one runs per incarnation;
-// none is started once Close was called. It never blocks, and never waits
-// on the store (whose lock is held across its disk writes): it counts the
-// call (trustEpoch) and takes a leaf lock to start one goroutine, which
-// scans the store and starts the pushes.
-func (m *Manager) ListTrusted() {
+// ListPublished is told that the account service's list was published (a
+// pull, the end of its trust time, a withdrawal; shed-server's publication
+// hook), trusted or not (branch review #4). Each running gated shed it
+// concerns is checked again in the background under its lock: every shed
+// whose credentials were delivered for one of that service's users, every
+// one whose last push withheld them, and every one owed a request. Its
+// owner check then decides:
+//
+//   - a trusted list without the shed's user (a removal): the metadata and
+//     the values are cleared and the shed pushed without them (closed at
+//     its gate when that push fails), as at any push;
+//   - a list not trusted now (its trust time ended): withheld, never
+//     cleared: a shed whose gate still holds them is pushed without them
+//     (the values stay in memory);
+//   - a trusted list with the user, after they were withheld: pushed again
+//     as a delivery's first stage pushes (EnsureTermination: the CA made
+//     when the policy now terminates, the state pushed, the CA installed
+//     in the guest), and the request owed (a start's, or a refresh) is
+//     sent then.
+//
+// Nothing else is pushed. At most one runs per incarnation; none is
+// started once Close was called. It never blocks, and never waits on the
+// store (whose lock is held across its disk writes): it counts the call
+// (trustEpoch) and takes a leaf lock to start one goroutine, which scans
+// the store and starts the checks.
+func (m *Manager) ListPublished() {
 	if m == nil {
 		return
 	}
@@ -672,7 +742,7 @@ func (m *Manager) ListTrusted() {
 	}
 	go func() {
 		defer m.wg.Done()
-		for _, inc := range m.store.Withheld() {
+		for _, inc := range m.store.Recheck(delivery.OriginDirectory) {
 			m.revalidate(inc)
 		}
 	}()
@@ -680,15 +750,15 @@ func (m *Manager) ListTrusted() {
 
 // withheldAfter follows a record that inc's gate credentials are withheld
 // (or a request owed), made after an owner check that read epoch
-// (trustEpoch) first: when ListTrusted was called since, its scan may have
-// run before the record, so inc is revalidated now.
+// (trustEpoch) first: when ListPublished was called since, its scan may
+// have run before the record, so inc is revalidated now.
 func (m *Manager) withheldAfter(inc gatecred.Incarnation, epoch uint64) {
 	if m.trustEpoch.Load() != epoch {
 		m.revalidate(inc)
 	}
 }
 
-// revalidate runs ListTrusted's work for inc in the background.
+// revalidate runs ListPublished's work for inc in the background.
 func (m *Manager) revalidate(inc gatecred.Incarnation) {
 	key := incKey(inc)
 	m.mu.Lock()
@@ -734,13 +804,48 @@ func (m *Manager) revalidateOnce(inc gatecred.Incarnation) {
 		unlock()
 		return
 	}
-	if _, _, withheld := m.checkedCredentials(cur.Shed); withheld {
-		// Not trusted again by now: the next trusted publication tries.
+	wasWithheld, wasWithholding, wasOwed := m.store.WithheldState(inc)
+	_, metas, withheld := m.checkedCredentials(cur.Shed)
+	switch {
+	case withheld:
+		// Not trusted now: never cleared, but the gate is to hold none of
+		// them. A shed whose gate acknowledged a push withholding them is
+		// not pushed again; one whose gate may still hold them is (its
+		// Attach withholds them, Pushed records the acknowledgement).
+		// When the gate does not take that push, the shed is taken from
+		// its gate (fail closed); when that fails too, the push is tried
+		// again after a wait until one of them is done (branch re-review
+		// G1).
+		// A shed whose gate holds none of their values (none loaded,
+		// or a VZ helper gone: its values dropped) has nothing to
+		// withhold, and is never closed or stopped for it (round 4, G7).
+		if !wasWithheld && !m.store.HoldsNone(inc) {
+			m.withhold(ctx, cur.Shed)
+		}
+		unlock()
+		return
+	case len(metas) == 0:
+		// None, or cleared just now by the owner check (a trusted list
+		// without the user), which pushes that itself (closeLater).
+		unlock()
+		return
+	case !wasWithheld && !wasWithholding && !wasOwed:
+		// Trusted with the user, and the gate already holds them.
 		unlock()
 		return
 	}
 	if err := m.EnsureTermination(ctx, cur); err != nil {
 		m.logf("Warning: shed %s: its gate credentials, withheld while the account service's user list was not trusted, were not all pushed again: %v", inc.Name, err)
+		if errors.Is(err, errStateNotPushed) {
+			// The gate holds what it held: still withheld, so status
+			// does not say held and the next publication pushes again
+			// (round 4, G8).
+			if wasWithheld {
+				m.store.SetWithheld(inc, true)
+			} else if wasWithholding {
+				m.store.Withholding(inc)
+			}
+		}
 	}
 	// Taken under the lock: a start's AfterStart, which decides under it
 	// whether its request is sent or owed, never sends one this took too.
@@ -752,12 +857,71 @@ func (m *Manager) revalidateOnce(inc gatecred.Incarnation) {
 	}
 }
 
+// withhold pushes sh's state withholding its gate credentials (its Attach
+// withholds them while the account service's list is not trusted), under
+// sh's lock, until the gate acknowledges it (Pushed records that: branch
+// re-review G1). When the gate does not, sh is taken from its gate (Close:
+// it holds none of them then, and is refused until its next start); when
+// that fails too, the withholding is tried again after withholdRetry.
+func (m *Manager) withhold(ctx context.Context, sh *config.Shed) {
+	inc := Inc(sh)
+	perr := m.push(ctx, sh)
+	// Closed only when the push withheld them and the gate did not
+	// acknowledge it: not when it did, and not when the push's own owner
+	// check found the list trusted again and carried the values (nothing
+	// to withhold then; branch re-review round 4, G6).
+	acked, withholding, _ := m.store.WithheldState(inc)
+	if acked || !withholding {
+		if perr != nil && !acked {
+			m.logf("Warning: shed %s: its gate credentials, no longer withheld (the account service's user list is trusted again), were not pushed: %v", inc.Name, perr)
+		}
+		return
+	}
+	if perr == nil {
+		perr = errors.New("the gate did not acknowledge a state without them for the shed")
+	}
+	if cerr := m.closeShed(ctx, sh); cerr != nil {
+		m.logf("ERROR: shed %s: its gate credentials could not be withheld from its gate while the account service's user list is not trusted (%v), and the shed could not be closed at its gate (%v); tried again in %s", inc.Name, perr, cerr, m.withholdRetry)
+		m.retryWithhold(inc)
+		return
+	}
+	m.store.SetWithheld(inc, true)
+	m.logf("ERROR: shed %s: its gate credentials could not be withheld from its gate while the account service's user list is not trusted (%v): the shed is closed at its gate until its next start", inc.Name, perr)
+}
+
+// retryWithhold revalidates inc after withholdRetry (none once Close was
+// called).
+func (m *Manager) retryWithhold(inc gatecred.Incarnation) {
+	if !m.track() {
+		return
+	}
+	go func() {
+		defer m.wg.Done()
+		t := time.NewTimer(m.withholdRetry)
+		defer t.Stop()
+		select {
+		case <-m.done:
+			return
+		case <-t.C:
+		}
+		m.revalidate(inc)
+	}()
+}
+
 // Pushed takes an acknowledged push that carried g, what Attach gave for
 // sh, with its values (not keep): when they are still the values applied,
 // they are held again (a push of them that failed before no longer
-// counts). The backends call it once the gate applied such a state.
+// counts). One that withheld them (g.Withheld) makes them withheld from
+// now on. The backends call it once the gate applied such a state.
 func (m *Manager) Pushed(sh *config.Shed, g *control.ShedGate) {
-	if m == nil || sh == nil || g == nil || g.Values == nil || g.Values.Keep {
+	if m == nil || sh == nil || g == nil {
+		return
+	}
+	if g.Withheld {
+		m.store.WithheldAcked(Inc(sh))
+		return
+	}
+	if g.Values == nil || g.Values.Keep {
 		return
 	}
 	m.store.Pushed(Inc(sh), g.Seq)
@@ -892,7 +1056,7 @@ func (m *Manager) EnsureTermination(ctx context.Context, cur *Current) error {
 		}
 	}
 	if err := m.push(ctx, sh); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errStateNotPushed, err)
 	}
 	if !m.terminates(sh, metas) {
 		return nil
@@ -900,12 +1064,16 @@ func (m *Manager) EnsureTermination(ctx context.Context, cur *Current) error {
 	return m.install(ctx, cur)
 }
 
+// errStateNotPushed marks EnsureTermination's failure to push the shed's
+// state (its gate holds what it held before).
+var errStateNotPushed = errors.New("the shed's state was not pushed to its gate")
+
 // AfterStart is the start's stage after its lock is released (plan 045
 // A1): under the lock again, the CA is installed in the guest when the
 // policy terminates (a failure is a warning, and the shed's credentials
 // report ca_not_installed; the start is never refused), then a start
 // request for the values goes out in the background. While the user cannot
-// be checked the request is owed instead (ListTrusted). A start by a
+// be checked the request is owed instead (ListPublished). A start by a
 // script key or a service client (startLoadsValues) asks for no values
 // and owes none: the CA alone, and a warning that they stay missing (the
 // start recorded that with the metadata before its boot was published:
@@ -932,10 +1100,10 @@ func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation, boot
 	_, metas, withheld := m.checkedCredentials(cur.Shed)
 	if withheld {
 		// Decided here, under the lock, once per start: the request (and
-		// the CA's install) is owed, and ListTrusted's push makes both
+		// the CA's install) is owed, and ListPublished's push makes both
 		// once the user can be checked (EnsureTermination, then the
 		// request). A start that loads no values owes none: the CA alone
-		// follows (ListTrusted's push of a withheld shed).
+		// follows (ListPublished's push of a withheld shed).
 		if loads {
 			m.store.Owe(inc, gatecred.ReasonStart)
 			m.withheldAfter(inc, epoch)
@@ -1041,7 +1209,7 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 	epoch := m.trustEpoch.Load()
 	owner, metas, withheld := m.checkedCredentials(cur.Shed)
 	if withheld {
-		// Sent once the user can be checked again (ListTrusted).
+		// Sent once the user can be checked again (ListPublished).
 		m.store.Owe(inc, reason)
 		m.withheldAfter(inc, epoch)
 	}
@@ -1049,15 +1217,11 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 		unlock()
 		return 0, false
 	}
-	names := make([]string, 0, len(metas))
-	for _, x := range metas {
-		names = append(names, x.Name)
-	}
 	seq := m.store.Begin(inc)
 	id, resetGen := cur.ID, cur.ResetGen
 	unlock()
 	r := gatecred.ValuesRequest{
-		Shed: inc, ID: id, User: owner.User, Origin: cur.Origin, Reason: reason, Seq: seq, Names: names,
+		Shed: inc, ID: id, User: owner.User, Origin: cur.Origin, Reason: reason, Seq: seq, Credentials: metas,
 		// At its final dispatch and before its queued line is written: the
 		// shed still in boot, the request still the newest, the manager
 		// not closing (the store's own lock only: it may run on the
@@ -1097,7 +1261,7 @@ var errNotPushed = errors.New("the values were loaded but not pushed to the gate
 // never once the manager is closing (stale, nothing loaded or pushed). An
 // answer that arrives while its user cannot be checked (the account
 // service's list not trusted) is not loaded: the request, reason, still
-// the one due, is owed and sent again once the user can be (ListTrusted).
+// the one due, is owed and sent again once the user can be (ListPublished).
 // The push has its own deadline, which the server's stop does not cancel:
 // a push cut off halfway would leave the gate's state unknown (on
 // Firecracker, the gate is then stopped). An answer for a boot other than
@@ -1128,7 +1292,7 @@ func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string
 	if withheld {
 		// The list stopped being trusted while the request was out: the
 		// answer is not loaded, and the request (still the one due) is
-		// owed, sent again once the user can be checked (ListTrusted).
+		// owed, sent again once the user can be checked (ListPublished).
 		if m.store.Pending(inc, seq) {
 			m.store.Owe(inc, reason)
 			m.withheldAfter(inc, epoch)
@@ -1188,16 +1352,28 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 	var pol policy.Policy
 	resolved := false
 	withheld := false
+	// untrusted: the owner cannot be checked now. Their values are withheld
+	// from the gate, but count as gone from it only once it acknowledged a
+	// push without them (st.Withheld); until then the gate still holds
+	// those it held (branch re-review G1), and status says so.
+	untrusted := false
+	switch m.ownerOK(sh, st.Owner) {
+	case ownerChanged:
+		// Delivered for someone the shed no longer belongs to (another
+		// user, another origin, or a user the account service removed):
+		// they are not the shed's, and the next push, start or refresh
+		// clears them. None is shown, held least of all.
+		return nil
+	case ownerUnknown, ownerUntrusted:
+		withheld = isGated && st.Withheld
+		untrusted = isGated
+	case ownerMatches:
+		// The check passes now, but the gate may still hold none of
+		// them: the last push withheld them.
+		withheld = isGated && st.Withheld
+	}
 	if isGated {
 		pol, resolved = m.rules(sh)
-		switch m.ownerOK(sh, st.Owner) {
-		case ownerUnknown, ownerUntrusted:
-			withheld = true
-		case ownerMatches:
-			// The check passes now, but the gate may still hold none of
-			// them: the last push withheld them.
-			withheld = st.Withheld
-		}
 	}
 	out := make([]config.ShedGateCredential, 0, len(st.Credentials))
 	for _, c := range st.Credentials {
@@ -1210,7 +1386,7 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 			line.State = config.GateCredentialPlaceholderOnly
 		case len(line.NotAllowed) == len(line.Hosts):
 			line.State = config.GateCredentialHostNotAllowed
-		case withheld:
+		case withheld || (untrusted && !slices.Contains(st.Held, c.Name)):
 			line.State, line.Reason = config.GateCredentialMissing, config.GateCredentialReasonOwnerUnknown
 		case st.InstallFailed || !st.HasCA:
 			line.State = config.GateCredentialCANotInstalled

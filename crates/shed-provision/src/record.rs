@@ -4,7 +4,7 @@
 //! so an absent member and an empty one are never confused.
 
 use crate::answer::{parse_problem, Base, ItemKind, Problem};
-use crate::json::{check_members, check_types, index, join, parse_document, Kind, Node};
+use crate::json::{check_members, check_types, index, join, parse_document, Kind, Names, Node};
 use crate::limits::MAX_PROBLEMS;
 use crate::request::Reason;
 use crate::rules::{Refusal, Rule};
@@ -670,7 +670,7 @@ fn parse_last(n: &Node) -> Result<Last, Refusal> {
         }
         for (i, e) in pn.elems.iter().enumerate() {
             last.problems
-                .push(parse_problem(e, &index("last.problems", i))?);
+                .push(parse_problem(e, &index("last.problems", i), Names::Base)?);
         }
     }
     Ok(last)

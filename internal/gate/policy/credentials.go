@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charliek/shed/internal/gate/strictjson"
@@ -354,6 +355,48 @@ func (p *Policy) HasCredential(name string) bool {
 		}
 	}
 	return false
+}
+
+// Credential returns the credential named name (ok false: none).
+func (p *Policy) Credential(name string) (Credential, bool) {
+	if p == nil {
+		return Credential{}, false
+	}
+	for _, c := range p.Credentials {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return Credential{}, false
+}
+
+// SameBinding reports whether a and b bind a value alike (plan 045 P2,
+// branch review #1): the same placeholder and the same rules as a set (each
+// rule's host and header compared canonically, its scheme in any case, its
+// username exactly). A value held for a may go on under b only then: a
+// credential whose rules or placeholder changed under the same name is a
+// new binding, and its old value must not follow it.
+func SameBinding(a, b Credential) bool {
+	return a.Placeholder == b.Placeholder && SameRules(a.Rules, b.Rules)
+}
+
+// SameRules reports whether a and b are the same rules as a set (see
+// SameBinding).
+func SameRules(a, b []CredentialRule) bool {
+	covers := func(x, y []CredentialRule) bool {
+		for _, r := range x {
+			if !slices.ContainsFunc(y, func(o CredentialRule) bool { return sameRule(r, o) }) {
+				return false
+			}
+		}
+		return true
+	}
+	return covers(a, b) && covers(b, a)
+}
+
+func sameRule(a, b CredentialRule) bool {
+	return strings.EqualFold(a.Host, b.Host) && strings.EqualFold(a.Header, b.Header) &&
+		strings.EqualFold(a.Scheme, b.Scheme) && a.Username == b.Username
 }
 
 // HasBinding reports whether the policy still has binding b for host: the

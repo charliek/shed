@@ -146,6 +146,11 @@ pub struct GithubSettings {
     /// Whether the token is bound at the shed's gate (gate credential
     /// `github`) rather than written into the shed (default false).
     pub at_gate: bool,
+    /// Not read from the file: the `from` of each `files` entry whose file
+    /// name is `hosts.yml`, which [`Settings::providers`] fills in so that,
+    /// with `at_gate`, the tokens such a copy holds are protected too
+    /// (`github`'s `protect_hosts`). Empty as parsed.
+    pub(crate) hosts_copies: Vec<String>,
 }
 
 /// `[api-keys]`: craze's API keys and env files.
@@ -655,6 +660,7 @@ impl Walk<'_> {
             only,
             gh,
             at_gate,
+            hosts_copies: Vec::new(),
         })
     }
 

@@ -856,3 +856,77 @@ fn the_leftover_rule_follows_the_documents_order() {
     );
     assert_eq!(judge(body), refused_at("items[0].value"));
 }
+
+/// Branch review item 9: contract v2 is unchanged. A v3 name (`gate`, and
+/// `rules`, `host`, `header`, `scheme`, `username`) in a v2 answer, or in a
+/// request, is a source's own text and is located `*`, exactly as v2 wrote
+/// it before v3 existed; only a v3 answer names them.
+#[test]
+fn v3_names_are_located_only_in_a_v3_answer() {
+    use crate::rules::Refusal;
+    let v2 = request(2);
+    let refused = |r: &Request, body: &str| parse_answer(body.as_bytes(), Some(r)).unwrap_err();
+    let ok = cred("github", V, &[api()]);
+    // A `gate` member in a v2 answer: the exact v2 refusal.
+    let r = refused(&v2, &answer(2, &[], &[], Some(std::slice::from_ref(&ok))));
+    assert_eq!((r.rule, r.at.as_str()), (Rule::UnknownMember, "*"), "{r}");
+    assert_eq!(r.to_string(), "refused: unknown_member at *");
+    let item = |extra: &str| {
+        let f = file("files.x", ".x", b"x");
+        format!("{},{extra}}}", &f[..f.len() - 1])
+    };
+    let problem = |extra: &str| {
+        format!("{{\"provider\":\"github\",\"code\":\"unreadable\",\"message\":\"m\",{extra}}}")
+    };
+    let cases: Vec<(String, Refusal)> = vec![
+        (
+            answer(2, &[item("\"host\":\"h\"")], &[], None),
+            Refusal { rule: Rule::UnknownMember, at: "items[0].*".into() },
+        ),
+        (
+            answer(2, &[], &[problem("\"scheme\":\"raw\"")], None),
+            Refusal { rule: Rule::UnknownMember, at: "problems[0].*".into() },
+        ),
+        // Where the parser locates (a duplicate, a null), too.
+        (
+            format!("{{\"version\":2,\"id\":\"{ID}\",\"items\":[],\"problems\":[],\"gate\":[],\"gate\":[]}}"),
+            Refusal { rule: Rule::DuplicateMember, at: "*".into() },
+        ),
+        (
+            format!("{{\"version\":2,\"id\":\"{ID}\",\"items\":[],\"problems\":[],\"gate\":[{{\"rules\":[{{\"username\":null}}]}}]}}"),
+            Refusal { rule: Rule::NullValue, at: "*[0].*[0].*".into() },
+        ),
+    ];
+    for (body, want) in cases {
+        assert_eq!(refused(&v2, &body), want, "{body}");
+    }
+    // A v3 answer names them.
+    let v3 = request(3);
+    assert_eq!(
+        refused(&v3, &answer(3, &[item("\"host\":\"h\"")], &[], None)),
+        Refusal {
+            rule: Rule::UnknownMember,
+            at: "items[0].host".into()
+        }
+    );
+    assert_eq!(
+        refused(&v3, &answer(3, &[], &[problem("\"username\":\"u\"")], None)),
+        Refusal {
+            rule: Rule::UnknownMember,
+            at: "problems[0].username".into()
+        }
+    );
+    // A request, of either version, never does.
+    for version in [2, 3] {
+        let body = request_json(version).replacen('{', "{\"gate\":[],", 1);
+        let r = parse_request(body.as_bytes()).unwrap_err();
+        assert_eq!(
+            r,
+            Refusal {
+                rule: Rule::UnknownMember,
+                at: "*".into()
+            },
+            "v{version}"
+        );
+    }
+}

@@ -216,16 +216,16 @@ type shedSecrets struct {
 }
 
 // buildValues checks a state's values against the shed's policy
-// (CheckValues); keep is the set the gate holds for the same incarnation
-// (nil: none), which a Keep set takes, filtered to pol's names.
-func buildValues(pol *policy.Policy, set *CredentialSet, keep map[string]Secret) (map[string]Secret, string) {
+// (CheckValues); keep is what the gate holds for the same incarnation (its
+// zero value: none), which a Keep set takes (KeepValues).
+func buildValues(pol *policy.Policy, set *CredentialSet, keep heldSecrets) (map[string]Secret, string) {
 	out := map[string]Secret{}
 	if set == nil {
 		return out, ""
 	}
 	if set.Keep {
-		for name, v := range keep {
-			if pol.HasCredential(name) {
+		for name, v := range keep.values {
+			if KeepsValue(keep.pol, pol, name) {
 				out[name] = v
 			}
 		}
@@ -239,6 +239,24 @@ func buildValues(pol *policy.Policy, set *CredentialSet, keep map[string]Secret)
 		out[cv.Name] = cv.Value
 	}
 	return out, ""
+}
+
+// KeepsValue reports whether "keep" carries the value held for the
+// credential name under prev (the policy it was held under, for the same
+// incarnation) into next, for the Firecracker gate and the VZ holder alike
+// (plan 045 P2, branch review #1): only when next binds name exactly as
+// prev did (policy.SameBinding: the same placeholder and rules). A
+// credential whose rules or placeholder changed under its name loses its
+// value (it is then missing, and the server asks for it again), so an old
+// value never goes to a host its credential no longer names, nor a new
+// one to a host it no longer names.
+func KeepsValue(prev, next *policy.Policy, name string) bool {
+	nc, ok := next.Credential(name)
+	if !ok {
+		return false
+	}
+	pc, ok := prev.Credential(name)
+	return ok && policy.SameBinding(pc, nc)
 }
 
 // CheckValues checks an explicit list of values against pol (plan 045

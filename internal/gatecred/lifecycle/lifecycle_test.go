@@ -79,6 +79,9 @@ type fakeHost struct {
 	pushing chan struct{}
 	ctxErrs []error
 	m       *Manager
+	// beforeAttach, when set, runs at the start of each push, before the
+	// push's Attach.
+	beforeAttach func()
 }
 
 func (h *fakeHost) Lock(string) func() { h.locks.Lock(); return h.locks.Unlock }
@@ -96,6 +99,12 @@ func (h *fakeHost) Current(_ context.Context, inc gatecred.Incarnation) (*Curren
 	return &cp, nil
 }
 func (h *fakeHost) Push(ctx context.Context, sh *config.Shed) error {
+	h.mu.Lock()
+	before := h.beforeAttach
+	h.mu.Unlock()
+	if before != nil {
+		before()
+	}
 	g := h.m.Attach(sh)
 	h.mu.Lock()
 	block, pushing := h.block, h.pushing
@@ -118,6 +127,8 @@ func (h *fakeHost) Push(ctx context.Context, sh *config.Shed) error {
 		return h.pushErr
 	}
 	h.last = g
+	// As the backends do once the gate acknowledged the state.
+	h.m.Pushed(sh, g)
 	return nil
 }
 func (h *fakeHost) Close(context.Context, *config.Shed) error {
@@ -685,9 +696,11 @@ func TestStaleAnswers(t *testing.T) {
 	}
 }
 
-// An owner change clears the credentials and their values before the push:
-// another user, the user's origin changed, an account-service user no
-// longer on the list.
+// An owner change: the push that found it carries none of the credentials,
+// and they and their values are cleared under the shed's lock (the check
+// made again on its current record, branch re-review G2): another user,
+// the user's origin changed, an account-service user no longer on the
+// list.
 func TestOwnerChangeClears(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -706,13 +719,13 @@ func TestOwnerChangeClears(t *testing.T) {
 			if g := e.m.Attach(e.sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 				t.Fatalf("after %s the push carries %+v", tc.name, g)
 			}
+			e.m.Wait()
 			if _, m, _ := e.m.Store().Credentials(Inc(e.sh)); len(m) != 0 {
 				t.Fatal("metadata kept")
 			}
 			if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 0 {
 				t.Fatalf("values kept: loaded %v, %d values", loaded, len(v))
 			}
-			e.m.Wait()
 			if _, closes := e.host.counts(); closes != 0 {
 				t.Fatal("closed although the push went through")
 			}
@@ -738,10 +751,10 @@ func TestOwnerChangeClears(t *testing.T) {
 		if g := e.m.Attach(e.sh); g != nil && len(g.Credentials) != 0 {
 			t.Fatal("a removed user's credentials pushed")
 		}
+		e.m.Wait()
 		if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 0 {
 			t.Fatal("values kept")
 		}
-		e.m.Wait()
 	})
 }
 
@@ -941,10 +954,10 @@ func TestOwnerCheckedAtTheFirstPushAfterARestart(t *testing.T) {
 		if g := e.m.Attach(e.sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 			t.Fatalf("the first push carries %+v", g)
 		}
+		e.m.Wait()
 		if _, metas, _ := e.m.Store().Credentials(Inc(e.sh)); len(metas) != 0 {
 			t.Fatal("metadata kept")
 		}
-		e.m.Wait()
 	})
 	t.Run("account-service user still listed", func(t *testing.T) {
 		e := newEnv(t, config.NetworkProfileGated, "apis")
@@ -1281,9 +1294,12 @@ func TestUntrustedListWithholds(t *testing.T) {
 	}
 	withheld := func(when string) {
 		t.Helper()
-		if g := e.m.Attach(e.sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
+		g := e.m.Attach(e.sh)
+		if g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 			t.Fatalf("%s: the push carries %+v", when, g)
 		}
+		// The gate acknowledged it, as the backends report.
+		e.m.Pushed(e.sh, g)
 		if n := e.onDisk(); n != 1 {
 			t.Fatalf("%s: %d credentials on disk, want 1", when, n)
 		}
@@ -1292,6 +1308,14 @@ func TestUntrustedListWithholds(t *testing.T) {
 		}
 	}
 	e.known = false
+	// Branch re-review G1: before the gate acknowledged a push without
+	// them, it still holds the values, and status says so.
+	if g := e.m.Attach(e.sh); g == nil || !g.Withheld || len(g.Credentials) != 0 || g.Values != nil {
+		t.Fatalf("untrusted: the push carries %+v", g)
+	}
+	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
+		t.Fatalf("untrusted, not acknowledged: github %q, want held (the gate still has it)", got)
+	}
 	withheld("untrusted")
 	withheld("untrusted, again")
 	if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 1 {
@@ -1320,10 +1344,10 @@ func TestUntrustedListWithholds(t *testing.T) {
 	if g := e.m.Attach(e.sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 		t.Fatalf("trusted without the user: the push carries %+v", g)
 	}
+	waitDone(t, "closeLater", e.m.Wait)
 	if n := e.onDisk(); n != 0 {
 		t.Fatalf("trusted without the user: %d credentials on disk", n)
 	}
-	waitDone(t, "closeLater", e.m.Wait)
 	if _, closes := e.host.counts(); closes != 0 {
 		t.Fatal("closed although no push failed")
 	}
@@ -1537,10 +1561,10 @@ func (e *env) lastPush() (int, *control.ShedGate) {
 // Round 4 item 1 (the lead's ruling): a running shed whose gate
 // credentials a push withheld while the account service's list was not
 // trusted is pushed again, in the background, once a trusted list is
-// published (ListTrusted), and that push carries them. While the list is
-// still not trusted, and once nothing is withheld, ListTrusted pushes
+// published (ListPublished), and that push carries them. While the list is
+// still not trusted, and once nothing is withheld, ListPublished pushes
 // nothing.
-func TestListTrustedPushesWithheldAgain(t *testing.T) {
+func TestListPublishedPushesWithheldAgain(t *testing.T) {
 	e := newEnv(t, config.NetworkProfileGated, "apis")
 	e.replaceDirectory()
 	b := e.m.Store().Begin(Inc(e.sh))
@@ -1552,20 +1576,20 @@ func TestListTrustedPushesWithheldAgain(t *testing.T) {
 	if _, g := e.lastPush(); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 		t.Fatalf("untrusted: the push carries %+v", g)
 	}
-	e.m.ListTrusted()
-	waitDone(t, "ListTrusted", e.m.Wait)
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
 	if n, _ := e.lastPush(); n != 1 {
 		t.Fatalf("%d pushes while the list is still not trusted", n)
 	}
 	e.known = true
-	e.m.ListTrusted()
-	waitDone(t, "ListTrusted", e.m.Wait)
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
 	n, g := e.lastPush()
 	if n != 2 || g == nil || len(g.Credentials) != 1 || g.Values == nil || len(g.Values.Values) != 1 || string(g.Values.Values[0].Value) != sentinel {
 		t.Fatalf("after a trusted list: %d pushes, the last carries %+v", n, g)
 	}
-	e.m.ListTrusted()
-	waitDone(t, "ListTrusted", e.m.Wait)
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
 	if n, _ := e.lastPush(); n != 2 {
 		t.Fatalf("%d pushes with nothing withheld", n)
 	}
@@ -1599,8 +1623,8 @@ func TestStartWhileUntrustedRequestsOnceTrusted(t *testing.T) {
 		t.Fatal("a CA was made or installed while the list was not trusted")
 	}
 	e.known = true
-	e.m.ListTrusted()
-	waitDone(t, "ListTrusted", e.m.Wait)
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
 	if got := e.req.reasons(); !slices.Equal(got, []string{gatecred.ReasonStart}) {
 		t.Fatalf("requests %v once trusted, want one start request\n%s", got, e.logText())
 	}
@@ -1610,8 +1634,8 @@ func TestStartWhileUntrustedRequestsOnceTrusted(t *testing.T) {
 	if e.agent.count() == 0 {
 		t.Fatal("the CA was not installed in the guest once trusted")
 	}
-	e.m.ListTrusted()
-	waitDone(t, "ListTrusted", e.m.Wait)
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
 	if got := e.req.reasons(); len(got) != 1 {
 		t.Fatalf("requests %v: the owed request was sent twice", got)
 	}
@@ -1690,11 +1714,11 @@ func TestCloseDrainIsCapped(t *testing.T) {
 
 // Round 5 item 1: whether a start's request is sent or owed is decided
 // once, by AfterStart under the shed's lock. Trust that returns between
-// Prepare and AfterStart (either order with ListTrusted's push) gives one
+// Prepare and AfterStart (either order with ListPublished's push) gives one
 // start request; trust that ends between them owes it, and once trusted
 // again it is sent, once, and the CA is installed in the guest.
 func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
-	t.Run("trust returns, ListTrusted first", func(t *testing.T) {
+	t.Run("trust returns, ListPublished first", func(t *testing.T) {
 		e := newEnv(t, config.NetworkProfileGated, "apis")
 		e.replaceDirectory()
 		e.req.values = []gatecred.Value{{Name: "github", Value: sentinel}}
@@ -1706,8 +1730,8 @@ func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.known = true
-		e.m.ListTrusted()
-		waitDone(t, "ListTrusted", e.m.Wait)
+		e.m.ListPublished()
+		waitDone(t, "ListPublished", e.m.Wait)
 		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		waitDone(t, "AfterStart", e.m.Wait)
 		if got := e.req.reasons(); !slices.Equal(got, []string{gatecred.ReasonStart}) {
@@ -1728,7 +1752,7 @@ func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
 		}
 		e.known = true
 		unlock := e.host.Lock(e.sh.Name) // the start still holds it
-		e.m.ListTrusted()
+		e.m.ListPublished()
 		done := make(chan struct{})
 		go func() { e.m.AfterStart(context.Background(), Inc(e.sh), e.boot()); close(done) }()
 		unlock()
@@ -1759,8 +1783,8 @@ func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
 			t.Fatal("the start's request was not owed")
 		}
 		e.known = true
-		e.m.ListTrusted()
-		waitDone(t, "ListTrusted", e.m.Wait)
+		e.m.ListPublished()
+		waitDone(t, "ListPublished", e.m.Wait)
 		if got := e.req.reasons(); !slices.Equal(got, []string{gatecred.ReasonStart}) {
 			t.Fatalf("requests %v once trusted, want one start request", got)
 		}
@@ -1832,8 +1856,8 @@ func TestAnswerWhileUntrustedIsOwed(t *testing.T) {
 	rq.release = nil
 	rq.mu.Unlock()
 	e.known = true
-	e.m.ListTrusted()
-	waitDone(t, "ListTrusted", e.m.Wait)
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
 	rq.mu.Lock()
 	reasons := slices.Clone(rq.reasons)
 	rq.mu.Unlock()
@@ -1846,10 +1870,13 @@ func TestAnswerWhileUntrustedIsOwed(t *testing.T) {
 	e.m.Close()
 }
 
-// Round 5 item 3: a trusted publication whose scan runs between a push's
-// owner check (which read the list as not trusted) and its record that the
+// Round 5 item 3: a trusted publication that lands between a push's owner
+// check (which read the list as not trusted) and its record that the
 // credentials are withheld does not leave them withheld: the writer sees
-// that ListTrusted was called since its check and revalidates the shed.
+// that ListPublished was called since its check and revalidates the shed
+// (and the publication's own scan, which checks every shed of the account
+// service's users, waits for the shed's lock and finds them withheld).
+// One push follows, carrying them.
 func TestWithheldRecordedAfterTheScanIsRevalidated(t *testing.T) {
 	e := newEnv(t, config.NetworkProfileGated, "apis")
 	e.replaceDirectory()
@@ -1859,10 +1886,9 @@ func TestWithheldRecordedAfterTheScanIsRevalidated(t *testing.T) {
 	e.m.SetPresence(func(string) (bool, bool) {
 		if first {
 			// The owner check reads the list as not trusted; the trusted
-			// publication and its whole scan land before the record.
+			// publication lands before the record.
 			first = false
-			e.m.ListTrusted()
-			e.m.Wait()
+			e.m.ListPublished()
 			return true, false
 		}
 		return true, true
@@ -1886,9 +1912,9 @@ func TestWithheldRecordedAfterTheScanIsRevalidated(t *testing.T) {
 	e.m.Close()
 }
 
-// Round 5 item 4: ListTrusted (run in the directory's publication hook)
+// Round 5 item 4: ListPublished (run in the directory's publication hook)
 // never waits on the store, whose lock is held across its disk writes.
-func TestListTrustedNeverWaitsOnTheStore(t *testing.T) {
+func TestListPublishedNeverWaitsOnTheStore(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "box"), 0o700); err != nil {
 		t.Fatal(err)
@@ -1911,11 +1937,11 @@ func TestListTrustedNeverWaitsOnTheStore(t *testing.T) {
 	}()
 	<-entered // a write holds the store's lock, stalled
 	done := make(chan struct{})
-	go func() { m.ListTrusted(); close(done) }()
+	go func() { m.ListPublished(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("ListTrusted waited on the store's write")
+		t.Fatal("ListPublished waited on the store's write")
 	}
 	stall.Store(false)
 	close(release)
@@ -1979,8 +2005,8 @@ func TestStartLoadsValuesOnlyForAPerson(t *testing.T) {
 						t.Fatalf("requests %v while withheld", got)
 					}
 					e.known = true
-					e.m.ListTrusted()
-					waitDone(t, "ListTrusted", e.m.Wait)
+					e.m.ListPublished()
+					waitDone(t, "ListPublished", e.m.Wait)
 				}
 				got := e.req.reasons()
 				if tt.loads && !slices.Equal(got, []string{gatecred.ReasonStart}) {
@@ -2010,3 +2036,424 @@ func TestStartLoadsValuesOnlyForAPerson(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// Branch review #4: every publication of the account service's list checks
+// the gated sheds of its users again, not only a trusted one after a
+// withheld push. A running shed whose gate holds its user's values:
+//
+//   - its list's trust time ends (an untrusted publication): pushed without
+//     them, the values kept in memory (withheld, never cleared); a second
+//     untrusted publication pushes nothing more;
+//   - a trusted list with the user: pushed again, carrying them;
+//   - a trusted list without the user (a removal): cleared, and pushed
+//     without them.
+func TestEveryPublicationChecksTheServicesSheds(t *testing.T) {
+	e := newEnv(t, config.NetworkProfileGated, "apis")
+	e.replaceDirectory()
+	b := e.m.Store().Begin(Inc(e.sh))
+	e.m.Store().Load(Inc(e.sh), b, []gatecred.Value{{Name: "github", Value: sentinel}})
+	carries := func(g *control.ShedGate) bool {
+		return g != nil && len(g.Credentials) == 1 && g.Values != nil && len(g.Values.Values) == 1 && string(g.Values.Values[0].Value) == sentinel
+	}
+	none := func(g *control.ShedGate) bool { return g == nil || (len(g.Credentials) == 0 && g.Values == nil) }
+	publish := func() {
+		t.Helper()
+		e.m.ListPublished()
+		waitDone(t, "ListPublished", e.m.Wait)
+	}
+	if err := e.host.Push(context.Background(), e.sh); err != nil {
+		t.Fatal(err)
+	}
+	if _, g := e.lastPush(); !carries(g) {
+		t.Fatalf("the first push carries %+v", g)
+	}
+	// A trusted publication with the user, nothing withheld: no push.
+	publish()
+	if n, _ := e.lastPush(); n != 1 {
+		t.Fatalf("%d pushes after a trusted list that changes nothing", n)
+	}
+	// The trust time ends.
+	e.known = false
+	publish()
+	n, g := e.lastPush()
+	if n != 2 || !none(g) {
+		t.Fatalf("after the trust time ended: %d pushes, the last carries %+v", n, g)
+	}
+	if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 1 || e.onDisk() != 1 {
+		t.Fatal("the values or the metadata were cleared while the list was not trusted")
+	}
+	publish()
+	if n, _ := e.lastPush(); n != 2 {
+		t.Fatalf("%d pushes after a second untrusted list", n)
+	}
+	// Trusted again, with the user.
+	e.known = true
+	publish()
+	if n, g := e.lastPush(); n != 3 || !carries(g) {
+		t.Fatalf("after a trusted list with the user: %d pushes, the last carries %+v", n, g)
+	}
+	// Trusted, without the user: a removal.
+	e.pres = false
+	publish()
+	n, g = e.lastPush()
+	if n < 4 || !none(g) {
+		t.Fatalf("after a trusted list without the user: %d pushes, the last carries %+v", n, g)
+	}
+	if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 0 || e.onDisk() != 0 {
+		t.Fatalf("after the removal %d values held, %d credentials on disk", len(v), e.onDisk())
+	}
+	if _, closes := e.host.counts(); closes != 0 {
+		t.Fatal("closed although no push failed")
+	}
+	e.m.Close()
+}
+
+// Branch review #4, re-review G1: the values count as withheld from the
+// gate only once it acknowledged a push without them. When the push that
+// withholds them at the end of the trust time fails, the shed is closed at
+// its gate (it holds none of them then); when the close fails too, the
+// push is tried again until one is acknowledged. Meanwhile status says
+// the gate still holds them.
+func TestWithholdingPushRetriedAtTheNextPublication(t *testing.T) {
+	setup := func(t *testing.T) *env {
+		e := newEnv(t, config.NetworkProfileGated, "apis")
+		e.replaceDirectory()
+		b := e.m.Store().Begin(Inc(e.sh))
+		e.m.Store().Load(Inc(e.sh), b, []gatecred.Value{{Name: "github", Value: sentinel}})
+		if _, err := e.m.Store().EnsureCA(Inc(e.sh)); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.host.Push(context.Background(), e.sh); err != nil {
+			t.Fatal(err)
+		}
+		e.known = false
+		e.host.mu.Lock()
+		e.host.pushFailN, e.host.pushFailErr = 1, errors.New("the gate is busy")
+		e.host.mu.Unlock()
+		return e
+	}
+	withheld := config.GateCredentialMissing + "/" + config.GateCredentialReasonOwnerUnknown
+	t.Run("closed when the push fails", func(t *testing.T) {
+		e := setup(t)
+		e.m.ListPublished()
+		waitDone(t, "ListPublished", e.m.Wait)
+		if pushes, closes := e.host.counts(); pushes != 2 || closes != 1 {
+			t.Fatalf("%d pushes, %d closes; want 2 and 1", pushes, closes)
+		}
+		if got := lineState(e.m.Lines(e.sh), "github"); got != withheld {
+			t.Fatalf("closed: github %q", got)
+		}
+		// The gate holds none of them: the next publication pushes none.
+		e.m.ListPublished()
+		waitDone(t, "ListPublished", e.m.Wait)
+		if pushes, _ := e.host.counts(); pushes != 2 {
+			t.Fatalf("%d pushes after a close", pushes)
+		}
+		e.m.Close()
+	})
+	t.Run("retried when the close fails too", func(t *testing.T) {
+		e := setup(t)
+		e.m.withholdRetry = 300 * time.Millisecond
+		e.host.mu.Lock()
+		e.host.closeErr = errors.New("the gate does not answer")
+		e.host.mu.Unlock()
+		e.m.ListPublished()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if pushes, closes := e.host.counts(); pushes == 2 && closes == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the withholding push and the close were not tried")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Neither was acknowledged: the gate still holds the value.
+		if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
+			t.Fatalf("before the retry: github %q, want held", got)
+		}
+		waitDone(t, "the retry", e.m.Wait)
+		n, g := e.lastPush()
+		if n != 3 || g == nil || !g.Withheld || len(g.Credentials) != 0 || g.Values != nil {
+			t.Fatalf("%d pushes, the last carries %+v", n, g)
+		}
+		if got := lineState(e.m.Lines(e.sh), "github"); got != withheld {
+			t.Fatalf("after the retry: github %q", got)
+		}
+		e.m.Close()
+	})
+}
+
+// Branch review (neon #1): `shed network show` never reports a removed or
+// previous owner's gate credentials as held: from the moment the owner
+// check fails (before the next push clears them) the shed shows none.
+func TestLinesHideAChangedOwnersCredentials(t *testing.T) {
+	t.Run("removed from the account service's list", func(t *testing.T) {
+		e := newEnv(t, config.NetworkProfileGated, "apis")
+		e.replaceDirectory()
+		b := e.m.Store().Begin(Inc(e.sh))
+		e.m.Store().Load(Inc(e.sh), b, []gatecred.Value{{Name: "github", Value: sentinel}})
+		if _, err := e.m.Store().EnsureCA(Inc(e.sh)); err != nil {
+			t.Fatal(err)
+		}
+		if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
+			t.Fatalf("before the removal github %q", got)
+		}
+		e.pres = false
+		if lines := e.m.Lines(e.sh); len(lines) != 0 {
+			t.Fatalf("after the removal the shed shows %+v", lines)
+		}
+		e.m.Close()
+	})
+	t.Run("another user", func(t *testing.T) {
+		e := newEnv(t, config.NetworkProfileGated, "apis")
+		e.replace("github")
+		b := e.m.Store().Begin(Inc(e.sh))
+		e.m.Store().Load(Inc(e.sh), b, []gatecred.Value{{Name: "github", Value: sentinel}})
+		if _, err := e.m.Store().EnsureCA(Inc(e.sh)); err != nil {
+			t.Fatal(err)
+		}
+		other := *e.sh
+		other.User = "bob"
+		if lines := e.m.Lines(&other); len(lines) != 0 {
+			t.Fatalf("bob's shed shows alice's %+v", lines)
+		}
+		e.m.Close()
+	})
+}
+
+// parkedRequester parks each request at a point (before its final
+// dispatch, or after it) until the test says how it ends.
+type parkedRequester struct {
+	afterSend bool
+	parked    chan gatecred.ValuesRequest
+	end       chan func(gatecred.ValuesRequest) error
+	sent      atomic.Int32 // requests dispatched (past their last Live check)
+}
+
+func (r *parkedRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
+	if r.afterSend && req.Live != nil && !req.Live() {
+		return fmt.Errorf("not sent: %w", gatecred.ErrStale)
+	}
+	if r.afterSend {
+		r.sent.Add(1)
+	}
+	r.parked <- req
+	end := <-r.end
+	if !r.afterSend {
+		if req.Live != nil && !req.Live() {
+			return fmt.Errorf("not sent: %w", gatecred.ErrStale)
+		}
+		r.sent.Add(1)
+	}
+	return end(req)
+}
+
+// Branch review (neon #4): a start or refresh request that read the shed's
+// credentials before a provision replaced them never undoes the
+// provision: its answer (for the old set) is not applied over the new set,
+// a request not yet sent is not sent, and its failure does not report the
+// shed's source offline once the provision's answer is in.
+func TestRefreshNeverUndoesAProvision(t *testing.T) {
+	for _, tc := range []string{"answered after", "failed after", "not sent before"} {
+		t.Run(tc, func(t *testing.T) {
+			e := newEnv(t, config.NetworkProfileGated, "apis")
+			e.replace("github")
+			e.restartServer() // the values unknown: a refresh is asked
+			pr := &parkedRequester{afterSend: tc != "not sent before", parked: make(chan gatecred.ValuesRequest, 1),
+				end: make(chan func(gatecred.ValuesRequest) error, 1)}
+			e.m.SetRequester(pr)
+			inc := Inc(e.sh)
+			// A provision's request is dispatched first (numbered 1); the
+			// refresh is asked while it is out (numbered 2).
+			unlock := e.host.Lock(e.sh.Name)
+			seq, err := e.m.Store().Asking(inc, e.boot())
+			unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.m.Held(e.sh, nil)
+			var req gatecred.ValuesRequest
+			select {
+			case req = <-pr.parked:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no refresh was asked")
+			}
+			if len(req.Credentials) != 1 {
+				t.Fatalf("the refresh read %d credentials", len(req.Credentials))
+			}
+			// The provision's answer, meanwhile: github and model.
+			unlock = e.host.Lock(e.sh.Name)
+			model := gatecred.Meta{Name: "model", Placeholder: "shedgate_" + strings.Repeat("m", 32),
+				Rules: []policy.CredentialRule{{Host: "model.example.test", Header: "x-api-key", Scheme: policy.SchemeRaw}}}
+			_, metas, _ := e.m.Store().Credentials(inc)
+			metas = append(metas, model)
+			if loaded, _, err := e.m.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, metas, seq,
+				[]gatecred.Value{{Name: "github", Value: sentinel}, {Name: "model", Value: sentinel + "m"}}); err != nil || !loaded {
+				t.Fatalf("the provision: loaded %v err %v", loaded, err)
+			}
+			unlock()
+			// The request the refresh made is no longer live: a request
+			// not yet dispatched is never sent (asserted apart from Apply
+			// refusing its answer, below).
+			if req.Live == nil || req.Live() {
+				t.Fatal("the refresh's request is still live after the provision replaced the set")
+			}
+			switch tc {
+			case "failed after":
+				pr.end <- func(gatecred.ValuesRequest) error { return errors.New("source offline") }
+			default:
+				pr.end <- func(r gatecred.ValuesRequest) error {
+					err := r.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel + "old"}})
+					if !errors.Is(err, gatecred.ErrStale) {
+						t.Errorf("the old request's answer: %v, want stale", err)
+					}
+					return err
+				}
+			}
+			waitDone(t, "the refresh", e.m.Wait)
+			if want := map[bool]int32{true: 0, false: 1}[tc == "not sent before"]; pr.sent.Load() != want {
+				t.Fatalf("%d request(s) dispatched, want %d", pr.sent.Load(), want)
+			}
+			loaded, v := e.m.Store().Values(inc)
+			if !loaded || len(v) != 2 || string(v[0].Value) != sentinel || string(v[1].Value) != sentinel+"m" {
+				t.Fatalf("after the refresh the values are %v", v)
+			}
+			if st, _ := e.m.Store().Snapshot(inc); st.Offline {
+				t.Fatal("the shed reads source_offline although the provision's answer is in")
+			}
+			e.m.Close()
+		})
+	}
+}
+
+// Branch re-review G2: a push built from an older record of the shed (the
+// one the gate's supervisor kept from before an assign, while the new
+// owner's provision wrote theirs) carries none of the credentials and
+// clears nothing: the owner check is made again under the shed's lock on
+// its current record, which passes, and the shed is pushed again with it,
+// carrying them.
+func TestStaleRecordNeverClearsTheNewOwnersCredentials(t *testing.T) {
+	e := newEnv(t, config.NetworkProfileGated, "apis")
+	e.sh.User = "bob" // the current record: assigned to bob
+	inc := Inc(e.sh)
+	if err := e.m.Store().Replace(inc, gatecred.Owner{User: "bob", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		Name: "github", Placeholder: "shedgate_" + strings.Repeat("c", 32),
+		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
+		t.Fatal(err)
+	}
+	b := e.m.Store().Begin(inc)
+	e.m.Store().Load(inc, b, []gatecred.Value{{Name: "github", Value: sentinel}})
+	stale := *e.sh
+	stale.User = "" // the record from before the assign
+	if g := e.m.Attach(&stale); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
+		t.Fatalf("a push from the older record carries %+v", g)
+	}
+	waitDone(t, "the check on the current record", e.m.Wait)
+	if _, m, _ := e.m.Store().Credentials(inc); len(m) != 1 {
+		t.Fatalf("bob's credentials cleared by a push from an older record (%d left)", len(m))
+	}
+	if loaded, v := e.m.Store().Values(inc); !loaded || len(v) != 1 {
+		t.Fatalf("bob's values cleared: loaded %v, %d", loaded, len(v))
+	}
+	n, g := e.lastPush()
+	if n == 0 || g == nil || len(g.Credentials) != 1 || g.Values == nil || len(g.Values.Values) != 1 {
+		t.Fatalf("the shed was not pushed again with its current record: %d pushes, the last carries %+v", n, g)
+	}
+	if _, closes := e.host.counts(); closes != 0 {
+		t.Fatal("closed")
+	}
+	e.m.Close()
+}
+
+// withheldEnv is a gated shed of an account-service user whose value the
+// gate holds (pushed and acknowledged), its list then no longer trusted.
+func withheldEnv(t *testing.T) *env {
+	t.Helper()
+	e := newEnv(t, config.NetworkProfileGated, "apis")
+	e.replaceDirectory()
+	b := e.m.Store().Begin(Inc(e.sh))
+	e.m.Store().Load(Inc(e.sh), b, []gatecred.Value{{Name: "github", Value: sentinel}})
+	if _, err := e.m.Store().EnsureCA(Inc(e.sh)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.host.Push(context.Background(), e.sh); err != nil {
+		t.Fatal(err)
+	}
+	e.known = false
+	return e
+}
+
+// Round 4, G6: when the list is trusted again between the publication's
+// check and the push's own owner check, the push carries the values: the
+// shed is not closed (nothing was to be withheld), whether that push went
+// through or failed.
+func TestWithholdNeverClosesAfterTrustReturned(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("push fails=%v", fails), func(t *testing.T) {
+			e := withheldEnv(t)
+			e.host.mu.Lock()
+			e.host.beforeAttach = func() { e.known = true }
+			if fails {
+				e.host.pushFailN, e.host.pushFailErr = 1, errors.New("the gate is busy")
+			}
+			e.host.mu.Unlock()
+			e.m.ListPublished()
+			waitDone(t, "ListPublished", e.m.Wait)
+			if _, closes := e.host.counts(); closes != 0 {
+				t.Fatalf("closed %d time(s) after a push that carried the values", closes)
+			}
+			e.m.Close()
+		})
+	}
+}
+
+// Round 4, G7: a shed whose gate holds none of the values (a VZ helper
+// gone: gateGone drops them, as a stop does) is neither pushed nor closed
+// by an untrusted publication: nothing is there to withhold.
+func TestUntrustedPublicationLeavesAShedThatHoldsNone(t *testing.T) {
+	e := withheldEnv(t)
+	e.m.Drop(Inc(e.sh)) // the fence's gateGone
+	e.host.mu.Lock()
+	e.host.pushErr = errors.New("the shed's network helper is gone")
+	before := e.host.pushes
+	e.host.mu.Unlock()
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
+	pushes, closes := e.host.counts()
+	if pushes != before || closes != 0 {
+		t.Fatalf("%d push(es), %d close(s) for a shed whose gate holds none", pushes-before, closes)
+	}
+	e.m.Close()
+}
+
+// Round 4, G8: when the push that carries the values again (the list
+// trusted again) fails, they stay withheld: status does not say held, and
+// the next publication pushes them again.
+func TestUnwithholdingPushFailureIsRetried(t *testing.T) {
+	e := withheldEnv(t)
+	e.m.ListPublished() // withheld, acknowledged
+	waitDone(t, "ListPublished", e.m.Wait)
+	if w, _, _ := e.m.Store().WithheldState(Inc(e.sh)); !w {
+		t.Fatal("not withheld")
+	}
+	e.known = true
+	e.host.mu.Lock()
+	e.host.pushFailN, e.host.pushFailErr = 1, errors.New("the gate is busy")
+	e.host.mu.Unlock()
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
+	if got := lineState(e.m.Lines(e.sh), "github"); got == config.GateCredentialHeld {
+		t.Fatal("held although the push that carries it failed")
+	}
+	e.m.ListPublished()
+	waitDone(t, "ListPublished", e.m.Wait)
+	n, g := e.lastPush()
+	if g == nil || g.Values == nil || len(g.Values.Values) != 1 {
+		t.Fatalf("not pushed again: %d pushes, the last carries %+v", n, g)
+	}
+	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
+		t.Fatalf("after the retry: github %q", got)
+	}
+	e.m.Close()
+}

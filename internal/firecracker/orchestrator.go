@@ -399,6 +399,13 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 	cleanup.Register("delete instance dir", func() error {
 		return meta.Delete(b.c.cfg.InstanceDir)
 	})
+	// Runs before the instance dir goes (a rollback runs last first): a
+	// failed create keeps no gate credential or value of the shed in the
+	// server's memory (branch review, neon #10).
+	cleanup.Register("forget gate credentials", func() error {
+		b.c.gcred.Forget(incOf(meta))
+		return nil
+	})
 	if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
 		return nil, fmt.Errorf("failed to save metadata: %w", err)
 	}
@@ -544,8 +551,18 @@ func (b *fcCreator) CloneRepo(ctx context.Context, req config.CreateShedRequest,
 	backend.Phase(ctx, "repo")
 	backend.Status(ctx, "Cloning repository...")
 	return vmutil.CloneStep(ctx, agent, req.Repo, func(ctx context.Context) error {
-		return vmutil.CloneRepo(ctx, agent, b.c.serverCfg, req.Repo, req.ServerEnvWithheld(meta.Owner), nil)
+		return vmutil.CloneRepo(ctx, agent, b.c.serverCfg, req.Repo, cloneServerEnvWithheld(req, meta), nil)
 	})
+}
+
+// cloneServerEnvWithheld reports whether the clone of the shed meta records
+// is given none of the server's env_file variables: as the request says
+// (ServerEnvWithheld), and for a shed the create made gated whatever the
+// request's network named (its "" is the server's default_profile, which
+// AllocateNetwork resolved into meta), plan 045 P6.
+func cloneServerEnvWithheld(req config.CreateShedRequest, meta *Metadata) bool {
+	return req.ServerEnvWithheld(meta.Owner) ||
+		config.EffectiveNetworkProfile(meta.NetworkProfile) == config.NetworkProfileGated
 }
 
 // RunProvisioning runs the shed's hooks as the install step.

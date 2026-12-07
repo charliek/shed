@@ -370,8 +370,23 @@ func newValuesFixture(t *testing.T, version int, answer func(*delivery.Request) 
 func valuesRequest(reason string, names []string, apply func(context.Context, []gatecred.Value) error) gatecred.ValuesRequest {
 	return gatecred.ValuesRequest{
 		Shed: gatecred.Incarnation{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
-		ID:   "boxid", User: "alice", Origin: delivery.OriginLocal, Reason: reason, Seq: 1, Names: names, Apply: apply,
+		ID:   "boxid", User: "alice", Origin: delivery.OriginLocal, Reason: reason, Seq: 1, Credentials: storedMetas(names...), Apply: apply,
 	}
+}
+
+// storedMetas are the shed's stored gate credentials of names, with the
+// rules sentinelAnswer gives them.
+func storedMetas(names ...string) []gatecred.Meta {
+	rules := map[string][]policy.CredentialRule{
+		"github":   {{Host: "api.git.example.test", Header: "Authorization", Scheme: "bearer"}},
+		"model":    {{Host: "api.model.example.test", Header: "x-api-key", Scheme: "raw"}},
+		"new-name": {{Host: "new.example.test", Header: "Authorization", Scheme: "bearer"}},
+	}
+	var out []gatecred.Meta
+	for _, n := range names {
+		out = append(out, gatecred.Meta{Name: n, Placeholder: "shedgate_" + (n + strings.Repeat("a", 32))[:32], Rules: rules[n]})
+	}
+	return out
 }
 
 // sentinelAnswer answers with an item whose body holds a sentinel and with
@@ -449,6 +464,52 @@ func TestValuesRequestStartAndRefresh(t *testing.T) {
 				t.Fatalf("the log holds an item body or a value: %q", logs.String())
 			}
 		})
+	}
+}
+
+// TestValuesRequestKeepsOnlyTheStoredRules (branch review #2): a start or
+// refresh answer's value is taken only for a credential whose rules equal
+// the shed's stored ones (as a set). The source that now binds github to
+// another host (its config edited, its key rotated, before any provision)
+// gets no value taken for github, which stays missing until the next
+// provision; model, unchanged, is taken. The log names the credential,
+// never a value.
+func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
+	logs := captureLog(t)
+	f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+	var got []gatecred.Value
+	r := valuesRequest(gatecred.ReasonRefresh, []string{"github", "model"}, func(_ context.Context, v []gatecred.Value) error {
+		got = v
+		return nil
+	})
+	// The shed has github bound to its former host.
+	r.Credentials[0].Rules = []policy.CredentialRule{{Host: "old.git.example.test", Header: "Authorization", Scheme: "bearer"}}
+	if err := f.req.RequestValues(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "model" {
+		t.Fatalf("applied %v, want model alone", got)
+	}
+	if !strings.Contains(logs.String(), "gate credential github to other rules") {
+		t.Fatalf("the log does not name the changed credential: %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "ghp_Fixture") || strings.Contains(logs.String(), "api.git.example.test") {
+		t.Fatalf("the log holds a value or a rule: %q", logs.String())
+	}
+	// The same rules in another order, or a header in another case, are
+	// the same rules.
+	two := []policy.CredentialRule{{Host: "api.git.example.test", Header: "authorization", Scheme: "Bearer"}}
+	r = valuesRequest(gatecred.ReasonRefresh, []string{"github"}, func(_ context.Context, v []gatecred.Value) error {
+		got = v
+		return nil
+	})
+	r.Credentials[0].Rules = two
+	f2 := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+	if err := f2.req.RequestValues(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "github" {
+		t.Fatalf("applied %v, want github", got)
 	}
 }
 

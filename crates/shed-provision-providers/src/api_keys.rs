@@ -103,7 +103,8 @@ desktop_provider!(
     /// The `api-keys` provider.
     ApiKeys,
     ApiKeysSettings,
-    bind = bind
+    bind = bind,
+    protect = protect
 );
 
 /// The problem that holds craze's file back while any `[[api-keys.gate]]`
@@ -149,30 +150,84 @@ fn bind(settings: &ApiKeysSettings, inputs: &Inputs, c: &mut Contribution) {
     }
 }
 
+/// A UTF-8 byte order mark, as an editor may put at a file's start.
+const BOM: char = '\u{feff}';
+
 /// The variable a line sets, as a person may have written it: its key with
-/// white space and one leading `export ` taken off.
+/// white space, a byte order mark, one leading `export ` and one pair of
+/// matching quotes around it taken off.
 fn line_variable(key: &str) -> &str {
-    let k = key.trim();
-    match k.strip_prefix("export") {
-        Some(rest) if rest.starts_with(|c: char| c.is_ascii_whitespace()) => rest.trim_start(),
+    let edge = |c: char| c.is_whitespace() || c == BOM;
+    let k = key.trim_matches(edge);
+    let k = match k.strip_prefix("export") {
+        Some(rest) if rest.starts_with(|c: char| c.is_whitespace()) => {
+            rest.trim_start_matches(edge)
+        }
         _ => k,
-    }
+    };
+    QUOTES
+        .iter()
+        .find_map(|&q| {
+            k.strip_prefix(q)
+                .and_then(|r| r.strip_suffix(q))
+                .filter(|_| k.len() >= 2)
+        })
+        .map_or(k, |inner| inner.trim_matches(edge))
 }
 
-/// Protects each way `value` could be written into another file: as it is,
-/// trimmed, and trimmed of one pair of quotes.
+/// The quotes a dotenv reader takes a value out of.
+const QUOTES: [char; 3] = ['"', '\'', '`'];
+
+/// Protects each way `value` (everything after a marked line's separator)
+/// could be read as the variable's value by another reader of the file, and
+/// so written into another file: as it is; trimmed; before an inline
+/// comment (`#`, as dotenv ends an unquoted value at one) and before a
+/// trailing `;`, each trimmed; and, of each of those that starts with a
+/// quote, what lies inside the first pair (to the next quote, and to the
+/// next one not escaped by `\`, as written and with `\"` and `\\`
+/// unescaped). A superset of what any reader takes is protected: never less
+/// than the binder binds, which is the value as it is.
 fn protect_value(value: &str, protected: &mut Protected) {
     protected.add(value);
     let t = value.trim();
-    protected.add(t);
-    for q in ['"', '\''] {
-        if let Some(inner) = t
-            .strip_prefix(q)
-            .and_then(|r| r.strip_suffix(q))
-            .filter(|_| t.len() >= 2)
-        {
-            protected.add(inner.trim());
+    let mut shapes = vec![t];
+    if let Some(i) = t.find('#') {
+        shapes.push(t[..i].trim());
+    }
+    for i in 0..shapes.len() {
+        let s = shapes[i].trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+        shapes.push(s);
+    }
+    for s in shapes {
+        protected.add(s);
+        let Some(q) = s.chars().next().filter(|c| QUOTES.contains(c)) else {
+            continue;
+        };
+        let rest = &s[q.len_utf8()..];
+        // To the next quote, or to the end when there is none.
+        let naive = rest.find(q).map_or(rest, |j| &rest[..j]);
+        protected.add(naive);
+        protected.add(naive.trim());
+        // To the next quote no backslash escapes.
+        let mut end = rest.len();
+        let mut escaped = false;
+        for (j, c) in rest.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                c if c == q => {
+                    end = j;
+                    break;
+                }
+                _ => {}
+            }
         }
+        let inner = &rest[..end];
+        protected.add(inner);
+        protected.add(inner.trim());
+        let unescaped = inner.replace("\\\"", "\"").replace("\\\\", "\\");
+        protected.add(unescaped.trim());
+        protected.add(unescaped);
     }
 }
 
@@ -199,32 +254,66 @@ fn protect_marked(bytes: &[u8], marked: &[&str], protected: &mut Protected) {
     if marked.is_empty() {
         return;
     }
-    for raw in bytes.split(|&b| b == b'\n') {
-        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+    // A line ends at `\n`, `\r\n` or a lone `\r` (as an old Mac editor
+    // writes it): the binder's lines (split at `\n`, one `\r` before it
+    // dropped) hold no `\r` it accepts, so this splits them alike.
+    for line in bytes.split(|&b| b == b'\n' || b == b'\r') {
+        // A byte order mark (on the first line, or any) is not part of it.
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         let t = line.trim_ascii_start();
         if t.is_empty() || t.starts_with(b"#") {
             continue;
         }
-        let Some(eq) = line.iter().position(|&b| b == b'=') else {
-            continue;
-        };
-        let (key, value) = (&line[..eq], &line[eq + 1..]);
-        let Ok(key) = std::str::from_utf8(key) else {
-            // A marked variable is ASCII: this line sets none.
-            continue;
-        };
-        if !marked.contains(&line_variable(key)) {
-            continue;
-        }
-        match std::str::from_utf8(value) {
-            Ok(v) => protect_value(v, protected),
-            Err(_) => {
-                for chunk in value.utf8_chunks() {
-                    protect_value(chunk.valid(), protected);
+        // `KEY=value` as the binder reads it, and `KEY: value`, which some
+        // dotenv readers take too.
+        for sep in *b"=:" {
+            let Some(at) = line.iter().position(|&b| b == sep) else {
+                continue;
+            };
+            let (key, value) = (&line[..at], &line[at + 1..]);
+            let Ok(key) = std::str::from_utf8(key) else {
+                // A marked variable is ASCII: this split names none.
+                continue;
+            };
+            if !marked.contains(&line_variable(key)) {
+                continue;
+            }
+            match std::str::from_utf8(value) {
+                Ok(v) => protect_value(v, protected),
+                Err(_) => {
+                    for chunk in value.utf8_chunks() {
+                        protect_value(chunk.valid(), protected);
+                    }
                 }
             }
         }
     }
+}
+
+/// The values the settings mark for the gate, read from the env files as
+/// [`gather`] reads them, for a delivery api-keys is not asked for (its
+/// `only` leaves it out, or the budget ran out first): another provider may
+/// still copy an env file, or have drafted an item holding a key before the
+/// budget ran out (R0). The files are read past the budget: each is a local
+/// read of at most [`MAX_FILE_BYTES`]. A file that cannot be read protects
+/// nothing and is no problem here; in one assembly, a provider that copies
+/// it gets the same failure, or the same bytes.
+pub fn protect(
+    settings: &ApiKeysSettings,
+    _ctx: &Context<'_>,
+    reader: &dyn Reader,
+) -> Option<Protected> {
+    let mut protected = Protected::default();
+    let marked: Vec<&str> = settings.gate.iter().map(|e| e.variable.as_str()).collect();
+    if marked.is_empty() {
+        return Some(protected);
+    }
+    for path in &settings.env_files {
+        if let Ok(f) = reader.read_file(&reader.expand(path), MAX_FILE_BYTES) {
+            protect_marked(&f.bytes, &marked, &mut protected);
+        }
+    }
+    Some(protected)
 }
 
 /// The variables of one env file's text, and its problems. (Its marked
@@ -321,7 +410,14 @@ pub fn gather(
         let f = match read_setting_file(ctx, reader, path, MAX_FILE_BYTES, &what) {
             Ok(f) => f,
             Err(e) => {
-                problems.extend(e.problems);
+                // Not read here (the budget out, or a failure): `protect`
+                // reads it again, past the budget, and in one assembly a
+                // failure is the same failure.
+                problems.extend(
+                    e.problems
+                        .into_iter()
+                        .map(|p| p.leaving_marks_unread(!marked.is_empty())),
+                );
                 continue;
             }
         };
@@ -377,6 +473,102 @@ pub fn build(inputs: &Inputs, _ctx: &Context<'_>) -> Contribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn protected_by(text: &[u8], variable: &str) -> Vec<String> {
+        let mut p = Protected::default();
+        protect_marked(text, &[variable], &mut p);
+        p.values().to_vec()
+    }
+
+    /// Branch review (neon 3): the shapes dotenv readers take a value out
+    /// of. Each line's bare key is protected, though the binder binds none
+    /// of them as the bare key (a byte order mark breaks the name; a comment,
+    /// a `;` or quotes stay in the value it binds).
+    #[test]
+    fn every_dotenv_shape_protects_the_bare_value() {
+        const K: &str = "sk-ant-SENTINELshape-0001";
+        for line in [
+            format!("\u{feff}ANTHROPIC_API_KEY={K}\n"),
+            format!("\u{feff}export ANTHROPIC_API_KEY=\"{K}\"\r\n"),
+            format!("ANTHROPIC_API_KEY=\"{K}\" # prod"),
+            format!("ANTHROPIC_API_KEY='{K}'\t# prod"),
+            format!("ANTHROPIC_API_KEY={K} # prod"),
+            format!("ANTHROPIC_API_KEY={K}\t#prod"),
+            format!("ANTHROPIC_API_KEY={K}#prod"),
+            format!("export ANTHROPIC_API_KEY=\"{K}\";"),
+            format!("export ANTHROPIC_API_KEY={K};"),
+            format!("export ANTHROPIC_API_KEY='{K}' ; # c"),
+            format!("ANTHROPIC_API_KEY = `{K}`"),
+            format!("ANTHROPIC_API_KEY=\"{K}"),
+            format!("ANTHROPIC_API_KEY: {K}"),
+            format!("ANTHROPIC_API_KEY: \"{K}\" # c"),
+            format!("  export\tANTHROPIC_API_KEY=\"{K}\"  "),
+            // Round 4, R5: lone `\r` line ends, and a quoted key.
+            format!("OTHER=x\rANTHROPIC_API_KEY={K}\rMORE=y"),
+            format!("# old mac\rANTHROPIC_API_KEY=\"{K}\" # prod\r"),
+            format!("\"ANTHROPIC_API_KEY\"={K}"),
+            format!("export 'ANTHROPIC_API_KEY'=\"{K}\";"),
+            format!("\u{feff}\"ANTHROPIC_API_KEY\": {K}"),
+        ] {
+            let p = protected_by(line.as_bytes(), "ANTHROPIC_API_KEY");
+            assert!(p.iter().any(|v| v == K), "{line:?}: {}", p.len());
+        }
+        // A value with an escaped quote: as written, and as a reader
+        // unescapes it.
+        let p = protected_by(
+            br#"ANTHROPIC_API_KEY="sk-a\"b-SENTINEL" # c"#,
+            "ANTHROPIC_API_KEY",
+        );
+        for v in [r#"sk-a\"b-SENTINEL"#, r#"sk-a"b-SENTINEL"#] {
+            assert!(p.iter().any(|x| x == v), "{v}");
+        }
+        // Another variable's line protects nothing.
+        assert!(protected_by(
+            format!("OTHER_KEY=\"{K}\" # c").as_bytes(),
+            "ANTHROPIC_API_KEY"
+        )
+        .is_empty());
+    }
+
+    /// The binder and the protector agree: every value the binder binds
+    /// from a line is protected by that line, whatever its shape.
+    #[test]
+    fn whatever_the_binder_binds_is_protected() {
+        let lines = [
+            "K1=plain-value-0001",
+            "K1=\"quoted value\" # comment",
+            "K1='single' ;",
+            "K1=a=b=c",
+            "K1=has#hash",
+            "K1=x # y",
+            "K1=`tick`",
+            "K1=\\\"esc\\\"",
+            "K1=v;",
+            "K1= lead",
+            "K1=trail ",
+            "K1=caf\u{e9}-\u{1f511}",
+            "K1=:colon",
+            "K1=\"unclosed",
+            // Round 4, R5: line ends and a quoted key.
+            "K1=crlf\r",
+            "K1=cr\rK2=next",
+            "\"K1\"=quoted-key",
+        ];
+        let mut bound = 0;
+        for line in lines {
+            let (mut env, mut problems) = (Vec::new(), Vec::new());
+            parse_env_file(0, line, &mut env, &mut problems);
+            let p = protected_by(line.as_bytes(), "K1");
+            for e in &env {
+                assert_eq!(e.variable, "K1");
+                assert!(p.contains(&e.value), "{line:?}");
+                bound += 1;
+            }
+        }
+        // Refused: the two with a space at an edge, a value holding a lone
+        // `\r` and a quoted name.
+        assert_eq!(bound, lines.len() - 4);
+    }
 
     #[test]
     fn debug_carries_no_value() {

@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1041,6 +1042,73 @@ func TestKeepAtTheGate(t *testing.T) {
 	}
 }
 
+// Branch review #1: "keep" carries a value only to a credential bound
+// exactly as before (the same placeholder and rules): the same name with
+// another host, header, scheme or placeholder loses its value, so neither
+// an old value reaches the credential's new host nor a value follows a
+// rule the credential no longer has. The others keep theirs.
+func TestKeepDropsAValueWhoseBindingChanged(t *testing.T) {
+	moved := func(c []policy.Credential) []policy.Credential {
+		out := slices.Clone(c)
+		out[0] = policy.Credential{Name: "forge", Placeholder: phForge, Rules: []policy.CredentialRule{
+			{Host: "alt.example.test", Header: "Authorization", Scheme: "bearer"},
+		}}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		creds func([]policy.Credential) []policy.Credential
+		kept  string
+	}{
+		{"the same rules in another order", func(c []policy.Credential) []policy.Credential {
+			out := slices.Clone(c)
+			out[0].Rules = []policy.CredentialRule{out[0].Rules[1], out[0].Rules[0]}
+			return out
+		}, "forge,model,pages"},
+		{"the same name, another host", moved, "model,pages"},
+		{"a rule added", func(c []policy.Credential) []policy.Credential {
+			out := slices.Clone(c)
+			out[0].Rules = append(slices.Clone(out[0].Rules), policy.CredentialRule{Host: "alt.example.test", Header: "Authorization", Scheme: "bearer"})
+			return out
+		}, "model,pages"},
+		{"another header", func(c []policy.Credential) []policy.Credential {
+			out := slices.Clone(c)
+			out[1].Rules = []policy.CredentialRule{{Host: "api.example.test", Header: "x-other-key", Scheme: "raw"}}
+			return out
+		}, "forge,pages"},
+		{"another placeholder", func(c []policy.Credential) []policy.Credential {
+			out := slices.Clone(c)
+			out[2].Placeholder = "shedgate_" + strings.Repeat("q", 32)
+			return out
+		}, "forge,model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := newCredEnv(t, false)
+			ce.dns.setA("alt.example.test", 300, "127.0.0.1")
+			st := ce.loadStd()
+			s := st
+			s.Policy = credPolicy(t, false, stdEntries(), tc.creds(stdCreds()))
+			s.Credentials = &CredentialSet{Keep: true}
+			if r := ce.setState(map[netip.Addr]ShedState{loopback: s}).Sheds[loopback]; r.State != ShedLoaded {
+				t.Fatalf("%+v", r)
+			}
+			if got := strings.Join(ce.g.Status()[loopback].Credentials, ","); got != tc.kept {
+				t.Fatalf("kept %q, want %q", got, tc.kept)
+			}
+			if tc.kept != "model,pages" {
+				return
+			}
+			// The moved credential's placeholder to its new host passes as
+			// it is: the old value never reaches alt.example.test.
+			c := ce.client("listener", loopback, false)
+			do(t, c, http.MethodGet, "https://alt.example.test/moved", map[string][]string{"Authorization": {"Bearer " + phForge}})
+			if got := ce.lastTo(t, "/moved"); got.header.Get("Authorization") != "Bearer "+phForge {
+				t.Fatalf("the old value followed the credential to its new host: %q", got.header.Get("Authorization"))
+			}
+		})
+	}
+}
+
 // R14 on terminated connections.
 func TestTerminatedRevocation(t *testing.T) {
 	openKept := func(t *testing.T, ce *credEnv, fe, name string, insecure bool) (*tls.Conn, *bufio.Reader) {
@@ -1295,5 +1363,275 @@ func TestRevokedHostPoolClosedWithNoGuestConnection(t *testing.T) {
 	}
 	if git.open() == 0 || pool("git.example.test") != git {
 		t.Fatal("git's pool was closed too")
+	}
+}
+
+// Branch review #5: an ordinary request (not a WebSocket) carries the
+// bindings it was swapped by, so a state that removes its credential's
+// binding, or holds no value for it any more, cuts it even while its
+// upstream dial is still pending: once the state is acknowledged the value
+// is never sent. A rotation (another value for the same binding) does not
+// cut an ordinary request.
+func TestOrdinaryRequestCutWhenItsCredentialGoes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(st *ShedState)
+		cut    bool
+	}{
+		// model keeps api.example.test terminated in every case.
+		{"binding removed", func(st *ShedState) { st.Policy = credPolicy(t, false, stdEntries(), stdCreds()[1:]) }, true},
+		{"value removed", func(st *ShedState) { st.Credentials = &CredentialSet{Values: stdValues()[1:]} }, true},
+		{"value rotated", func(st *ShedState) {
+			st.Credentials = &CredentialSet{Values: []CredentialValue{{Name: "forge", Value: valForge + "rotated"}, stdValues()[1], stdValues()[2]}}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := newCredEnv(t, true)
+			st := ce.loadStd()
+			c, err := ce.guestTLS("listener", loopback, "api.example.test", []string{"http/1.1"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			// The request's upstream dial hangs until released.
+			release := make(chan struct{})
+			ce.mu.Lock()
+			ce.dialGate = release
+			ce.mu.Unlock()
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			before := len(ce.dialLog())
+			if _, err := io.WriteString(c, "GET /pending HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer "+phForge+"\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(3 * time.Second); len(ce.dialLog()) == before; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the request never dialled its upstream")
+				}
+			}
+			tc.change(&st)
+			res := ce.setState(map[netip.Addr]ShedState{loopback: st})
+			if tc.cut && res.Closed == 0 {
+				t.Fatalf("the state closed nothing: %+v", res)
+			}
+			// The dial completes after the acknowledgement.
+			ce.mu.Lock()
+			ce.dialGate = nil
+			ce.mu.Unlock()
+			close(release)
+			released = true
+			if !tc.cut {
+				_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				if err != nil {
+					t.Fatalf("the rotated request: %v", err)
+				}
+				_ = body(t, resp)
+				if got := ce.lastTo(t, "/pending").header.Get("Authorization"); got != "Bearer "+valForge {
+					t.Fatalf("the request admitted before the rotation carried %q", got)
+				}
+				return
+			}
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if resp, err := http.ReadResponse(bufio.NewReader(c), nil); err == nil {
+				_ = body(t, resp)
+				if resp.StatusCode == http.StatusOK {
+					t.Fatalf("the cut request was answered %d", resp.StatusCode)
+				}
+			}
+			// Time for a dial that was not cut to reach the upstream.
+			time.Sleep(300 * time.Millisecond)
+			for _, r := range ce.upGot() {
+				if r.path == "/pending" {
+					t.Fatalf("the upstream got the request after the state removed its credential: %q", r.header.Get("Authorization"))
+				}
+			}
+			noSecrets(t, ce)
+		})
+	}
+}
+
+// Branch review (neon #6): a request cut after its upstream answered and
+// before the proxy wrote anything (here: the credential it was swapped by
+// removed in that window) sends the guest nothing of the answer after the
+// state is acknowledged: the answer is refused (ModifyResponse sees the
+// cut; the guest gets the gate's fixed 502 or a reset), HTTP/2 as
+// HTTP/1.1.
+//
+// At "head" the cut comes as the proxy is about to write the answer's head
+// (after ModifyResponse passed it): kill finds no answer begun, so only the
+// writer's latch (killed) stops the head and what follows.
+func TestCutBetweenTheAnswerAndItsHead(t *testing.T) {
+	for _, tc := range []struct {
+		at string
+		h2 bool
+	}{{"answer", true}, {"answer", false}, {"head", true}, {"head", false}} {
+		at, h2 := tc.at, tc.h2
+		t.Run(fmt.Sprintf("%s h2=%v", at, h2), func(t *testing.T) {
+			ce := newCredEnv(t, false)
+			st := ce.loadStd()
+			arrived, proceed := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			hook := func() {
+				once.Do(func() {
+					close(arrived)
+					<-proceed
+				})
+			}
+			if at == "head" {
+				ce.g.hooks.heading.Store(&hook)
+			} else {
+				ce.g.hooks.answered.Store(&hook)
+			}
+			c := ce.client("listener", loopback, h2)
+			type result struct {
+				status int
+				err    error
+			}
+			got := make(chan result, 1)
+			go func() {
+				req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/answered", nil)
+				req.Header.Set("Authorization", "Bearer "+phForge)
+				resp, err := c.Do(req)
+				if err != nil {
+					got <- result{err: err}
+					return
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				got <- result{status: resp.StatusCode}
+			}()
+			select {
+			case <-arrived:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the upstream never answered")
+			}
+			// forge goes; model keeps api.example.test terminated.
+			st.Policy = credPolicy(t, false, stdEntries(), stdCreds()[1:])
+			if res := ce.setState(map[netip.Addr]ShedState{loopback: st}); res.Closed == 0 {
+				t.Fatalf("the state closed nothing: %+v", res)
+			}
+			close(proceed)
+			select {
+			case r := <-got:
+				if r.err == nil && r.status != http.StatusBadGateway {
+					t.Fatalf("the guest got the answer (%d) after the state removed its credential", r.status)
+				}
+				if at == "head" && r.err == nil {
+					t.Fatalf("the guest got a head (%d) written after the cut", r.status)
+				}
+				// On h2 the stream alone is cut: an answer refused before
+				// anything was written is the gate's fixed 502.
+				if at == "answer" && h2 && (r.err != nil || r.status != http.StatusBadGateway) {
+					t.Fatalf("an answer cut before its head: %d %v, want the fixed 502", r.status, r.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request neither ended nor was answered")
+			}
+		})
+	}
+}
+
+// Branch review (neon #2): an HTTP/2 or HTTP/1.1 event stream swapped by a
+// credential is cut when the credential goes while a paths rule keeps its
+// host terminated.
+func TestEventStreamCutWhenItsCredentialGoesBesideAPathRule(t *testing.T) {
+	forgeOnly := []policy.Credential{stdCreds()[0]}
+	entries := []policy.Entry{{Host: "api.example.test", Paths: []string{"/*"}}, entry("git.example.test")}
+	for _, h2 := range []bool{true, false} {
+		for _, what := range []string{"credential removed", "value removed"} {
+			t.Run(fmt.Sprintf("h2=%v %s", h2, what), func(t *testing.T) {
+				ce := newCredEnv(t, false)
+				st := ce.shedState(loopback, alpha, false, entries, forgeOnly, []CredentialValue{{Name: "forge", Value: valForge}})
+				if r := ce.setState(map[netip.Addr]ShedState{loopback: st}).Sheds[loopback]; r.State != ShedLoaded {
+					t.Fatalf("load: %+v", r)
+				}
+				c := ce.client("listener", loopback, h2)
+				c.Timeout = 0
+				req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/stream", nil)
+				req.Header.Set("Authorization", "Bearer "+phForge)
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				br := bufio.NewReader(resp.Body)
+				if line, err := br.ReadString('\n'); err != nil || line != "data: 0\n" {
+					t.Fatalf("first event %q %v", line, err)
+				}
+				if got := ce.lastTo(t, "/stream").header.Get("Authorization"); got != "Bearer "+valForge {
+					t.Fatalf("the stream was not swapped: %q", got)
+				}
+				if what == "credential removed" {
+					st.Policy = credPolicy(t, false, entries, nil)
+				} else {
+					st.Credentials = &CredentialSet{Values: []CredentialValue{}}
+				}
+				if res := ce.setState(map[netip.Addr]ShedState{loopback: st}); res.Closed == 0 {
+					t.Fatalf("the state closed nothing: %+v", res)
+				}
+				ended := make(chan error, 1)
+				go func() {
+					for {
+						if _, err := br.ReadString('\n'); err != nil {
+							ended <- err
+							return
+						}
+					}
+				}()
+				select {
+				case <-ended:
+				case <-time.After(3 * time.Second):
+					t.Fatal("the stream outlived the removal of its credential")
+				}
+			})
+		}
+	}
+}
+
+// Branch re-review (G3): the watchdog that fires as the proxy is about to
+// write an answer's head (the answer passed ModifyResponse, nothing is
+// written yet) latches the cut before it reads whether the answer began:
+// the head never reaches the guest, and the stream is reset. Another
+// stream keeps the connection busy, so the request's own watchdog, not the
+// connection's idle limit, is what fires.
+func TestWatchdogAtTheAnswersHead(t *testing.T) {
+	const idle = 300 * time.Millisecond
+	ce := newCredEnv(t, false, func(c *Config) { c.Limits.StreamIdleTimeout = idle })
+	ce.loadStd()
+	c := ce.client("listener", loopback, true)
+	c.Timeout = 0
+	busy, _ := http.NewRequest(http.MethodGet, "https://api.example.test/stream", nil)
+	bresp, err := c.Do(busy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bresp.Body.Close()
+	br := bufio.NewReader(bresp.Body)
+	if _, err := br.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = io.Copy(io.Discard, br) }()
+	var once sync.Once
+	hook := func() {
+		// Idle at the head for longer than the limit: the request's
+		// watchdog fires here.
+		once.Do(func() { time.Sleep(3 * idle) })
+	}
+	ce.g.hooks.heading.Store(&hook)
+	// An answer whose body is already whole upstream (the proxy could
+	// copy it all after a cancel that came too late).
+	req, _ := http.NewRequest(http.MethodGet, "https://api.example.test/answered", nil)
+	resp, err := c.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("the guest got the head (%d) of an answer the watchdog cut", resp.StatusCode)
+	}
+	if bresp.ProtoMajor != 2 {
+		t.Fatalf("the busy stream is HTTP/%d", bresp.ProtoMajor)
 	}
 }

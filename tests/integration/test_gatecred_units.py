@@ -1423,3 +1423,27 @@ def test_server_mounts_and_the_guest_mount_table():
     assert GC.pick_mount(m) == "data"
     assert GC.pick_mount({"gh": m["gh"]}) == "gh"
     assert GC.pick_mount({}) is None
+    # Only a mount whose source exists on the host, when that is known.
+    assert GC.pick_mount(m, {"gh": True, "data": False}) == "gh"
+    assert GC.pick_mount(m, {"gh": True, "data": True}) == "data"
+    assert GC.pick_mount(m, {"gh": False, "data": None}) is None
+    assert GC.pick_mount(m, {}) is None
+    assert GC.unknown_mount_sources({"gh": True, "data": None, "x": None}) == ["data", "x"]
+    assert GC.unknown_mount_sources({"gh": True, "data": False}) == []
+
+
+def test_vz_switcher_raises_when_the_server_never_answers():
+    """Branch review (neon #10): a switch whose server never answers
+    `shed list` within the timeout raises, instead of measuring against a
+    server that is not up."""
+    sw = object.__new__(M.VzSwitcher)
+    sw.server_name = "scratch"
+    clock = [0.0]
+
+    def sleep(s: float) -> None:
+        clock[0] += s
+
+    with pytest.raises(RuntimeError, match="did not answer"):
+        sw.wait_ready("new", timeout=5, sleep=sleep, now=lambda: clock[0], probe=lambda: False)
+    answers = iter([False, False, True])
+    sw.wait_ready("new", timeout=5, sleep=sleep, now=lambda: clock[0], probe=lambda: next(answers))

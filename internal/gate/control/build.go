@@ -35,6 +35,10 @@ type ShedGate struct {
 	// of the request whose answer Values carries, which the server takes
 	// back once the gate acknowledged them (lifecycle.Manager.Pushed).
 	Seq uint64
+	// Withheld is the server's own bookkeeping, never sent: this state
+	// withholds the shed's gate credentials (none carried), which counts
+	// only once the gate acknowledged it (lifecycle.Manager.Pushed).
+	Withheld bool
 }
 
 // BuiltState is a set_state BuildSetState assembled.

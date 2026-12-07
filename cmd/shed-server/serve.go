@@ -25,6 +25,7 @@ import (
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/firecracker"
+	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/plugin"
@@ -246,7 +247,19 @@ var serveCmd = &cobra.Command{
 	RunE:  runServe,
 }
 
+// refuseCoreDumps is gate.RefuseCoreDumps (tests replace it).
+var refuseCoreDumps = gate.RefuseCoreDumps
+
 func runServe(cmd *cobra.Command, args []string) error {
+	// The server holds gated sheds' gate credential values in memory for
+	// their boots (plan 045 G10, P16): no core file, and (Linux) not
+	// dumpable, from before any answer or value can arrive. A child it
+	// starts (firecracker, vfkit, shed-gate) inherits only the zero core
+	// limit; execve makes it dumpable again.
+	if err := refuseCoreDumps(); err != nil {
+		return err
+	}
+
 	// Load configuration. Validation stats kernel_path, initrd_path and
 	// local image paths, so an unreadable volume can stall it (#304).
 	stopWatch := stallwatch.Watch("loading the config, which also checks kernel_path, initrd_path and local image paths", configWatchPath())
@@ -1432,15 +1445,14 @@ func attachAuditLog(l *audit.Log, apiServer *api.Server, sshServer *sshd.Server)
 
 // onPublication makes every publication of rt's list (a pull, the end of
 // its trust time, a withdrawal) close the SSH connections of users the new
-// state no longer has, and every trusted one push again the gate
-// credentials withheld while the list was not trusted (gc; nil: none, plan
-// 045).
+// state no longer has, and check again the gated sheds of that service's
+// users (gc; nil: none, plan 045 P13): a trusted list without a shed's
+// user clears its gate credentials, one not trusted withholds them from
+// the gate (never clears), and a trusted one pushes again those withheld.
 func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager) {
 	rt.SetPublicationHook(func(p directory.Publication) {
 		s.CloseConnectionsExcept(p.Has)
-		if p.Trusted {
-			gc.ListTrusted()
-		}
+		gc.ListPublished()
 	})
 }
 

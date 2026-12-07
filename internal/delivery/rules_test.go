@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -280,6 +281,50 @@ func TestParseRecordStrict(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := ParseRecord([]byte(c.body)); (err == nil) != c.ok {
 				t.Errorf("err %v, want ok %v", err, c.ok)
+			}
+		})
+	}
+}
+
+// TestVersion2LocationsKeepTheirVocabulary (branch review #9): version 2's
+// vocabulary is unchanged by version 3, so a version 3 name (gate, rules,
+// host, ...) in an answer to a version 2 request is written * in the
+// refusal's location, as it always was; in an answer to a version 3
+// request it is written as itself.
+func TestVersion2LocationsKeepTheirVocabulary(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	gate := `[{"name":"forge","value":"SENTINELgateValueQQQQ","rules":[{"host":"api.example.test","header":"Authorization","scheme":"bearer"}]}]`
+	cases := []struct {
+		name       string
+		body       string
+		rule       Rule
+		v2, v3     string // the location under each version
+		v3Accepted bool
+	}{
+		{"gate at the top", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"gate":` + gate + `}`, RuleUnknownMember, "*", "", true},
+		{"rules at the top", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"rules":1}`, RuleUnknownMember, "*", "rules", false},
+		{"host twice at the top", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"host":1,"host":2}`, RuleDuplicateMember, "*", "host", false},
+		{"scheme null", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"scheme":null}`, RuleNullValue, "*", "scheme", false},
+		{"username in a problem", `{"version":%d,"id":"` + id + `","items":[],"problems":[{"provider":"p","message":"m","username":"u"}]}`, RuleUnknownMember, "problems[0].*", "problems[0].username", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, r := ParseAnswer([]byte(fmt.Sprintf(c.body, 2)), &Request{ID: id, Version: Version})
+			if r == nil || r.Rule != c.rule || r.Where != c.v2 {
+				t.Fatalf("version 2: got %v, want %s at %s", r, c.rule, c.v2)
+			}
+			if got, want := r.Error(), "refused: "+string(c.rule)+" at "+c.v2; got != want {
+				t.Fatalf("version 2: %q, want %q", got, want)
+			}
+			_, r = ParseAnswer([]byte(fmt.Sprintf(c.body, 3)), &Request{ID: id, Version: VersionGate})
+			if c.v3Accepted {
+				if r != nil {
+					t.Fatalf("version 3: refused %v", r)
+				}
+				return
+			}
+			if r == nil || r.Rule != c.rule || r.Where != c.v3 {
+				t.Fatalf("version 3: got %v, want %s at %s", r, c.rule, c.v3)
 			}
 		})
 	}

@@ -203,7 +203,7 @@ Values are held in memory, at the gate and in the server, and nowhere on disk. T
 | The account service's user list is not trusted | The values are withheld from the gate, never cleared, and pushed again once the list is trusted |
 | `shed assign`, or a change of the shed's user | The values are cleared |
 
-A start asks for values only, from the user's machine source and only on a v3 stream. It writes no file: files change only at create and `shed provision`, and a credential the shed did not already have is ignored until `shed provision`. The request uses at most half of the user's request slots, so it never keeps a `shed provision` out. While the desktop is offline, the shed starts and its tools fail upstream with a 401.
+A start asks for values only, from the user's machine source and only on a v3 stream. It writes no file: files change only at create and `shed provision`, and a credential the shed did not already have is ignored until `shed provision`. So is a credential whose hosts or headers the source changed under the same name (a `host` edited in `delivery.toml`, say): the server takes no value for it, and `shed network show` says `missing` until `shed provision` binds it to its new rules. The old value is not kept for it either, so neither the old nor the new value reaches a host the credential no longer names. The request uses at most half of the user's request slots, so it never keeps a `shed provision` out. While the desktop is offline, the shed starts and its tools fail upstream with a 401.
 
 ## A 401 from a tool
 
@@ -211,7 +211,7 @@ A 401 from a gated shed's tool means the upstream saw the placeholder, or no cre
 
 | Check | Fix |
 |---|---|
-| `shed network show` says `missing` | The desktop is offline, or the source answered without that credential. Bring it online; `shed provision <name>` |
+| `shed network show` says `missing` | The desktop is offline, the source answered without that credential, or it changed the credential's hosts since the last `shed provision`. Bring it online; `shed provision <name>` |
 | The state is `host not allowed` for the host the tool calls | Add the host to a rule set. A rule set is fixed when the shed is created, so create a new shed |
 | The tool sends the key to a host the credential is not bound to | The placeholder goes through unchanged and the upstream refuses it. Codex, for one, also sends its key to `chatgpt.com`; that host is not bound, and a 401 there is expected and harmless. Bind another host with an `[[api-keys.gate]]` entry only if the tool needs it |
 | The tool puts the key somewhere other than a header | A key in a URL or a request body is outside what the swap does (see [Limits](#limits)) |

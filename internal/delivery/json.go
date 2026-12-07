@@ -42,6 +42,17 @@ type node struct {
 	b       bool
 	members []member // an object's members, in document order
 	elems   []*node  // an array's elements
+	// known is an object's vocabulary (its document's version's), for its
+	// refusals' locations; nil is version 2's.
+	known map[string]bool
+}
+
+// vocabulary is n's known names (knownNamesFor).
+func (n *node) vocabulary() map[string]bool {
+	if n.known == nil {
+		return knownNamesV2
+	}
+	return n.known
 }
 
 type member struct {
@@ -67,10 +78,16 @@ func (n *node) get(name string) *node {
 // (duplicate_member) or null (null_value), whichever comes first in the
 // text. Member names compare after unescaping.
 func parseDocument(body []byte) (*node, *Refusal) {
+	return parseDocumentIn(body, knownNamesV2)
+}
+
+// parseDocumentIn is parseDocument with the vocabulary its refusals'
+// locations use (knownNamesFor).
+func parseDocumentIn(body []byte, known map[string]bool) (*node, *Refusal) {
 	if !utf8.Valid(body) {
 		return nil, refuse(RuleNotJSON, "")
 	}
-	root, first, err := buildTree(body)
+	root, first, err := buildTree(body, known)
 	if err != nil || unpairedSurrogate(body) {
 		return nil, refuse(RuleNotJSON, "")
 	}
@@ -95,7 +112,7 @@ type frame struct {
 // buildTree builds the tree of body. It returns a syntax error (not_json),
 // or the tree and the first duplicate_member or null_value refusal in
 // document order (nil when there is none).
-func buildTree(body []byte) (*node, *Refusal, error) {
+func buildTree(body []byte, known map[string]bool) (*node, *Refusal, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var stack []*frame
@@ -118,7 +135,7 @@ func buildTree(body []byte) (*node, *Refusal, error) {
 		top := stack[len(stack)-1]
 		switch top.n.kind {
 		case kindObject:
-			where := join(top.where, safeName(top.key))
+			where := join(top.where, safeName(known, top.key))
 			top.n.members = append(top.n.members, member{name: top.key, val: v})
 			top.haveKey = false
 			return where, nil
@@ -152,7 +169,7 @@ func buildTree(body []byte) (*node, *Refusal, error) {
 					return nil, nil, errors.New("object member name is not a string")
 				}
 				if top.seen[name] {
-					note(refuse(RuleDuplicateMember, join(top.where, safeName(name))))
+					note(refuse(RuleDuplicateMember, join(top.where, safeName(known, name))))
 				}
 				top.seen[name] = true
 				top.key, top.haveKey = name, true
@@ -166,7 +183,7 @@ func buildTree(body []byte) (*node, *Refusal, error) {
 				if len(stack)+1 > MaxNesting {
 					return nil, nil, errors.New("nested too deep")
 				}
-				n := &node{kind: kindObject}
+				n := &node{kind: kindObject, known: known}
 				if t == '[' {
 					n = &node{kind: kindArray}
 				}
@@ -204,24 +221,43 @@ func buildTree(body []byte) (*node, *Refusal, error) {
 	return root, first, nil
 }
 
-// knownNames are the member names the contract defines. A refusal's
-// location names only these: any other name is a source's own text, which
-// could be anything, so it is written *.
-var knownNames = func() map[string]bool {
-	m := map[string]bool{}
-	for _, list := range [][]string{answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
+// knownNames are the member names the contract defines, by version. A
+// refusal's location names only these: any other name is a source's own
+// text, which could be anything, so it is written *. The vocabulary is the
+// version's own: version 2's is unchanged by version 3, so a version 3 name
+// (gate, rules, host, ...) in a version 2 answer is written * there, as it
+// always was. Every document but an answer (a request, a record, a
+// lifecycle line) defines no version 3 name, and is read with version 2's.
+var (
+	knownNamesV2 = nameSet(answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
+		recordMembers, StepNames, stepMembers, lastMembers, failureMembers, sourceMembers, rItemMembers)
+	knownNamesV3 = nameSet(answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
 		recordMembers, StepNames, stepMembers, lastMembers, failureMembers, sourceMembers, rItemMembers,
-		gateAnswerMembers, gateMembers, gateRuleMembers} {
+		gateAnswerMembers, gateMembers, gateRuleMembers)
+)
+
+// nameSet is the names of lists, as a set.
+func nameSet(lists ...[]string) map[string]bool {
+	m := map[string]bool{}
+	for _, list := range lists {
 		for _, n := range list {
 			m[n] = true
 		}
 	}
 	return m
-}()
+}
 
-// safeName is name when the contract defines it, else *.
-func safeName(name string) string {
-	if knownNames[name] {
+// knownNamesFor is version's vocabulary (VersionGate's, or version 2's).
+func knownNamesFor(version int) map[string]bool {
+	if version == VersionGate {
+		return knownNamesV3
+	}
+	return knownNamesV2
+}
+
+// safeName is name when known (the vocabulary) holds it, else *.
+func safeName(known map[string]bool, name string) string {
+	if known[name] {
 		return name
 	}
 	return "*"
@@ -305,7 +341,7 @@ func hex4(b []byte) rune {
 func checkMembers(n *node, where string, allowed, required []string) *Refusal {
 	for _, m := range n.members {
 		if !containsT(allowed, m.name) {
-			return refuse(RuleUnknownMember, join(where, safeName(m.name)))
+			return refuse(RuleUnknownMember, join(where, safeName(n.vocabulary(), m.name)))
 		}
 	}
 	for _, name := range required {

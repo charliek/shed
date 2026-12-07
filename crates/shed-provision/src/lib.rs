@@ -61,7 +61,7 @@ pub use answer::{
 };
 pub use bundle::{
     build_answer, build_answer_noted, check_draft, preview, render_git_config, Built, Preview,
-    PreviewItem, ProviderReport, GIT_CONFIG_NAME, GIT_CONFIG_PATH, MAX_NOTES,
+    PreviewItem, ProviderReport, GIT_CONFIG_NAME, GIT_CONFIG_PATH, MAX_NOTES, UNREAD_PROBLEM,
 };
 pub use fingerprint::{fingerprint, fingerprint_body, FingerprintKey};
 pub use gate::{GateCredential, GateRule, GateScheme, Protected};

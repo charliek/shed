@@ -356,6 +356,14 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		}
 		return meta.Delete(b.c.cfg.InstanceDir)
 	})
+	// Runs before the instance dir goes (a rollback runs last first): a
+	// failed create keeps no gate credential or value of the shed in the
+	// server's memory (branch review, neon #10). A kept teardown keeps
+	// the metadata, never the values.
+	cleanup.Register("forget gate credentials", func() error {
+		b.c.gcred.Forget(incOf(meta))
+		return nil
+	})
 	if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
 		return nil, fmt.Errorf("failed to save metadata: %w", err)
 	}

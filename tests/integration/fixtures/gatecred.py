@@ -855,14 +855,25 @@ def mounts_problem(selection, names: Sequence[str] = ()) -> Optional[str]:
 DELIVERY_PATHS = (HOSTS_YML, GIT_CONFIG, ENV_FILE, "/home/shed/.gitconfig", "/home/shed/.docker/config.json")
 
 
-def pick_mount(mounts: Mapping[str, tuple[str, str]]) -> Optional[str]:
+def pick_mount(mounts: Mapping[str, tuple[str, str]],
+               exists: Optional[Mapping[str, Optional[bool]]] = None) -> Optional[str]:
     """A mount to name on a gated shed: the first by name whose target
     neither holds nor is under a delivery path (a mount there is another
-    file system, which the delivery writer refuses), else the first."""
+    file system, which the delivery writer refuses), else the first. With
+    exists (each mount's name to whether its source directory exists on the
+    server's host), only a mount whose source exists is picked: one whose
+    source is absent is skipped by the server, so naming it would prove
+    nothing. None: no mount qualifies."""
     def clear(t: str) -> bool:
         return not any(p == t or p.startswith(t + "/") or t.startswith(p + "/") for p in DELIVERY_PATHS)
-    names = sorted(mounts)
+    names = sorted(n for n in mounts if exists is None or exists.get(n) is True)
     return next((n for n in names if clear(mounts[n][1])), names[0] if names else None)
+
+
+def unknown_mount_sources(exists: Mapping[str, Optional[bool]]) -> list[str]:
+    """The mounts whose source could not be checked on the host (None):
+    the case cannot tell a skipped mount from a missing one, so it fails."""
+    return sorted(n for n, e in exists.items() if e is None)
 
 
 # --- the fake upstream's files -----------------------------------------------------------

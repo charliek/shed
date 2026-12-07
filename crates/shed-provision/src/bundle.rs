@@ -19,9 +19,18 @@
 //!
 //! Gate credentials (contract v3) are settled last ([`build_answer`]),
 //! failing closed (R0): every value a provider read for the gate is
-//! protected whether or not it was bound. Each credential is held to the
-//! contract's rules before it is sent (P5(a)(b)); one that breaks a rule is
-//! not sent, two of one value (or one inside the other) are both not sent,
+//! protected whether or not it was bound, and whether or not the delivery
+//! asked that provider: one its `only` leaves out still protects what its
+//! settings mark ([`Provider::protect`]), since another may copy what holds
+//! it. One too late to start, or one that could not finish reading what it
+//! marks, is asked too:
+//! it reads its local files past the budget (a bounded read), and when what
+//! it marks needs a command that cannot be run (none past the budget), every
+//! item is left out instead (fail closed), with a problem. Each path is read once per
+//! assembly, so what one provider marks is byte for byte what another
+//! copies, even when the file changes meanwhile. Each credential is held to
+//! the contract's rules before it is sent (P5(a)(b)); one that breaks a rule
+//! is not sent, two of one value (or one inside the other) are both not sent,
 //! and every item holding a value not sent is left out. On a v2 request (an
 //! older server, or a stream whose header was stripped) there is no gate:
 //! every item holding any such value is left out, with a `missing_input`
@@ -50,7 +59,7 @@ use crate::limits::{
     MAX_TOTAL_FILE_BYTES, MAX_VALUE_BYTES, MIN_GATE_VALUE_BYTES, VERSION_3,
 };
 use crate::provider::{Context, Draft, GitSection, Provider};
-use crate::reader::Reader;
+use crate::reader::{OnceReader, Reader};
 use crate::request::Request;
 use crate::rules::{Refusal, Rule};
 use crate::substitute::Substituted;
@@ -891,6 +900,11 @@ fn problem(provider: &str, code: ProblemCode, message: &str) -> Problem {
     }
 }
 
+/// The problem of a provider whose gate values could not be read (its
+/// command could not be run, or not in time), so that no item was
+/// delivered: `timed_out` when the budget had run out, else `unreadable`.
+pub const UNREAD_PROBLEM: &str = "the values this provider holds at the gate could not be read, so they could not be kept out of other items; no item was delivered, since any could hold one";
+
 fn assemble(
     ctx: &Context<'_>,
     providers: &[&dyn Provider],
@@ -905,6 +919,11 @@ fn assemble(
     let mut git: Vec<(String, Vec<GitSection>)> = Vec::new();
     let mut gate: Vec<(String, GateCredential)> = Vec::new();
     let mut protected = Protected::default();
+    // Providers not asked whose marked values could not be read in time.
+    let mut unread: Vec<String> = Vec::new();
+    // Each path is read once in this assembly: what one provider marks for
+    // the gate is what another copies, even if the file changes meanwhile.
+    let reader = &OnceReader::new(reader);
 
     // Select first: which providers this delivery asks, by their `only`
     // rules alone.
@@ -931,9 +950,24 @@ fn assemble(
             ));
         }
         if !chosen || late {
+            // Not asked, its marked values are protected all the same (R0):
+            // another provider may copy what holds them.
+            match p.protect(ctx, reader) {
+                Some(pr) => protected.extend(pr),
+                None => unread.push(name),
+            }
             continue;
         }
         let c = p.provide(ctx, reader);
+        // It could not finish reading what it marks (a command that could not
+        // be run, a read refused past the budget): it protects as one not
+        // asked does, and fails closed when it cannot.
+        if c.marks_unread() {
+            match p.protect(ctx, reader) {
+                Some(pr) => protected.extend(pr),
+                None => unread.push(name.clone()),
+            }
+        }
         for pd in &c.problems {
             problems.push(problem(&name, pd.code, &pd.message));
         }
@@ -954,6 +988,21 @@ fn assemble(
         if !c.git_config.is_empty() {
             git.push((name, c.git_config));
         }
+    }
+
+    // A provider's marked values could not be read (a command that could
+    // not be run, or not in time): any item could hold one, so none goes.
+    if !unread.is_empty() {
+        let code = if ctx.out_of_time() {
+            ProblemCode::TimedOut
+        } else {
+            ProblemCode::Unreadable
+        };
+        for name in &unread {
+            problems.push(problem(name, code, UNREAD_PROBLEM));
+        }
+        candidates.clear();
+        git.clear();
     }
 
     if !git.is_empty() {

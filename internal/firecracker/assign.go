@@ -58,6 +58,16 @@ func (c *Client) AssignUser(ctx context.Context, name string, req config.AssignS
 	if c.credMgr != nil && c.credMgr.SetShedUser(name, meta.CreatedAt, req.User) {
 		log.Printf("[%s] now routes credential requests as user %q", name, req.User)
 	}
+	// The gate's supervisor keeps the record the clear pushed (the old
+	// user's): it is given the saved one, so a push built for another shed
+	// meanwhile never checks the new owner's gate credentials against the
+	// old record (branch re-review G2). A failure is logged: such a push
+	// then sends none of them and checks again under this shed's lock.
+	if meta.Status == config.StatusRunning && c.gate != nil && isGated(meta.NetworkProfile) {
+		if err := (gcredHost{c: c}).Push(ctx, metadataToShed(meta)); err != nil {
+			log.Printf("Warning: [%s] the gate was not given the shed's record after its assign: %v", name, err)
+		}
+	}
 	// Read back as what it now is: the user it was bound to (the guard's
 	// WithRequiredUser) is the one this call has just replaced.
 	return c.getShedLocked(backend.WithRequiredUser(ctx, req.User), name)

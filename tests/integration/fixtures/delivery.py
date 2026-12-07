@@ -933,6 +933,16 @@ class SourceIdentity:
     machine_name: str
 
 
+def refuse_fixture_version(path: Union[str, Path]) -> str:
+    """The contract version a refuse fixture's answer is written in."""
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    version = (doc.get("answer") or {}).get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError(f"{path}: the fixture's answer names no version")
+    return str(version)
+
+
 def refsource_argv(binary: Union[str, Path], ident: SourceIdentity, *, items_file: Optional[str] = None,
                    refuse_fixture: Optional[str] = None, silent: bool = False, delay: Optional[float] = None,
                    twice: bool = False, second_connection: bool = False, answer_machine_id: Optional[str] = None,
@@ -961,6 +971,11 @@ def refsource_argv(binary: Union[str, Path], ident: SourceIdentity, *, items_fil
         argv += ["--items", items_file]
     if refuse_fixture:
         argv += ["--refuse-fixture", refuse_fixture]
+        if versions is None:
+            # The fixture's answer is sent as it is, so the stream offers only
+            # its version: a version 2 fixture on a stream that offered 3 is
+            # asked in version 3 and refused on its version, not its rule.
+            versions = refuse_fixture_version(refuse_fixture)
     if silent:
         argv.append("--silent")
     if delay:

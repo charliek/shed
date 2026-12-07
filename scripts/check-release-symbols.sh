@@ -3,9 +3,9 @@
 # seam. Builds the release manifest's whole server matrix the way the release
 # does: every build in .goreleaser.server.yaml (shed, shed-server, shed-gate,
 # shed-agent), for every goos/goarch it ships (darwin/amd64 included), with
-# that build's own env (CGO_ENABLED=0, GOFLAGS=) and no build tags; without
-# -s -w, which would strip the symbol table this reads. It asserts with
-# `go tool nm` that none holds:
+# that build's own env (CGO_ENABLED=0, GOFLAGS=, GOENV=off) and no build
+# tags; without -s -w, which would strip the symbol table this reads. It
+# asserts with `go tool nm` that none holds:
 #
 #   - the active gatetest seam (internal/gate/gatetest's testSeam, decode,
 #     parseTarget: the files built only with the gatetest tag);
@@ -14,10 +14,14 @@
 #     M12's, built only with the tag).
 #
 # It refuses to run with a non-empty GOFLAGS, in the environment or in
-# `go env` (an empty variable falls back to the `go env -w` file, which a
-# release build would then read too), and on a build entry with a key it
+# `go env` (an empty variable falls back to the `go env -w` file), fails a
+# build whose env does not set both GOFLAGS= and GOENV=off (which stops the
+# build reading that file), and refuses a build entry with a key it
 # does not apply (flags, tags, targets, ignore, ...): the matrix it checks
 # must be the one the release builds.
+#
+# It also reads `make -n release` (the local cross-compile): every go build
+# there must set GOFLAGS= and GOENV=off as well.
 #
 # The controls, so the check cannot pass on a name that never matches (all
 # required): shed-server and shed-gate built WITH the tag hold the seam,
@@ -115,6 +119,13 @@ while IFS='|' read -r id main envs goos_list goarch_list; do
 		fail=1
 		;;
 	esac
+	case ",$envs," in
+	*,GOENV=off,*) ;;
+	*)
+		echo "FAIL $MANIFEST build $id: its env does not set GOENV=off ($envs): the go env file would be read"
+		fail=1
+		;;
+	esac
 	IFS=, read -r -a oses <<<"$goos_list"
 	IFS=, read -r -a arches <<<"$goarch_list"
 	for os in "${oses[@]}"; do
@@ -159,7 +170,7 @@ echo "built $built release targets from $MANIFEST"
 # The controls (linux/amd64), every one required.
 for m in shed-server shed-gate; do
 	bin="$out/$m-tagged"
-	build linux/amd64 "./cmd/$m" "$bin" CGO_ENABLED=0,GOFLAGS= gatetest
+	build linux/amd64 "./cmd/$m" "$bin" CGO_ENABLED=0,GOFLAGS=,GOENV=off gatetest
 	symbols "$bin" > "$bin.syms"
 	bad=0
 	for s in "${SEAM[@]}"; do
@@ -181,13 +192,43 @@ else
 	echo "ok   control: shed-server with the tag holds the no-substitution switch"
 fi
 bin="$out/shed-fake-upstream"
-build linux/amd64 ./internal/gate/fakeupstream/cmd/shed-fake-upstream "$bin" CGO_ENABLED=0,GOFLAGS=
+build linux/amd64 ./internal/gate/fakeupstream/cmd/shed-fake-upstream "$bin" CGO_ENABLED=0,GOFLAGS=,GOENV=off
 symbols "$bin" > "$bin.syms"
 if ! holds "$bin.syms" "$FAKE"; then
 	echo "FAIL control: shed-fake-upstream lacks $FAKE"
 	fail=1
 else
 	echo "ok   control: shed-fake-upstream holds its package"
+fi
+
+# `make release` (the local cross-compile) builds the same binaries outside
+# GoReleaser: each of its builds must clear GOFLAGS and read no go env file
+# too. Read from the recipe make would run (make -n builds nothing).
+recipe=$(make -s -n release 2>&1) || {
+	echo "FAIL make -n release: $recipe"
+	fail=1
+	recipe=""
+}
+nbuilds=0
+while IFS= read -r line; do
+	case "$line" in
+	*"go build"*) ;;
+	*) continue ;;
+	esac
+	nbuilds=$((nbuilds + 1))
+	case " $line" in
+	*" GOFLAGS= "*"GOENV=off "*"go build"*) ;;
+	*)
+		echo "FAIL make release: a build does not set GOFLAGS= and GOENV=off: ${line%% -ldflags*}"
+		fail=1
+		;;
+	esac
+done <<<"$recipe"
+if [ "$nbuilds" -eq 0 ] && [ -n "$recipe" ]; then
+	echo "FAIL make -n release shows no go build: the recipe read is not the release's"
+	fail=1
+elif [ "$nbuilds" -gt 0 ]; then
+	echo "ok   make release: its $nbuilds builds set GOFLAGS= and GOENV=off"
 fi
 
 if [ "$fail" -ne 0 ]; then

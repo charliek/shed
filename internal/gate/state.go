@@ -186,13 +186,18 @@ type tracked struct {
 	isolated bool
 	dst      netip.AddrPort
 	// terminated: a TLS connection (or a request on one) the gate
-	// terminated; binds: the credential bindings a WebSocket's upgrade was
-	// swapped by (the rule and the value). A state change that turns the
-	// host from terminated to passed through (or back), or removes or
-	// changes one of binds (the rule, or the value), revokes it (R14, plan
-	// 045 P9).
-	terminated bool
-	binds      []boundHeader
+	// terminated; binds: the credential bindings a request (a WebSocket's
+	// upgrade included) was swapped by (the rule and the value). A state
+	// change that turns the host from terminated to passed through (or
+	// back), removes one of binds' rules, or holds no value for its
+	// credential any more revokes it (R14, plan 045 P9): it is cancelled
+	// before the state is acknowledged, though a write already under way
+	// may finish, to the host the value was bound to. With exactValues
+	// (a WebSocket), so does a changed value, while an ordinary request
+	// outlives a rotation.
+	terminated  bool
+	binds       []boundHeader
+	exactValues bool
 	// request: a request on a terminated connection, with its method and
 	// the escaped path it forwards; a state change whose rules no longer
 	// allow them revokes it (R14, plan 045 P9).
@@ -459,15 +464,23 @@ func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res Set
 	return res, nil
 }
 
+// heldSecrets are the values the gate holds for one incarnation, with the
+// policy they were held under (for "keep": a value follows only a
+// credential whose binding is unchanged).
+type heldSecrets struct {
+	pol    *policy.Policy
+	values map[string]Secret
+}
+
 // heldValues returns the credential values the gate holds, by incarnation
 // key (for "keep").
-func (g *Gate) heldValues() map[string]map[string]Secret {
+func (g *Gate) heldValues() map[string]heldSecrets {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	out := make(map[string]map[string]Secret, len(g.sheds))
+	out := make(map[string]heldSecrets, len(g.sheds))
 	for _, s := range g.sheds {
 		if s.pol != nil && len(s.sec.values) > 0 {
-			out[s.key] = s.sec.values
+			out[s.key] = heldSecrets{pol: s.pol, values: s.sec.values}
 		}
 	}
 	return out
@@ -477,7 +490,7 @@ func (g *Gate) heldValues() map[string]map[string]Secret {
 // on a refusal it closes the shed (pol nil) with a reason that names the
 // member or the credential, never a value or the key. held are the values
 // the gate holds by incarnation, which "keep" takes for the same one.
-func (g *Gate) loadSecrets(s *shed, set *CredentialSet, ca *CAMaterial, held map[string]map[string]Secret) {
+func (g *Gate) loadSecrets(s *shed, set *CredentialSet, ca *CAMaterial, held map[string]heldSecrets) {
 	values, why := buildValues(s.pol, set, held[s.key])
 	if why == "" {
 		s.sec.ca, why = parseCA(ca)
@@ -511,7 +524,11 @@ func (g *Gate) admittedLocked(t *tracked) bool {
 		return false
 	}
 	for _, b := range t.binds {
-		if !s.pol.HasBinding(t.host, b.b) || string(s.sec.values[b.b.Credential]) != b.value {
+		if !s.pol.HasBinding(t.host, b.b) {
+			return false
+		}
+		v := string(s.sec.values[b.b.Credential])
+		if v == "" || (t.exactValues && v != b.value) {
 			return false
 		}
 	}

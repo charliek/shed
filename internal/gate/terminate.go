@@ -934,13 +934,18 @@ const errStaleShed = "stale"
 // openRequest registers a request on a terminated connection to host as a
 // connection of its own (counted toward the shed's cap: an h2 stream is
 // one), admitted for host on 443 and terminated, carrying its method and
-// path (a state change whose rules no longer allow them cuts it), and for a
-// WebSocket binds (its swapped bindings; a state change that removes or
-// changes one cuts it) and auth (the entry that admitted its upgrade; a
-// state change that removes it cuts it, even when another entry still
-// covers the path; nil: none kept). cur must still be the shed at src:
-// errStaleShed otherwise.
-func (g *Gate) openRequest(src netip.Addr, cur *shed, host, method, path string, binds []boundHeader, auth *policy.Entry, kill func()) (*tracked, string) {
+// path (a state change whose rules no longer allow them cuts it), its
+// swapped bindings binds (a state change that removes one, or holds no
+// value for its credential any more, cuts it: the request is cancelled
+// before the state is acknowledged, one whose upstream dial was still
+// pending included, though a write to the upstream already under way may
+// finish, to the host the value was bound to; for a WebSocket, ws, a
+// changed value cuts it too, while an ordinary request outlives a
+// rotation), and for a
+// WebSocket auth (the entry that admitted its upgrade; a state change that
+// removes it cuts it, even when another entry still covers the path; nil:
+// none kept). cur must still be the shed at src: errStaleShed otherwise.
+func (g *Gate) openRequest(src netip.Addr, cur *shed, host, method, path string, binds []boundHeader, ws bool, auth *policy.Entry, kill func()) (*tracked, string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.sheds[src]
@@ -956,7 +961,7 @@ func (g *Gate) openRequest(src netip.Addr, cur *shed, host, method, path string,
 		return nil, ReasonTooManyConnections
 	}
 	t := &tracked{src: src, key: cur.key, counted: true, kill: kill,
-		admitted: true, host: host, port: 443, proto: ProtoTLS, terminated: true, binds: binds,
+		admitted: true, host: host, port: 443, proto: ProtoTLS, terminated: true, binds: binds, exactValues: ws,
 		request: true, method: method, path: path, auth: auth}
 	if !g.admittedLocked(t) {
 		return nil, ReasonNotInRules
@@ -973,10 +978,26 @@ type activeWriter struct {
 	http.ResponseWriter
 	act     *activity
 	started atomic.Bool // the answer's head was written
+	// killed: the request was cut (kill). A write from then on first sets
+	// a write deadline in the past, so nothing reaches the guest after the
+	// cut, even an answer whose head was not begun when it came.
+	killed atomic.Bool
+	// heading: a test hook (resHooks.heading); nil in production.
+	heading func()
+}
+
+// cutIfKilled sets a past write deadline when the request was cut. It runs
+// after started is set, and kill sets killed before it reads started: one
+// of the two always sees the other and sets the deadline.
+func (w *activeWriter) cutIfKilled() {
+	if w.killed.Load() {
+		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(-time.Second))
+	}
 }
 
 func (w *activeWriter) Write(p []byte) (int, error) {
 	w.started.Store(true)
+	w.cutIfKilled()
 	n, err := w.ResponseWriter.Write(p)
 	if n > 0 {
 		w.act.touch()
@@ -985,9 +1006,13 @@ func (w *activeWriter) Write(p []byte) (int, error) {
 }
 
 func (w *activeWriter) WriteHeader(code int) {
+	if w.heading != nil {
+		w.heading()
+	}
 	if code >= 200 || code == http.StatusSwitchingProtocols {
 		w.started.Store(true)
 	}
+	w.cutIfKilled()
 	w.act.touch()
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -1113,8 +1138,19 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		live = false
 		wmu.Unlock()
 	}()
+	// kill cuts the request: the upstream exchange is cancelled (before
+	// SetState returns, when a state change cut it), though bytes a write
+	// had already handed to the upstream connection may still reach it,
+	// the host the value was bound to.
 	kill := func() {
 		cancel()
+		// Latched first: a write the proxy has not begun yet (its
+		// answer just arrived) is cut as it starts (activeWriter).
+		wmu.Lock()
+		if aw != nil {
+			aw.killed.Store(true)
+		}
+		wmu.Unlock()
 		if ws || ss.h1 {
 			// A WebSocket, or the only request of an HTTP/1.1
 			// connection: the guest's connection goes too.
@@ -1177,14 +1213,11 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		hdr := r.Header.Clone()
 		used = swapHeaders(hdr, bound)
-		var (
-			held []boundHeader
-			auth *policy.Entry
-		)
+		var auth *policy.Entry
 		if ws {
-			held, auth = used, &d.Entry
+			auth = &d.Entry
 		}
-		t, why = g.openRequest(a.src, cur, name, r.Method, path, held, auth, revoke)
+		t, why = g.openRequest(a.src, cur, name, r.Method, path, used, ws, auth, revoke)
 		if why == errStaleShed && attempt < 3 {
 			continue
 		}
@@ -1219,9 +1252,20 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	act := newActivity()
 	wmu.Lock()
 	aw = &activeWriter{ResponseWriter: w, act: act}
+	if h := g.hooks.heading.Load(); h != nil {
+		aw.heading = *h
+	}
+	if ctx.Err() != nil {
+		// Cut before its writer existed (kill found none to latch).
+		aw.killed.Store(true)
+	}
 	wmu.Unlock()
 	go ss.watch(ctx, act, ws, func() {
 		timedOut.Store(true)
+		// Latched before started is read (as kill does): a head the proxy
+		// is about to write (its answer passed ModifyResponse) is cut at
+		// its first write, and an answer not begun still gets the 502.
+		aw.killed.Store(true)
 		if aw.started.Load() || ss.hijacked.Load() {
 			// The answer has begun (or the connection was switched):
 			// it cannot become the gate's 502, so the guest's
@@ -1250,6 +1294,15 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		FlushInterval: -1,
 		ErrorLog:      discardLog,
 		ModifyResponse: func(resp *http.Response) error {
+			if h := g.hooks.answered.Load(); h != nil {
+				(*h)()
+			}
+			// Cut (a state change, or the watchdog) after the upstream
+			// answered and before anything was written: nothing of the
+			// answer goes to the guest (the gate's fixed 502 does).
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			act.touch()
 			// A switch only to the WebSocket the request asked for.
 			if resp.StatusCode == http.StatusSwitchingProtocols && (!ws || !isWebSocketSwitch(resp)) {
@@ -1257,7 +1310,10 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+		// The gate's own fixed 502 (nothing of the upstream's answer) goes
+		// to the guest's writer itself, past the activeWriter: a request
+		// cut before its answer began (killed) still gets it.
+		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
 			ended = true
 			g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", nil)
 			respondFixed(w, r, http.StatusBadGateway, msgUpstream)

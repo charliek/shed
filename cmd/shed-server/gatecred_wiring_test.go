@@ -30,6 +30,21 @@ func (nopGateHost) Current(context.Context, gatecred.Incarnation) (*lifecycle.Cu
 func (nopGateHost) Push(context.Context, *config.Shed) error  { return nil }
 func (nopGateHost) Close(context.Context, *config.Shed) error { return nil }
 
+// oneShedHost is a backend whose one running shed is sh (its pushes and
+// closes do nothing).
+type oneShedHost struct {
+	nopGateHost
+	sh *config.Shed
+}
+
+func (h oneShedHost) Current(_ context.Context, inc gatecred.Incarnation) (*lifecycle.Current, error) {
+	if inc.Name != h.sh.Name || !inc.CreatedAt.Equal(h.sh.CreatedAt) {
+		return nil, nil
+	}
+	cp := *h.sh
+	return &lifecycle.Current{Shed: &cp}, nil
+}
+
 // Plan 045 A4 (C2 final F1): a manager pushes no gate credentials until
 // wireGateCredentials gave it the origin (shed-server calls it right after
 // the backend is built, before startup adoption pushes); then a local
@@ -86,7 +101,9 @@ func TestWireGateCredentialsWithholdsUntilTheListIsTrusted(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	m := lifecycle.New(store, cfg, nopGateHost{}, nil)
+	// The owner check that finds a removal clears under the shed's lock,
+	// on its current record (branch re-review G2): the host has it.
+	m := lifecycle.New(store, cfg, oneShedHost{sh: sh}, nil)
 	defer m.Close()
 	wireGateCredentials(m, cfg.UserOrigin, rt)
 	onDisk := func() int {
@@ -111,6 +128,7 @@ func TestWireGateCredentialsWithholdsUntilTheListIsTrusted(t *testing.T) {
 	if g := m.Attach(sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 		t.Fatalf("with a trusted list without the user the push carries %+v", g)
 	}
+	m.Wait()
 	if n := onDisk(); n != 0 {
 		t.Fatalf("a trusted list without the user left %d credentials on disk", n)
 	}

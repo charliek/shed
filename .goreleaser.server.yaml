@@ -23,11 +23,13 @@ before:
     # (go mod tidy && git diff --exit-code go.mod go.sum).
     - sh -c 'sed "s/{{"{{"}}VERSION{{"}}"}}/{{ .Version }}/g" packaging/server.yaml.tmpl > packaging/server.yaml.generated'
 
-# Every build sets GOFLAGS= (plan 045 criterion 12): no -tags (gatetest
-# above all) or other flag reaches a release build from the job's
-# environment. An empty variable falls back to `go env -w GOFLAGS`'s file, so
-# scripts/check-release-symbols.sh (CI) also refuses a non-empty
-# `go env GOFLAGS`, and builds this whole matrix with each build's env.
+# Every build sets GOFLAGS= and GOENV=off (plan 045 criterion 12): no -tags
+# (gatetest above all) or other flag reaches a release build from the job's
+# environment. An empty GOFLAGS falls back to `go env -w GOFLAGS`'s file;
+# GOENV=off stops the build reading that file at all.
+# scripts/check-release-symbols.sh (CI) refuses a build without either, also
+# refuses a non-empty `go env GOFLAGS`, and builds this whole matrix with each
+# build's env.
 builds:
   - id: shed
     binary: shed
@@ -35,6 +37,7 @@ builds:
     env:
       - CGO_ENABLED=0
       - GOFLAGS=
+      - GOENV=off
     goos:
       - linux
       - darwin
@@ -53,6 +56,7 @@ builds:
     env:
       - CGO_ENABLED=0
       - GOFLAGS=
+      - GOENV=off
     goos:
       - linux
       - darwin
@@ -85,6 +89,7 @@ builds:
       # which the Go runtime refuses in a cgo build.
       - CGO_ENABLED=0
       - GOFLAGS=
+      - GOENV=off
     goos:
       - linux
     goarch:
@@ -102,6 +107,7 @@ builds:
     env:
       - CGO_ENABLED=0
       - GOFLAGS=
+      - GOENV=off
     goos:
       - linux
     goarch:

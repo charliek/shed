@@ -47,6 +47,8 @@ type fakeGate struct {
 	// availErr is Hold's refusal; holds counts the holds not released.
 	availErr error
 	holds    int
+	// added is the last record each Add gave, by address.
+	added map[netip.Addr]*config.Shed
 }
 
 func (g *fakeGate) record(s string) {
@@ -71,6 +73,13 @@ func (g *fakeGate) Replace(_ context.Context, sheds map[netip.Addr]*config.Shed)
 
 func (g *fakeGate) Add(_ context.Context, addr netip.Addr, sh *config.Shed) error {
 	g.record("add " + addr.String() + " " + sh.Name)
+	g.mu.Lock()
+	if g.added == nil {
+		g.added = map[netip.Addr]*config.Shed{}
+	}
+	cp := *sh
+	g.added[addr] = &cp
+	g.mu.Unlock()
 	if g.onAdd != nil {
 		g.onAdd(addr)
 	}

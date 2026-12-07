@@ -818,3 +818,193 @@ func TestSetNotAskedWithAnUnreadableCA(t *testing.T) {
 		t.Fatal("the mark was not kept")
 	}
 }
+
+// Branch review #1: a value never follows its credential's name to other
+// rules. A delivery that rebinds a name (another host) drops the value held
+// for it at Replace, while an unchanged credential keeps its own; after a
+// server restart (values unknown) a gate that dropped the rebound value
+// under keep reports it missing, and a refresh is asked for.
+func TestReplaceDropsAValueWhoseBindingChanged(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test"), meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}}) {
+		t.Fatal("not loaded")
+	}
+	// The same rules in another order, or the same credential again, keep it.
+	same := meta("github", "old.example.test")
+	same.Rules = append(same.Rules, policy.CredentialRule{Host: "two.example.test", Header: "Authorization", Scheme: policy.SchemeBearer})
+	if err := s.Replace(inc, owner, []Meta{same, meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, v := s.Values(inc); len(v) != 1 || v[0].Name != "model" {
+		t.Fatalf("a rule added kept %v", v)
+	}
+	if !s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}}) {
+		t.Fatal("not loaded")
+	}
+	reordered := same
+	reordered.Rules = []policy.CredentialRule{same.Rules[1], same.Rules[0]}
+	if err := s.Replace(inc, owner, []Meta{reordered, meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, v := s.Values(inc); len(v) != 2 {
+		t.Fatalf("the same rules reordered dropped a value: %v", v)
+	}
+	// The same name, another host: its value goes, model's stays.
+	if err := s.Replace(inc, owner, []Meta{meta("github", "new.example.test"), meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, v := s.Values(inc)
+	if !loaded || len(v) != 1 || v[0].Name != "model" {
+		t.Fatalf("after a rebind the values are %v", v)
+	}
+	// A server restart: the gate kept model only (it dropped github under
+	// keep, its rules having changed): a refresh is asked for.
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if !s2.Held(inc, []string{"model"}) {
+		t.Fatal("no refresh asked for the rebound credential's missing value")
+	}
+}
+
+// Branch review #1: a delivery's metadata and values are one change
+// (ReplaceAndLoad), and a push reads them as one (Gate): the new rules
+// with the new values. A stale request's values are not loaded (and the
+// metadata is written all the same, as Replace then Load did).
+func TestReplaceAndLoadIsOneChange(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
+	seq := s.Begin(inc)
+	loaded, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	if err != nil || !loaded {
+		t.Fatalf("loaded %v err %v", loaded, err)
+	}
+	g, err := s.Gate(inc)
+	if err != nil || !g.Loaded || g.Seq != seq || len(g.Credentials) != 1 || g.Credentials[0].Rules[0].Host != "new.example.test" ||
+		len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
+		t.Fatalf("gate %+v err %v", g, err)
+	}
+	// A stale request (seq already applied): the metadata changes, the
+	// values do not load, and the old value does not follow the rebind.
+	loaded, _, err = s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "third.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "late"}})
+	if err != nil || loaded {
+		t.Fatalf("a stale load: loaded %v err %v", loaded, err)
+	}
+	g, _ = s.Gate(inc)
+	if g.Credentials[0].Rules[0].Host != "third.example.test" || len(g.Values) != 0 {
+		t.Fatalf("gate after a stale load %+v", g)
+	}
+	// A record that cannot be written changes nothing.
+	s.SetWriteFault(func(string) error { return errors.New("disk full") })
+	if _, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "fourth.example.test")}, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}}); err == nil {
+		t.Fatal("a failed write reported success")
+	}
+	s.SetWriteFault(nil)
+	g, _ = s.Gate(inc)
+	if g.Credentials[0].Rules[0].Host != "third.example.test" || len(g.Values) != 0 {
+		t.Fatalf("gate after a failed write %+v", g)
+	}
+}
+
+// Branch review (neon #4): a delivery's replace makes every request out
+// stale (a start's or refresh's begun after the delivery's own): its answer
+// does not apply, its failure does not read offline, and it is not
+// pending; the delivery's values are numbered by the number returned, so
+// a failed push of them is still recorded.
+func TestReplaceMakesTheRequestsOutStale(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(func(n string) string { return filepath.Join(root, n) })
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	provision := s.Begin(inc)
+	refresh := s.Begin(inc)
+	loaded, applied, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")},
+		provision, []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}})
+	if err != nil || !loaded || applied != refresh {
+		t.Fatalf("loaded %v applied %d (want %d) err %v", loaded, applied, refresh, err)
+	}
+	if s.Current(inc, refresh) || s.Load(inc, refresh, []Value{{Name: "github", Value: sentinelValue + "old"}}) {
+		t.Fatal("the refresh begun before the replace may still apply")
+	}
+	s.Failed(inc, refresh)
+	if st, _ := s.Snapshot(inc); st.Offline {
+		t.Fatal("the stale refresh's failure reads offline")
+	}
+	if _, v := s.Values(inc); len(v) != 2 {
+		t.Fatalf("values %d after the stale refresh", len(v))
+	}
+	s.Unpushed(inc, applied)
+	if st, _ := s.Snapshot(inc); !st.Unpushed {
+		t.Fatal("a failed push of the delivery's values is not recorded")
+	}
+	// A plain replace makes a request out stale as well.
+	later := s.Begin(inc)
+	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Current(inc, later) {
+		t.Fatal("a request out over a replace may still apply")
+	}
+}
+
+// Branch re-review (G5): a push built while a delivery's ReplaceAndLoad is
+// in progress (a reader parked inside the transaction, between its replace
+// and its load) waits for the whole change: it does not read until the
+// load is done, and then reads the new rules with the new value, never the
+// new rules alone (the old value dropped, the new one not loaded yet).
+func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(func(n string) string { return filepath.Join(root, n) })
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
+	seq := s.Begin(inc)
+	read := make(chan Gate, 1)
+	s.replaced = func() {
+		go func() {
+			g, _ := s.Gate(inc)
+			read <- g
+		}()
+		select {
+		case <-read:
+			t.Error("a reader read the store between the replace and the load")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	loaded, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	if err != nil || !loaded {
+		t.Fatalf("loaded %v err %v", loaded, err)
+	}
+	if t.Failed() {
+		return
+	}
+	select {
+	case g := <-read:
+		if len(g.Credentials) != 1 || g.Credentials[0].Rules[0].Host != "new.example.test" {
+			t.Fatalf("the parked reader read the rules %+v", g.Credentials)
+		}
+		if len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
+			t.Fatalf("the parked reader read the new rules with %d value(s), not the new value", len(g.Values))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parked reader never read")
+	}
+}
