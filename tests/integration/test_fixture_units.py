@@ -5418,7 +5418,7 @@ def test_delivery_standard_bundle_carries_the_sentinel_in_values_only():
 
 
 def test_delivery_refsource_argv_uses_only_its_flags():
-    flags = set(re.findall(r'fs\.(?:String|Bool|Duration)\("([a-z-]+)"', _GO_REF_MAIN.read_text()))
+    flags = set(re.findall(r'fs\.(?:String|Bool|Duration)\("([a-z0-9-]+)"', _GO_REF_MAIN.read_text()))
     assert {"server", "cert", "key", "ca", "machine-id", "machine-name", "items", "refuse-fixture", "silent",
             "delay", "twice", "second-connection", "answer-machine-id", "answer-cert", "answer-key", "once"} <= flags
     ident = dlv.SourceIdentity("https://127.0.0.1:1", "/ca", "/c", "/k", "a" * 32, "m")
@@ -5431,8 +5431,39 @@ def test_delivery_refsource_argv_uses_only_its_flags():
     assert argv[argv.index("--answer-cert") + 1:argv.index("--answer-cert") + 4] == ["/c2", "--answer-key", "/k2"]
     plain = dlv.refsource_argv("/bin/ref", ident, refuse_fixture="/f.json")
     assert "--refuse-fixture" in plain and "--items" not in plain and "--silent" not in plain
+    assert not any(a.startswith(("--versions", "--answer-", "--gate-")) for a in plain)
     with pytest.raises(ValueError):
         dlv.refsource_argv("/bin/ref", ident, items_file="/i", refuse_fixture="/f")
+
+
+def test_delivery_refsource_argv_version_3_flags():
+    flags = set(re.findall(r'fs\.(?:String|Bool|Duration)\("([a-z0-9-]+)"', _GO_REF_MAIN.read_text()))
+    v3 = {"versions", "versions-twice", "answer-version", "gate-on-v2", "answer-reasons", "gate-github-token-file",
+          "gate-github-login", "gate-model-key-file", "gate-model-variable", "gate-host-map"}
+    assert v3 <= flags, v3 - flags
+    ident = dlv.SourceIdentity("https://127.0.0.1:1", "/ca", "/c", "/k", "a" * 32, "m")
+    argv = dlv.refsource_argv("/bin/ref", ident, versions="none", versions_twice=True, answer_version=3,
+                              gate_on_v2=True, answer_reasons=["create", "provision"],
+                              gate_github_token_file="/t", gate_github_login="ada-example",
+                              gate_model_key_file="/m", gate_model_variable="EXAMPLE_MODEL_KEY",
+                              gate_host_map={"github.com": "git.example.test", "api.anthropic.com": "api.model.example.test"})
+    used = {a[2:] for a in argv if a.startswith("--")}
+    assert v3 <= used and used <= flags, used ^ flags
+    assert argv[argv.index("--versions") + 1] == "none"
+    assert argv[argv.index("--answer-version") + 1] == "3"
+    assert argv[argv.index("--answer-reasons") + 1] == "create,provision"
+    assert argv[argv.index("--gate-host-map") + 1] == "github.com=git.example.test,api.anthropic.com=api.model.example.test"
+    none = dlv.refsource_argv("/bin/ref", ident, answer_reasons=[])
+    assert none[none.index("--answer-reasons") + 1] == ""
+
+
+def test_delivery_canned_gate():
+    item = {"name": "k", "provider": "api-keys", "kind": "env", "variable": "K", "value": "v", "fingerprint": "f"}
+    gate = {"name": "k", "value": "fixture-value-not-a-key", "rules": [
+        {"host": "api.example.test", "header": "x-api-key", "scheme": "raw"}]}
+    assert "gate" not in dlv.canned([item])
+    assert dlv.canned([item], gate=[gate]) == {"items": [item], "problems": [], "gate": [gate]}
+    assert dlv.canned([], gate=[]) == {"items": [], "problems": [], "gate": []}
 
 
 def test_delivery_event_lines():

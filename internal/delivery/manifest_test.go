@@ -16,8 +16,8 @@ const manifestName = "MANIFEST.sha256"
 
 var manifestLine = regexp.MustCompile(`^([0-9a-f]{64})  (\S.*)$`)
 
-// contractFiles hashes every file of v2/ but the manifest, by its path
-// under v2/ (forward slashes).
+// contractFiles hashes every file of the version's folder but the manifest,
+// by its path under the folder (forward slashes).
 func contractFiles(t *testing.T) map[string]string {
 	t.Helper()
 	files := map[string]string{}
@@ -70,11 +70,16 @@ func renderManifest(files map[string]string) string {
 	return b.String()
 }
 
-// TestContractManifest holds v2/ to MANIFEST.sha256: every file but the
-// manifest is listed with its SHA-256, sorted by path, and nothing else is.
-// A file added, removed or changed without its manifest line fails here, as
-// `sha256sum -c MANIFEST.sha256` would in a copy.
+// TestContractManifest holds each version's folder to its MANIFEST.sha256:
+// every file but the manifest is listed with its SHA-256, sorted by path,
+// and nothing else is. A file added, removed or changed without its
+// manifest line fails here, as `sha256sum -c MANIFEST.sha256` would in a
+// copy.
 func TestContractManifest(t *testing.T) {
+	eachContract(t, func(t *testing.T, _ string) { checkManifest(t) })
+}
+
+func checkManifest(t *testing.T) {
 	files := contractFiles(t)
 	path := filepath.Join(contractDir, manifestName)
 	if updating() {

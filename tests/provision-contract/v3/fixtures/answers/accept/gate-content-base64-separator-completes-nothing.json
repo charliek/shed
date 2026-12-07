@@ -1,0 +1,50 @@
+{
+  "name": "gate-content-base64-separator-completes-nothing",
+  "description": "A file whose bytes are twelve letters, a value and eight letters, and another value that is the base64 of those bytes with the first value as shedgate_ and one 0x00 byte (the bytes as the rule reads them after the substitution): the content's base64 is read as the answer carried it, with the groups that encode the first value read as one separator each, so the second value is not there.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/cfg",
+        "mode": "0600",
+        "content": "QUJDREVGR0hJSktMRml4dHVyZS1CNjQtT25lLTAwMDFNTk9QUVJTVA==",
+        "fingerprint": "cfg-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "one",
+        "value": "Fixture-B64-One-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "two",
+        "value": "QUJDREVGR0hJSktMc2hlZGdhdGVfAE1OT1BRUlNU",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

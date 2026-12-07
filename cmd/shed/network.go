@@ -402,6 +402,32 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 	}
 }
 
+// shedNetworkReader reads a shed's network status (the API client).
+type shedNetworkReader interface {
+	GetShedNetwork(name string) (*config.ShedNetworkResponse, error)
+}
+
+// printPlaceholderNotice is the notice shed create and shed provision print
+// after success (plan 045 O2, P15): one line per gate credential the shed
+// holds only as a placeholder, naming it and the shed's mode. A shed that
+// is not gated has no gate to swap the placeholder, so the tool that sends
+// it is refused upstream; the value is held only by a gated shed. Nothing
+// for a gated shed, and nothing when the network route cannot be read (an
+// older server, or a shed with no credentials).
+func printPlaceholderNotice(out io.Writer, c shedNetworkReader, name string) {
+	resp, err := c.GetShedNetwork(name)
+	if err != nil || resp == nil || resp.Mode == config.NetworkProfileGated {
+		return
+	}
+	for _, cred := range resp.GateCredentials {
+		if cred.State != config.GateCredentialPlaceholderOnly {
+			continue
+		}
+		fmt.Fprintf(out, "Credential %s is a placeholder only in this %s shed: its value is held only by a gated shed.\n",
+			termSafe(cred.Name), termSafe(resp.Mode))
+	}
+}
+
 // renderGateCredentials prints a shed's gate credentials, one per line:
 // its name, hosts and state, and the hosts its rules do not allow (plan
 // 045 G11; never a value).
@@ -441,6 +467,8 @@ func gateCredentialStateWords(c config.ShedGateCredential) string {
 			return "missing (the source answered, but the gate did not take the values)"
 		case config.GateCredentialReasonOwnerUnknown:
 			return "missing (withheld from the gate: the shed's user could not be checked against the user list)"
+		case config.GateCredentialReasonNotAsked:
+			return "missing (not asked for: the shed was started by a script key or a service client; shed provision, or a start with a person's key, asks)"
 		}
 		return "missing"
 	case config.GateCredentialPlaceholderOnly:

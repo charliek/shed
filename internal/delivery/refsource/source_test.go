@@ -75,8 +75,10 @@ type fakeServer struct {
 	answered map[string]bool
 	started  time.Time
 	streams  int
-	// The machine and certificate serial the stream was opened with.
+	// The machine and certificate serial the stream was opened with, and
+	// its request headers.
 	streamMachine, streamSerial string
+	streamHeaders               http.Header
 	refuse                      func(w http.ResponseWriter) bool // refuses the stream instead, when set and true
 }
 
@@ -126,6 +128,7 @@ func (f *fakeServer) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.streamMachine = r.Header.Get(delivery.HeaderMachineID)
+	f.streamHeaders = r.Header.Clone()
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		f.streamSerial = r.TLS.PeerCertificates[0].SerialNumber.String()
 	}

@@ -48,6 +48,8 @@ type Source struct {
 	answers map[string]func(req *delivery.Request) []byte
 	streams map[string]*stream
 	gates   map[string]<-chan struct{}
+	// versions is each user's stream version (SetVersion).
+	versions map[string]int
 	// Requests is every request offered, in order.
 	requests []*delivery.Request
 }
@@ -75,13 +77,14 @@ func (s *Source) Attach(svc *delivery.Service) {
 }
 
 // Set sets user's mode, and for Answer the answer body made from each
-// request (nil answers with no items).
+// request (nil answers with no items and no problems, in the request's
+// version).
 func (s *Source) Set(user string, m Mode, answer func(req *delivery.Request) []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.modes[user] = m
 	if answer == nil {
-		answer = func(req *delivery.Request) []byte { return EmptyAnswer(req.ID) }
+		answer = func(req *delivery.Request) []byte { return EmptyAnswerTo(req) }
 	}
 	s.answers[user] = answer
 	if old := s.streams[user]; old != nil {
@@ -89,7 +92,22 @@ func (s *Source) Set(user string, m Mode, answer func(req *delivery.Request) []b
 		delete(s.streams, user)
 	}
 	if m == Answer || m == Silent {
-		s.streams[user] = &stream{src: s, user: user, id: "0123456789abcdef0123456789abcdef", done: make(chan struct{})}
+		s.streams[user] = &stream{src: s, user: user, id: "0123456789abcdef0123456789abcdef", version: s.versions[user], done: make(chan struct{})}
+	}
+}
+
+// SetVersion sets the contract version user's stream negotiates
+// (delivery.VersionGate, or delivery.Version, the default); call it before
+// Set.
+func (s *Source) SetVersion(user string, v int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.versions == nil {
+		s.versions = map[string]int{}
+	}
+	s.versions[user] = v
+	if st := s.streams[user]; st != nil {
+		st.version = v
 	}
 }
 
@@ -126,11 +144,12 @@ func (s *Source) DeliveryCurrent(user, machine string, gen uint64) bool {
 }
 
 type stream struct {
-	src  *Source
-	user string
-	id   string
-	done chan struct{}
-	once sync.Once
+	src     *Source
+	user    string
+	id      string
+	version int
+	done    chan struct{}
+	once    sync.Once
 }
 
 func (st *stream) ID() string                      { return st.id }
@@ -139,6 +158,7 @@ func (st *stream) Generation() uint64              { return 1 }
 func (st *stream) Serial() string                  { return "" }
 func (st *stream) Done() <-chan struct{}           { return st.done }
 func (st *stream) end()                            { st.once.Do(func() { close(st.done) }) }
+func (st *stream) Version() int                    { return st.version }
 
 func (st *stream) Offer(o delivery.Outgoing) bool {
 	req, refusal := delivery.ParseRequest(o.Line)
@@ -168,9 +188,15 @@ func (st *stream) Offer(o delivery.Outgoing) bool {
 	return true
 }
 
-// EmptyAnswer is an answer with no items and no problems.
+// EmptyAnswer is a version 2 answer with no items and no problems.
 func EmptyAnswer(id string) []byte {
 	return []byte(fmt.Sprintf(`{"version":2,"id":%q,"items":[],"problems":[]}`, id))
+}
+
+// EmptyAnswerTo is an answer to req with no items and no problems, in
+// req's version (an answer is judged by its request's version).
+func EmptyAnswerTo(req *delivery.Request) []byte {
+	return []byte(fmt.Sprintf(`{"version":%d,"id":%q,"items":[],"problems":[]}`, req.Version, req.ID))
 }
 
 // FileItem is a file item for an answer.
@@ -192,6 +218,27 @@ type EnvItem struct {
 // AnswerOf is an answer to id holding files and envs, in that order, with
 // problems.
 func AnswerOf(id string, files []FileItem, envs []EnvItem, problems []delivery.Problem) []byte {
+	return answerOf(delivery.Version, id, files, envs, problems, nil)
+}
+
+// GateCred is a gate credential for a version 3 answer.
+type GateCred struct {
+	Name, Value string
+	Rules       []GateRule
+}
+
+// GateRule is one of a GateCred's rules.
+type GateRule struct {
+	Host, Header, Scheme, Username string
+}
+
+// GateAnswerOf is a version 3 answer to id: files, envs and problems as
+// AnswerOf, and gate as its gate member (nil leaves the member out).
+func GateAnswerOf(id string, files []FileItem, envs []EnvItem, problems []delivery.Problem, gate []GateCred) []byte {
+	return answerOf(delivery.VersionGate, id, files, envs, problems, gate)
+}
+
+func answerOf(version int, id string, files []FileItem, envs []EnvItem, problems []delivery.Problem, gate []GateCred) []byte {
 	items := []map[string]any{}
 	for _, f := range files {
 		m := map[string]any{
@@ -217,7 +264,23 @@ func AnswerOf(id string, files []FileItem, envs []EnvItem, problems []delivery.P
 	if problems == nil {
 		problems = []delivery.Problem{}
 	}
-	b, err := json.Marshal(map[string]any{"version": delivery.Version, "id": id, "items": items, "problems": problems})
+	doc := map[string]any{"version": version, "id": id, "items": items, "problems": problems}
+	if gate != nil {
+		creds := []map[string]any{}
+		for _, c := range gate {
+			rules := []map[string]any{}
+			for _, r := range c.Rules {
+				m := map[string]any{"host": r.Host, "header": r.Header, "scheme": r.Scheme}
+				if r.Username != "" {
+					m["username"] = r.Username
+				}
+				rules = append(rules, m)
+			}
+			creds = append(creds, map[string]any{"name": c.Name, "value": c.Value, "rules": rules})
+		}
+		doc["gate"] = creds
+	}
+	b, err := json.Marshal(doc)
 	if err != nil {
 		panic(err)
 	}

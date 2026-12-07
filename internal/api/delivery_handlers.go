@@ -1,7 +1,8 @@
 package api
 
 // The provision contract's transport for a machine source
-// (tests/provision-contract/v2/CONTRACT.md, section 3): the delivery request
+// (tests/provision-contract/v2/ and v3/ CONTRACT.md, section 3a): the
+// delivery request
 // stream and the answer route. The machine is admitted for its user by the
 // pin (plugin.Registry.SubscribeDelivery, under the user's gate, as a bus
 // subscription is); the requests, their binding and the judgement of an
@@ -46,6 +47,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,6 +134,12 @@ func (s *Server) deliveryReady(w http.ResponseWriter) bool {
 // account service answers for them (a remote-backend server), and after
 // them, from admission once the machine is remembered, when they have bound
 // no machine (plan 042, section 3.3).
+//
+// The stream's contract version is negotiated here (v3/CONTRACT.md,
+// section 3a, "The version"): exactly one well-formed
+// X-Shed-Delivery-Versions line naming 3 makes it version 3, and its 200
+// carries X-Shed-Delivery-Version: 3; anything else is version 2, with
+// version 2's three headers exactly.
 func (s *Server) handleDeliveryStream(w http.ResponseWriter, r *http.Request) {
 	user, ok := deliveryCaller(w, r)
 	if !ok || s.refuseServiceTarget(w, r, user, s.serviceOnly) || !s.deliveryReady(w) {
@@ -143,7 +151,8 @@ func (s *Server) handleDeliveryStream(w http.ResponseWriter, r *http.Request) {
 		writeMachineIDRequired(w)
 		return
 	}
-	st, err := s.plugins.SubscribeDelivery(r.Context(), user, machine, callerFrom(r.Context()).Serial)
+	version := delivery.NegotiateVersion(r.Header.Values(delivery.HeaderVersions))
+	st, err := s.plugins.SubscribeDeliveryVersion(r.Context(), user, machine, callerFrom(r.Context()).Serial, version)
 	if err != nil {
 		var notBound *plugin.NotBoundError
 		var throttled *plugin.ThrottledError
@@ -222,6 +231,9 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, st *plug
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set(delivery.HeaderStream, st.ID())
+	if st.Version() == delivery.VersionGate {
+		w.Header().Set(delivery.HeaderVersion, strconv.Itoa(delivery.VersionGate))
+	}
 	if !write(func() error { w.WriteHeader(http.StatusOK); return nil }) {
 		return
 	}

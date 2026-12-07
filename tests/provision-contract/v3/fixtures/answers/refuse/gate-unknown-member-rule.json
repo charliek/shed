@@ -1,0 +1,30 @@
+{
+  "name": "gate-unknown-member-rule",
+  "description": "A rule with a member the contract does not define.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw",
+            "path": "/v1"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "unknown_member"
+  }
+}

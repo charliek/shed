@@ -1,0 +1,11 @@
+{
+  "name": "gate-duplicate-member",
+  "description": "A gate credential naming value twice.",
+  "request": "create-repo",
+  "answer_text": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[],\"problems\":[],\"gate\":[{\"name\":\"k\",\"value\":\"sk-fixture-model-key-not-a-key-0001\",\"value\":\"sk-fixture-model-key-not-a-key-0001\",\"rules\":[{\"host\":\"api.example.test\",\"header\":\"x-api-key\",\"scheme\":\"raw\"}]}]}",
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "duplicate_member"
+  }
+}

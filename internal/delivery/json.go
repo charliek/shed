@@ -210,7 +210,8 @@ func buildTree(body []byte) (*node, *Refusal, error) {
 var knownNames = func() map[string]bool {
 	m := map[string]bool{}
 	for _, list := range [][]string{answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
-		recordMembers, StepNames, stepMembers, lastMembers, failureMembers, sourceMembers, rItemMembers} {
+		recordMembers, StepNames, stepMembers, lastMembers, failureMembers, sourceMembers, rItemMembers,
+		gateAnswerMembers, gateMembers, gateRuleMembers} {
 		for _, n := range list {
 			m[n] = true
 		}

@@ -22,17 +22,24 @@ var ErrShedPending = errors.New("a delivery request for this shed is already wai
 // A var so tests can change it.
 var maxActivePerUser = 8
 
-// admission counts the requests in flight, by shed id and by user.
+// maxValuesPerUser is how many of a user's requests in flight may be start
+// and refresh requests (plan 045): half of maxActivePerUser, so the others
+// are always there for an explicit create or provision.
+func maxValuesPerUser() int { return max(1, maxActivePerUser/2) }
+
+// admission counts the requests in flight, by shed id and by user, and the
+// user's start and refresh requests among them.
 type admission struct {
-	mu    sync.Mutex
-	sheds map[string]bool
-	users map[string]int
+	mu     sync.Mutex
+	sheds  map[string]bool
+	users  map[string]int
+	values map[string]int
 	// freed is closed, and replaced, whenever a slot is released.
 	freed chan struct{}
 }
 
 func newAdmission() *admission {
-	return &admission{sheds: map[string]bool{}, users: map[string]int{}, freed: make(chan struct{})}
+	return &admission{sheds: map[string]bool{}, users: map[string]int{}, values: map[string]int{}, freed: make(chan struct{})}
 }
 
 // errUserFull is take's refusal of a request beyond the user's limit; the
@@ -54,13 +61,41 @@ func (a *admission) take(shedID, user string) (release func(), freed <-chan stru
 	a.sheds[shedID] = true
 	a.users[user]++
 	var once sync.Once
-	return func() { once.Do(func() { a.release(shedID, user) }) }, nil, nil
+	return func() { once.Do(func() { a.release(shedID, user, false) }) }, nil, nil
 }
 
-func (a *admission) release(shedID, user string) {
+// errValuesFull is takeValues' refusal: the user has as many requests in
+// flight, or as many start and refresh requests, as they may. The caller
+// waits on the freed channel it returns with it.
+var errValuesFull = errors.New("the user has as many delivery requests waiting as a start or refresh request may join")
+
+// takeValues admits one start or refresh request (plan 045) of user. It
+// takes the user's slot only, never a shed's, so it never keeps a
+// provision of its shed out; and at most maxValuesPerUser of them are in
+// flight, so the others are always there for an explicit request. On
+// errValuesFull it returns the channel that is closed when a slot may have
+// freed (the request waits for one within its deadline). release gives
+// the slot back, once.
+func (a *admission) takeValues(user string) (release func(), freed <-chan struct{}, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.sheds, shedID)
+	if a.users[user] >= maxActivePerUser || a.values[user] >= maxValuesPerUser() {
+		return nil, a.freed, errValuesFull
+	}
+	a.users[user]++
+	a.values[user]++
+	var once sync.Once
+	return func() { once.Do(func() { a.release("", user, true) }) }, nil, nil
+}
+
+func (a *admission) release(shedID, user string, values bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !values {
+		delete(a.sheds, shedID)
+	} else if a.values[user]--; a.values[user] <= 0 {
+		delete(a.values, user)
+	}
 	if a.users[user]--; a.users[user] <= 0 {
 		delete(a.users, user)
 	}

@@ -35,7 +35,27 @@ func TestGateTestKeysRefusedWithoutTheTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GateTest() != nil {
+	if cfg.GateTest() != nil || cfg.GateTestNoSubstitution() {
 		t.Fatal("a config without the block carries test settings")
+	}
+}
+
+// Plan 045 P-F: network.gate.test.no_substitution is refused, as the whole
+// block is, by both loaders of a build without the tag.
+func TestGateTestNoSubstitutionRefusedWithoutTheTag(t *testing.T) {
+	body := "network:\n  gate:\n    test:\n      no_substitution: true\n"
+	for _, l := range []struct {
+		name string
+		load func(string) (*ServerConfig, error)
+	}{{"serve", LoadServerConfigFromPath}, {"cli", LoadServerConfigForCLI}} {
+		t.Run(l.name, func(t *testing.T) {
+			cfg, err := loadBody(t, l.load, body)
+			if err == nil {
+				t.Fatalf("loaded network.gate.test.no_substitution without the tag (%v)", cfg.GateTestNoSubstitution())
+			}
+			if !strings.Contains(err.Error(), "test") {
+				t.Fatalf("error %q does not name the key", err)
+			}
+		})
 	}
 }

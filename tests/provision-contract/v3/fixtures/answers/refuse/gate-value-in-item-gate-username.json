@@ -1,0 +1,30 @@
+{
+  "name": "gate-value-in-item-gate-username",
+  "description": "A basic rule's username holding the value.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "user",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "git.example.test",
+            "header": "Authorization",
+            "scheme": "basic",
+            "username": "user-Fixture+Value/Not=A-Credential_07~~~"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

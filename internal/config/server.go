@@ -135,6 +135,9 @@ type ServerConfig struct {
 
 	// gateTest is network.gate.test, in a gatetest build only (GateTest).
 	gateTest *gatetest.Settings
+	// gateTestNoSubstitution is network.gate.test.no_substitution, in a
+	// gatetest build only (GateTestNoSubstitution).
+	gateTestNoSubstitution bool
 }
 
 // SSHAuth returns the SSH auth config, or nil when unset.

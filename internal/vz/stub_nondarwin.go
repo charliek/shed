@@ -39,6 +39,11 @@ func (c *Client) SetDelivery(_ *delivery.Service) {}
 // GateCredentials is nil on this platform.
 func (c *Client) GateCredentials() *lifecycle.Manager { return nil }
 
+// RequestShedOf is unsupported on this platform.
+func (c *Client) RequestShedOf(string) (delivery.RequestShed, error) {
+	return delivery.RequestShed{}, config.ErrNotSupportedSentinel
+}
+
 // ResumeRunningInstances is a no-op for the stub client.
 func (c *Client) ResumeRunningInstances(_ context.Context) {}
 

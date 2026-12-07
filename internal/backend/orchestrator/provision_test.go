@@ -12,6 +12,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/delivery/deliverytest"
+	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/lockmap"
 )
 
@@ -40,6 +41,10 @@ type fakeLocal struct {
 	onLoad func(n int)
 	// origin is the shed's recorded user origin.
 	origin string
+	// gcred and ensure are the shed's gate-credential store and stage-1
+	// seam (nil: a backend without a gate).
+	gcred  *gatecred.Store
+	ensure func(ctx context.Context) error
 }
 
 func (f *fakeLocal) LockShed(name string) func() { return f.locks.Acquire(name) }
@@ -98,6 +103,8 @@ func (f *fakeLocal) LoadShed(_ context.Context, name string, mintID bool) (*Loca
 			f.saved = append(f.saved, rec.Clone())
 			return nil
 		},
+		GateCredentials:   f.gcred,
+		EnsureTermination: f.ensure,
 	}, nil
 }
 
@@ -260,7 +267,7 @@ func TestCreateDeliveryTakesTheLockPerStep(t *testing.T) {
 	}
 	f := b.local(req)
 	done := make(chan *config.Shed, 1)
-	go func() { done <- pending.Run(context.Background(), f) }()
+	go func() { sh, _ := pending.Run(context.Background(), f); done <- sh }()
 	waitRequests(t, src, 1)
 
 	if _, err := BeginProvision(context.Background(), f, svc, &busy, "box"); !errors.Is(err, config.ErrProvisionBusySentinel) {
@@ -387,7 +394,7 @@ func TestCreateDeliveryEndsWhenTheShedIsReset(t *testing.T) {
 		}
 		f := b.local(req)
 		reset(f)
-		pending.Run(context.Background(), f)
+		_, _ = pending.Run(context.Background(), f)
 		if len(f.saved) != 0 || slices.Contains(b.calls, "Startup") {
 			t.Fatalf("saved %d, calls %v: the restored files' record was kept over a reset", len(f.saved), b.calls)
 		}
@@ -407,7 +414,7 @@ func TestCreateDeliveryEndsWhenTheShedIsReset(t *testing.T) {
 		}
 		f := b.local(req)
 		done := make(chan struct{})
-		go func() { pending.Run(context.Background(), f); close(done) }()
+		go func() { _, _ = pending.Run(context.Background(), f); close(done) }()
 		waitRequests(t, src, 1)
 		reset(f)
 		close(gate)

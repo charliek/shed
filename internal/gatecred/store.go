@@ -33,6 +33,11 @@ type record struct {
 	// CACert is the CA's certificate, PEM: it binds KeyFileName (which
 	// holds this certificate and its key) to this incarnation.
 	CACert string `json:"ca_cert,omitempty"`
+	// NotAsked: this incarnation was last started by a script key or a
+	// service client, which asks for no values (plan 045 P12), so no
+	// refresh asks for them either, after a server restart too, until a
+	// create or provision (Replace) or a person's start (SetNotAsked).
+	NotAsked bool `json:"values_withheld_by_start,omitempty"`
 }
 
 // ErrStale is returned for a request whose answer is older than the last
@@ -244,7 +249,7 @@ func (s *Store) Replace(inc Incarnation, owner Owner, metas []Meta) error {
 		return err
 	}
 	rec := e.rec
-	rec.Owner, rec.Credentials = owner, cloneMetas(metas)
+	rec.Owner, rec.Credentials, rec.NotAsked = owner, cloneMetas(metas), false
 	if len(metas) == 0 {
 		rec.Owner, rec.Credentials = Owner{}, nil
 	}
@@ -299,9 +304,9 @@ func (s *Store) Clear(inc Incarnation) error {
 		return nil
 	}
 	rec := e.rec
-	rec.Owner, rec.Credentials = Owner{}, nil
+	rec.Owner, rec.Credentials, rec.NotAsked = Owner{}, nil, false
 	if err := s.writeLocked(e, rec); err != nil {
-		e.rec.Owner, e.rec.Credentials, e.unwritten = Owner{}, nil, true
+		e.rec.Owner, e.rec.Credentials, e.rec.NotAsked, e.unwritten = Owner{}, nil, false, true
 		return err
 	}
 	return nil
@@ -533,7 +538,7 @@ func (s *Store) Held(inc Incarnation, names []string) bool {
 		return false
 	}
 	e.gateHeld = slices.Clone(names)
-	if e.asked || len(e.rec.Credentials) == 0 {
+	if e.asked || len(e.rec.Credentials) == 0 || e.rec.NotAsked {
 		return false
 	}
 	for _, m := range e.rec.Credentials {
@@ -543,6 +548,26 @@ func (s *Store) Held(inc Incarnation, names []string) bool {
 		}
 	}
 	return false
+}
+
+// SetNotAsked records, with inc's metadata, whether its last start asked
+// for no values (a script key's or a service client's, plan 045 P12): while
+// it did, Held asks for no refresh, after a server restart too. A shed
+// without gate credentials records nothing. The caller holds the shed's
+// lifecycle lock.
+func (s *Store) SetNotAsked(inc Incarnation, notAsked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		return err
+	}
+	if e.rec.NotAsked == notAsked || (notAsked && len(e.rec.Credentials) == 0) {
+		return nil
+	}
+	rec := e.rec
+	rec.NotAsked = notAsked
+	return s.writeLocked(e, rec)
 }
 
 // SetWithheld records whether the push being built for inc withholds its
@@ -632,7 +657,9 @@ type State struct {
 	Unpushed bool
 	// Withheld: the last push built withheld the gate credentials
 	// (Store.SetWithheld).
-	Withheld      bool
+	Withheld bool
+	// NotAsked: the last start asked for no values (Store.SetNotAsked).
+	NotAsked      bool
 	Offline       bool
 	InstallFailed bool
 	Installed     bool
@@ -646,7 +673,7 @@ func (s *Store) Snapshot(inc Incarnation) (State, error) {
 	st := State{
 		Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), HasCA: e.ca != nil,
 		Loaded: e.loaded, Offline: e.offline, InstallFailed: e.installFailed, Installed: e.installed != "",
-		Unpushed: e.unpushed, Withheld: e.withheld,
+		Unpushed: e.unpushed, Withheld: e.withheld, NotAsked: e.rec.NotAsked,
 	}
 	if e.loaded && !e.unpushed {
 		for _, v := range e.values {

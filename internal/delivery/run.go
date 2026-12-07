@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -39,6 +40,26 @@ type Host interface {
 	// step and ran (a zero Step without install), the startup hook.
 	Hooks(ctx context.Context, install bool, startup func(st Step, ran bool) bool) (st Step, ran bool)
 }
+
+// GateHost is a Host that keeps gate credentials for its sheds
+// (Firecracker and VZ; plan 045). Stage 1 calls GateCredentials once an
+// answer is accepted, inside its step (under the shed's lock), before
+// anything is written or cloned: the answer's gate credentials replace the
+// shed's (an answer with none clears them), for user and origin (the
+// owner). For a gated shed the values are loaded and the shed's state
+// pushed to its gate (the CA made and installed when a host is
+// terminated), so the clone can use it; for any other shed only the
+// metadata is kept (placeholder_only), the values having been dropped when
+// the answer was judged. Its error ends the run before stage 1 is written
+// (ErrGateCredentials). A Host that is not a GateHost keeps none: the
+// values are dropped and the items keep their placeholders.
+type GateHost interface {
+	GateCredentials(ctx context.Context, user, origin string, b *Bundle) error
+}
+
+// ErrGateCredentials ends a run whose shed's gate credentials could not be
+// set up at stage 1 (GateHost): nothing was written. A create fails with it.
+var ErrGateCredentials = errors.New("the shed's gate credentials could not be set up")
 
 // Progress is where a run reports to the person waiting: a phase boundary
 // for the server's timing log, a status line, and a warning. Every field may
@@ -212,6 +233,18 @@ func (r *Run) execute(ctx context.Context) (*Record, error) {
 				if err := ended(ctx); err != nil {
 					return err
 				}
+				// The gate credentials go first: a gated shed's gate holds
+				// their values before stage 1 writes and before the clone.
+				// The values never outlive this seam.
+				if gh, ok := r.Host.(GateHost); ok {
+					if err := gh.GateCredentials(ctx, p.User, p.Origin, bundle); err != nil {
+						bundle.DropGateValues()
+						return fmt.Errorf("%w: %w", ErrGateCredentials, err)
+					}
+				} else if n := len(bundle.GateCredentials()); n > 0 {
+					r.status(fmt.Sprintf("%d gate credentials are placeholders only: this backend has no gate to hold their values", n))
+				}
+				bundle.DropGateValues()
 				r.status("Writing delivered credentials...")
 				st := r.Service.Write(ctx, r.Host.Agent(), 1, bundle, p.Shed.ProjectDir)
 				rec.Steps.Stage1 = Step{State: st.State, Reason: st.Reason}

@@ -1,0 +1,52 @@
+{
+  "name": "gate-overlap-two-values-file",
+  "description": "A file in which two values overlap (the end of one is the start of the other): refused at the content.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/cfg",
+        "mode": "0600",
+        "content": "azogRml4dHVyZS1PbmUtMDAwMEFBQUFGaXh0dXJlLVR3by0yMjIyCg==",
+        "fingerprint": "cfg-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "one",
+        "value": "Fixture-One-0000AAAA",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "two",
+        "value": "AAAAFixture-Two-2222",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

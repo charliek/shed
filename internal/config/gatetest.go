@@ -23,6 +23,12 @@ import (
 //	      roots: /path/to/test-ca.pem   # or the PEM itself
 //	      hosts:
 //	        upstream.example.test: 127.0.0.1
+//	      no_substitution: true         # the negative control (plan 045 M12)
+//
+// no_substitution makes the delivery judge skip the substitution of gate
+// values and the leftover check (delivery.SetNoSubstitution): a value an
+// answer carries in an item then reaches the guest, which the live suite's
+// negative control must find. Read once at start-up.
 
 // gateTestKey is network.gate's test block.
 const gateTestKey = "test"
@@ -34,6 +40,12 @@ func (c *ServerConfig) GateTest() *gatetest.Settings {
 		return nil
 	}
 	return c.gateTest
+}
+
+// GateTestNoSubstitution is network.gate.test.no_substitution (false
+// unless set, and always false in a build without the gatetest tag).
+func (c *ServerConfig) GateTestNoSubstitution() bool {
+	return c != nil && c.gateTestNoSubstitution
 }
 
 // gateTestNode returns network.gate.test's node, or nil.
@@ -92,8 +104,9 @@ func (c *ServerConfig) loadGateTest(data []byte) error {
 		return err
 	}
 	var block struct {
-		Roots string            `yaml:"roots"`
-		Hosts map[string]string `yaml:"hosts"`
+		Roots          string            `yaml:"roots"`
+		Hosts          map[string]string `yaml:"hosts"`
+		NoSubstitution bool              `yaml:"no_substitution"`
 	}
 	if err := strictDecodeBlock(n, &block); err != nil {
 		return fmt.Errorf("network.gate.test: %w", err)
@@ -114,5 +127,6 @@ func (c *ServerConfig) loadGateTest(data []byte) error {
 		return err
 	}
 	c.gateTest = s
+	c.gateTestNoSubstitution = block.NoSubstitution
 	return nil
 }

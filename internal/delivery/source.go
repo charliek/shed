@@ -108,6 +108,9 @@ type Asked struct {
 	Request  *Request
 	Line     []byte
 	Deadline time.Time
+	// valuesOnly marks a start or refresh request (ValuesRequester): its
+	// answer's items are dropped as it is judged.
+	valuesOnly bool
 }
 
 // SetOrigin sets how the Service tells where a user name comes from:
@@ -205,6 +208,14 @@ func (m machineSource) Named(p Params) *RecordSource {
 	return nil
 }
 
+// streamVersion is st's version: VersionGate, or Version for anything else.
+func streamVersion(st Stream) int {
+	if st.Version() == VersionGate {
+		return VersionGate
+	}
+	return Version
+}
+
 // Ask sends the request on the user's delivery stream and waits for its
 // answer, up to the deadline: the accepted bundle, or source_offline (the
 // bound machine does not hold its stream: at once), source_timeout,
@@ -224,9 +235,28 @@ func (m machineSource) Ask(ctx context.Context, q Asked) (Result, error) {
 			p.Shed.Name, forUser(p.User), bound.MachineID, bound.MachineName)
 		return Result{Outcome: OutcomeNoAnswer, Reason: ReasonSourceOffline, Source: bound.Record(), At: time.Now().UTC()}, nil
 	}
+	// A start or refresh request goes out on a version 3 stream only (P-B):
+	// the stream may have been replaced since the requester looked, so the
+	// one selected here decides, before anything is marshalled or offered.
+	if q.valuesOnly && streamVersion(st) != VersionGate {
+		return Result{}, ErrNoGateSource
+	}
+	// The request goes out in the stream's version, and its answer is
+	// judged by that version, whatever it claims.
+	line := q.Line
+	if v := streamVersion(st); v != req.Version {
+		sent := *req
+		sent.Version = v
+		b, err := sent.Marshal()
+		if err != nil {
+			return Result{}, fmt.Errorf("delivery request for shed %q: %w", p.Shed.Name, err)
+		}
+		req, line = &sent, b
+	}
 	e := &entry{
 		id: req.ID, req: req, user: p.User, machine: st.Machine(), gen: st.Generation(),
 		serial: st.Serial(), stream: st.ID(), done: st.Done(), deadline: q.Deadline,
+		placeholders: p.Placeholders, gated: p.Gated, valuesOnly: q.valuesOnly,
 	}
 	if err := s.table.add(e); err != nil {
 		return Result{}, fmt.Errorf("delivery request for shed %q: %w", p.Shed.Name, err)
@@ -235,7 +265,7 @@ func (m machineSource) Ask(ctx context.Context, q Asked) (Result, error) {
 	src := st.Machine()
 	res := Result{RequestID: req.ID, Source: src.Record()}
 	id := req.ID
-	if !st.Offer(Outgoing{ID: id, Line: q.Line, Live: func() bool { return s.table.live(id) }}) {
+	if !st.Offer(Outgoing{ID: id, Line: line, Live: func() bool { return s.table.live(id) }}) {
 		s.table.endUnanswered(e, false)
 		log.Printf("delivery: request %s for shed %q%s: the stream of machine %s (%q) is not taking requests",
 			id, p.Shed.Name, forUser(p.User), src.MachineID, src.MachineName)

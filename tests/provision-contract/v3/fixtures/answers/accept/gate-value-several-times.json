@@ -1,0 +1,47 @@
+{
+  "name": "gate-value-several-times",
+  "description": "The value three times in one file and once in an env value: every occurrence is replaced.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/tool/cfg",
+        "mode": "0600",
+        "content": "YT1zay1maXh0dXJlLW1vZGVsLWtleS1ub3QtYS1rZXktMDAwMQpiPXNrLWZpeHR1cmUtbW9kZWwta2V5LW5vdC1hLWtleS0wMDAxCmM9c2stZml4dHVyZS1tb2RlbC1rZXktbm90LWEta2V5LTAwMDFzay1mCg==",
+        "fingerprint": "cfg-fp"
+      },
+      {
+        "name": "api-keys.k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "fingerprint": "api-keys-k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "model-key",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

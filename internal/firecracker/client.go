@@ -820,8 +820,9 @@ func (c *Client) CreateShed(ctx context.Context, req config.CreateShedRequest) (
 		return nil, err
 	}
 	// The delivery steps take the lifecycle lock one at a time, never
-	// across the wait for a source.
-	return pending.Run(ctx, c), nil
+	// across the wait for a source. A gated shed whose gate credentials
+	// could not be set up fails the create (plan 045).
+	return pending.Run(ctx, c)
 }
 
 // createLocked runs the create up to its delivery steps under the shed's

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/audit"
+	"github.com/charliek/shed/internal/gatecred"
 )
 
 // Service is the server's delivery: it asks a person's source for a shed's
@@ -94,6 +95,17 @@ type Params struct {
 	// (ErrShedOriginChanged), or that has none (ErrShedOriginUnknown), is
 	// refused before anything is asked.
 	Origin string
+
+	// Placeholders are the placeholders of the shed's gate credentials, by
+	// name, from its metadata (plan 045 G3): a version 3 answer's
+	// credential keeps its name's placeholder, and a name not here gets a
+	// fresh one. nil for a shed with none.
+	Placeholders map[string]string
+	// Gated says the shed's network mode is gated: an accepted answer's
+	// gate values are kept, in memory, for stage 1's seam (GateHost). For
+	// any other shed they are dropped as the answer is judged (plan 045
+	// O2, P18e); its credentials keep their names, placeholders and rules.
+	Gated bool
 }
 
 // Applicable reports whether a delivery for p would ask a source: false for
@@ -185,6 +197,43 @@ func (b *Bundle) StageItems(stage int) []Item {
 	return out
 }
 
+// GateCredentials is the accepted answer's gate credentials: each with its
+// placeholder and rules, and its value only for a gated shed until stage 1
+// takes it (DropGateValues). nil for an answer with no gate member.
+func (b *Bundle) GateCredentials() []GateCredential {
+	if b == nil || b.answer == nil {
+		return nil
+	}
+	return b.answer.Gate
+}
+
+// GateValues is the gate credentials' values that the bundle still holds
+// (none once dropped, or for a shed that is not gated).
+func (b *Bundle) GateValues() []gatecred.Value {
+	var out []gatecred.Value
+	for _, c := range b.GateCredentials() {
+		if c.Value != "" {
+			out = append(out, gatecred.Value{Name: c.Name, Value: c.Value})
+		}
+	}
+	return out
+}
+
+// DropGateValues forgets the gate credentials' values: stage 1 calls it
+// once its seam has taken them, before anything is written.
+func (b *Bundle) DropGateValues() {
+	if b == nil || b.answer == nil {
+		return
+	}
+	b.answer.dropGateValues()
+}
+
+func (a *Answer) dropGateValues() {
+	for i := range a.Gate {
+		a.Gate[i].Value = ""
+	}
+}
+
 func (b *Bundle) String() string {
 	return fmt.Sprintf("delivery bundle (%d items, %d problems)", len(b.Items()), len(b.Problems()))
 }
@@ -274,7 +323,7 @@ func (s *Service) Request(ctx context.Context, p Params) (Result, error) {
 		return Result{}, err
 	}
 
-	release, err := s.admit(ctx, src, p, deadline)
+	release, err := s.admit(ctx, p.Shed.ID, p.User, deadline)
 	if err != nil || release == nil {
 		if err == nil {
 			log.Printf("delivery: request for shed %q%s not sent: the user had %d requests waiting until its deadline",
@@ -299,9 +348,9 @@ func (s *Service) Request(ctx context.Context, p Params) (Result, error) {
 // deadline. It returns the release; a nil release with no error is a
 // request that had no slot by its deadline. The error is ErrShedPending,
 // or ctx's end.
-func (s *Service) admit(ctx context.Context, src Source, p Params, deadline time.Time) (func(), error) {
+func (s *Service) admit(ctx context.Context, shedID, user string, deadline time.Time) (func(), error) {
 	for {
-		release, freed, err := s.admission.take(p.Shed.ID, p.User)
+		release, freed, err := s.admission.take(shedID, user)
 		if err == nil {
 			return release, nil
 		}
@@ -412,8 +461,22 @@ func (s *Service) Claim(id string, a Answerer) (*Claim, error) {
 // a rule and a place, never a value. err is ErrUnknownRequest when the
 // request ended while its body was on its way (its stream ended, its
 // binding moved, its caller gave up): nothing is accepted then.
+//
+// A version 3 answer is judged with the shed's placeholders (Params), its
+// gate values replaced by them in the items; then, for a shed that is not
+// gated, the values are dropped, and for a start or refresh request
+// (ValuesRequester) every item and problem is dropped: only the gate
+// credentials go on.
 func (c *Claim) Judge(body []byte) (*Refusal, error) {
-	a, refusal := ParseAnswer(body, c.e.req)
+	a, refusal := judgeAnswer(body, c.e.req, judgeOptions{placeholders: c.e.placeholders, noSubstitution: noSubstitution()})
+	if a != nil {
+		if !c.e.gated {
+			a.dropGateValues()
+		}
+		if c.e.valuesOnly {
+			a.Items, a.Problems = []Item{}, []Problem{}
+		}
+	}
 	if refusal != nil {
 		if err := c.s.table.judge(c.e, judged{rule: refusal.Rule}); err != nil {
 			return nil, err

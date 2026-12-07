@@ -1,0 +1,35 @@
+{
+  "name": "gate-value-in-item-problem-message",
+  "description": "The value in a problem's message.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [
+      {
+        "provider": "api-keys",
+        "code": "command_failed",
+        "message": "the key Fixture+Value/Not=A-Credential_07~~~ failed"
+      }
+    ],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

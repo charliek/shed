@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-path",
+  "description": "The value in a file's path, where it is not replaced.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "leak",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/Fixture+Value/Not=A-Credential_07~~~",
+        "mode": "0600",
+        "content": "eAo=",
+        "fingerprint": "leak-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

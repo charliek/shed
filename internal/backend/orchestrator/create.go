@@ -52,6 +52,8 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 
 	"github.com/charliek/shed/internal/backend"
@@ -339,13 +341,18 @@ type PendingDelivery struct {
 // do. A delivery that ends early is logged: the shed was created, and it
 // starts either way. It returns the shed as it then stands (as created, when
 // it can no longer be read).
-func (p *PendingDelivery) Run(ctx context.Context, lb LocalBackend) *config.Shed {
+//
+// The one error it returns is a gated shed's gate credentials that could
+// not be set up at stage 1 (delivery.ErrGateCredentials; plan 045, C2's
+// contract): the create fails, though the shed exists, with nothing
+// written and nothing cloned; `shed provision` tries again.
+func (p *PendingDelivery) Run(ctx context.Context, lb LocalBackend) (*config.Shed, error) {
 	unlock := lb.LockShed(p.name)
 	ls, err := lb.LoadShed(ctx, p.name, false)
 	unlock()
 	if err != nil {
 		log.Printf("Warning: create of %s: the shed could not be read for its delivery: %v", p.name, err)
-		return p.shed
+		return p.shed, nil
 	}
 	r := &LocalRun{
 		lb: lb, svc: p.svc, name: p.name, reason: delivery.ReasonCreate, first: ls,
@@ -353,11 +360,15 @@ func (p *PendingDelivery) Run(ctx context.Context, lb LocalBackend) *config.Shed
 		base: &p.base, clone: p.clone, hooks: p.hooks, ticket: p.ticket,
 	}
 	shed, err := r.Run(ctx)
+	if errors.Is(err, delivery.ErrGateCredentials) {
+		log.Printf("Warning: create of %s: %v", p.name, err)
+		return nil, fmt.Errorf("shed %s was created, but %w; nothing was delivered or cloned: run `shed provision %s` to try again, or delete it", p.name, err, p.name)
+	}
 	if err != nil {
 		log.Printf("Warning: create of %s: the delivery steps ended early: %v", p.name, err)
 	}
 	if shed == nil {
-		return p.shed
+		return p.shed, nil
 	}
-	return shed
+	return shed, nil
 }

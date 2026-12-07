@@ -5,7 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"strconv"
 	"strings"
+
+	"github.com/charliek/shed/internal/gate/policy"
 )
 
 // Kind is an item's kind.
@@ -39,6 +42,10 @@ type Answer struct {
 	ID       string
 	Items    []Item
 	Problems []Problem
+	// Gate is a version 3 answer's gate member, each credential with the
+	// placeholder the server gave it (nil when the answer has none; an
+	// empty list when it is []).
+	Gate []GateCredential
 }
 
 // Item is one thing to write into the shed: a file, or an env variable.
@@ -148,7 +155,9 @@ func (it Item) MarshalJSON() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// MarshalJSON writes the answer's wire form. Nil lists are written [].
+// MarshalJSON writes the answer's wire form. Nil lists are written []. The
+// gate member is written when Gate is not nil, each credential's value as
+// it is (the wire form a source sends; never logged).
 func (a Answer) MarshalJSON() ([]byte, error) {
 	items, problems := a.Items, a.Problems
 	if items == nil {
@@ -157,17 +166,33 @@ func (a Answer) MarshalJSON() ([]byte, error) {
 	if problems == nil {
 		problems = []Problem{}
 	}
+	type wireCred struct {
+		Name  string                  `json:"name"`
+		Value string                  `json:"value"`
+		Rules []policy.CredentialRule `json:"rules"`
+	}
+	// A pointer, so an empty gate list is written [] and a nil one not at
+	// all.
+	var gate *[]wireCred
+	if a.Gate != nil {
+		list := make([]wireCred, 0, len(a.Gate))
+		for _, c := range a.Gate {
+			list = append(list, wireCred{Name: c.Name, Value: string(c.Value), Rules: c.Rules})
+		}
+		gate = &list
+	}
 	return json.Marshal(struct {
-		Version  int       `json:"version"`
-		ID       string    `json:"id"`
-		Items    []Item    `json:"items"`
-		Problems []Problem `json:"problems"`
-	}{a.Version, a.ID, items, problems})
+		Version  int         `json:"version"`
+		ID       string      `json:"id"`
+		Items    []Item      `json:"items"`
+		Problems []Problem   `json:"problems"`
+		Gate     *[]wireCred `json:"gate,omitempty"`
+	}{a.Version, a.ID, items, problems, gate})
 }
 
 var (
 	answerMembers  = []string{"version", "id", "items", "problems"}
-	answerKinds    = map[string]nodeKind{"version": kindNumber, "id": kindString, "items": kindArray, "problems": kindArray}
+	answerKinds    = map[string]nodeKind{"version": kindNumber, "id": kindString, "items": kindArray, "problems": kindArray, "gate": kindArray}
 	itemCommon     = []string{"name", "provider", "kind", "fingerprint", "expires_at"}
 	itemFile       = []string{"stage", "base", "path", "mode", "content"}
 	itemEnv        = []string{"variable", "value"}
@@ -179,78 +204,146 @@ var (
 )
 
 // ParseAnswer decodes body as an answer to req and applies every rule of
-// the contract, in the contract's order. It returns the answer, or the first
-// rule broken. One bad item refuses the whole answer.
+// the contract of req's version, in the contract's order. It returns the
+// answer, or the first rule broken. One bad item refuses the whole answer.
 //
-// The answer is judged against its request: its id, and the shed's project
-// directory, which places every base: project item at an absolute path, so
-// that the target rules (refused, duplicate and nested targets) see where
-// each file really lands, across both bases.
+// The answer is judged against its request: its version (an answer to a
+// version 2 request is judged as version 2, whatever it claims), its id,
+// and the shed's project directory, which places every base: project item
+// at an absolute path, so that the target rules (refused, duplicate and
+// nested targets) see where each file really lands, across both bases.
+//
+// A version 3 answer's gate credentials are each given a fresh placeholder
+// (JudgeAnswer gives the shed's own), every value is replaced by its
+// placeholder in the items, and an answer that still carries one anywhere
+// is refused (gate_value_in_item).
 func ParseAnswer(body []byte, req *Request) (*Answer, *Refusal) {
+	return judgeAnswer(body, req, judgeOptions{})
+}
+
+// JudgeAnswer is ParseAnswer with the shed's placeholders by credential
+// name (its gate credentials' metadata): a credential keeps its name's
+// placeholder, and a name placeholders lacks gets a fresh one.
+func JudgeAnswer(body []byte, req *Request, placeholders map[string]string) (*Answer, *Refusal) {
+	return judgeAnswer(body, req, judgeOptions{placeholders: placeholders})
+}
+
+// judgeOptions are a judgement's: the shed's placeholders, and (a gatetest
+// build's switch only, noSubstitution) no substitution and no leftover
+// check.
+type judgeOptions struct {
+	placeholders   map[string]string
+	noSubstitution bool
+}
+
+// judgeAnswer applies the contract in its order: the top level, the
+// items, the rules across items, the problems, the gate credentials, the
+// substitution with the size rules again, and the leftover check last.
+func judgeAnswer(body []byte, req *Request, o judgeOptions) (*Answer, *Refusal) {
+	a, root, r := parseAnswer(body, req)
+	if r != nil {
+		return nil, r
+	}
+	gate := root.get("gate")
+	if gate == nil {
+		return a, nil
+	}
+	if a.Gate, r = parseGate(gate.elems); r != nil {
+		return nil, r
+	}
+	assignPlaceholders(a.Gate, o.placeholders)
+	if o.noSubstitution {
+		return a, nil
+	}
+	scans, r := substitute(a)
+	if r != nil {
+		return nil, r
+	}
+	if r := leftover(a, root, scans); r != nil {
+		return nil, r
+	}
+	return a, nil
+}
+
+// parseAnswer applies the rules up to the gate credentials: the top level,
+// the items, the rules across items and the problems. It returns the
+// parsed document too (its gate member, and the document's order for the
+// leftover rule).
+func parseAnswer(body []byte, req *Request) (*Answer, *node, *Refusal) {
 	requestID, projectDir := "", ""
 	if req != nil {
 		requestID, projectDir = req.ID, req.Shed.ProjectDir
 	}
+	version := versionOf(req)
 	// The placement below is lexical, so it holds only for a canonical
 	// absolute directory. ParseRequest checks that; a request built in
 	// code (the server's own) is checked here, never trusted.
 	if projectDir != "" && (!boundedText(projectDir, MaxProjectDirBytes) || !canonicalAbsolute(projectDir)) {
-		return nil, refuse(ruleRequestValue, "shed.project_dir")
+		return nil, nil, refuse(ruleRequestValue, "shed.project_dir")
 	}
 	if len(body) > MaxBodyBytes {
-		return nil, refuse(RuleBodyTooLarge, "")
+		return nil, nil, refuse(RuleBodyTooLarge, "")
 	}
 	root, r := parseDocument(body)
 	if r != nil {
-		return nil, r
+		return nil, nil, r
 	}
-	// The top level.
-	if r := checkMembers(root, "", answerMembers, answerMembers); r != nil {
-		return nil, r
+	// The top level. The gate member is version 3's: unknown on a version 2
+	// request.
+	allowed := answerMembers
+	if version == VersionGate {
+		allowed = gateAnswerMembers
 	}
-	if r := checkTypes(root, "", answerMembers, answerKinds); r != nil {
-		return nil, r
+	if r := checkMembers(root, "", allowed, answerMembers); r != nil {
+		return nil, nil, r
 	}
-	if root.get("version").text != "2" {
-		return nil, refuse(RuleUnsupportedVer, "version")
+	if r := checkTypes(root, "", allowed, answerKinds); r != nil {
+		return nil, nil, r
+	}
+	if root.get("version").text != strconv.Itoa(version) {
+		return nil, nil, refuse(RuleUnsupportedVer, "version")
 	}
 	id := root.get("id").text
 	if !ValidID(id) {
-		return nil, refuse(RuleBadID, "id")
+		return nil, nil, refuse(RuleBadID, "id")
 	}
 	if id != requestID {
-		return nil, refuse(RuleIDMismatch, "id")
+		return nil, nil, refuse(RuleIDMismatch, "id")
 	}
 	itemNodes, problemNodes := root.get("items").elems, root.get("problems").elems
 	if len(itemNodes) > MaxItems {
-		return nil, refuse(RuleTooManyItems, "items")
+		return nil, nil, refuse(RuleTooManyItems, "items")
 	}
 	if len(problemNodes) > MaxProblems {
-		return nil, refuse(RuleTooManyProblems, "problems")
+		return nil, nil, refuse(RuleTooManyProblems, "problems")
+	}
+	gate := root.get("gate")
+	if gate != nil && len(gate.elems) > MaxGateCredentials {
+		return nil, nil, refuse(RuleGateTooManyCredentials, "gate")
 	}
 
-	a := &Answer{Version: Version, ID: id, Items: []Item{}, Problems: []Problem{}}
+	a := &Answer{Version: version, ID: id, Items: []Item{}, Problems: []Problem{}}
 	for i, n := range itemNodes {
 		it, r := parseItem(n, index("items", i), projectDir)
 		if r != nil {
-			return nil, r
+			return nil, nil, r
 		}
 		a.Items = append(a.Items, it)
 	}
 	if r := checkAcross(a.Items, projectDir); r != nil {
-		return nil, r
+		return nil, nil, r
 	}
 	if EnvFileSize(a.Items) > MaxEnvFileBytes {
-		return nil, refuse(RuleEnvTooLarge, "items")
+		return nil, nil, refuse(RuleEnvTooLarge, "items")
 	}
 	for i, n := range problemNodes {
 		p, r := parseProblem(n, index("problems", i))
 		if r != nil {
-			return nil, r
+			return nil, nil, r
 		}
 		a.Problems = append(a.Problems, p)
 	}
-	return a, nil
+	return a, root, nil
 }
 
 // parseItem applies the item rules to one item, in order.

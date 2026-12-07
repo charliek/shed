@@ -1,0 +1,35 @@
+{
+  "name": "gate-value-in-item-problem-provider",
+  "description": "The value in a problem's provider.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [
+      {
+        "provider": "fixture-lowercase-value-07",
+        "code": "signed_out",
+        "message": ""
+      }
+    ],
+    "gate": [
+      {
+        "name": "low",
+        "value": "fixture-lowercase-value-07",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

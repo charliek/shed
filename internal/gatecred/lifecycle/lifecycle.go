@@ -886,6 +886,11 @@ func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation) {
 	loads := startLoadsValues(ctx)
 	epoch := m.trustEpoch.Load()
 	_, metas, withheld := m.checkedCredentials(cur.Shed)
+	// Kept with the metadata, so a refresh after a server restart does not
+	// ask for what this start did not (P12); a person's start clears it.
+	if err := m.store.SetNotAsked(inc, !loads); err != nil {
+		m.logf("Warning: shed %s: %v", inc.Name, err)
+	}
 	if withheld {
 		// Decided here, under the lock, once per start: the request (and
 		// the CA's install) is owed, and ListTrusted's push makes both
@@ -1150,6 +1155,8 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 		default:
 			line.State = config.GateCredentialMissing
 			switch {
+			case st.NotAsked:
+				line.Reason = config.GateCredentialReasonNotAsked
 			case st.Offline:
 				// A later request got no answer: the current cause.
 				line.Reason = config.GateCredentialReasonSourceOffline

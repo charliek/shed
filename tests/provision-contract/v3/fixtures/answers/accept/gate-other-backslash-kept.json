@@ -1,0 +1,39 @@
+{
+  "name": "gate-other-backslash-kept",
+  "description": "A file holding the value's text behind a backslash escape JSON does not undo for the rule (\\n): only \\u and \\/ are undone, every other backslash is kept, so the value is not there.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/cfg",
+        "mode": "0600",
+        "content": "YWJjXG5GaXh0dXJlVmFsdWUtMDcK",
+        "fingerprint": "cfg-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "nv",
+        "value": "abcnFixtureValue-07",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

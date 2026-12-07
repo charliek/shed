@@ -1,6 +1,7 @@
 package delivery
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,8 +182,34 @@ func TestRuleStatus(t *testing.T) {
 			t.Errorf("%s: %d, want %d", r, r.Status(), want)
 		}
 	}
-	if len(Rules) != 48 {
-		t.Errorf("%d rules", len(Rules))
+	if len(RulesV2) != 48 || len(RulesV3Added) != 14 || len(RulesV3) != 62 {
+		t.Errorf("%d version 2 rules, %d added, %d version 3 rules", len(RulesV2), len(RulesV3Added), len(RulesV3))
+	}
+	if !slices.Equal(Rules, RulesV3) {
+		t.Errorf("Rules is not the version 3 list")
+	}
+	for _, r := range RulesV3Added {
+		if slices.Contains(RulesV2, r) || !ValidRule(r) {
+			t.Errorf("%s: in version 2 %v, valid %v", r, slices.Contains(RulesV2, r), ValidRule(r))
+		}
+	}
+	// Version 3's list is version 2's with the gate rules in their pinned
+	// places: gate_too_many_credentials after too_many_problems, the rest
+	// after bad_problem_message.
+	var back []Rule
+	for _, r := range RulesV3 {
+		if !slices.Contains(RulesV3Added, r) {
+			back = append(back, r)
+		}
+	}
+	if !slices.Equal(back, RulesV2) {
+		t.Errorf("version 3 without its additions is not version 2's list")
+	}
+	if i := slices.Index(RulesV3, RuleGateTooManyCredentials); i < 1 || RulesV3[i-1] != RuleTooManyProblems {
+		t.Errorf("gate_too_many_credentials is not after too_many_problems")
+	}
+	if i := slices.Index(RulesV3, RuleGateBadName); i < 1 || RulesV3[i-1] != RuleBadProblemMessage {
+		t.Errorf("gate_bad_name is not after bad_problem_message")
 	}
 }
 

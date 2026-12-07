@@ -1,0 +1,39 @@
+{
+  "name": "gate-hex-mixed-case",
+  "description": "A file holding the value's hex in mixed case: the rule looks for lower-case and upper-case hex only.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/cfg",
+        "mode": "0600",
+        "content": "NDY2OTc4NzQ3NTcyNjU1RjQ4NjU3ODVmNEQ2OTc4NjU2NDJkMzAzNwo=",
+        "fingerprint": "cfg-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "mixed",
+        "value": "Fixture_Hex_Mixed-07",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

@@ -329,6 +329,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	}
 
 	printSuccess("Created shed %s on %s (backend: %s)", name, serverName, resolvedBackend)
+	printPlaceholderNotice(os.Stdout, client, name)
 	fmt.Printf("\n%s\n", consoleHint(name))
 
 	return nil

@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-json-unicode-escape",
+  "description": "The value in a JSON file with its first character as a \\u escape.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "leak",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/leak/leak",
+        "mode": "0600",
+        "content": "eyJ0b2tlbiI6Ilx1MDA0Nml4dHVyZStWYWx1ZS9Ob3Q9QS1DcmVkZW50aWFsXzA3fn5+In0K",
+        "fingerprint": "leak-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

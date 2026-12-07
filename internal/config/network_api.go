@@ -184,6 +184,11 @@ const (
 	// are withheld from the gate, not cleared; a push once the user can be
 	// checked carries them again.
 	GateCredentialReasonOwnerUnknown = "owner_unknown"
+	// GateCredentialReasonNotAsked: the shed was last started by a script
+	// key or a service client, which asks for no values (nor does a
+	// refresh after it, a server restart included); shed provision, or a
+	// start with a person's key, asks.
+	GateCredentialReasonNotAsked = "not_asked"
 )
 
 // ShedGateCredential is one gate credential in a shed's network status.

@@ -190,6 +190,8 @@ func (r *LocalRun) Run(ctx context.Context) (*config.Shed, error) {
 		Params: delivery.Params{
 			User: user, Shed: ls.Request, Owner: ls.Shed.Owner, ServiceClient: ls.Shed.Owner != "",
 			ScriptKey: r.scriptKey, FromSnapshot: r.fromSnapshot, Origin: ls.Origin,
+			Placeholders: placeholdersOf(ls, user),
+			Gated:        isGated(ls),
 		},
 		HasRepo:     ls.Repo != "",
 		NoProvision: r.noProvision,
@@ -212,6 +214,39 @@ func (r *LocalRun) Run(ctx context.Context) (*config.Shed, error) {
 		return nil, err
 	}
 	return now.Shed, err
+}
+
+// isGated reports whether ls's network mode is gated: only a gated shed's
+// gate credentials keep their values (plan 045 O2, G11).
+func isGated(ls *LocalShed) bool {
+	return config.EffectiveNetworkProfile(ls.Shed.NetworkProfile) == config.NetworkProfileGated
+}
+
+// incarnationOf is ls's incarnation, as the gate-credential store keys it:
+// a shed made again under its name, or from a snapshot or a fork, is
+// another and has none of the first's.
+func incarnationOf(ls *LocalShed) gatecred.Incarnation {
+	return gatecred.Incarnation{Name: ls.Shed.Name, CreatedAt: ls.Shed.CreatedAt}
+}
+
+// placeholdersOf is the placeholders ls already has, by gate credential
+// name (plan 045 G3): a re-delivery keeps them, and a name it does not
+// have gets a new one when the answer is judged. Only the shed's own
+// incarnation's, and only when they were delivered for user and the
+// shed's origin; nil otherwise (no store, none, or another owner).
+func placeholdersOf(ls *LocalShed, user string) map[string]string {
+	if ls.GateCredentials == nil {
+		return nil
+	}
+	owner, metas, err := ls.GateCredentials.Credentials(incarnationOf(ls))
+	if err != nil || len(metas) == 0 || owner != (gatecred.Owner{User: user, Origin: ls.Origin}) {
+		return nil
+	}
+	out := make(map[string]string, len(metas))
+	for _, m := range metas {
+		out[m.Name] = m.Placeholder
+	}
+	return out
 }
 
 // localHost is a run's delivery host on a local shed.
@@ -264,6 +299,49 @@ func (h *localHost) Save(_ context.Context, rec *delivery.Record) error {
 }
 
 func (h *localHost) Agent() delivery.Agent { return h.cur.Writer }
+
+// GateCredentials is stage 1's gate seam (delivery.GateHost; plan 045 C3),
+// run inside the stage-1 step, under the shed's lock, before anything is
+// written or cloned. The accepted answer's gate credentials replace the
+// shed's metadata, for user and origin (an answer with none clears it; a
+// shed that never had any is left without the file). For a gated shed its
+// values are then loaded, as the newest request's, and the shed's state is
+// pushed to its gate (EnsureTermination: the CA made and installed when a
+// host is terminated), so the clone can use the gate; a failed push is
+// recorded (Unpushed) and fails the step. For any other shed nothing else
+// is kept: the values were dropped when the answer was judged, and the
+// metadata shows each credential as a placeholder only.
+func (h *localHost) GateCredentials(ctx context.Context, user, origin string, b *delivery.Bundle) error {
+	store := h.cur.GateCredentials
+	if store == nil {
+		return nil
+	}
+	inc := incarnationOf(h.cur)
+	metas := delivery.GateMetas(b.GateCredentials())
+	_, prior, err := store.Credentials(inc)
+	if err != nil {
+		return err
+	}
+	if len(metas) == 0 && len(prior) == 0 {
+		return nil
+	}
+	if err := store.Replace(inc, gatecred.Owner{User: user, Origin: origin}, metas); err != nil {
+		return err
+	}
+	if !isGated(h.cur) {
+		return nil
+	}
+	seq := store.Begin(inc)
+	store.Load(inc, seq, b.GateValues())
+	if h.cur.EnsureTermination == nil {
+		return nil
+	}
+	if err := h.cur.EnsureTermination(ctx); err != nil {
+		store.Unpushed(inc, seq)
+		return err
+	}
+	return nil
+}
 
 // Clone clones the shed's repository unless something stands at its project
 // directory; it never removes anything (vmutil.CloneStep). At create the

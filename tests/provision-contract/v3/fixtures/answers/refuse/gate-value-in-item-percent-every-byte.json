@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-percent-every-byte",
+  "description": "The value with every byte percent-encoded.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "leak",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/leak/leak",
+        "mode": "0600",
+        "content": "dD0lNDYlNjklNzglNzQlNzUlNzIlNjUlMkIlNTYlNjElNkMlNzUlNjUlMkYlNEUlNkYlNzQlM0QlNDElMkQlNDMlNzIlNjUlNjQlNjUlNkUlNzQlNjklNjElNkMlNUYlMzAlMzclN0UlN0UlN0UK",
+        "fingerprint": "leak-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

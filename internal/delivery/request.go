@@ -12,7 +12,9 @@ const (
 	ReasonCreate    Reason = "create"
 	ReasonProvision Reason = "provision"
 	// ReasonStart and ReasonRefresh are delivery at a shed's start and to a
-	// running shed. A source accepts them; this server sends neither yet.
+	// running shed. This server sends them in version 3 only, to a machine
+	// source whose stream negotiated it, for a gated shed's gate
+	// credentials' values (ValuesRequester).
 	ReasonStart   Reason = "start"
 	ReasonRefresh Reason = "refresh"
 )
@@ -78,7 +80,8 @@ var (
 )
 
 // ParseRequest decodes body as a request under the contract's conventions
-// and rules. A source does not answer a request it cannot parse.
+// and rules, of version 2 or 3. A source does not answer a request it
+// cannot parse.
 func ParseRequest(body []byte) (*Request, *Refusal) {
 	if len(body) > MaxBodyBytes {
 		return nil, refuse(RuleBodyTooLarge, "")
@@ -93,11 +96,16 @@ func ParseRequest(body []byte) (*Request, *Refusal) {
 	if r := checkTypes(root, "", requestMembers, requestKinds); r != nil {
 		return nil, r
 	}
-	if root.get("version").text != "2" {
+	version := Version
+	switch root.get("version").text {
+	case "2":
+	case "3":
+		version = VersionGate
+	default:
 		return nil, refuse(RuleUnsupportedVer, "version")
 	}
 	req := &Request{
-		Version:  Version,
+		Version:  version,
 		ID:       root.get("id").text,
 		Reason:   Reason(root.get("reason").text),
 		Deadline: root.get("deadline").text,
