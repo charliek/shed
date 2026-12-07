@@ -1,0 +1,35 @@
+{
+  "name": "gate-value-in-item-problem-message-base64",
+  "description": "The value in standard base64 in a problem's message.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [
+      {
+        "provider": "api-keys",
+        "code": "command_failed",
+        "message": "Rml4dHVyZStWYWx1ZS9Ob3Q9QS1DcmVkZW50aWFsXzA3fn5+"
+      }
+    ],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

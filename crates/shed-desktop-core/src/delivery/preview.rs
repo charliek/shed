@@ -15,6 +15,24 @@ const HOME: &str = "/home/shed";
 /// The id a preview's request carries: never one a server made.
 pub const PREVIEW_REQUEST_ID: &str = "00000000000000000000000000000000";
 
+/// The version a preview's request is drawn in: v2, what a server is sent
+/// until its stream says otherwise. A Check sets the version that server's
+/// stream was given ([`preview_version`]), so it shows what that server
+/// would really be sent: on v2, no gate, and every item holding a value
+/// meant for the gate left out.
+pub const PREVIEW_VERSION: u32 = shed_provision::limits::VERSION;
+
+/// The version a Check for a server whose last stream was given `negotiated`
+/// (`StreamStatus::version`, `0` before a stream) is built in: v3 only when
+/// the server said 3, else v2.
+pub fn preview_version(negotiated: u32) -> u32 {
+    if negotiated == shed_provision::limits::VERSION_3 {
+        shed_provision::limits::VERSION_3
+    } else {
+        shed_provision::limits::VERSION
+    }
+}
+
 /// The `owner/name` a repository URL parses to: its last two path segments, the second
 /// without `.git`, or `None` when it has not exactly two.
 pub fn repo_owner_name(url: &str) -> Option<String> {
@@ -103,6 +121,7 @@ pub fn request_for(doc: &Value, reason: Reason, deadline: &str) -> Result<Reques
         .filter(|s| !s.is_empty());
     let project_dir = (!landing.is_empty() && landing != HOME).then(|| landing.to_string());
     Ok(Request {
+        version: PREVIEW_VERSION,
         id: PREVIEW_REQUEST_ID.to_string(),
         reason,
         deadline: deadline.to_string(),
@@ -147,6 +166,7 @@ pub fn request_for_target(
         }
     };
     Ok(Request {
+        version: PREVIEW_VERSION,
         id: PREVIEW_REQUEST_ID.to_string(),
         reason,
         deadline: deadline.to_string(),
@@ -166,6 +186,18 @@ pub fn request_for_target(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Review item 11: a Check is drawn in v2 unless the server's stream was
+    /// given 3, so it shows what that server would really be sent.
+    #[test]
+    fn a_check_is_built_in_the_servers_version() {
+        for (negotiated, want) in [(0, 2), (2, 2), (3, 3), (4, 2)] {
+            assert_eq!(preview_version(negotiated), want, "{negotiated}");
+        }
+        let r = request_for_target("vz", None, Reason::Create, "2999-01-01T00:00:00Z").unwrap();
+        assert_eq!(r.version, PREVIEW_VERSION);
+        assert_eq!(PREVIEW_VERSION, 2);
+    }
 
     /// The Credentials view (`ui/src/lib/credentials.ts`, `repoOwnerName` and
     /// `rustTrim`) parses a Check's repository by the same rules: the same cases are in

@@ -12,11 +12,11 @@ The documents and the transport are specified in [The provision contract](provis
 |---|---|
 | `shed create` | Yes, once, as part of the create. |
 | `shed provision <name>` | Yes, on a running shed, by its user. |
-| `shed start` | No. A start contacts no source. |
+| `shed start` | No bundle. A start of a gated shed that holds [gate credentials](#gate-credentials) asks its machine source for their values only, after the start. |
 | A snapshot restore | No request. The files are already in the snapshot. |
 | `shed reset` | No request. Reset clears the delivered items and marks every step owed. |
 
-Delivery is never done in the background and never retried by the server. A failure is a recorded outcome and a warning; the shed starts regardless.
+A create's and a provision's delivery is never done in the background and never retried by the server. A failure is a recorded outcome and a warning; the shed starts regardless. The one request made outside those two, for gate credentials' values at a start or after a restart, is described under [Values after a start or a restart](#values-after-a-start-or-a-restart): it runs after the start's lifecycle lock, never holds the start, and writes no file.
 
 ## Who is asked
 
@@ -67,7 +67,7 @@ Create and `shed provision` run the same four tracked steps, in this order:
 | `stage2` | Writes the stage 2 items, which land in the project directory (a repository's `.env`, for example). |
 | `install` | Runs the repository's install hook. |
 
-The bundle is requested once, before stage 1, held in memory until stage 2 is written or skipped, and never stored by the server.
+The bundle is requested once, before stage 1, held in memory until stage 2 is written or skipped, and never stored by the server. For a gated shed, the server also hands the bundle's [gate credentials](#gate-credentials) to the gate before stage 1, so the clone can use them.
 
 Each step is in one of four states, saved durably after each step:
 
@@ -184,7 +184,51 @@ It does not cover:
 - **What the account service holds.** It stores and sends the values; see [Security](security.md#a-hosted-credential-source).
 - **A repository's own output.** The clone's and the install hook's output (a hook that prints `$TOKEN`) is the repository's, not delivery's.
 - **What the source chooses to send.** A fingerprint and a problem message come from the source; the contract bounds them but a source decides their text.
-- **The shed's disk and environment.** The value is in the shed, readable by the shed user and by anything running as it, including coding agents.
+- **The shed's disk and environment.** The value is in the shed, readable by the shed user and by anything running as it, including coding agents. The exception is a [gate credential](#gate-credentials) in a gated shed: the shed holds its placeholder, and the value stays at the gate.
+
+## Gate credentials
+
+A machine source may mark a credential **add at the gate**. Its value then never enters the shed: the shed holds a placeholder, and the [gate](network.md#terminated-hosts) writes the value into requests to the hosts the credential names ([the guide](../guides/credentials-at-the-gate.md) shows how to set it up). This needs [provision contract v3](provision-contract.md#version-3), which a machine source speaks beside v2. The account service, as a hosted source, speaks v2 and marks none yet, and a [credential plugin](credential-plugins.md#gate-credentials) cannot.
+
+**What the source sends.** An answer on a v3 request may carry a top-level `gate` member: a list of `{name, value, rules}`, where each rule is `{host, header, scheme, username?}` (`scheme` is `bearer`, `basic` or `raw`). The source still puts the real value in its items, wherever the tool expects it (`hosts.yml`, an environment variable, craze's `providers.toml`). It does not write the placeholder.
+
+**What the server does.**
+
+1. **Judges the answer** by the version of the request it sent, never by the version the answer claims. A `gate` member on a v2 request is refused as an unknown member. The `gate_` rules (the family in [the contract](provision-contract.md#version-3)) refuse a name outside `[a-z0-9][a-z0-9._-]{0,63}`, a value that is not 16 to 1,024 bytes of `[A-Za-z0-9._~+/=-]` or that holds `shedgate_`, equal or nested values, a rule host that is not an exact host name, a header that is not a token or is `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, `Keep-Alive` or `Proxy-*`, and any more than 64 credentials or 16 rules to a credential.
+2. **Substitutes**, in one left-to-right pass. It replaces each gate value, wherever it occurs in an item's decoded content or an environment value, with the credential's placeholder, before anything is written. Occurrences that overlap are refused, so the result never depends on the order of the credentials. The size rules are judged again on the result.
+3. **Refuses what is left.** If a value still occurs anywhere in the answer outside the gate credential's own `value` (item content, environment values, problem messages, the fingerprint, the answer's `id`, any name or item path, and the `gate` member's own names and rule fields) in any form it knows (raw, base64 standard or URL-safe at the three alignments, percent-encoded, hex, or with JSON `\u` or `\/` escapes), the whole answer is refused: `answer_refused`, rule `gate_value_in_item`, naming the place and never the value. A value that a placeholder's fixed `shedgate_` would complete, or that a substitution would leave part of, is refused too. This is a guard that refuses known encodings and accidental copies, not a proof; see [Limits](../guides/credentials-at-the-gate.md#limits).
+4. **Sends the values to the gate, not the shed.** In a gated shed, the server keeps each value in memory for that shed incarnation and pushes it to the gate beside the shed's rules, before stage 1. In a shed that is **not gated**, it drops the values at once and keeps only the placeholders. `shed create` and `shed provision` then print one line per credential, `Credential <name> is a placeholder only in this <mode> shed: its value is held only by a gated shed.` (a provision prints it when it was delivered or partial), and `shed network show` says `placeholder only`. A gate credential's value never enters an `open`, `isolated` or `none` shed.
+5. **Keeps the shed's whole set.** An accepted `create` or `provision` answer's `gate` member replaces the credentials the shed had: one it leaves out is gone, and an answer with no `gate` member (or a v2 answer) leaves the shed none.
+
+**The placeholder** is `shedgate_` and 32 random lower-case base32 characters, made once per shed incarnation and credential name and kept with the shed's metadata (it is not secret). A `shed provision` or a restart keeps it; a credential new to the shed gets a new one. A fork and a shed made from a snapshot are new incarnations with none: run `shed provision` there.
+
+**The record keeps its shape.** A v3 answer refused by a `gate_` rule is recorded as `answer_refused` with that rule in `last.failure.rule`. No new member, result or reason is added, so a reader that knows only v2's record reads it unchanged; one that checks `rule` against v2's list may not recognise a `gate_` name, and only a v3 source can cause one. The per-credential state (`held`, `missing`, `placeholder_only`, `host_not_allowed`, `ca_not_installed`) is not in the record: read it with `shed network show`.
+
+### Negotiating v3
+
+A machine source opens its stream with `X-Shed-Delivery-Versions: 2,3`. A server of this release that sees exactly one such header, well formed and naming `3`, answers `200` with `X-Shed-Delivery-Version: 3` and sends v3 requests on that stream. Anything else (no header, a malformed or repeated one, a list without `3`) is v2, and the response carries no `X-Shed-Delivery-Version`. A source treats a stream as v3 only when the response says `3`. The hosted source stays on v2.
+
+A source answering a **v2** request must never send a value marked for the gate: it leaves out each item that holds one and reports a `missing_input` problem for it. So a new desktop against an older server (or behind a stripped header) delivers no gate credentials and leaves those items out, and an older desktop against this server delivers as before.
+
+### Values after a start or a restart
+
+Values are in memory only, so a stop, a start or a restart can leave the gate without them. In that case the server sends a request with the reason `start` (at a start) or `refresh` (after a restart of the server or the gate) to the shed user's **machine source**, and only when its stream is v3. A source never gets one on v2, and the hosted source gets none.
+
+| Event | What the server does |
+|---|---|
+| `shed stop` | Drops the values, at the gate and in memory |
+| `shed start` by the shed's person | Asks the source (`start`), after the start, for the shed's credentials |
+| `shed start` by a script key or a service client | Asks for nothing: no person's source answers for them. The credentials show `missing (not asked for)`, also after a server restart, until `shed provision` or a person's start |
+| Restart of `shed-server` | The gate keeps what it holds. The server asks (`refresh`) once, only if a credential's value is missing at the gate |
+| Restart of the gate alone | The server pushes its state again from memory; the values resume. On VZ the shed's network helper replays what it holds |
+| An answer that does not come | The credential shows `missing (source offline)`. The server asks again after 30 seconds, 2 minutes and 10 minutes while the shed runs, then waits for the next start or provision |
+| The user list from the account service is not trusted | The values are withheld from the gate, never cleared; the credential shows `missing (withheld...)`. They are pushed again when the list is trusted |
+| `shed assign`, a change of the shed's origin, or the user's removal from a trusted list | The values are cleared. A failed clear closes the shed at its gate rather than leave the old user's values swapping |
+
+- The answer is judged by the whole contract, but **no item is written**: the server drops every item body and problem at once, takes only `gate`, and keeps only the names the shed already has. A credential new to the shed waits for `shed provision`.
+- Before the values are applied the server checks again, under the shed's lock, that the shed's user and origin are unchanged and that it is the same incarnation. An answer is applied only if its request is newer than the last one applied, and it **replaces the whole set**: a credential the person stopped marking loses its value.
+- It never holds a start. It runs after the lifecycle lock, within the contract's deadline.
+- Requests for values use **at most half** of a user's request slots, so they never keep an explicit `shed provision` out, and wait for a slot within their deadline.
 
 ## Where a shed's user came from
 

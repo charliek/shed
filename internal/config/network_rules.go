@@ -124,18 +124,26 @@ type RuleEntryConfig struct {
 	// Host is a lower-case DNS name, or "*.name" (one or more labels to the
 	// left of name, never name itself).
 	Host string `yaml:"host"`
-	// Ports are the allowed ports (default 80 and 443). An entry with any
-	// other port must name an exact host.
+	// Ports are the allowed ports (default 80 and 443; 443 alone for an
+	// entry with paths or methods). An entry with any other port must name
+	// an exact host.
 	Ports []int `yaml:"ports,omitempty"`
+	// Paths are path patterns (an exact absolute path, or a prefix ending
+	// in "/*"); Methods are HTTP methods. Either makes the gate terminate
+	// TLS to the host and check each request (plan 045 G7): the entry must
+	// name an exact host and admits port 443 only. Absent: every path,
+	// every method.
+	Paths   []string `yaml:"paths,omitempty"`
+	Methods []string `yaml:"methods,omitempty"`
 
 	// keys refused by validation, and a value that did not decode.
 	unknown []string
 	bad     string
 }
 
-// UnmarshalYAML reads an entry, keeping what the grammar refuses (paths,
-// methods, other keys, a value of the wrong type) for validation, which
-// names the set and the entry.
+// UnmarshalYAML reads an entry, keeping what the grammar refuses (other
+// keys, a value of the wrong type) for validation, which names the set and
+// the entry.
 func (e *RuleEntryConfig) UnmarshalYAML(n *yaml.Node) error {
 	*e = RuleEntryConfig{}
 	n = resolveAlias(n)
@@ -159,6 +167,10 @@ func (e *RuleEntryConfig) UnmarshalYAML(n *yaml.Node) error {
 			// Present, ports must be a list: a null one is refused, so
 			// only leaving it out gives 80 and 443.
 			e.Ports, err = strictPortList(p.val)
+		case "paths":
+			e.Paths, err = strictStringList(p.val, "paths", "every path")
+		case "methods":
+			e.Methods, err = strictStringList(p.val, "methods", "every method")
 		default:
 			e.unknown = append(e.unknown, p.key)
 		}
@@ -207,6 +219,31 @@ func strictNameList(n *yaml.Node, omitted string) ([]string, error) {
 			return nil, fmt.Errorf("[%d]: %w (each element is a rule-set name)", i, err)
 		}
 		out = append(out, s)
+	}
+	return out, nil
+}
+
+// strictStringList reads a YAML sequence of strings (an entry's paths or
+// methods): a null, an empty list, or an element that is not a string is
+// refused, so only leaving the field out gives what omitted names.
+func strictStringList(n *yaml.Node, what, omitted string) ([]string, error) {
+	n = resolveAlias(n)
+	if isNullNode(n) {
+		return nil, fmt.Errorf(": null is not a list of %s (leave %s out for %s)", what, what, omitted)
+	}
+	if n.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf(": %s is not a list of %s", describeNode(n), what)
+	}
+	if len(n.Content) == 0 {
+		return nil, fmt.Errorf(" is empty (leave %s out for %s)", what, omitted)
+	}
+	out := make([]string, 0, len(n.Content))
+	for i, el := range n.Content {
+		v, err := strictString(el)
+		if err != nil {
+			return nil, fmt.Errorf("[%d]: %w", i, err)
+		}
+		out = append(out, v)
 	}
 	return out, nil
 }
@@ -443,7 +480,7 @@ func (c *ServerConfig) NetworkRuleSet(name string) (RuleSet, bool) {
 		if s, ok := c.Network.RuleSets[name]; ok {
 			allow := make([]policy.Entry, 0, len(s.Allow))
 			for _, e := range s.Allow {
-				allow = append(allow, policy.Entry{Host: e.Host, Ports: slices.Clone(e.Ports)})
+				allow = append(allow, ruleEntry(e))
 			}
 			return RuleSet{Name: name, Allow: allow}, true
 		}
@@ -456,6 +493,17 @@ func (c *ServerConfig) NetworkRuleSet(name string) (RuleSet, bool) {
 		return RuleSet{Name: name, BuiltIn: true, Allow: allow}, true
 	}
 	return RuleSet{}, false
+}
+
+// ruleEntry is a configured entry as a rule set holds it: an entry with
+// paths or methods names its one port, 443, when it names none (plan 045
+// P9: plaintext to its host would bypass them).
+func ruleEntry(e RuleEntryConfig) policy.Entry {
+	out := policy.Entry{Host: e.Host, Ports: slices.Clone(e.Ports), Paths: slices.Clone(e.Paths), Methods: slices.Clone(e.Methods)}
+	if out.HasRequestRules() && len(out.Ports) == 0 {
+		out.Ports = []int{policy.TerminatedPort}
+	}
+	return out
 }
 
 // NetworkRuleSets are every effective rule set, sorted by name.
@@ -643,8 +691,11 @@ func ruleSetNames(sets []RuleSet) []string {
 
 // ResolveNetworkRules resolves rule-set names into the gate's policy
 // (version 1, mode gated, network.gate.audit). The output is deterministic:
-// the sets sorted and each once, the entries each once (ports sorted, each
-// once) and sorted by host and then ports, so equal policies compare equal.
+// the sets sorted and each once, the entries each once (ports, paths and
+// methods sorted, each once) and sorted by host, ports, paths and methods,
+// so equal policies compare equal. Entries are never merged: two sets that
+// give one host different paths or methods both keep their entry, and the
+// gate allows their union (plan 045 P9).
 //
 // A name the server has no set for (a set removed from the config since the
 // shed was created, or a malformed name) contributes nothing and is returned
@@ -671,6 +722,8 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		pol.Sets = append(pol.Sets, n)
 		for _, e := range set.Allow {
 			e.Ports = normalizePorts(e.Ports)
+			e.Paths = normalizeStrings(e.Paths)
+			e.Methods = normalizeStrings(e.Methods)
 			k := entryKey(e)
 			if seen[k] {
 				continue
@@ -686,7 +739,13 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		if c := strings.Compare(a.Host, b.Host); c != 0 {
 			return c
 		}
-		return slices.Compare(a.Ports, b.Ports)
+		if c := slices.Compare(a.Ports, b.Ports); c != 0 {
+			return c
+		}
+		if c := slices.Compare(a.Paths, b.Paths); c != 0 {
+			return c
+		}
+		return slices.Compare(a.Methods, b.Methods)
 	})
 	if err := pol.Validate(); err != nil {
 		return policy.Policy{}, missing, err
@@ -747,11 +806,32 @@ func normalizePorts(ports []int) []int {
 	return slices.Compact(out)
 }
 
+// normalizeStrings sorts a list and keeps each once (nil for none).
+func normalizeStrings(v []string) []string {
+	if len(v) == 0 {
+		return nil
+	}
+	out := slices.Clone(v)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// entryKey identifies an entry by everything it allows: its host, ports,
+// paths and methods (normalized). A space, which no host, path pattern or
+// method holds, separates the parts.
 func entryKey(e policy.Entry) string {
 	var b strings.Builder
 	b.WriteString(e.Host)
 	for _, p := range e.Ports {
 		fmt.Fprintf(&b, ",%d", p)
+	}
+	b.WriteString(" paths")
+	for _, p := range e.Paths {
+		b.WriteString(" " + p)
+	}
+	b.WriteString(" methods")
+	for _, m := range e.Methods {
+		b.WriteString(" " + m)
 	}
 	return b.String()
 }
@@ -929,13 +1009,8 @@ func validateRuleSet(name string, s RuleSetConfig) error {
 		if e.Host != "" {
 			ek = fmt.Sprintf("%s.allow[%d] (%s)", key, i, e.Host)
 		}
-		for _, k := range e.unknown {
-			if k == "paths" || k == "methods" {
-				return fmt.Errorf("%s: %s needs TLS termination, which this server does not do yet", ek, k)
-			}
-		}
 		if len(e.unknown) > 0 {
-			return fmt.Errorf("%s: unknown key %q (an entry has host and ports)", ek, e.unknown[0])
+			return fmt.Errorf("%s: unknown key %q (an entry has host, ports, paths and methods)", ek, e.unknown[0])
 		}
 		if e.bad != "" {
 			return fmt.Errorf("%s: %s", ek, e.bad)
@@ -943,11 +1018,61 @@ func validateRuleSet(name string, s RuleSetConfig) error {
 		if e.Ports != nil && len(e.Ports) == 0 {
 			return fmt.Errorf("%s: ports is empty (omit it for 80 and 443)", ek)
 		}
-		if err := policy.ValidateEntry(policy.Entry{Host: e.Host, Ports: e.Ports}); err != nil {
+		if err := validateRequestRules(ek, e); err != nil {
+			return err
+		}
+		if err := policy.ValidateEntry(policy.Entry{Host: e.Host, Ports: e.Ports, Paths: e.Paths, Methods: e.Methods}); err != nil {
 			return fmt.Errorf("%s: %w", ek, err)
 		}
 	}
 	return nil
+}
+
+// validateRequestRules checks an entry's paths and methods (plan 045 G7,
+// P9) with messages that quote the pattern or method: an exact host, port
+// 443 only, and each pattern and method by the gate's grammar, once.
+func validateRequestRules(ek string, e RuleEntryConfig) error {
+	if len(e.Paths) == 0 && len(e.Methods) == 0 {
+		return nil
+	}
+	if strings.HasPrefix(e.Host, "*.") {
+		return fmt.Errorf("%s: an entry with paths or methods must name an exact host, not a wildcard (the gate terminates TLS to the one host it names)", ek)
+	}
+	if len(e.Ports) > 0 && !slices.Equal(e.Ports, []int{policy.TerminatedPort}) {
+		return fmt.Errorf("%s: an entry with paths or methods admits port %d only (omit ports, or write [%d]): plaintext would bypass its rules", ek, policy.TerminatedPort, policy.TerminatedPort)
+	}
+	if len(e.Paths) > policy.MaxEntryPaths {
+		return fmt.Errorf("%s: %d paths, more than %d", ek, len(e.Paths), policy.MaxEntryPaths)
+	}
+	for i, p := range e.Paths {
+		if err := policy.ValidatePathPattern(p); err != nil {
+			return fmt.Errorf("%s: paths[%d] %q: %w (a pattern is an exact absolute path, or a prefix ending in \"/*\")", ek, i, truncateForError(p), err)
+		}
+		if slices.Index(e.Paths, p) != i {
+			return fmt.Errorf("%s: paths[%d] %q is given twice", ek, i, p)
+		}
+	}
+	if len(e.Methods) > policy.MaxEntryMethods {
+		return fmt.Errorf("%s: %d methods, more than %d", ek, len(e.Methods), policy.MaxEntryMethods)
+	}
+	for i, m := range e.Methods {
+		if err := policy.ValidateMethod(m); err != nil {
+			return fmt.Errorf("%s: methods[%d] %q: %w", ek, i, truncateForError(m), err)
+		}
+		if slices.Index(e.Methods, m) != i {
+			return fmt.Errorf("%s: methods[%d] %q is given twice", ek, i, m)
+		}
+	}
+	return nil
+}
+
+// truncateForError bounds a value an error quotes.
+func truncateForError(s string) string {
+	const limit = 64
+	if len(s) > limit {
+		return s[:limit] + "..."
+	}
+	return s
 }
 
 // validateGate checks network.gate: a user that is a plain system user name

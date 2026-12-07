@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 )
 
 // The pre-connection admission (plan 044 V8). A front end that sees a
@@ -77,6 +78,13 @@ type resHooks struct {
 	// serveWaits runs in Serve when it finds a Connect in progress, before
 	// it waits.
 	serveWaits func(*Reservation)
+	// answered runs when a terminated request's upstream answer arrived,
+	// before the proxy looks at it or writes anything to the guest (set at
+	// any time: an atomic).
+	answered atomic.Pointer[func()]
+	// heading runs as a terminated request's answer head is about to be
+	// written to the guest, before anything of it is (an atomic).
+	heading atomic.Pointer[func()]
 }
 
 // What a reservation's Serve runs.

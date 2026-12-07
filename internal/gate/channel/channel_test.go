@@ -158,7 +158,7 @@ func raw(t *testing.T, path string, lines ...string) []string {
 
 func TestVersionMismatchAndHelloFirst(t *testing.T) {
 	path := serve(t, ServeConfig{Instance: "tok", Build: "b", AllowUID: uint32(os.Getuid())})
-	got := raw(t, path, `{"id":1,"call":"hello","params":{"protocol":2}}`, `{"id":2,"call":"status"}`)
+	got := raw(t, path, fmt.Sprintf(`{"id":1,"call":"hello","params":{"protocol":%d}}`, control.ProtocolVersion+1), `{"id":2,"call":"status"}`)
 	if !strings.Contains(got[0], `"code":"unsupported_version"`) || got[1] != "EOF" {
 		t.Errorf("another protocol: %v", got)
 	}
@@ -166,11 +166,11 @@ func TestVersionMismatchAndHelloFirst(t *testing.T) {
 	if !strings.Contains(got[0], `"code":"bad_request"`) || !strings.Contains(got[0], "hello first") {
 		t.Errorf("status before hello: %v", got)
 	}
-	got = raw(t, path, `{"id":1,"call":"hello","params":{"protocol":1}}`, `{"id":2,"call":"reload"}`, `{"id":3,"call":"status"}`)
+	got = raw(t, path, fmt.Sprintf(`{"id":1,"call":"hello","params":{"protocol":%d}}`, control.ProtocolVersion), `{"id":2,"call":"reload"}`, `{"id":3,"call":"status"}`)
 	if !strings.Contains(got[1], `"code":"unknown_call"`) || !strings.Contains(got[2], `"generation":0`) {
 		t.Errorf("unknown call: %v", got)
 	}
-	got = raw(t, path, `{"id":1,"call":"hello","params":{"protocol":1},"extra":1}`)
+	got = raw(t, path, fmt.Sprintf(`{"id":1,"call":"hello","params":{"protocol":%d},"extra":1}`, control.ProtocolVersion))
 	if !strings.Contains(got[0], `"code":"bad_request"`) {
 		t.Errorf("unknown member: %v", got)
 	}
@@ -241,7 +241,7 @@ func TestAnAnswerThatDoesNotMatchEndsTheConnection(t *testing.T) {
 			if req.Call == control.CallSetState {
 				resp, _ = control.NewResult(req.ID, gate.SetStateResult{Generation: 1, Sheds: map[netip.Addr]gate.ShedResult{}})
 			} else {
-				resp, _ = control.NewResult(req.ID, control.HelloResult{Protocol: 1})
+				resp, _ = control.NewResult(req.ID, control.HelloResult{Protocol: control.ProtocolVersion})
 			}
 			data, _ := control.Encode(resp)
 			_, _ = c.Write(data)

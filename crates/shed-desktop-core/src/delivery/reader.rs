@@ -327,6 +327,15 @@ impl Reader for DiskReader {
         })
     }
 
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(path).ok()
+    }
+
+    fn var(&self, name: &str) -> Option<OsString> {
+        // Every command it runs inherits the app's environment.
+        std::env::var_os(name).filter(|v| !v.is_empty())
+    }
+
     fn run(&self, command: &Command) -> Result<CommandOutput, RunError> {
         self.run_spawning(
             command,
@@ -1137,6 +1146,18 @@ mod tests {
             r.read_file(&f.join("under-a-file"), 4),
             Err(ReadError::NotFound)
         );
+        // A link resolves to its target, so a link and its target are one
+        // file to a reader that keys reads by file; nothing resolves nowhere.
+        let real = std::fs::canonicalize(&f).unwrap();
+        assert_eq!(r.resolve(&link), Some(real.clone()));
+        assert_eq!(r.resolve(&f), Some(real));
+        assert_eq!(r.resolve(&dir.path().join("absent")), None);
+        // The environment its commands inherit: the app's own.
+        assert_eq!(
+            r.var("PATH"),
+            std::env::var_os("PATH").filter(|v| !v.is_empty())
+        );
+        assert_eq!(r.var("SHED_TEST_SURELY_UNSET_VARIABLE_0451"), None);
     }
 
     #[test]

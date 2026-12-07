@@ -18,6 +18,7 @@ package vz
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -168,6 +169,15 @@ type fenceEntry struct {
 	// push is stored, which the watch retries.
 	stale bool
 	why   string
+	// keepShed is the shed of a state that carried its gate credentials'
+	// values (plan 045 P2: keep, or a list; keepGate is what gateAttach
+	// gave), stored at keepGen but not yet applied (no child, or not
+	// applied yet): once the holder's status shows keepGen applied, it is
+	// reported as an applied push's is (gateHeld with the names its child
+	// holds for keep, gatePushed for a list).
+	keepShed *config.Shed
+	keepGate *control.ShedGate
+	keepGen  uint64
 }
 
 // fence is the server's VZ fence.
@@ -213,6 +223,22 @@ type fence struct {
 	// until the record reads (and is adopted) or is gone.
 	unreadable map[string]string
 	listErr    string
+
+	// A gated shed's gate credentials and CA (plan 045; nil: none). Set
+	// once by the client before the fence is used.
+	//
+	// gateAttach gives what each state carries for a shed besides its rule
+	// sets; gateHeld is told the names the helper holds after a state
+	// that asked it to keep the values, and gatePushed what a state that
+	// carried a list of values carried, once applied; gateGone that a
+	// shed's helper is gone (its values with it).
+	gateAttach func(sh *config.Shed) *control.ShedGate
+	gateHeld   func(sh *config.Shed, names []string)
+	gatePushed func(sh *config.Shed, g *control.ShedGate)
+	gateGone   func(name string, createdAt time.Time)
+	// gateEnv is added to each helper's environment (the gatetest
+	// build's settings, plan 045 G16; nothing in a release).
+	gateEnv []string
 }
 
 // newFence returns a fence with the production seams; the caller sets the
@@ -483,7 +509,7 @@ func (f *fence) launch(ctx context.Context, sh *fenceShed) error {
 	}
 
 	ups, rev := f.upstreamsNow(ctx)
-	st, policyErr := f.buildState(sh.Shed, 1, ups)
+	st, policyErr, g := f.buildStateGate(sh.Shed, 1, ups)
 	if policyErr != "" {
 		f.logf("ERROR: vz-net: shed %s: %s; it is given none's state (it reaches nothing)", name, policyErr)
 	}
@@ -501,6 +527,7 @@ func (f *fence) launch(ctx context.Context, sh *fenceShed) error {
 		StartDeadline: f.startDeadline,
 		Credential:    cred,
 		Log:           logFile,
+		Env:           f.gateEnv,
 	})
 	cancel()
 	if logFile != nil {
@@ -546,7 +573,279 @@ func (f *fence) launch(ctx context.Context, sh *fenceShed) error {
 	if !res.PolicyActive {
 		return fenceUnavailable("shed %s: the network helper's state is not active (%s)", name, res.Error)
 	}
+	f.reportApplied(sh.Shed, g, res.Credentials, true)
 	return nil
+}
+
+// reportApplied reports a state that carried a shed's gate credentials'
+// values (g, what gateAttach gave) once its child applied it (plan 045
+// G10, P2): for keep, gateHeld is told the names the child holds (held);
+// for a list, gatePushed is told what it carried, only when the policy the
+// child applied is active (active): a child that applied it closed holds
+// none of them.
+func (f *fence) reportApplied(sh *config.Shed, g *control.ShedGate, held []string, active bool) {
+	if g != nil && g.Withheld {
+		// A state that withheld them, applied (active or closed, the
+		// child holds none): they count as withheld from now on.
+		if f.gatePushed != nil {
+			f.gatePushed(sh, g)
+		}
+		return
+	}
+	if g == nil || g.Values == nil {
+		return
+	}
+	if g.Values.Keep {
+		if f.gateHeld != nil {
+			f.gateHeld(sh, slices.Clone(held))
+		}
+		return
+	}
+	if active && f.gatePushed != nil {
+		f.gatePushed(sh, g)
+	}
+}
+
+// repush sends a running restricted shed's state again, under its
+// lifecycle lock, because what it carries changed (its gate credentials,
+// their values or its CA: plan 045). It returns once the helper applied
+// it.
+func (f *fence) repush(ctx context.Context, sh *config.Shed) error {
+	if f == nil {
+		return fenceUnavailable("this server has no VZ network helper")
+	}
+	key := fenceKey(sh.Name, sh.CreatedAt)
+	f.mu.Lock()
+	e := f.entries[key]
+	live := e != nil && e.state == fenceLive && e.conn != nil
+	f.mu.Unlock()
+	if !live {
+		return fenceUnavailable("shed %s: its network helper is not running", sh.Name)
+	}
+	pctx, cancel := context.WithTimeout(ctx, f.policyTimeout)
+	defer cancel()
+	if err := f.pushState(pctx, e, sh); err != nil {
+		return fenceUnavailable("shed %s: the network helper did not take the shed's state: %v", sh.Name, err)
+	}
+	f.mu.Lock()
+	res := e.apply
+	f.mu.Unlock()
+	if res == nil || !res.PolicyActive {
+		return fenceUnavailable("shed %s: the network helper's state is not active", sh.Name)
+	}
+	return nil
+}
+
+// quarantine gives a live helper none's state for sh (plan 045 P13: fail
+// closed, before a stop): from then on it forwards nothing, and no state
+// with gate credentials is held. Best effort, bounded by policyTimeout:
+// the stop that follows does not depend on it.
+func (f *fence) quarantine(ctx context.Context, sh *config.Shed) error {
+	if f == nil {
+		return nil
+	}
+	key := fenceKey(sh.Name, sh.CreatedAt)
+	f.mu.Lock()
+	e := f.entries[key]
+	live := e != nil && e.state == fenceLive && e.conn != nil
+	f.mu.Unlock()
+	if !live {
+		return fenceUnavailable("shed %s: its network helper is not running", sh.Name)
+	}
+	q := *sh
+	q.NetworkProfile = config.NetworkProfileNone
+	pctx, cancel := context.WithTimeout(ctx, f.policyTimeout)
+	defer cancel()
+	return f.pushState(pctx, e, &q)
+}
+
+// closeHelper stops the incarnation's helper alone, its VM left as it is
+// (plan 045 P13: a fail-closed stop whose VM could not be stopped): the
+// shed's network ends with it. A live entry is then closed (until the
+// shed restarts); a kept one stays kept, its teardown retried. With no
+// entry it stops nothing: nil when no helper is known to run for the
+// incarnation, an error when its restricted-launch record cannot be read
+// (a helper may run that nothing stopped). Under the shed's lock.
+func (f *fence) closeHelper(ctx context.Context, name string, createdAt time.Time) error {
+	if f == nil {
+		return nil
+	}
+	key := fenceKey(name, createdAt)
+	f.mu.Lock()
+	e := f.entries[key]
+	blocked := ""
+	if e == nil {
+		blocked = f.blockedLocked(key)
+	}
+	f.mu.Unlock()
+	if blocked != "" {
+		return fenceUnavailable("shed %s: its network helper could not be stopped: %s", name, blocked)
+	}
+	if e == nil {
+		return nil
+	}
+	if err := f.stopHelper(ctx, e); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	var conn fenceConn
+	// The stop ends the connection, and the watch may have marked the
+	// entry for adoption again already (it waits for the shed's lock,
+	// held here): the helper is verified stopped, so the entry is closed
+	// either way, and the watch then leaves it.
+	if f.entries[key] == e && (e.state == fenceLive || e.state == fenceAdopting) {
+		e.state, conn, e.conn = fenceClosed, e.conn, nil
+	}
+	f.mu.Unlock()
+	if conn != nil {
+		conn.Close()
+	}
+	f.logf("ERROR: vz-net: shed %s: its network helper is stopped; its network is closed until the shed restarts", name)
+	return nil
+}
+
+// The outcomes of replaceChild.
+type replaceOutcome int
+
+const (
+	// replaced: the holder reports a child of this build.
+	replaced replaceOutcome = iota
+	// replaceRetired: the holder retired the old child but the new one did
+	// not start (child_failed): its child path is this build's, and the
+	// child its restart brings up is this build's and applies the newest
+	// stored state. No child of another build forwards. When no child of
+	// this build applies the current state within launchTimeout
+	// (awaitRetired), the shed is stopped.
+	replaceRetired
+	// replaceNotAsked: the connection ended before the replacement was
+	// asked for: nothing changed at the holder, and the entry is adopted
+	// again, as a dropped connection is.
+	replaceNotAsked
+	// replaceFailed: a child of another build may still forward (refused
+	// before the old child was retired, a stopping holder, the old child
+	// not verified gone, no answer in time, or a child of another build
+	// still).
+	replaceFailed
+)
+
+// replaceChild replaces an adopted holder's stack child of another build
+// (adoptOne) and reports the outcome.
+func (f *fence) replaceChild(ctx context.Context, e *fenceEntry, conn fenceConn, name, build string) replaceOutcome {
+	if connDead(conn) {
+		f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was not replaced: the connection to its network helper ended first; it is adopted again", name, build)
+		return replaceNotAsked
+	}
+	rctx, cancel := context.WithTimeout(ctx, f.launchTimeout)
+	defer cancel()
+	rs, err := conn.ReplaceChild(rctx, f.cfg.Executable)
+	if err != nil {
+		if helper.Code(err) == helper.CodeChildFailed {
+			f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was retired, but the new one did not start (%v); its network is closed while the helper restarts it, and the shed is stopped unless a child of this build applies the current state within %s", name, build, err, f.launchTimeout)
+			return replaceRetired
+		}
+		f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was not replaced: %v", name, build, err)
+		return replaceFailed
+	}
+	if rs.ChildBuild != f.cfg.Build {
+		f.logf("ERROR: vz-net: shed %s: its stack child is of build %q after the replacement, not %q", name, rs.ChildBuild, f.cfg.Build)
+		return replaceFailed
+	}
+	if err := f.childHint(e, rs); err != nil {
+		f.logf("Warning: vz-net: shed %s: %v", name, err)
+	}
+	f.mu.Lock()
+	f.followStatusLocked(e, rs)
+	f.mu.Unlock()
+	return replaced
+}
+
+// The outcomes of awaitRetired.
+type retiredOutcome int
+
+const (
+	// retiredLive: a child of this build applied the current state, or
+	// the connection ended (adopted again, as a dropped connection is).
+	retiredLive retiredOutcome = iota
+	// retiredStuck: no child of this build applied it within
+	// launchTimeout (none started, or the holder refused the state).
+	retiredStuck
+	// retiredOtherBuild: a child of another build applied it (the
+	// executable at the child path changed): never live.
+	retiredOtherBuild
+	// retiredStopping: the server is stopping: the entry is left as it
+	// is, for the next server to adopt.
+	retiredStopping
+)
+
+// awaitRetired waits, after a replacement whose new child did not start
+// (replaceRetired), for a child of the holder's restarts to apply the
+// current state, sh's, launchTimeout at most (the holder's restarts back
+// off from 100 ms, so several are tried), and records the answer as
+// refreshApply does. A state the holder did not store (refused, or not
+// delivered on a live connection) is pushed again meanwhile. Only a
+// child of this build counts: one of another build that applied it is
+// retiredOtherBuild, and its build is returned. Under the shed's lock,
+// before the entry goes live.
+func (f *fence) awaitRetired(ctx context.Context, e *fenceEntry, conn fenceConn, sh *config.Shed) (retiredOutcome, string) {
+	wctx, cancel := context.WithTimeout(ctx, f.launchTimeout)
+	defer cancel()
+	t := time.NewTicker(50 * time.Millisecond)
+	defer t.Stop()
+	var pushed time.Time
+	for {
+		if connDead(conn) {
+			return retiredLive, ""
+		}
+		f.mu.Lock()
+		gen, unstored := e.gen, e.pushPending || e.stale
+		f.mu.Unlock()
+		switch {
+		case unstored:
+			if time.Since(pushed) >= 500*time.Millisecond {
+				pushed = time.Now()
+				_ = f.pushState(wctx, e, sh)
+			}
+		default:
+			st, err := conn.Status(wctx)
+			if err != nil || st.StoredGeneration != gen {
+				break
+			}
+			if st.AppliedGeneration == gen && st.ChildBuild != f.cfg.Build {
+				return retiredOtherBuild, st.ChildBuild
+			}
+			f.mu.Lock()
+			if e.gen == gen {
+				f.followStatusLocked(e, st)
+			}
+			f.mu.Unlock()
+			if st.AppliedGeneration == gen {
+				return retiredLive, ""
+			}
+		}
+		select {
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return retiredStopping, ""
+			}
+			return retiredStuck, ""
+		case <-conn.Dead():
+			return retiredLive, ""
+		case <-t.C:
+		}
+	}
+}
+
+// childErrorOf is why e's state is not applied, as last recorded.
+func (f *fence) childErrorOf(e *fenceEntry) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e.pushPending || e.stale {
+		return "the helper did not take the current state"
+	}
+	if e.apply != nil && e.apply.Error != "" {
+		return e.apply.Error
+	}
+	return "no answer from the helper"
 }
 
 // awaitApplied waits, by the holder's status, for its child to apply gen
@@ -724,9 +1023,15 @@ func (f *fence) forget(key string, e *fenceEntry) {
 	}
 	conn := e.conn
 	e.conn = nil
+	name, created := e.rec.Name, e.rec.CreatedAt
 	f.mu.Unlock()
 	if conn != nil {
 		conn.Close()
+	}
+	// The helper is gone, and the shed's gate credentials' values with it
+	// (plan 045 G10).
+	if f.gateGone != nil {
+		f.gateGone(name, created)
 	}
 }
 
@@ -952,25 +1257,50 @@ func (f *fence) ctlSilent(rec *fenceRecord) error {
 // cannot be resolved, or an unknown stored mode, gives none's state and says
 // why (policyErr): a shed is never given less than its mode refuses.
 func (f *fence) buildState(sh *config.Shed, gen uint64, ups []string) (helper.ShedState, string) {
+	st, policyErr, _ := f.buildStateGate(sh, gen, ups)
+	return st, policyErr
+}
+
+// buildStateGate is buildState with what gateAttach gave the state (nil:
+// nothing, or none's state).
+func (f *fence) buildStateGate(sh *config.Shed, gen uint64, ups []string) (helper.ShedState, string, *control.ShedGate) {
 	srv := f.server()
 	id := gate.ShedIdentity{Name: sh.Name, CreatedAt: sh.CreatedAt, ID: sh.ID}
 	none := helper.ShedState{Generation: gen, Mode: helper.ModeNone, Identity: id}
 	switch sh.NetworkProfile {
 	case config.NetworkProfileIsolated:
-		return helper.ShedState{Generation: gen, Mode: helper.ModeIsolated, Identity: id, AllowCIDRs: srv.NetworkAllowCIDRs(), Upstreams: slices.Clone(ups)}, ""
+		return helper.ShedState{Generation: gen, Mode: helper.ModeIsolated, Identity: id, AllowCIDRs: srv.NetworkAllowCIDRs(), Upstreams: slices.Clone(ups)}, "", nil
 	case config.NetworkProfileGated:
 		r, err := srv.ResolveShedNetworkPolicy(sh)
 		if err != nil {
-			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: %v", err)
+			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: %v", err), nil
 		}
 		if len(r.Missing) > 0 {
 			f.logf("Warning: vz-net: gated shed %s: rule sets %v are not in the config; they give it nothing", sh.Name, r.Missing)
 		}
-		return helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: r.JSON, Audit: srv.GateAudit(), Upstreams: slices.Clone(ups)}, ""
+		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: r.JSON, Audit: srv.GateAudit(), Upstreams: slices.Clone(ups)}
+		var g *control.ShedGate
+		if f.gateAttach != nil {
+			if g = f.gateAttach(sh); g != nil {
+				// The shed's own gate credentials go into its policy (plan
+				// 045 P3), their values and its CA beside it.
+				if len(g.Credentials) > 0 {
+					pol := r.Policy
+					pol.Credentials = g.Credentials
+					raw, err := json.Marshal(pol)
+					if err != nil {
+						return none, "its policy with its gate credentials does not encode", nil
+					}
+					st.Policy = raw
+				}
+				st.Credentials, st.CA = g.Values, g.CA
+			}
+		}
+		return st, "", g
 	case config.NetworkProfileNone:
-		return none, ""
+		return none, "", nil
 	}
-	return none, fmt.Sprintf("the stored network mode %q is not one this server knows; it is fenced as none", sh.NetworkProfile)
+	return none, fmt.Sprintf("the stored network mode %q is not one this server knows; it is fenced as none", sh.NetworkProfile), nil
 }
 
 // pushState sends sh's state at the next generation and records the
@@ -985,7 +1315,7 @@ func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) e
 	}
 	ups, rev := f.upstreamsNow(ctx)
 	for attempt := 0; ; attempt++ {
-		st, policyErr := f.buildState(sh, gen, ups)
+		st, policyErr, g := f.buildStateGate(sh, gen, ups)
 		if policyErr != "" {
 			f.logf("ERROR: vz-net: shed %s: %s; it is given none's state (it reaches nothing)", sh.Name, policyErr)
 		}
@@ -1016,6 +1346,10 @@ func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) e
 		refused := code != "" && !stored
 		f.mu.Lock()
 		e.gen = gen
+		e.keepShed, e.keepGate = nil, nil
+		if stored && err != nil && g != nil && g.Values != nil {
+			e.keepShed, e.keepGate, e.keepGen = sh, g, gen
+		}
 		switch {
 		case refused:
 			e.pushPending, e.stale = true, true
@@ -1042,6 +1376,9 @@ func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) e
 			e.awaitApply = true
 		}
 		f.mu.Unlock()
+		if err == nil && res != nil {
+			f.reportApplied(sh, g, res.Credentials, res.PolicyActive)
+		}
 		return err
 	}
 }
@@ -1279,7 +1616,10 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 		vfkitAlive = err == nil && alive
 	}
 
+	replaceFailed, stuck := false, false
+	var childBuild string
 	if aerr == nil && ourVM && vfkitAlive && st.Vfkit != nil && *st.Vfkit == *rec.Vfkit {
+		childBuild = st.ChildBuild
 		f.mu.Lock()
 		// Stale until the current state is stored: the holder forwards on
 		// the state an earlier server gave it meanwhile.
@@ -1288,50 +1628,65 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 		if !config.ValidNetworkProfile(info.Shed.NetworkProfile) {
 			f.logf("ERROR: vz-net: shed %s has an unknown stored network mode %q; its helper is given none's state (everything it sends is refused) until its record is repaired", name, info.Shed.NetworkProfile)
 		}
-		pctx, cancel := context.WithTimeout(ctx, f.adoptTimeout)
-		err := f.pushState(pctx, e, info.Shed)
-		cancel()
-		if err != nil {
-			f.logf("ERROR: vz-net: shed %s: the current state did not apply on adoption: %v; until it does the shed is reported %s", name, err, config.StatusReasonNetworkUnverified)
+		// A stack child of another build (an older server's, or a gatetest
+		// build's) is replaced before it is given anything (plan 045 G16):
+		// the holder gives the new child its stored state, and the current
+		// state follows. When the old child was retired but the new one
+		// did not start, the current state is stored for the child the
+		// holder's restart brings up (this build's), and the shed reports
+		// closed until it applies it; when none does within launchTimeout
+		// (the holder cannot start this build's child: its executable
+		// refused, say) the shed is stopped. While a child of another build may
+		// still forward, it is given nothing and never goes live: the shed
+		// is stopped, as a helper that cannot be verified is. A connection
+		// that ended before the replacement was asked for leaves it to be
+		// adopted again.
+		outcome := replaced
+		if st.ChildBuild != f.cfg.Build {
+			outcome = f.replaceChild(ctx, e, conn, name, st.ChildBuild)
 		}
-		if st.ChildBuild != f.cfg.Build && !connDead(conn) {
-			rctx, cancel := context.WithTimeout(ctx, f.launchTimeout)
-			if rs, err := conn.ReplaceChild(rctx, f.cfg.Executable); err != nil {
-				f.logf("ERROR: vz-net: shed %s: its stack child (build %q) was not replaced: %v", name, st.ChildBuild, err)
-				if helper.Code(err) != "" && !connDead(conn) {
-					// The holder's own answer. Whether the old child was
-					// retired depends on where it refused (a bad path, a
-					// stopping holder or a child not verified gone: before,
-					// the old child may still forward; a failed start:
-					// after), so the reports follow its status, never the
-					// refusal alone. An unread status leaves them as they
-					// were.
-					sctx, scancel := context.WithTimeout(ctx, f.verifyTimeout)
-					if s, serr := conn.Status(sctx); serr == nil {
-						f.mu.Lock()
-						f.followStatusLocked(e, s)
-						f.mu.Unlock()
-					}
-					scancel()
-				}
-			} else {
-				if err := f.childHint(e, rs); err != nil {
-					f.logf("Warning: vz-net: shed %s: %v", name, err)
-				}
-				// The reports follow the new child, not the old one's
-				// answer to the push.
-				f.mu.Lock()
-				f.followStatusLocked(e, rs)
-				f.mu.Unlock()
-			}
+		if outcome == replaceNotAsked {
+			f.mu.Lock()
+			f.goLiveLocked(e)
+			f.mu.Unlock()
+			go f.watchConn(key, e, conn)
+			return
+		}
+		if outcome == replaced || outcome == replaceRetired {
+			pctx, cancel := context.WithTimeout(ctx, f.adoptTimeout)
+			err := f.pushState(pctx, e, info.Shed)
 			cancel()
+			ro := retiredLive
+			if outcome == replaceRetired {
+				var build string
+				ro, build = f.awaitRetired(ctx, e, conn, info.Shed)
+				err = nil // its answer, not the first push's, decides
+				if ro == retiredOtherBuild {
+					childBuild = build
+				}
+			}
+			switch ro {
+			case retiredStopping:
+				f.logf("vz-net: shed %s: the server is stopping during its network helper's adoption; the helper and the VM are left to the next server", name)
+				return
+			case retiredStuck:
+				stuck = true
+			case retiredOtherBuild:
+				replaceFailed = true
+			default:
+				if err != nil {
+					f.logf("ERROR: vz-net: shed %s: the current state did not apply on adoption: %v; until it does the shed is reported %s", name, err, config.StatusReasonNetworkUnverified)
+				}
+				f.mu.Lock()
+				f.goLiveLocked(e)
+				f.mu.Unlock()
+				f.logf("vz-net: adopted shed %s's network helper (pid %d)", name, rec.Holder.PID)
+				go f.watchConn(key, e, conn)
+				return
+			}
+		} else {
+			replaceFailed = true
 		}
-		f.mu.Lock()
-		f.goLiveLocked(e)
-		f.mu.Unlock()
-		f.logf("vz-net: adopted shed %s's network helper (pid %d)", name, rec.Holder.PID)
-		go f.watchConn(key, e, conn)
-		return
 	}
 
 	// The holder is verified gone while this record's VM runs: forwarding
@@ -1345,12 +1700,33 @@ func (f *fence) adoptOne(ctx context.Context, key string, e *fenceEntry) {
 			f.mu.Lock()
 			e.state, e.conn = fenceClosed, nil
 			f.mu.Unlock()
+			// The helper is gone, and the shed's gate credentials'
+			// values with it (plan 045 G10), as at a teardown.
+			if f.gateGone != nil {
+				f.gateGone(name, rec.CreatedAt)
+			}
 			f.logf("ERROR: vz-net: shed %s's network helper is gone; its network is closed until the shed restarts", name)
 			return
 		}
 	}
 
+	if ctx.Err() != nil {
+		// The server is stopping: what it cannot verify now is the next
+		// server's to adopt (as watchConn leaves a dropped connection);
+		// nothing of the shed is stopped by a server's stop.
+		if conn != nil {
+			f.mu.Lock()
+			e.conn = conn
+			f.mu.Unlock()
+		}
+		f.logf("vz-net: shed %s: the server is stopping during its network helper's adoption; the helper and the VM are left to the next server", name)
+		return
+	}
 	switch {
+	case replaceFailed:
+		f.logf("ERROR: vz-net: shed %s's network helper runs a stack child of build %q that could not be replaced: the shed is stopped", name, childBuild)
+	case stuck:
+		f.logf("ERROR: vz-net: shed %s's network helper started no stack child of this build that applied the current state within %s (%s): the shed is stopped", name, f.launchTimeout, f.childErrorOf(e))
 	case aerr != nil:
 		f.logf("ERROR: vz-net: shed %s's network helper cannot be verified (%v): the shed is stopped", name, aerr)
 	case !vfkitAlive:
@@ -1568,16 +1944,33 @@ func (f *fence) refreshApply(ctx context.Context, e *fenceEntry) {
 	if err != nil {
 		return
 	}
-	if st.AppliedGeneration != gen {
-		return
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if e.conn != conn || e.gen != gen || !e.awaitApply || e.state != fenceLive {
 		return
 	}
+	if st.AppliedGeneration != gen {
+		// Stored, not applied: the holder's reason (its child's error, or
+		// none running) is what status shows.
+		f.followStatusLocked(e, st)
+		return
+	}
 	e.apply = appliedFromStatus(gen, st)
 	e.awaitApply = false
+	f.heldAppliedLocked(e, st)
+}
+
+// heldAppliedLocked reports a stored state that carried values (keepShed)
+// once the holder's status shows it applied (reportApplied, the names
+// from the status). f.mu is held; the report only records them (and may
+// start a request in the background).
+func (f *fence) heldAppliedLocked(e *fenceEntry, st *helper.Status) {
+	if e.keepShed == nil || st.AppliedGeneration != e.keepGen {
+		return
+	}
+	sh, g := e.keepShed, e.keepGate
+	e.keepShed, e.keepGate = nil, nil
+	f.reportApplied(sh, g, st.Credentials, st.PolicyActive)
 }
 
 // appliedFromStatus is the answer for gen, which st shows applied: active
@@ -1605,6 +1998,7 @@ func (f *fence) followStatusLocked(e *fenceEntry, st *helper.Status) {
 	switch {
 	case st.AppliedGeneration == e.gen:
 		e.apply, e.awaitApply = appliedFromStatus(e.gen, st), false
+		f.heldAppliedLocked(e, st)
 	case !st.PolicyActive:
 		why := st.ChildError
 		if why == "" {
@@ -1780,7 +2174,11 @@ func (f *fence) gateShedState(sh *config.Shed) (state, reason string, ok bool) {
 		case e.policyErr != "":
 			return config.GateStateRefused, e.policyErr, true
 		case e.awaitApply:
-			return config.GateStateDown, "the network helper stored the server's current state and has not applied it yet", true
+			why := "the network helper stored the server's current state and has not applied it yet"
+			if e.apply != nil && e.apply.Error != "" {
+				why += ": " + e.apply.Error
+			}
+			return config.GateStateDown, why, true
 		case e.apply != nil && e.apply.Error != "":
 			return config.GateStateRefused, e.apply.Error, true
 		case e.apply != nil && e.apply.PolicyActive && e.apply.Generation == e.gen:

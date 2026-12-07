@@ -18,6 +18,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/charliek/shed/internal/terminal"
 	"github.com/charliek/shed/internal/version"
 	"github.com/charliek/shed/internal/vmimage"
@@ -131,6 +132,12 @@ type ServerConfig struct {
 
 	// Loaded environment variables (not from YAML)
 	EnvVars map[string]string `yaml:"-"`
+
+	// gateTest is network.gate.test, in a gatetest build only (GateTest).
+	gateTest *gatetest.Settings
+	// gateTestNoSubstitution is network.gate.test.no_substitution, in a
+	// gatetest build only (GateTestNoSubstitution).
+	gateTestNoSubstitution bool
 }
 
 // SSHAuth returns the SSH auth config, or nil when unset.
@@ -2224,6 +2231,12 @@ func rejectUnknownNetworkKeys(data []byte) error {
 	if !present || isNullNode(block) {
 		return nil
 	}
+	// network.gate.test is checked on its own in a gatetest build
+	// (loadGateTest), and is an unknown key in every other.
+	block, err = withoutGateTest(block)
+	if err != nil {
+		return fmt.Errorf("network: %w", err)
+	}
 	var typed NetworkConfig
 	if err := strictDecodeBlock(block, &typed); err != nil {
 		return fmt.Errorf("network: %w", err)
@@ -2378,6 +2391,9 @@ func LoadServerConfigFromPath(path string) (*ServerConfig, error) {
 	if err := rejectRemovedKeys(data); err != nil {
 		return nil, fmt.Errorf("%s: %w", configPath, err)
 	}
+	if err := cfg.loadGateTest(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", configPath, err)
+	}
 
 	applyModeAndCommonDefaults(cfg)
 
@@ -2521,6 +2537,9 @@ func loadServerConfigForCLI(path string) (*ServerConfig, error) {
 		return nil, fmt.Errorf("failed to parse config file %s: %w", configPath, err)
 	}
 	if err := rejectRemovedKeys(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", configPath, err)
+	}
+	if err := cfg.loadGateTest(data); err != nil {
 		return nil, fmt.Errorf("%s: %w", configPath, err)
 	}
 

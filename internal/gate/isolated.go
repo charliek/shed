@@ -65,6 +65,10 @@ type ShedSpec struct {
 	// Gated is a gated shed's resolved policy; it is checked as the control
 	// channel's is (policy.Parse of its encoding).
 	Gated *policy.Policy
+	// Credentials and CA are a gated shed's credential values and CA, as
+	// ShedState's (plan 045 G9); refused with an isolated policy.
+	Credentials *CredentialSet
+	CA          *CAMaterial
 	// Isolated is an isolated shed's policy.
 	Isolated *IsolatedPolicy
 }
@@ -82,7 +86,9 @@ func (g *Gate) SetShedStates(generation uint64, sheds map[netip.Addr]ShedSpec) (
 		return SetStateResult{}, ErrClosed
 	}
 	next := make(map[netip.Addr]*shed, len(sheds))
+	origOf := make(map[netip.Addr]netip.Addr, len(sheds))
 	res := SetStateResult{Generation: generation, Sheds: make(map[netip.Addr]ShedResult, len(sheds))}
+	held := g.heldValues()
 	for addr, sp := range sheds {
 		if !addr.Unmap().Is4() {
 			res.Sheds[addr] = ShedResult{State: ShedRefused, Reason: "the source address is not IPv4"}
@@ -94,6 +100,8 @@ func (g *Gate) SetShedStates(generation uint64, sheds map[netip.Addr]ShedSpec) (
 			s.reason = "the shed identity needs a name and created_at"
 		case (sp.Gated == nil) == (sp.Isolated == nil):
 			s.reason = "a shed state needs exactly one of a gated and an isolated policy"
+		case sp.Isolated != nil && (sp.Credentials != nil || sp.CA != nil):
+			s.reason = "credentials and a CA apply to a gated shed only"
 		case sp.Gated != nil:
 			raw, err := json.Marshal(sp.Gated)
 			if err == nil {
@@ -101,6 +109,8 @@ func (g *Gate) SetShedStates(generation uint64, sheds map[netip.Addr]ShedSpec) (
 			}
 			if err != nil {
 				s.reason = err.Error()
+			} else {
+				g.loadSecrets(s, sp.Credentials, sp.CA, held)
 			}
 		default:
 			iso, err := sp.Isolated.validate()
@@ -115,12 +125,14 @@ func (g *Gate) SetShedStates(generation uint64, sheds map[netip.Addr]ShedSpec) (
 			return SetStateResult{}, fmt.Errorf("gate: source address %s given twice", a)
 		}
 		next[a] = s
+		origOf[a] = addr
 		if s.loaded() {
 			res.Sheds[addr] = ShedResult{State: ShedLoaded}
 		} else {
 			res.Sheds[addr] = ShedResult{State: ShedRefused, Reason: s.reason}
 		}
 	}
+	refuseSharedIdentities(next, origOf, &res)
 	return g.applyLocked(generation, next, res)
 }
 

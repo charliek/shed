@@ -73,6 +73,9 @@ type record struct {
 	BytesUp       *int64    `json:"bytes_up"`
 	BytesDown     *int64    `json:"bytes_down"`
 	DurationMS    *int64    `json:"duration_ms"`
+	Method        string    `json:"method"`
+	Credential    string    `json:"credential"`
+	Rule          string    `json:"rule"`
 }
 
 // matcher decides whether a line is the shed's and passes the filters.
@@ -121,6 +124,7 @@ func (r record) line() config.NetworkLogLine {
 		Verdict: r.Verdict, Reason: r.Reason, Host: r.Host, Port: r.Port,
 		Address: r.Address, QType: r.QType, RCode: r.RCode,
 		BytesUp: r.BytesUp, BytesDown: r.BytesDown, DurationMS: r.DurationMS,
+		Method: r.Method, Credential: r.Credential, Rule: r.Rule,
 	}
 }
 

@@ -314,6 +314,7 @@ func (m *Manager) config() Config {
 	defer m.mu.Unlock()
 	cfg := m.cfg
 	cfg.GateUpstreams = slices.Clone(m.cfg.GateUpstreams)
+	cfg.GateTestUpstreams = slices.Clone(m.cfg.GateTestUpstreams)
 	return cfg
 }
 

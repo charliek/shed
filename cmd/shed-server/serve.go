@@ -25,6 +25,8 @@ import (
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/firecracker"
+	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider/service"
@@ -145,6 +147,75 @@ func certificateAuthorized(l users.Lookup) func(*x509.Certificate) bool {
 // pin) resolve it here.
 func serverStateDir(cfg *config.ServerConfig) string { return cfg.ServerStateDir() }
 
+// gatedClient is what wireBackend reads of a Firecracker or VZ client.
+type gatedClient interface {
+	SetDelivery(s *delivery.Service)
+	GateCredentials() *lifecycle.Manager
+	RequestShedOf(name string) (delivery.RequestShed, error)
+}
+
+// wireBackend wires a Firecracker or VZ client right after it is built,
+// before its network starts: the delivery service, and its gate-credential
+// manager's owner check (wireGateCredentials) and start and refresh
+// requests (wireGateValues). It returns the manager (nil for a client
+// without one).
+func wireBackend(c gatedClient, svc *delivery.Service, dir *directory.Runtime) *lifecycle.Manager {
+	c.SetDelivery(svc)
+	m := c.GateCredentials()
+	if m == nil {
+		return nil
+	}
+	wireGateCredentials(m, svc.Origin, dir)
+	wireGateValues(m, svc, c.RequestShedOf)
+	return m
+}
+
+// wireGateCredentials gives the backend's gate-credential manager what its
+// owner check reads (plan 045 A4): every push, start and refresh checks a
+// shed's user's origin now (the static configuration, origin) and, for an
+// account-service user, that the user is still on the list (dir, whose
+// kept copy is loaded when it is built). A list that is not trusted (none
+// pulled or kept yet, or its trust time ended) is not a removal: that
+// user's gate credentials are withheld, never cleared, until it is. It
+// runs right after the backend is built, before its network starts
+// (startup adoption pushes): a manager with no origin function pushes no
+// gate credentials at all.
+func wireGateCredentials(m *lifecycle.Manager, origin func(user string) string, dir *directory.Runtime) {
+	m.SetOrigin(origin)
+	if dir != nil {
+		m.SetPresence(dir.Presence)
+	}
+}
+
+// wireGateValues gives the backend's gate-credential manager its start and
+// refresh requests (plan 045 G10, P12, C3): the delivery service asks the
+// shed's user's machine source, on a version 3 stream only, for the
+// values; shed reads a shed's request member by its name. Without it the
+// manager asks nobody and the values stay missing.
+func wireGateValues(m *lifecycle.Manager, svc *delivery.Service, shed func(name string) (delivery.RequestShed, error)) {
+	if m == nil {
+		return
+	}
+	m.SetRequester(delivery.NewValuesRequester(svc, shed))
+}
+
+// applyDeliveryTestSwitch reads network.gate.test.no_substitution once, at
+// start-up (plan 045 P-F, M12): a gatetest build's negative control, which
+// makes the delivery judge skip the substitution of gate values and the
+// leftover check, so a value reaches the guest. It is said once, loudly. A
+// build without the tag refuses the key when the config is loaded, and
+// has no switch (delivery.SetNoSubstitution refuses).
+func applyDeliveryTestSwitch(noSubstitution bool, logf func(string, ...any)) error {
+	if !noSubstitution {
+		return nil
+	}
+	if err := delivery.SetNoSubstitution(true); err != nil {
+		return fmt.Errorf("network.gate.test.no_substitution: %w", err)
+	}
+	logf("WARNING: network.gate.test.no_substitution is set: gate credential values are NOT replaced by placeholders in delivered items and reach the guest (a gatetest build's negative control; never in a release)")
+	return nil
+}
+
 // tlsCertPaths returns the cert + key file paths for the HTTPS listener,
 // honoring tls_cert_file / tls_key_file and otherwise placing them in stateDir
 // (serverStateDir: the directory that holds the SSH host key).
@@ -176,7 +247,19 @@ var serveCmd = &cobra.Command{
 	RunE:  runServe,
 }
 
+// refuseCoreDumps is gate.RefuseCoreDumps (tests replace it).
+var refuseCoreDumps = gate.RefuseCoreDumps
+
 func runServe(cmd *cobra.Command, args []string) error {
+	// The server holds gated sheds' gate credential values in memory for
+	// their boots (plan 045 G10, P16): no core file, and (Linux) not
+	// dumpable, from before any answer or value can arrive. A child it
+	// starts (firecracker, vfkit, shed-gate) inherits only the zero core
+	// limit; execve makes it dumpable again.
+	if err := refuseCoreDumps(); err != nil {
+		return err
+	}
+
 	// Load configuration. Validation stats kernel_path, initrd_path and
 	// local image paths, so an unreadable volume can stall it (#304).
 	stopWatch := stallwatch.Watch("loading the config, which also checks kernel_path, initrd_path and local image paths", configWatchPath())
@@ -245,6 +328,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 	deliveryService.SetOrigin(cfg.UserOrigin)
 	deliveryService.SetSourcePolicy(cfg.SourcePolicy)
 	pluginRegistry.SetSourcePolicy(cfg.SourcePolicy)
+	if err := applyDeliveryTestSwitch(cfg.GateTestNoSubstitution(), log.Printf); err != nil {
+		return err
+	}
 
 	// On a directory server the directory runtime (its client and token
 	// caches) is built now, before the backend: a remote backend whose
@@ -268,6 +354,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// per-backend: the backend's persistent state directory, which holds the
 	// audit log and the credential source bindings.
 	var be backend.Backend
+	// gateCreds is the Firecracker or VZ backend's gate credentials (plan
+	// 045; nil on the remote backend).
+	var gateCreds *lifecycle.Manager
 	var backendStateDir string
 	// resumeChannels re-opens the message channel of every shed that is
 	// already running (#315). Captured per-backend.
@@ -305,7 +394,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to create firecracker client: %w", err)
 		}
 		log.Printf("Initialized Firecracker backend (default_image=%q, pull_policy=%s)", fcCfg.DefaultImage, fcCfg.PullPolicy)
-		fcClient.SetDelivery(deliveryService)
+		gateCreds = wireBackend(fcClient, deliveryService, dirRuntime)
 		be = firecracker.NewBackend(fcClient)
 		backendStateDir = filepath.Dir(fcCfg.InstanceDir)
 		resumeChannels = fcClient.ResumeRunningInstances
@@ -321,7 +410,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to create vz client: %w", err)
 		}
 		log.Printf("Initialized VZ backend (default_image=%q, pull_policy=%s)", vzCfg.DefaultImage, vzCfg.PullPolicy)
-		vzClient.SetDelivery(deliveryService)
+		gateCreds = wireBackend(vzClient, deliveryService, dirRuntime)
 		be = vz.NewBackend(vzClient)
 		backendStateDir = filepath.Dir(vzCfg.InstanceDir)
 		resumeChannels = vzClient.ResumeRunningInstances
@@ -553,9 +642,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	hostKey := sshServer.GetHostPublicKey()
 	if dirUsers != nil {
 		// Every publication of the list closes the SSH connections of users
-		// it no longer has; then the pulls and the trust watch start, until
-		// shutdown.
-		closeOnPublication(dirUsers, sshServer)
+		// it no longer has, and a trusted one pushes again the gate
+		// credentials withheld while the list was not trusted (the sheds
+		// adopted above included); then the pulls and the trust watch start,
+		// until shutdown.
+		onPublication(dirUsers, sshServer, gateCreds)
 		userLookup.StartRefresh(refreshCtx)
 	}
 
@@ -1294,7 +1385,7 @@ var (
 
 // sshKeyAuth is the SSH server's key auth over l. A directory server's users
 // change while it runs, so every authenticated connection is tracked by its
-// user (closeOnPublication closes those of a user who leaves); no other
+// user (onPublication closes those of a user who leaves); no other
 // server tracks any.
 func sshKeyAuth(l userSource) sshd.KeyAuth {
 	_, dir := l.(*directory.Runtime)
@@ -1352,11 +1443,17 @@ func attachAuditLog(l *audit.Log, apiServer *api.Server, sshServer *sshd.Server)
 	sshServer.SetAuditLog(l)
 }
 
-// closeOnPublication makes every publication of rt's list (a pull, the end of
+// onPublication makes every publication of rt's list (a pull, the end of
 // its trust time, a withdrawal) close the SSH connections of users the new
-// state no longer has.
-func closeOnPublication(rt *directory.Runtime, s *sshd.Server) {
-	rt.SetPublicationHook(func(p directory.Publication) { s.CloseConnectionsExcept(p.Has) })
+// state no longer has, and check again the gated sheds of that service's
+// users (gc; nil: none, plan 045 P13): a trusted list without a shed's
+// user clears its gate credentials, one not trusted withholds them from
+// the gate (never clears), and a trusted one pushes again those withheld.
+func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager) {
+	rt.SetPublicationHook(func(p directory.Publication) {
+		s.CloseConnectionsExcept(p.Has)
+		gc.ListPublished()
+	})
 }
 
 // newUserLookup builds the user lookup both front doors ask. With

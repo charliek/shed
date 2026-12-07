@@ -71,6 +71,9 @@ pub struct Gathered<I> {
     pub inputs: Option<I>,
     /// What it could not read, in order.
     pub problems: Vec<ProblemDraft>,
+    /// Every value the settings mark for the gate that it read, whether or
+    /// not it got as far as inputs (R0).
+    pub protected: shed_provision::Protected,
 }
 
 impl Settings {
@@ -90,7 +93,20 @@ impl Settings {
             out.push(Box::new(ssh_key::SshKey::new(s.clone())));
         }
         if let Some(s) = self.github.as_ref().filter(|s| s.enabled) {
-            out.push(Box::new(github::Github::new(s.clone())));
+            let mut s = s.clone();
+            // Every `files` entry copying a file named `hosts.yml`, enabled
+            // or not, whatever its scope: github protects its tokens.
+            s.hosts_copies = self
+                .files
+                .iter()
+                .flat_map(|f| &f.files)
+                .filter(|e| {
+                    std::path::Path::new(&e.from).file_name()
+                        == Some(std::ffi::OsStr::new("hosts.yml"))
+                })
+                .map(|e| e.from.clone())
+                .collect();
+            out.push(Box::new(github::Github::new(s)));
         }
         if let Some(s) = self.api_keys.as_ref().filter(|s| s.enabled) {
             out.push(Box::new(api_keys::ApiKeys::new(s.clone())));
@@ -152,8 +168,44 @@ pub fn build_answer_with(
     reader: &dyn Reader,
     key: &FingerprintKey,
 ) -> Result<Built, Refusal> {
+    build_answer_noted(
+        settings,
+        opts,
+        request,
+        server,
+        now,
+        budget,
+        reader,
+        key,
+        Vec::new(),
+    )
+}
+
+/// [`build_answer_with`], with `notes` said first: see
+/// [`shed_provision::build_answer_noted`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_answer_noted(
+    settings: &Settings,
+    opts: &PluginOpts,
+    request: &Request,
+    server: &str,
+    now: i64,
+    budget: Option<Instant>,
+    reader: &dyn Reader,
+    key: &FingerprintKey,
+    notes: Vec<shed_provision::Problem>,
+) -> Result<Built, Refusal> {
     let list = settings.providers_with(opts);
-    shed_provision::build_answer(request, server, now, budget, &as_dyn(&list), reader, key)
+    shed_provision::build_answer_noted(
+        request,
+        server,
+        now,
+        budget,
+        &as_dyn(&list),
+        reader,
+        key,
+        notes,
+    )
 }
 
 /// What `settings` would deliver, redacted, with no request, at `now`: see

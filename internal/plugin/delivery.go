@@ -47,6 +47,9 @@ type DeliveryStream struct {
 	id        string
 	token     uint64
 	createdAt time.Time
+	// version is the contract version the stream negotiated when it
+	// opened (delivery.Version or delivery.VersionGate).
+	version int
 
 	queue     chan delivery.Outgoing
 	done      chan struct{}
@@ -68,6 +71,10 @@ func (s *DeliveryStream) Generation() uint64 { return s.gen }
 // Serial is the serial of the certificate that opened the stream ("" in
 // open mode).
 func (s *DeliveryStream) Serial() string { return s.serial }
+
+// Version is the contract version the stream negotiated when it opened:
+// every request on it is of this version, and every answer is judged by it.
+func (s *DeliveryStream) Version() int { return s.version }
 
 // Done is closed when the stream is unregistered.
 func (s *DeliveryStream) Done() <-chan struct{} { return s.done }
@@ -115,6 +122,17 @@ var deliveryAdmittedHook func(user string, m source.Machine)
 // ErrBusClosed after Close, ErrNotPinned with no source bindings, and ctx's
 // error when the gate was not had before ctx ended.
 func (r *Registry) SubscribeDelivery(ctx context.Context, user string, m source.Machine, serial string) (*DeliveryStream, error) {
+	return r.SubscribeDeliveryVersion(ctx, user, m, serial, delivery.Version)
+}
+
+// SubscribeDeliveryVersion is SubscribeDelivery for a stream that
+// negotiated the contract version version (delivery.NegotiateVersion of the
+// stream's X-Shed-Delivery-Versions header): the stream carries it, and so
+// does every request sent on it.
+func (r *Registry) SubscribeDeliveryVersion(ctx context.Context, user string, m source.Machine, serial string, version int) (*DeliveryStream, error) {
+	if version != delivery.VersionGate {
+		version = delivery.Version
+	}
 	b := r.pin()
 	if b == nil {
 		return nil, ErrNotPinned
@@ -135,7 +153,7 @@ func (r *Registry) SubscribeDelivery(ctx context.Context, user string, m source.
 	if deliveryAdmittedHook != nil {
 		deliveryAdmittedHook(user, m)
 	}
-	return r.registerDelivery(user, m, serial, gen, func() bool { return b.Current(user, m.ID, gen) })
+	return r.registerDelivery(user, m, serial, version, gen, func() bool { return b.Current(user, m.ID, gen) })
 }
 
 // holdsDeliveryCurrent reports whether user's delivery stream is held by
@@ -151,7 +169,7 @@ func (r *Registry) holdsDeliveryCurrent(user, machine string) bool {
 // current reports its stamp is still the user's binding. A stream of the
 // user's that is no longer current (left by a change of the binding that did
 // not close it) is closed and replaced; a current one is a duplicate.
-func (r *Registry) registerDelivery(user string, m source.Machine, serial string, gen uint64, current func() bool) (*DeliveryStream, error) {
+func (r *Registry) registerDelivery(user string, m source.Machine, serial string, version int, gen uint64, current func() bool) (*DeliveryStream, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -172,6 +190,7 @@ func (r *Registry) registerDelivery(user string, m source.Machine, serial string
 		machine:   delivery.SourceMachine{MachineID: m.ID, MachineName: m.Name},
 		gen:       gen,
 		serial:    serial,
+		version:   version,
 		id:        newStreamID(),
 		token:     r.nextToken,
 		createdAt: time.Now().UTC(),

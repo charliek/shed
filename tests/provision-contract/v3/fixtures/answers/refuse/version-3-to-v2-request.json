@@ -1,0 +1,16 @@
+{
+  "name": "version-3-to-v2-request",
+  "description": "An answer claiming version 3 to a version 2 request: judged by the request's version, 2.",
+  "request": "v2-create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": []
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "unsupported_version"
+  }
+}

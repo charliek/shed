@@ -48,10 +48,13 @@ type scriptedChild struct {
 	helloVfkit atomic.Int64
 	release    chan struct{}
 	states     chan uint64 // each state it received
-	stopped    chan struct{}
-	exited     chan struct{}
-	once       sync.Once
-	conn       net.Conn
+	// got is each state it received, whole (plan 045: the credentials).
+	gotMu   sync.Mutex
+	got     []ShedState
+	stopped chan struct{}
+	exited  chan struct{}
+	once    sync.Once
+	conn    net.Conn
 }
 
 func (c *scriptedChild) exit() {
@@ -97,6 +100,9 @@ func (c *scriptedChild) run() {
 		}
 		switch m.Type {
 		case msgState:
+			c.gotMu.Lock()
+			c.got = append(c.got, *m.State)
+			c.gotMu.Unlock()
 			c.states <- m.State.Generation
 			if c.hold {
 				select {
@@ -105,7 +111,13 @@ func (c *scriptedChild) run() {
 					return
 				}
 			}
-			if err := p.send(&pipeMsg{Type: msgApplied, Generation: m.State.Generation, Active: c.applyErr == "", Error: c.applyErr}); err != nil {
+			var names []string
+			if m.State.Credentials != nil {
+				for _, v := range m.State.Credentials.Values {
+					names = append(names, v.Name)
+				}
+			}
+			if err := p.send(&pipeMsg{Type: msgApplied, Generation: m.State.Generation, Active: c.applyErr == "", Error: c.applyErr, Credentials: names}); err != nil {
 				return
 			}
 		case msgStop:
@@ -126,6 +138,9 @@ type spawner struct {
 	// overlap is set if a child was started while another had not exited.
 	overlap bool
 	fail    error
+	// holder is the holder that spawned (plan 045 tests read its stored
+	// state).
+	holder *Holder
 }
 
 func (s *spawner) spawn(h *Holder, path string) (*childProc, error) {
@@ -137,6 +152,7 @@ func (s *spawner) spawn(h *Holder, path string) (*childProc, error) {
 	if s.fail != nil {
 		return nil, s.fail
 	}
+	s.holder = h
 	for _, c := range s.children {
 		select {
 		case <-c.exited:

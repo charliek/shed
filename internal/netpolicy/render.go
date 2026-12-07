@@ -5,9 +5,11 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/charliek/shed/internal/netpolicy/blocklist"
 )
 
@@ -76,6 +78,42 @@ type Config struct {
 	// GateUpstreams are the resolvers the gate asks: its only exceptions
 	// to gate_egress (their address and port, TCP and UDP).
 	GateUpstreams []netip.AddrPort
+	// GateTestUpstreams are a gatetest build's fake upstreams (plan 045
+	// G16, C5: the address and port network.gate.test.hosts maps a name
+	// to, on the server's own host), excepted from gate_egress after the
+	// resolvers and ahead of its refusal of the host's own addresses and
+	// the blocked ranges: TCP only, and only as the destination the gate
+	// dialled and the one its packets carry after the host's NAT (address
+	// and port, both). Rendered only by a binary built with the gatetest
+	// tag (gatetest.Built): every other build, every release included,
+	// leaves them out, whatever the field holds.
+	GateTestUpstreams []netip.AddrPort
+}
+
+// gateTestEgress are a gatetest build's fake upstreams that gate_egress
+// lets the gate dial (none in any other build): each once, and none that
+// is also a resolver (whose exception already covers it).
+func (cfg Config) gateTestEgress() []netip.AddrPort {
+	if !gatetest.Built() {
+		return nil
+	}
+	var out []netip.AddrPort
+	for _, u := range cfg.GateTestUpstreams {
+		if !slices.Contains(cfg.GateUpstreams, u) && !slices.Contains(out, u) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// addrFamily is an address's nft family keyword (ip or ip6) and the
+// address unmapped.
+func addrFamily(u netip.AddrPort) (string, netip.Addr) {
+	a := u.Addr().Unmap()
+	if a.Is4() {
+		return "ip", a
+	}
+	return "ip6", a
 }
 
 // GatePorts are the gate's listening ports on the bridge's gateway address
@@ -635,12 +673,14 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 			b.WriteString("\tchain gate_egress {\n")
 			b.WriteString("\t\tct direction reply accept\n")
 			for _, u := range cfg.GateUpstreams {
-				fam := "ip"
-				if !u.Addr().Unmap().Is4() {
-					fam = "ip6"
-				}
-				a := u.Addr().Unmap()
+				fam, a := addrFamily(u)
 				fmt.Fprintf(&b, "\t\tct original %s daddr %s %s daddr %s meta l4proto { tcp, udp } th dport %d accept\n", fam, a, fam, a, u.Port())
+			}
+			// A gatetest build's fake upstreams: TCP, the original and the
+			// translated destination both the upstream's address and port.
+			for _, u := range cfg.gateTestEgress() {
+				fam, a := addrFamily(u)
+				fmt.Fprintf(&b, "\t\tct original %s daddr %s ct original proto-dst %d %s daddr %s tcp dport %d accept\n", fam, a, u.Port(), fam, a, u.Port())
 			}
 			b.WriteString("\t\tfib daddr type local " + closedRefuseTCP + "\n")
 			b.WriteString("\t\tfib daddr type local " + closedRefuse + "\n")

@@ -9,16 +9,21 @@ func TestServerEnvWithheld(t *testing.T) {
 	for _, tc := range []struct {
 		owner       string
 		noServerEnv bool
+		network     string
 		want        bool
 	}{
-		{"", false, false},
-		{"nocturn", false, true},
-		{"", true, true},
-		{"nocturn", true, true},
+		{"", false, "", false},
+		{"nocturn", false, "", true},
+		{"", true, "", true},
+		{"nocturn", true, "", true},
+		{"", false, NetworkProfileOpen, false},
+		{"", false, NetworkProfileIsolated, false},
+		// Every gated shed, an admin's included (plan 045 P6, A15).
+		{"", false, NetworkProfileGated, true},
 	} {
-		req := CreateShedRequest{NoServerEnv: tc.noServerEnv}
+		req := CreateShedRequest{NoServerEnv: tc.noServerEnv, Network: tc.network}
 		if got := req.ServerEnvWithheld(tc.owner); got != tc.want {
-			t.Errorf("owner %q noServerEnv %v: withheld %v, want %v", tc.owner, tc.noServerEnv, got, tc.want)
+			t.Errorf("owner %q noServerEnv %v network %q: withheld %v, want %v", tc.owner, tc.noServerEnv, tc.network, got, tc.want)
 		}
 	}
 }

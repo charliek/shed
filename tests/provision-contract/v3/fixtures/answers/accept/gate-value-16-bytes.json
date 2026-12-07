@@ -1,0 +1,36 @@
+{
+  "name": "gate-value-16-bytes",
+  "description": "A value of 16 bytes, the shortest.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "Fixture16ByteVal",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "short",
+        "value": "Fixture16ByteVal",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

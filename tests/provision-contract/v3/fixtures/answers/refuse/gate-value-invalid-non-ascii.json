@@ -1,0 +1,29 @@
+{
+  "name": "gate-value-invalid-non-ascii",
+  "description": "A gate value with a character outside ASCII.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "fixture-valu\u00e9-not-a-key",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_invalid"
+  }
+}

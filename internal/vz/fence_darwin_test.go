@@ -253,7 +253,7 @@ func TestOpenShedDoesNoFenceWork(t *testing.T) {
 	e.c.StartNetworkFence(e.ctx, "this-build")
 	cleanup := &backend.Cleanup{}
 	vm := CreateVM(meta, e.cfg)
-	if _, err := e.c.startVM(e.ctx, meta, vm, cleanup); err == nil {
+	if _, err := e.c.startVM(e.ctx, meta, vm, cleanup, true); err == nil {
 		t.Fatal("the fake vfkit passed a health check")
 	}
 	cleanup.Run()
@@ -283,7 +283,7 @@ func TestRestrictedStartThroughTheClient(t *testing.T) {
 	meta := e.writeShed("iso", config.NetworkProfileIsolated)
 	cleanup := &backend.Cleanup{}
 	vm := CreateVM(meta, e.cfg)
-	_, err := e.c.startVM(e.ctx, meta, vm, cleanup)
+	_, err := e.c.startVM(e.ctx, meta, vm, cleanup, true)
 	if err == nil {
 		t.Fatal("the fake vfkit passed a health check")
 	}
@@ -354,7 +354,7 @@ func TestRestrictedStartPolicyNeverActive(t *testing.T) {
 	meta := e.writeShed("iso", config.NetworkProfileNone)
 	e.helpers.prepare = func(c *fakeConn) { c.inactive = true }
 	cleanup := &backend.Cleanup{}
-	_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup)
+	_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup, true)
 	if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Fatalf("err = %v", err)
 	}
@@ -614,7 +614,7 @@ func TestRestrictedStartVfkitFailures(t *testing.T) {
 		meta := e.writeShed("iso", config.NetworkProfileIsolated)
 		e.cfg.VfkitPath = filepath.Join(t.TempDir(), "no-vfkit")
 		cleanup := &backend.Cleanup{}
-		_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup)
+		_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup, true)
 		if err == nil {
 			t.Fatal("started")
 		}
@@ -633,7 +633,7 @@ func TestRestrictedStartVfkitFailures(t *testing.T) {
 		e.helpers.prepare = func(c *fakeConn) { c.setVfkitErr = errors.New("vfkit_refused") }
 		cleanup := &backend.Cleanup{}
 		start := time.Now()
-		_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup)
+		_, err := e.c.startVM(e.ctx, meta, CreateVM(meta, e.cfg), cleanup, true)
 		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 			t.Fatalf("err = %v", err)
 		}

@@ -1,0 +1,49 @@
+{
+  "name": "gate-order-one-two",
+  "description": "An env value holding a value right after the start of another that ends in shedgate: the placeholder written in its place starts with shedgate_, so the guest would hold the other value whole: refused at the value.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "Fixture-Prefix-Fixture-Order-0001",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "one",
+        "value": "Fixture-Order-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "two",
+        "value": "Fixture-Prefix-shedgate",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

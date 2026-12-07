@@ -35,6 +35,7 @@ import (
 
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/channel"
+	"github.com/charliek/shed/internal/gate/gatetest"
 )
 
 // instanceEnv carries the instance token the server gives the gate at start
@@ -43,6 +44,12 @@ import (
 const instanceEnv = "SHED_GATE_INSTANCE"
 
 func main() {
+	// The gate terminates TLS for sheds: its own lines go through run's
+	// logger, and the global logger, where net/http writes an upstream's
+	// bytes and (with GODEBUG=http2debug) header values, is discarded (plan
+	// 045 P18d). The supervisor starts it with an environment of its own,
+	// which carries no GODEBUG.
+	gate.QuietGlobalLog()
 	os.Exit(run(os.Args[1:], os.Stderr))
 }
 
@@ -124,6 +131,15 @@ func run(args []string, stderr io.Writer) int {
 		ready.send("error: " + msg)
 		return 1
 	}
+	// It holds gate credentials' values and every gated shed's CA key in
+	// memory: no core file, and not dumpable (plan 045 P16).
+	if err := gate.RefuseCoreDumps(); err != nil {
+		return fail("%v", err)
+	}
+	// The gatetest build's settings (plan 045 G16): nothing in a release.
+	if err := gatetest.LoadEnv(); err != nil {
+		return fail("%v", err)
+	}
 	token := os.Getenv(instanceEnv)
 	_ = os.Unsetenv(instanceEnv)
 	if token == "" {
@@ -157,6 +173,8 @@ func run(args []string, stderr io.Writer) int {
 		ResolvConf: o.resolvConf,
 		Audit:      audit,
 		Logf:       logger.Printf,
+		// Only a gatetest build has any (plan 045 G16).
+		UpstreamExtraRoots: gatetest.Roots(),
 	})
 	if err != nil {
 		return fail("%v", err)

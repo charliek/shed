@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -716,6 +717,113 @@ func TestAdminCreateOpenModeUnchanged(t *testing.T) {
 	got := be.createdSnapshot()
 	if len(got) != 1 || got[0].Owner != "" || got[0].ResolvedMounts == nil || got[0].ResolvedMounts.Mode != config.MountModeAll {
 		t.Errorf("open-mode create: %+v", got)
+	}
+}
+
+// sameMounts reports whether got is the selection want (mode and names).
+func sameMounts(got, want *config.MountSelection) bool {
+	return got != nil && got.Mode == want.Mode && slices.Equal(got.Names, want.Names)
+}
+
+// TestGatedCreateMounts: a gated shed gets no server mount unless one is
+// named (plan 045 P6: a server mount such as ~/.config/gh would put the
+// server's own credentials in the guest, past the gate). An admin's omitted
+// mounts store none on a gated create, by the request's mode or the server's
+// default; an admin's explicit list is exactly that ([] = none); a service
+// client's omitted mounts stay its policy's server_mounts; a user who is not
+// an admin gets none; every other mode keeps an admin's omitted mounts as
+// every server mount. Asserted on what the backend receives.
+func TestGatedCreateMounts(t *testing.T) {
+	none := config.SelectedMounts(nil)
+	all := config.AllMounts()
+	gh := config.SelectedMounts([]string{"gh"})
+	for _, tc := range []struct {
+		name           string
+		defaultProfile string // the server's network.default_profile
+		clientNetwork  string // the service client's policy.network
+		client         bool   // a service client creates, else an admin
+		body           string
+		sse            bool
+		wantNetwork    string
+		want           *config.MountSelection
+	}{
+		{name: "admin gated omitted", body: `{"name":"g","network":"gated"}`, wantNetwork: "gated", want: none},
+		{name: "admin gated omitted streamed", body: `{"name":"g","network":"gated"}`, sse: true, wantNetwork: "gated", want: none},
+		{name: "admin gated by the server default", defaultProfile: "gated", body: `{"name":"g"}`, wantNetwork: "gated", want: none},
+		{name: "admin gated explicit", body: `{"name":"g","network":"gated","mounts":["gh"]}`, wantNetwork: "gated", want: gh},
+		{name: "admin gated explicit streamed", body: `{"name":"g","network":"gated","mounts":["gh"]}`, sse: true, wantNetwork: "gated", want: gh},
+		{name: "admin gated empty", body: `{"name":"g","network":"gated","mounts":[]}`, wantNetwork: "gated", want: none},
+		{name: "admin gated forged selection", body: `{"name":"g","network":"gated","ResolvedMounts":{"mode":"all"}}`, wantNetwork: "gated", want: none},
+		{name: "admin open omitted", body: `{"name":"g","network":"open"}`, wantNetwork: "open", want: all},
+		{name: "admin isolated omitted", body: `{"name":"g","network":"isolated"}`, wantNetwork: "isolated", want: all},
+		{name: "admin none omitted", body: `{"name":"g","network":"none"}`, wantNetwork: "none", want: all},
+		{name: "admin open by the server default", defaultProfile: "isolated", body: `{"name":"g","network":"open"}`, wantNetwork: "open", want: all},
+		{name: "client gated omitted", clientNetwork: "gated", client: true, body: `{"name":"nocturn-g"}`, wantNetwork: "gated", want: gh},
+		{name: "client gated empty", clientNetwork: "gated", client: true, body: `{"name":"nocturn-g","mounts":[]}`, wantNetwork: "gated", want: none},
+		{name: "client isolated omitted", client: true, body: `{"name":"nocturn-g"}`, wantNetwork: "isolated", want: gh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newClientFakeBackend()
+			policy := defaultTestPolicy()
+			policy.Network = tc.clientNetwork
+			s, router := clientTestServer(t, be, policy)
+			s.cfg.Network = &config.NetworkConfig{DefaultProfile: tc.defaultProfile, DefaultRules: []string{"github"}}
+			caller := adminLeaf()
+			if tc.client {
+				caller = serviceLeaf(testClientName)
+			}
+			var hdr []string
+			wantCode := http.StatusCreated
+			if tc.sse {
+				hdr = []string{"Accept", "text/event-stream"}
+				wantCode = http.StatusOK
+			}
+			r := do(router, caller, "POST", "/api/sheds", tc.body, hdr...)
+			if r.code != wantCode || tc.sse && !strings.Contains(string(r.body), "event: complete") {
+				t.Fatalf("create = %d %s", r.code, r.body)
+			}
+			got := be.createdSnapshot()
+			if len(got) != 1 {
+				t.Fatalf("backend saw %d creates, want 1", len(got))
+			}
+			if got[0].Network != tc.wantNetwork {
+				t.Errorf("network = %q, want %q", got[0].Network, tc.wantNetwork)
+			}
+			if !sameMounts(got[0].ResolvedMounts, tc.want) {
+				t.Errorf("mounts = %+v, want %+v", got[0].ResolvedMounts, tc.want)
+			}
+		})
+	}
+
+	// On a server with users: a user who is not an admin gets none, gated or
+	// not; an admin's gated create with mounts omitted gets none too.
+	for _, tc := range []struct {
+		name, fp, body string
+		want           *config.MountSelection
+	}{
+		{"user gated", aliceFP, `{"name":"g","network":"gated"}`, none},
+		{"user gated empty", aliceFP, `{"name":"g","network":"gated","mounts":[]}`, none},
+		{"user open", aliceFP, `{"name":"g","network":"open"}`, none},
+		{"admin gated", rootFP, `{"name":"g","network":"gated"}`, none},
+		{"admin gated explicit", rootFP, `{"name":"g","network":"gated","mounts":["gh"]}`, gh},
+		{"admin open", rootFP, `{"name":"g","network":"open"}`, all},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newUserFakeBackend()
+			s, router := usersTestServer(t, be)
+			s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
+			if r := doAs(router, tc.fp, http.MethodPost, "/api/sheds", tc.body); r.code != http.StatusCreated {
+				t.Fatalf("create = %d %s", r.code, r.body)
+			}
+			be.mu.Lock()
+			defer be.mu.Unlock()
+			if len(be.created) != 1 {
+				t.Fatalf("backend saw %d creates, want 1", len(be.created))
+			}
+			if got := be.created[0].ResolvedMounts; !sameMounts(got, tc.want) {
+				t.Errorf("mounts = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

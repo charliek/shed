@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -159,8 +160,10 @@ type fakeConn struct {
 	stored  uint64
 	applied uint64
 
-	mu          sync.Mutex
-	states      []helper.ShedState
+	mu     sync.Mutex
+	states []helper.ShedState
+	// held are the gate credentials' names the child holds a value for.
+	held        []string
 	setStateErr error
 	// inactive: the child applies without forwarding (never
 	// policy_active).
@@ -169,8 +172,10 @@ type fakeConn struct {
 	hangState bool
 	// hangStatus: Status blocks until its context ends, then the
 	// connection ends (as a timed-out call on the real client does).
-	hangStatus  bool
-	statusCalls atomic.Int32
+	hangStatus bool
+	// deadAfterStatus: the connection ends right after a status answer.
+	deadAfterStatus bool
+	statusCalls     atomic.Int32
 	// onSet runs at each SetShedState, before it answers.
 	onSet       func()
 	setVfkitErr error
@@ -187,7 +192,8 @@ type fakeConn struct {
 	onReplace func()
 	// replaceErr: ReplaceChild refuses with it, after retiring the old
 	// child when replaceRetires (no child runs then, as after a
-	// replacement that did not start), else before (the old one runs on).
+	// replacement that did not start; onReplace runs then too), else
+	// before (the old one runs on).
 	replaceErr     error
 	replaceRetires bool
 	// childErr is the status's child_error.
@@ -223,7 +229,18 @@ func (c *fakeConn) SetShedState(ctx context.Context, st helper.ShedState) (*help
 		return nil, &control.Error{Code: control.CodeStaleGeneration, Message: "stale"}
 	}
 	c.stored, c.applied = st.Generation, st.Generation
-	return &helper.ApplyResult{Generation: st.Generation, PolicyActive: !inactive}, nil
+	// The gate credentials the child holds: a list's names; "keep" merges
+	// what the holder stored (plan 045 P2); none: none.
+	switch {
+	case st.Credentials == nil:
+		c.held = nil
+	case !st.Credentials.Keep:
+		c.held = nil
+		for _, v := range st.Credentials.Values {
+			c.held = append(c.held, v.Name)
+		}
+	}
+	return &helper.ApplyResult{Generation: st.Generation, PolicyActive: !inactive, Credentials: slices.Clone(c.held)}, nil
 }
 
 func (c *fakeConn) SetVfkit(_ context.Context, v helper.VfkitIdentity) (*helper.Status, error) {
@@ -240,7 +257,8 @@ func (c *fakeConn) SetVfkit(_ context.Context, v helper.VfkitIdentity) (*helper.
 }
 
 func (c *fakeConn) statusLocked() *helper.Status {
-	s := &helper.Status{HolderPID: c.id.PID, HolderStart: c.id.StartTime, ChildBuild: c.build, StoredGeneration: c.stored, AppliedGeneration: c.applied, PolicyActive: !c.inactive && c.stored > 0 && c.applied == c.stored}
+	s := &helper.Status{HolderPID: c.id.PID, HolderStart: c.id.StartTime, ChildBuild: c.build, StoredGeneration: c.stored, AppliedGeneration: c.applied, PolicyActive: !c.inactive && c.stored > 0 && c.applied == c.stored,
+		Credentials: slices.Clone(c.held)}
 	if c.child > 0 {
 		s.ChildPID, s.ChildStart = c.child, c.procs.start(c.child)
 	}
@@ -264,6 +282,9 @@ func (c *fakeConn) Status(ctx context.Context) (*helper.Status, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.deadAfterStatus {
+		defer c.Close()
+	}
 	return c.statusLocked(), nil
 }
 
@@ -277,6 +298,9 @@ func (c *fakeConn) ReplaceChild(_ context.Context, path string) (*helper.Status,
 				c.procs.kill(c.child)
 			}
 			c.child, c.applied = 0, 0
+			if c.onReplace != nil {
+				c.onReplace()
+			}
 		}
 		return nil, c.replaceErr
 	}

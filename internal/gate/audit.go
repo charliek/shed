@@ -68,7 +68,9 @@ const (
 	ReasonRateLimited = "rate_limited"
 	// ReasonTooManyConnections: the shed is at its connection cap.
 	ReasonTooManyConnections = "too_many_connections"
-	// ReasonTimeout: no server name or request head within the limit.
+	// ReasonTimeout: no server name or request head within the limit; on a
+	// terminated request (plan 045), an upstream that moved no byte, or
+	// sent no answer, within the idle limit.
 	ReasonTimeout = "timeout"
 	// ReasonNotResolved: a connection on another port to an address the
 	// gate did not resolve for any of the shed's allowed names (or no
@@ -92,11 +94,28 @@ const (
 	ReasonRevoked = "revoked"
 	// ReasonClosed: the connection ended (close lines).
 	ReasonClosed = "closed"
+	// ReasonNoCA: a host the shed terminates, but the shed has no CA that
+	// can sign now (plan 045): the connection is reset.
+	ReasonNoCA = "no_ca"
+	// ReasonTLSHandshake: the guest's TLS handshake with the gate on a
+	// terminated connection failed.
+	ReasonTLSHandshake = "tls_handshake"
+	// ReasonPathRefused: a terminated request whose path the gate refuses
+	// whatever the rules (a percent-encoded '.', '/' or '\', a ';', a dot
+	// or empty segment), or that no rule for the host allows (plan 045
+	// G12).
+	ReasonPathRefused = "path_refused"
+	// ReasonMethodRefused: a terminated request whose path a rule for the
+	// host allows, but not with its method.
+	ReasonMethodRefused = "method_refused"
 )
 
 // Record is one audit line. It names the shed by its incarnation (name and
 // created_at, plus id where set; plan 043 R17 and M7) and carries no request
-// content: no path, no header, no body. The sink adds the time ("ts").
+// content: no path, no header, no query, no body. A request on a terminated
+// connection adds its method, the names of the credentials swapped into it
+// and the path pattern of the rule that allowed it (the rule's own text,
+// never the request's path; plan 045 G12). The sink adds the time ("ts").
 type Record struct {
 	Event         string `json:"event"`
 	Shed          string `json:"shed,omitempty"`
@@ -120,6 +139,15 @@ type Record struct {
 	BytesUp    *int64 `json:"bytes_up,omitempty"`
 	BytesDown  *int64 `json:"bytes_down,omitempty"`
 	DurationMS *int64 `json:"duration_ms,omitempty"`
+	// Method is a terminated request's method; Credential the names of the
+	// credentials the gate swapped into it (comma separated; set only
+	// when a swap happened). Never a value.
+	Method     string `json:"method,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	// Rule is the path pattern of the rule that allowed a terminated
+	// request, as the rule writes it (set only when a path rule allowed
+	// it). Never the request's path.
+	Rule string `json:"rule,omitempty"`
 }
 
 // Incarnation is the shed identity the record names (ok false when it names

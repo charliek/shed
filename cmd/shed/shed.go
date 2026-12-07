@@ -106,7 +106,7 @@ func init() {
 	createCmd.Flags().StringVar(&createUpperSize, "upper-size", "", "Logical size of the per-shed writable upper layer (e.g. 5G, 20G; default: server config)")
 	createCmd.Flags().StringVar(&createNetwork, "network", "", "Network mode: open (no restrictions), isolated (the internet only: no host, LAN, tailnet or other sheds; Firecracker, VZ on Apple Silicon and remote servers), gated (only the hosts in its rule sets, through the gate; Firecracker and VZ on Apple Silicon) or none (no outbound network; Firecracker and VZ on Apple Silicon). Default: the server's network.default_profile")
 	createCmd.Flags().StringVar(&createRules, "rules", "", "Rule sets a gated shed gets, comma-separated (see shed network rules). Default: the server's network.default_rules")
-	createCmd.Flags().StringVar(&createMounts, "mounts", "", "Server mounts the shed gets: all (the default), none, or a comma-separated list of mount names (needs a server that supports mount selection)")
+	createCmd.Flags().StringVar(&createMounts, "mounts", "", "Server mounts the shed gets: all (the default; a gated shed gets none unless they are named), none, or a comma-separated list of mount names (needs a server that supports mount selection)")
 
 	startCmd.Flags().DurationVar(&startTimeout, "timeout", 0, "Timeout for start operation (default: from config or 10m)")
 
@@ -209,6 +209,9 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	}
 	rules, err := parseRulesFlag(createRules, cmd.Flags().Changed("rules"), network)
 	if err != nil {
+		return err
+	}
+	if err := checkGatedMounts(network, createMounts, cmd.Flags().Changed("mounts")); err != nil {
 		return err
 	}
 
@@ -329,6 +332,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	}
 
 	printSuccess("Created shed %s on %s (backend: %s)", name, serverName, resolvedBackend)
+	printPlaceholderNotice(os.Stdout, client, name)
 	fmt.Printf("\n%s\n", consoleHint(name))
 
 	return nil
@@ -359,8 +363,9 @@ func createShedHint(name string) string {
 
 // parseMountsFlag turns `shed create --mounts` into the request's mounts
 // field: "all" (or the flag not given) is nil, which the server reads as every
-// server mount; "none" is an empty list; anything else is a comma-separated
-// list of mount names. A nil result means the field is not sent at all.
+// server mount (none for a gated shed: plan 045 P6); "none" is an empty list;
+// anything else is a comma-separated list of mount names. A nil result means
+// the field is not sent at all.
 func parseMountsFlag(value string, changed bool) (*[]string, error) {
 	if !changed {
 		return nil, nil
@@ -387,6 +392,18 @@ func parseMountsFlag(value string, changed bool) (*[]string, error) {
 		names = append(names, n)
 	}
 	return &names, nil
+}
+
+// checkGatedMounts refuses `--network gated --mounts all` before anything is
+// sent: --mounts all sends no mounts field, which a gated shed reads as none
+// (plan 045 P6), so the command line would ask for what it does not get.
+// With no --network the server's default mode decides and the CLI cannot
+// tell (the --mounts help says a gated shed gets none unless named).
+func checkGatedMounts(network, mounts string, mountsChanged bool) error {
+	if network != config.NetworkProfileGated || !mountsChanged || strings.TrimSpace(mounts) != "all" {
+		return nil
+	}
+	return fmt.Errorf("--mounts all does not go with --network gated: a gated shed gets no server mounts unless they are named; use --mounts <name>[,<name>...]")
 }
 
 // parseNetworkFlag checks `shed create --network`: "" when the flag is not

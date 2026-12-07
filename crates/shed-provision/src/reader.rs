@@ -7,14 +7,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A file as a [`Reader`] read it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A file as a [`Reader`] read it. Its `Debug` shows the mode and the
+/// content's length, never the content.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileData {
     /// The whole content.
     pub bytes: Vec<u8>,
     /// The permission bits (`0o600`), so a provider can refuse a secret
     /// file others can read.
     pub mode: u32,
+}
+
+impl fmt::Debug for FileData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileData")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("mode", &format_args!("{:o}", self.mode))
+            .finish()
+    }
 }
 
 impl FileData {
@@ -262,8 +272,9 @@ impl From<Result<CommandOutput, RunError>> for Captured {
     }
 }
 
-/// What a command did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a command did. Its `Debug` shows the exit code and the lengths of
+/// its output, never the output.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandOutput {
     /// Its exit code (`None` when a signal ended it).
     pub exit_code: Option<i32>,
@@ -271,6 +282,16 @@ pub struct CommandOutput {
     pub stdout: Vec<u8>,
     /// Its standard error.
     pub stderr: Vec<u8>,
+}
+
+impl fmt::Debug for CommandOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandOutput")
+            .field("exit_code", &self.exit_code)
+            .field("stdout", &self.stdout.len())
+            .field("stderr", &self.stderr.len())
+            .finish()
+    }
 }
 
 impl CommandOutput {
@@ -379,6 +400,25 @@ pub trait Reader {
         Ok(self.run_captured(command))
     }
 
+    /// The path `path` (absolute) names once every link in it is followed:
+    /// which file it is, whatever alias reaches it. `None` when it cannot be
+    /// resolved (nothing is there, a link loops) or the reader cannot tell,
+    /// which is the default. A caller that keys reads by file treats a path
+    /// it cannot resolve as its own, read afresh each time.
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let _ = path;
+        None
+    }
+
+    /// The environment variable `name` of the process whose commands this
+    /// reader runs (what they inherit), when set and not empty: so a
+    /// provider finds a file where the program it runs would. The default
+    /// sees none.
+    fn var(&self, name: &str) -> Option<std::ffi::OsString> {
+        let _ = name;
+        None
+    }
+
     /// `path` with a leading `~` or `~/` put under [`Reader::home`]; any
     /// other path as it is.
     fn expand(&self, path: &str) -> PathBuf {
@@ -408,5 +448,308 @@ impl Reader for NoReader {
 
     fn run(&self, _command: &Command) -> Result<CommandOutput, RunError> {
         Err(RunError::Failed)
+    }
+}
+
+/// What one read of a path gave, and the limit it was read under.
+type Remembered = (usize, Result<FileData, ReadError>);
+
+/// A [`Reader`] over another for one assembly of an answer: each file is
+/// read once, and every later read of it gets what the first got, a failure
+/// included. So what one provider inspects (the values `api-keys` marks for
+/// the gate, R0) is byte for byte what another delivers (a `files` entry
+/// copying the same env file, by the same name or another), even when the
+/// file is rewritten, appears or is relinked between the two reads.
+///
+/// Which file a requested path is, is fixed the first time the path is
+/// seen in the assembly: the path [`Reader::resolve`] gives then (so a link
+/// and its target are one file), or the path itself when it cannot be
+/// resolved. The file is read through that path. Everything else goes to
+/// the reader beneath, its own overrides included.
+///
+/// A later read under a smaller limit gets [`ReadError::TooLarge`] for
+/// remembered bytes over it; one under a larger limit than a remembered
+/// [`ReadError::TooLarge`] reads again (the first read held no bytes). The
+/// bytes live only as long as the assembly.
+pub(crate) struct OnceReader<'a> {
+    inner: &'a dyn Reader,
+    /// Each requested path, and the file it was found to be at first sight.
+    ids: std::cell::RefCell<std::collections::HashMap<PathBuf, PathBuf>>,
+    /// Each file, and what its first read gave.
+    files: std::cell::RefCell<std::collections::HashMap<PathBuf, Remembered>>,
+}
+
+impl<'a> OnceReader<'a> {
+    /// A reader that reads each file of `inner` once.
+    pub(crate) fn new(inner: &'a dyn Reader) -> OnceReader<'a> {
+        OnceReader {
+            inner,
+            ids: Default::default(),
+            files: Default::default(),
+        }
+    }
+
+    /// The file `path` is: fixed at its first sight in this assembly.
+    fn identity(&self, path: &Path) -> PathBuf {
+        if let Some(id) = self.ids.borrow().get(path) {
+            return id.clone();
+        }
+        let id = self
+            .inner
+            .resolve(path)
+            .unwrap_or_else(|| path.to_path_buf());
+        self.ids.borrow_mut().insert(path.to_path_buf(), id.clone());
+        id
+    }
+}
+
+impl Reader for OnceReader<'_> {
+    fn home(&self) -> &Path {
+        self.inner.home()
+    }
+
+    fn read_file(&self, path: &Path, limit: usize) -> Result<FileData, ReadError> {
+        let id = self.identity(path);
+        let path = id.as_path();
+        if let Some((read_under, got)) = self.files.borrow().get(path) {
+            match got {
+                Ok(f) if f.bytes.len() > limit => return Err(ReadError::TooLarge),
+                Ok(f) => return Ok(f.clone()),
+                Err(ReadError::TooLarge) if limit > *read_under => {}
+                Err(e) => return Err(*e),
+            }
+        }
+        let got = self.inner.read_file(path, limit);
+        self.files
+            .borrow_mut()
+            .insert(path.to_path_buf(), (limit, got.clone()));
+        got
+    }
+
+    fn run(&self, command: &Command) -> Result<CommandOutput, RunError> {
+        self.inner.run(command)
+    }
+
+    fn run_captured(&self, command: &Command) -> Captured {
+        self.inner.run_captured(command)
+    }
+
+    fn check_program(&self, program: &Path) -> Result<(), ReadError> {
+        self.inner.check_program(program)
+    }
+
+    fn run_checked(&self, command: &Command) -> Result<Captured, ReadError> {
+        self.inner.run_checked(command)
+    }
+
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        self.inner.resolve(path)
+    }
+
+    fn var(&self, name: &str) -> Option<std::ffi::OsString> {
+        self.inner.var(name)
+    }
+
+    fn expand(&self, path: &str) -> PathBuf {
+        self.inner.expand(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader whose files change at every read. `/home/ada/link` is a
+    /// link to `/home/ada/.env`; `/home/ada/gone` cannot be resolved.
+    struct Rotating(std::cell::Cell<u32>);
+
+    impl Reader for Rotating {
+        fn home(&self) -> &Path {
+            Path::new("/home/ada")
+        }
+        fn resolve(&self, path: &Path) -> Option<PathBuf> {
+            match path.to_str()? {
+                "/home/ada/gone" => None,
+                "/home/ada/link" => Some(PathBuf::from("/home/ada/.env")),
+                p => Some(PathBuf::from(p)),
+            }
+        }
+        fn read_file(&self, _: &Path, limit: usize) -> Result<FileData, ReadError> {
+            let n = self.0.get() + 1;
+            self.0.set(n);
+            let bytes = format!("read {n} {}", "x".repeat(n as usize)).into_bytes();
+            if bytes.len() > limit {
+                return Err(ReadError::TooLarge);
+            }
+            Ok(FileData { bytes, mode: 0o600 })
+        }
+        fn run(&self, _: &Command) -> Result<CommandOutput, RunError> {
+            Err(RunError::Failed)
+        }
+    }
+
+    /// Every read of one path in one assembly gets the first read's bytes;
+    /// a smaller limit is held to them, and only a larger limit than a
+    /// remembered "too large" reads again.
+    #[test]
+    fn a_path_is_read_once() {
+        let inner = Rotating(std::cell::Cell::new(0));
+        let r = OnceReader::new(&inner);
+        let p = r.expand("~/.env");
+        assert_eq!(p, Path::new("/home/ada/.env"));
+        assert_eq!(r.read_file(&p, 100).unwrap().bytes, b"read 1 x");
+        assert_eq!(r.read_file(&p, 100).unwrap().bytes, b"read 1 x");
+        assert_eq!(r.read_file(&p, 3), Err(ReadError::TooLarge));
+        assert_eq!(inner.0.get(), 1);
+        // Another path is its own read.
+        assert_eq!(
+            r.read_file(Path::new("/home/ada/other"), 5),
+            Err(ReadError::TooLarge)
+        );
+        assert_eq!(
+            r.read_file(Path::new("/home/ada/other"), 4),
+            Err(ReadError::TooLarge)
+        );
+        assert_eq!(inner.0.get(), 2);
+        assert_eq!(
+            r.read_file(Path::new("/home/ada/other"), 100)
+                .unwrap()
+                .bytes,
+            b"read 3 xxx"
+        );
+        assert_eq!(inner.0.get(), 3);
+        // A link and its target are one file: one read.
+        let inner = Rotating(std::cell::Cell::new(0));
+        let r = OnceReader::new(&inner);
+        assert_eq!(
+            r.read_file(Path::new("/home/ada/link"), 100).unwrap().bytes,
+            b"read 1 x"
+        );
+        assert_eq!(r.read_file(&p, 100).unwrap().bytes, b"read 1 x");
+        assert_eq!(inner.0.get(), 1);
+        // A path that cannot be resolved is its own file, read once too.
+        let gone = Path::new("/home/ada/gone");
+        assert_eq!(r.read_file(gone, 100).unwrap().bytes, b"read 2 xx");
+        assert_eq!(r.read_file(gone, 100).unwrap().bytes, b"read 2 xx");
+        assert_eq!(inner.0.get(), 2);
+    }
+
+    /// A disk the test changes between reads: links and files by path.
+    struct Changing {
+        links: std::cell::RefCell<std::collections::HashMap<PathBuf, PathBuf>>,
+        files: std::cell::RefCell<std::collections::HashMap<PathBuf, Vec<u8>>>,
+    }
+
+    impl Changing {
+        fn new() -> Changing {
+            Changing {
+                links: Default::default(),
+                files: Default::default(),
+            }
+        }
+        fn link(&self, from: &str, to: &str) {
+            self.links
+                .borrow_mut()
+                .insert(PathBuf::from(from), PathBuf::from(to));
+        }
+        fn put(&self, at: &str, bytes: &[u8]) {
+            self.files
+                .borrow_mut()
+                .insert(PathBuf::from(at), bytes.to_vec());
+        }
+        fn follow(&self, path: &Path) -> PathBuf {
+            self.links
+                .borrow()
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf())
+        }
+    }
+
+    impl Reader for Changing {
+        fn home(&self) -> &Path {
+            Path::new("/home/ada")
+        }
+        fn resolve(&self, path: &Path) -> Option<PathBuf> {
+            let at = self.follow(path);
+            self.files.borrow().contains_key(&at).then_some(at)
+        }
+        fn read_file(&self, path: &Path, _limit: usize) -> Result<FileData, ReadError> {
+            let at = self.follow(path);
+            match self.files.borrow().get(&at) {
+                Some(b) => Ok(FileData {
+                    bytes: b.clone(),
+                    mode: 0o600,
+                }),
+                None => Err(ReadError::NotFound),
+            }
+        }
+        fn run(&self, _: &Command) -> Result<CommandOutput, RunError> {
+            Err(RunError::Failed)
+        }
+    }
+
+    /// Round 4, R4: a path's file is fixed at its first sight. A file that
+    /// appears after a read found nothing is still nothing in that
+    /// assembly; a link retargeted after a read still reads as its first
+    /// target; a new assembly sees the change.
+    #[test]
+    fn a_paths_file_is_fixed_at_first_sight() {
+        let disk = Changing::new();
+        let env = Path::new("/home/ada/.env");
+        let r = OnceReader::new(&disk);
+        assert_eq!(r.read_file(env, 100), Err(ReadError::NotFound));
+        disk.put("/home/ada/.env", b"KEY=new");
+        assert_eq!(r.read_file(env, 100), Err(ReadError::NotFound));
+        assert_eq!(
+            OnceReader::new(&disk).read_file(env, 100).unwrap().bytes,
+            b"KEY=new"
+        );
+
+        let disk = Changing::new();
+        disk.put("/home/ada/a.env", b"KEY=first");
+        disk.put("/home/ada/b.env", b"KEY=second");
+        disk.link("/home/ada/.env", "/home/ada/a.env");
+        let r = OnceReader::new(&disk);
+        assert_eq!(r.read_file(env, 100).unwrap().bytes, b"KEY=first");
+        disk.link("/home/ada/.env", "/home/ada/b.env");
+        assert_eq!(r.read_file(env, 100).unwrap().bytes, b"KEY=first");
+        assert_eq!(
+            OnceReader::new(&disk).read_file(env, 100).unwrap().bytes,
+            b"KEY=second"
+        );
+    }
+
+    /// File bytes and a command's output show as lengths only: a derived
+    /// `Debug` would print the bytes as numbers, which read back as text.
+    #[test]
+    fn debug_shows_lengths_never_content() {
+        const SENTINEL: &[u8] = b"SENTINEL-value";
+        let numbers = format!("{SENTINEL:?}");
+        let numbers = numbers.trim_matches(|c| c == '[' || c == ']');
+        let f = FileData {
+            bytes: SENTINEL.to_vec(),
+            mode: 0o600,
+        };
+        let o = CommandOutput {
+            exit_code: Some(0),
+            stdout: SENTINEL.to_vec(),
+            stderr: b"SENTINEL-err".to_vec(),
+        };
+        for d in [
+            format!("{f:?}"),
+            format!("{f:#?}"),
+            format!("{o:?}"),
+            format!("{o:#?}"),
+        ] {
+            assert!(!d.contains("SENTINEL") && !d.contains(numbers), "{d}");
+        }
+        assert!(format!("{f:?}").contains("<14 bytes>"), "{f:?}");
+        assert!(format!("{f:?}").contains("600"), "{f:?}");
+        let d = format!("{o:?}");
+        assert!(
+            d.contains("Some(0)") && d.contains("stdout: 14") && d.contains("stderr: 12"),
+            "{d}"
+        );
     }
 }

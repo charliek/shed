@@ -22,6 +22,7 @@ import (
 
 	"github.com/charliek/shed/internal/clienttoken"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gate/policy"
 )
 
 // `shed network`: the rule sets a server offers, a shed's network status,
@@ -245,6 +246,23 @@ func entryPorts(ports []int) string {
 	return strings.Join(parts, ", ")
 }
 
+// entryAllows is an entry's ports, and its path patterns and methods when
+// it names any: "443; paths /acme/*, /user; methods GET".
+func entryAllows(e config.NetworkRuleEntry) string {
+	ports := e.Ports
+	if len(ports) == 0 && (len(e.Paths) > 0 || len(e.Methods) > 0) {
+		ports = []int{policy.TerminatedPort} // such an entry admits 443 alone
+	}
+	out := entryPorts(ports)
+	if len(e.Paths) > 0 {
+		out += "; paths " + termSafe(strings.Join(e.Paths, ", "))
+	}
+	if len(e.Methods) > 0 {
+		out += "; methods " + termSafe(strings.Join(e.Methods, ", "))
+	}
+	return out
+}
+
 // renderRuleSetEntries is one table of rule sets and their entries: one row
 // per entry, the set's name and source on its first row.
 func renderRuleSetEntries(out io.Writer, sets []config.NetworkRuleSet, withSource bool) {
@@ -269,7 +287,7 @@ func renderRuleSetEntries(out io.Writer, sets []config.NetworkRuleSet, withSourc
 			if i == 0 {
 				row = first
 			}
-			fmt.Fprintln(w, strings.Join(append(slices.Clone(row), termSafe(e.Host), entryPorts(e.Ports)), "\t"))
+			fmt.Fprintln(w, strings.Join(append(slices.Clone(row), termSafe(e.Host), entryAllows(e)), "\t"))
 		}
 	}
 	w.Flush()
@@ -346,6 +364,7 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		if resp.PolicyError != "" {
 			fmt.Fprintf(out, "Policy:     %s\n", termSafe(resp.PolicyError))
 		}
+		renderGateCredentials(out, resp.GateCredentials)
 		return
 	}
 	var names []string
@@ -376,10 +395,90 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		}
 		fmt.Fprintf(out, "Gate:       %s\n", line)
 	}
+	renderGateCredentials(out, resp.GateCredentials)
 	if len(resp.RuleSets) > 0 {
 		fmt.Fprintln(out)
 		renderRuleSetEntries(out, resp.RuleSets, false)
 	}
+}
+
+// shedNetworkReader reads a shed's network status (the API client).
+type shedNetworkReader interface {
+	GetShedNetwork(name string) (*config.ShedNetworkResponse, error)
+}
+
+// printPlaceholderNotice is the notice shed create and shed provision print
+// after success (plan 045 O2, P15): one line per gate credential the shed
+// holds only as a placeholder, naming it and the shed's mode. A shed that
+// is not gated has no gate to swap the placeholder, so the tool that sends
+// it is refused upstream; the value is held only by a gated shed. Nothing
+// for a gated shed, and nothing when the network route cannot be read (an
+// older server, or a shed with no credentials).
+func printPlaceholderNotice(out io.Writer, c shedNetworkReader, name string) {
+	resp, err := c.GetShedNetwork(name)
+	if err != nil || resp == nil || resp.Mode == config.NetworkProfileGated {
+		return
+	}
+	for _, cred := range resp.GateCredentials {
+		if cred.State != config.GateCredentialPlaceholderOnly {
+			continue
+		}
+		fmt.Fprintf(out, "Credential %s is a placeholder only in this %s shed: its value is held only by a gated shed.\n",
+			termSafe(cred.Name), termSafe(resp.Mode))
+	}
+}
+
+// renderGateCredentials prints a shed's gate credentials, one per line:
+// its name, hosts and state, and the hosts its rules do not allow (plan
+// 045 G11; never a value).
+func renderGateCredentials(out io.Writer, creds []config.ShedGateCredential) {
+	for i, c := range creds {
+		label := "Credential: "
+		if i > 0 {
+			label = "            "
+		}
+		hosts := make([]string, 0, len(c.Hosts))
+		for _, h := range c.Hosts {
+			hosts = append(hosts, termSafe(h))
+		}
+		words := gateCredentialStateWords(c)
+		if c.State != config.GateCredentialHostNotAllowed && len(c.NotAllowed) > 0 {
+			na := make([]string, 0, len(c.NotAllowed))
+			for _, h := range c.NotAllowed {
+				na = append(na, termSafe(h))
+			}
+			words += "; host not allowed: " + strings.Join(na, ", ")
+		}
+		fmt.Fprintf(out, "%s%s (%s): %s\n", label, termSafe(c.Name), strings.Join(hosts, ", "), words)
+	}
+}
+
+// gateCredentialStateWords words a gate credential's state (a state a
+// newer server adds is shown as it is).
+func gateCredentialStateWords(c config.ShedGateCredential) string {
+	switch c.State {
+	case config.GateCredentialHeld:
+		return "held"
+	case config.GateCredentialMissing:
+		switch c.Reason {
+		case config.GateCredentialReasonSourceOffline:
+			return "missing (source offline)"
+		case config.GateCredentialReasonNotPushed:
+			return "missing (the source answered, but the gate did not take the values)"
+		case config.GateCredentialReasonOwnerUnknown:
+			return "missing (withheld from the gate: the shed's user could not be checked against the user list)"
+		case config.GateCredentialReasonNotAsked:
+			return "missing (not asked for: the shed was started by a script key or a service client; shed provision, or a start with a person's key, asks)"
+		}
+		return "missing"
+	case config.GateCredentialPlaceholderOnly:
+		return "placeholder only (the shed is not gated: nothing swaps it)"
+	case config.GateCredentialHostNotAllowed:
+		return "host not allowed (the shed's rule sets allow none of its hosts on 443)"
+	case config.GateCredentialCANotInstalled:
+		return "CA not installed (tools in the shed do not trust the gate; a restart tries again)"
+	}
+	return termSafe(c.State)
 }
 
 // fenceReasonWords words a closed fence's reason code (a code a newer
@@ -628,6 +727,15 @@ func networkLogDetail(l config.NetworkLogLine) string {
 			parts = append(parts, (time.Duration(*l.DurationMS) * time.Millisecond).String())
 		}
 		return strings.Join(parts, ", ")
+	}
+	if l.Method != "" {
+		parts = append(parts, logField(l.Method, 32))
+	}
+	if l.Rule != "" {
+		parts = append(parts, "rule "+logField(l.Rule, 64))
+	}
+	if l.Credential != "" {
+		parts = append(parts, "credential "+logField(l.Credential, 64))
 	}
 	if l.QType != "" {
 		parts = append(parts, logField(l.QType, 10))

@@ -246,3 +246,53 @@ func TestListRendersOwnerAndMounts(t *testing.T) {
 		t.Errorf("-vv admin shed:\n%s", buf.String())
 	}
 }
+
+// TestCheckGatedMounts: --network gated --mounts all is refused (all sends
+// no mounts field, which a gated shed reads as none); every other pairing
+// passes, and with no --network the server's default mode decides.
+func TestCheckGatedMounts(t *testing.T) {
+	tests := []struct {
+		network, mounts string
+		changed         bool
+		refused         bool
+	}{
+		{config.NetworkProfileGated, "all", true, true},
+		{config.NetworkProfileGated, " all ", true, true},
+		{config.NetworkProfileGated, "gh", true, false},
+		{config.NetworkProfileGated, "none", true, false},
+		{config.NetworkProfileGated, "", false, false},
+		{config.NetworkProfileOpen, "all", true, false},
+		{"", "all", true, false},
+	}
+	for _, tt := range tests {
+		err := checkGatedMounts(tt.network, tt.mounts, tt.changed)
+		if (err != nil) != tt.refused {
+			t.Errorf("checkGatedMounts(%q, %q, %v) = %v", tt.network, tt.mounts, tt.changed, err)
+		}
+		if err != nil && (!strings.Contains(err.Error(), "no server mounts unless they are named") || !strings.Contains(err.Error(), "--mounts <name>[,<name>...]")) {
+			t.Errorf("message %q", err)
+		}
+	}
+}
+
+// `shed create --network gated --mounts all` is refused before anything is
+// sent to the server.
+func TestCreateGatedMountsAllRefusedBeforeSending(t *testing.T) {
+	f := newFakeCreateServer(t, []string{"overview", "mount_selection", "network_profiles", "network_modes"})
+	t.Cleanup(func() {
+		createNetwork = ""
+		if fl := createCmd.Flags().Lookup("network"); fl != nil {
+			fl.Changed = false
+		}
+	})
+	if err := createCmd.Flags().Set("network", config.NetworkProfileGated); err != nil {
+		t.Fatal(err)
+	}
+	err := runCreateAgainst(t, f, "all")
+	if err == nil || !strings.Contains(err.Error(), "no server mounts unless they are named") {
+		t.Fatalf("err = %v, want the gated-mounts refusal", err)
+	}
+	if len(f.creates) != 0 {
+		t.Errorf("the create was sent anyway: %v", f.creates)
+	}
+}

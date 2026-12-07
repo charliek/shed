@@ -1,0 +1,29 @@
+{
+  "name": "gate-bad-header-empty",
+  "description": "A rule header with nothing: not 1 to 128 token characters.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "api.example.test",
+            "header": "",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_bad_header"
+  }
+}

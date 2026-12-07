@@ -72,6 +72,10 @@ type State struct {
 	// Upstreams are the resolvers the gate asks ("ip:port"); empty answers
 	// every lookup SERVFAIL (V11).
 	Upstreams []string
+	// Credentials and CA are a gated shed's gate credential values and CA
+	// (plan 045 G9), for gated only.
+	Credentials *gate.CredentialSet
+	CA          *gate.CAMaterial
 }
 
 // ErrStaleGeneration is wrapped by Apply's refusal of a generation that is
@@ -101,6 +105,9 @@ func (st *State) validate() error {
 	if st.Mode != ModeIsolated && len(st.AllowCIDRs) > 0 {
 		return errors.New("vznet: allow_cidrs apply to isolated only")
 	}
+	if st.Mode != ModeGated && (st.Credentials != nil || st.CA != nil) {
+		return errors.New("vznet: credentials and a CA apply to gated only")
+	}
 	for _, p := range st.AllowCIDRs {
 		if !p.IsValid() || !p.Addr().Is4() {
 			return fmt.Errorf("vznet: allow range %s is not an IPv4 prefix", p)
@@ -125,7 +132,7 @@ func (st *State) gateSheds() map[netip.Addr]gate.ShedSpec {
 	case ModeGated:
 		pol := *st.Gated
 		pol.Audit = st.Audit
-		return map[netip.Addr]gate.ShedSpec{GuestIP: {Identity: st.Identity, Gated: &pol}}
+		return map[netip.Addr]gate.ShedSpec{GuestIP: {Identity: st.Identity, Gated: &pol, Credentials: st.Credentials, CA: st.CA}}
 	case ModeIsolated:
 		return map[netip.Addr]gate.ShedSpec{GuestIP: {Identity: st.Identity, Isolated: &gate.IsolatedPolicy{AllowCIDRs: st.AllowCIDRs}}}
 	}

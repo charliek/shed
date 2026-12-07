@@ -1,0 +1,38 @@
+{
+  "name": "gate-value-in-item-variable",
+  "description": "The value in an env item's variable.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "n",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "X_FIXTURE_UPPER_VALUE_07",
+        "value": "x",
+        "fingerprint": "n-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "up",
+        "value": "FIXTURE_UPPER_VALUE_07",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

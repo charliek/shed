@@ -1,0 +1,27 @@
+{
+  "name": "gate-empty",
+  "description": "An empty gate member: no gate credentials (an accepted answer's set replaces the shed's, so this clears them).",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/k",
+        "mode": "0600",
+        "content": "cGxhaW4K",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": []
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

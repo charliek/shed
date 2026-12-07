@@ -14,6 +14,7 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netpolicy"
 )
 
 // A metadata file written before users existed loads with no user, and a
@@ -599,5 +600,37 @@ func TestGetShedStaleSaveSparesARestartOnTheSamePID(t *testing.T) {
 	}
 	if onDisk.User != "alice" || !onDisk.CreatedAt.Equal(meta.CreatedAt) {
 		t.Errorf("the restarted shed: user %q created %v, want alice and %v", onDisk.User, onDisk.CreatedAt, meta.CreatedAt)
+	}
+}
+
+// C6 item 4: a create with no resolved mount selection (a caller other than
+// the API) stores every server mount, except for a gated shed, which
+// stores none (plan 045 P6).
+func TestCreateMetadataDefaultMounts(t *testing.T) {
+	for _, tt := range []struct {
+		profile netpolicy.Profile
+		mode    string
+	}{
+		{netpolicy.Gated, config.MountModeSelected},
+		{netpolicy.Open, config.MountModeAll},
+		{netpolicy.Isolated, config.MountModeAll},
+	} {
+		t.Run(string(tt.profile), func(t *testing.T) {
+			c, cfg := newP9TeardownClient(t)
+			cr := &fcCreator{c: c}
+			_, err := cr.BuildAndPersistMetadata(context.Background(), config.CreateShedRequest{Name: "mine", User: "alice"},
+				&fcPreFlight{cpus: 2, memoryMB: 512}, fcUpper{path: filepath.Join(t.TempDir(), "upper.ext4")},
+				fcNet{cid: 101, ipAddress: "172.30.0.3", tapDevice: "fc-tap-1", profile: tt.profile}, backend.NewCleanup())
+			if err != nil {
+				t.Fatalf("BuildAndPersistMetadata: %v", err)
+			}
+			onDisk, err := LoadMetadata(cfg.InstanceDir, "mine")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sel := onDisk.MountSelection; sel == nil || sel.Mode != tt.mode || len(sel.Names) != 0 {
+				t.Fatalf("stored selection %+v, want %s", sel, tt.mode)
+			}
+		})
 	}
 }

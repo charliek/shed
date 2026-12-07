@@ -1,0 +1,30 @@
+{
+  "name": "gate-bad-username-with-bearer",
+  "description": "A username with the bearer scheme.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "git.example.test",
+            "header": "Authorization",
+            "scheme": "bearer",
+            "username": "ada-example"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_bad_username"
+  }
+}

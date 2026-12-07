@@ -2012,22 +2012,22 @@ func TestFenceReplacementThatDoesNotForwardIsReported(t *testing.T) {
 	}
 }
 
-// An adoption whose replacement of a child of another build is refused
-// reports what the holder's status shows, never the refusal alone: a
-// refusal before the old child is retired (a bad path, a stopping holder,
-// the old child not verified gone) leaves it forwarding, reported open; a
-// replacement that did not start (after the retirement) is closed, and the
-// watch follows the holder until its restarted child applies the state.
-func TestFenceRefusedReplacementFollowsTheHolder(t *testing.T) {
+// Plan 045 G16 (C2 final F3, round 3 item 5): an adoption whose stack
+// child is of another build replaces it before giving it anything. While a
+// child of another build may still forward (a bad path, a stopping holder,
+// the old child not verified gone, or the new child of another build
+// still), the child is given no state, the entry never goes live, and the
+// shed is stopped as a helper that cannot be verified is.
+func TestFenceRefusedReplacementStopsTheShed(t *testing.T) {
 	for _, tt := range []struct {
-		name    string
-		code    string
-		retires bool
+		name      string
+		code      string
+		wrongKind bool
 	}{
 		{"bad path, before the retirement", control.CodeBadRequest, false},
 		{"stopping holder", helper.CodeStopping, false},
 		{"old child not verified gone", control.CodeInternal, false},
-		{"replacement did not start", helper.CodeChildFailed, true},
+		{"replaced by another build still", "", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -2039,8 +2039,10 @@ func TestFenceRefusedReplacementFollowsTheHolder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			rec, _ := readFenceRecord(e1.recordPath("box", fenceT0))
 			e1.die()
 			var conn *fakeConn
+			var sentBefore int
 			helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
 				c, err := helpers.adoptLive(id)
 				if err != nil {
@@ -2048,10 +2050,11 @@ func TestFenceRefusedReplacementFollowsTheHolder(t *testing.T) {
 				}
 				conn = c.(*fakeConn)
 				conn.build = "older-build"
-				conn.replaceErr = &control.Error{Code: tt.code, Message: "refused"}
-				conn.replaceRetires = tt.retires
-				if tt.retires {
-					conn.childErr = "a stack child did not start"
+				sentBefore = len(conn.sent())
+				if tt.wrongKind {
+					conn.onReplace = func() { conn.build = "older-build" }
+				} else {
+					conn.replaceErr = &control.Error{Code: tt.code, Message: "refused"}
 				}
 				return c, nil
 			})
@@ -2059,36 +2062,267 @@ func TestFenceRefusedReplacementFollowsTheHolder(t *testing.T) {
 			e2.addShed("box", config.NetworkProfileGated, fenceT0)
 			e2.setRunning("box", vfkit)
 			e2.f.start(e2.ctx)
-			waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
-			e2.locks.Acquire("box")()
-			sh := e2.sheds["box"].Shed
-			sh.Status = config.StatusRunning
-			wantFence, wantGate := config.FenceStateOpen, config.GateStateLoaded
-			if tt.retires {
-				wantFence, wantGate = config.FenceStateClosed, config.GateStateDown
+			waitFor(t, "the stop", func() bool { return e2.entryState("box", fenceT0) == -1 })
+			if procs.alive(vfkit) || procs.alive(rec.Holder.PID) || exists(e2.recordPath("box", fenceT0)) {
+				t.Error("vfkit, the holder or the record outlived the stop")
 			}
-			if st, _, ok := e2.f.fenceShedState(sh); !ok || st != wantFence {
-				t.Errorf("fence after the refused replacement: %q %v, want %q", st, ok, wantFence)
+			e2.mu.Lock()
+			stopped := slices.Clone(e2.stopped)
+			e2.mu.Unlock()
+			if len(stopped) != 1 {
+				t.Errorf("the shed was not recorded stopped: %v", stopped)
 			}
-			if st, _, ok := e2.f.gateShedState(sh); !ok || st != wantGate {
-				t.Errorf("gate after the refused replacement: %q %v, want %q", st, ok, wantGate)
+			if got := conn.sent(); len(got) != sentBefore {
+				t.Errorf("a child of another build was given %d states", len(got)-sentBefore)
 			}
-			if !tt.retires {
-				return
-			}
-			// The holder's restart loop starts a child on the stored
-			// state: the watch reads it and the reports follow.
 			conn.mu.Lock()
-			conn.applied, conn.childErr = conn.stored, ""
+			replaced := len(conn.replaced)
 			conn.mu.Unlock()
-			e2.f.retry(e2.ctx)
-			if st, _, ok := e2.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
-				t.Errorf("fence once the restarted child applied: %q %v", st, ok)
-			}
-			if st, _, ok := e2.f.gateShedState(sh); !ok || st != config.GateStateLoaded {
-				t.Errorf("gate once the restarted child applied: %q %v", st, ok)
+			if replaced != 1 {
+				t.Errorf("replacements %d", replaced)
 			}
 		})
+	}
+}
+
+// Plan 045 round 3 item 5 (plan 044 V6), round 4 item 6, round 5 items 6
+// and 7: a replacement that retired the old child but whose new one did
+// not start (child_failed) leaves no child of another build. The current
+// state is stored for the child the holder's restart brings up, and the
+// adoption waits for it, launchTimeout at most: when a child of this build
+// applies the state the shed keeps running and forwards. It is stopped, as
+// on the other failed outcomes, when none does (with the holder's reason),
+// when the holder refuses the state (bad_request: never stored), and when
+// the child that applies it is of another build (the executable at the
+// child path changed; its build logged).
+func TestFenceRetiredReplacement(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		refuse  bool   // the holder refuses every state (bad_request)
+		restart string // the build of the child the holder's restart brings up ("": none)
+		stopLog string // logged when the shed is stopped ("": it keeps running)
+	}{
+		{"the restart applies", false, "this-build", ""},
+		{"no child of this build starts", false, "", "exec format error"},
+		{"the holder refuses the state", true, "", "did not take the current state"},
+		{"a child of another build applies it", false, "another-build", `build "another-build"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			procs := newFakeProcs()
+			helpers := newFakeHelpers(procs)
+			e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+			e1.addShed("box", config.NetworkProfileGated, fenceT0)
+			vfkit, err := e1.startShed("box")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, _ := readFenceRecord(e1.recordPath("box", fenceT0))
+			e1.die()
+			var conn *fakeConn
+			var sentBefore int
+			helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+				c, err := helpers.adoptLive(id)
+				if err != nil {
+					return nil, err
+				}
+				conn = c.(*fakeConn)
+				conn.build = "older-build"
+				sentBefore = len(conn.sent())
+				conn.replaceErr = &control.Error{Code: helper.CodeChildFailed, Message: "a stack child did not start"}
+				conn.replaceRetires = true
+				// No child runs until the holder's restart: a state is
+				// stored, not applied (or refused). Under the connection's
+				// lock.
+				conn.onReplace = func() {
+					conn.setStateErr = &control.Error{Code: helper.CodeNoChild, Message: "no child"}
+					if tt.refuse {
+						conn.setStateErr = &control.Error{Code: control.CodeBadRequest, Message: "unknown field"}
+					}
+					conn.childErr = "the stack child exited: exec format error"
+					if tt.restart == "" {
+						return
+					}
+					storedAt := conn.stored
+					go func() {
+						// The holder's restart, while the adoption waits: a
+						// child applies the stored state.
+						for {
+							time.Sleep(20 * time.Millisecond)
+							conn.mu.Lock()
+							if conn.stored > storedAt {
+								conn.setStateErr, conn.childErr = nil, ""
+								conn.build = tt.restart
+								conn.child = procs.spawn("shed-server", "vz-net", "stack")
+								conn.applied = conn.stored
+								conn.mu.Unlock()
+								return
+							}
+							conn.mu.Unlock()
+						}
+					}()
+				}
+				return c, nil
+			})
+			e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+			e2.addShed("box", config.NetworkProfileGated, fenceT0)
+			e2.setRunning("box", vfkit)
+			e2.f.start(e2.ctx)
+			if tt.stopLog != "" {
+				waitFor(t, "the stop", func() bool { return e2.entryState("box", fenceT0) == -1 })
+				if procs.alive(vfkit) || procs.alive(rec.Holder.PID) || exists(e2.recordPath("box", fenceT0)) {
+					t.Error("vfkit, the holder or the record outlived the stop")
+				}
+				e2.mu.Lock()
+				stopped := slices.Clone(e2.stopped)
+				e2.mu.Unlock()
+				if len(stopped) != 1 {
+					t.Errorf("the shed was not recorded stopped: %v", stopped)
+				}
+				if !e2.logged(tt.stopLog) || !e2.logged(": the shed is stopped") {
+					t.Errorf("the stop or its reason (%q) was not logged", tt.stopLog)
+				}
+				return
+			}
+			waitFor(t, "the adoption", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+			if !procs.alive(vfkit) {
+				t.Fatal("the VM was stopped although a child of this build applied the state")
+			}
+			e2.mu.Lock()
+			stopped := slices.Clone(e2.stopped)
+			e2.mu.Unlock()
+			if len(stopped) != 0 {
+				t.Fatalf("the shed was recorded stopped: %v", stopped)
+			}
+			if got := conn.sent(); len(got) != sentBefore+1 {
+				t.Fatalf("states stored after the retirement: %d, want 1", len(got)-sentBefore)
+			}
+			sh := e2.sheds["box"].Shed
+			sh.Status = config.StatusRunning
+			if st, _, ok := e2.f.fenceShedState(sh); !ok || st != config.FenceStateOpen {
+				t.Errorf("fence after the restarted child applied the state: %q %v", st, ok)
+			}
+		})
+	}
+}
+
+// Plan 045 round 5 item 5: a server stop during the wait for a retired
+// replacement's restart (or during any adoption) stops nothing of the
+// shed: no signal reaches its VM or helper, and its record is kept for the
+// next server to adopt.
+func TestFenceRetiredWaitAtTheServerStop(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileGated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e1.recordPath("box", fenceT0))
+	e1.die()
+	replaced := make(chan struct{})
+	helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+		c, err := helpers.adoptLive(id)
+		if err != nil {
+			return nil, err
+		}
+		conn := c.(*fakeConn)
+		conn.build = "older-build"
+		conn.replaceErr = &control.Error{Code: helper.CodeChildFailed, Message: "a stack child did not start"}
+		conn.replaceRetires = true
+		conn.onReplace = func() {
+			conn.setStateErr = &control.Error{Code: helper.CodeNoChild, Message: "no child"}
+			close(replaced)
+		}
+		return c, nil
+	})
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e2.f.launchTimeout = 5 * time.Second // the wait the stop interrupts
+	e2.addShed("box", config.NetworkProfileGated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.f.start(e2.ctx)
+	<-replaced
+	time.Sleep(100 * time.Millisecond) // in the wait now
+	e2.cancel()                        // the server stops
+	waitFor(t, "the adoption to end", func() bool {
+		return e2.logged("left to the next server") || e2.logged(": the shed is stopped")
+	})
+	time.Sleep(100 * time.Millisecond)
+	if sig := e2.signalsTo(vfkit); len(sig) != 0 || !procs.alive(vfkit) {
+		t.Fatalf("the server's stop signalled the VM: %v (alive %v)", sig, procs.alive(vfkit))
+	}
+	if !procs.alive(rec.Holder.PID) || !exists(e2.recordPath("box", fenceT0)) {
+		t.Fatal("the helper or its record did not outlive the server's stop")
+	}
+	if e2.logged(": the shed is stopped") {
+		e2.mu.Lock()
+		t.Fatalf("a stop was logged: %q", e2.logs)
+	}
+}
+
+// Plan 045 round 3 item 5: a connection that ends before the replacement
+// is asked for changed nothing at the holder: the entry is adopted again
+// (here the holder answers, and its child is replaced then), never torn
+// down for it.
+func TestFenceReplacementNotAskedIsAdoptedAgain(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileGated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1.die()
+	var mu sync.Mutex
+	var conns []*fakeConn
+	helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+		c, err := helpers.adoptLive(id)
+		if err != nil {
+			return nil, err
+		}
+		conn := c.(*fakeConn)
+		conn.build = "older-build"
+		mu.Lock()
+		conn.deadAfterStatus = len(conns) == 0
+		conns = append(conns, conn)
+		mu.Unlock()
+		return c, nil
+	})
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e2.addShed("box", config.NetworkProfileGated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.f.start(e2.ctx)
+	waitFor(t, "the second adoption", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(conns) < 2 {
+			return false
+		}
+		conns[1].mu.Lock()
+		defer conns[1].mu.Unlock()
+		return len(conns[1].replaced) == 1 && len(conns[1].states) > 0
+	})
+	waitFor(t, "the entry live", func() bool { return e2.entryState("box", fenceT0) == fenceLive })
+	if !procs.alive(vfkit) {
+		t.Fatal("the VM was stopped")
+	}
+	e2.mu.Lock()
+	stopped := slices.Clone(e2.stopped)
+	e2.mu.Unlock()
+	if len(stopped) != 0 {
+		t.Fatalf("the shed was recorded stopped: %v", stopped)
+	}
+	mu.Lock()
+	first := conns[0]
+	mu.Unlock()
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	if len(first.replaced) != 0 || len(first.states) != 0 {
+		t.Errorf("the ended connection was asked %d replacement(s) and given %d state(s)", len(first.replaced), len(first.states))
 	}
 }
 
@@ -2121,5 +2355,41 @@ func TestFenceStoredStateAppliedClosedKeepsItsCause(t *testing.T) {
 		if st, _, ok := e.f.fenceShedState(sh); !ok || st != config.FenceStateClosed {
 			t.Errorf("pass %d: fence %q %v", pass, st, ok)
 		}
+	}
+}
+
+// Round 5 item 5 (general): an adoption whose own call to the helper is cut
+// off by the server's stop (the helper not verified) stops nothing either:
+// the server's stop is no evidence against the helper.
+func TestFenceAdoptionCutOffByTheServerStop(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileGated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e1.recordPath("box", fenceT0))
+	e1.die()
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	helpers.setAdopt(func(ctx context.Context, _ helper.Identity) (fenceConn, error) {
+		e2.cancel() // the server stops during the adoption's call
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	e2.addShed("box", config.NetworkProfileGated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.f.start(e2.ctx)
+	waitFor(t, "the adoption to end", func() bool {
+		return e2.logged("left to the next server") || e2.logged(": the shed is stopped") || e2.logged("both are stopped")
+	})
+	time.Sleep(100 * time.Millisecond)
+	if sig := e2.signalsTo(vfkit); len(sig) != 0 || !procs.alive(vfkit) {
+		t.Fatalf("the server's stop signalled the VM: %v (alive %v)", sig, procs.alive(vfkit))
+	}
+	if !procs.alive(rec.Holder.PID) || !exists(e2.recordPath("box", fenceT0)) {
+		t.Fatal("the helper or its record did not outlive the server's stop")
 	}
 }

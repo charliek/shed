@@ -330,8 +330,9 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		User:           req.User,
 		// Where the user came from, by the configuration now.
 		UserOrigin: b.c.serverCfg.UserOrigin(req.User),
-		// Always explicit for a new shed; nil (a non-API caller) is "all".
-		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
+		// Always explicit for a new shed; nil (a non-API caller) is "all",
+		// or none for a gated shed (plan 045 P6).
+		MountSelection: config.NewShedMountSelection(req.ResolvedMounts, network),
 		NetworkProfile: network,
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
@@ -354,6 +355,14 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 			return errTeardownKept
 		}
 		return meta.Delete(b.c.cfg.InstanceDir)
+	})
+	// Runs before the instance dir goes (a rollback runs last first): a
+	// failed create keeps no gate credential or value of the shed in the
+	// server's memory (branch review, neon #10). A kept teardown keeps
+	// the metadata, never the values.
+	cleanup.Register("forget gate credentials", func() error {
+		b.c.gcred.Forget(incOf(meta))
+		return nil
 	})
 	if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
 		return nil, fmt.Errorf("failed to save metadata: %w", err)
@@ -381,15 +390,21 @@ func (b *vzCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	vm := CreateVM(meta, b.c.cfg)
 	vm.credentialShares = buildCredentialShares(dirCreds)
 
-	return b.c.startVM(ctx, meta, vm, cleanup)
+	return b.c.startVM(ctx, meta, vm, cleanup, true)
 }
 
 // startVM starts vm for both StartVM paths: an open shed's exactly as
 // before (vmnet's NAT, the "stop VM" cleanup); a restricted shed's after its
 // network helper is launched and applied, with the teardown registered first
 // (plan 044 V14).
-func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
+//
+// create is the boot of a create: a gated shed's gate state is readied for
+// its helper's first state (prepareGateBoot), which a create fails on.
+func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup, create bool) (orchestrator.VMHandle, error) {
 	if restrictedMode(meta.NetworkProfile) {
+		if err := c.prepareGateBoot(ctx, meta, create); err != nil {
+			return nil, err
+		}
 		if err := c.prepareRestrictedVM(ctx, meta, vm, cleanup); err != nil {
 			return nil, err
 		}
@@ -440,6 +455,12 @@ func (b *vzCreator) FinalizeStartedVM(ctx context.Context, metaRaw orchestrator.
 	return nil
 }
 
+// PrepareGuest installs a gated shed's gate CA when its rule sets
+// terminate a host (orchestrator.GuestPreparer; plan 045 G6).
+func (b *vzCreator) PrepareGuest(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) error {
+	return b.c.prepareGuestGate(ctx, metaRaw.(*vzMetaHandle).meta)
+}
+
 // MountLocalDir mounts each project directory (--local-dir / --add-dir) via
 // VirtioFS when set; no-op otherwise.
 func (b *vzCreator) MountLocalDir(ctx context.Context, req config.CreateShedRequest, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) error {
@@ -465,6 +486,12 @@ func (b *vzCreator) SetupCredentials(ctx context.Context, req config.CreateShedR
 	dirCreds := vmutil.SelectMounts(b.c.serverCfg, meta.MountSelection)
 	agent := b.c.newAgentClient(meta.Name)
 	b.c.credMgr.SetupCredentials(ctx, agent, req.Name, dirCreds, b.c.mountVirtioFSCredential, vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
+}
+
+// GateBoot is the new shed's boot for its gate credentials
+// (orchestrator.GateBooter), read under the create's lock.
+func (b *vzCreator) GateBoot(metaRaw orchestrator.MetadataHandle) uint64 {
+	return b.c.gcred.Boot(incOf(metaRaw.(*vzMetaHandle).meta))
 }
 
 // ResetGeneration is the new shed's reset generation (orchestrator).
@@ -571,7 +598,7 @@ func (b *vzStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	vm := CreateVM(meta, b.c.cfg)
 	vm.credentialShares = buildCredentialShares(dirCreds)
 
-	return b.c.startVM(ctx, meta, vm, cleanup)
+	return b.c.startVM(ctx, meta, vm, cleanup, false)
 }
 
 // PersistRunningState flips the metadata to Running, re-saves, and

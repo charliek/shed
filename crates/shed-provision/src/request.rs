@@ -3,7 +3,7 @@
 use crate::json::{check_members, check_types, parse_document, Kind, Node};
 use crate::limits::{
     MAX_BODY_BYTES, MAX_LOCAL_DIR_BYTES, MAX_NAME_BYTES, MAX_PROJECT_DIR_BYTES,
-    MAX_REPO_NAME_BYTES, MAX_URL_BYTES,
+    MAX_REPO_NAME_BYTES, MAX_URL_BYTES, VERSION, VERSION_3,
 };
 use crate::rules::{Refusal, Rule};
 use crate::text::{bounded_text, canonical_absolute, valid_id, valid_time};
@@ -16,10 +16,10 @@ pub enum Reason {
     Create,
     /// A person ran `shed provision` on it.
     Provision,
-    /// The shed started (a server of this version sends none).
+    /// The shed started. Sent on a v3 stream only, for gate values alone.
     Start,
-    /// A delivery to a running shed for any other cause (a server of this
-    /// version sends none).
+    /// A delivery to a running shed for any other cause. Sent on a v3
+    /// stream only, for gate values alone.
     Refresh,
 }
 
@@ -83,6 +83,9 @@ impl Backend {
 /// wanting its items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// The contract version it is in (2 or 3): what its answer is in, and
+    /// judged by, whatever the stream negotiated.
+    pub version: u32,
     /// 32 lowercase hex digits, one per request.
     pub id: String,
     /// Why it was made.
@@ -161,9 +164,11 @@ pub fn parse_request(body: &[u8]) -> Result<Request, Refusal> {
     let root = parse_document(body)?;
     check_members(&root, "", REQUEST_MEMBERS, REQUEST_MEMBERS)?;
     check_types(&root, "", REQUEST_TYPES)?;
-    if text_of(&root, "version") != "2" {
-        return Err(Refusal::new(Rule::UnsupportedVersion, "version"));
-    }
+    let version = match text_of(&root, "version").as_str() {
+        "2" => VERSION,
+        "3" => VERSION_3,
+        _ => return Err(Refusal::new(Rule::UnsupportedVersion, "version")),
+    };
     let id = text_of(&root, "id");
     if !valid_id(&id) {
         return Err(Refusal::new(Rule::BadId, "id"));
@@ -226,6 +231,7 @@ pub fn parse_request(body: &[u8]) -> Result<Request, Refusal> {
         }
     }
     Ok(Request {
+        version,
         id,
         reason,
         deadline,

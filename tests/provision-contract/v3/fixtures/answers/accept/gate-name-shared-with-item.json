@@ -1,0 +1,36 @@
+{
+  "name": "gate-name-shared-with-item",
+  "description": "A gate credential may have an item's name: the two lists are apart.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "model-key",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_MODEL_KEY",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "fingerprint": "model-key-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "model-key",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

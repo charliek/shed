@@ -783,6 +783,12 @@ jobs:
         with:
           version: v2.15.0
 
+      # Plan 045 criterion 12, on the tag being released: the release's
+      # build matrix (.goreleaser.server.yaml) holds no gatetest seam, fake
+      # upstream or no-substitution switch, checked before GoReleaser runs.
+      - name: Release builds carry no gate test seam
+        run: scripts/check-release-symbols.sh
+
       # Mint a release-bot App token scoped to charliek/homebrew-tap for
       # GoReleaser's `brews:` step (formula push). The App must be
       # installed on homebrew-tap (verify via sanity-check-app.yml).

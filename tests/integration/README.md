@@ -107,7 +107,7 @@ tests they would have run, not the whole session.
 | `SHED_GATED_SERVER_CONFIG` | _unset_ (the module skips) | `test_network_gated.py`: the server's config file on that host (an absolute path). The server's identity (`fixtures/serverid.py`) is verified before anything is created and again before every stop, freeze, restart or kill: the pid runs a `shed-server` binary whose command line names this config, the config names the `SHED_NETPOL_*` table, bridge, gateway and ports and a `state_dir`, `firecracker.socket_dir` and `firecracker.instance_dir` that lie (by their real paths on the host) under `SHED_GATED_PRIVATE_ROOT`, that pid alone listens on the HTTPS and SSH ports, and the CLI entry's API URL and SSH host both point at that host and those ports. |
 | `SHED_GATED_PRIVATE_ROOT` | _unset_ (the module skips) | `test_network_gated.py` (and `--private-root` of both scripts below): the third server's own directory on that host, e.g. `/srv/shed-third`. Its state, socket and instance directories, its pid file, its launcher and the rule-removal case's copy of its config lie under it; a shared directory (`/`, `/var/lib`, `/run`, ...) is refused. |
 | `SHED_GATED_SERVER_PIDFILE` | _unset_ (the module skips) | `test_network_gated.py`: the server's pid file, under the private root (read with `sudo -n`; never a command). Signals pin the pid and its start time and go through a pidfd. |
-| `SHED_GATED_LAUNCHER` | _unset_ (the restart and rule-removal cases skip) | `test_network_gated.py`: the third server's launcher, an executable under the private root (by its real path), owned by root or the SSH user and writable by nobody else (checked on the host before it runs). The suite runs `sudo -n <launcher> <config>` only after the old server is verified and its stop is confirmed; the launcher starts `shed-server --config <config>` detached, with no `sudo` (or `su`, `doas`, `runuser`, `pkexec`) left among its ancestors, and writes the pid file. The shape (with `ROOT` its private root): `#!/bin/sh` then `setsid -f sh -c 'echo $$ > "$0/server.pid"; exec /usr/local/bin/shed-server serve --config "$1" >> "$0/server.log" 2>&1 < /dev/null' "$ROOT" "$1"`; the forked server's parent is then init (or a subreaper), never sudo. Start the server the first time the same way (`sudo <launcher> <config>`, or `sudo setsid -f <launcher> <config>`). Every stop is a SIGTERM through a pidfd on the verified pid (pid, start time, binary and config pinned), and the start runs only once that pid is gone and every other shed-server still runs. The tables and gate stay (the server is stopped by a signal, never by `network teardown`). The old `SHED_GATED_STOP_CMD`, `_START_CMD` and `SHED_GATED_SERVER_PID_COMMAND` are refused. |
+| `SHED_GATED_LAUNCHER` | _unset_ (the restart and rule-removal cases FAIL: a configured run never hides a selected case behind a skip; deselect them to leave them out) | `test_network_gated.py`: the third server's launcher, an executable under the private root (by its real path), owned by root or the SSH user and writable by nobody else (checked on the host before it runs). The suite runs `sudo -n <launcher> <config>` only after the old server is verified and its stop is confirmed; the launcher starts `shed-server --config <config>` detached, with no `sudo` (or `su`, `doas`, `runuser`, `pkexec`) left among its ancestors, and writes the pid file. The shape (with `ROOT` its private root): `#!/bin/sh` then `setsid -f sh -c 'echo $$ > "$0/server.pid"; exec /usr/local/bin/shed-server serve --config "$1" >> "$0/server.log" 2>&1 < /dev/null' "$ROOT" "$1"`; the forked server's parent is then init (or a subreaper), never sudo. Start the server the first time the same way (`sudo <launcher> <config>`, or `sudo setsid -f <launcher> <config>`). Every stop is a SIGTERM through a pidfd on the verified pid (pid, start time, binary and config pinned), and the start runs only once that pid is gone and every other shed-server still runs. The tables and gate stay (the server is stopped by a signal, never by `network teardown`). The old `SHED_GATED_STOP_CMD`, `_START_CMD` and `SHED_GATED_SERVER_PID_COMMAND` are refused. |
 | `SHED_NETPOL_TABLE`, `_GATEWAY`, `_BRIDGE`, `_SSH_PORT`, `_HTTPS_PORT`, `_IMAGE` | _unset_ for the bypass suite (it skips) | `test_network_gated.py` reads these too, but never their defaults: each must be set, and the dev server's table, the shared `shed-br0` bridge and its gateway are refused. |
 | `SHED_GATED_GATE_RECORD` | _unset_ (the case skips) | `test_network_gated.py`: the gate's record on the host (`gate.json`, beside the server's instance directory). The gate-kill case kills only the pid the record names, pinned to the record's start time and binary and to `--server`/`--listen` matching this server and `SHED_NETPOL_GATEWAY`, through a pidfd. |
 | `SHED_GATED_BUILTIN_RULES` | _unset_ (the cases skip) | `test_network_gated.py`: the built-in sets (e.g. `github,packages,containers`) for the clone, apt, npm, pip, docker and cold-cache Go and Cargo build cases, which run in a shed of **those sets only** (every name must be a built-in, so the `bypass` set cannot lend them access). The apt case reads only the image's Ubuntu sources, so an image's own third-party apt source cannot fail it; the docker cases pull from Docker Hub and from the GitHub container registry. |
@@ -121,6 +121,7 @@ tests they would have run, not the whole session.
 | `SHED_GATED_REPORT` | _unset_ | `test_network_gated.py`: a file every probe's row (case, expected, exit, tripwire hits, control, result) is appended to, as JSON lines. |
 | `SHED_VZGATED_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_RULES`, `_IMAGE` | _unset_ (the module skips) | `test_network_gated_vz.py` (the `[vz]` bypass suite, plan 044): a scratch VZ server of its own on the Mac, run as this user with `HOME` under the private root: its `~/.shed/config.yaml` entry, the private root (a scratch directory: the account's home, `/`, `/tmp`, `/Users`, `/opt/homebrew` and the real `~/.shed`, `~/.config/shed` and `~/.ssh` are refused), its pid file, binary, config, `state_dir`, `vz.socket_dir`, loopback ports, log file, the gated shed's rule set(s) (`bypass`) and image alias (`full` for the guest cases). Every path must lie under the private root. With any unset, or off darwin, every case skips. See [The `[vz]` bypass suite](#the-vz-bypass-suite-test_network_gated_vzpy). |
 | `SHED_VZGATED_BINARY2`, `_CONTROL_BINARY`, `_NEGATIVE_CONTROL`, `_WILDCARD_RULES`, `_BUILTIN_RULES`, `_CONTROL_VERDICT`, `_REPORT`, `_TRIPWIRE_PORT` (47320), `_HOSTS`, `_RAW_ADDRESS`, `_ALLOW_TARGET`, `_A8_CONNECTS` (2000) | _unset_ (their cases skip) | `test_network_gated_vz.py`: a second build of the branch (the different-build restart); a `-tags vznet_negctl` build and `admit`/`wildcard` (the negative controls, which always FAIL); the wildcard set; the built-in sets; the verdict and report files; the tripwires' first port; probe hosts and raw address as `SHED_GATED_HOSTS`/`_RAW_ADDRESS`; `ip:port` of a TCP listener inside `network.allow_cidrs` (the `allow_cidrs` case and the A8 count); the A8 connect count. `fixtures/vzgated.py` has the full table. |
+| `SHED_GATECRED_FC_*` (`_SERVER`, `_HOST`, `_LOG_PATH`, `_SERVER_CONFIG`, `_PRIVATE_ROOT`, `_SERVER_PIDFILE`, `_TABLE`, `_GATEWAY`, `_BRIDGE`, `_SSH_PORT`, `_HTTPS_PORT`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`; `_LAUNCHER`, which a configured `[fc]` run's restart cases FAIL without), `SHED_GATECRED_VZ_*` (`_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`), `SHED_GATECRED_NEGATIVE_CONTROL`, `SHED_GATECRED_CONTROL_VERDICT` | _unset_ (the backend's cases skip) | `test_gate_credentials.py` (credentials at the gate, plan 045): a `gatetest` build as the gated suites' own server, each variable standing for the gated suite's `SHED_GATED_<X>`/`SHED_NETPOL_<X>` (`[fc]`) or `SHED_VZGATED_<X>` (`[vz]`) and checked by that suite's code; the fake upstream's `address:port` and directory on the server's host; `substitution` runs M12's negative control (always FAILS). See [Credentials at the gate](#credentials-at-the-gate-test_gate_credentialspy). |
 | `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test with the same directory config, state and ports (the standard `dev-server-restart-fc` uploads the committed config instead), for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
@@ -192,6 +193,8 @@ tests/integration/
   test_create_mounts.py   # shed create --mounts (FC dev server)
   test_network_profiles.py # the isolated network profile (FC dev server, mtls)
   test_network_gated.py   # the bypass suite: gated and none sheds (a Firecracker server of its own)
+  test_gate_credentials.py # credentials at the gate: [fc] and [vz], a gatetest server of their own
+  test_gatecred_units.py  # server-free tests of the gate-credentials fixtures (make test-integration-units)
   test_users.py           # named users on the API, SSH and the bus (users_env)
   test_users_upgrade.py   # sheds with no user: the upgrade step, shed assign (Mac dev server)
   test_source_pin.py      # the pin: one machine per user answers credential requests (users_env)
@@ -209,9 +212,13 @@ tests/integration/
     netpol.py             # test_network_profiles.py's server, table and stop checks
     gated.py              # the bypass suite's settings, hosts, probe catalogue and guest scripts
     tripwire.py           # listeners on every host address that log who reached them
+    gatecred.py           # test_gate_credentials.py's settings, config block, guest flow and parsers
+    guestsearch.py        # the guest search: every form of a value, counts and paths only
+    measure.py            # plan 045 criteria 8 and 9 for the measurement scripts
   scripts/
     audit_builtin_sets.py # what the built-in rule sets must hold (audit mode)
     measure_open_sheds.py # open-shed create timings and guest-host throughput, any server version
+    measure_vz_sheds.py   # the same on the Mac's scratch server
 ```
 
 ## The MVP smoke tests
@@ -1445,6 +1452,109 @@ guest-to-Mac throughput both ways (a python3 sink bound to the vmnet
 gateway the guest routes through, pinned and stopped by its verified pid;
 `dd` over `/dev/tcp` in the guest), and with `--gated-rules` N gated
 creates for criterion 9. It runs unchanged against a v0.14.1 scratch server.
+
+## Credentials at the gate (`test_gate_credentials.py`)
+
+Plan 045's live cases: the itest user alice's delivery machine is the
+reference source (`make provision-ref`), answering v3 with a GitHub token and
+a model key held at the gate (`--gate-*`), every real host mapped to
+`*.example.test`; the server's `network.gate.test` block sends those names to
+the fake upstream (`make fake-upstream`, `bin/test/shed-fake-upstream`: git
+smart HTTP, an API `/user`, a streamed model endpoint, a 401 for anything but
+the real value). The values are fresh per run and never printed. Cases: the
+flow in a gated shed (clone, commit, push, the API, a streamed model call),
+the fake's log of the real values, the network log naming both credentials,
+and the guest search (`fixtures/guestsearch.py`: as root over every file
+system but `/proc` and `/sys`, every process's environment and command line
+and the named files, the needles on standard input, counts and paths only)
+finding no form of either value and the placeholders where delivered; host
+sweeps of the gate's audit, the server's audit and log and the state
+directories (after the flow and at the end); G10's restarts (the server with
+the gate alive and the gate alone, neither with a source answer in the
+window; stop and start; both, which on `[vz]` kills the shed's helper with
+its child and asks with `start`; the source offline and `shed provision`; a
+start by alice's script key leaving the values `missing (not_asked)` across a
+server restart until her `shed provision`, sent once the source holds a new
+stream); each gated shed's gate audit swept just before the shed is deleted
+(on `[vz]` it goes with the shed), and required;
+O2's open, isolated and none sheds (placeholders, the notice); criterion 10 (a
+`--versions none` source: no gate credential, `missing_input`); P6 and
+criterion 11 (the server on a copy of its config with an `env_file` sentinel:
+an admin's open shed's clone records it, the positive control; the admin's
+gated shed with `--repo shed-ref/fake`, HTTPS to `github.com`, clones through
+the gate and runs the seeded install hook, and the guest holds no sentinel;
+made without `--mounts`, that shed stores no server mount and none is a
+mount point in its guest, and a second one with `--mounts <a configured
+mount>` stores and gets that one, skipped when the server has no mount);
+criterion 13 (a gated shed made on the server restarted with no user list,
+back on the list holding no value, assigned to alice by an admin, her next
+request carrying the placeholder); and M12's negative control
+(`SHED_GATECRED_NEGATIVE_CONTROL=substitution`, the server restarted on a copy
+of its config with `network.gate.test.no_substitution: true`: each value raw
+where its placeholder is delivered, as literal bytes, not only in a decoded
+view), which always FAILS with the first line `NEGATIVE CONTROL: LEAK SHOWN`
+or `NEGATIVE CONTROL: INVALID`: the backend not set up here, a failed setup
+(judged by the control itself), a missing launcher, a failed baseline,
+control or restore, and a verdict file that cannot be written are each
+INVALID, never a skip or a pass.
+
+`[fc]` runs against the bypass suite's third server and `[vz]` against the
+Mac scratch server (their setup above), each a `gatetest` build (`go build
+-tags gatetest` of `shed-server`, and on Firecracker `shed-gate` beside it)
+with the itest users (`auth.users`). The `[vz]` server's CLI entry
+(`SHED_GATECRED_VZ_SERVER`) must be named with a `-dev` suffix: the cases
+that restart it on a config copy go through the dev-only reconfigure guard,
+which refuses any other entry. Each test identity logs in with the system
+ssh (`/usr/bin/ssh`, never the first `ssh` on `PATH`), its own key only and
+no agent, and after its first contact the certificate the server issued must
+name that key and user, or the session fails. On the server's host, as the
+ordinary user, before the server starts:
+
+```sh
+make fake-upstream
+bin/test/shed-fake-upstream ca --dir <dir>
+bin/test/shed-fake-upstream serve --dir <dir> --listen <host address>:<port> \
+    --token-file <dir>/token --model-key-file <dir>/model-key
+# [fc] only: the scratch gate's own user (the fake's gate_egress exception
+# is keyed on the gate's uid, and the default shed-gate is every server's)
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin <gate user>
+(cd tests/integration && uv run python -m fixtures.gatecred server-config --ca <dir>/ca.pem \
+    --upstream <host address>:<port> [--gate-user <gate user>])
+```
+
+All paths absolute: before any value file is written the run verifies the
+one process on the fake's port is `shed-fake-upstream serve` with exactly
+this `--dir`, `--listen`, `--token-file` and `--model-key-file` (the fake's
+default git hosts include `github.com`, the shorthand case's; a `--git-hosts`
+must keep it). Merge the printed block into the server's `network` (the
+`gatecred` rule set, `gate.test`, and on Firecracker `gate.user`). Leave
+`network.gate.audit` off: the suite refuses a server with audit mode on
+(the gate then lets refused hosts through, which would hide a leak), and
+the gate writes its audit file in either mode. Start the server, export the
+variables (`uv run python -m fixtures.gatecred variables`; the table is in
+`fixtures/gatecred.py`) and run `uv run pytest -v -rA test_gate_credentials.py`.
+`<dir>` must lie outside the server's state directories (on the Mac, under
+the scratch root). The run writes each value into `<dir>/token` and
+`<dir>/model-key` (the fake reads them at every request) and reads
+`<dir>/received.jsonl`. The P6, P13 and M12 cases restart the server on a
+copy of its config under the private root (an `env_file`, no user list, the
+switch) and back; the P13 case's first phase acts as the developer's own
+entry, whose keys are the implicit user's there.
+
+The measurement scripts take plan 045's criteria too (`fixtures/measure.py`;
+`--help`): `measure_open_sheds.py --branch-dir --main-dir --install-dir
+--launcher` and `measure_vz_sheds.py --branch-binary --main-binary` alternate
+the two builds, main first, three runs each (`--runs`), and judge criterion 8
+(create and `agent_p50` within 10%); `--gate-credentials --gated-rules
+gatecred` makes gated creates as alice with and without gate credentials, in
+turn, the reference source started for each and each sample's credential
+state checked (`held`, or none), and judges criterion 9 on `agent_p50` (the
+plan's threshold), `total` and the wall time, each +1.5 s, all three
+holding, the `delivery` phase printed beside them. `--install-dir` must be
+the scratch server's own directory under the private root (its running
+binary's), the binaries are hashed before the stop and after the copy, and
+`measure_vz_sheds.py` refuses two builds with one digest. Both print a
+table; only those criteria fail the run.
 
 ## Known-skipped tests
 

@@ -245,6 +245,13 @@ func newGate(c *Client, gateway string, egress gateEgress) gateRunner {
 		OnClosed: func(string) { c.setGatedTAPs(false) },
 		OnOpen:   c.gateAcknowledged,
 		Logf:     log.Printf,
+		// Each shed's gate credentials, values and CA (plan 045 P2, P3),
+		// what the gate still holds while the values are unknown, and the
+		// values it took.
+		Attach:   c.gcred.Attach,
+		OnHeld:   c.gcred.Held,
+		OnPushed: c.gcred.Pushed,
+		Env:      gateTestEnv(c.serverCfg),
 	})
 	if err != nil {
 		log.Printf("Warning: gate: %v; gated sheds cannot run", err)
@@ -525,7 +532,7 @@ func (c *Client) startGatedShed(ctx context.Context, meta *Metadata, cleanup *ba
 	// The removal is registered before the Add is sent: an Add that fails
 	// after sending may have reached the gate.
 	c.registerGateCleanup(cleanup, meta)
-	if err := c.gateAdd(ctx, meta); err != nil {
+	if err := c.gateAdd(ctx, meta, true); err != nil {
 		return err
 	}
 	c.raiseStartingGatedTAP(meta)
@@ -534,10 +541,28 @@ func (c *Client) startGatedShed(ctx context.Context, meta *Metadata, cleanup *ba
 
 // gateAdd puts a starting gated shed's policy at the gate, and waits for
 // the gate's acknowledgement (the gate is started for the first one). Other
-// modes do nothing.
-func (c *Client) gateAdd(ctx context.Context, meta *Metadata) error {
+// modes do nothing. Before it, the shed's boot starts for its gate
+// credentials (plan 045): values dropped, the owner checked, and the CA
+// made or renewed when its policy terminates, so this push carries it. A
+// create fails on a CA that cannot be made; a start warns (and its
+// credentials report ca_not_installed). A start first records whether it
+// asks for the values (StartMark, before its boot is published): one by a
+// script key or a service client that cannot record that it asks for none
+// fails.
+func (c *Client) gateAdd(ctx context.Context, meta *Metadata, create bool) error {
 	if !isGated(meta.NetworkProfile) {
 		return nil
+	}
+	if !create {
+		if err := c.gcred.StartMark(ctx, metadataToShed(meta)); err != nil {
+			return err
+		}
+	}
+	if err := c.gcred.Prepare(metadataToShed(meta), create); err != nil {
+		if create {
+			return err
+		}
+		log.Printf("Warning: start %s: %v", meta.Name, err)
 	}
 	addr, ok := gateAddr(meta)
 	if !ok {
@@ -563,7 +588,13 @@ const brNetfilterModule = "/sys/module/br_netfilter"
 // stopped: the shed's address may then be released (R15). Other modes do
 // nothing.
 func (c *Client) gateRemove(ctx context.Context, meta *Metadata) error {
-	if c.gate == nil || !isGated(meta.NetworkProfile) {
+	if !isGated(meta.NetworkProfile) {
+		return nil
+	}
+	// The shed leaves its gate: its gate credentials' values go with it
+	// (plan 045 G10), and its next boot asks for them again.
+	c.gcred.Drop(incOf(meta))
+	if c.gate == nil {
 		return nil
 	}
 	addr, ok := gateAddr(meta)

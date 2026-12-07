@@ -1,0 +1,52 @@
+{
+  "name": "gate-content-base64-after-a-value-22",
+  "description": "A file whose content, as the answer carries it, holds a value's base64 text after another value of 22 bytes: the content is read as the answer carried it, so the second value is found whatever the first one's length (the base64 of the substituted bytes would be shifted): refused at the content.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/cfg",
+        "mode": "0600",
+        "content": "a0ZpeHR1cmUtQjY0LU9uZS0wMDAwMDAKRml4dHVyZS1yYXcta2V5LTAwMDAx",
+        "fingerprint": "cfg-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "one",
+        "value": "Fixture-B64-One-000000",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "two",
+        "value": "Rml4dHVyZS1yYXcta2V5LTAwMDAx",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

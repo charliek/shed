@@ -52,6 +52,8 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 
 	"github.com/charliek/shed/internal/backend"
@@ -223,6 +225,21 @@ type BackendCreator interface {
 	ToShedResult(meta MetadataHandle) *config.Shed
 }
 
+// GateBooter is a BackendCreator that keeps gate credentials (plan 045):
+// GateBoot is the new shed's boot (gatecred.Store.BootOf), read under the
+// create's lock. The create's delivery is for that boot: a stop or start of
+// the shed before one of its steps ends it there.
+type GateBooter interface {
+	GateBoot(meta MetadataHandle) uint64
+}
+
+// GuestPreparer is a BackendCreator's optional last step of a create's
+// guest, after SetupCredentials and before the create commits: its error
+// fails (and unwinds) the create.
+type GuestPreparer interface {
+	PrepareGuest(ctx context.Context, meta MetadataHandle, vm VMHandle) error
+}
+
 // CreateShed runs the backend-agnostic shed-creation lifecycle. Each
 // backend supplies its platform-specific behavior via `b`; the
 // orchestrator owns the call ordering, the PhaseTimer boundaries, the
@@ -281,8 +298,21 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 
 	b.SetupCredentials(ctx, req, meta, vm)
 
+	// A gated shed whose rule sets terminate a host has its gate CA
+	// installed now, after the agent is up and before delivery (plan 045
+	// G6); a failure fails the create.
+	if gp, ok := b.(GuestPreparer); ok {
+		if err := gp.PrepareGuest(ctx, meta, vm); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	cleanup.Commit()
 	shed := b.ToShedResult(meta)
+	var boot uint64
+	if gb, ok := b.(GateBooter); ok {
+		boot = gb.GateBoot(meta)
+	}
 	// The tracked steps (stage 1, clone, stage 2, install hook) are not run
 	// here: the caller holds the shed's lifecycle lock, and the steps take it
 	// one at a time (never across the wait for a source). The caller runs
@@ -291,9 +321,9 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 		svc: b.DeliveryService(), name: req.Name, shed: shed, ticket: b.DeliveryService().Admit(req.Name, shed.ID),
 		scriptKey: req.ScriptKey, fromSnapshot: pre.IsFromSnapshot(), noProvision: req.NoProvision,
 		// The baseline every step is checked against, taken here, under
-		// the create's lock: the shed's id, creation time and reset
-		// generation, and the record BuildAndPersistMetadata saved.
-		base: runBase{id: shed.ID, createdAt: shed.CreatedAt, gen: b.ResetGeneration(meta), rec: delivery.NewRecord()},
+		// the create's lock: the shed's id, creation time, reset generation
+		// and boot, and the record BuildAndPersistMetadata saved.
+		base: runBase{id: shed.ID, createdAt: shed.CreatedAt, gen: b.ResetGeneration(meta), boot: boot, rec: delivery.NewRecord()},
 		clone: func(ctx context.Context, _ *LocalShed) delivery.Step {
 			return b.CloneRepo(ctx, req, meta, vm)
 		},
@@ -323,13 +353,18 @@ type PendingDelivery struct {
 // do. A delivery that ends early is logged: the shed was created, and it
 // starts either way. It returns the shed as it then stands (as created, when
 // it can no longer be read).
-func (p *PendingDelivery) Run(ctx context.Context, lb LocalBackend) *config.Shed {
+//
+// The one error it returns is a gated shed's gate credentials that could
+// not be set up at stage 1 (delivery.ErrGateCredentials; plan 045, C2's
+// contract): the create fails, though the shed exists, with nothing
+// written and nothing cloned; `shed provision` tries again.
+func (p *PendingDelivery) Run(ctx context.Context, lb LocalBackend) (*config.Shed, error) {
 	unlock := lb.LockShed(p.name)
 	ls, err := lb.LoadShed(ctx, p.name, false)
 	unlock()
 	if err != nil {
 		log.Printf("Warning: create of %s: the shed could not be read for its delivery: %v", p.name, err)
-		return p.shed
+		return p.shed, nil
 	}
 	r := &LocalRun{
 		lb: lb, svc: p.svc, name: p.name, reason: delivery.ReasonCreate, first: ls,
@@ -337,11 +372,15 @@ func (p *PendingDelivery) Run(ctx context.Context, lb LocalBackend) *config.Shed
 		base: &p.base, clone: p.clone, hooks: p.hooks, ticket: p.ticket,
 	}
 	shed, err := r.Run(ctx)
+	if errors.Is(err, delivery.ErrGateCredentials) {
+		log.Printf("Warning: create of %s: %v", p.name, err)
+		return nil, fmt.Errorf("shed %s was created, but %w; nothing was delivered or cloned: run `shed provision %s` to try again, or delete it", p.name, err, p.name)
+	}
 	if err != nil {
 		log.Printf("Warning: create of %s: the delivery steps ended early: %v", p.name, err)
 	}
 	if shed == nil {
-		return p.shed
+		return p.shed, nil
 	}
-	return shed
+	return shed, nil
 }

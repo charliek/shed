@@ -113,8 +113,13 @@ impl Node {
 /// JSON value, not an object, too deep or an unpaired surrogate is
 /// `not_json`; then the first duplicate member or `null` in the text.
 pub(crate) fn parse_document(body: &[u8]) -> Result<Node, Refusal> {
+    parse_document_in(body, Names::Base)
+}
+
+/// [`parse_document`], a refusal located in `names`.
+pub(crate) fn parse_document_in(body: &[u8], names: Names) -> Result<Node, Refusal> {
     let (root, first) =
-        parse_with(body, MAX_NESTING).map_err(|()| Refusal::new(Rule::NotJson, ""))?;
+        parse_names(body, MAX_NESTING, names).map_err(|()| Refusal::new(Rule::NotJson, ""))?;
     if root.kind != Kind::Object {
         return Err(Refusal::new(Rule::NotJson, ""));
     }
@@ -128,11 +133,17 @@ pub(crate) fn parse_document(body: &[u8]) -> Result<Node, Refusal> {
 /// returns a syntax error, or the tree and the first duplicate member or
 /// null refusal in document order.
 pub(crate) fn parse_with(body: &[u8], max_depth: usize) -> Result<(Node, Option<Refusal>), ()> {
+    parse_names(body, max_depth, Names::Base)
+}
+
+/// [`parse_with`], a refusal located in `names`.
+fn parse_names(body: &[u8], max_depth: usize, names: Names) -> Result<(Node, Option<Refusal>), ()> {
     let text = std::str::from_utf8(body).map_err(|_| ())?;
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
         max_depth,
+        names,
         first: None,
     };
     p.ws();
@@ -148,6 +159,7 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     max_depth: usize,
+    names: Names,
     first: Option<Refusal>,
 }
 
@@ -234,7 +246,7 @@ impl Parser<'_> {
                 return Err(());
             }
             let name = self.string()?;
-            let here = join(at, &safe_name(&name));
+            let here = join(at, &safe_name(&name, self.names));
             if !seen.insert(name.clone()) {
                 self.note(Refusal::new(Rule::DuplicateMember, here.clone()));
             }
@@ -396,9 +408,10 @@ impl Parser<'_> {
     }
 }
 
-/// The member names the contract defines. A refusal's location names only
-/// these: any other name is a source's own text, which could be anything,
-/// so it is written `*`.
+/// The member names every version of the contract defines, in every
+/// document. A refusal's location names only these (and, in a v3 answer,
+/// [`V3_ANSWER_NAMES`]): any other name is a source's own text, which could
+/// be anything, so it is written `*`.
 const KNOWN_NAMES: &[&str] = &[
     // answer, item, problem
     "version",
@@ -450,9 +463,32 @@ const KNOWN_NAMES: &[&str] = &[
     "written_at",
 ];
 
-/// `name` when the contract defines it, else `*`.
-pub(crate) fn safe_name(name: &str) -> String {
-    if KNOWN_NAMES.contains(&name) {
+/// The names only a v3 answer defines: its gate credentials and their
+/// rules. Anywhere else (a v2 answer, a request, a record) one is a source's
+/// own text and is written `*`, as v2 writes it.
+const V3_ANSWER_NAMES: &[&str] = &["gate", "rules", "host", "header", "scheme", "username"];
+
+/// The names a refusal's location may carry: the vocabulary is the
+/// document's and its version's, so a v2 refusal reads exactly as v2 wrote
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Names {
+    /// Every document but a v3 answer: [`KNOWN_NAMES`].
+    Base,
+    /// A v3 answer: [`KNOWN_NAMES`] and [`V3_ANSWER_NAMES`].
+    V3Answer,
+}
+
+impl Names {
+    /// Whether `name` is one this vocabulary defines.
+    fn knows(self, name: &str) -> bool {
+        KNOWN_NAMES.contains(&name) || (self == Names::V3Answer && V3_ANSWER_NAMES.contains(&name))
+    }
+}
+
+/// `name` when `names` defines it, else `*`.
+pub(crate) fn safe_name(name: &str, names: Names) -> String {
+    if names.knows(name) {
         name.to_string()
     } else {
         "*".to_string()
@@ -500,11 +536,22 @@ pub(crate) fn check_members(
     allowed: &[&str],
     required: &[&str],
 ) -> Result<(), Refusal> {
+    check_members_in(n, at, allowed, required, Names::Base)
+}
+
+/// [`check_members`], an unknown member located in `names`.
+pub(crate) fn check_members_in(
+    n: &Node,
+    at: &str,
+    allowed: &[&str],
+    required: &[&str],
+    names: Names,
+) -> Result<(), Refusal> {
     for (name, _) in &n.members {
         if !allowed.contains(&name.as_str()) {
             return Err(Refusal::new(
                 Rule::UnknownMember,
-                join(at, &safe_name(name)),
+                join(at, &safe_name(name, names)),
             ));
         }
     }

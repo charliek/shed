@@ -61,6 +61,7 @@ nav = [
     { "Public VPS Deployment" = "guides/vps-deployment.md" },
     { "Orchestrated Sheds" = "guides/orchestrated-sheds.md" },
     { "Credentials in a Shed" = "guides/credentials-in-a-shed.md" },
+    { "Credentials at the Gate" = "guides/credentials-at-the-gate.md" },
   ] },
   { "Reference" = [
     { "CLI" = "reference/cli.md" },

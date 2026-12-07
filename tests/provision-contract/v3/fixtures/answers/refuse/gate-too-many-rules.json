@@ -1,0 +1,109 @@
+{
+  "name": "gate-too-many-rules",
+  "description": "17 rules, one more than a credential may have.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "h00.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h01.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h02.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h03.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h04.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h05.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h06.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h07.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h08.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h09.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h10.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h11.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h12.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h13.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h14.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h15.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "h16.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_too_many_rules"
+  }
+}

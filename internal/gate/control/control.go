@@ -1,5 +1,5 @@
 // Package control holds the messages of the control channel between
-// shed-server and its gate (plan 043 §3.5), protocol version 1. The server
+// shed-server and its gate (plan 043 §3.5), protocol version 2. The server
 // makes three calls: hello, set_state and status. Each message is one
 // compact JSON object and a newline, at most MaxMessageBytes; a request
 // carries an id that its response echoes.
@@ -8,9 +8,10 @@
 // generation number (a gate
 // refuses one that is not newer than the last it applied) and, per gated
 // shed's source IPv4 address, the shed's identity (name and created_at, the
-// incarnation; plan 043 M7) and its resolved policy (internal/gate/policy).
-// A policy the gate refuses is reported per shed, and that shed stays
-// closed.
+// incarnation; plan 043 M7) and its resolved policy (internal/gate/policy),
+// and beside the policy its gate credentials' values and its CA (plan 045
+// G9; version 2). A policy the gate refuses is reported per shed, and that
+// shed stays closed.
 //
 // This package is the message types and their encoding; the transport (the
 // unix socket, the peer checks) is not here.
@@ -24,13 +25,16 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"slices"
 
 	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gate/strictjson"
 )
 
-// ProtocolVersion is the control protocol this build speaks.
-const ProtocolVersion = 1
+// ProtocolVersion is the control protocol this build speaks. Version 2
+// (plan 045) adds a shed's credentials and ca members to set_state and its
+// credentials names to status; a gate of version 1 refuses the hello, and
+// the server replaces it.
+const ProtocolVersion = 2
 
 // MaxMessageBytes bounds one message, the newline included. set_state carries
 // every gated shed's policy (each at most 1,024 entries), so the bound is
@@ -185,11 +189,38 @@ func setStateBound(p *SetStateParams, limit int) (int, error) {
 			return 0, fmt.Errorf("control: set_state: %s: %w", addr, err)
 		}
 		bound += shedOverhead + len(addr.String()) + len(ident) + encodedBound(st.Policy)
+		secrets, err := secretsBytes(st)
+		if err != nil {
+			return 0, fmt.Errorf("control: set_state: %s: %w", addr, err)
+		}
+		bound += secrets
 		if bound > limit {
 			break
 		}
 	}
 	return bound, nil
+}
+
+// secretsBytes is the encoded size of a shed's credentials and ca members
+// (their member names included). A marshal error carries no value: the
+// members marshal from strings.
+func secretsBytes(st gate.ShedState) (int, error) {
+	n := 0
+	if st.Credentials != nil {
+		b, err := json.Marshal(st.Credentials)
+		if err != nil {
+			return 0, errors.New("credentials do not encode")
+		}
+		n += len(`,"credentials":`) + len(b)
+	}
+	if st.CA != nil {
+		b, err := json.Marshal(st.CA)
+		if err != nil {
+			return 0, errors.New("ca does not encode")
+		}
+		n += len(`,"ca":`) + len(b)
+	}
+	return n, nil
 }
 
 // encodedBound bounds the bytes json.Marshal writes for raw: compacting
@@ -422,9 +453,11 @@ func DecodeStatusResult(raw json.RawMessage) (*StatusResult, error) {
 }
 
 // checkSetStateMembers checks set_state's member names: generation and
-// sheds at the top, each address once in sheds, identity and policy in each
-// shed, name, created_at and id in each identity, each exactly once and
-// spelled exactly. The policy is the gate's to parse.
+// sheds at the top, each address once in sheds, identity, policy,
+// credentials and ca in each shed, name, created_at and id in each
+// identity, cert and key in a ca, each exactly once and spelled exactly.
+// The policy is the gate's to parse; credentials decode strictly on their
+// own (gate.CredentialSet).
 func checkSetStateMembers(raw []byte) error {
 	top, err := objectMembers(raw, "generation", "sheds")
 	if err != nil {
@@ -439,13 +472,23 @@ func checkSetStateMembers(raw []byte) error {
 		return fmt.Errorf("sheds: %w", err)
 	}
 	for addr, st := range byAddr {
-		shed, err := objectMembers(st, "identity", "policy")
+		// Checked here, so that the decoder's own error (which quotes the
+		// key) is never reached.
+		if _, err := netip.ParseAddr(addr); err != nil {
+			return errors.New("sheds: a member that is not an IP address")
+		}
+		shed, err := objectMembers(st, "identity", "policy", "credentials", "ca")
 		if err != nil {
 			return fmt.Errorf("sheds[%s]: %w", addr, err)
 		}
 		if ident, ok := shed["identity"]; ok {
 			if _, err := objectMembers(ident, "name", "created_at", "id"); err != nil {
 				return fmt.Errorf("sheds[%s].identity: %w", addr, err)
+			}
+		}
+		if ca, ok := shed["ca"]; ok && !bytes.Equal(bytes.TrimSpace(ca), []byte("null")) {
+			if _, err := objectMembers(ca, "cert", "key"); err != nil {
+				return fmt.Errorf("sheds[%s].ca: %w", addr, err)
 			}
 		}
 	}
@@ -461,39 +504,11 @@ func exactMembers(data []byte, allowed ...string) error {
 
 // objectMembers reads data as one JSON object and returns its members. A
 // name given twice is refused, and so, when allowed is not empty, is a name
-// that is not exactly one of allowed (case variants included).
+// that is not exactly one of allowed (case variants included). The errors
+// quote no name that is not allowed (strictjson): a value misplaced as a
+// key never reaches an error.
 func objectMembers(data []byte, allowed ...string) (map[string]json.RawMessage, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return nil, errors.New("not a JSON object")
-	}
-	out := map[string]json.RawMessage{}
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		name, _ := tok.(string)
-		if len(allowed) > 0 && !slices.Contains(allowed, name) {
-			return nil, fmt.Errorf("unknown member %q", name)
-		}
-		if _, dup := out[name]; dup {
-			return nil, fmt.Errorf("member %q given twice", name)
-		}
-		var v json.RawMessage
-		if err := dec.Decode(&v); err != nil {
-			return nil, err
-		}
-		out[name] = v
-	}
-	if _, err := dec.Token(); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return strictjson.Members(data, allowed...)
 }
 
 // strictDecode decodes exactly one JSON value with no unknown member.
@@ -504,7 +519,7 @@ func strictDecode(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return err
+		return strictjson.Clean(err) // never a quoted value or name
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("trailing data after the value")

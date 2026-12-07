@@ -232,9 +232,15 @@ def item_problems(item: Mapping) -> list[str]:
     return problems
 
 
-def canned(items: Sequence[Mapping], problems: Sequence[Mapping] = ()) -> dict:
-    """The reference source's `--items` document: `{"items", "problems"}`."""
-    return {"items": [dict(i) for i in items], "problems": [dict(p) for p in problems]}
+def canned(items: Sequence[Mapping], problems: Sequence[Mapping] = (),
+           gate: Optional[Sequence[Mapping]] = None) -> dict:
+    """The reference source's `--items` document: `{"items", "problems"}`,
+    and `gate` (contract version 3's gate credentials, sent as written on a
+    version 3 stream only) when given."""
+    doc = {"items": [dict(i) for i in items], "problems": [dict(p) for p in problems]}
+    if gate is not None:
+        doc["gate"] = [dict(g) for g in gate]
+    return doc
 
 
 def item_target(item: Mapping) -> str:
@@ -927,12 +933,36 @@ class SourceIdentity:
     machine_name: str
 
 
+def refuse_fixture_version(path: Union[str, Path]) -> str:
+    """The contract version a refuse fixture's answer is written in."""
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    version = (doc.get("answer") or {}).get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise ValueError(f"{path}: the fixture's answer names no version")
+    return str(version)
+
+
 def refsource_argv(binary: Union[str, Path], ident: SourceIdentity, *, items_file: Optional[str] = None,
                    refuse_fixture: Optional[str] = None, silent: bool = False, delay: Optional[float] = None,
                    twice: bool = False, second_connection: bool = False, answer_machine_id: Optional[str] = None,
-                   answer_cert: Optional[tuple[str, str]] = None, once: bool = False) -> list[str]:
+                   answer_cert: Optional[tuple[str, str]] = None, once: bool = False,
+                   versions: Optional[str] = None, versions_twice: bool = False,
+                   answer_version: Optional[Union[str, int]] = None, gate_on_v2: bool = False,
+                   answer_reasons: Optional[Sequence[str]] = None,
+                   gate_github_token_file: Optional[str] = None, gate_github_login: Optional[str] = None,
+                   gate_model_key_file: Optional[str] = None, gate_model_variable: Optional[str] = None,
+                   gate_host_map: Optional[Mapping[str, str]] = None) -> list[str]:
     """The reference source's command line
-    (internal/delivery/refsource/cmd/shed-provision-ref/main.go)."""
+    (internal/delivery/refsource/cmd/shed-provision-ref/main.go).
+
+    Contract version 3: `versions` is the X-Shed-Delivery-Versions header
+    (the source's default `2,3`; `"none"` sends none), `versions_twice`
+    sends it twice, `answer_version` writes another version into each
+    answer, `gate_on_v2` sends gate credentials on version 2 (the negative
+    control), `answer_reasons` answers only those reasons (an empty list:
+    none), and the `gate_*` arguments add the built-in GitHub token and
+    model key gate credentials, their hosts moved by `gate_host_map`."""
     if items_file and refuse_fixture:
         raise ValueError("canned items or a refuse fixture, not both")
     argv = [str(binary), "--server", ident.url, "--cert", ident.cert_file, "--key", ident.key_file,
@@ -941,6 +971,11 @@ def refsource_argv(binary: Union[str, Path], ident: SourceIdentity, *, items_fil
         argv += ["--items", items_file]
     if refuse_fixture:
         argv += ["--refuse-fixture", refuse_fixture]
+        if versions is None:
+            # The fixture's answer is sent as it is, so the stream offers only
+            # its version: a version 2 fixture on a stream that offered 3 is
+            # asked in version 3 and refused on its version, not its rule.
+            versions = refuse_fixture_version(refuse_fixture)
     if silent:
         argv.append("--silent")
     if delay:
@@ -955,6 +990,26 @@ def refsource_argv(binary: Union[str, Path], ident: SourceIdentity, *, items_fil
         argv += ["--answer-cert", answer_cert[0], "--answer-key", answer_cert[1]]
     if once:
         argv.append("--once")
+    if versions is not None:
+        argv += ["--versions", versions]
+    if versions_twice:
+        argv.append("--versions-twice")
+    if answer_version is not None:
+        argv += ["--answer-version", str(answer_version)]
+    if gate_on_v2:
+        argv.append("--gate-on-v2")
+    if answer_reasons is not None:
+        argv += ["--answer-reasons", ",".join(answer_reasons)]
+    if gate_github_token_file:
+        argv += ["--gate-github-token-file", gate_github_token_file]
+    if gate_github_login:
+        argv += ["--gate-github-login", gate_github_login]
+    if gate_model_key_file:
+        argv += ["--gate-model-key-file", gate_model_key_file]
+    if gate_model_variable:
+        argv += ["--gate-model-variable", gate_model_variable]
+    if gate_host_map:
+        argv += ["--gate-host-map", ",".join(f"{k}={v}" for k, v in gate_host_map.items())]
     return argv
 
 

@@ -1,0 +1,50 @@
+{
+  "name": "gate-placeholder-never-completes-a-value",
+  "description": "A value followed by fifteen z, and another value that is q and fifteen z; the shed's placeholder for the first ends in q: read as one separator byte, it does not complete the second.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "Fixture-Order-0001zzzzzzzzzzzzzzz",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "one",
+        "value": "Fixture-Order-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "qz",
+        "value": "qzzzzzzzzzzzzzzz",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "placeholders": {
+    "one": "shedgate_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbq"
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

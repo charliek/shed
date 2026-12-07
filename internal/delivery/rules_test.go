@@ -1,6 +1,8 @@
 package delivery
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -181,8 +183,34 @@ func TestRuleStatus(t *testing.T) {
 			t.Errorf("%s: %d, want %d", r, r.Status(), want)
 		}
 	}
-	if len(Rules) != 48 {
-		t.Errorf("%d rules", len(Rules))
+	if len(RulesV2) != 48 || len(RulesV3Added) != 14 || len(RulesV3) != 62 {
+		t.Errorf("%d version 2 rules, %d added, %d version 3 rules", len(RulesV2), len(RulesV3Added), len(RulesV3))
+	}
+	if !slices.Equal(Rules, RulesV3) {
+		t.Errorf("Rules is not the version 3 list")
+	}
+	for _, r := range RulesV3Added {
+		if slices.Contains(RulesV2, r) || !ValidRule(r) {
+			t.Errorf("%s: in version 2 %v, valid %v", r, slices.Contains(RulesV2, r), ValidRule(r))
+		}
+	}
+	// Version 3's list is version 2's with the gate rules in their pinned
+	// places: gate_too_many_credentials after too_many_problems, the rest
+	// after bad_problem_message.
+	var back []Rule
+	for _, r := range RulesV3 {
+		if !slices.Contains(RulesV3Added, r) {
+			back = append(back, r)
+		}
+	}
+	if !slices.Equal(back, RulesV2) {
+		t.Errorf("version 3 without its additions is not version 2's list")
+	}
+	if i := slices.Index(RulesV3, RuleGateTooManyCredentials); i < 1 || RulesV3[i-1] != RuleTooManyProblems {
+		t.Errorf("gate_too_many_credentials is not after too_many_problems")
+	}
+	if i := slices.Index(RulesV3, RuleGateBadName); i < 1 || RulesV3[i-1] != RuleBadProblemMessage {
+		t.Errorf("gate_bad_name is not after bad_problem_message")
 	}
 }
 
@@ -253,6 +281,50 @@ func TestParseRecordStrict(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := ParseRecord([]byte(c.body)); (err == nil) != c.ok {
 				t.Errorf("err %v, want ok %v", err, c.ok)
+			}
+		})
+	}
+}
+
+// TestVersion2LocationsKeepTheirVocabulary (branch review #9): version 2's
+// vocabulary is unchanged by version 3, so a version 3 name (gate, rules,
+// host, ...) in an answer to a version 2 request is written * in the
+// refusal's location, as it always was; in an answer to a version 3
+// request it is written as itself.
+func TestVersion2LocationsKeepTheirVocabulary(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	gate := `[{"name":"forge","value":"SENTINELgateValueQQQQ","rules":[{"host":"api.example.test","header":"Authorization","scheme":"bearer"}]}]`
+	cases := []struct {
+		name       string
+		body       string
+		rule       Rule
+		v2, v3     string // the location under each version
+		v3Accepted bool
+	}{
+		{"gate at the top", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"gate":` + gate + `}`, RuleUnknownMember, "*", "", true},
+		{"rules at the top", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"rules":1}`, RuleUnknownMember, "*", "rules", false},
+		{"host twice at the top", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"host":1,"host":2}`, RuleDuplicateMember, "*", "host", false},
+		{"scheme null", `{"version":%d,"id":"` + id + `","items":[],"problems":[],"scheme":null}`, RuleNullValue, "*", "scheme", false},
+		{"username in a problem", `{"version":%d,"id":"` + id + `","items":[],"problems":[{"provider":"p","message":"m","username":"u"}]}`, RuleUnknownMember, "problems[0].*", "problems[0].username", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, r := ParseAnswer([]byte(fmt.Sprintf(c.body, 2)), &Request{ID: id, Version: Version})
+			if r == nil || r.Rule != c.rule || r.Where != c.v2 {
+				t.Fatalf("version 2: got %v, want %s at %s", r, c.rule, c.v2)
+			}
+			if got, want := r.Error(), "refused: "+string(c.rule)+" at "+c.v2; got != want {
+				t.Fatalf("version 2: %q, want %q", got, want)
+			}
+			_, r = ParseAnswer([]byte(fmt.Sprintf(c.body, 3)), &Request{ID: id, Version: VersionGate})
+			if c.v3Accepted {
+				if r != nil {
+					t.Fatalf("version 3: refused %v", r)
+				}
+				return
+			}
+			if r == nil || r.Rule != c.rule || r.Where != c.v3 {
+				t.Fatalf("version 3: got %v, want %s at %s", r, c.rule, c.v3)
 			}
 		})
 	}

@@ -23,6 +23,18 @@ func requestShed(meta *Metadata) delivery.RequestShed {
 	return config.DeliveryRequestShed(meta.Name, meta.ID, delivery.BackendVZ, meta.Repo, localDirOf(meta.ProjectMounts, meta.LandingDir), meta.LandingDir)
 }
 
+// RequestShedOf is the named shed as a delivery request names it, read
+// from its metadata without its lifecycle lock: the start and refresh
+// requests of plan 045 (delivery.ValuesRequester), whose answer the
+// gate-credential manager checks again under the lock before applying it.
+func (c *Client) RequestShedOf(name string) (delivery.RequestShed, error) {
+	meta, err := LoadMetadata(c.cfg.InstanceDir, name)
+	if err != nil {
+		return delivery.RequestShed{}, err
+	}
+	return requestShed(meta), nil
+}
+
 // localDirOf is the --local-dir host directory of a shed's mounts: the one
 // mounted at the landing directory ("" for none).
 func localDirOf(mounts []config.MountConfig, landing string) string {
@@ -111,5 +123,7 @@ func (c *Client) LoadShed(ctx context.Context, name string, mintID bool) (*orche
 			meta.Delivery = rec
 			return meta.SaveDurable(c.cfg.InstanceDir)
 		},
+		GateCredentials:   c.gcred.Store(),
+		EnsureTermination: c.ensureTermination(name),
 	}, nil
 }

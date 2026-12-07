@@ -19,6 +19,8 @@ import (
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
 	"github.com/charliek/shed/internal/netpolicy"
 	"github.com/charliek/shed/internal/plugin"
@@ -100,6 +102,9 @@ type Client struct {
 	// gate runs this server's gate for its gated sheds (nil: none can run;
 	// a zero-value Client in tests).
 	gate gateRunner
+	// gcred is its sheds' gate credentials and CAs (plan 045; nil in a
+	// zero-value Client: none).
+	gcred *lifecycle.Manager
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
 	// procRoot is where the network policy reads this server's VM processes
@@ -147,6 +152,7 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 		client.resolvConf = "/etc/resolv.conf"
 	}
 	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway(), egress)
+	client.gcred = newGateCredentials(client)
 	client.gate = newGate(client, netMgr.Gateway(), egress)
 
 	// Load existing instances to populate CID and IP maps
@@ -387,6 +393,10 @@ func (c *Client) Close() error {
 	closeP9ServerSet(servers)
 
 	c.credMgr.Close()
+	// The gate-credential work ends first: nothing is asked or applied
+	// after it, and a fail-closed push or close under way (an owner
+	// change) runs to its end before the gate is left to the next server.
+	c.gcred.Close()
 	// The gate keeps running (plan 043 Q2); the next server adopts it.
 	if c.gate != nil {
 		c.gate.Close()
@@ -790,6 +800,14 @@ func (c *Client) CreateShed(ctx context.Context, req config.CreateShedRequest) (
 	if err := config.ValidateShedOwnership(req.Owner, req.User); err != nil {
 		return nil, err
 	}
+	// The request's network (the API always writes the effective mode); ""
+	// (a non-API caller) is the server's network.default_profile, never
+	// silently open, and is written back so every later step of the create
+	// (the clone's env_file decision above all) sees the mode the shed gets,
+	// as on VZ.
+	if req.Network == "" {
+		req.Network = c.serverCfg.NetworkDefaultProfile()
+	}
 
 	if req.FromSnapshot != "" {
 		if req.Image != "" || req.Repo != "" {
@@ -810,8 +828,9 @@ func (c *Client) CreateShed(ctx context.Context, req config.CreateShedRequest) (
 		return nil, err
 	}
 	// The delivery steps take the lifecycle lock one at a time, never
-	// across the wait for a source.
-	return pending.Run(ctx, c), nil
+	// across the wait for a source. A gated shed whose gate credentials
+	// could not be set up fails the create (plan 045).
+	return pending.Run(ctx, c)
 }
 
 // createLocked runs the create up to its delivery steps under the shed's
@@ -1119,9 +1138,12 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	c.UnregisterInstance(name, meta.CID, meta.IPAddress)
 
 	backend.Status(ctx, "Removing volume...")
+	// The instance directory holds the gate credentials' metadata and the
+	// gate CA's key file (plan 045): they go with it.
 	if err := meta.Delete(c.cfg.InstanceDir); err != nil {
 		return fmt.Errorf("failed to delete instance: %w", err)
 	}
+	c.gcred.Forget(incOf(meta))
 
 	if err := DeleteUpper(c.cfg.UppersDir, name); err != nil {
 		log.Printf("Warning: failed to delete upper layer for %s: %v", name, err)
@@ -1135,12 +1157,32 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 // not own it — same contract as CreateShed). All platform-specific
 // behavior lives in fcStarter; see internal/backend/orchestrator/
 // start.go for the lifecycle contract.
+//
+// A gated shed's start has a stage after the lock is released (plan 045
+// A1): its gate CA installed in the guest and a start request for its gate
+// credentials' values (lifecycle.Manager.AfterStart, which takes the lock
+// again, for the boot this start began: a stop or start in between ends
+// it). It never fails the start.
 func (c *Client) StartShed(ctx context.Context, name string) (*config.Shed, error) {
+	sh, boot, err := c.startShedLocked(ctx, name)
+	if err == nil && sh != nil && isGated(sh.NetworkProfile) {
+		c.gcred.AfterStart(ctx, gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt}, boot)
+	}
+	return sh, err
+}
+
+// startShedLocked starts the shed under its lock, and returns the boot it
+// began for its gate credentials (read under the lock).
+func (c *Client) startShedLocked(ctx context.Context, name string) (*config.Shed, uint64, error) {
 	defer c.acquireCreateLock(name)()
 	if err := c.checkIdentityLocked(ctx, name); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return orchestrator.StartShed(ctx, &fcStarter{c: c}, orchestrator.StartRequest{Name: name})
+	sh, err := orchestrator.StartShed(ctx, &fcStarter{c: c}, orchestrator.StartRequest{Name: name})
+	if err != nil || sh == nil {
+		return sh, 0, err
+	}
+	return sh, c.gcred.Boot(gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt}), nil
 }
 
 // StopShed stops a running shed.

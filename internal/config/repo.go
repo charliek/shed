@@ -37,6 +37,19 @@ func ExpandRepoShorthand(repo string) string {
 	return repo
 }
 
+// ExpandRepoShorthandFor is ExpandRepoShorthand for a shed of network mode
+// gated or not: a gated shed's owner/repo shorthand is the HTTPS URL
+// (https://github.com/owner/repo.git), which the gate can serve with a gate
+// credential, where an SSH URL would need a key in the shed (plan 045 G13,
+// A16). Every other form passes through unchanged, as ExpandRepoShorthand
+// leaves it.
+func ExpandRepoShorthandFor(repo string, gated bool) string {
+	if gated && repo != "" && !strings.Contains(repo, "://") && !strings.HasPrefix(repo, "git@") && repoShorthandRegex.MatchString(repo) {
+		return "https://github.com/" + repo + ".git"
+	}
+	return ExpandRepoShorthand(repo)
+}
+
 // RepoDirName returns the directory name `git clone <repo>` would create: the
 // last path segment of the URL with a trailing ".git" removed. It mirrors git's
 // own default-directory logic for the URL forms shed accepts (https://, git://,

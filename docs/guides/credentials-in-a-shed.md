@@ -8,6 +8,8 @@ This guide says what each provider delivers, how to sign in to AWS and to a cont
 
 A usable credential is **inside the shed while it runs.** Anything in the shed can read it: your own commands, the repository's install hook, and any coding agent you run there. There is no signing check and no approval step any more, so nothing stops a process in the shed from using, copying or printing what you delivered. Files are written `0600` (or `0400`) for the shed user, and they are plain files: they are in snapshots, and on a stopped cloud shed's disk.
 
+The exception is a credential [held at the gate](credentials-at-the-gate.md): in a `gated` shed the shed holds a placeholder, and the value stays on the server. That has limits of its own, which the guide states.
+
 Decide what a shed holds the way you would decide what to put on a shared build machine:
 
 - Deliver the least that does the job, and prefer a key made for sheds over your personal one.
@@ -65,7 +67,7 @@ With the providers above on and a connected source, a new shed can:
 - pull secrets from your envsecrets bucket with your envsecrets login;
 - use any other credential you named in `files` or an env file.
 
-Network reach is still set by the shed's [network mode](../reference/network.md): a credential in the shed is readable by anything in the shed, and the mode decides where that can send it. A `none` shed (Firecracker) is the strongest limit on where a delivered credential can go; an `isolated` shed keeps it off the host and the local network but not off the internet.
+Network reach is still set by the shed's [network mode](../reference/network.md): a credential in the shed is readable by anything in the shed, and the mode decides where that can send it. To keep a GitHub token or a model key out of the shed altogether, see [Credentials at the gate](credentials-at-the-gate.md). A `none` shed (Firecracker) is the strongest limit on where a delivered credential can go; an `isolated` shed keeps it off the host and the local network but not off the internet.
 
 ## Where this fails
 

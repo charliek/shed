@@ -79,7 +79,7 @@ def test_the_status_matches_the_servers_documents(nmock):
     with nmock._lock:
         nmock.network_audit = True
         nmock.network_gate["box"] = {"state": "refused",
-                                     "reason": 'policy: the field "paths" needs TLS termination'}
+                                     "reason": 'policy: an entry with paths or methods must name an exact host, not a wildcard'}
     assert _get(nmock, "/api/sheds/box/network") == (200, _fixture("shed-gated-audit-refused.json"))
     with nmock._lock:
         nmock.network_gate["box"] = {"state": "down",

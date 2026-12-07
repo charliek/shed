@@ -1,0 +1,1010 @@
+package gatecred
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charliek/shed/internal/gate/policy"
+)
+
+var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+func newTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	root := t.TempDir()
+	s := NewStore(func(name string) string { return filepath.Join(root, name) })
+	return s, root
+}
+
+func mkdir(t *testing.T, root, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sentinelValue is a value that must never be on disk or in an error.
+const sentinelValue = "sentinel-gate-value-0123456789"
+
+func meta(name, host string) Meta {
+	return Meta{Name: name, Placeholder: "shedgate_" + (name + strings.Repeat("a", 32))[:32],
+		Rules: []policy.CredentialRule{{Host: host, Header: "Authorization", Scheme: policy.SchemeBearer}}}
+}
+
+func TestReplaceAndReadBack(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh store (a server restart) reads it back; values are unknown.
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	o, m, err := s2.Credentials(inc)
+	if err != nil || o != owner || len(m) != 1 || m[0].Name != "github" {
+		t.Fatalf("read back %+v %+v %v", o, m, err)
+	}
+	if loaded, _ := s2.Values(inc); loaded {
+		t.Fatal("values loaded after a restart")
+	}
+	// Another incarnation of the name never reads it.
+	if _, m, _ := s2.Credentials(Incarnation{Name: "box", CreatedAt: t0.Add(time.Second)}); len(m) != 0 {
+		t.Fatal("another incarnation read the file")
+	}
+	fi, err := os.Stat(filepath.Join(root, "box", FileName))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode %v %v", fi, err)
+	}
+	// A bad credential is refused, naming nothing else.
+	bad := meta("github", "api.example.test")
+	bad.Placeholder = "short"
+	if err := s.Replace(inc, owner, []Meta{bad}); err == nil {
+		t.Fatal("a bad placeholder accepted")
+	}
+}
+
+func TestLoadSequence(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	a, b := s.Begin(inc), s.Begin(inc)
+	// The newer answer applies; the older one after it does not.
+	if !s.Load(inc, b, []Value{{Name: "github", Value: sentinelValue}, {Name: "unknown", Value: sentinelValue}}) {
+		t.Fatal("newer answer not applied")
+	}
+	if s.Load(inc, a, []Value{{Name: "model", Value: sentinelValue}}) {
+		t.Fatal("older answer applied after a newer one")
+	}
+	loaded, v := s.Values(inc)
+	if !loaded || len(v) != 1 || v[0].Name != "github" {
+		t.Fatalf("values %v (names not in the metadata are dropped)", v)
+	}
+	// A whole-set replace: an empty answer clears.
+	c := s.Begin(inc)
+	if !s.Load(inc, c, nil) {
+		t.Fatal("empty answer not applied")
+	}
+	if loaded, v := s.Values(inc); !loaded || len(v) != 0 {
+		t.Fatalf("after an empty answer %v %v", loaded, v)
+	}
+	// A stop makes an outstanding request stale.
+	d := s.Begin(inc)
+	s.Drop(inc)
+	if s.Load(inc, d, []Value{{Name: "github", Value: sentinelValue}}) {
+		t.Fatal("a request from before a stop applied")
+	}
+	// After a stop the values are known to be none (plan 045 A6): never
+	// unknown, so no push asks the gate to keep them.
+	if loaded, v := s.Values(inc); !loaded || len(v) != 0 {
+		t.Fatalf("after a stop: loaded %v, %d values", loaded, len(v))
+	}
+	// Only a fresh store (a server restart) has them unknown.
+	if loaded, _ := NewStore(func(name string) string { return filepath.Join(root, name) }).Values(inc); loaded {
+		t.Fatal("a new store knows the values")
+	}
+	// A value never reaches the file, and prints redacted.
+	data, _ := os.ReadFile(filepath.Join(root, "box", FileName))
+	if bytes.Contains(data, []byte(sentinelValue)) {
+		t.Fatal("a value on disk")
+	}
+	if out := fmt.Sprintf("%v %+v %#v %s", Value{Name: "x", Value: sentinelValue}, Secret(sentinelValue), Secret(sentinelValue), Secret(sentinelValue)); strings.Contains(out, sentinelValue) {
+		t.Fatalf("a value printed: %s", out)
+	}
+}
+
+func TestHeldAsksOnce(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	// After a server restart with the gate alive: the gate holds it, no
+	// refresh.
+	if s.Held(inc, []string{"github"}) {
+		t.Fatal("a refresh while the gate holds every value")
+	}
+	if st, _ := s.Snapshot(inc); len(st.Held) != 1 {
+		t.Fatalf("held %v", st.Held)
+	}
+	// Both restarted: missing, one refresh, then no more until answered.
+	if !s.Held(inc, nil) {
+		t.Fatal("no refresh for a missing value")
+	}
+	if s.Held(inc, nil) {
+		t.Fatal("a second refresh while the first is out")
+	}
+	// A start that sends its own request asks nothing more.
+	s.Boot(inc, true)
+	if s.Held(inc, nil) {
+		t.Fatal("a refresh beside a start request")
+	}
+}
+
+func TestCA(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	now := t0
+	s.SetClock(func() time.Time { return now })
+	changed, err := s.EnsureCA(inc)
+	if err != nil || !changed {
+		t.Fatalf("first CA: %v %v", changed, err)
+	}
+	cert, key, ok := s.CA(inc)
+	if !ok {
+		t.Fatal("no CA")
+	}
+	blk, _ := pem.Decode([]byte(cert))
+	c, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := c.PublicKey.(*ecdsa.PublicKey)
+	if !c.IsCA || !c.BasicConstraintsValid || c.MaxPathLen != 0 || !c.MaxPathLenZero || len(c.SubjectKeyId) == 0 ||
+		pub == nil || pub.Curve != elliptic.P256() || len(c.PermittedDNSDomains) != 0 || c.PermittedDNSDomainsCritical {
+		t.Fatalf("certificate %+v", c)
+	}
+	if got := c.NotAfter.Sub(now); got < CAValidity-time.Minute || got > CAValidity+time.Minute {
+		t.Fatalf("validity %v", got)
+	}
+	kf := filepath.Join(root, "box", KeyFileName)
+	fi, err := os.Stat(kf)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file %v %v", fi, err)
+	}
+	// The key file holds the certificate and its key, written together.
+	onDisk, _ := os.ReadFile(kf)
+	if string(onDisk) != cert+string(key) {
+		t.Fatal("key file differs")
+	}
+	// The key is only in its own file: never in the metadata.
+	data, _ := os.ReadFile(filepath.Join(root, "box", FileName))
+	if bytes.Contains(data, []byte("PRIVATE KEY")) || bytes.Contains(data, []byte(key)) {
+		t.Fatal("the key in the metadata file")
+	}
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", key, key, key), "PRIVATE") {
+		t.Fatal("the key printed")
+	}
+	// Not renewed with more than 90 days left; renewed with less.
+	now = t0.Add(CAValidity - RenewBefore - 24*time.Hour)
+	if changed, _ := s.EnsureCA(inc); changed {
+		t.Fatal("renewed early")
+	}
+	now = t0.Add(CAValidity - RenewBefore + 24*time.Hour)
+	if changed, err := s.EnsureCA(inc); !changed || err != nil {
+		t.Fatalf("not renewed: %v", err)
+	}
+	if c2, _, _ := s.CA(inc); c2 == cert {
+		t.Fatal("same certificate after renewal")
+	}
+	// A restart reads the CA back; a fork (another incarnation, its own
+	// directory) has none.
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if _, _, ok := s2.CA(inc); !ok {
+		t.Fatal("CA not read back")
+	}
+	mkdir(t, root, "fork")
+	if _, _, ok := s2.CA(Incarnation{Name: "fork", CreatedAt: t0.Add(time.Hour)}); ok {
+		t.Fatal("a fork has a CA")
+	}
+	// Clear (an owner change) keeps the CA, drops the credentials.
+	if err := s2.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Clear(inc); err != nil {
+		t.Fatal(err)
+	}
+	if o, m, _ := s2.Credentials(inc); len(m) != 0 || o != (Owner{}) {
+		t.Fatal("credentials kept after a clear")
+	}
+	if _, _, ok := s2.CA(inc); !ok {
+		t.Fatal("CA lost on a clear")
+	}
+	var rec record
+	data, _ = os.ReadFile(filepath.Join(root, "box", FileName))
+	if err := json.Unmarshal(data, &rec); err != nil || rec.CACert == "" {
+		t.Fatalf("record %v", err)
+	}
+}
+
+// The install script, run under sh with its paths in a temporary root and
+// update-ca-certificates a stub that appends the certificate to the bundle
+// (or fails while told to): it writes the certificate and the six
+// variables, runs the update only when needed, replaces a symlink (to a
+// file or a directory) at either destination rather than following it,
+// repairs a run whose update failed, and refuses input that is not a
+// certificate.
+func TestInstallScript(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	count := filepath.Join(root, "updates")
+	failFlag := filepath.Join(root, "fail-update")
+	bundle := filepath.Join(root, BundlePath)
+	crt := filepath.Join(root, CertPath)
+	envf := filepath.Join(root, EnvPath)
+	stub := "#!/bin/sh\nset -e\necho x >> " + count + "\n[ -e " + failFlag + " ] && exit 1\nmkdir -p " + filepath.Dir(bundle) + "\ncat " + crt + " >> " + bundle + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "update-ca-certificates"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	moved := func(v string) string {
+		for _, p := range []string{"/usr/local/share/", "/etc/environment.d/", "/etc/ssl/certs/"} {
+			v = strings.ReplaceAll(v, p, root+p)
+		}
+		return v
+	}
+	script := moved(InstallScript())
+	run := func(in string) error {
+		cmd := execCommand("/bin/sh", "-c", script, "shed-gate-install")
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
+		cmd.Stdin = strings.NewReader(in)
+		return cmd.Run()
+	}
+	certA := "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+	certB := "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n"
+	certC := "-----BEGIN CERTIFICATE-----\nCCCC\n-----END CERTIFICATE-----\n"
+	updates := func() int {
+		b, _ := os.ReadFile(count)
+		return strings.Count(string(b), "x")
+	}
+	if err := run(certA); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(crt); string(b) != certA {
+		t.Fatalf("cert %q", b)
+	}
+	env, _ := os.ReadFile(envf)
+	for _, v := range EnvVars {
+		if !strings.Contains(string(env), moved(v)+"\n") {
+			t.Errorf("env file lacks %s", v)
+		}
+	}
+	if updates() != 1 {
+		t.Fatalf("updates %d", updates())
+	}
+	// Idempotent: the same certificate, already in the bundle, runs no
+	// update.
+	if err := run(certA); err != nil || updates() != 1 {
+		t.Fatalf("second run: %v updates %d", err, updates())
+	}
+	// A symlink to a directory at either destination is replaced, and
+	// nothing lands in the directory it points at.
+	for _, dst := range []string{crt, envf} {
+		dir := filepath.Join(root, "elsewhere-"+filepath.Base(dst))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(dst)
+		if err := os.Symlink(dir, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(certB); err != nil {
+		t.Fatal(err)
+	}
+	for _, dst := range []string{crt, envf} {
+		if fi, err := os.Lstat(dst); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("%s is not a file now: %v", dst, err)
+		}
+		if ents, _ := os.ReadDir(filepath.Join(root, "elsewhere-"+filepath.Base(dst))); len(ents) != 0 {
+			t.Fatalf("the install wrote into the symlink's directory: %v", ents)
+		}
+	}
+	// A symlink to a file: replaced, its target untouched.
+	target := filepath.Join(root, "elsewhere")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(crt)
+	if err := os.Symlink(target, crt); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(certB); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Fatal("the symlink was followed")
+	}
+	// A run whose update fails after the certificate is written fails; the
+	// next run repairs the bundle although the certificate is unchanged.
+	if err := os.WriteFile(failFlag, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(certC); err == nil {
+		t.Fatal("a failed update reported success")
+	}
+	_ = os.Remove(failFlag)
+	n := updates()
+	if err := run(certC); err != nil || updates() != n+1 {
+		t.Fatalf("the retry did not repair the bundle: %v (updates %d -> %d)", err, n, updates())
+	}
+	if b, _ := os.ReadFile(bundle); !strings.Contains(string(b), "CCCC") {
+		t.Fatal("the bundle lacks the certificate after the retry")
+	}
+	// Not a certificate: refused.
+	if err := run("not a certificate"); err == nil {
+		t.Fatal("non-certificate input accepted")
+	}
+	// The argv: sudo, sh -c, the script, nothing secret.
+	argv := InstallArgv()
+	if argv[0] != "sudo" || argv[len(argv)-3] != "-c" || argv[len(argv)-2] != InstallScript() || strings.Contains(InstallScript(), "/dev/stdin") {
+		t.Fatalf("argv %q", argv[:4])
+	}
+}
+
+// A metadata file that cannot be read (here: a directory in its place) is
+// an error, never read as empty: EnsureCA makes no key and Replace and
+// Clear write nothing over it, and once it reads again it is read, not a
+// cached empty entry.
+func TestReadErrorNeverOverwrites(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	good := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if err := good.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "box", FileName)
+	saved, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(file, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Credentials(inc); err == nil {
+		t.Fatal("an unreadable file read as none")
+	}
+	if _, err := s.EnsureCA(inc); err == nil {
+		t.Fatal("EnsureCA made a CA over an unreadable file")
+	}
+	if _, err := os.Stat(filepath.Join(root, "box", KeyFileName)); err == nil {
+		t.Fatal("a key was written")
+	}
+	if err := s.Replace(inc, owner, nil); err == nil {
+		t.Fatal("Replace wrote over an unreadable file")
+	}
+	if err := s.Clear(inc); err == nil {
+		t.Fatal("Clear reported success over an unreadable file")
+	}
+	// Readable again: read, not cached as empty.
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o, m, err := s.Credentials(inc)
+	if err != nil || o != owner || len(m) != 1 {
+		t.Fatalf("after the file reads again: %+v %+v %v", o, m, err)
+	}
+}
+
+// C2 final F7: a CA key file that cannot be read (other than missing) is
+// an error, never read as no CA and never cached: EnsureCA makes no new
+// key over it; a missing key file, or one that does not hold the record's
+// certificate (a write cut short), is no CA, and a new one is made.
+func TestCAKeyReadError(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if _, err := s.EnsureCA(inc); err != nil {
+		t.Fatal(err)
+	}
+	kf := filepath.Join(root, "box", KeyFileName)
+	saved, _ := os.ReadFile(kf)
+	if err := os.Remove(kf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(kf, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if _, err := s2.Snapshot(inc); err == nil {
+		t.Fatal("an unreadable key file read as no CA")
+	}
+	if _, err := s2.EnsureCA(inc); err == nil {
+		t.Fatal("EnsureCA made a key over an unreadable key file")
+	}
+	if fi, err := os.Stat(kf); err != nil || !fi.IsDir() {
+		t.Fatal("the key file was replaced")
+	}
+	// Readable again: read, not cached as no CA.
+	if err := os.Remove(kf); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(kf, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s2.CA(inc); !ok {
+		t.Fatal("the CA was not read once readable")
+	}
+	// A key file of another certificate (a write cut short): no CA, and a
+	// new one is made.
+	s3, root3 := newTestStore(t)
+	mkdir(t, root3, "box")
+	if _, err := s3.EnsureCA(inc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "box", KeyFileName), mustRead(t, filepath.Join(root3, "box", KeyFileName)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s4 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if _, _, ok := s4.CA(inc); ok {
+		t.Fatal("a key file of another certificate read as the CA")
+	}
+	if changed, err := s4.EnsureCA(inc); err != nil || !changed {
+		t.Fatalf("no new CA over a mismatched key file: %v", err)
+	}
+	// A missing key file: no CA, a new one made.
+	if err := os.Remove(filepath.Join(root, "box", KeyFileName)); err != nil {
+		t.Fatal(err)
+	}
+	s5 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if changed, err := s5.EnsureCA(inc); err != nil || !changed {
+		t.Fatalf("no new CA for a missing key file: %v", err)
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Round 3 item 7: Unpushed marks the values applied whatever newer request
+// is out (an older answer accepted late), and Pushed of those values (by
+// their sequence number) takes it back; of other values it does not.
+func TestUnpushedAndPushed(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	older := s.Begin(inc)
+	newer := s.Begin(inc)
+	if !s.Load(inc, older, []Value{{Name: "github", Value: sentinelValue}}) {
+		t.Fatal("the older answer was not applied")
+	}
+	s.Unpushed(inc, older)
+	st, _ := s.Snapshot(inc)
+	if !st.Unpushed || len(st.Held) != 0 {
+		t.Fatalf("after a failed push of an older answer: %+v", st)
+	}
+	if !s.Pending(inc, newer) || s.Pending(inc, older) {
+		t.Fatal("the newer request is not the one due")
+	}
+	s.Pushed(inc, newer) // not the values applied
+	if st, _ := s.Snapshot(inc); !st.Unpushed {
+		t.Fatal("a push of other values took the failed one back")
+	}
+	s.Pushed(inc, older)
+	if st, _ := s.Snapshot(inc); st.Unpushed || len(st.Held) != 1 {
+		t.Fatalf("after an acknowledged push of the values: %+v", st)
+	}
+}
+
+// Round 3 item 1: a Clear whose write fails clears the record in memory
+// all the same and returns the error; the next write of the record (here
+// WritePending, once the directory is writable) writes the cleared one.
+func TestClearFailsClosedInMemory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "box")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if err := s.Clear(inc); err == nil {
+		t.Fatal("Clear into a read-only directory returned nil")
+	}
+	if owner, metas, _ := s.Credentials(inc); len(metas) != 0 || owner != (Owner{}) {
+		t.Fatalf("in memory after the failed write: %+v %d", owner, len(metas))
+	}
+	fresh := func() int {
+		_, metas, _ := NewStore(func(name string) string { return filepath.Join(root, name) }).Credentials(inc)
+		return len(metas)
+	}
+	if n := fresh(); n != 1 {
+		t.Fatalf("on disk: %d", n)
+	}
+	if err := s.Clear(inc); err == nil {
+		t.Fatal("a second Clear did not try the pending write")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WritePending(inc); err != nil {
+		t.Fatal(err)
+	}
+	if n := fresh(); n != 0 {
+		t.Fatalf("on disk after the pending write: %d", n)
+	}
+	if err := s.WritePending(inc); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Round 4 item 1: a request not sent while the gate credentials were
+// withheld is owed; a start request owed stays one, TakeOwed forgets it,
+// and a boot or a request sent (Begin) ends it. Withheld lists the
+// incarnations withheld or owed.
+func TestOwedRequests(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Withheld()) != 0 {
+		t.Fatal("withheld before any push")
+	}
+	s.Owe(inc, ReasonStart)
+	s.Owe(inc, ReasonRefresh)
+	if got := s.Withheld(); len(got) != 1 || !got[0].Same(inc) {
+		t.Fatalf("Withheld = %v", got)
+	}
+	if r, ok := s.TakeOwed(inc); !ok || r != ReasonStart {
+		t.Fatalf("TakeOwed = %q %v, want the start request", r, ok)
+	}
+	if _, ok := s.TakeOwed(inc); ok || len(s.Withheld()) != 0 {
+		t.Fatal("the owed request was not forgotten")
+	}
+	s.Owe(inc, ReasonRefresh)
+	s.Begin(inc)
+	if _, ok := s.TakeOwed(inc); ok {
+		t.Fatal("a request sent left one owed")
+	}
+	s.Owe(inc, ReasonStart)
+	s.SetWithheld(inc, true)
+	s.Boot(inc, false)
+	if _, ok := s.TakeOwed(inc); ok || len(s.Withheld()) != 0 {
+		t.Fatal("a boot left a request owed or the shed withheld")
+	}
+}
+
+// C6 items 1 and 5: a provision's request (Asking) is for the boot it
+// began in, and its failure is sequenced with the other requests: it shows
+// as the source offline only while nothing newer was begun or applied.
+func TestAskingIsSequenced(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(inc, false)
+	if err := s.SetNotAsked(inc, true); err != nil {
+		t.Fatal(err)
+	}
+	boot := s.BootOf(inc)
+
+	// Another boot: nothing changes.
+	if _, err := s.Asking(inc, boot+1); !errors.Is(err, ErrBootChanged) {
+		t.Fatalf("Asking for another boot: %v", err)
+	}
+	if st, _ := s.Snapshot(inc); !st.NotAsked {
+		t.Fatal("the mark was cleared for another boot")
+	}
+
+	// A provision's request, then a refresh begun and answered after it:
+	// the provision's late failure does not show, and its answer is no
+	// longer current (C6 round 2, item 2).
+	seq, err := s.Asking(inc, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Current(inc, seq) {
+		t.Fatal("the provision's request is not current")
+	}
+	newer := s.Begin(inc)
+	if !s.Current(inc, seq) {
+		t.Fatal("a newer request begun (not applied) made the provision's stale")
+	}
+	if !s.Load(inc, newer, []Value{{Name: "github", Value: sentinelValue}}) {
+		t.Fatal("the newer answer was not loaded")
+	}
+	if s.Current(inc, seq) {
+		t.Fatal("the provision's request is current after a newer answer was applied")
+	}
+	s.Failed(inc, seq)
+	if st, _ := s.Snapshot(inc); st.Offline {
+		t.Fatal("the provision's late failure overwrote a newer answer")
+	}
+
+	// A provision's request with nothing newer: its failure shows.
+	seq, err = s.Asking(inc, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Failed(inc, seq)
+	if st, _ := s.Snapshot(inc); !st.Offline {
+		t.Fatal("the provision's failure was not recorded")
+	}
+
+	// A boot since: its failure is stale.
+	seq, _ = s.Asking(inc, boot)
+	s.Boot(inc, false)
+	s.Failed(inc, seq)
+	if st, _ := s.Snapshot(inc); st.Offline {
+		t.Fatal("a failure from an earlier boot shows")
+	}
+	if s.BootOf(inc) == boot {
+		t.Fatal("a boot did not move the boot")
+	}
+}
+
+// C6 round 2, item 1: a provision's request admitted for dispatch (Asking)
+// leaves the not_asked mark, on disk and in memory, until it is answered or
+// definitely gets none (Asked): a server that stops in between reads the
+// boot as not asked. Asked for another boot changes nothing; a clear that
+// cannot be written leaves the mark.
+func TestAskingKeepsTheMarkUntilAsked(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(inc, false)
+	if err := s.SetNotAsked(inc, true); err != nil {
+		t.Fatal(err)
+	}
+	boot := s.BootOf(inc)
+	restarted := func() *Store { return NewStore(func(string) string { return filepath.Join(root, "box") }) }
+
+	if _, err := s.Asking(inc, boot); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.Snapshot(inc); !st.NotAsked {
+		t.Fatal("Asking cleared the mark in memory")
+	}
+	if st, _ := restarted().Snapshot(inc); !st.NotAsked {
+		t.Fatal("Asking cleared the mark on disk")
+	}
+	if restarted().Held(inc, nil) {
+		t.Fatal("a server restarted while the request was out would refresh")
+	}
+
+	if err := s.Asked(inc, boot+1); !errors.Is(err, ErrBootChanged) {
+		t.Fatalf("Asked for another boot: %v", err)
+	}
+	s.SetWriteFault(func(string) error { return errors.New("injected") })
+	if err := s.Asked(inc, boot); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("Asked with a failing write: %v", err)
+	}
+	if st, _ := s.Snapshot(inc); !st.NotAsked {
+		t.Fatal("a failed clear cleared the mark in memory")
+	}
+	if st, _ := restarted().Snapshot(inc); !st.NotAsked {
+		t.Fatal("a failed clear cleared the mark on disk")
+	}
+	s.SetWriteFault(nil)
+	if err := s.Asked(inc, boot); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := restarted().Snapshot(inc); st.NotAsked {
+		t.Fatal("Asked did not write the clear")
+	}
+	if !restarted().Held(inc, nil) {
+		t.Fatal("a server restarted after the answer would not refresh")
+	}
+}
+
+// C6 round 2, item 1: Asking returns an error reading the record, whatever
+// the mark in memory: nothing is asked for a record that cannot be read.
+func TestAskingReadError(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	// A record that cannot be read (a directory in its place: root too).
+	if err := os.Mkdir(filepath.Join(root, "box", FileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Asking(inc, s.BootOf(inc)); err == nil {
+		t.Fatal("Asking over an unreadable record asked")
+	}
+}
+
+// C6 round 2, item 3: the not_asked mark is read and written apart from
+// the CA: a CA key file that cannot be read does not stop a script key's
+// start from saving it; the CA's error still shows where the CA is used.
+// A record that cannot be written is an error (an injected fault: root
+// too).
+func TestSetNotAskedWithAnUnreadableCA(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnsureCA(inc); err != nil {
+		t.Fatal(err)
+	}
+	// A server restarted with the key file unreadable (a directory in its
+	// place).
+	key := filepath.Join(root, "box", KeyFileName)
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(key, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s = NewStore(func(string) string { return filepath.Join(root, "box") })
+	if _, err := s.EnsureCA(inc); err == nil {
+		t.Fatal("EnsureCA over an unreadable key file")
+	}
+
+	s.SetWriteFault(func(string) error { return errors.New("injected") })
+	if err := s.SetNotAsked(inc, true); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("SetNotAsked with a failing write: %v", err)
+	}
+	s.SetWriteFault(nil)
+	if err := s.SetNotAsked(inc, true); err != nil {
+		t.Fatalf("SetNotAsked with an unreadable CA: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "box", FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	if err := json.Unmarshal(data, &rec); err != nil || !rec.NotAsked || rec.CACert == "" || len(rec.Credentials) != 1 {
+		t.Fatalf("record after the mark: %+v, %v", rec, err)
+	}
+	if _, err := s.Snapshot(inc); err == nil {
+		t.Fatal("the CA's error no longer shows")
+	}
+	// The key file readable again: the mark is in the record read.
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := NewStore(func(string) string { return filepath.Join(root, "box") }).Snapshot(inc); !st.NotAsked {
+		t.Fatal("the mark was not kept")
+	}
+}
+
+// Branch review #1: a value never follows its credential's name to other
+// rules. A delivery that rebinds a name (another host) drops the value held
+// for it at Replace, while an unchanged credential keeps its own; after a
+// server restart (values unknown) a gate that dropped the rebound value
+// under keep reports it missing, and a refresh is asked for.
+func TestReplaceDropsAValueWhoseBindingChanged(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test"), meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}}) {
+		t.Fatal("not loaded")
+	}
+	// The same rules in another order, or the same credential again, keep it.
+	same := meta("github", "old.example.test")
+	same.Rules = append(same.Rules, policy.CredentialRule{Host: "two.example.test", Header: "Authorization", Scheme: policy.SchemeBearer})
+	if err := s.Replace(inc, owner, []Meta{same, meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, v := s.Values(inc); len(v) != 1 || v[0].Name != "model" {
+		t.Fatalf("a rule added kept %v", v)
+	}
+	if !s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}}) {
+		t.Fatal("not loaded")
+	}
+	reordered := same
+	reordered.Rules = []policy.CredentialRule{same.Rules[1], same.Rules[0]}
+	if err := s.Replace(inc, owner, []Meta{reordered, meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, v := s.Values(inc); len(v) != 2 {
+		t.Fatalf("the same rules reordered dropped a value: %v", v)
+	}
+	// The same name, another host: its value goes, model's stays.
+	if err := s.Replace(inc, owner, []Meta{meta("github", "new.example.test"), meta("model", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, v := s.Values(inc)
+	if !loaded || len(v) != 1 || v[0].Name != "model" {
+		t.Fatalf("after a rebind the values are %v", v)
+	}
+	// A server restart: the gate kept model only (it dropped github under
+	// keep, its rules having changed): a refresh is asked for.
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if !s2.Held(inc, []string{"model"}) {
+		t.Fatal("no refresh asked for the rebound credential's missing value")
+	}
+}
+
+// Branch review #1: a delivery's metadata and values are one change
+// (ReplaceAndLoad), and a push reads them as one (Gate): the new rules
+// with the new values. A stale request's values are not loaded (and the
+// metadata is written all the same, as Replace then Load did).
+func TestReplaceAndLoadIsOneChange(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
+	seq := s.Begin(inc)
+	loaded, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	if err != nil || !loaded {
+		t.Fatalf("loaded %v err %v", loaded, err)
+	}
+	g, err := s.Gate(inc)
+	if err != nil || !g.Loaded || g.Seq != seq || len(g.Credentials) != 1 || g.Credentials[0].Rules[0].Host != "new.example.test" ||
+		len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
+		t.Fatalf("gate %+v err %v", g, err)
+	}
+	// A stale request (seq already applied): the metadata changes, the
+	// values do not load, and the old value does not follow the rebind.
+	loaded, _, err = s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "third.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "late"}})
+	if err != nil || loaded {
+		t.Fatalf("a stale load: loaded %v err %v", loaded, err)
+	}
+	g, _ = s.Gate(inc)
+	if g.Credentials[0].Rules[0].Host != "third.example.test" || len(g.Values) != 0 {
+		t.Fatalf("gate after a stale load %+v", g)
+	}
+	// A record that cannot be written changes nothing.
+	s.SetWriteFault(func(string) error { return errors.New("disk full") })
+	if _, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "fourth.example.test")}, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}}); err == nil {
+		t.Fatal("a failed write reported success")
+	}
+	s.SetWriteFault(nil)
+	g, _ = s.Gate(inc)
+	if g.Credentials[0].Rules[0].Host != "third.example.test" || len(g.Values) != 0 {
+		t.Fatalf("gate after a failed write %+v", g)
+	}
+}
+
+// Branch review (neon #4): a delivery's replace makes every request out
+// stale (a start's or refresh's begun after the delivery's own): its answer
+// does not apply, its failure does not read offline, and it is not
+// pending; the delivery's values are numbered by the number returned, so
+// a failed push of them is still recorded.
+func TestReplaceMakesTheRequestsOutStale(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(func(n string) string { return filepath.Join(root, n) })
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	provision := s.Begin(inc)
+	refresh := s.Begin(inc)
+	loaded, applied, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")},
+		provision, []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}})
+	if err != nil || !loaded || applied != refresh {
+		t.Fatalf("loaded %v applied %d (want %d) err %v", loaded, applied, refresh, err)
+	}
+	if s.Current(inc, refresh) || s.Load(inc, refresh, []Value{{Name: "github", Value: sentinelValue + "old"}}) {
+		t.Fatal("the refresh begun before the replace may still apply")
+	}
+	s.Failed(inc, refresh)
+	if st, _ := s.Snapshot(inc); st.Offline {
+		t.Fatal("the stale refresh's failure reads offline")
+	}
+	if _, v := s.Values(inc); len(v) != 2 {
+		t.Fatalf("values %d after the stale refresh", len(v))
+	}
+	s.Unpushed(inc, applied)
+	if st, _ := s.Snapshot(inc); !st.Unpushed {
+		t.Fatal("a failed push of the delivery's values is not recorded")
+	}
+	// A plain replace makes a request out stale as well.
+	later := s.Begin(inc)
+	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Current(inc, later) {
+		t.Fatal("a request out over a replace may still apply")
+	}
+}
+
+// Branch re-review (G5): a push built while a delivery's ReplaceAndLoad is
+// in progress (a reader parked inside the transaction, between its replace
+// and its load) waits for the whole change: it does not read until the
+// load is done, and then reads the new rules with the new value, never the
+// new rules alone (the old value dropped, the new one not loaded yet).
+func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(func(n string) string { return filepath.Join(root, n) })
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "local"}
+	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
+	seq := s.Begin(inc)
+	read := make(chan Gate, 1)
+	s.replaced = func() {
+		go func() {
+			g, _ := s.Gate(inc)
+			read <- g
+		}()
+		select {
+		case <-read:
+			t.Error("a reader read the store between the replace and the load")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	loaded, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	if err != nil || !loaded {
+		t.Fatalf("loaded %v err %v", loaded, err)
+	}
+	if t.Failed() {
+		return
+	}
+	select {
+	case g := <-read:
+		if len(g.Credentials) != 1 || g.Credentials[0].Rules[0].Host != "new.example.test" {
+			t.Fatalf("the parked reader read the rules %+v", g.Credentials)
+		}
+		if len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
+			t.Fatalf("the parked reader read the new rules with %d value(s), not the new value", len(g.Values))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parked reader never read")
+	}
+}

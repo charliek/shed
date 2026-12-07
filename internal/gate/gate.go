@@ -4,8 +4,11 @@
 // (internal/gate/policy):
 //
 //   - TLS (redirected port 443): reads the server name from the ClientHello,
-//     resolves it itself, dials, and passes the bytes through untouched. It
-//     never terminates TLS.
+//     resolves it itself, dials, and passes the bytes through untouched;
+//     except for a host one of the shed's gate credentials binds (plan
+//     045), which it terminates with a leaf of the shed's own CA, checks
+//     request by request, swaps the credential's placeholder for its value
+//     in, and sends on over TLS of its own (terminate.go).
 //   - HTTP (redirected port 80): checks every request on a connection, and
 //     dials exactly the name and port it checked.
 //   - TCP (every other redirected port): admits an address and port only
@@ -20,6 +23,7 @@ package gate
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +36,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/charliek/shed/internal/gate/gatetest"
 )
 
 // DefaultPorts are the gate's ports (plan 043 R5), on the bridge's gateway
@@ -217,6 +223,10 @@ type Config struct {
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	// Logf logs the gate's own trouble (default: nothing).
 	Logf func(format string, args ...any)
+	// UpstreamExtraRoots are trusted, besides the host's system roots, for
+	// the upstream of a terminated connection (plan 045): tests, and the
+	// gatetest build's network.gate.test.roots. Release builds set none.
+	UpstreamExtraRoots []*x509.Certificate
 
 	// beforeRead, when set (tests), runs in each listener's loop before it
 	// waits for a connection or datagram.
@@ -280,6 +290,14 @@ type Gate struct {
 
 	// hooks are the reservations' test hooks (nil in production).
 	hooks resHooks
+
+	// rootsOnce and roots: the upstream roots of terminated connections,
+	// read at the first one (upstreamRoots).
+	rootsOnce sync.Once
+	roots     *x509.CertPool
+	// certNow is the clock leaves are signed by: the real one (the guest
+	// checks them by it), whatever Config.Now is; tests change it.
+	certNow func() time.Time
 }
 
 // New checks cfg and returns a gate that has bound nothing yet.
@@ -355,6 +373,7 @@ func New(cfg Config) (*Gate, error) {
 		perSrc:     map[netip.Addr]int{},
 		unknownLog: map[netip.Addr]time.Time{},
 		errc:       make(chan error, 8),
+		certNow:    time.Now,
 	}
 	g.res = &resolver{upstreams: slices.Clone(cfg.Upstreams), timeout: lim.UpstreamDNSTimeout, guard: g.guard, nextOnServfail: cfg.NextUpstreamOnServfail}
 	g.ctx, g.cancel = context.WithCancel(context.Background())
@@ -656,9 +675,18 @@ func (g *Gate) Close() error {
 		for t := range g.conns {
 			kills = append(kills, t)
 		}
+		var ups []*upstream
+		for _, s := range g.sheds {
+			if s.up != nil {
+				ups = append(ups, s.up)
+			}
+		}
 		g.mu.Unlock()
 		for _, t := range kills {
 			t.kill()
+		}
+		for _, u := range ups {
+			u.close()
 		}
 	})
 	g.wg.Wait()
@@ -682,6 +710,21 @@ func (g *Gate) dial(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
 		return g.cfg.DialContext(ctx, "tcp4", ap.String())
 	}
 	d := net.Dialer{Control: g.guard.control}
+	return d.DialContext(ctx, "tcp4", ap.String())
+}
+
+// dialExempt connects to ap without the guard: only for a gatetest
+// build's fixed name (dialName), never otherwise.
+func (g *Gate) dialExempt(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+	if !gatetest.Built() {
+		return nil, &guardError{addr: ap, detail: "no test seam in this build"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.lim.DialTimeout)
+	defer cancel()
+	if g.cfg.DialContext != nil {
+		return g.cfg.DialContext(ctx, "tcp4", ap.String())
+	}
+	var d net.Dialer
 	return d.DialContext(ctx, "tcp4", ap.String())
 }
 
@@ -711,6 +754,25 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 	}
 	reason := ReasonUpstreamUnreachable
 	var last netip.AddrPort
+	if a, ok := gatetest.Host(name); ok {
+		// The gatetest build's fixed name (plan 045 G16; never in a
+		// release): its address is exempt from the guard for this name
+		// only, and a mapped port replaces the one asked for (a fake
+		// upstream on a high port of the server's host).
+		p := uint16(port)
+		if mp := gatetest.Port(name); mp != 0 {
+			p = mp
+		}
+		ap := netip.AddrPortFrom(a, p)
+		c, err := g.dialExempt(ctx, ap)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ap, ReasonRevoked
+			}
+			return nil, ap, ReasonUpstreamUnreachable
+		}
+		return c, ap, ""
+	}
 	for _, a := range res.addrs {
 		ap := netip.AddrPortFrom(a, uint16(port))
 		last = ap

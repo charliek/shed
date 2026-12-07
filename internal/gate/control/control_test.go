@@ -97,8 +97,10 @@ func sampleState(t *testing.T) SetStateParams {
 }
 
 func TestGoldenMessages(t *testing.T) {
-	golden(t, "hello_request", encodeReq(t, 1, CallHello, HelloParams{Protocol: ProtocolVersion}))
-	golden(t, "hello_result", encodeResult(t, 1, HelloResult{Protocol: ProtocolVersion, Build: "v0.14.0", Instance: "3f9a1c0e"}))
+	// Version 1's hello, as it was (plan 045 keeps the old goldens; version
+	// 2's are TestGoldenMessagesV2's).
+	golden(t, "hello_request", encodeReq(t, 1, CallHello, HelloParams{Protocol: 1}))
+	golden(t, "hello_result", encodeResult(t, 1, HelloResult{Protocol: 1, Build: "v0.14.0", Instance: "3f9a1c0e"}))
 	golden(t, "set_state_request", encodeReq(t, 2, CallSetState, sampleState(t)))
 	golden(t, "set_state_result", encodeResult(t, 2, SetStateResult{Generation: 7, Closed: 2, Sheds: map[netip.Addr]gate.ShedResult{
 		mustAddr("172.30.0.5"):  {State: gate.ShedLoaded},
@@ -154,6 +156,22 @@ func TestSetStateRoundTrip(t *testing.T) {
 	}
 }
 
+// A malformed created_at, a value of the wrong type or a misplaced value as
+// a key is never quoted in a decoding error.
+func TestDecodingErrorsQuoteNothing(t *testing.T) {
+	const s = "SENTINELcontrol0123456789"
+	for _, raw := range []string{
+		`{"generation":1,"sheds":{"127.0.0.1":{"identity":{"name":"a","created_at":"` + s + `"},"policy":{}}}}`,
+		`{"generation":"` + s + `","sheds":{}}`,
+		`{"generation":1,"sheds":{"127.0.0.1":{"identity":{"name":"a","` + s + `":1},"policy":{}}}}`,
+	} {
+		_, err := DecodeSetStateParams([]byte(raw))
+		if err == nil || strings.Contains(err.Error(), "SENTINEL") {
+			t.Fatalf("%s: %v", raw, err)
+		}
+	}
+}
+
 func TestStrictDecoding(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -163,7 +181,7 @@ func TestStrictDecoding(t *testing.T) {
 		{"unknown request member", func() error {
 			_, err := DecodeRequest([]byte(`{"id":1,"call":"status","extra":1}`))
 			return err
-		}, "unknown member \"extra\""},
+		}, "an unknown member"},
 		{"no call", func() error {
 			_, err := DecodeRequest([]byte(`{"id":1}`))
 			return err
@@ -171,7 +189,7 @@ func TestStrictDecoding(t *testing.T) {
 		{"trailing data", func() error {
 			_, err := DecodeRequest([]byte(`{"id":1,"call":"status"} {}`))
 			return err
-		}, "trailing"},
+		}, "malformed JSON"},
 		{"not an object", func() error {
 			_, err := DecodeRequest([]byte(`[1]`))
 			return err
@@ -179,19 +197,19 @@ func TestStrictDecoding(t *testing.T) {
 		{"unknown set_state member", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{},"mode":"x"}`))
 			return err
-		}, "unknown member \"mode\""},
+		}, "an unknown member"},
 		{"unknown shed member", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{},"rules":[]}}}`))
 			return err
-		}, "sheds[172.30.0.5]: unknown member \"rules\""},
+		}, "sheds[172.30.0.5]: an unknown member"},
 		{"unknown identity member", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z","owner":"x"},"policy":{}}}}`))
 			return err
-		}, "sheds[172.30.0.5].identity: unknown member \"owner\""},
+		}, "sheds[172.30.0.5].identity: an unknown member"},
 		{"bad address", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{"shed-a":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{}}}}`))
 			return err
-		}, "ParseAddr"},
+		}, "not an IP address"},
 		{"generation 0", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":0,"sheds":{}}`))
 			return err
@@ -209,7 +227,7 @@ func TestStrictDecoding(t *testing.T) {
 		{"an address twice", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":9,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{}},"172.30.0.5":{"identity":{"name":"b","created_at":"2026-12-03T10:04:05Z"},"policy":{}}}}`))
 			return err
-		}, `sheds: member "172.30.0.5" given twice`},
+		}, `sheds: a member given twice`},
 		{"a policy twice", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":9,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1},"policy":{}}}}`))
 			return err
@@ -221,15 +239,15 @@ func TestStrictDecoding(t *testing.T) {
 		{"Sheds", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":9,"Sheds":{}}`))
 			return err
-		}, `unknown member "Sheds"`},
+		}, `an unknown member`},
 		{"sheds and Sheds", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":9,"sheds":{},"SHEDS":{}}`))
 			return err
-		}, `unknown member "SHEDS"`},
+		}, `an unknown member`},
 		{"Policy", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":9,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"Policy":{}}}}`))
 			return err
-		}, `unknown member "Policy"`},
+		}, `an unknown member`},
 		{"two calls", func() error {
 			_, err := DecodeRequest([]byte(`{"id":1,"call":"status","call":"set_state"}`))
 			return err
@@ -237,7 +255,7 @@ func TestStrictDecoding(t *testing.T) {
 		{"Call", func() error {
 			_, err := DecodeRequest([]byte(`{"id":1,"Call":"status"}`))
 			return err
-		}, `unknown member "Call"`},
+		}, `an unknown member`},
 		{"two results", func() error {
 			_, err := DecodeResponse([]byte(`{"id":1,"result":{},"result":{}}`))
 			return err
@@ -257,7 +275,7 @@ func TestStrictDecoding(t *testing.T) {
 		{"negative generation", func() error {
 			_, err := DecodeSetStateParams([]byte(`{"generation":-1,"sheds":{}}`))
 			return err
-		}, "cannot unmarshal"},
+		}, "a member of the wrong type"},
 		{"response with both", func() error {
 			_, err := DecodeResponse([]byte(`{"id":1,"result":{},"error":{"code":"internal","message":"x"}}`))
 			return err
@@ -269,11 +287,11 @@ func TestStrictDecoding(t *testing.T) {
 		{"unknown status member", func() error {
 			_, err := DecodeStatusResult([]byte(`{"generation":1,"sheds":{},"x":1}`))
 			return err
-		}, "unknown field"},
+		}, "an unknown member"},
 		{"unknown set_state result member", func() error {
 			_, err := DecodeSetStateResult([]byte(`{"generation":1,"sheds":{},"closed":0,"x":1}`))
 			return err
-		}, "unknown field"},
+		}, "an unknown member"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -288,12 +306,12 @@ func TestStrictDecoding(t *testing.T) {
 // A policy is opaque to the channel: its members are the gate's to refuse,
 // one shed at a time, not a reason to refuse the whole state.
 func TestPolicyIsOpaque(t *testing.T) {
-	p, err := DecodeSetStateParams([]byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated","allow":[],"credentials":[]}}}}`))
+	p, err := DecodeSetStateParams([]byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/a/./b"]}]}}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := policy.Parse(p.Sheds[mustAddr("172.30.0.5")].Policy); !errors.Is(err, policy.ErrNeedsTermination) {
-		t.Fatalf("the gate's parse: %v", err)
+	if _, err := policy.Parse(p.Sheds[mustAddr("172.30.0.5")].Policy); err == nil {
+		t.Fatal("the gate's parse accepted a dot segment")
 	}
 }
 
@@ -442,4 +460,122 @@ func mustRequest(t *testing.T, id uint64, call string, params any) *Request {
 		t.Fatal(err)
 	}
 	return req
+}
+
+// A fixed CA for the version 2 goldens: the control channel carries the
+// members as strings and never parses them (the gate does).
+var goldenCA = gate.CAMaterial{
+	Cert: "-----BEGIN CERTIFICATE-----\nTUlJQmdvbGRlbmNlcnQ=\n-----END CERTIFICATE-----\n",
+	Key:  "-----BEGIN EC PRIVATE KEY-----\nU0VOVElORUxrZXk=\n-----END EC PRIVATE KEY-----\n",
+}
+
+func sampleStateV2(t *testing.T) SetStateParams {
+	pol, err := json.Marshal(policy.Policy{Version: 1, Mode: policy.ModeGated, Allow: []policy.Entry{{Host: "api.example.test"}},
+		Credentials: []policy.Credential{{Name: "forge", Placeholder: "shedgate_abcdefghijklmnopqrstuvwxyz234567",
+			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return SetStateParams{Generation: 8, Sheds: map[netip.Addr]gate.ShedState{
+		mustAddr("172.30.0.5"): {Identity: alpha, Policy: pol,
+			Credentials: &gate.CredentialSet{Values: []gate.CredentialValue{{Name: "forge", Value: "SENTINELvalue0000000000"}}}, CA: &goldenCA},
+		mustAddr("172.30.0.12"): {Identity: bravo, Policy: pol, Credentials: &gate.CredentialSet{Keep: true}, CA: &goldenCA},
+	}}
+}
+
+// Version 2 (plan 045): hello carries 2; set_state carries credentials
+// ("keep" or a list) and ca beside the policy; status lists names only.
+func TestGoldenMessagesV2(t *testing.T) {
+	if ProtocolVersion != 2 {
+		t.Fatalf("ProtocolVersion %d", ProtocolVersion)
+	}
+	golden(t, "hello_request_v2", encodeReq(t, 1, CallHello, HelloParams{Protocol: ProtocolVersion}))
+	golden(t, "hello_result_v2", encodeResult(t, 1, HelloResult{Protocol: ProtocolVersion, Build: "v0.15.0", Instance: "3f9a1c0e"}))
+	golden(t, "set_state_credentials_request_v2", encodeReq(t, 2, CallSetState, sampleStateV2(t)))
+	golden(t, "status_credentials_result_v2", encodeResult(t, 4, StatusResult{Generation: 8, Sheds: map[netip.Addr]gate.ShedStatus{
+		mustAddr("172.30.0.5"): {Identity: alpha, State: gate.ShedLoaded, Connections: 1, Credentials: []string{"forge"}},
+	}}))
+}
+
+func TestSetStateCredentialsRoundTrip(t *testing.T) {
+	msg := encodeReq(t, 2, CallSetState, sampleStateV2(t))
+	req, err := DecodeRequest(msg[:len(msg)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeSetStateParams(req.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := got.Sheds[mustAddr("172.30.0.5")], got.Sheds[mustAddr("172.30.0.12")]
+	if a.Credentials == nil || a.Credentials.Keep || len(a.Credentials.Values) != 1 || a.Credentials.Values[0].Value != "SENTINELvalue0000000000" {
+		t.Fatalf("alpha %v", a.Credentials)
+	}
+	if b.Credentials == nil || !b.Credentials.Keep || b.CA == nil || b.CA.Key != goldenCA.Key {
+		t.Fatalf("bravo %v %v", b.Credentials, b.CA)
+	}
+	// Absent members stay absent (nil: the empty set, no CA).
+	p, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Sheds[mustAddr("172.30.0.5")]; s.Credentials != nil || s.CA != nil {
+		t.Fatalf("%v %v", s.Credentials, s.CA)
+	}
+}
+
+// A malformed credentials or ca member refuses the message, and the error
+// carries no value or key.
+func TestSetStateCredentialsStrict(t *testing.T) {
+	shed := func(extra string) []byte {
+		return []byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"}` + extra + `}}}`)
+	}
+	for name, extra := range map[string]string{
+		"another word":   `,"credentials":"SENTINELword"`,
+		"an object":      `,"credentials":{"name":"a","value":"SENTINELvalue0000000"}`,
+		"unknown member": `,"credentials":[{"name":"a","value":"SENTINELvalue0000000","x":1}]`,
+		"no value":       `,"credentials":[{"name":"a"}]`,
+		"value twice":    `,"credentials":[{"name":"a","value":"SENTINELvalue0000000","value":"SENTINELvalue0000001"}]`,
+		"ca unknown":     `,"ca":{"cert":"c","key":"SENTINELkey","extra":1}`,
+		"ca key twice":   `,"ca":{"cert":"c","key":"SENTINELkey","key":"SENTINELkey"}`,
+		"ca not object":  `,"ca":"SENTINELkey"`,
+		"shed unknown":   `,"secrets":"SENTINEL"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeSetStateParams(shed(extra))
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if strings.Contains(err.Error(), "SENTINEL") {
+				t.Fatalf("the error says a value: %v", err)
+			}
+		})
+	}
+}
+
+// The size bound counts the credentials and ca members.
+func TestSetStateBoundCountsSecrets(t *testing.T) {
+	p := sampleStateV2(t)
+	n, err := setStateBound(&p, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := encodeReq(t, 2, CallSetState, p)
+	if n < len(msg)-64 {
+		t.Fatalf("bound %d under the message's %d bytes", n, len(msg))
+	}
+	big := make([]gate.CredentialValue, 64)
+	for i := range big {
+		big[i] = gate.CredentialValue{Name: strings.Repeat("n", 60) + string(rune('a'+i%26)), Value: gate.Secret(strings.Repeat("v", gate.MaxValueLen))}
+	}
+	s := p.Sheds[mustAddr("172.30.0.5")]
+	s.Credentials = &gate.CredentialSet{Values: big}
+	p.Sheds[mustAddr("172.30.0.5")] = s
+	m, err := setStateBound(&p, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m-n < 64*gate.MaxValueLen {
+		t.Fatalf("the bound grew %d for %d bytes of values", m-n, 64*gate.MaxValueLen)
+	}
 }

@@ -97,6 +97,25 @@ type FenceReporter interface {
 	FenceShedState(sh *config.Shed) (state, reason string, ok bool)
 }
 
+// GateCredentialReporter is implemented by a backend that keeps gate
+// credentials for its sheds (Firecracker and VZ, plan 045): the network
+// route's "gate_credentials".
+type GateCredentialReporter interface {
+	// GateCredentialLines are sh's gate credentials: each one's name,
+	// hosts and state, never a value or a placeholder. nil for none.
+	GateCredentialLines(sh *config.Shed) []config.ShedGateCredential
+}
+
+// GateCredentialReporterOf returns b's GateCredentialReporter, seeing
+// through a Guard.
+func GateCredentialReporterOf(b Backend) (GateCredentialReporter, bool) {
+	if b == nil {
+		return nil, false
+	}
+	r, ok := unwrap(b).(GateCredentialReporter)
+	return r, ok
+}
+
 // NetworkPrechecker is implemented by a backend that can tell, before a
 // create starts, that the network mode it asks for cannot be enforced now
 // (Firecracker: its network rules held, or a gated shed on a server whose

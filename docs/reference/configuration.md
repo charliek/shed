@@ -520,7 +520,8 @@ shed can be created with fewer: `shed create --mounts none` or
 the shed and applies on every start, including an SSH auto-start; a selected
 name that is later removed from `mounts:` is skipped with a log line. A
 [service client](#service-clients)'s sheds get only its `server_mounts`
-(none by default).
+(none by default). A [gated](network.md#server-mounts) shed gets none unless they
+are named, so the server's own credential directories are not in the guest.
 
 **Common mounts:**
 
@@ -616,7 +617,7 @@ See [Extensions](extensions.md) for the full guide on the message bus, manifests
 
 ## Git
 
-When a shed is created with a `repo` whose URL uses SSH (e.g., `git@github.com:org/repo.git` or `ssh://git@host/path`), the server seeds the in-VM `~/.ssh/known_hosts` before invoking `git clone`. Without this, OpenSSH defaults to `StrictHostKeyChecking=yes` and rejects the connection with `Host key verification failed`. The `owner/repo` shorthand is expanded to `git@github.com:owner/repo.git`, so it goes through the same SSH path.
+When a shed is created with a `repo` whose URL uses SSH (e.g., `git@github.com:org/repo.git` or `ssh://git@host/path`), the server seeds the in-VM `~/.ssh/known_hosts` before invoking `git clone`. Without this, OpenSSH defaults to `StrictHostKeyChecking=yes` and rejects the connection with `Host key verification failed`. The `owner/repo` shorthand is expanded to `git@github.com:owner/repo.git`, so it goes through the same SSH path, except on a `gated` shed, where it is expanded to `https://github.com/owner/repo.git` (git over SSH needs a key in the shed and a port 22 rule, and is outside what [credentials at the gate](../guides/credentials-at-the-gate.md) covers).
 
 GitHub's published host keys (ED25519, ECDSA, RSA) are baked into the server binary and are always included. To trust additional hosts (GitLab, GitHub Enterprise, self-hosted Gitea, etc.), add their `known_hosts` lines to `git.extra_known_hosts`:
 
@@ -722,7 +723,7 @@ network:
 | `network.default_profile` | string | `open` | The mode a create that names none gets (`shed create` without `--network`): `open`, `isolated`, `gated` or `none`. A mode the backend does not enforce (`isolated`, `gated` or `none` on a VZ build without the network helper, that is any but Apple Silicon; `gated` or `none` on a remote server) is refused at load. A `gated` default with no `default_rules` answers `400 NETWORK_RULES_REQUIRED` to every create that names no sets |
 | `network.allow_cidrs` | list | `[]` | IPv4 CIDRs an isolated shed may reach although they fall in a blocked range (a LAN registry, say). Forwarded traffic only: they never open the host itself or other sheds. On VZ they apply to `isolated` only (never `gated` or `none`) and never open the Mac's own addresses, loopback or the helper's `192.168.127.0/24`. |
 | `network.default_rules` | list | `[]` | Rule-set names (built in or under `rule_sets`) a `gated` create gets when it names none. Each must be a set this server has: an unknown name is refused at load, as is a null element. |
-| `network.rule_sets` | map | `{}` | The server's own [rule sets](network.md#rule-sets), by name (`[a-z0-9][a-z0-9-]{0,39}`). Each holds `allow`, a list of `{host, ports}` entries (at most 256 per set, 64 sets). A set named like a built-in (`github`, `packages`, `containers`, `models`) replaces it whole, and the server logs that at start. `paths` and `methods` are refused at load, and so is any other key |
+| `network.rule_sets` | map | `{}` | The server's own [rule sets](network.md#rule-sets), by name (`[a-z0-9][a-z0-9-]{0,39}`). Each holds `allow`, a list of `{host, ports, paths, methods}` entries (at most 256 per set, 64 sets); `paths` and `methods` are optional and [limit a host to some requests](network.md#paths-and-methods). A set named like a built-in (`github`, `packages`, `containers`, `models`) replaces it whole, and the server logs that at start. Any other key is refused at load |
 | `network.gate.user` | string | `shed-gate` | Firecracker only; refused at load on a VZ server (its helper runs as the server's own user). The system user the gate runs as. Never `root`, and a plain system user name (lower-case letters, digits, `_` and `-`). `shed-server setup` creates it; without it a `gated` create answers `503 NETWORK_ENFORCEMENT_UNAVAILABLE` saying to run setup |
 | `network.gate.ports.http` | int | `15080` | Firecracker only; refused at load on a VZ server (the helper listens on no port). The gate's listening ports on the bridge's gateway address: `http` carries port 80, `tls` port 443, `tcp` every other TCP port, `dns` the DNS redirect (UDP and TCP). Each 1024 to 65535 (the gate runs without privilege); a server that can run a gate refuses a config where the four are not different from one another and from its own `http_port`, `https_port` and `ssh_port`. Two servers on one host share the bridge and its gateway address, so each needs its own four |
 | `network.gate.ports.tls` | int | `15443` | |
@@ -890,7 +891,7 @@ See [VZ Setup](../getting-started/vz-setup.md) for setup details.
 settings and credentials from the host (see [Firecracker Operations › Private
 Repository Access](fc-operations.md#private-repository-access)). They are not
 set in shell sessions, `shed exec`, or provisioning hooks, and a [service
-client](#service-clients)'s sheds never get them. On a server with
+client](#service-clients)'s sheds never get them, and neither does any `gated` shed (its clone could otherwise send the server's own token, which the gate would pass). On a server with
 [users](#users) only an admin's sheds get them; a user who is not an admin is
 not refused, the clone simply runs without them.
 

@@ -93,7 +93,34 @@ DEFAULT_INFO = {
 #   * activity: `GET /api/activity?since=&shed=&limit=` -> `{events, next}`.
 # `test_mockserver_delivery.py` holds the record and stream shapes to the contract's
 # own fixtures.
+#
+# Contract v3 (plan 045, P-B): a source names the versions it speaks on the stream's
+# GET (`X-Shed-Delivery-Versions`, never on an answer). As a v3 server
+# (`delivery_v3 = True`) the mock gives a stream whose GET carries exactly one
+# well-formed list naming 3 `X-Shed-Delivery-Version: 3` on its `200`; as a v2 server
+# (the default, like an older server or a header stripped in transit) it echoes
+# nothing. Either way each request carries its own `version`
+# (`push_delivery_request(version=3)`), which is what its answer is in.
 DELIVERY_STREAM_HEADER = "X-Shed-Delivery-Stream"
+DELIVERY_VERSIONS_HEADER = "X-Shed-Delivery-Versions"
+DELIVERY_VERSION_HEADER = "X-Shed-Delivery-Version"
+_DELIVERY_VERSIONS_RE = re.compile(r"^[1-9][0-9]{0,2}(,[1-9][0-9]{0,2}){0,15}$")
+
+
+def delivery_versions_name_3(lines: list[str]) -> bool:
+    """Whether a v3 server gives a stream whose GET carried these
+    `X-Shed-Delivery-Versions` lines v3 (P-B): exactly one line, a comma list of 1 to
+    16 numbers (1 to 3 digits, no leading zero, no spaces, none twice), at most 64
+    bytes, naming 3."""
+    if len(lines) != 1:
+        return False
+    v = lines[0]
+    if len(v.encode()) > 64 or not _DELIVERY_VERSIONS_RE.fullmatch(v):
+        return False
+    nums = v.split(",")
+    return len(set(nums)) == len(nums) and "3" in nums
+
+
 _DELIVERY_STREAM_PATH = "/api/delivery/requests"
 _DELIVERY_ANSWER_RE = re.compile(r"^/api/delivery/requests/([^/]+)$")
 _SHED_DOC_RE = re.compile(r"^/api/sheds/([^/]+)$")
@@ -535,6 +562,8 @@ class MockShedServer:
         self._dlv_refuse: list[tuple[int, dict]] = []
         # seconds between keepalive comments on an idle stream (the contract's 15).
         self.delivery_keepalive = 15.0
+        # a v3 server: echo `X-Shed-Delivery-Version: 3` to a GET naming 3 (P-B).
+        self.delivery_v3 = False
         # provision controls and the activity feed.
         self.provision_progress = ["stage1: delivered", "clone: done", "stage2: delivered",
                                   "install: done"]
@@ -1399,7 +1428,9 @@ class MockShedServer:
                 self._dlv_cond.wait(left)
 
     def delivery_streams(self) -> list[dict]:
-        """Every delivery stream opened, in order: `{id, machine_id, machine_name, at}`."""
+        """Every delivery stream opened, in order: `{id, machine_id, machine_name, at,
+        versions, version}` (`versions`: each `X-Shed-Delivery-Versions` line its GET
+        carried; `version`: 3 when it was given the echo, else 2)."""
         with self._dlv_cond:
             return [dict(s) for s in self._dlv_streams]
 
@@ -1433,9 +1464,11 @@ class MockShedServer:
                               repo: str | None = None, reason: str = "create",
                               user: str = "", local_dir: str | None = None,
                               project_dir: str | None = None, deadline_s: int = 60,
-                              timeout: float = 10.0) -> dict:
+                              timeout: float = 10.0, version: int = 2) -> dict:
         """Send a request (CONTRACT.md §1) on the live stream; returns it. `repo` is an
-        `owner/name`; its URL is `git@git.example.test:<repo>.git`."""
+        `owner/name`; its URL is `git@git.example.test:<repo>.git`. `version` is the
+        request's own (2, or 3 as a v3 server sends on a v3 stream; any stream may be
+        sent either, since the request's version is what its answer is in)."""
         req_shed = {"name": shed, "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu", "backend": backend}
         if repo:
             req_shed["repo"] = {"url": f"git@git.example.test:{repo}.git", "name": repo}
@@ -1445,7 +1478,7 @@ class MockShedServer:
         if project_dir:
             req_shed["project_dir"] = project_dir
         deadline = time.time() + deadline_s
-        req = {"version": 2, "id": secrets.token_hex(16), "reason": reason,
+        req = {"version": version, "id": secrets.token_hex(16), "reason": reason,
                "deadline": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(deadline)),
                "user": user, "shed": req_shed}
         live = self.live_delivery_stream(timeout)
@@ -1494,9 +1527,10 @@ class MockShedServer:
         with self._dlv_cond:
             return [dict(a) for a in self._dlv_answers]
 
-    def _dlv_open(self, mid: str, name: str) -> tuple[int, dict] | dict:
+    def _dlv_open(self, mid: str, name: str,
+                  versions: list[str] | None = None) -> tuple[int, dict] | dict:
         """Admit a stream for machine `mid`: a scripted refusal, the duplicate refusal,
-        or the new stream's record."""
+        or the new stream's record (`version` 3 when a v3 mock echoes `versions`)."""
         with self._dlv_cond:
             self._dlv_attempts.append((mid, name))
             self._dlv_attempt_times.append(time.monotonic())
@@ -1510,11 +1544,14 @@ class MockShedServer:
                 return (409, _api_error(
                     "SOURCE_DUPLICATE_STREAM",
                     "this machine already holds its delivery stream on this server; it is retried"))
+            versions = list(versions or [])
+            version = 3 if self.delivery_v3 and delivery_versions_name_3(versions) else 2
             live = {"id": secrets.token_hex(16), "machine_id": mid, "end": threading.Event(),
-                    "queue": queue.Queue()}
+                    "queue": queue.Queue(), "version": version}
             self._dlv_live[mid] = live
             self._dlv_streams.append({"id": live["id"], "machine_id": mid,
-                                      "machine_name": name, "at": time.monotonic()})
+                                      "machine_name": name, "at": time.monotonic(),
+                                      "versions": versions, "version": version})
             self._dlv_cond.notify_all()
             return live
 
@@ -1533,7 +1570,7 @@ class MockShedServer:
             self._dlv_cond.notify_all()
 
     def _dlv_answer(self, rid: str, stream: str | None, mid: str, name: str,
-                    raw: bytes) -> tuple[int, dict | None]:
+                    raw: bytes, versions: list[str] | None = None) -> tuple[int, dict | None]:
         """Judge one answer in the contract's order — the binding first — and record it."""
         with self._dlv_cond:
             known = self._dlv_pending.get(rid) or self._dlv_done.get(rid)
@@ -1569,7 +1606,10 @@ class MockShedServer:
             self._dlv_answers.append({
                 "id": rid, "stream": stream, "machine_id": mid, "machine_name": name,
                 "status": status, "code": (body or {}).get("error", {}).get("code"),
-                "body": parsed if status == 204 else None})
+                "body": parsed if status == 204 else None,
+                # The body as text (a record a cell may dump as JSON).
+                "raw": raw.decode("utf-8", "replace") if status == 204 else None,
+                "versions": list(versions or [])})
             self._dlv_cond.notify_all()
             return status, body
 
@@ -1807,7 +1847,8 @@ class MockShedServer:
                         state._dlv_cond.notify_all()
                     self._machine_required()
                     return
-                opened = state._dlv_open(*machine)
+                opened = state._dlv_open(
+                    *machine, versions=self.headers.get_all(DELIVERY_VERSIONS_HEADER) or [])
                 if isinstance(opened, tuple):
                     status, body = opened
                     self._send_raw(status, body, {"Cache-Control": "no-store"})
@@ -1818,6 +1859,8 @@ class MockShedServer:
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header(DELIVERY_STREAM_HEADER, live["id"])
+                    if live["version"] == 3:
+                        self.send_header(DELIVERY_VERSION_HEADER, "3")
                     self.end_headers()
                     self.wfile.flush()
                 except OSError:
@@ -1857,7 +1900,8 @@ class MockShedServer:
                     self._machine_required()
                     return
                 status, body = state._dlv_answer(
-                    rid, self.headers.get(DELIVERY_STREAM_HEADER), machine[0], machine[1], raw)
+                    rid, self.headers.get(DELIVERY_STREAM_HEADER), machine[0], machine[1], raw,
+                    versions=self.headers.get_all(DELIVERY_VERSIONS_HEADER) or [])
                 if body is None:
                     self.send_response(204)
                     self.send_header("Cache-Control", "no-store")

@@ -48,6 +48,10 @@ So a `text` of 1 MiB and one byte parses, and only that item is left out.
 
 A later app offers more (`{"versions":[1,2]}`). A version 1 plugin answers `1` and is spoken to in version 1 for good. The app sends a `provide` in a version above 1 only to a registration whose `describe` named that version. A `provide` is sent in version `1` when the app holds no descriptor for the registration, and the answer's `version` must equal the request's, or it is refused `unsupported_version`.
 
+## Gate credentials
+
+Plugins are unchanged by [credentials at the gate](../guides/credentials-at-the-gate.md): the protocol is still version 1, and a plugin cannot mark an item "add at the gate" yet, so what it delivers is a file or a variable in the shed, holding the value. A later release may add that. The server's [substitution](delivery.md#gate-credentials) still applies to a plugin's items: if the value of a gate credential from another provider occurs in a plugin's item, the server replaces it with the placeholder, and refuses the whole answer if it cannot.
+
 ## `describe`
 
 The app asks what the plugin needs: the fields of the form it draws in the Credentials view. A `describe` must be quick, must not prompt and should not use the network.
