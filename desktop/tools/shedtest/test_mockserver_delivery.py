@@ -287,7 +287,11 @@ def test_the_versions_rule_is_p_b():
 @pytest.mark.skipif(not CONTRACT_V3.is_dir(),
                     reason="tests/provision-contract/v3/ is not in this tree: its stream shapes are not read")
 def test_v3_stream_shapes_are_the_contracts_own():
-    for f in sorted((CONTRACT_V3 / "fixtures" / "stream").glob("*.json")):
+    files = sorted((CONTRACT_V3 / "fixtures" / "stream").glob("*.json"))
+    # An emptied or moved fixture directory must fail, not pass checking nothing.
+    assert {"version-3-negotiated.json", "version-2-no-header.json"} <= {f.name for f in files}, \
+        [f.name for f in files]
+    for f in files:
         doc = json.loads(f.read_text())
         headers = doc["response"]["headers"]
         sent = doc.get("request", {}).get("headers", {}).get(DELIVERY_VERSIONS_HEADER)

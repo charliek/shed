@@ -7,14 +7,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A file as a [`Reader`] read it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A file as a [`Reader`] read it. Its `Debug` shows the mode and the
+/// content's length, never the content.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileData {
     /// The whole content.
     pub bytes: Vec<u8>,
     /// The permission bits (`0o600`), so a provider can refuse a secret
     /// file others can read.
     pub mode: u32,
+}
+
+impl fmt::Debug for FileData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileData")
+            .field("bytes", &format_args!("<{} bytes>", self.bytes.len()))
+            .field("mode", &format_args!("{:o}", self.mode))
+            .finish()
+    }
 }
 
 impl FileData {
@@ -262,8 +272,9 @@ impl From<Result<CommandOutput, RunError>> for Captured {
     }
 }
 
-/// What a command did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a command did. Its `Debug` shows the exit code and the lengths of
+/// its output, never the output.
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandOutput {
     /// Its exit code (`None` when a signal ended it).
     pub exit_code: Option<i32>,
@@ -271,6 +282,16 @@ pub struct CommandOutput {
     pub stdout: Vec<u8>,
     /// Its standard error.
     pub stderr: Vec<u8>,
+}
+
+impl fmt::Debug for CommandOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandOutput")
+            .field("exit_code", &self.exit_code)
+            .field("stdout", &self.stdout.len())
+            .field("stderr", &self.stderr.len())
+            .finish()
+    }
 }
 
 impl CommandOutput {
@@ -408,5 +429,43 @@ impl Reader for NoReader {
 
     fn run(&self, _command: &Command) -> Result<CommandOutput, RunError> {
         Err(RunError::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// File bytes and a command's output show as lengths only: a derived
+    /// `Debug` would print the bytes as numbers, which read back as text.
+    #[test]
+    fn debug_shows_lengths_never_content() {
+        const SENTINEL: &[u8] = b"SENTINEL-value";
+        let numbers = format!("{SENTINEL:?}");
+        let numbers = numbers.trim_matches(|c| c == '[' || c == ']');
+        let f = FileData {
+            bytes: SENTINEL.to_vec(),
+            mode: 0o600,
+        };
+        let o = CommandOutput {
+            exit_code: Some(0),
+            stdout: SENTINEL.to_vec(),
+            stderr: b"SENTINEL-err".to_vec(),
+        };
+        for d in [
+            format!("{f:?}"),
+            format!("{f:#?}"),
+            format!("{o:?}"),
+            format!("{o:#?}"),
+        ] {
+            assert!(!d.contains("SENTINEL") && !d.contains(numbers), "{d}");
+        }
+        assert!(format!("{f:?}").contains("<14 bytes>"), "{f:?}");
+        assert!(format!("{f:?}").contains("600"), "{f:?}");
+        let d = format!("{o:?}");
+        assert!(
+            d.contains("Some(0)") && d.contains("stdout: 14") && d.contains("stderr: 12"),
+            "{d}"
+        );
     }
 }

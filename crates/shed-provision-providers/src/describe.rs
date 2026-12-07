@@ -222,7 +222,7 @@ pub fn describe() -> Vec<Descriptor> {
             lands: "~/.craze/native/providers.toml (0600); one environment variable each",
             fields: vec![
                 Field::new("craze_providers", Switch, Machine, "craze's providers.toml",
-                    "Deliver ~/.craze/native/providers.toml from this machine.")
+                    "Deliver ~/.craze/native/providers.toml from this machine. While any key is held at the gate it is not delivered: craze in the shed takes its keys from the variables.")
                     .default(FieldDefault::Switch(true)),
                 Field::new("env_files", List, Machine, "Env files",
                     "Files of KEY=VALUE lines on this machine, each readable by you only (0600)."),

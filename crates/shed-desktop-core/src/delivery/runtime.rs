@@ -199,9 +199,17 @@ fn runtime_problem(message: &str) -> Problem {
 }
 
 impl SourceAnswerer {
-    /// The answer to `request` from `server`, and what it holds, redacted. Blocking.
-    fn build(&self, server: &str, request: &Request) -> (Answer, Vec<PreviewItem>) {
-        let empty = |problem: Problem| (Answer::empty(request, vec![problem]), Vec::new());
+    /// The answer to `request` from `server`, what it holds, redacted, and the
+    /// problems this machine keeps of it: the answer's, or, when the builder's last
+    /// look sent a bare answer, its local note saying why (never sent). Blocking.
+    fn build(&self, server: &str, request: &Request) -> (Answer, Vec<PreviewItem>, Vec<Problem>) {
+        let empty = |problem: Problem| {
+            (
+                Answer::empty(request, vec![problem.clone()]),
+                Vec::new(),
+                vec![problem],
+            )
+        };
         let key = match &self.key {
             Ok(k) => k,
             Err(_) => {
@@ -234,7 +242,7 @@ impl SourceAnswerer {
             key,
             notes,
         ) {
-            Ok(built) => (built.answer, built.preview.items),
+            Ok(built) => (built.answer, built.preview.items, built.preview.problems),
             // The builder exists to keep the rules; a refusal is a bug, said plainly.
             Err(_) => empty(runtime_problem(
                 "the answer broke the contract's rules and was not sent",
@@ -271,7 +279,7 @@ impl Answerer for Answering {
         let this = self.0.clone();
         let server = server.to_string();
         let built = tokio::task::spawn_blocking(move || {
-            let (answer, items) = this.build(&server, &request);
+            let (answer, items, problems) = this.build(&server, &request);
             this.record(Answered {
                 server,
                 request: request.id.clone(),
@@ -279,7 +287,7 @@ impl Answerer for Answering {
                 reason: request.reason,
                 at: shed_source::time::now_rfc3339(),
                 items,
-                problems: answer.problems.clone(),
+                problems,
                 outcome: json!({"outcome": "pending"}),
             });
             answer
@@ -1019,11 +1027,11 @@ mod tests {
             home.path(),
             "[files]\nenabled = true\n[[files.file]]\nfrom = \"~/npmrc\"\nto = \".npmrc\"\nonly = { repos = [\"example/*\"] }\n",
         );
-        let (answer, items) = a.build("mini", &request(Some("example/widgets")));
+        let (answer, items, _) = a.build("mini", &request(Some("example/widgets")));
         assert_eq!(answer.items.len(), 1);
         assert_eq!(items[0].target, ".npmrc");
         assert!(!serde_json::to_string(&items).unwrap().contains("SENTINEL"));
-        let (answer, _) = a.build("mini", &request(Some("other/widgets")));
+        let (answer, _, _) = a.build("mini", &request(Some("other/widgets")));
         assert!(answer.items.is_empty(), "the only rule leaves it out");
     }
 
@@ -1031,7 +1039,7 @@ mod tests {
     fn a_broken_settings_file_is_one_problem_and_no_items() {
         let home = tempfile::tempdir().unwrap();
         let a = answerer(home.path(), "[github\nSENTINEL");
-        let (answer, items) = a.build("mini", &request(None));
+        let (answer, items, _) = a.build("mini", &request(None));
         assert!(answer.items.is_empty() && items.is_empty());
         assert_eq!(answer.problems.len(), 1);
         assert_eq!(answer.problems[0].provider, RUNTIME_PROVIDER);
@@ -1143,13 +1151,13 @@ mod tests {
         };
         let mut r = request(None);
         r.deadline = shed_provision::format_time(shed_source::time::now_unix());
-        let (answer, _) = answerer.build("work", &r);
+        let (answer, _, _) = answerer.build("work", &r);
         assert!(answer.items.is_empty());
         assert_eq!(answer.problems.len(), 1);
         assert_eq!(answer.problems[0].code, ProblemCode::TimedOut);
         // With time, the provider runs (and finds no gh).
         r.deadline = shed_provision::format_time(shed_source::time::now_unix() + 60);
-        let (answer, _) = answerer.build("work", &r);
+        let (answer, _, _) = answerer.build("work", &r);
         assert_eq!(answer.problems[0].code, ProblemCode::MissingInput);
     }
 

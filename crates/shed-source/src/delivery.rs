@@ -690,22 +690,49 @@ pub fn stream_version(headers: &reqwest::header::HeaderMap) -> u32 {
     }
 }
 
-/// `answer` as it may go for `request`: in the request's own version, whatever the stream
-/// negotiated. An answer in another version (a builder's bug: its items may hold values
-/// meant for the gate) is replaced by one with no item and a problem, so nothing it holds
-/// is sent.
-pub fn in_request_version(request: &Request, answer: Answer) -> Answer {
-    let gate_on_v2 = request.version < shed_provision::limits::VERSION_3 && !answer.gate.is_empty();
-    if answer.version == request.version && answer.id == request.id && !gate_on_v2 {
+/// Whether an answer to a request of `request_version`, on a stream of `stream_version`
+/// (what its `200`'s echo said, [`stream_version`]), may send gate credentials: only when
+/// both are version 3 (CONTRACT.md §3a: a source takes a stream as version 3 if and only
+/// if its `200` carries the echo; on any other it sends no gate credential's value). The
+/// reference source's rule.
+pub fn gate_confirmed(request_version: u32, stream_version: u32) -> bool {
+    let v3 = shed_provision::limits::VERSION_3;
+    request_version >= v3 && stream_version >= v3
+}
+
+/// The problem of an answer that held gate credentials on a stream whose echo did not
+/// say 3: nothing it held was sent.
+pub const UNCONFIRMED_GATE: &str =
+    "the stream did not confirm delivery v3, so the answer held values meant for the gate and was not sent";
+
+/// `answer` as it may go for `request` on a stream of `stream_version`: in the request's
+/// own version label, whatever the stream negotiated, and with gate credentials only when
+/// [`gate_confirmed`]. An answer in another version (a builder's bug: its items may hold
+/// values meant for the gate) is replaced by one with no item and a problem, and so is
+/// one holding gate credentials on a stream not confirmed as v3, so nothing it holds is
+/// sent.
+pub fn in_request_version(request: &Request, stream_version: u32, answer: Answer) -> Answer {
+    let gate_ok = gate_confirmed(request.version, stream_version);
+    if answer.version == request.version
+        && answer.id == request.id
+        && (gate_ok || answer.gate.is_empty())
+    {
         return answer;
     }
+    let (code, message) = if answer.version == request.version && answer.id == request.id {
+        (shed_provision::ProblemCode::MissingInput, UNCONFIRMED_GATE)
+    } else {
+        (
+            shed_provision::ProblemCode::Unreadable,
+            "the answer was not built for this request's version and was not sent",
+        )
+    };
     Answer::empty(
         request,
         vec![shed_provision::Problem {
             provider: CLIENT_PROVIDER.to_string(),
-            code: shed_provision::ProblemCode::Unreadable,
-            message: "the answer was not built for this request's version and was not sent"
-                .to_string(),
+            code,
+            message: message.to_string(),
         }],
     )
 }
@@ -1198,9 +1225,19 @@ impl DeliveryClient {
     ) {
         let id = request.id.clone();
         let deadline = shed_provision::parse_time(&request.deadline);
-        // The request's own version is what its answer is in (the stream's is only what
-        // the server said of it): kept, to hold the answer to it.
+        // The request's own version is what its answer is labelled (the stream's is only
+        // what the server said of it): kept, to hold the answer to it.
         let asked = request.clone();
+        // A v3 request on a stream whose echo did not say 3 is built as v2 is, so the
+        // builder sends no gate credential and leaves out each item holding one's value
+        // with a `missing_input` problem (CONTRACT.md §3a); its answer then takes back
+        // the request's label.
+        let downgraded = asked.version >= shed_provision::limits::VERSION_3
+            && !gate_confirmed(asked.version, open.version);
+        let mut request = request;
+        if downgraded {
+            request.version = shed_provision::limits::VERSION;
+        }
         let answer = tokio::select! {
             _ = alive.wait_for(|v| !*v) => None,
             a = answerer.answer(&self.server, request) => Some(a),
@@ -1214,7 +1251,12 @@ impl DeliveryClient {
             None => return drop_with(AnswerOutcome::DroppedStreamEnded),
             // The answerer chose not to answer.
             Some(None) => return,
-            Some(Some(a)) => a,
+            Some(Some(mut a)) => {
+                if downgraded && a.version == shed_provision::limits::VERSION && a.gate.is_empty() {
+                    a.version = asked.version;
+                }
+                a
+            }
         };
         if !*alive.borrow() {
             return drop_with(AnswerOutcome::DroppedStreamEnded);
@@ -1222,7 +1264,7 @@ impl DeliveryClient {
         if deadline.is_some_and(|d| crate::time::now_unix() >= d) {
             return drop_with(AnswerOutcome::DroppedDeadline);
         }
-        let answer = in_request_version(&asked, answer);
+        let answer = in_request_version(&asked, open.version, answer);
         let outcome = self.post(&open, &id, answer.to_json()).await;
         bump(&status, |s| match outcome {
             AnswerOutcome::Accepted | AnswerOutcome::AlreadyAnswered => s.answered += 1,

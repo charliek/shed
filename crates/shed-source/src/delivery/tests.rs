@@ -1564,7 +1564,7 @@ async fn a_server_upgraded_from_v012_is_noticed_on_the_shorter_clock() {
     r.stop().await;
 }
 
-// ---- contract v3: the versions header, and the request's version as the authority ----
+// ---- contract v3: the versions header, the request's version label, and the echo ----
 
 const SENTINEL: &str = "SENTINELgate0123456789abcdefXYZ";
 
@@ -1666,12 +1666,13 @@ async fn the_versions_go_on_the_get_and_the_echo_is_recorded() {
     }
 }
 
-/// P1(b) at the client: every answer is in its request's version, whatever the stream
-/// said. A v2 request (an older server, or a v3 stream whose server sent one) carries no
-/// gate and no item holding a gate value; a v3 request on a stream whose echo was
-/// stripped still gets its gate.
+/// P1(b) at the client: every answer is labelled with its request's version, whatever
+/// the stream said, and gate credentials go only when the request is v3 and the stream's
+/// echo said 3 (CONTRACT.md §3a). A v2 request (an older server, or a v3 stream whose
+/// server sent one) carries no gate and no item holding a gate value; so does a v3
+/// request on a stream whose echo was stripped: it is answered as v2 is, labelled 3.
 #[tokio::test]
-async fn the_request_body_is_the_authority_for_every_answer() {
+async fn the_request_labels_every_answer_and_the_echo_gates_the_gate() {
     // (the server speaks v3, the request's version, the stream's version)
     for (server_v3, request, stream) in [(true, 2, 3), (false, 2, 2), (false, 3, 2), (true, 3, 3)] {
         let fake = Fake::start().await;
@@ -1686,8 +1687,8 @@ async fn the_request_body_is_the_authority_for_every_answer() {
         let post = &fake.posts()[0];
         let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
         assert_eq!(body["version"], request, "{body}");
-        if request == 2 {
-            assert!(!holds_sentinel(&post.body), "a gate value on a v2 answer");
+        if request == 2 || stream == 2 {
+            assert!(!holds_sentinel(&post.body), "a gate value on a v2 stream");
             assert!(body.get("gate").is_none());
             assert_eq!(body["items"].as_array().unwrap().len(), 0);
             assert_eq!(body["problems"][0]["code"], "missing_input");
@@ -1727,7 +1728,19 @@ fn an_answer_in_another_version_is_not_sent() {
         .answer
     };
     let v3_answer = built(&v3);
-    assert_eq!(in_request_version(&v3, v3_answer.clone()), v3_answer);
+    assert_eq!(in_request_version(&v3, 3, v3_answer.clone()), v3_answer);
+    // A v3 answer holding gate credentials on a stream whose echo did not say 3 is
+    // not sent: an empty one with a fixed problem, still labelled 3, goes instead.
+    assert!(!v3_answer.gate.is_empty());
+    let sent = in_request_version(&v3, 2, v3_answer.clone());
+    assert_eq!((sent.version, sent.items.len(), sent.gate.len()), (3, 0, 0));
+    assert_eq!(sent.problems[0].message, UNCONFIRMED_GATE);
+    assert_eq!(
+        sent.problems[0].code,
+        shed_provision::ProblemCode::MissingInput
+    );
+    assert!(!holds_sentinel(&sent.to_json()));
+    sent.validate(&v3).unwrap();
     for wrong in [
         v3_answer.clone(),
         Answer {
@@ -1735,14 +1748,15 @@ fn an_answer_in_another_version_is_not_sent() {
             ..v3_answer.clone()
         },
     ] {
-        let sent = in_request_version(&v2, wrong);
+        let sent = in_request_version(&v2, 3, wrong);
         assert_eq!((sent.version, sent.items.len(), sent.gate.len()), (2, 0, 0));
         assert_eq!(sent.problems[0].provider, CLIENT_PROVIDER);
         assert!(!holds_sentinel(&sent.to_json()));
         sent.validate(&v2).unwrap();
     }
     let v2_answer = built(&v2);
-    assert_eq!(in_request_version(&v2, v2_answer.clone()), v2_answer);
+    assert_eq!(in_request_version(&v2, 3, v2_answer.clone()), v2_answer);
+    assert_eq!(in_request_version(&v2, 2, v2_answer.clone()), v2_answer);
     assert!(!holds_sentinel(&v2_answer.to_json()));
 }
 

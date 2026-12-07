@@ -214,7 +214,7 @@ pub fn build_answer_noted(
         .into_iter()
         .map(|p| redacted(p, &settled.values))
         .collect();
-    let answer = guarded(
+    let (answer, guard) = guarded(
         Answer {
             version: request.version,
             id: request.id.clone(),
@@ -226,9 +226,19 @@ pub fn build_answer_noted(
         &settled.values,
     );
     answer.validate(request)?;
+    // The preview is local, never sent: when the last look sent the bare
+    // answer, it says why the delivery came back empty.
+    let problems = match guard {
+        Guard::Bare => vec![problem(
+            GATE_PROBLEM_PROVIDER,
+            ProblemCode::MissingInput,
+            GUARD_BARE_NOTE,
+        )],
+        Guard::Passed | Guard::Fixed => answer.problems.clone(),
+    };
     let preview = Preview {
         items: answer.items.iter().map(PreviewItem::of).collect(),
-        problems: answer.problems.clone(),
+        problems,
         providers: assembled.reports,
     };
     Ok(Built { answer, preview })
@@ -245,9 +255,35 @@ pub fn preview(
     key: &FingerprintKey,
 ) -> Preview {
     let assembled = assemble(&Context::preview(now), providers, reader, key);
+    // Held to every value read for the gate, as an answer's places are:
+    // each problem as [`redacted`] holds it, each item's name and target as
+    // [`unless_holds`] does.
+    let mut read = assembled.protected;
+    for (_, c) in &assembled.gate {
+        read.add(c.value.clone());
+    }
+    let values = Values {
+        kept: Vec::new(),
+        withheld: read.values().to_vec(),
+    };
+    let all = values.all();
+    let items = assembled
+        .items
+        .iter()
+        .map(|it| {
+            let mut p = PreviewItem::of(it);
+            p.name = unless_holds(&p.name, &all, "an item").to_string();
+            p.target = unless_holds(&p.target, &all, "a target").to_string();
+            p
+        })
+        .collect();
     Preview {
-        items: assembled.items.iter().map(PreviewItem::of).collect(),
-        problems: assembled.problems,
+        items,
+        problems: assembled
+            .problems
+            .into_iter()
+            .map(|p| redacted(p, &values))
+            .collect(),
         providers: assembled.reports,
     }
 }
@@ -269,6 +305,22 @@ pub const GATE_PROBLEM_PROVIDER: &str = "delivery";
 /// The one problem of an answer the last look stopped ([`guarded`]).
 pub const GUARD_MESSAGE: &str =
     "the answer held a value meant for the gate where it may not go, so nothing was delivered";
+
+/// The local note (a [`Preview`]'s problem, never sent) when the last look
+/// sent the bare answer: even [`GUARD_MESSAGE`] held a value read for the
+/// gate, so the answer that went says nothing.
+pub const GUARD_BARE_NOTE: &str = "the answer held a value meant for the gate where it may not go, and so did the problem saying so: an empty answer with no problem was sent";
+
+/// What the last look ([`guarded`]) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// The answer went as built.
+    Passed,
+    /// An empty answer with [`GUARD_MESSAGE`] went in its place.
+    Fixed,
+    /// The bare answer (the request's version and id only) went.
+    Bare,
+}
 
 /// The items and gate credentials an answer carries, settled.
 struct SettledGate {
@@ -393,10 +445,10 @@ fn redacted(p: Problem, values: &Values) -> Problem {
 /// form the source searches for; and `a` as sent must hold none it does
 /// not send in `gate`. An answer that fails is not sent: an empty answer
 /// with one fixed problem goes in its place (with none, if even that
-/// failed).
-fn guarded(a: Answer, request: &Request, values: &Values) -> Answer {
+/// failed), and what it did is said ([`Guard`]).
+fn guarded(a: Answer, request: &Request, values: &Values) -> (Answer, Guard) {
     if !leaks(&a, values) {
-        return a;
+        return (a, Guard::Passed);
     }
     let fixed = Answer::empty(
         request,
@@ -407,9 +459,13 @@ fn guarded(a: Answer, request: &Request, values: &Values) -> Answer {
         )],
     );
     if !leaks(&fixed, values) {
-        return fixed;
+        return (fixed, Guard::Fixed);
     }
-    Answer::empty(request, Vec::new())
+    // The last fallback holds only the request's own version and id (the
+    // server's random 32 hex digits, which it parsed and sent): nothing the
+    // source read. It goes unchecked, since not answering would only make
+    // the request time out; the caller's preview says why it is empty.
+    (Answer::empty(request, Vec::new()), Guard::Bare)
 }
 
 /// Whether `a` holds a value it may not ([`guarded`]).
@@ -483,8 +539,9 @@ fn leaks(a: &Answer, values: &Values) -> bool {
     !short.is_empty()
         && (a.items.iter().any(|it| short_holds(it, &short))
             || a.problems.iter().any(|p| {
-                source_holds_any(p.provider.as_bytes(), &short)
-                    || source_holds_any(p.message.as_bytes(), &short)
+                [p.provider.as_str(), p.code.as_str(), p.message.as_str()]
+                    .iter()
+                    .any(|m| source_holds_any(m.as_bytes(), &short))
             }))
 }
 
@@ -623,11 +680,18 @@ fn settle_gate(
             }
         }
     }
-    // Equal or nested values: both out, one problem naming both.
+    // Equal or nested values: both out, one problem naming the first pair.
+    // Every earlier match is out too, not only the first (X, Y, then one
+    // holding both: all three).
     let mut out = vec![false; cands.len()];
     for j in 0..cands.len() {
-        if let Some(i) = (0..j).find(|&i| nested(&cands[i].1.value, &cands[j].1.value)) {
-            out[i] = true;
+        let hits: Vec<usize> = (0..j)
+            .filter(|&i| nested(&cands[i].1.value, &cands[j].1.value))
+            .collect();
+        if let Some(&i) = hits.first() {
+            for &h in &hits {
+                out[h] = true;
+            }
             out[j] = true;
             let (p, a) = name_of(&cands[i].0, &cands[i].1.name);
             let (_, b) = name_of(&cands[j].0, &cands[j].1.name);
@@ -1983,6 +2047,132 @@ mod tests {
         }
     }
 
+    /// C4 r6 item 4: every earlier value a later one nests is out, not only
+    /// the first: X, Y (unrelated), then one holding both leaves no
+    /// credential, and no item holding any of them goes, on v3 and v2.
+    #[test]
+    fn a_three_way_conflict_leaves_no_credential() {
+        let x = "XvalueAAAAAAAAAAAAAA";
+        let y = "YvalueBBBBBBBBBBBBBB";
+        let both = format!("{x}{y}");
+        let p = binding(
+            "api-keys",
+            vec![
+                env("api-keys.x", "X_KEY", x),
+                env("api-keys.y", "Y_KEY", y),
+                env("api-keys.both", "BOTH_KEY", &both),
+                env("api-keys.other", "OTHER", "nothing secret here"),
+            ],
+            vec![
+                gate("x-key", x, "x.example.test"),
+                gate("y-key", y, "y.example.test"),
+                gate("both-key", &both, "both.example.test"),
+            ],
+        );
+        for req in [v3_request(), repo_request()] {
+            let b = build(&[&p], &req);
+            assert!(b.answer.gate.is_empty(), "v{}", req.version);
+            assert_eq!(names(&b), vec!["api-keys.other"], "v{}", req.version);
+            assert!(!holds(&b, x) && !holds(&b, y), "v{}", req.version);
+        }
+    }
+
+    /// C4 r6 item 5: the last look's short scan reads a problem's code as
+    /// [`redacted`] does, and when even the fixed problem holds a value it
+    /// sends the bare answer (the request's version and id only) and says
+    /// so: a local note in the preview, never in the answer.
+    #[test]
+    fn the_last_fallback_is_said_locally_and_holds_only_the_id() {
+        let req = v3_request();
+        // A short value equal to a problem code: the code is read too.
+        let values = Values {
+            kept: Vec::new(),
+            withheld: vec!["missing_input".into()],
+        };
+        let a = Answer::empty(
+            &req,
+            vec![problem("keys", ProblemCode::MissingInput, "nothing here")],
+        );
+        let (got, guard) = guarded(a, &req, &values);
+        assert_eq!(guard, Guard::Bare);
+        assert_eq!(got, Answer::empty(&req, Vec::new()));
+
+        // Through the builder: a protected short value that is a whole word
+        // of every fixed message ("gate") leaves the bare answer.
+        let mut protected = Protected::default();
+        protected.add("gate");
+        let p = Toy {
+            name: "keys",
+            only: None,
+            c: Contribution {
+                items: vec![env("keys.word", "WORD", "gate")],
+                protected,
+                ..Contribution::default()
+            },
+        };
+        let b = build(&[&p], &req);
+        assert_eq!(b.answer, Answer::empty(&req, Vec::new()));
+        assert_eq!(
+            b.answer.to_json(),
+            Answer::empty(&req, Vec::new()).to_json()
+        );
+        let notes: Vec<&str> = b
+            .preview
+            .problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect();
+        assert_eq!(notes, vec![GUARD_BARE_NOTE]);
+        assert!(b.preview.items.is_empty());
+    }
+
+    /// C4 r6 item 6: the Everything Check (no request) holds its problems
+    /// and its items' names and targets to every value read for the gate,
+    /// bound or only protected, as an answer does.
+    #[test]
+    fn the_everything_check_shows_no_gate_value() {
+        let lower = "abcdefghijklmnopqrst";
+        let mut protected = Protected::default();
+        protected.add(lower);
+        let p = Toy {
+            name: "keys",
+            only: None,
+            c: Contribution {
+                items: vec![
+                    content(
+                        &format!("keys.{lower}"),
+                        &format!(".config/{SENTINEL}/conf"),
+                        b"x",
+                    ),
+                    env("keys.plain", "PLAIN", "nothing secret here"),
+                ],
+                problems: vec![ProblemDraft::new(
+                    ProblemCode::Unreadable,
+                    format!("could not use {SENTINEL}"),
+                )],
+                gate: vec![gate("keys", SENTINEL, "api.example.test")],
+                protected,
+                ..Contribution::default()
+            },
+        };
+        let pv = preview(NOW, &[&p], &FakeReader::new("/home/ada"), &key());
+        let shown = format!("{pv:?}");
+        assert!(
+            !shown.contains("SENTINEL") && !shown.contains(lower),
+            "{shown}"
+        );
+        let items: Vec<(&str, &str)> = pv
+            .items
+            .iter()
+            .map(|i| (i.name.as_str(), i.target.as_str()))
+            .collect();
+        assert_eq!(
+            items,
+            vec![("an item", "a target"), ("keys.plain", "PLAIN")]
+        );
+        assert_eq!(pv.problems[0].message, PROBLEM_LEFT_OUT);
+    }
+
     /// R0: a value a provider read for the gate and protected, bound or not,
     /// never reaches the shed: every item holding it, from any provider, is
     /// left out on v2 and on v3, and no problem holds it.
@@ -2353,14 +2543,14 @@ mod tests {
         };
         // A kept value raw is what the server replaces: it goes.
         let ok = a(vec![item("k", "kept-value-0123456789")]);
-        assert_eq!(guarded(ok.clone(), &req, &values), ok);
+        assert_eq!(guarded(ok.clone(), &req, &values), (ok, Guard::Passed));
         // P-I: a value in a credential's rule stops it too.
         let mut in_rule = a(Vec::new());
         let mut cred = gate("kept", "kept-value-0123456789", "api.example.test");
         cred.rules[0].username = Some(format!("u-{SENTINEL}"));
         cred.rules[0].scheme = crate::gate::GateScheme::Basic;
         in_rule.gate.push(cred);
-        let got = guarded(in_rule, &req, &values);
+        let (got, _) = guarded(in_rule, &req, &values);
         assert!(got.gate.is_empty());
         assert_eq!(got.problems[0].message, GUARD_MESSAGE);
         let escaped = SENTINEL.replace('L', "\\u004c");
@@ -2375,7 +2565,8 @@ mod tests {
                 ),
             )]),
         ] {
-            let got = guarded(bad, &req, &values);
+            let (got, guard) = guarded(bad, &req, &values);
+            assert_eq!(guard, Guard::Fixed);
             assert!(got.items.is_empty());
             assert_eq!(got.problems.len(), 1);
             assert_eq!(got.problems[0].message, GUARD_MESSAGE);
@@ -2461,7 +2652,7 @@ mod tests {
             fingerprint: "fp".into(),
             expires_at: None,
         });
-        let got = guarded(a, &req, &values);
+        let (got, _) = guarded(a, &req, &values);
         assert!(got.items.is_empty());
         assert_eq!(got.problems[0].message, GUARD_MESSAGE);
     }
@@ -2558,6 +2749,11 @@ mod tests {
         );
         let b = build(&[&p], &v3_request());
         assert_eq!(b.answer.items.len(), 2);
+        // A derived Debug would print the content as decimal bytes, which
+        // no search for "SENTINEL" finds: the length-only form is asserted.
+        let decimal = format!("{:?}", SENTINEL.as_bytes());
+        let decimal = decimal.trim_matches(|c| c == '[' || c == ']');
+        let length = format!("content: <{} bytes>", hosts.len());
         for shown in [
             format!("{b:?}"),
             format!("{b:#?}"),
@@ -2565,6 +2761,8 @@ mod tests {
             format!("{:?}", b.answer.items),
         ] {
             assert!(!shown.contains("SENTINEL"), "{shown}");
+            assert!(!shown.contains(decimal), "{shown}");
+            assert!(shown.contains(&length), "{shown}");
         }
     }
 

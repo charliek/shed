@@ -863,14 +863,21 @@ fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
         names,
         vec![
             "github",
-            "api-keys.craze",
             "api-keys.anthropic_api_key",
             "api-keys.openai_api_key",
             "api-keys.plain",
             GIT_CONFIG_NAME
         ]
     );
-    assert_eq!(problems(&b3), vec![]);
+    // craze's file is held back while any gate entry is set (C4 r6 item 2).
+    assert_eq!(
+        problems(&b3),
+        vec![("api-keys".to_string(), ProblemCode::MissingInput)]
+    );
+    assert_eq!(
+        b3.answer.problems[0].message,
+        crate::api_keys::CRAZE_HELD_BACK
+    );
     no_sentinel_outside_items(&b3);
     let text = String::from_utf8(b3.answer.to_json()).unwrap();
     assert!(text.starts_with("{\"version\":3,") && text.contains("\"gate\":["));
@@ -901,10 +908,7 @@ fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
         .map(|p| p.message.as_str())
         .collect();
     assert!(words[0].starts_with("github was left out"), "{words:?}");
-    assert!(
-        words[1].starts_with("api-keys.craze was left out"),
-        "{words:?}"
-    );
+    assert_eq!(words[3], crate::api_keys::CRAZE_HELD_BACK, "{words:?}");
     no_sentinel_outside_items(&b2);
     assert!(!holds_any_value(
         serde_json::to_string(&b2.preview).unwrap().as_bytes()
@@ -1020,6 +1024,173 @@ to = ".config/app/other"
             "{words:?}"
         );
     }
+}
+
+/// R0, C4 r6 item 1: an env file that api-keys refuses for binding (one
+/// others can read, one with a byte that is not UTF-8, one too large to
+/// bind from but small enough for `files` to copy) still protects its
+/// marked values: a `files` entry copying it, and one copying another file
+/// holding the key, are left out, on v3 and v2, and neither answer holds
+/// the key in any form the source searches for.
+#[test]
+fn a_rejected_env_file_still_protects_its_marked_values() {
+    let key = "sk-ant-SENTINELrejected0004";
+    let body = format!("ANTHROPIC_API_KEY={key}\nPLAIN=nothing-secret\n");
+    let mut latin1 = b"# caf\xe9 notes\n".to_vec();
+    latin1.extend_from_slice(body.as_bytes());
+    let mut large = body.clone().into_bytes();
+    for _ in 0..(300 << 10) / 64 {
+        large.extend_from_slice(format!("# {}\n", "x".repeat(61)).as_bytes());
+    }
+    assert!(large.len() > shed_provision::limits::MAX_ENV_FILE_BYTES);
+    assert!(large.len() < shed_provision::limits::MAX_FILE_BYTES);
+    let cases: [(&str, Vec<u8>, u32, &str); 3] = [
+        (
+            "0644",
+            body.clone().into_bytes(),
+            0o644,
+            "can be read by others",
+        ),
+        ("0xff", latin1, 0o600, "is not UTF-8 text"),
+        ("300k", large, 0o600, "is too large to deliver"),
+    ];
+    let settings = r#"
+[api-keys]
+enabled = true
+craze_providers = false
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/shed/keys.env"
+to = ".config/keys-copy"
+[[files.file]]
+from = "~/.config/app/conf"
+to = ".config/app/conf"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    for (what, bytes, mode, problem) in cases {
+        let r = FakeReader::new(HOME)
+            .file("~/.config/shed/keys.env", bytes, mode)
+            .file("~/.config/app/conf", format!("token: \"{key}\"\n"), 0o600)
+            .file("~/.config/app/other", "nothing to hide\n", 0o600);
+        for req in [v3(widgets()), widgets()] {
+            let b = build_with(settings, &r, &req);
+            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["files..config-app-other"],
+                "{what} v{}",
+                req.version
+            );
+            assert!(b.answer.gate.is_empty(), "{what}");
+            let json = b.answer.to_json();
+            assert!(!source_holds(&json, key), "{what} v{}", req.version);
+            assert!(
+                !String::from_utf8_lossy(&json).contains("SENTINEL"),
+                "{what}"
+            );
+            let words: Vec<&str> = b
+                .answer
+                .problems
+                .iter()
+                .map(|p| p.message.as_str())
+                .collect();
+            assert!(
+                words.iter().any(|w| w.contains(problem)),
+                "{what} {words:?}"
+            );
+        }
+    }
+}
+
+/// R0, C4 r6 item 1: a marked value that is not UTF-8 is protected as each
+/// of its UTF-8 pieces, so a copy of its file holding the value is left out.
+#[test]
+fn a_marked_value_that_is_not_utf8_is_protected_by_its_pieces() {
+    let (head, tail) = ("sk-ant-SENTINELhead0005", "SENTINELtail-of-the-key");
+    let mut bytes = format!("ANTHROPIC_API_KEY={head}").into_bytes();
+    bytes.push(0xff);
+    bytes.extend_from_slice(format!("{tail}\nPLAIN=nothing-secret\n").as_bytes());
+    let r = FakeReader::new(HOME)
+        .file("~/.config/shed/keys.env", bytes, 0o600)
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    let settings = r#"
+[api-keys]
+enabled = true
+craze_providers = false
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/shed/keys.env"
+to = ".config/keys-copy"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(settings, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["files..config-app-other"], "v{}", req.version);
+        let json = b.answer.to_json();
+        assert!(!source_holds(&json, head) && !source_holds(&json, tail));
+        assert!(!String::from_utf8_lossy(&json).contains("SENTINEL"));
+    }
+}
+
+/// R0, C4 r6 item 2: with any `[[api-keys.gate]]` entry set, craze's file
+/// is held back with a fixed problem, also when the variable is bound: the
+/// file is opaque to the source and here holds a key (a rotated or a
+/// separate one) no env file accounts for. On v3 and v2 that key is in no
+/// item; with no entry the file goes as before.
+#[test]
+fn crazes_file_is_held_back_while_any_gate_entry_is_set() {
+    let other = "sk-ant-SENTINELrotated00006";
+    let r = gate_home().file(
+        "~/.craze/native/providers.toml",
+        format!("[providers.anthropic]\napi_key = \"{other}\"\n"),
+        0o600,
+    );
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(GATE_SETTINGS, &r, &req);
+        assert!(
+            b.answer.items.iter().all(|i| i.name != "api-keys.craze"),
+            "v{}",
+            req.version
+        );
+        assert!(
+            !source_holds(&b.answer.to_json(), other),
+            "v{}",
+            req.version
+        );
+        let held: Vec<_> = b
+            .answer
+            .problems
+            .iter()
+            .filter(|p| p.message == crate::api_keys::CRAZE_HELD_BACK)
+            .collect();
+        assert_eq!(held.len(), 1, "v{}", req.version);
+        assert_eq!(held[0].code, ProblemCode::MissingInput);
+    }
+    let b = build_with(GATE_SETTINGS, &r, &v3(widgets()));
+    assert_eq!(b.answer.gate.len(), 3);
+    // No entry: craze's file goes, as before plan 045.
+    let plain = r#"
+[api-keys]
+enabled = true
+env_files = ["~/.config/shed/keys.env"]
+"#;
+    let b = build_with(plain, &r, &widgets());
+    assert!(b.answer.items.iter().any(|i| i.name == "api-keys.craze"));
 }
 
 /// R0, review item 1: with `at_gate` on, the token is protected from the

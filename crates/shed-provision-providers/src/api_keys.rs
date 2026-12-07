@@ -21,10 +21,16 @@
 //! Fail closed (R0): every value read for a variable an entry names is
 //! protected from the moment it is read, on any line, whether or not the
 //! line keeps the env rules (`export VAR=...`, a value with a space at an
-//! end, a later line for the same variable), so no item carries it unless
-//! the answer sends it in `gate`. When an entry's variable is bound from no
-//! line, craze's file, which could hold its value, is held back with a
-//! `missing_input` problem.
+//! end, a later line for the same variable), and whether or not the file is
+//! then accepted for binding (one others can read, one that is not UTF-8,
+//! one too large to bind from but small enough for another provider to
+//! copy), so no item carries it unless the answer sends it in `gate`. A
+//! value that is not UTF-8 is protected as each of its UTF-8 pieces. While
+//! any entry is set, craze's file is held back with a fixed `missing_input`
+//! problem ([`CRAZE_HELD_BACK`]): it is opaque to the source, so it could
+//! hold a key no env file accounts for (a rotated or a separate one), and
+//! craze in the shed takes its keys from the variables, which carry the
+//! placeholders.
 
 use std::fmt;
 
@@ -100,16 +106,17 @@ desktop_provider!(
     bind = bind
 );
 
-/// The problem that holds craze's file back when a gate variable is bound
-/// from no line.
-pub const CRAZE_HELD_BACK: &str = "api-keys.craze was left out: a variable api-keys.gate names was bound from no env file line, and craze's file could hold its value";
+/// The problem that holds craze's file back while any `[[api-keys.gate]]`
+/// entry is set.
+pub const CRAZE_HELD_BACK: &str = "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables";
 
 /// Each `[[api-keys.gate]]` entry's variable, bound at the gate with its
 /// rule: the value of its first line in the env files, or, when none has
-/// it, a `missing_input` problem and no credential; and then craze's file
-/// held back (R0), with [`CRAZE_HELD_BACK`].
+/// it, a `missing_input` problem and no credential. With any entry set,
+/// craze's file is held back (R0), with [`CRAZE_HELD_BACK`]: the source
+/// does not read it, so it cannot tell whether a key in it is one the gate
+/// holds.
 fn bind(settings: &ApiKeysSettings, inputs: &Inputs, c: &mut Contribution) {
-    let mut unbound = false;
     for e in &settings.gate {
         let (Some(name), Some(rule)) = (gate_credential_name(&e.variable), e.rule()) else {
             // The settings walk lets neither through.
@@ -122,7 +129,6 @@ fn bind(settings: &ApiKeysSettings, inputs: &Inputs, c: &mut Contribution) {
                 rules: vec![rule],
             }),
             None => {
-                unbound = true;
                 c.problems.push(ProblemDraft::new(
                     ProblemCode::MissingInput,
                     format!(
@@ -134,7 +140,7 @@ fn bind(settings: &ApiKeysSettings, inputs: &Inputs, c: &mut Contribution) {
         }
     }
     let craze = c.items.iter().position(|d| d.name == CRAZE_ITEM);
-    if let (true, Some(i)) = (unbound, craze) {
+    if let (false, Some(i)) = (settings.gate.is_empty(), craze) {
         c.items.remove(i);
         c.problems.push(ProblemDraft::new(
             ProblemCode::MissingInput,
@@ -183,16 +189,51 @@ fn line_problem(file: usize, line: usize, rule: Rule) -> String {
     format!("api-keys.env_files[{file}] line {line}: {what}; it was not delivered")
 }
 
-/// The variables of one env file's text, and its problems. Every value of
-/// a line whose variable is in `marked` is protected, whether or not the
-/// line keeps the env rules.
+/// Protects every value of a line of `bytes` (an env file as read, before
+/// it is judged) whose variable is in `marked`, whether or not the line
+/// keeps the env rules and whether or not the file is then accepted. The
+/// lines are split as [`parse_env_file`] splits them, on bytes: a value that
+/// is not UTF-8 is protected as each of its UTF-8 pieces, so a copy of the
+/// file holds a protected value wherever it holds the value.
+fn protect_marked(bytes: &[u8], marked: &[&str], protected: &mut Protected) {
+    if marked.is_empty() {
+        return;
+    }
+    for raw in bytes.split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let t = line.trim_ascii_start();
+        if t.is_empty() || t.starts_with(b"#") {
+            continue;
+        }
+        let Some(eq) = line.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let (key, value) = (&line[..eq], &line[eq + 1..]);
+        let Ok(key) = std::str::from_utf8(key) else {
+            // A marked variable is ASCII: this line sets none.
+            continue;
+        };
+        if !marked.contains(&line_variable(key)) {
+            continue;
+        }
+        match std::str::from_utf8(value) {
+            Ok(v) => protect_value(v, protected),
+            Err(_) => {
+                for chunk in value.utf8_chunks() {
+                    protect_value(chunk.valid(), protected);
+                }
+            }
+        }
+    }
+}
+
+/// The variables of one env file's text, and its problems. (Its marked
+/// values were protected by [`protect_marked`] before the file was judged.)
 fn parse_env_file(
     file: usize,
     text: &str,
-    marked: &[&str],
     env: &mut Vec<EnvInput>,
     problems: &mut Vec<ProblemDraft>,
-    protected: &mut Protected,
 ) {
     let mut bad = 0usize;
     for (n, raw) in text.split('\n').enumerate() {
@@ -200,11 +241,6 @@ fn parse_env_file(
         let t = line.trim_start();
         if t.is_empty() || t.starts_with('#') {
             continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if marked.contains(&line_variable(key)) {
-                protect_value(value, protected);
-            }
         }
         let parsed = match line.split_once('=') {
             None => Err(Rule::BadValue),
@@ -249,11 +285,16 @@ fn parse_env_file(
 }
 
 /// Reads craze's file (when `craze_providers` is on) and each env file, in
-/// order. A file that cannot be read, is readable by others or is not text
-/// is a problem, and the others are kept; a line that breaks the env rules
-/// is a problem and the file's other lines are kept. A variable is named
-/// `api-keys.<variable lower-cased>`, or by its file index and line number
-/// when that is not a valid name.
+/// order. A file that cannot be read, is too large, is readable by others or
+/// is not text is a problem, and the others are kept; a line that breaks
+/// the env rules is a problem and the file's other lines are kept. A
+/// variable is named `api-keys.<variable lower-cased>`, or by its file index
+/// and line number when that is not a valid name.
+///
+/// Protection comes before acceptance: each env file is read up to
+/// [`MAX_FILE_BYTES`] (all another provider could copy of it), and its
+/// marked values are protected ([`protect_marked`]) before it is judged for
+/// binding, so a file refused here still protects its values.
 pub fn gather(
     settings: &ApiKeysSettings,
     ctx: &Context<'_>,
@@ -277,13 +318,21 @@ pub fn gather(
     }
     for (i, path) in settings.env_files.iter().enumerate() {
         let what = format!("api-keys.env_files[{i}]");
-        let f = match read_setting_file(ctx, reader, path, MAX_ENV_FILE_BYTES, &what) {
+        let f = match read_setting_file(ctx, reader, path, MAX_FILE_BYTES, &what) {
             Ok(f) => f,
             Err(e) => {
                 problems.extend(e.problems);
                 continue;
             }
         };
+        protect_marked(&f.bytes, &marked, &mut protected);
+        if f.bytes.len() > MAX_ENV_FILE_BYTES {
+            problems.push(ProblemDraft::new(
+                ProblemCode::Unreadable,
+                format!("{what} is too large to deliver"),
+            ));
+            continue;
+        }
         if !f.owner_only() {
             problems.push(ProblemDraft::new(
                 ProblemCode::Unreadable,
@@ -298,14 +347,7 @@ pub fn gather(
             ));
             continue;
         };
-        parse_env_file(
-            i,
-            text,
-            &marked,
-            &mut inputs.env,
-            &mut problems,
-            &mut protected,
-        );
+        parse_env_file(i, text, &mut inputs.env, &mut problems);
     }
     Gathered {
         inputs: Some(inputs),

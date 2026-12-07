@@ -23,10 +23,13 @@ next stream), and that `delivery.set` round-trips. `shed.provision`, `shed.deliv
 and `activity.server_list` run against the session app's mock.
 
 Contract v3 (plan 045): the stream's GET names the versions the app speaks; a v3
-request is answered in v3, with the credentials `delivery.toml` binds at the gate
-(`[github] at_gate`, `[[api-keys.gate]]`) in its `gate`, whatever the stream's echo
-said; a v2 request (an older server, or a v3 server's) is answered in v2 and carries
-no gate value anywhere, the items holding one left out with a problem each.
+request on a stream whose `200` echoed `3` is answered in v3, with the credentials
+`delivery.toml` binds at the gate (`[github] at_gate`, `[[api-keys.gate]]`) in its
+`gate`; a v2 request (an older server, or a v3 server's), and a v3 request on a stream
+whose echo was stripped, carry no gate value anywhere, the items holding one left out
+with a problem each (each answer labelled with its request's version). While any
+`[[api-keys.gate]]` entry is set, craze's `providers.toml` is held back with a fixed
+problem.
 """
 
 from __future__ import annotations
@@ -259,6 +262,8 @@ host = "api.example.test"
 header = "Authorization"
 scheme = "bearer"
 """
+CRAZE_HELD_BACK = ("api-keys.craze was left out: keys are held at the gate; craze in the "
+                   "shed takes them from the variables")
 GITHUB_HOSTS = ["github.com", "gist.github.com", "api.github.com", "codeload.github.com",
                 "uploads.github.com"]
 
@@ -319,7 +324,10 @@ def test_a_v3_request_sends_the_gate_and_a_v2_one_never_does(v3_mock):
         {"host": "api.example.test", "header": "Authorization", "scheme": "bearer"}]
     items = _items(ans)
     assert "github" in items and "api-keys.example_api_key" in items, sorted(items)
-    assert body["problems"] == [], body["problems"]
+    # craze's file is held back while a key is held at the gate (it could hold another).
+    assert "api-keys.craze" not in items, sorted(items)
+    assert [(p["provider"], p["code"], p["message"]) for p in body["problems"]] == [
+        ("api-keys", "missing_input", CRAZE_HELD_BACK)], body["problems"]
     shown = json.dumps(c.client.call("delivery.status"))
     for s in SENTINELS:
         assert s not in shown, s
@@ -333,7 +341,8 @@ def test_a_v3_request_sends_the_gate_and_a_v2_one_never_does(v3_mock):
         assert not _holds(ans2, value), value
     items2 = _items(ans2)
     assert "github" not in items2 and "api-keys.example_api_key" not in items2, sorted(items2)
-    assert "api-keys.craze" in items2 and "ssh-key" in items2, "what holds no bound value goes"
+    assert "ssh-key" in items2, "what holds no bound value goes"
+    assert "api-keys.craze" not in items2, sorted(items2)
     left_out = [(p["provider"], p["code"]) for p in body2["problems"]]
     assert ("github", "missing_input") in left_out, left_out
     assert ("api-keys", "missing_input") in left_out, left_out
@@ -354,16 +363,24 @@ def test_a_v2_server_gets_no_gate_value(settings):
     assert {"github", "api-keys.example_api_key"}.isdisjoint(_items(ans))
 
 
-def test_a_stripped_echo_still_answers_a_v3_request_in_v3(settings):
-    """The request's own version is the authority: a v3 request on a stream whose
-    echo never arrived (stripped in transit) is answered in v3, with its gate."""
+def test_a_stripped_echo_sends_no_gate_value(settings):
+    """CONTRACT.md §3a: a source takes a stream as v3 only when its `200` echoed `3`.
+    A v3 request on a stream whose echo never arrived (stripped in transit) keeps its
+    label (the answer is v3) but sends no gate credential's value: no `gate`, no item
+    holding a bound value, and a `missing_input` problem for each left out."""
     c = settings
     _gate_settings(c)
     assert c.mock.delivery_streams()[-1]["version"] == 2
     req = c.mock.push_delivery_request(repo="example/widgets", version=3)
     ans = c.mock.await_delivery_answer(req["id"], timeout=30)
-    assert ans["body"]["version"] == 3
-    assert {g["name"] for g in ans["body"]["gate"]} == {"github", "example-api-key"}
+    body = ans["body"]
+    assert body["version"] == 3 and "gate" not in body, body.keys()
+    for value in (GH_TOKEN, ENV_KEY):
+        assert not _holds(ans, value), value
+    assert {"github", "api-keys.example_api_key"}.isdisjoint(_items(ans))
+    left_out = [(p["provider"], p["code"]) for p in body["problems"]]
+    assert ("github", "missing_input") in left_out, left_out
+    assert ("api-keys", "missing_input") in left_out, left_out
 
 
 def test_delivery_recent_lists_the_answers_with_no_value(settings):

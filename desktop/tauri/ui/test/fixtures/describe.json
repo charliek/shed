@@ -79,7 +79,7 @@
       "fields": [
         {
           "default": true,
-          "help": "Deliver ~/.craze/native/providers.toml from this machine.",
+          "help": "Deliver ~/.craze/native/providers.toml from this machine. While any key is held at the gate it is not delivered: craze in the shed takes its keys from the variables.",
           "key": "craze_providers",
           "kind": "switch",
           "place": "machine",

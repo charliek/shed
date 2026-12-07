@@ -9,6 +9,12 @@
 //! [`across_refusal`], and the leftover forms and views of [`holds_value`]
 //! (P-H). [`source_holds`] is the source's own, stricter search for a value
 //! it must not send, and [`Protected`] the values it read for the gate.
+//!
+//! A protected value under 16 bytes (one the gate cannot carry) is searched
+//! for as itself only: as a plain substring when it is 8 bytes or more, and
+//! only as a whole word below that, so a value of one or two characters
+//! does not match inside every key, token and word. Such a short value is
+//! not searched for in its encoded forms.
 
 use std::fmt;
 
@@ -55,8 +61,10 @@ impl GateScheme {
 }
 
 /// Where a gate credential's value may go: one exact host, in one header,
-/// written by one scheme.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// written by one scheme. Its `Debug` shows the scheme and only the lengths
+/// of the host, the header and the username: they come from the settings
+/// and are screened for values read (P-I) only when the answer is built.
+#[derive(Clone, PartialEq, Eq)]
 pub struct GateRule {
     /// An exact host name (no `*`, lower case, no trailing dot, no address).
     pub host: String,
@@ -66,6 +74,23 @@ pub struct GateRule {
     pub scheme: GateScheme,
     /// The `basic` user; with none, the gate keeps the guest's.
     pub username: Option<String>,
+}
+
+impl fmt::Debug for GateRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GateRule")
+            .field("host", &format_args!("<{} bytes>", self.host.len()))
+            .field("header", &format_args!("<{} bytes>", self.header.len()))
+            .field("scheme", &self.scheme)
+            .field(
+                "username",
+                &self
+                    .username
+                    .as_ref()
+                    .map(|u| format_args!("<{} bytes>", u.len()).to_string()),
+            )
+            .finish()
+    }
 }
 
 /// One gate credential: its name, its value (never written into the shed:
@@ -335,14 +360,17 @@ fn in_views(views: &[View<'_>], values: &[&[u8]]) -> bool {
 /// contract's ([`holds_value`]), in each view of [`holds_value`]:
 ///
 /// - a value under 16 bytes (one the gate cannot carry) is looked for as
-///   itself only, and only as a whole word: not next to a letter, a digit
-///   or one of `+ / _ -` (the base64 alphabets), so a value of one or two
-///   characters does not match inside every key, token and word;
+///   itself only: as a plain substring when it is 8 bytes or more
+///   ([`MIN_SUBSTRING_BYTES`]), and below that only as a whole word: not
+///   next to a letter, a digit or one of `+ / _ -` (the base64 alphabets),
+///   so a value of one or two characters does not match inside every key,
+///   token and word;
 /// - a longer one in every form of [`holds_value`], and also inside base64
 ///   wrapped across lines or encoded twice: each run of base64 characters
-///   (ASCII white space inside it ignored) of at least 24 characters is
-///   decoded at each of its four offsets and searched again, and the runs
-///   inside that decoded once more.
+///   (ASCII white space inside it ignored; it ends at `=`) of at least 22
+///   characters (a 16-byte value's base64 unpadded) is decoded at each of
+///   its four offsets, its last partial quantum too, and searched again,
+///   and the runs inside that decoded once more.
 pub fn source_holds(hay: &[u8], value: &[u8]) -> bool {
     source_holds_any(hay, &[value])
 }
@@ -372,10 +400,15 @@ fn source_scan(hay: &[u8], values: &[&[u8]], deep: bool) -> bool {
         return false;
     }
     let views = views(hay);
-    if short
-        .iter()
-        .any(|v| views.iter().any(|view| find_word(&view.text, v)))
-    {
+    if short.iter().any(|v| {
+        views.iter().any(|view| {
+            if v.len() >= MIN_SUBSTRING_BYTES {
+                find(&view.text, v)
+            } else {
+                find_word(&view.text, v)
+            }
+        })
+    }) {
         return true;
     }
     !long.is_empty() && (in_views(&views, &long) || (deep && in_base64_runs(hay, &long, 1)))
@@ -399,8 +432,23 @@ fn find_word(hay: &[u8], needle: &[u8]) -> bool {
     })
 }
 
-/// The shortest run of base64 characters [`source_holds`] decodes.
-const MIN_BASE64_RUN: usize = 24;
+/// The shortest value under 16 bytes [`source_holds`] looks for as a plain
+/// substring; a shorter one only as a whole word.
+pub const MIN_SUBSTRING_BYTES: usize = 8;
+
+/// The shortest run of base64 characters [`source_holds`] decodes: the
+/// unpadded base64 of the shortest value the gate carries (16 bytes).
+const MIN_BASE64_RUN: usize = 22;
+
+/// The engine runs are decoded with: padding optional, a last partial
+/// quantum decoded (its spare bits ignored), so a value in a run's last
+/// bytes is found.
+const LENIENT: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
 
 fn base64_char(c: u8) -> Option<u8> {
     match c {
@@ -433,8 +481,13 @@ fn in_base64_runs(hay: &[u8], values: &[&[u8]], depth: u8) -> bool {
         if run.len() >= MIN_BASE64_RUN {
             for offset in 0..4 {
                 let body = &run[offset..];
-                let body = &body[..body.len() - body.len() % 4];
-                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(body) else {
+                // A lone last character carries no whole byte.
+                let body = if body.len() % 4 == 1 {
+                    &body[..body.len() - 1]
+                } else {
+                    body
+                };
+                let Ok(bytes) = LENIENT.decode(body) else {
                     continue;
                 };
                 if holds_any_value(&bytes, values)
@@ -902,10 +955,19 @@ mod tests {
         let c = GateCredential {
             name: "github".into(),
             value: V.into(),
-            rules: vec![],
+            rules: vec![rule(
+                "sentinel-host.example",
+                "x-sentinel-header",
+                GateScheme::Basic,
+                Some("SENTINEL-user"),
+            )],
         };
-        let d = format!("{c:?}");
+        let d = format!("{c:?} {c:#?}");
         assert!(!d.contains(V) && d.contains("github"), "{d}");
+        // The rule's metadata, read from the settings before P-I screens
+        // it, shows as lengths only.
+        assert!(!d.to_ascii_lowercase().contains("sentinel"), "{d}");
+        assert!(d.contains("<21 bytes>") && d.contains("<13 bytes>"), "{d}");
     }
 
     /// Every form the leftover check knows is found, wherever it sits.
@@ -1028,5 +1090,54 @@ mod tests {
             b"the quick brown fox jumps over the lazy dog again",
             v
         ));
+    }
+
+    /// C4 r6 item 8: base64 wrapped across lines is decoded to its end. A
+    /// 16-byte value alone (22 characters and `==`), and a value ending a
+    /// blob whose length is not a multiple of 3 (its last quantum partial),
+    /// are found however the text is wrapped.
+    #[test]
+    fn wrapped_base64_is_searched_to_its_last_byte() {
+        let wrap = |b: &[u8], w: usize| -> Vec<u8> {
+            base64::engine::general_purpose::STANDARD
+                .encode(b)
+                .as_bytes()
+                .chunks(w)
+                .collect::<Vec<_>>()
+                .join(&b'\n')
+        };
+        let v16 = b"Sixteen-ByteKey1";
+        assert_eq!(v16.len(), 16);
+        for w in [8, 10, 12, 16] {
+            let t = wrap(v16, w);
+            assert!(source_holds(&t, v16), "{}", String::from_utf8_lossy(&t));
+        }
+        let v = V.as_bytes();
+        for pre in 0..12 {
+            let mut blob = b"ANTHROPIC_API_KEY=".to_vec();
+            blob.extend(std::iter::repeat_n(b'p', pre));
+            blob.extend_from_slice(v);
+            for tail in [&b""[..], b"\n"] {
+                let mut b = blob.clone();
+                b.extend_from_slice(tail);
+                let t = wrap(&b, 76);
+                assert!(source_holds(&t, v), "pre {pre} tail {tail:?}");
+            }
+        }
+    }
+
+    /// C4 r6 item 9: a protected value of 8 to 15 bytes is found as a plain
+    /// substring (inside a longer word too); one under 8 only as a whole
+    /// word.
+    #[test]
+    fn a_short_value_of_eight_bytes_or_more_is_a_substring() {
+        let eight = b"k3y-v4lu";
+        assert!(source_holds(b"xx k3y-v4luyy", eight));
+        assert!(source_holds(b"token_k3y-v4lu_tail", eight));
+        assert!(source_holds(b"(%6b3y-v4lu)", eight), "the views apply");
+        assert!(!source_holds(b"a3y-v4lu", eight));
+        let seven = b"k3y-v4l";
+        assert!(!source_holds(b"xxk3y-v4lyy", seven));
+        assert!(source_holds(b"KEY=k3y-v4l\n", seven));
     }
 }
