@@ -147,6 +147,31 @@ func TestLookupTrustBoundary(t *testing.T) {
 	}
 }
 
+// TestLookupPresence (plan 045 round 3 item 2): Presence tells a name the
+// trusted list lacks (known, not present) from a list that is not trusted
+// (unknown: none yet, or its trust time ended), which is not a removal. A
+// local admin is always known and present.
+func TestLookupPresence(t *testing.T) {
+	rootLine, _ := newTestKey(t)
+	c := &testClock{t: trustT0}
+	l := trustLookup(t, c, rootLine, nil)
+	check := func(when, name string, wantPresent, wantKnown bool) {
+		t.Helper()
+		if p, k := l.Presence(name); p != wantPresent || k != wantKnown {
+			t.Errorf("%s: Presence(%q) = %v, %v; want %v, %v", when, name, p, k, wantPresent, wantKnown)
+		}
+	}
+	check("no list", "bob", false, false)
+	check("no list", "root", true, true)
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 1)
+	check("trusted", "bob", true, true)
+	check("trusted", "carol", false, true)
+	c.set(trustT0.Add(time.Hour))
+	check("past the trust time", "bob", false, false)
+	check("past the trust time", "carol", false, false)
+	check("past the trust time", "root", true, true)
+}
+
 // TestLookupClockJumpedPastTheDeadline checks a clock that jumps forward past
 // the deadline (a host that slept) ends the trust at once, and the next trust
 // check publishes the end: listed users are no longer users of it, the local
@@ -174,11 +199,11 @@ func TestLookupClockJumpedPastTheDeadline(t *testing.T) {
 		t.Fatalf("%d publications, want the list's and the end's", len(pubs))
 	}
 	end := pubs[1]
-	if !end.TrustEnded || end.Gen != 3 || end.Has("ada") || end.Has("bob") || !end.Has("root") {
+	if !end.TrustEnded || end.Trusted || end.Gen != 3 || end.Has("ada") || end.Has("bob") || !end.Has("root") {
 		t.Errorf("end publication = gen %d ended %v ada %v bob %v root %v; want gen 3, ended, only root",
 			end.Gen, end.TrustEnded, end.Has("ada"), end.Has("bob"), end.Has("root"))
 	}
-	if pubs[0].TrustEnded || !pubs[0].Has("ada") || !pubs[0].Has("bob") || pubs[0].Has("carol") {
+	if pubs[0].TrustEnded || !pubs[0].Trusted || !pubs[0].Has("ada") || !pubs[0].Has("bob") || pubs[0].Has("carol") {
 		t.Errorf("the list's publication = ended %v ada %v bob %v carol %v", pubs[0].TrustEnded, pubs[0].Has("ada"), pubs[0].Has("bob"), pubs[0].Has("carol"))
 	}
 	// Published once: the next check finds it published.
@@ -439,7 +464,7 @@ func TestLookupInstallAlreadyEnded(t *testing.T) {
 	if len(pubs) != 1 {
 		t.Fatalf("%d publications, want one", len(pubs))
 	}
-	if p := pubs[0]; !p.TrustEnded || p.Has("ada") || p.Has("bob") || !p.Has("root") || p.Gen != 2 {
+	if p := pubs[0]; !p.TrustEnded || p.Trusted || p.Has("ada") || p.Has("bob") || !p.Has("root") || p.Gen != 2 {
 		t.Errorf("publication = gen %d ended %v ada %v bob %v root %v; want gen 2, ended, only root",
 			p.Gen, p.TrustEnded, p.Has("ada"), p.Has("bob"), p.Has("root"))
 	}
@@ -470,7 +495,7 @@ func TestLookupInstallAlreadyEnded(t *testing.T) {
 
 	// A list inside its trust time is trusted.
 	install(t, l, adaAndBob(t), c.now(), time.Hour, 3)
-	if who, ok := resolves(l, fpOf(t, keyAda)); !ok || who != "ada" || pubs[2].TrustEnded {
+	if who, ok := resolves(l, fpOf(t, keyAda)); !ok || who != "ada" || pubs[2].TrustEnded || !pubs[2].Trusted {
 		t.Errorf("after a list inside its trust time ada resolves to %q %v (ended %v)", who, ok, pubs[2].TrustEnded)
 	}
 }

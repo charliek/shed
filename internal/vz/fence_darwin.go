@@ -220,7 +220,15 @@ var (
 	_ backend.GateReporter      = (*VZBackend)(nil)
 	_ backend.FenceReporter     = (*VZBackend)(nil)
 	_ backend.NetworkPrechecker = (*VZBackend)(nil)
+
+	_ backend.GateCredentialReporter = (*VZBackend)(nil)
 )
+
+// GateCredentialLines are the shed's gate credentials
+// (backend.GateCredentialReporter).
+func (b *VZBackend) GateCredentialLines(sh *config.Shed) []config.ShedGateCredential {
+	return b.client.GateCredentialLines(sh)
+}
 
 // GateShedState is a running gated shed's gate: its own helper's state
 // (backend.GateReporter).

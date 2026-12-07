@@ -25,6 +25,7 @@ import (
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/firecracker"
+	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider/service"
@@ -144,6 +145,23 @@ func certificateAuthorized(l users.Lookup) func(*x509.Certificate) bool {
 // `serve` and any command that must see the same identity (the CA, the TLS
 // pin) resolve it here.
 func serverStateDir(cfg *config.ServerConfig) string { return cfg.ServerStateDir() }
+
+// wireGateCredentials gives the backend's gate-credential manager what its
+// owner check reads (plan 045 A4): every push, start and refresh checks a
+// shed's user's origin now (the static configuration, origin) and, for an
+// account-service user, that the user is still on the list (dir, whose
+// kept copy is loaded when it is built). A list that is not trusted (none
+// pulled or kept yet, or its trust time ended) is not a removal: that
+// user's gate credentials are withheld, never cleared, until it is. It
+// runs right after the backend is built, before its network starts
+// (startup adoption pushes): a manager with no origin function pushes no
+// gate credentials at all.
+func wireGateCredentials(m *lifecycle.Manager, origin func(user string) string, dir *directory.Runtime) {
+	m.SetOrigin(origin)
+	if dir != nil {
+		m.SetPresence(dir.Presence)
+	}
+}
 
 // tlsCertPaths returns the cert + key file paths for the HTTPS listener,
 // honoring tls_cert_file / tls_key_file and otherwise placing them in stateDir
@@ -268,6 +286,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// per-backend: the backend's persistent state directory, which holds the
 	// audit log and the credential source bindings.
 	var be backend.Backend
+	// gateCreds is the Firecracker or VZ backend's gate credentials (plan
+	// 045; nil on the remote backend).
+	var gateCreds *lifecycle.Manager
 	var backendStateDir string
 	// resumeChannels re-opens the message channel of every shed that is
 	// already running (#315). Captured per-backend.
@@ -306,6 +327,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 		log.Printf("Initialized Firecracker backend (default_image=%q, pull_policy=%s)", fcCfg.DefaultImage, fcCfg.PullPolicy)
 		fcClient.SetDelivery(deliveryService)
+		gateCreds = fcClient.GateCredentials()
+		wireGateCredentials(gateCreds, deliveryService.Origin, dirRuntime)
 		be = firecracker.NewBackend(fcClient)
 		backendStateDir = filepath.Dir(fcCfg.InstanceDir)
 		resumeChannels = fcClient.ResumeRunningInstances
@@ -322,6 +345,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 		log.Printf("Initialized VZ backend (default_image=%q, pull_policy=%s)", vzCfg.DefaultImage, vzCfg.PullPolicy)
 		vzClient.SetDelivery(deliveryService)
+		gateCreds = vzClient.GateCredentials()
+		wireGateCredentials(gateCreds, deliveryService.Origin, dirRuntime)
 		be = vz.NewBackend(vzClient)
 		backendStateDir = filepath.Dir(vzCfg.InstanceDir)
 		resumeChannels = vzClient.ResumeRunningInstances
@@ -553,9 +578,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	hostKey := sshServer.GetHostPublicKey()
 	if dirUsers != nil {
 		// Every publication of the list closes the SSH connections of users
-		// it no longer has; then the pulls and the trust watch start, until
-		// shutdown.
-		closeOnPublication(dirUsers, sshServer)
+		// it no longer has, and a trusted one pushes again the gate
+		// credentials withheld while the list was not trusted (the sheds
+		// adopted above included); then the pulls and the trust watch start,
+		// until shutdown.
+		onPublication(dirUsers, sshServer, gateCreds)
 		userLookup.StartRefresh(refreshCtx)
 	}
 
@@ -1294,7 +1321,7 @@ var (
 
 // sshKeyAuth is the SSH server's key auth over l. A directory server's users
 // change while it runs, so every authenticated connection is tracked by its
-// user (closeOnPublication closes those of a user who leaves); no other
+// user (onPublication closes those of a user who leaves); no other
 // server tracks any.
 func sshKeyAuth(l userSource) sshd.KeyAuth {
 	_, dir := l.(*directory.Runtime)
@@ -1352,11 +1379,18 @@ func attachAuditLog(l *audit.Log, apiServer *api.Server, sshServer *sshd.Server)
 	sshServer.SetAuditLog(l)
 }
 
-// closeOnPublication makes every publication of rt's list (a pull, the end of
+// onPublication makes every publication of rt's list (a pull, the end of
 // its trust time, a withdrawal) close the SSH connections of users the new
-// state no longer has.
-func closeOnPublication(rt *directory.Runtime, s *sshd.Server) {
-	rt.SetPublicationHook(func(p directory.Publication) { s.CloseConnectionsExcept(p.Has) })
+// state no longer has, and every trusted one push again the gate
+// credentials withheld while the list was not trusted (gc; nil: none, plan
+// 045).
+func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager) {
+	rt.SetPublicationHook(func(p directory.Publication) {
+		s.CloseConnectionsExcept(p.Has)
+		if p.Trusted {
+			gc.ListTrusted()
+		}
+	})
 }
 
 // newUserLookup builds the user lookup both front doors ask. With

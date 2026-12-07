@@ -39,6 +39,11 @@ func (c *Client) AssignUser(ctx context.Context, name string, req config.AssignS
 	if err := backend.CheckAssignable(metadataToShed(meta), req); err != nil {
 		return nil, err
 	}
+	// The old user's gate credentials go first, from the server and from
+	// the gate: an assign whose gate keeps them fails (plan 045 P13).
+	if err := c.clearGateCredentials(ctx, meta); err != nil {
+		return nil, err
+	}
 	meta.User = req.User
 	// The shed is now this user's: where they come from, by the
 	// configuration now.

@@ -17,6 +17,24 @@ import (
 type StateShed struct {
 	Addr netip.Addr
 	Shed *config.Shed
+	// Gate is the shed's gate credentials and CA (plan 045 P2, P3), nil
+	// for none: attached to its own state after the policy cache, which
+	// holds only what its rule sets resolve to.
+	Gate *ShedGate
+}
+
+// ShedGate is what one shed's state carries besides its rule sets (plan
+// 045 G9, P2, P3): its gate credentials (the policy's credentials member:
+// names, placeholders and rules, never a value), their values ("keep" or a
+// list) and its CA. Built per shed, never cached across sheds.
+type ShedGate struct {
+	Credentials []policy.Credential
+	Values      *gate.CredentialSet
+	CA          *gate.CAMaterial
+	// Seq is the server's own bookkeeping, never sent: the sequence number
+	// of the request whose answer Values carries, which the server takes
+	// back once the gate acknowledged them (lifecycle.Manager.Pushed).
+	Seq uint64
 }
 
 // BuiltState is a set_state BuildSetState assembled.
@@ -78,7 +96,9 @@ func policyBound(p *policy.Policy) int {
 // generation for the running gated sheds: it resolves each shed's policy
 // against cfg, budgets it against what is left of MaxMessageBytes before it
 // encodes it, and encodes the whole request. Sheds with the same rule-set
-// names share one resolution and one encoded policy. As soon as the state
+// names share one resolution and one encoded policy; a shed's own gate
+// credentials, values and CA (StateShed.Gate) are attached after it, to
+// that shed's state alone, and count against the limit. As soon as the state
 // would pass the limit it stops, resolving and encoding nothing more, with a
 // *StateTooLargeError: a state is sent whole or not at all, and the caller
 // must then close the gated sheds' traffic (see StateTooLargeError).
@@ -91,6 +111,7 @@ func BuildSetState(cfg *config.ServerConfig, id, generation uint64, sheds []Stat
 
 // resolved is one resolution, shared by the sheds with the same names.
 type resolved struct {
+	pol     policy.Policy
 	raw     json.RawMessage
 	missing []string
 	err     error
@@ -134,6 +155,7 @@ func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), 
 				if r.raw, err = json.Marshal(pol); err != nil {
 					return nil, fmt.Errorf("control: set_state: %s: %w", s.Addr, err)
 				}
+				r.pol = pol
 			}
 			cache[key] = r
 		}
@@ -144,11 +166,31 @@ func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), 
 			out.Unresolved[s.Addr] = r.err
 			continue
 		}
-		used += shedOverhead + len(s.Addr.String()) + len(identJSON) + len(r.raw)
+		st := gate.ShedState{Identity: ident, Policy: r.raw}
+		if g := s.Gate; g != nil {
+			// This shed's own members (P3): its credentials go into a copy
+			// of the cached policy, encoded for it alone, and its values
+			// and CA beside the policy.
+			if len(g.Credentials) > 0 {
+				pol := r.pol
+				pol.Credentials = g.Credentials
+				raw, err := json.Marshal(pol)
+				if err != nil {
+					return nil, fmt.Errorf("control: set_state: %s: the policy does not encode", s.Addr)
+				}
+				st.Policy = raw
+			}
+			st.Credentials, st.CA = g.Values, g.CA
+		}
+		secrets, err := secretsBytes(st)
+		if err != nil {
+			return nil, fmt.Errorf("control: set_state: %s: %w", s.Addr, err)
+		}
+		used += shedOverhead + len(s.Addr.String()) + len(identJSON) + len(st.Policy) + secrets
 		if used > limit {
 			return nil, &StateTooLargeError{Bytes: used, Limit: limit, Sheds: len(order), Assembled: len(out.Params.Sheds)}
 		}
-		out.Params.Sheds[s.Addr] = gate.ShedState{Identity: ident, Policy: r.raw}
+		out.Params.Sheds[s.Addr] = st
 	}
 	msg, err := encodeSetState(id, out.Params, limit)
 	if err != nil {

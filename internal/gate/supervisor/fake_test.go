@@ -23,6 +23,7 @@ import (
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/channel"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/gate/policy"
 )
 
 // The fake world: a fake process table, and gates served in this process
@@ -77,7 +78,15 @@ func (b *fakeBackend) Status() map[netip.Addr]gate.ShedStatus {
 	defer b.mu.Unlock()
 	out := map[netip.Addr]gate.ShedStatus{}
 	for a, s := range b.sheds {
-		out[a] = gate.ShedStatus{Identity: s.Identity, State: gate.ShedLoaded}
+		st := gate.ShedStatus{Identity: s.Identity, State: gate.ShedLoaded}
+		// The names it holds a value for: a list's (this fake keeps
+		// nothing across a "keep", as a gate that was restarted).
+		if s.Credentials != nil {
+			for _, v := range s.Credentials.Values {
+				st.Credentials = append(st.Credentials, v.Name)
+			}
+		}
+		out[a] = st
 	}
 	return out
 }
@@ -237,10 +246,18 @@ func (w *fakeWorld) config() Config {
 func buildTestState(id, gen uint64, sheds []control.StateShed) (*control.BuiltState, error) {
 	p := &control.SetStateParams{Generation: gen, Sheds: map[netip.Addr]gate.ShedState{}}
 	for _, s := range sheds {
-		p.Sheds[s.Addr] = gate.ShedState{
+		st := gate.ShedState{
 			Identity: gate.ShedIdentity{Name: s.Shed.Name, CreatedAt: s.Shed.CreatedAt},
 			Policy:   json.RawMessage(`{"version":1,"mode":"gated","audit":false,"allow":[]}`),
 		}
+		if g := s.Gate; g != nil {
+			raw, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Credentials: g.Credentials})
+			if err != nil {
+				return nil, err
+			}
+			st.Policy, st.Credentials, st.CA = raw, g.Values, g.CA
+		}
+		p.Sheds[s.Addr] = st
 	}
 	msg, err := control.EncodeSetState(id, p)
 	if err != nil {

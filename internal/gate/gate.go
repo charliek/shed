@@ -36,6 +36,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/charliek/shed/internal/gate/gatetest"
 )
 
 // DefaultPorts are the gate's ports (plan 043 R5), on the bridge's gateway
@@ -711,6 +713,21 @@ func (g *Gate) dial(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
 	return d.DialContext(ctx, "tcp4", ap.String())
 }
 
+// dialExempt connects to ap without the guard: only for a gatetest
+// build's fixed name (dialName), never otherwise.
+func (g *Gate) dialExempt(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+	if !gatetest.Built() {
+		return nil, &guardError{addr: ap, detail: "no test seam in this build"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.lim.DialTimeout)
+	defer cancel()
+	if g.cfg.DialContext != nil {
+		return g.cfg.DialContext(ctx, "tcp4", ap.String())
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp4", ap.String())
+}
+
 // dialName resolves name with the gate's own resolver and connects to the
 // first address that the guard allows and that answers. The address the
 // guest asked for is never used. On failure it returns an audit reason.
@@ -737,6 +754,20 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 	}
 	reason := ReasonUpstreamUnreachable
 	var last netip.AddrPort
+	if a, ok := gatetest.Host(name); ok {
+		// The gatetest build's fixed name (plan 045 G16; never in a
+		// release): its address is exempt from the guard for this name
+		// only.
+		ap := netip.AddrPortFrom(a, uint16(port))
+		c, err := g.dialExempt(ctx, ap)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ap, ReasonRevoked
+			}
+			return nil, ap, ReasonUpstreamUnreachable
+		}
+		return c, ap, ""
+	}
 	for _, a := range res.addrs {
 		ap := netip.AddrPortFrom(a, uint16(port))
 		last = ap

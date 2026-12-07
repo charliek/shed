@@ -71,6 +71,18 @@ func TestCloneRepoOwnedShedGetsNoServerEnv(t *testing.T) {
 	}
 }
 
+// TestCloneRepoGatedShedGetsNoServerEnv: a gated shed's clone never carries
+// the server's env_file variables, an admin's included (plan 045 P6, A15).
+func TestCloneRepoGatedShedGetsNoServerEnv(t *testing.T) {
+	req := config.CreateShedRequest{Network: config.NetworkProfileGated}
+	env := cloneEnvSeen(t, req.ServerEnvWithheld(""))
+	for _, kv := range env {
+		if strings.Contains(kv, "sentinel-server-secret") {
+			t.Fatalf("a gated shed's clone env carries the server's env_file variable: %v", env)
+		}
+	}
+}
+
 // TestCloneRepoRedactsOnlyTheLog: a clone URL with credentials reaches the
 // guest's git unchanged, while git's output on its way to the server log has
 // the credentials replaced.

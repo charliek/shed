@@ -65,7 +65,8 @@ type LaunchOptions struct {
 	// Log takes the holder's and its children's output (nil: discarded).
 	Log   *os.File
 	Procs Procs
-	// Env is added to the holder's environment (tests).
+	// Env is added to the holder's environment, which its child inherits
+	// (tests, and the gatetest build's settings: plan 045 G16).
 	Env []string
 }
 

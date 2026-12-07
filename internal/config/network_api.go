@@ -142,6 +142,63 @@ type ShedNetworkResponse struct {
 	// Fence is the host rules' state for a running shed that is not open,
 	// on a server that enforces network modes; omitted otherwise.
 	Fence *ShedFenceState `json:"fence,omitempty"`
+	// GateCredentials are the shed's gate credentials (plan 045 P2): each
+	// one's name, hosts and state, never a value or a placeholder. Omitted
+	// for a shed with none.
+	GateCredentials []ShedGateCredential `json:"gate_credentials,omitempty"`
+}
+
+// The states of a gate credential (ShedGateCredential.State).
+const (
+	// GateCredentialHeld: the gate holds its value.
+	GateCredentialHeld = "held"
+	// GateCredentialMissing: no value is held (Reason says why when it is
+	// known).
+	GateCredentialMissing = "missing"
+	// GateCredentialPlaceholderOnly: the shed is not gated, so no gate
+	// swaps its placeholder.
+	GateCredentialPlaceholderOnly = "placeholder_only"
+	// GateCredentialHostNotAllowed: the shed's rule sets allow none of its
+	// hosts on 443, so the value is never sent. (A credential with some
+	// hosts allowed has its own state, and names the others in
+	// ShedGateCredential.NotAllowed.)
+	GateCredentialHostNotAllowed = "host_not_allowed"
+	// GateCredentialCANotInstalled: the shed's CA is not installed in the
+	// guest (the install failed), so the guest does not trust the gate.
+	GateCredentialCANotInstalled = "ca_not_installed"
+)
+
+// A missing credential's reasons (ShedGateCredential.Reason).
+const (
+	// GateCredentialReasonSourceOffline: the last start or refresh request
+	// got no answer.
+	GateCredentialReasonSourceOffline = "source_offline"
+	// GateCredentialReasonNotPushed: the source answered, but the push
+	// that carried the values to the gate failed (the request is retried
+	// while its retries last; a later push the gate takes ends it).
+	GateCredentialReasonNotPushed = "not_pushed"
+	// GateCredentialReasonOwnerUnknown: the shed's user cannot be checked
+	// now, or could not be when its state was last pushed (on a server
+	// whose users come from an account service, its list was not trusted:
+	// none pulled yet, or its trust time ended), so the gate credentials
+	// are withheld from the gate, not cleared; a push once the user can be
+	// checked carries them again.
+	GateCredentialReasonOwnerUnknown = "owner_unknown"
+)
+
+// ShedGateCredential is one gate credential in a shed's network status.
+type ShedGateCredential struct {
+	Name  string   `json:"name"`
+	Hosts []string `json:"hosts"`
+	State string   `json:"state"`
+	// Reason qualifies State: source_offline for a missing value.
+	Reason string `json:"reason,omitempty"`
+	// NotAllowed are the hosts of Hosts the shed's rule sets do not allow
+	// on 443 (plan 045 G11, A3): the value is never sent to them, whatever
+	// State says of the others. All of Hosts when State is
+	// host_not_allowed; omitted when every host is allowed or the shed is
+	// not gated.
+	NotAllowed []string `json:"not_allowed,omitempty"`
 }
 
 // Verdicts of a network log line (NetworkLogLine.Verdict).

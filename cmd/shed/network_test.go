@@ -541,3 +541,45 @@ func TestRenderShedNetworkFence(t *testing.T) {
 		t.Errorf("open fence not shown:\n%s", buf.String())
 	}
 }
+
+// Plan 045: each gate credential is one line: its name, hosts and state,
+// "missing (source offline)" when the last request got no answer; never a
+// value or a placeholder (the response carries neither).
+func TestRenderShedNetworkGateCredentials(t *testing.T) {
+	resp := &config.ShedNetworkResponse{
+		Name: "box", Mode: config.NetworkProfileGated,
+		GateCredentials: []config.ShedGateCredential{
+			{Name: "github", Hosts: []string{"api.example.test"}, State: config.GateCredentialHeld},
+			{Name: "model", Hosts: []string{"model.example.test", "alt.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonSourceOffline},
+			{Name: "other", Hosts: []string{"other.example.test"}, State: config.GateCredentialCANotInstalled},
+			{Name: "gh", Hosts: []string{"api.example.test", "codeload.example.test", "uploads.example.test"}, State: config.GateCredentialHeld,
+				NotAllowed: []string{"codeload.example.test", "uploads.example.test"}},
+			{Name: "none", Hosts: []string{"none.example.test"}, State: config.GateCredentialHostNotAllowed, NotAllowed: []string{"none.example.test"}},
+			{Name: "late", Hosts: []string{"late.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonNotPushed},
+			{Name: "kept", Hosts: []string{"kept.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonOwnerUnknown},
+		},
+	}
+	var b strings.Builder
+	renderShedNetwork(&b, resp)
+	out := b.String()
+	for _, want := range []string{
+		"Credential: github (api.example.test): held\n",
+		"            model (model.example.test, alt.example.test): missing (source offline)\n",
+		"other (other.example.test): CA not installed",
+		"gh (api.example.test, codeload.example.test, uploads.example.test): held; host not allowed: codeload.example.test, uploads.example.test\n",
+		"none (none.example.test): host not allowed (the shed's rule sets allow none of its hosts on 443)\n",
+		"late (late.example.test): missing (the source answered, but the gate did not take the values)\n",
+		"kept (kept.example.test): missing (withheld from the gate: the shed's user could not be checked against the user list)\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	open := &config.ShedNetworkResponse{Name: "box", Mode: config.NetworkProfileOpen,
+		GateCredentials: []config.ShedGateCredential{{Name: "github", Hosts: []string{"api.example.test"}, State: config.GateCredentialPlaceholderOnly}}}
+	b.Reset()
+	renderShedNetwork(&b, open)
+	if !strings.Contains(b.String(), "github (api.example.test): placeholder only") {
+		t.Errorf("open shed:\n%s", b.String())
+	}
+}

@@ -112,6 +112,12 @@ func (b *FirecrackerBackend) BeginProvision(ctx context.Context, name string) (b
 	return b.client.BeginProvision(ctx, name)
 }
 
+// GateCredentialLines are the shed's gate credentials
+// (backend.GateCredentialReporter).
+func (b *FirecrackerBackend) GateCredentialLines(sh *config.Shed) []config.ShedGateCredential {
+	return b.client.GateCredentialLines(sh)
+}
+
 // GateShedState is the gate's state for a running gated shed
 // (backend.GateReporter).
 func (b *FirecrackerBackend) GateShedState(sh *config.Shed) (state, reason string, ok bool) {

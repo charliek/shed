@@ -223,6 +223,13 @@ type BackendCreator interface {
 	ToShedResult(meta MetadataHandle) *config.Shed
 }
 
+// GuestPreparer is a BackendCreator's optional last step of a create's
+// guest, after SetupCredentials and before the create commits: its error
+// fails (and unwinds) the create.
+type GuestPreparer interface {
+	PrepareGuest(ctx context.Context, meta MetadataHandle, vm VMHandle) error
+}
+
 // CreateShed runs the backend-agnostic shed-creation lifecycle. Each
 // backend supplies its platform-specific behavior via `b`; the
 // orchestrator owns the call ordering, the PhaseTimer boundaries, the
@@ -280,6 +287,15 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 	}
 
 	b.SetupCredentials(ctx, req, meta, vm)
+
+	// A gated shed whose rule sets terminate a host has its gate CA
+	// installed now, after the agent is up and before delivery (plan 045
+	// G6); a failure fails the create.
+	if gp, ok := b.(GuestPreparer); ok {
+		if err := gp.PrepareGuest(ctx, meta, vm); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	cleanup.Commit()
 	shed := b.ToShedResult(meta)

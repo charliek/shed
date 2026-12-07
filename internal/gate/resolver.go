@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/charliek/shed/internal/gate/gatetest"
 )
 
 // Bounds on how long the gate holds an address it resolved for a shed's
@@ -184,6 +186,12 @@ func exchangeOnce(ctx context.Context, c *dns.Client, m *dns.Msg, up string) (*d
 
 // lookupA resolves name (canonical, without the root dot) through ups.
 func (r *resolver) lookupA(ctx context.Context, ups []string, name string) (lookupResult, error) {
+	// The gatetest build's fixed names (plan 045 G16; never in a
+	// release): the address is the test's, and the guard is not asked for
+	// it (the dial for this name skips it too, Gate.dialName).
+	if a, ok := gatetest.Host(name); ok {
+		return lookupResult{rcode: dns.RcodeSuccess, addrs: []netip.Addr{a}, ttl: 30}, nil
+	}
 	fq := dns.Fqdn(name)
 	in, err := r.exchange(ctx, ups, fq)
 	if err != nil {

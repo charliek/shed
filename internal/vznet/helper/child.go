@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gate/gatetest"
 )
 
 // NetConfig is what the child gives its stack.
@@ -261,6 +262,18 @@ func ChildMain(opts ChildMainOptions) int {
 	logger := log.New(os.Stderr, fmt.Sprintf("[vz-net stack %d] ", os.Getpid()), log.LstdFlags)
 	gate.QuietGlobalLog()
 	log := logger
+	// It holds the shed's gate credentials' values and CA key: no core
+	// file (plan 045 P16).
+	if err := gate.RefuseCoreDumps(); err != nil {
+		log.Printf("%v", err)
+		return ChildExitSetup
+	}
+	// The gatetest build's settings (plan 045 G16), from the environment
+	// the server gave the holder: nothing in a release.
+	if err := gatetest.LoadEnv(); err != nil {
+		log.Printf("%v", err)
+		return ChildExitSetup
+	}
 	nicFile := os.NewFile(3, "nic")
 	pipeFile := os.NewFile(4, "pipe")
 	if nicFile == nil || pipeFile == nil {

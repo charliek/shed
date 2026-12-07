@@ -79,6 +79,11 @@ type Publication struct {
 	// TrustEnded is true when the published state answers for the local
 	// admins only because the trust time of its list has ended.
 	TrustEnded bool
+	// Trusted is true when the published state holds a list inside its
+	// trust time: its users can be checked (Presence's known), and a
+	// server's gate credentials withheld while they could not be are
+	// pushed again (plan 045).
+	Trusted bool
 	// Has reports whether name is a user of the published state: a local
 	// admin, or a listed user while the list is trusted. It answers from
 	// that state alone, never blocks, and may be called at any time.
@@ -484,6 +489,25 @@ func (l *Lookup) User(name string) (users.User, bool) {
 	return users.User{}, false
 }
 
+// Presence reports, from one snapshot, whether name is a user (present: a
+// local admin, or a listed user) and whether that answer is known: true
+// for a local admin, and for any name while a list is held and trusted.
+// With no list yet, or once its trust time ended, a name that is not a
+// local admin is unknown (the list may hold it): not a removal. Like
+// every reader it finds, and latches, the end of the list's trust time.
+func (l *Lookup) Presence(name string) (present, known bool) {
+	s := l.load()
+	if _, ok := s.local.users[name]; ok {
+		return true, true
+	}
+	listed := l.trusted(s)
+	if listed == nil {
+		return false, false
+	}
+	_, ok := listed.users[name]
+	return ok, true
+}
+
 // Users lists every user, the local admins and, while the list is trusted,
 // the listed users, sorted by name.
 func (l *Lookup) Users() []users.User {
@@ -688,6 +712,7 @@ func (l *Lookup) publication(s *snapshot) Publication {
 	return Publication{
 		Gen:        s.gen,
 		TrustEnded: s.listed != nil && listed == nil,
+		Trusted:    listed != nil,
 		Has: func(name string) bool {
 			if _, ok := local.users[name]; ok {
 				return true
@@ -710,10 +735,14 @@ func (l *Lookup) publication(s *snapshot) Publication {
 // The hook's contract: no network and no other blocking work, and no call
 // into a Runtime over the lookup (a pull's publication runs under the
 // runtime's lock, which Status and Refresh's row take). On a directory
-// server it does one thing, close the sockets of the SSH connections of users
-// the new state no longer has (sshd's CloseConnectionsExcept, which closes
-// every such socket first and leaves its log lines to a goroutine of their
-// own, so a blocked log writer holds no publication).
+// server it does two things: close the sockets of the SSH connections of
+// users the new state no longer has (sshd's CloseConnectionsExcept, which
+// closes every such socket first and leaves its log lines to a goroutine of
+// their own, so a blocked log writer holds no publication), and, when the
+// state is trusted, start the pushes of the gate credentials withheld while
+// it was not (the gate credentials manager's ListTrusted, which takes a
+// lock held only for bookkeeping, never across disk or network I/O, and
+// starts one goroutine that does the rest).
 func (l *Lookup) SetPublicationHook(fn func(Publication)) {
 	l.pubMu.Lock()
 	defer l.pubMu.Unlock()

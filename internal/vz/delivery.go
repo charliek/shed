@@ -111,5 +111,7 @@ func (c *Client) LoadShed(ctx context.Context, name string, mintID bool) (*orche
 			meta.Delivery = rec
 			return meta.SaveDurable(c.cfg.InstanceDir)
 		},
+		GateCredentials:   c.gcred.Store(),
+		EnsureTermination: c.ensureTermination(name),
 	}, nil
 }

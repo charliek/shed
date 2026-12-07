@@ -364,6 +364,7 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		if resp.PolicyError != "" {
 			fmt.Fprintf(out, "Policy:     %s\n", termSafe(resp.PolicyError))
 		}
+		renderGateCredentials(out, resp.GateCredentials)
 		return
 	}
 	var names []string
@@ -394,10 +395,62 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		}
 		fmt.Fprintf(out, "Gate:       %s\n", line)
 	}
+	renderGateCredentials(out, resp.GateCredentials)
 	if len(resp.RuleSets) > 0 {
 		fmt.Fprintln(out)
 		renderRuleSetEntries(out, resp.RuleSets, false)
 	}
+}
+
+// renderGateCredentials prints a shed's gate credentials, one per line:
+// its name, hosts and state, and the hosts its rules do not allow (plan
+// 045 G11; never a value).
+func renderGateCredentials(out io.Writer, creds []config.ShedGateCredential) {
+	for i, c := range creds {
+		label := "Credential: "
+		if i > 0 {
+			label = "            "
+		}
+		hosts := make([]string, 0, len(c.Hosts))
+		for _, h := range c.Hosts {
+			hosts = append(hosts, termSafe(h))
+		}
+		words := gateCredentialStateWords(c)
+		if c.State != config.GateCredentialHostNotAllowed && len(c.NotAllowed) > 0 {
+			na := make([]string, 0, len(c.NotAllowed))
+			for _, h := range c.NotAllowed {
+				na = append(na, termSafe(h))
+			}
+			words += "; host not allowed: " + strings.Join(na, ", ")
+		}
+		fmt.Fprintf(out, "%s%s (%s): %s\n", label, termSafe(c.Name), strings.Join(hosts, ", "), words)
+	}
+}
+
+// gateCredentialStateWords words a gate credential's state (a state a
+// newer server adds is shown as it is).
+func gateCredentialStateWords(c config.ShedGateCredential) string {
+	switch c.State {
+	case config.GateCredentialHeld:
+		return "held"
+	case config.GateCredentialMissing:
+		switch c.Reason {
+		case config.GateCredentialReasonSourceOffline:
+			return "missing (source offline)"
+		case config.GateCredentialReasonNotPushed:
+			return "missing (the source answered, but the gate did not take the values)"
+		case config.GateCredentialReasonOwnerUnknown:
+			return "missing (withheld from the gate: the shed's user could not be checked against the user list)"
+		}
+		return "missing"
+	case config.GateCredentialPlaceholderOnly:
+		return "placeholder only (the shed is not gated: nothing swaps it)"
+	case config.GateCredentialHostNotAllowed:
+		return "host not allowed (the shed's rule sets allow none of its hosts on 443)"
+	case config.GateCredentialCANotInstalled:
+		return "CA not installed (tools in the shed do not trust the gate; a restart tries again)"
+	}
+	return termSafe(c.State)
 }
 
 // fenceReasonWords words a closed fence's reason code (a code a newer

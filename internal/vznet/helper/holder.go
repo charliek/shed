@@ -1299,6 +1299,12 @@ type HolderMainOptions struct {
 // on fd 3. It returns the exit code.
 func HolderMain(args []string, opts HolderMainOptions) int {
 	log.SetPrefix(fmt.Sprintf("[vz-net holder %d] ", os.Getpid()))
+	// The holder stores the shed's state, its gate credentials' values and
+	// CA key included: no core file (plan 045 P16).
+	if err := gate.RefuseCoreDumps(); err != nil {
+		log.Printf("%v", err)
+		return 1
+	}
 	fs := flag.NewFlagSet("vz-net holder", flag.ContinueOnError)
 	dir := fs.String("dir", "", "the shed's socket directory")
 	mac := fs.String("guest-mac", "", "the guest's MAC")

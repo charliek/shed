@@ -311,10 +311,10 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Expand repo shorthand (e.g., "owner/repo" -> "git@github.com:owner/repo.git")
-	// and validate the resulting URL
-	req.Repo = config.ExpandRepoShorthand(req.Repo)
-	if err := config.ValidateGitRepoURL(req.Repo); err != nil {
+	// Validate the repository as its shorthand expands (e.g., "owner/repo"
+	// -> "git@github.com:owner/repo.git"); the expansion itself waits for
+	// the network mode (a gated shed's is the HTTPS URL, below).
+	if err := config.ValidateGitRepoURL(config.ExpandRepoShorthand(req.Repo)); err != nil {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidRepoURL, err.Error())
 		return
 	}
@@ -347,6 +347,13 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Network = network
 	req.NetworkRules = rules
+	// Now the mode is known: a gated shed's owner/repo shorthand is the
+	// HTTPS URL (plan 045 G13, A16); explicit URLs are kept as given.
+	req.Repo = config.ExpandRepoShorthandFor(req.Repo, network == config.NetworkProfileGated)
+	if err := config.ValidateGitRepoURL(req.Repo); err != nil {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidRepoURL, err.Error())
+		return
+	}
 	// A mode the backend enforces but cannot now (a gated shed on a server
 	// whose gate cannot run) is a plain 503 here, before a streamed create
 	// commits its 200 (the stream would carry it only as an error event).

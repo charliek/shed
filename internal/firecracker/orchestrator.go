@@ -469,6 +469,12 @@ func (b *fcCreator) FinalizeStartedVM(ctx context.Context, metaRaw orchestrator.
 	return nil
 }
 
+// PrepareGuest installs a gated shed's gate CA when its rule sets
+// terminate a host (orchestrator.GuestPreparer; plan 045 G6).
+func (b *fcCreator) PrepareGuest(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) error {
+	return b.c.prepareGuestGate(ctx, metaRaw.(*fcMetaHandle).meta)
+}
+
 // MountLocalDir mounts each project directory (--local-dir / --add-dir) via
 // 9P when set; no-op otherwise. Each 9P server runs in-process on the host; we
 // start them after VM boot, then ask the guest to mount each.

@@ -1469,10 +1469,11 @@ type CreateShedRequest struct {
 
 // ServerEnvWithheld reports whether the server's env_file variables are kept
 // out of the clone of a shed created by r and recorded with the service
-// client owner: for a service client's shed, and for a shed of a user who is
-// not an admin (NoServerEnv).
+// client owner: for a service client's shed, for a shed of a user who is
+// not an admin (NoServerEnv), and for every gated shed (plan 045 P6, A15:
+// its credentials reach it as gate credentials only).
 func (r CreateShedRequest) ServerEnvWithheld(owner string) bool {
-	return owner != "" || r.NoServerEnv
+	return owner != "" || r.NoServerEnv || EffectiveNetworkProfile(r.Network) == NetworkProfileGated
 }
 
 // SnapshotSchemaVersion is the current snapshot schema version. Bumped

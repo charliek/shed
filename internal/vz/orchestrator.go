@@ -381,15 +381,21 @@ func (b *vzCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	vm := CreateVM(meta, b.c.cfg)
 	vm.credentialShares = buildCredentialShares(dirCreds)
 
-	return b.c.startVM(ctx, meta, vm, cleanup)
+	return b.c.startVM(ctx, meta, vm, cleanup, true)
 }
 
 // startVM starts vm for both StartVM paths: an open shed's exactly as
 // before (vmnet's NAT, the "stop VM" cleanup); a restricted shed's after its
 // network helper is launched and applied, with the teardown registered first
 // (plan 044 V14).
-func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
+//
+// create is the boot of a create: a gated shed's gate state is readied for
+// its helper's first state (prepareGateBoot), which a create fails on.
+func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup, create bool) (orchestrator.VMHandle, error) {
 	if restrictedMode(meta.NetworkProfile) {
+		if err := c.prepareGateBoot(meta, create); err != nil {
+			return nil, err
+		}
 		if err := c.prepareRestrictedVM(ctx, meta, vm, cleanup); err != nil {
 			return nil, err
 		}
@@ -438,6 +444,12 @@ func (b *vzCreator) FinalizeStartedVM(ctx context.Context, metaRaw orchestrator.
 		return nil
 	})
 	return nil
+}
+
+// PrepareGuest installs a gated shed's gate CA when its rule sets
+// terminate a host (orchestrator.GuestPreparer; plan 045 G6).
+func (b *vzCreator) PrepareGuest(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) error {
+	return b.c.prepareGuestGate(ctx, metaRaw.(*vzMetaHandle).meta)
 }
 
 // MountLocalDir mounts each project directory (--local-dir / --add-dir) via
@@ -571,7 +583,7 @@ func (b *vzStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	vm := CreateVM(meta, b.c.cfg)
 	vm.credentialShares = buildCredentialShares(dirCreds)
 
-	return b.c.startVM(ctx, meta, vm, cleanup)
+	return b.c.startVM(ctx, meta, vm, cleanup, false)
 }
 
 // PersistRunningState flips the metadata to Running, re-saves, and

@@ -23,13 +23,21 @@ import (
 
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/charliek/shed/internal/version"
 )
 
 // Build is this binary's build as the gate reports it in hello and the
 // server compares it (a gate of another build is replaced): the version and
-// the commit it was built from.
-func Build() string { return version.Version + " (" + version.GitCommit + ")" }
+// the commit it was built from, marked when the binary carries the gate's
+// test seam (plan 045 G16), so a release server never adopts such a gate.
+func Build() string {
+	b := version.Version + " (" + version.GitCommit + ")"
+	if gatetest.Built() {
+		b += " +gatetest"
+	}
+	return b
+}
 
 // Peer is the process at the other end of a unix socket, as the kernel
 // reports it (SO_PEERCRED): its PID and user when it connected or listened.

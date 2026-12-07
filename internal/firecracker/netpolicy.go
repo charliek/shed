@@ -1141,7 +1141,7 @@ func (c *Client) ensureGuardedForStart(ctx context.Context, meta *Metadata) (err
 	if p == netpolicy.Gated {
 		// Its policy is at the gate, acknowledged, before its TAP comes up
 		// (the gate starts with the first gated shed).
-		if err := c.gateAdd(ctx, meta); err != nil {
+		if err := c.gateAdd(ctx, meta, false); err != nil {
 			return fmt.Errorf("start %s: %w", meta.Name, err)
 		}
 		c.raiseStartingGatedTAP(meta)

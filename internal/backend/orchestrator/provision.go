@@ -11,6 +11,7 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/lockmap"
 )
 
@@ -57,6 +58,19 @@ type LocalShed struct {
 	Hooks func(ctx context.Context, install bool, startup func(delivery.Step, bool) bool) (delivery.Step, bool)
 	// Save persists rec into the metadata this was read from, durably.
 	Save func(rec *delivery.Record) error
+	// GateCredentials is the server's store of gate credentials (plan
+	// 045): delivery writes the shed's metadata with its Replace. nil on
+	// a backend without a gate.
+	GateCredentials *gatecred.Store
+	// EnsureTermination is the stage-1 seam (plan 045 C3), called under
+	// the shed's lock: when the shed's policy terminates a host, its CA is
+	// made if needed; its state is pushed to its gate (always, for a gated
+	// shed) and the CA installed in the guest. It pushes what the store
+	// holds then, and Store.Load does not push, so the order is:
+	// GateCredentials.Replace, then Begin and Load of the answer's values,
+	// then EnsureTermination (a Load after it reaches the gate only at the
+	// next push). nil on a backend without a gate.
+	EnsureTermination func(ctx context.Context) error
 }
 
 // LocalBackend is what a delivery run needs of a Firecracker or VZ backend.
@@ -261,7 +275,10 @@ func (h *localHost) Clone(ctx context.Context, _ bool) delivery.Step {
 		return h.clone(ctx, h.cur)
 	}
 	p, _ := backend.PrincipalFrom(ctx)
-	withheld := h.cur.Shed.Owner != "" || !p.IsAdmin()
+	// A gated shed never gets the server's env_file variables (plan 045
+	// P6, A15), whoever runs the clone.
+	withheld := h.cur.Shed.Owner != "" || !p.IsAdmin() ||
+		config.EffectiveNetworkProfile(h.cur.Shed.NetworkProfile) == config.NetworkProfileGated
 	backend.Phase(ctx, "repo")
 	backend.Status(ctx, "Cloning repository...")
 	return h.cur.Clone(ctx, withheld)

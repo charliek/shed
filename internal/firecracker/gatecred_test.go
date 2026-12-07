@@ -1,0 +1,177 @@
+//go:build linux
+
+package firecracker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/netpolicy"
+)
+
+// gcredClient is a client with a fake gate and a fence, whose server has a
+// rule set with a paths rule (it terminates) and one without.
+func gcredClient(t *testing.T) (*Client, *fakeGate, *config.FirecrackerConfig) {
+	t.Helper()
+	c, cfg := newP9TeardownClient(t)
+	_, _ = withFakeNetpol(c, netpolicy.Open)
+	c.serverCfg = &config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+		"apis":  {Allow: []config.RuleEntryConfig{{Host: "api.example.test"}}},
+		"paths": {Allow: []config.RuleEntryConfig{{Host: "docs.example.test", Paths: []string{"/v1/*"}}}},
+	}}}
+	c.gcred = newGateCredentials(c)
+	g := &fakeGate{}
+	c.gate = g
+	return c, g, cfg
+}
+
+func gcredFiles(t *testing.T, cfg *config.FirecrackerConfig, name string) (meta, key bool) {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(InstanceDir(cfg.InstanceDir, name), gatecred.FileName))
+	meta = err == nil
+	fi, err := os.Stat(filepath.Join(InstanceDir(cfg.InstanceDir, name), gatecred.KeyFileName))
+	if err == nil && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file mode %v", fi.Mode())
+	}
+	return meta, err == nil
+}
+
+// Plan 045 G5: a gated shed's CA is made only when its policy terminates,
+// before the push that starts it, in its own 0600 file; an open, isolated
+// or none shed, or a gated one whose rule sets do not terminate, gets none.
+// The CA is never in the shed's metadata.json or API record, and goes with
+// the shed at delete.
+func TestGateCAOnlyWhenTerminating(t *testing.T) {
+	c, _, cfg := gcredClient(t)
+	ctx := context.Background()
+	for i, tc := range []struct {
+		name, mode string
+		rules      []string
+		want       bool
+	}{
+		{"open", "open", nil, false},
+		{"iso", "isolated", nil, false},
+		{"none", "none", nil, false},
+		{"plain", "gated", []string{"apis"}, false},
+		{"term", "gated", []string{"paths"}, true},
+	} {
+		meta := writeNetInstance(t, cfg.InstanceDir, tc.name, config.StatusStopped, tc.mode, i)
+		meta.NetworkRules = tc.rules
+		if err := meta.Save(cfg.InstanceDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.gateAdd(ctx, meta, true); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_, key := gcredFiles(t, cfg, tc.name)
+		if key != tc.want {
+			t.Errorf("%s: CA key file %v, want %v", tc.name, key, tc.want)
+		}
+	}
+	meta, err := LoadMetadata(cfg.InstanceDir, "term")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(MetadataPath(cfg.InstanceDir, "term"))
+	rec, _ := json.Marshal(metadataToShed(meta))
+	for _, b := range [][]byte{raw, rec} {
+		if strings.Contains(string(b), "CERTIFICATE") || strings.Contains(string(b), "PRIVATE KEY") {
+			t.Fatal("the CA in the metadata or the API record")
+		}
+	}
+	if err := c.DeleteShed(ctx, "term"); err != nil {
+		t.Fatal(err)
+	}
+	if m, k := gcredFiles(t, cfg, "term"); m || k {
+		t.Fatal("the CA outlived the shed")
+	}
+}
+
+// gcredAssignable is a running gated shed with no user, holding a gate
+// credential and its value.
+func gcredAssignable(t *testing.T, c *Client, cfg *config.FirecrackerConfig) *Metadata {
+	t.Helper()
+	meta := writeNetInstance(t, cfg.InstanceDir, "box", config.StatusRunning, "gated", 0)
+	meta.NetworkRules = []string{"apis"}
+	meta.UserOrigin = delivery.OriginLocal
+	if err := meta.Save(cfg.InstanceDir); err != nil {
+		t.Fatal(err)
+	}
+	inc := incOf(meta)
+	if err := c.gcred.Store().Replace(inc, gatecred.Owner{Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
+		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	seq := c.gcred.Store().Begin(inc)
+	c.gcred.Store().Load(inc, seq, []gatecred.Value{{Name: "github", Value: "v"}})
+	if lines := c.GateCredentialLines(metadataToShed(meta)); len(lines) != 1 {
+		t.Fatalf("lines %+v", lines)
+	}
+	return meta
+}
+
+// Plan 045 P13: `shed assign` clears a shed's gate credentials, and a
+// running gated shed's state is pushed without them before the new user is
+// saved.
+func TestAssignClearsGateCredentials(t *testing.T) {
+	c, g, cfg := gcredClient(t)
+	ctx := context.Background()
+	meta := gcredAssignable(t, c, cfg)
+	if _, err := c.AssignUser(ctx, "box", config.AssignShedRequest{User: "bob", AllowHostResources: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, m, _ := c.gcred.Store().Credentials(incOf(meta)); len(m) != 0 {
+		t.Fatal("credentials kept after an assign")
+	}
+	if loaded, v := c.gcred.Store().Values(incOf(meta)); !loaded || len(v) != 0 {
+		t.Fatal("values kept after an assign")
+	}
+	calls := g.callList()
+	if len(calls) == 0 || !strings.HasPrefix(calls[len(calls)-1], "add ") {
+		t.Fatalf("no push after the clear: %v", calls)
+	}
+}
+
+// Plan 045 P13 fails closed: when the gate does not take the state without
+// the old credentials, the shed is removed from the gate and the assign
+// fails, its user unchanged; when the removal fails too, the assign fails
+// all the same.
+func TestAssignFailedPushClosesTheShed(t *testing.T) {
+	for _, rmFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove fails=%v", rmFails), func(t *testing.T) {
+			c, g, cfg := gcredClient(t)
+			ctx := context.Background()
+			meta := gcredAssignable(t, c, cfg)
+			g.addErr = errors.New("the state cannot be sent")
+			if rmFails {
+				g.rmErr = errors.New("the gate cannot be stopped")
+			}
+			if _, err := c.AssignUser(ctx, "box", config.AssignShedRequest{User: "bob", AllowHostResources: true}); err == nil {
+				t.Fatal("the assign succeeded with the old credentials at the gate")
+			}
+			calls := g.callList()
+			if len(calls) < 2 || !strings.HasPrefix(calls[len(calls)-2], "add ") || !strings.HasPrefix(calls[len(calls)-1], "remove ") {
+				t.Fatalf("calls %v", calls)
+			}
+			after, err := LoadMetadata(cfg.InstanceDir, "box")
+			if err != nil || after.User != "" {
+				t.Fatalf("user %q saved (%v)", after.User, err)
+			}
+			if loaded, v := c.gcred.Store().Values(incOf(meta)); !loaded || len(v) != 0 {
+				t.Fatal("values kept")
+			}
+		})
+	}
+}

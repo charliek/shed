@@ -334,11 +334,20 @@ func TestProvisionEndsWhenTheShedIsResetMeanwhile(t *testing.T) {
 // server's env_file variables only for an admin.
 func TestProvisionCloneWithholdsByCaller(t *testing.T) {
 	for _, tc := range []struct {
-		p    backend.Principal
-		want bool
-	}{{backend.UserPrincipal("alice", false), true}, {backend.UserPrincipal("alice", true), false}} {
+		p     backend.Principal
+		gated bool
+		want  bool
+	}{
+		{backend.UserPrincipal("alice", false), false, true},
+		{backend.UserPrincipal("alice", true), false, false},
+		// A gated shed never gets them, an admin's included (plan 045 P6).
+		{backend.UserPrincipal("alice", true), true, true},
+	} {
 		rec := delivery.NewRecord()
 		f := &fakeLocal{shed: running(), id: "abc", rec: rec, repo: "https://git.example.test/example/box.git", projectDir: "/home/shed/box"}
+		if tc.gated {
+			f.shed.NetworkProfile = config.NetworkProfileGated
+		}
 		var busy lockmap.NamedMutexMap
 		ctx := backend.WithPrincipal(context.Background(), tc.p)
 		run, err := BeginProvision(ctx, f, nil, &busy, "box")

@@ -25,6 +25,8 @@ import (
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/retry"
@@ -90,6 +92,9 @@ type Client struct {
 	// nil on a build without the helper, and in tests that make no
 	// restricted shed.
 	fence *fence
+	// gcred is its sheds' gate credentials and CAs (plan 045; nil in a
+	// zero-value Client: none).
+	gcred *lifecycle.Manager
 }
 
 // SetDelivery attaches the delivery service, called by shed-server at
@@ -111,6 +116,7 @@ func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, bridge *plu
 		procCmdline: readProcCmdline,
 	}
 	client.initFence()
+	client.initGateCredentials()
 
 	return client, nil
 }
@@ -277,6 +283,10 @@ func (c *Client) acquireCreateLock(name string) func() {
 // Close closes the client and releases resources.
 func (c *Client) Close() error {
 	c.credMgr.Close()
+	// The gate-credential work ends first: nothing is asked or applied
+	// after it, and a fail-closed push or close under way (an owner
+	// change) runs to its end before the gate is left to the next server.
+	c.gcred.Close()
 	return nil
 }
 
@@ -692,9 +702,12 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 	}
 
 	backend.Status(ctx, "Removing volume...")
+	// The instance directory holds the gate credentials' metadata and the
+	// gate CA's key file (plan 045): they go with it.
 	if err := meta.Delete(c.cfg.InstanceDir); err != nil {
 		return fmt.Errorf("failed to delete instance: %w", err)
 	}
+	c.gcred.Forget(incOf(meta))
 
 	if err := DeleteUpper(c.cfg.UppersDir, name); err != nil {
 		log.Printf("Warning: failed to delete upper layer for %s: %v", name, err)
@@ -708,7 +721,20 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 // not own it — same contract as CreateShed). All platform-specific
 // behavior lives in vzStarter; see internal/backend/orchestrator/
 // start.go for the lifecycle contract.
+//
+// A gated shed's start has a stage after the lock is released (plan 045
+// A1): its gate CA installed in the guest and a start request for its gate
+// credentials' values (lifecycle.Manager.AfterStart, which takes the lock
+// again). It never fails the start.
 func (c *Client) StartShed(ctx context.Context, name string) (*config.Shed, error) {
+	sh, err := c.startShedLocked(ctx, name)
+	if err == nil && sh != nil && config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileGated {
+		c.gcred.AfterStart(ctx, gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt})
+	}
+	return sh, err
+}
+
+func (c *Client) startShedLocked(ctx context.Context, name string) (*config.Shed, error) {
 	defer c.acquireCreateLock(name)()
 	if err := c.checkIdentityLocked(ctx, name); err != nil {
 		return nil, err
@@ -725,6 +751,12 @@ type stopMode int
 const (
 	stopGraceful stopMode = iota
 	stopDestroy
+	// stopClose is a fail-closed stop (plan 045 P13: the helper would not
+	// take a state without the old user's gate credentials): no shutdown
+	// hook, which could still reach the network; the guest's buffers are
+	// flushed over vsock (bounded), then the VM is killed and the helper
+	// stopped. The shed stays, stopped and restartable.
+	stopClose
 )
 
 // StopShed stops a running shed.
@@ -762,6 +794,20 @@ func (c *Client) StopShed(ctx context.Context, name string) (*config.Shed, error
 	}
 
 	return c.stopShedLocked(ctx, meta, stopGraceful)
+}
+
+// closeHelperAfter stops a restricted shed's network helper alone when a
+// fail-closed stop (stopClose) could not stop its VM, so nothing forwards
+// with the old state, and returns stopErr (with the helper's error if that
+// failed too).
+func (c *Client) closeHelperAfter(ctx context.Context, meta *Metadata, stopErr error) error {
+	if !restrictedMode(meta.NetworkProfile) {
+		return stopErr
+	}
+	if err := c.fence.closeHelper(ctx, meta.Name, meta.CreatedAt); err != nil {
+		return fmt.Errorf("%w; its network helper could not be stopped either: %v", stopErr, err)
+	}
+	return fmt.Errorf("%w; its network helper is stopped", stopErr)
 }
 
 // stopShedLocked performs the stop logic assuming the caller already holds
@@ -804,6 +850,14 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 				return nil, fmt.Errorf("failed to stop VM: %w", err)
 			}
 		}
+	case stopClose:
+		vmutil.SyncFilesystems(ctx, c.newAgentClient(meta.Name), c.cfg.StopTimeout.Duration())
+		if !byFence {
+			if err := vm.Kill(ctx); err != nil {
+				// The helper goes all the same: nothing forwards.
+				return nil, c.closeHelperAfter(ctx, meta, fmt.Errorf("failed to kill VM: %w", err))
+			}
+		}
 	case stopDestroy:
 		// Delete discards the overlay, so the shutdown hook and the graceful VM
 		// shutdown are wasted work — SIGKILL immediately. EXCEPTION: if the shed
@@ -830,7 +884,11 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 	// A shed the fence stops is checked by its teardown instead, by
 	// identity (a pid another vfkit reuses is not this shed's).
 	if !byFence && meta.PID > 0 && vmutil.IsProcessAlive(meta.PID) && isVfkitProcess(meta.PID) {
-		return nil, fmt.Errorf("%w: %s (pid %d)", config.ErrStopIncompleteSentinel, meta.Name, meta.PID)
+		err := fmt.Errorf("%w: %s (pid %d)", config.ErrStopIncompleteSentinel, meta.Name, meta.PID)
+		if mode == stopClose {
+			return nil, c.closeHelperAfter(ctx, meta, err)
+		}
+		return nil, err
 	}
 
 	// A restricted shed's teardown verifies vfkit gone by its recorded
@@ -842,6 +900,13 @@ func (c *Client) stopShedLocked(ctx context.Context, meta *Metadata, mode stopMo
 		c.mu.Lock()
 		delete(c.vms, meta.Name)
 		c.mu.Unlock()
+		if mode == stopClose {
+			// vfkit not verified gone stops the teardown before the
+			// helper: a fail-closed stop stops the helper alone.
+			if herr := c.fence.closeHelper(ctx, meta.Name, meta.CreatedAt); herr != nil {
+				log.Printf("ERROR: shed %s: its network helper could not be stopped either: %v", meta.Name, herr)
+			}
+		}
 		return nil, &fenceTeardownError{err: err}
 	}
 
