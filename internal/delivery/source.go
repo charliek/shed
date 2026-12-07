@@ -111,6 +111,9 @@ type Asked struct {
 	// valuesOnly marks a start or refresh request (ValuesRequester): its
 	// answer's items are dropped as it is judged.
 	valuesOnly bool
+	// live, when set, is asked with the table's own check just before the
+	// queued line is written: false drops it unsent (ValuesRequester).
+	live func() bool
 }
 
 // SetOrigin sets how the Service tells where a user name comes from:
@@ -265,7 +268,8 @@ func (m machineSource) Ask(ctx context.Context, q Asked) (Result, error) {
 	src := st.Machine()
 	res := Result{RequestID: req.ID, Source: src.Record()}
 	id := req.ID
-	if !st.Offer(Outgoing{ID: id, Line: line, Live: func() bool { return s.table.live(id) }}) {
+	live := func() bool { return s.table.live(id) && (q.live == nil || q.live()) }
+	if !st.Offer(Outgoing{ID: id, Line: line, Live: live}) {
 		s.table.endUnanswered(e, false)
 		log.Printf("delivery: request %s for shed %q%s: the stream of machine %s (%q) is not taking requests",
 			id, p.Shed.Name, forUser(p.User), src.MachineID, src.MachineName)

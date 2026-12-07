@@ -382,8 +382,9 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		User:           req.User,
 		// Where the user came from, by the configuration now.
 		UserOrigin: b.c.serverCfg.UserOrigin(req.User),
-		// Always explicit for a new shed; nil (a non-API caller) is "all".
-		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
+		// Always explicit for a new shed; nil (a non-API caller) is "all",
+		// or none for a gated shed (plan 045 P6).
+		MountSelection: config.NewShedMountSelection(req.ResolvedMounts, string(net.profile)),
 		NetworkProfile: string(net.profile),
 		// The names alone, for a gated shed only: its policy is resolved
 		// from the server's config when it starts.
@@ -519,6 +520,12 @@ func (b *fcCreator) SetupCredentials(ctx context.Context, req config.CreateShedR
 	}
 	agent := b.c.newAgentClient(meta.Name)
 	b.c.credMgr.SetupCredentials(ctx, agent, req.Name, dirCreds, b.c.mount9PCredentialFunc(req.Name), vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
+}
+
+// GateBoot is the new shed's boot for its gate credentials
+// (orchestrator.GateBooter), read under the create's lock.
+func (b *fcCreator) GateBoot(metaRaw orchestrator.MetadataHandle) uint64 {
+	return b.c.gcred.Boot(incOf(metaRaw.(*fcMetaHandle).meta))
 }
 
 // ResetGeneration is the new shed's reset generation (orchestrator).

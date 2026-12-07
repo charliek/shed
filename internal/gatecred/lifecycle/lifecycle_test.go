@@ -141,16 +141,30 @@ type fakeRequester struct {
 	hold   bool
 	// failN fails that many requests first.
 	failN int
+	// beforeSend, when set, runs before the request's final dispatch (as
+	// the real requester's wait for a slot), which asks its Live.
+	beforeSend func()
+	// sent counts the requests that passed their final dispatch.
+	sent int
 }
 
 func (r *fakeRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
 	r.mu.Lock()
 	r.reqs = append(r.reqs, req)
-	fail, hold, values := r.fail, r.hold, r.values
+	fail, hold, values, before := r.fail, r.hold, r.values, r.beforeSend
 	if r.failN > 0 {
 		r.failN--
 		fail = true
 	}
+	r.mu.Unlock()
+	if before != nil {
+		before()
+	}
+	if req.Live != nil && !req.Live() {
+		return fmt.Errorf("not sent: %w", gatecred.ErrStale)
+	}
+	r.mu.Lock()
+	r.sent++
 	r.mu.Unlock()
 	if fail {
 		return errors.New("source offline")
@@ -247,6 +261,10 @@ func (e *env) replace(names ...string) {
 	}
 }
 
+// boot is the shed's boot now (as a backend reads it under the start's
+// lock for AfterStart).
+func (e *env) boot() uint64 { return e.m.Store().BootOf(Inc(e.sh)) }
+
 func (e *env) cur() *Current {
 	c, _ := e.host.Current(context.Background(), Inc(e.sh))
 	return c
@@ -282,7 +300,7 @@ func TestOpenShedDoesNoNewWork(t *testing.T) {
 	if err := e.m.PrepareGuest(context.Background(), e.cur()); err != nil {
 		t.Fatal(err)
 	}
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	if g := e.m.Attach(e.sh); g != nil {
 		t.Fatalf("an open shed's push carries %+v", g)
@@ -373,7 +391,7 @@ func TestCredentialLifecycle(t *testing.T) {
 	if err := e.m.Prepare(e.sh, false); err != nil {
 		t.Fatal(err)
 	}
-	e.m.AfterStart(ctx, Inc(e.sh))
+	e.m.AfterStart(ctx, Inc(e.sh), e.boot())
 	e.m.Wait()
 	if got := e.req.reasons(); !slices.Equal(got, []string{gatecred.ReasonStart}) {
 		t.Fatalf("requests %v", got)
@@ -475,7 +493,7 @@ func TestBootAfterStopNeverKeeps(t *testing.T) {
 			if g == nil || g.Values == nil || g.Values.Keep || len(g.Values.Values) != 0 {
 				t.Fatalf("the boot's first push carries %+v", g.Values)
 			}
-			e.m.AfterStart(ctx, Inc(e.sh))
+			e.m.AfterStart(ctx, Inc(e.sh), e.boot())
 			e.m.Wait()
 			if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing {
 				t.Fatalf("before the answer github is %q", got)
@@ -545,7 +563,7 @@ func TestStartFailures(t *testing.T) {
 			if err := e.m.Prepare(e.sh, false); err != nil {
 				t.Fatal(err)
 			}
-			e.m.AfterStart(ctx, Inc(e.sh))
+			e.m.AfterStart(ctx, Inc(e.sh), e.boot())
 			e.m.Wait()
 			if got := lineState(e.m.Lines(e.sh), "github"); got != tc.want {
 				t.Fatalf("github %q, want %q", got, tc.want)
@@ -565,7 +583,7 @@ func TestFailedRequestRetried(t *testing.T) {
 		e.replace("github")
 		e.req.fail = true
 		e.m.Prepare(e.sh, false)
-		e.m.AfterStart(context.Background(), Inc(e.sh))
+		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		e.m.Wait()
 		if got := e.req.reasons(); len(got) != 1+len(short) || got[len(got)-1] != gatecred.ReasonStart {
 			t.Fatalf("requests %v", got)
@@ -578,7 +596,7 @@ func TestFailedRequestRetried(t *testing.T) {
 		e.req.failN = 1
 		e.req.values = []gatecred.Value{{Name: "github", Value: sentinel}}
 		e.m.Prepare(e.sh, false)
-		e.m.AfterStart(context.Background(), Inc(e.sh))
+		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		e.m.Wait()
 		if got := e.req.reasons(); len(got) != 2 {
 			t.Fatalf("requests %v", got)
@@ -593,7 +611,7 @@ func TestFailedRequestRetried(t *testing.T) {
 		e.replace("github")
 		e.req.fail = true
 		e.m.Prepare(e.sh, false)
-		e.m.AfterStart(context.Background(), Inc(e.sh))
+		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		for deadline := time.Now().Add(10 * time.Second); len(e.req.reasons()) == 0; {
 			if time.Now().After(deadline) {
 				t.Fatal("no request")
@@ -612,7 +630,7 @@ func TestFailedRequestRetried(t *testing.T) {
 		e.replace("github")
 		e.req.fail = true
 		e.m.Prepare(e.sh, false)
-		e.m.AfterStart(context.Background(), Inc(e.sh))
+		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		for deadline := time.Now().Add(10 * time.Second); len(e.req.reasons()) == 0; {
 			if time.Now().After(deadline) {
 				t.Fatal("no request")
@@ -641,7 +659,7 @@ func TestStaleAnswers(t *testing.T) {
 	e.replace("github")
 	e.req.hold = true
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(ctx, Inc(e.sh))
+	e.m.AfterStart(ctx, Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
 	e.m.Held(e.sh, nil) // asked already: nothing
@@ -1038,7 +1056,7 @@ func TestRetryNotSentAfterANewerRequest(t *testing.T) {
 	e.replace("github")
 	e.req.fail = true
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	for deadline := time.Now().Add(10 * time.Second); len(e.req.reasons()) == 0; {
 		if time.Now().After(deadline) {
 			t.Fatal("no request")
@@ -1065,7 +1083,7 @@ func TestCloseCancelsInFlight(t *testing.T) {
 	started := make(chan struct{})
 	e.m.SetRequester(blockingRequester{started: started})
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	<-started
 	done := make(chan struct{})
 	go func() { e.m.Close(); close(done) }()
@@ -1097,7 +1115,7 @@ func TestFailedPushIsNotHeld(t *testing.T) {
 	e.host.mu.Unlock()
 	e.req.hold = true
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
 	if err := first.Apply(context.Background(), e.req.values); err == nil {
@@ -1116,7 +1134,7 @@ func TestFailedPushIsNotHeld(t *testing.T) {
 	e.req.mu.Lock()
 	e.req.hold = false
 	e.req.mu.Unlock()
-	e.m.request(Inc(e.sh), gatecred.ReasonStart)
+	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonStart)
 	e.m.Wait()
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
 		t.Fatalf("after the retry github %q", got)
@@ -1344,7 +1362,7 @@ func TestNoWorkAfterClose(t *testing.T) {
 	e.replace("github")
 	e.req.hold = true
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
 	e.m.Close()
@@ -1390,7 +1408,7 @@ func TestCloseDuringAPushKeepsItsContext(t *testing.T) {
 	e.host.pushing = make(chan struct{}, 1)
 	e.host.mu.Unlock()
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	<-e.host.pushing
 	closed := make(chan struct{})
 	go func() { e.m.Close(); close(closed) }()
@@ -1429,7 +1447,7 @@ func TestFailedPushRetriedByTheRetryLoop(t *testing.T) {
 	e.host.pushFailN, e.host.pushFailErr = 1, errors.New("gate restarting")
 	e.host.mu.Unlock()
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	waitDone(t, "the requests", e.m.Wait)
 	if got := e.req.reasons(); len(got) != 2 {
 		t.Fatalf("requests %v, want the start request and its retry", got)
@@ -1448,8 +1466,9 @@ func TestFailedPushRetriedByTheRetryLoop(t *testing.T) {
 
 // Round 3 item 7: values whose push failed are held again once a later
 // push the gate acknowledges carried them (a backend's replay: Pushed with
-// what Attach gave), and a later request that got no answer is shown as
-// the source offline rather than as the push.
+// what Attach gave). A later request that got no answer does not hide the
+// push (C6 item 5): the current values are loaded and only their push
+// failed, so not_pushed is what the gate lacks, not the source.
 func TestPushedClearsNotPushed(t *testing.T) {
 	e := newEnv(t, config.NetworkProfileGated, "apis")
 	e.replace("github")
@@ -1458,7 +1477,7 @@ func TestPushedClearsNotPushed(t *testing.T) {
 	e.host.pushErr = errors.New("gate restarting")
 	e.host.mu.Unlock()
 	e.m.Prepare(e.sh, false)
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
 	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}); err == nil {
@@ -1467,10 +1486,14 @@ func TestPushedClearsNotPushed(t *testing.T) {
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonNotPushed {
 		t.Fatalf("github %q", got)
 	}
-	// A later request got no answer: the source is offline now.
+	// A later request got no answer: the values loaded still await their
+	// push, and that is what is shown.
 	seq := e.m.Store().Begin(Inc(e.sh))
 	e.m.Store().Failed(Inc(e.sh), seq)
-	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonSourceOffline {
+	if st, _ := e.m.Store().Snapshot(Inc(e.sh)); !st.Offline {
+		t.Fatal("the later request's failure was not recorded")
+	}
+	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonNotPushed {
 		t.Fatalf("github %q after a later request failed", got)
 	}
 	// The backend's replay carries the loaded values and is acknowledged.
@@ -1567,7 +1590,7 @@ func TestStartWhileUntrustedRequestsOnceTrusted(t *testing.T) {
 	if err := e.host.Push(context.Background(), e.sh); err != nil {
 		t.Fatal(err)
 	}
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	waitDone(t, "AfterStart", e.m.Wait)
 	if got := e.req.reasons(); len(got) != 0 {
 		t.Fatalf("requests %v while the list is not trusted", got)
@@ -1685,7 +1708,7 @@ func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
 		e.known = true
 		e.m.ListTrusted()
 		waitDone(t, "ListTrusted", e.m.Wait)
-		e.m.AfterStart(context.Background(), Inc(e.sh))
+		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		waitDone(t, "AfterStart", e.m.Wait)
 		if got := e.req.reasons(); !slices.Equal(got, []string{gatecred.ReasonStart}) {
 			t.Fatalf("requests %v, want one start request", got)
@@ -1707,7 +1730,7 @@ func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
 		unlock := e.host.Lock(e.sh.Name) // the start still holds it
 		e.m.ListTrusted()
 		done := make(chan struct{})
-		go func() { e.m.AfterStart(context.Background(), Inc(e.sh)); close(done) }()
+		go func() { e.m.AfterStart(context.Background(), Inc(e.sh), e.boot()); close(done) }()
 		unlock()
 		<-done
 		waitDone(t, "all", e.m.Wait)
@@ -1727,7 +1750,7 @@ func TestStartRequestDecidedOnceAtAfterStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.known = false
-		e.m.AfterStart(context.Background(), Inc(e.sh))
+		e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 		waitDone(t, "AfterStart", e.m.Wait)
 		if got := e.req.reasons(); len(got) != 0 {
 			t.Fatalf("requests %v while the list is not trusted", got)
@@ -1794,7 +1817,7 @@ func TestAnswerWhileUntrustedIsOwed(t *testing.T) {
 	if err := e.host.Push(context.Background(), e.sh); err != nil {
 		t.Fatal(err)
 	}
-	e.m.AfterStart(context.Background(), Inc(e.sh))
+	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	<-rq.sent
 	e.known = false
 	close(rq.release)
@@ -1949,7 +1972,7 @@ func TestStartLoadsValuesOnlyForAPerson(t *testing.T) {
 				if err := e.host.Push(context.Background(), e.sh); err != nil {
 					t.Fatal(err)
 				}
-				e.m.AfterStart(ctx, Inc(e.sh))
+				e.m.AfterStart(ctx, Inc(e.sh), e.boot())
 				waitDone(t, "AfterStart", e.m.Wait)
 				if !trusted {
 					if got := e.req.reasons(); len(got) != 0 {

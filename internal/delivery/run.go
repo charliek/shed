@@ -57,6 +57,31 @@ type GateHost interface {
 	GateCredentials(ctx context.Context, user, origin string, b *Bundle) error
 }
 
+// GateAsker is a GateHost that keeps, for its gate credentials' status,
+// whether their values were asked for (plan 045 P12): a script key's or a
+// service client's start asks for none and marks the shed not_asked, and a
+// person's run clears that once its request, admitted for dispatch, was
+// answered or definitely got none. Until then the mark stays (a server
+// that stops meanwhile reads the boot as not asked).
+type GateAsker interface {
+	// GateAsking is called once the run's request is admitted for dispatch
+	// (its source chosen and still applicable, the request valid, its
+	// admission taken; Service.request), just before the source is asked,
+	// outside any step (it takes its own, under the shed's lock): it
+	// numbers the request. A request that is not applicable or not
+	// admitted never calls it. Its error (the shed changed, stopped, went
+	// or was started again, or its gate state could not be read) ends the
+	// run before anything is asked.
+	GateAsking(ctx context.Context) error
+	// GateSettled is called first inside stage 1's step when the request
+	// GateAsking numbered was answered (accepted or refused) or got none
+	// (no_answer), never when the source found it not applicable: the
+	// shed's not_asked mark is cleared, and with no answer its gate
+	// credentials report source_offline. Its error (the clear could not be
+	// saved) ends the run.
+	GateSettled(ctx context.Context, outcome Outcome) error
+}
+
 // ErrGateCredentials ends a run whose shed's gate credentials could not be
 // set up at stage 1 (GateHost): nothing was written. A create fails with it.
 var ErrGateCredentials = errors.New("the shed's gate credentials could not be set up")
@@ -206,7 +231,9 @@ func (r *Run) execute(ctx context.Context) (*Record, error) {
 	// for a source takes no lock. Its outcome is saved before any later
 	// step starts.
 	var bundle *Bundle
-	defer func() { bundle = nil }()
+	// A run that ends before stage 1's seam took the gate values (a step
+	// refused: the shed stopped, or was started again) drops them here.
+	defer func() { bundle.DropGateValues(); bundle = nil }()
 
 	warned := false
 	warn := func(f *Failure) {
@@ -227,6 +254,11 @@ func (r *Run) execute(ctx context.Context) (*Record, error) {
 		bundle = res.Bundle
 		res.Bundle = nil
 		if err := r.Host.Step(ctx, func(ctx context.Context) error {
+			if ga, ok := r.Host.(GateAsker); ok && res.Outcome != OutcomeNotRequested {
+				if err := ga.GateSettled(ctx, res.Outcome); err != nil {
+					return err
+				}
+			}
 			var failure *Failure
 			switch {
 			case bundle != nil:
@@ -393,8 +425,15 @@ func (r *Run) request(ctx context.Context, p Params) (Result, error) {
 	}
 	// A probe that failed is not judged here: the stage's own probe judges
 	// it once there is something to write.
+	//
+	// Once the request is admitted for dispatch, it is numbered for the
+	// shed's gate credentials (GateAsker).
+	var dispatch func(context.Context) error
+	if ga, ok := r.Host.(GateAsker); ok {
+		dispatch = ga.GateAsking
+	}
 	r.status("Requesting credentials from your source...")
-	return r.Service.Request(ctx, p)
+	return r.Service.request(ctx, p, dispatch)
 }
 
 func (r *Run) now() time.Time {

@@ -286,6 +286,17 @@ var sentHook func(id string)
 // error; the request is then dropped), and for a hosted request its shed's
 // stop or delete (ErrShedEnded) or the shutdown (ErrServiceClosed).
 func (s *Service) Request(ctx context.Context, p Params) (Result, error) {
+	return s.request(ctx, p, nil)
+}
+
+// request is Request with dispatch, when not nil, called once the request
+// is admitted for dispatch (its source chosen, the request valid, its
+// admission taken, and the source checked applicable again), just before
+// the source is asked: its error ends the request unsent (the admission
+// given back) and is returned. The source may still find the request not
+// applicable when it asks (an unbind in between): not_applicable, as
+// before dispatch.
+func (s *Service) request(ctx context.Context, p Params, dispatch func(ctx context.Context) error) (Result, error) {
 	if p.ServiceClient || p.ScriptKey || p.FromSnapshot {
 		return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
 	}
@@ -334,6 +345,17 @@ func (s *Service) Request(ctx context.Context, p Params) (Result, error) {
 	}
 	defer release()
 
+	if dispatch != nil {
+		// The source is checked again at dispatch (a binding gone since
+		// the admission began): a request not applicable now never
+		// dispatches.
+		if !src.Applicable(p) {
+			return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
+		}
+		if err := dispatch(ctx); err != nil {
+			return Result{}, err
+		}
+	}
 	res, err := src.Ask(ctx, Asked{Params: p, Request: req, Line: line, Deadline: deadline})
 	if err != nil {
 		return Result{}, err

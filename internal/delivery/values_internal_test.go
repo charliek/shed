@@ -265,3 +265,67 @@ func TestValuesRequestsNeverStarveAProvision(t *testing.T) {
 	default:
 	}
 }
+
+// C6 round 2, item 4: a start or refresh request is checked again at its
+// final dispatch, once its user's slot is taken (ValuesRequest.Live): one
+// whose shed was stopped or started again (or that a newer request
+// overtook) while it waited is not sent, and holds no slot; one that turns
+// stale once queued is not written (the stream asks Live before it writes)
+// and ends at once, stale, not at its deadline.
+func TestValuesRequestDroppedAtFinalDispatch(t *testing.T) {
+	pin := newFakePin()
+	st := pin.connect("ada")
+	st.version = VersionGate
+	svc := NewService(pin, time.Minute)
+	shed := shedFor("box")
+	r := NewValuesRequester(svc, func(string) (RequestShed, error) { return shed, nil })
+	noApply := func(context.Context, []gatecred.Value) error {
+		t.Error("applied")
+		return nil
+	}
+
+	// Stale at its final dispatch: nothing offered.
+	q := valuesReq("ada", shed.ID, noApply)
+	q.Live = func() bool { return false }
+	if err := r.RequestValues(context.Background(), q); !errors.Is(err, gatecred.ErrStale) {
+		t.Fatalf("err = %v, want ErrStale", err)
+	}
+	select {
+	case o := <-st.out:
+		t.Fatalf("offered %s", o.Line)
+	default:
+	}
+	if sheds, users := svc.admission.inFlight("ada"); sheds != 0 || users != 0 {
+		t.Fatalf("slots held: %d sheds, %d of the user's", sheds, users)
+	}
+
+	// Stale once queued: the line is not written, and the request ends.
+	var mu sync.Mutex
+	live := true
+	q = valuesReq("ada", shed.ID, noApply)
+	q.Live = func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return live
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.RequestValues(context.Background(), q) }()
+	o := st.next(t)
+	mu.Lock()
+	live = false
+	mu.Unlock()
+	if o.Live == nil || o.Live() {
+		t.Fatal("the queued line is still to be written")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, gatecred.ErrStale) {
+			t.Fatalf("err = %v, want ErrStale", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dropped request waited for its deadline")
+	}
+	if sheds, users := svc.admission.inFlight("ada"); sheds != 0 || users != 0 {
+		t.Fatalf("slots held: %d sheds, %d of the user's", sheds, users)
+	}
+}

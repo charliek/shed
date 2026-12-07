@@ -103,9 +103,33 @@ func (v *ValuesRequester) RequestValues(ctx context.Context, r gatecred.ValuesRe
 	if err != nil {
 		return fmt.Errorf("delivery %s request for shed %q: %w", reason, r.Shed.Name, err)
 	}
-	res, err := src.Ask(ctx, Asked{Params: p, Request: req, Line: line, Deadline: deadline, valuesOnly: true})
+	// Its final dispatch: a request whose shed was stopped or started
+	// again, or that a newer one overtook, while it waited for its slot is
+	// not sent; nor is its line once queued (the stream asks live just
+	// before it writes), which ends its wait at once.
+	actx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	live := func() bool {
+		if r.Live == nil || r.Live() {
+			return true
+		}
+		cancel(gatecred.ErrStale)
+		return false
+	}
+	if !live() {
+		release()
+		log.Printf("delivery: %s request for shed %q%s not sent: the shed was stopped or started again, or a newer request was made, while it waited",
+			reason, r.Shed.Name, forUser(r.User))
+		return fmt.Errorf("delivery %s request for shed %q: %w", reason, r.Shed.Name, gatecred.ErrStale)
+	}
+	res, err := src.Ask(actx, Asked{Params: p, Request: req, Line: line, Deadline: deadline, valuesOnly: true, live: live})
 	release()
 	if err != nil {
+		if errors.Is(context.Cause(actx), gatecred.ErrStale) {
+			log.Printf("delivery: %s request for shed %q%s dropped before it was sent: the shed was stopped or started again, or a newer request was made",
+				reason, r.Shed.Name, forUser(r.User))
+			return fmt.Errorf("delivery %s request for shed %q: %w", reason, r.Shed.Name, gatecred.ErrStale)
+		}
 		return err
 	}
 	if res.RequestID != "" {

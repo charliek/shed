@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -615,5 +616,205 @@ func TestOwedRequests(t *testing.T) {
 	s.Boot(inc, false)
 	if _, ok := s.TakeOwed(inc); ok || len(s.Withheld()) != 0 {
 		t.Fatal("a boot left a request owed or the shed withheld")
+	}
+}
+
+// C6 items 1 and 5: a provision's request (Asking) is for the boot it
+// began in, and its failure is sequenced with the other requests: it shows
+// as the source offline only while nothing newer was begun or applied.
+func TestAskingIsSequenced(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(inc, false)
+	if err := s.SetNotAsked(inc, true); err != nil {
+		t.Fatal(err)
+	}
+	boot := s.BootOf(inc)
+
+	// Another boot: nothing changes.
+	if _, err := s.Asking(inc, boot+1); !errors.Is(err, ErrBootChanged) {
+		t.Fatalf("Asking for another boot: %v", err)
+	}
+	if st, _ := s.Snapshot(inc); !st.NotAsked {
+		t.Fatal("the mark was cleared for another boot")
+	}
+
+	// A provision's request, then a refresh begun and answered after it:
+	// the provision's late failure does not show, and its answer is no
+	// longer current (C6 round 2, item 2).
+	seq, err := s.Asking(inc, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Current(inc, seq) {
+		t.Fatal("the provision's request is not current")
+	}
+	newer := s.Begin(inc)
+	if !s.Current(inc, seq) {
+		t.Fatal("a newer request begun (not applied) made the provision's stale")
+	}
+	if !s.Load(inc, newer, []Value{{Name: "github", Value: sentinelValue}}) {
+		t.Fatal("the newer answer was not loaded")
+	}
+	if s.Current(inc, seq) {
+		t.Fatal("the provision's request is current after a newer answer was applied")
+	}
+	s.Failed(inc, seq)
+	if st, _ := s.Snapshot(inc); st.Offline {
+		t.Fatal("the provision's late failure overwrote a newer answer")
+	}
+
+	// A provision's request with nothing newer: its failure shows.
+	seq, err = s.Asking(inc, boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Failed(inc, seq)
+	if st, _ := s.Snapshot(inc); !st.Offline {
+		t.Fatal("the provision's failure was not recorded")
+	}
+
+	// A boot since: its failure is stale.
+	seq, _ = s.Asking(inc, boot)
+	s.Boot(inc, false)
+	s.Failed(inc, seq)
+	if st, _ := s.Snapshot(inc); st.Offline {
+		t.Fatal("a failure from an earlier boot shows")
+	}
+	if s.BootOf(inc) == boot {
+		t.Fatal("a boot did not move the boot")
+	}
+}
+
+// C6 round 2, item 1: a provision's request admitted for dispatch (Asking)
+// leaves the not_asked mark, on disk and in memory, until it is answered or
+// definitely gets none (Asked): a server that stops in between reads the
+// boot as not asked. Asked for another boot changes nothing; a clear that
+// cannot be written leaves the mark.
+func TestAskingKeepsTheMarkUntilAsked(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(inc, false)
+	if err := s.SetNotAsked(inc, true); err != nil {
+		t.Fatal(err)
+	}
+	boot := s.BootOf(inc)
+	restarted := func() *Store { return NewStore(func(string) string { return filepath.Join(root, "box") }) }
+
+	if _, err := s.Asking(inc, boot); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.Snapshot(inc); !st.NotAsked {
+		t.Fatal("Asking cleared the mark in memory")
+	}
+	if st, _ := restarted().Snapshot(inc); !st.NotAsked {
+		t.Fatal("Asking cleared the mark on disk")
+	}
+	if restarted().Held(inc, nil) {
+		t.Fatal("a server restarted while the request was out would refresh")
+	}
+
+	if err := s.Asked(inc, boot+1); !errors.Is(err, ErrBootChanged) {
+		t.Fatalf("Asked for another boot: %v", err)
+	}
+	s.SetWriteFault(func(string) error { return errors.New("injected") })
+	if err := s.Asked(inc, boot); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("Asked with a failing write: %v", err)
+	}
+	if st, _ := s.Snapshot(inc); !st.NotAsked {
+		t.Fatal("a failed clear cleared the mark in memory")
+	}
+	if st, _ := restarted().Snapshot(inc); !st.NotAsked {
+		t.Fatal("a failed clear cleared the mark on disk")
+	}
+	s.SetWriteFault(nil)
+	if err := s.Asked(inc, boot); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := restarted().Snapshot(inc); st.NotAsked {
+		t.Fatal("Asked did not write the clear")
+	}
+	if !restarted().Held(inc, nil) {
+		t.Fatal("a server restarted after the answer would not refresh")
+	}
+}
+
+// C6 round 2, item 1: Asking returns an error reading the record, whatever
+// the mark in memory: nothing is asked for a record that cannot be read.
+func TestAskingReadError(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	// A record that cannot be read (a directory in its place: root too).
+	if err := os.Mkdir(filepath.Join(root, "box", FileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Asking(inc, s.BootOf(inc)); err == nil {
+		t.Fatal("Asking over an unreadable record asked")
+	}
+}
+
+// C6 round 2, item 3: the not_asked mark is read and written apart from
+// the CA: a CA key file that cannot be read does not stop a script key's
+// start from saving it; the CA's error still shows where the CA is used.
+// A record that cannot be written is an error (an injected fault: root
+// too).
+func TestSetNotAskedWithAnUnreadableCA(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnsureCA(inc); err != nil {
+		t.Fatal(err)
+	}
+	// A server restarted with the key file unreadable (a directory in its
+	// place).
+	key := filepath.Join(root, "box", KeyFileName)
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(key, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s = NewStore(func(string) string { return filepath.Join(root, "box") })
+	if _, err := s.EnsureCA(inc); err == nil {
+		t.Fatal("EnsureCA over an unreadable key file")
+	}
+
+	s.SetWriteFault(func(string) error { return errors.New("injected") })
+	if err := s.SetNotAsked(inc, true); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("SetNotAsked with a failing write: %v", err)
+	}
+	s.SetWriteFault(nil)
+	if err := s.SetNotAsked(inc, true); err != nil {
+		t.Fatalf("SetNotAsked with an unreadable CA: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "box", FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	if err := json.Unmarshal(data, &rec); err != nil || !rec.NotAsked || rec.CACert == "" || len(rec.Credentials) != 1 {
+		t.Fatalf("record after the mark: %+v, %v", rec, err)
+	}
+	if _, err := s.Snapshot(inc); err == nil {
+		t.Fatal("the CA's error no longer shows")
+	}
+	// The key file readable again: the mark is in the record read.
+	if err := os.Remove(key); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := NewStore(func(string) string { return filepath.Join(root, "box") }).Snapshot(inc); !st.NotAsked {
+		t.Fatal("the mark was not kept")
 	}
 }

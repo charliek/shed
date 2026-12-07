@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/gate/policy"
@@ -224,5 +225,87 @@ func TestAssignFailedPushClosesTheShed(t *testing.T) {
 				t.Fatal("values kept")
 			}
 		})
+	}
+}
+
+// C6 round 2, item 5: on Firecracker a gated shed's start by a script key
+// saves its not_asked mark before its boot is published: before its
+// policy reaches the gate and its VM starts (StartVM's guard), so before
+// the metadata says running. A mark that cannot be saved fails the start
+// there: nothing reaches the gate, and the shed stays stopped. (VZ's start
+// makes the same call before its helper's first state, in
+// prepareGateBoot; its backend builds on darwin only, so it has no test
+// here.)
+func TestStartMarkPrecedesPublication(t *testing.T) {
+	c, g, cfg := gcredClient(t)
+	meta := writeNetInstance(t, cfg.InstanceDir, "box", config.StatusStopped, "gated", 0)
+	meta.NetworkRules = []string{"apis"}
+	meta.User = "alice"
+	meta.UserOrigin = delivery.OriginLocal
+	if err := meta.Save(cfg.InstanceDir); err != nil {
+		t.Fatal(err)
+	}
+	inc := incOf(meta)
+	store := c.gcred.Store()
+	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
+		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	script := backend.WithPrincipal(context.Background(), backend.Principal{Kind: backend.PrincipalUser, User: "alice", Script: true})
+	onDisk := func() gatecred.State {
+		t.Helper()
+		st, err := gatecred.NewStore(func(name string) string { return InstanceDir(cfg.InstanceDir, name) }).Snapshot(inc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	status := func() string {
+		t.Helper()
+		m, err := LoadMetadata(cfg.InstanceDir, "box")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m.Status
+	}
+
+	// The mark cannot be saved (an injected fault: root too): the start
+	// fails before the gate is asked, and the shed stays stopped.
+	store.SetWriteFault(func(string) error { return errors.New("injected write failure") })
+	_, err := c.StartShed(script, "box")
+	store.SetWriteFault(nil)
+	if err == nil || !strings.Contains(err.Error(), "could not be saved") {
+		t.Fatalf("start with the mark unwritable: %v", err)
+	}
+	for _, call := range g.callList() {
+		if strings.HasPrefix(call, "add ") {
+			t.Fatalf("the gate was given the shed: %v", g.callList())
+		}
+	}
+	if st := onDisk(); st.NotAsked {
+		t.Fatal("the mark is on disk")
+	}
+	if s := status(); s != config.StatusStopped {
+		t.Fatalf("status %q", s)
+	}
+
+	// Saved: on disk by the time the gate is given the shed, while the
+	// metadata still says stopped. (The VM itself cannot start in a unit
+	// test; the start fails after the gate's add, and unwinds.)
+	var markAtAdd *bool
+	var statusAtAdd string
+	g.onAdd = func(netip.Addr) {
+		m := onDisk().NotAsked
+		markAtAdd = &m
+		statusAtAdd = status()
+	}
+	_, _ = c.StartShed(script, "box")
+	if markAtAdd == nil {
+		t.Fatalf("the gate was not given the shed: %v", g.callList())
+	}
+	if !*markAtAdd || statusAtAdd == config.StatusRunning {
+		t.Fatalf("at the gate's add: mark on disk %v, status %q", *markAtAdd, statusAtAdd)
 	}
 }

@@ -517,6 +517,19 @@ func EffectiveMountSelection(sel *MountSelection) *MountSelection {
 	return &MountSelection{Mode: sel.Mode, Names: append([]string(nil), sel.Names...)}
 }
 
+// NewShedMountSelection is the selection a new shed in network mode
+// network (as stored; "" is open) stores for the create's resolved
+// selection sel: sel when set; a nil sel (a caller other than the API) is
+// every server mount, except for a gated shed, which gets none (plan 045
+// P6: a server mount would put the server's own credentials in the guest,
+// past the gate). It returns a copy, never sel itself.
+func NewShedMountSelection(sel *MountSelection, network string) *MountSelection {
+	if sel == nil && EffectiveNetworkProfile(network) == NetworkProfileGated {
+		return SelectedMounts(nil)
+	}
+	return EffectiveMountSelection(sel)
+}
+
 // ExtensionHealthInfo is the API-facing extension health for a shed.
 type ExtensionHealthInfo struct {
 	Guest string `json:"guest"` // "running", "stopped", "failed"
@@ -1409,9 +1422,12 @@ type CreateShedRequest struct {
 	UpperSizeBytes int64 `json:"upper_size_bytes,omitempty"`
 
 	// Mounts selects the server mounts (top-level `mounts:`) the shed gets:
-	// omitted (nil) = every server mount, as before; [] = none; names =
-	// exactly those. A service client may name only its policy's
-	// server_mounts, and omitting it means exactly those.
+	// omitted (nil) = every server mount, as before, except for a gated shed,
+	// which gets none (plan 045 P6: a server mount would put the server's
+	// own credentials in the guest, past the gate); [] = none; names =
+	// exactly those. A user who is not an admin gets none and may name none.
+	// A service client may name only its policy's server_mounts, and
+	// omitting it means exactly those, gated or not.
 	Mounts *[]string `json:"mounts,omitempty"`
 
 	// Network is the shed's network mode (one of NetworkProfiles; omitted =
@@ -1432,7 +1448,8 @@ type CreateShedRequest struct {
 	// authorization (json:"-": no caller can set them on the wire). Owner is
 	// the service client creating the shed ("" for an admin);
 	// ResolvedMounts is the stored mount selection. A backend called with a
-	// nil ResolvedMounts (a non-API caller) stores {mode: all}.
+	// nil ResolvedMounts (a non-API caller) stores {mode: all}, or none
+	// for a gated shed (NewShedMountSelection).
 	Owner          string          `json:"-"`
 	ResolvedMounts *MountSelection `json:"-"`
 	// User is the person the shed is created for ("" for the implicit

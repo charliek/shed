@@ -157,10 +157,18 @@ func (c *Client) ensureTermination(name string) func(ctx context.Context) error 
 
 // prepareGateBoot readies a gated shed's gate state before its helper's
 // first state (under its lock): see lifecycle.Manager.Prepare. A create
-// fails on a CA that cannot be made; a start warns.
-func (c *Client) prepareGateBoot(meta *Metadata, create bool) error {
+// fails on a CA that cannot be made; a start warns. A start first records
+// whether it asks for the values (StartMark, before its boot is
+// published): one by a script key or a service client that cannot record
+// that it asks for none fails.
+func (c *Client) prepareGateBoot(ctx context.Context, meta *Metadata, create bool) error {
 	if config.EffectiveNetworkProfile(meta.NetworkProfile) != config.NetworkProfileGated {
 		return nil
+	}
+	if !create {
+		if err := c.gcred.StartMark(ctx, fenceShedOf(meta)); err != nil {
+			return fmt.Errorf("start %s: %w", meta.Name, err)
+		}
 	}
 	if err := c.gcred.Prepare(fenceShedOf(meta), create); err != nil {
 		if create {

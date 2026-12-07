@@ -1153,21 +1153,28 @@ func (c *Client) DeleteShed(ctx context.Context, name string) error {
 // A gated shed's start has a stage after the lock is released (plan 045
 // A1): its gate CA installed in the guest and a start request for its gate
 // credentials' values (lifecycle.Manager.AfterStart, which takes the lock
-// again). It never fails the start.
+// again, for the boot this start began: a stop or start in between ends
+// it). It never fails the start.
 func (c *Client) StartShed(ctx context.Context, name string) (*config.Shed, error) {
-	sh, err := c.startShedLocked(ctx, name)
+	sh, boot, err := c.startShedLocked(ctx, name)
 	if err == nil && sh != nil && isGated(sh.NetworkProfile) {
-		c.gcred.AfterStart(ctx, gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt})
+		c.gcred.AfterStart(ctx, gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt}, boot)
 	}
 	return sh, err
 }
 
-func (c *Client) startShedLocked(ctx context.Context, name string) (*config.Shed, error) {
+// startShedLocked starts the shed under its lock, and returns the boot it
+// began for its gate credentials (read under the lock).
+func (c *Client) startShedLocked(ctx context.Context, name string) (*config.Shed, uint64, error) {
 	defer c.acquireCreateLock(name)()
 	if err := c.checkIdentityLocked(ctx, name); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return orchestrator.StartShed(ctx, &fcStarter{c: c}, orchestrator.StartRequest{Name: name})
+	sh, err := orchestrator.StartShed(ctx, &fcStarter{c: c}, orchestrator.StartRequest{Name: name})
+	if err != nil || sh == nil {
+		return sh, 0, err
+	}
+	return sh, c.gcred.Boot(gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt}), nil
 }
 
 // StopShed stops a running shed.

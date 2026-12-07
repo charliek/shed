@@ -330,8 +330,9 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		User:           req.User,
 		// Where the user came from, by the configuration now.
 		UserOrigin: b.c.serverCfg.UserOrigin(req.User),
-		// Always explicit for a new shed; nil (a non-API caller) is "all".
-		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
+		// Always explicit for a new shed; nil (a non-API caller) is "all",
+		// or none for a gated shed (plan 045 P6).
+		MountSelection: config.NewShedMountSelection(req.ResolvedMounts, network),
 		NetworkProfile: network,
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
@@ -393,7 +394,7 @@ func (b *vzCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 // its helper's first state (prepareGateBoot), which a create fails on.
 func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup, create bool) (orchestrator.VMHandle, error) {
 	if restrictedMode(meta.NetworkProfile) {
-		if err := c.prepareGateBoot(meta, create); err != nil {
+		if err := c.prepareGateBoot(ctx, meta, create); err != nil {
 			return nil, err
 		}
 		if err := c.prepareRestrictedVM(ctx, meta, vm, cleanup); err != nil {
@@ -477,6 +478,12 @@ func (b *vzCreator) SetupCredentials(ctx context.Context, req config.CreateShedR
 	dirCreds := vmutil.SelectMounts(b.c.serverCfg, meta.MountSelection)
 	agent := b.c.newAgentClient(meta.Name)
 	b.c.credMgr.SetupCredentials(ctx, agent, req.Name, dirCreds, b.c.mountVirtioFSCredential, vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
+}
+
+// GateBoot is the new shed's boot for its gate credentials
+// (orchestrator.GateBooter), read under the create's lock.
+func (b *vzCreator) GateBoot(metaRaw orchestrator.MetadataHandle) uint64 {
+	return b.c.gcred.Boot(incOf(metaRaw.(*vzMetaHandle).meta))
 }
 
 // ResetGeneration is the new shed's reset generation (orchestrator).

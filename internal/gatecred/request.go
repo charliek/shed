@@ -28,10 +28,17 @@ type ValuesRequest struct {
 	Seq uint64
 	// Names are the gate credentials' names in the shed's metadata.
 	Names []string
+	// Live, when set, reports whether the request is still worth sending:
+	// the shed in the boot it was made for and the request still the
+	// newest. The requester asks it once the request is admitted (its
+	// user's slot taken), at its final dispatch, and again just before a
+	// queued line is written: false drops it unsent (ErrStale). It must not
+	// block (it may run on the stream's writer).
+	Live func() bool
 	// Apply takes the answer's gate values: under the shed's lifecycle
-	// lock it checks the shed again (the same incarnation, id and reset
-	// generation, running, a person's, the origin unchanged and the owner
-	// the metadata's), loads them if Seq is still the newest (an answer
+	// lock it checks the shed again (the same incarnation, id, reset
+	// generation and boot, running, a person's, the origin unchanged and
+	// the owner the metadata's), loads them if Seq is still the newest (an answer
 	// replaces the whole set) and pushes the shed's state to its gate. A
 	// stale answer, or one that arrives once the server is stopping, is
 	// ErrStale; nothing is applied then. Another error after the load is

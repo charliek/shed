@@ -745,9 +745,10 @@ func (m *Manager) revalidateOnce(inc gatecred.Incarnation) {
 	// Taken under the lock: a start's AfterStart, which decides under it
 	// whether its request is sent or owed, never sends one this took too.
 	reason, owed := m.store.TakeOwed(inc)
+	boot := m.store.BootOf(inc)
 	unlock()
 	if owed {
-		m.request(inc, reason)
+		m.request(inc, boot, reason)
 	}
 }
 
@@ -770,9 +771,43 @@ func (m *Manager) Held(sh *config.Shed, names []string) {
 		return
 	}
 	inc := Inc(sh)
-	if m.store.Held(inc, names) {
-		m.request(inc, gatecred.ReasonRefresh)
+	if ask, boot := m.store.HeldAt(inc, names); ask {
+		m.request(inc, boot, gatecred.ReasonRefresh)
 	}
+}
+
+// StartMark records, with sh's metadata, whether the start made with ctx
+// asks for its gate credentials' values (plan 045 P12): a script key's or
+// a service client's asks for none (startLoadsValues), and from then no
+// refresh asks for them either, after a server restart too. The backends
+// call it under the shed's lifecycle lock before the boot is published as
+// running (before Prepare), so a server that stops before AfterStart never
+// leaves a boot that a refresh would ask for. An error is a suppression
+// that could not be saved: the start fails (fail closed). A person's start
+// clears the mark; a clear that cannot be saved is logged (the mark kept
+// only means nothing is asked after a server restart) and the start goes
+// on.
+func (m *Manager) StartMark(ctx context.Context, sh *config.Shed) error {
+	if m == nil || !gated(sh) {
+		return nil
+	}
+	notAsked := !startLoadsValues(ctx)
+	if err := m.store.SetNotAsked(Inc(sh), notAsked); err != nil {
+		if notAsked {
+			return fmt.Errorf("its gate credentials' state (a start that asks for no values) could not be saved: %w", err)
+		}
+		m.logf("Warning: shed %s: %v", sh.Name, err)
+	}
+	return nil
+}
+
+// Boot is inc's boot (gatecred.Store.BootOf): a backend reads it under the
+// shed's lock once its start is done, and hands it to AfterStart.
+func (m *Manager) Boot(inc gatecred.Incarnation) uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.store.BootOf(inc)
 }
 
 // Prepare readies sh's gate state for the push that starts its boot, under
@@ -872,8 +907,12 @@ func (m *Manager) EnsureTermination(ctx context.Context, cur *Current) error {
 // request for the values goes out in the background. While the user cannot
 // be checked the request is owed instead (ListTrusted). A start by a
 // script key or a service client (startLoadsValues) asks for no values
-// and owes none: the CA alone, and a warning that they stay missing.
-func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation) {
+// and owes none: the CA alone, and a warning that they stay missing (the
+// start recorded that with the metadata before its boot was published:
+// StartMark). boot is the start's (Boot, read under the start's lock): a
+// shed stopped or started again since is another boot, and nothing is done
+// for it here.
+func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation, boot uint64) {
 	if m == nil {
 		return
 	}
@@ -883,14 +922,14 @@ func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation) {
 		unlock()
 		return
 	}
+	if m.store.BootOf(inc) != boot {
+		unlock()
+		m.logf("shed %s: stopped or started again since its start: that start's install and request for its gate credentials are dropped", inc.Name)
+		return
+	}
 	loads := startLoadsValues(ctx)
 	epoch := m.trustEpoch.Load()
 	_, metas, withheld := m.checkedCredentials(cur.Shed)
-	// Kept with the metadata, so a refresh after a server restart does not
-	// ask for what this start did not (P12); a person's start clears it.
-	if err := m.store.SetNotAsked(inc, !loads); err != nil {
-		m.logf("Warning: shed %s: %v", inc.Name, err)
-	}
 	if withheld {
 		// Decided here, under the lock, once per start: the request (and
 		// the CA's install) is owed, and ListTrusted's push makes both
@@ -920,7 +959,7 @@ func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation) {
 		backend.StatusWarning(ctx, startLoadsNoValues)
 		return
 	}
-	m.request(inc, gatecred.ReasonStart)
+	m.request(inc, boot, gatecred.ReasonStart)
 }
 
 // startLoadsNoValues is the warning of a start that asks for no values.
@@ -935,12 +974,14 @@ func startLoadsValues(ctx context.Context) bool {
 	return !ok || (p.Kind != backend.PrincipalClient && !p.Script)
 }
 
-// request asks inc's user's source for its values in the background. A
+// request asks inc's user's source for its values in the background, for
+// boot (Store.BootOf, read under the shed's lock by the caller): once the
+// shed is in another boot nothing is asked, and an answer is dropped. A
 // request that gets no answer, or whose values the gate did not take, is
 // retried after each of the manager's retry waits while the shed runs and
 // nothing newer was asked or applied (Store.Pending), never once the
 // manager is closed (and none is started then).
-func (m *Manager) request(inc gatecred.Incarnation, reason string) {
+func (m *Manager) request(inc gatecred.Incarnation, boot uint64, reason string) {
 	if !m.track() {
 		return
 	}
@@ -948,7 +989,7 @@ func (m *Manager) request(inc gatecred.Incarnation, reason string) {
 		defer m.wg.Done()
 		var prev uint64
 		for attempt := 0; ; attempt++ {
-			seq, ok := m.requestOnce(inc, reason, prev)
+			seq, ok := m.requestOnce(inc, boot, reason, prev)
 			if ok || seq == 0 || attempt >= len(m.retry) {
 				return
 			}
@@ -971,8 +1012,12 @@ func (m *Manager) request(inc gatecred.Incarnation, reason string) {
 // the shed is not one to ask for) and whether it was answered. prev is the
 // request it retries (0: none): checked again under the shed's lock, so a
 // retry is never sent once a newer request was made or applied, a stop or
-// a boot made it stale, or the manager is closing.
-func (m *Manager) requestOnce(inc gatecred.Incarnation, reason string, prev uint64) (uint64, bool) {
+// a boot made it stale, or the manager is closing; and none is sent once
+// the shed is in a boot other than boot. The lock is released while the
+// request waits for its slot: it is checked again at its final dispatch,
+// and before its queued line is written (ValuesRequest.Live), and dropped
+// unsent (stale) once its boot moved or a newer request was made.
+func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason string, prev uint64) (uint64, bool) {
 	m.mu.Lock()
 	req := m.req
 	m.mu.Unlock()
@@ -981,6 +1026,11 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, reason string, prev uint
 	unlock := m.host.Lock(inc.Name)
 	if m.closing() || (prev != 0 && !m.store.Pending(inc, prev)) {
 		unlock()
+		return 0, false
+	}
+	if m.store.BootOf(inc) != boot {
+		unlock()
+		m.logf("shed %s: stopped or started again since its %s request for its gate credentials was asked for: not sent", inc.Name, reason)
 		return 0, false
 	}
 	cur, err := m.host.Current(ctx, inc)
@@ -1008,8 +1058,15 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, reason string, prev uint
 	unlock()
 	r := gatecred.ValuesRequest{
 		Shed: inc, ID: id, User: owner.User, Origin: cur.Origin, Reason: reason, Seq: seq, Names: names,
+		// At its final dispatch and before its queued line is written: the
+		// shed still in boot, the request still the newest, the manager
+		// not closing (the store's own lock only: it may run on the
+		// stream's writer).
+		Live: func() bool {
+			return !m.closing() && m.store.BootOf(inc) == boot && m.store.Pending(inc, seq)
+		},
 		Apply: func(ctx context.Context, values []gatecred.Value) error {
-			return m.apply(ctx, inc, id, resetGen, seq, reason, values)
+			return m.apply(ctx, inc, id, resetGen, boot, seq, reason, values)
 		},
 	}
 	if err := req.RequestValues(ctx, r); err != nil {
@@ -1043,11 +1100,18 @@ var errNotPushed = errors.New("the values were loaded but not pushed to the gate
 // the one due, is owed and sent again once the user can be (ListTrusted).
 // The push has its own deadline, which the server's stop does not cancel:
 // a push cut off halfway would leave the gate's state unknown (on
-// Firecracker, the gate is then stopped).
-func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, seq uint64, reason string, values []gatecred.Value) error {
+// Firecracker, the gate is then stopped). An answer for a boot other than
+// the shed's now (boot) is dropped: its values cleared, nothing loaded or
+// pushed.
+func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, boot, seq uint64, reason string, values []gatecred.Value) error {
 	unlock := m.host.Lock(inc.Name)
 	defer unlock()
 	if m.closing() {
+		return gatecred.ErrStale
+	}
+	if m.store.BootOf(inc) != boot {
+		clear(values)
+		m.logf("shed %s: the answer to its %s request for its gate credentials came for an earlier boot: dropped", inc.Name, reason)
 		return gatecred.ErrStale
 	}
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
@@ -1155,13 +1219,16 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 		default:
 			line.State = config.GateCredentialMissing
 			switch {
+			case st.Unpushed:
+				// The current values are loaded and only their push
+				// failed: a request's failure since (offline) does not
+				// change what the gate lacks.
+				line.Reason = config.GateCredentialReasonNotPushed
 			case st.NotAsked:
 				line.Reason = config.GateCredentialReasonNotAsked
 			case st.Offline:
 				// A later request got no answer: the current cause.
 				line.Reason = config.GateCredentialReasonSourceOffline
-			case st.Unpushed:
-				line.Reason = config.GateCredentialReasonNotPushed
 			}
 		}
 		out = append(out, line)

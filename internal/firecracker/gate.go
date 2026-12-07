@@ -545,10 +545,18 @@ func (c *Client) startGatedShed(ctx context.Context, meta *Metadata, cleanup *ba
 // credentials (plan 045): values dropped, the owner checked, and the CA
 // made or renewed when its policy terminates, so this push carries it. A
 // create fails on a CA that cannot be made; a start warns (and its
-// credentials report ca_not_installed).
+// credentials report ca_not_installed). A start first records whether it
+// asks for the values (StartMark, before its boot is published): one by a
+// script key or a service client that cannot record that it asks for none
+// fails.
 func (c *Client) gateAdd(ctx context.Context, meta *Metadata, create bool) error {
 	if !isGated(meta.NetworkProfile) {
 		return nil
+	}
+	if !create {
+		if err := c.gcred.StartMark(ctx, metadataToShed(meta)); err != nil {
+			return err
+		}
 	}
 	if err := c.gcred.Prepare(metadataToShed(meta), create); err != nil {
 		if create {

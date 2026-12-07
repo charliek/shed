@@ -36,7 +36,12 @@ type record struct {
 	// NotAsked: this incarnation was last started by a script key or a
 	// service client, which asks for no values (plan 045 P12), so no
 	// refresh asks for them either, after a server restart too, until a
-	// create or provision (Replace) or a person's start (SetNotAsked).
+	// create or a delivery (Replace), a person's start (SetNotAsked,
+	// written before the boot is published), or a person's provision whose
+	// request was answered or definitely got none (Asked). A provision's
+	// request admitted for dispatch (Asking) leaves it set until then, so
+	// a server that stops while the request is out (or a request the
+	// source then finds not applicable) leaves the boot suppressed.
 	NotAsked bool `json:"values_withheld_by_start,omitempty"`
 }
 
@@ -56,6 +61,9 @@ type Store struct {
 
 	mu    sync.Mutex
 	sheds map[string]*entry
+	// fault, when set, is asked before each file is written (tests): its
+	// error fails the write, and nothing is written.
+	fault func(path string) error
 }
 
 // entry is one incarnation's state.
@@ -100,6 +108,11 @@ type entry struct {
 	// next write of the record (Clear, Replace, EnsureCA, WritePending)
 	// writes the cleared one.
 	unwritten bool
+	// boot counts the boots of inc this server has seen begin or end (Boot,
+	// Drop): the values belong to one boot (plan 045 P2), and work begun
+	// for one (a provision's request, a start's request, an answer) carries
+	// it and is dropped once it moved (BootOf).
+	boot uint64
 }
 
 // NewStore returns a store whose sheds' files live in dir(name) (the
@@ -116,6 +129,26 @@ func (s *Store) SetClock(now func() time.Time) {
 }
 
 func (s *Store) path(name, file string) string { return filepath.Join(s.dir(name), file) }
+
+// SetWriteFault sets a function asked before each of the store's files is
+// written (tests: a write failure whoever runs them, root too): its error
+// fails the write, and nothing is written. nil removes it.
+func (s *Store) SetWriteFault(fault func(path string) error) {
+	s.mu.Lock()
+	s.fault = fault
+	s.mu.Unlock()
+}
+
+// writeLockedFile writes data to path (writeFileAtomic), unless the write
+// fault refuses it. The caller holds s.mu.
+func (s *Store) writeLockedFile(path string, data []byte) error {
+	if s.fault != nil {
+		if err := s.fault(path); err != nil {
+			return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+		}
+	}
+	return writeFileAtomic(path, data)
+}
 
 // entryLocked returns inc's entry, its files read once. A file of another
 // incarnation is read as none. A file that cannot be read (other than
@@ -176,11 +209,30 @@ func (s *Store) writeLocked(e *entry, rec record) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(s.path(e.inc.Name, FileName), data); err != nil {
+	if err := s.writeLockedFile(s.path(e.inc.Name, FileName), data); err != nil {
 		return fmt.Errorf("gate credentials of %s: %w", e.inc.Name, err)
 	}
 	e.rec, e.unwritten = rec, false
 	return nil
+}
+
+// readRecordLocked reads inc's record alone, not its CA (ok false: none,
+// or another incarnation's). The caller holds s.mu.
+func (s *Store) readRecordLocked(inc Incarnation) (rec record, ok bool, err error) {
+	data, err := os.ReadFile(s.path(inc.Name, FileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return record{}, false, nil
+	}
+	if err != nil {
+		return record{}, false, fmt.Errorf("gate credentials of %s: %w", inc.Name, err)
+	}
+	if err := json.Unmarshal(data, &rec); err != nil || rec.Version != fileVersion {
+		return record{}, false, fmt.Errorf("gate credentials of %s: %s does not decode", inc.Name, FileName)
+	}
+	if rec.Name != inc.Name || !rec.CreatedAt.Equal(inc.CreatedAt) {
+		return record{}, false, nil
+	}
+	return rec, true, nil
 }
 
 // writeFileAtomic writes data to path 0600: a temporary file in the same
@@ -378,9 +430,10 @@ func (s *Store) Pushed(inc Incarnation, seq uint64) {
 	}
 }
 
-// Failed records that the request numbered seq got no answer (the source
-// offline), unless a newer request was made or applied since: network show
-// says so until an answer is applied.
+// Failed records that the request numbered seq (a start's or a refresh's,
+// Begin; a provision's, Asking) got no answer (the source offline), unless
+// a newer request was made or applied since, or a boot or a stop made it
+// stale: network show says so until an answer is applied.
 func (s *Store) Failed(inc Incarnation, seq uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -388,6 +441,84 @@ func (s *Store) Failed(inc Incarnation, seq uint64) {
 	if seq > e.applied && seq == e.next {
 		e.offline = true
 	}
+}
+
+// Current reports whether the request numbered seq may still apply its
+// answer: newer than the last applied, and handed out (Begin, Asking). A
+// request a newer one's answer overtook, or that a boot, a stop or an
+// owner change made stale, is not.
+func (s *Store) Current(inc Incarnation, seq uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	return seq != 0 && seq > e.applied && seq <= e.next
+}
+
+// ErrBootChanged is work begun for one boot of a shed (BootOf) that finds
+// another: the shed was stopped (and perhaps started again) since. The
+// work is dropped: nothing it carries is loaded, pushed or recorded.
+var ErrBootChanged = errors.New("gate credentials: the shed was stopped or started again since the work began")
+
+// Asking is a person's provision asking for inc's values (plan 045 P12),
+// at the moment its request is admitted for dispatch, for boot (BootOf,
+// read when the provision began): another boot is ErrBootChanged, and
+// nothing changes; a record that cannot be read is its error, and nothing
+// is asked. Otherwise the request is numbered as the newest (its seq): a
+// request begun before it is no longer due (Pending), and its failure
+// (Failed with seq) shows only while nothing newer was begun or applied.
+// The not_asked mark (SetNotAsked) stays until the request is answered or
+// definitely gets none (Asked): a server that stops while it is out reads
+// the boot as not asked, and a request the source then finds not
+// applicable leaves it. The owed request, if any, stays owed. The caller
+// holds the shed's lifecycle lock.
+func (s *Store) Asking(inc Incarnation, boot uint64) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if e.boot != boot {
+		return 0, ErrBootChanged
+	}
+	if err != nil {
+		return 0, err
+	}
+	e.next++
+	return e.next, nil
+}
+
+// Asked is a person's provision's request (Asking) answered, accepted or
+// refused, or definitely not (no answer from the source), for boot: the
+// not_asked mark is cleared and written (an error leaves it, on disk and in
+// memory), so a refresh after a server restart asks again. Another boot is
+// ErrBootChanged, and nothing changes. The caller holds the shed's
+// lifecycle lock.
+func (s *Store) Asked(inc Incarnation, boot uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if e.boot != boot {
+		return ErrBootChanged
+	}
+	if err != nil {
+		return err
+	}
+	if !e.rec.NotAsked {
+		return nil
+	}
+	rec := e.rec
+	rec.NotAsked = false
+	return s.writeLocked(e, rec)
+}
+
+// BootOf is inc's boot (see entry.boot): work begun for it is dropped once
+// it moved.
+func (s *Store) BootOf(inc Incarnation) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	return e.boot
 }
 
 // Pending reports whether the request numbered seq is still inc's newest
@@ -446,6 +577,7 @@ func (s *Store) Drop(inc Incarnation) {
 }
 
 func dropLocked(e *entry) {
+	e.boot++
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
 	e.withheld, e.owed = false, ""
 	e.installed, e.installFailed = "", false
@@ -484,7 +616,7 @@ func (s *Store) EnsureCA(inc Incarnation) (changed bool, err error) {
 		return false, err
 	}
 	// The certificate and its key in one file, one write.
-	if err := writeFileAtomic(s.path(inc.Name, KeyFileName), []byte(ca.cert+string(ca.key))); err != nil {
+	if err := s.writeLockedFile(s.path(inc.Name, KeyFileName), []byte(ca.cert+string(ca.key))); err != nil {
 		return false, fmt.Errorf("gate CA of %s: %w", inc.Name, err)
 	}
 	rec := e.rec
@@ -531,23 +663,30 @@ func (s *Store) Loaded(inc Incarnation) (loaded bool, values []Value, seq uint64
 // be asked for: a name of the metadata is missing, no request is out for
 // this boot, and none was before.
 func (s *Store) Held(inc Incarnation, names []string) bool {
+	ask, _ := s.HeldAt(inc, names)
+	return ask
+}
+
+// HeldAt is Held with the boot it decided for (BootOf): the refresh it
+// asks for is for that boot only.
+func (s *Store) HeldAt(inc Incarnation, names []string) (bool, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, _ := s.entryLocked(inc)
 	if e.loaded {
-		return false
+		return false, e.boot
 	}
 	e.gateHeld = slices.Clone(names)
 	if e.asked || len(e.rec.Credentials) == 0 || e.rec.NotAsked {
-		return false
+		return false, e.boot
 	}
 	for _, m := range e.rec.Credentials {
 		if !slices.Contains(names, m.Name) {
 			e.asked = true
-			return true
+			return true, e.boot
 		}
 	}
-	return false
+	return false, e.boot
 }
 
 // SetNotAsked records, with inc's metadata, whether its last start asked
@@ -555,12 +694,35 @@ func (s *Store) Held(inc Incarnation, names []string) bool {
 // it did, Held asks for no refresh, after a server restart too. A shed
 // without gate credentials records nothing. The caller holds the shed's
 // lifecycle lock.
+//
+// The mark is read and written apart from the CA: when the entry cannot be
+// read (its CA's key file unreadable, say), the record alone is read and
+// the mark written to it, and the entry is read again next time (the CA's
+// error then surfaces where the CA is used). Only a record that cannot be
+// read or written is an error.
 func (s *Store) SetNotAsked(inc Incarnation, notAsked bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.entryLocked(inc)
 	if err != nil {
-		return err
+		rec, ok, rerr := s.readRecordLocked(inc)
+		if rerr != nil {
+			return rerr
+		}
+		if !ok || rec.NotAsked == notAsked || (notAsked && len(rec.Credentials) == 0) {
+			return nil
+		}
+		// The entry stays unread: its record (and CA) are read again from
+		// the file this writes.
+		rec.NotAsked = notAsked
+		data, merr := json.MarshalIndent(rec, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		if werr := s.writeLockedFile(s.path(inc.Name, FileName), data); werr != nil {
+			return fmt.Errorf("gate credentials of %s: %w", inc.Name, werr)
+		}
+		return nil
 	}
 	if e.rec.NotAsked == notAsked || (notAsked && len(e.rec.Credentials) == 0) {
 		return nil

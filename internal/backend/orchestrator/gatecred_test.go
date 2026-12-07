@@ -83,6 +83,8 @@ type gateFixture struct {
 	svc   *delivery.Service
 	src   *deliverytest.Source
 	store *gatecred.Store
+	// dir is the shed's instance directory (the store's files).
+	dir   string
 	agent *deliverytest.Agent
 	log   *eventLog
 	// ensureErr, when set, fails the seam.
@@ -95,6 +97,7 @@ func newGateFixture(t *testing.T, profile string, answer func(*delivery.Request)
 	t.Helper()
 	g := &gateFixture{log: &eventLog{}, agent: deliverytest.NewAgent()}
 	dir := t.TempDir()
+	g.dir = dir
 	g.store = gatecred.NewStore(func(string) string { return dir })
 	g.src = deliverytest.NewSource()
 	g.svc = delivery.NewService(g.src, 10*time.Second)

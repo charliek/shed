@@ -225,6 +225,14 @@ type BackendCreator interface {
 	ToShedResult(meta MetadataHandle) *config.Shed
 }
 
+// GateBooter is a BackendCreator that keeps gate credentials (plan 045):
+// GateBoot is the new shed's boot (gatecred.Store.BootOf), read under the
+// create's lock. The create's delivery is for that boot: a stop or start of
+// the shed before one of its steps ends it there.
+type GateBooter interface {
+	GateBoot(meta MetadataHandle) uint64
+}
+
 // GuestPreparer is a BackendCreator's optional last step of a create's
 // guest, after SetupCredentials and before the create commits: its error
 // fails (and unwinds) the create.
@@ -301,6 +309,10 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 
 	cleanup.Commit()
 	shed := b.ToShedResult(meta)
+	var boot uint64
+	if gb, ok := b.(GateBooter); ok {
+		boot = gb.GateBoot(meta)
+	}
 	// The tracked steps (stage 1, clone, stage 2, install hook) are not run
 	// here: the caller holds the shed's lifecycle lock, and the steps take it
 	// one at a time (never across the wait for a source). The caller runs
@@ -309,9 +321,9 @@ func CreateShed(ctx context.Context, b BackendCreator, req config.CreateShedRequ
 		svc: b.DeliveryService(), name: req.Name, shed: shed, ticket: b.DeliveryService().Admit(req.Name, shed.ID),
 		scriptKey: req.ScriptKey, fromSnapshot: pre.IsFromSnapshot(), noProvision: req.NoProvision,
 		// The baseline every step is checked against, taken here, under
-		// the create's lock: the shed's id, creation time and reset
-		// generation, and the record BuildAndPersistMetadata saved.
-		base: runBase{id: shed.ID, createdAt: shed.CreatedAt, gen: b.ResetGeneration(meta), rec: delivery.NewRecord()},
+		// the create's lock: the shed's id, creation time, reset generation
+		// and boot, and the record BuildAndPersistMetadata saved.
+		base: runBase{id: shed.ID, createdAt: shed.CreatedAt, gen: b.ResetGeneration(meta), boot: boot, rec: delivery.NewRecord()},
 		clone: func(ctx context.Context, _ *LocalShed) delivery.Step {
 			return b.CloneRepo(ctx, req, meta, vm)
 		},

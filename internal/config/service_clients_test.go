@@ -219,3 +219,33 @@ func TestMountSelectionAllows(t *testing.T) {
 		t.Errorf("EffectiveMountSelection(nil) = %+v, want all", got)
 	}
 }
+
+// C6 item 4: a backend's create with no resolved selection (a caller other
+// than the API) stores every server mount, except for a gated shed, which
+// gets none; a resolved selection is kept as it is, gated or not.
+func TestNewShedMountSelection(t *testing.T) {
+	gh := SelectedMounts([]string{"gh"})
+	for _, tt := range []struct {
+		name    string
+		sel     *MountSelection
+		network string
+		mode    string
+		names   []string
+	}{
+		{"nil gated", nil, NetworkProfileGated, MountModeSelected, nil},
+		{"nil open", nil, NetworkProfileOpen, MountModeAll, nil},
+		{"nil unset (open)", nil, "", MountModeAll, nil},
+		{"nil isolated", nil, NetworkProfileIsolated, MountModeAll, nil},
+		{"nil none", nil, NetworkProfileNone, MountModeAll, nil},
+		{"all gated (explicit)", AllMounts(), NetworkProfileGated, MountModeAll, nil},
+		{"named gated", gh, NetworkProfileGated, MountModeSelected, []string{"gh"}},
+	} {
+		got := NewShedMountSelection(tt.sel, tt.network)
+		if got == nil || got.Mode != tt.mode || len(got.Names) != len(tt.names) || (len(tt.names) > 0 && got.Names[0] != tt.names[0]) {
+			t.Errorf("%s: %+v, want %s %v", tt.name, got, tt.mode, tt.names)
+		}
+		if got == tt.sel {
+			t.Errorf("%s: returned the selection itself, not a copy", tt.name)
+		}
+	}
+}
