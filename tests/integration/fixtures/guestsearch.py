@@ -639,8 +639,11 @@ def parse(stdout: str, needle_list: Sequence[tuple[str, str]], stderr: str = "")
 # Run in the guest as the shed user, the marker and its JSON-escaped form on
 # standard input (never an argument): plants the marker in a file outside
 # every named path (as is, and JSON-escaped in another, which only the JSON
-# view can match), and starts a process (a copy of sleep, so its comm is
-# its own) holding it in its environment only. Prints `PLANT <dir> <pid>`.
+# view can match), and starts a process (a copy of bash, so its comm is its
+# own) holding it in its environment only. It waits on a sleep that does not
+# inherit the marker, and stops it when stopped. Not a copy of sleep: a
+# multicall coreutils (uutils, Ubuntu 26.04) refuses to run under another
+# name. Prints `PLANT <dir> <pid>`.
 PLANT_SCRIPT = r'''
 set -eu
 IFS= read -r m
@@ -648,8 +651,8 @@ IFS= read -r j
 d=$(mktemp -d /var/tmp/gcplant.XXXXXXXX)
 printf 'planted=%s\n' "$m" > "$d/plant.txt"
 printf '{"planted":"%s"}\n' "$j" > "$d/plant.json"
-cp /bin/sleep "$d/gcplantproc"
-GCPLANT="$m" setsid "$d/gcplantproc" 1800 </dev/null >/dev/null 2>&1 &
+cp /bin/bash "$d/gcplantproc"
+GCPLANT="$m" setsid "$d/gcplantproc" -c 'trap "kill \$! 2>/dev/null; exit 0" TERM; env -u GCPLANT sleep 1800 & wait' </dev/null >/dev/null 2>&1 &
 echo "PLANT $d $!"
 '''
 
