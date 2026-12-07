@@ -74,3 +74,69 @@ func TestHostSpellingsMustAgree(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Plan 045 C5: a host may be mapped to an address and a port; the gate
+// then dials that port, and the address and port is a fake upstream the
+// Firecracker fence lets the gate reach.
+func TestHostWithAPort(t *testing.T) {
+	s := &Settings{Hosts: map[string]string{
+		"github.example.test":     "192.0.2.10:47443",
+		"api.github.example.test": "192.0.2.10:47443",
+		"model.example.test":      "192.0.2.11:8443",
+		"plain.example.test":      "192.0.2.12",
+	}}
+	if err := Check(s); err != nil {
+		t.Fatal(err)
+	}
+	env, err := Env(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvVar, env[0][len(EnvVar)+1:])
+	if err := LoadEnv(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		t.Setenv(EnvVar, `{}`)
+		_ = LoadEnv()
+	})
+	for name, want := range map[string]struct {
+		addr string
+		port uint16
+	}{
+		"github.example.test": {"192.0.2.10", 47443},
+		"MODEL.example.test.": {"192.0.2.11", 8443},
+		"plain.example.test":  {"192.0.2.12", 0},
+	} {
+		a, ok := Host(name)
+		if !ok || a.String() != want.addr {
+			t.Fatalf("Host(%s) = %v %v, want %s", name, a, ok, want.addr)
+		}
+		if p := Port(name); p != want.port {
+			t.Fatalf("Port(%s) = %d, want %d", name, p, want.port)
+		}
+	}
+	if p := Port("other.example.test"); p != 0 {
+		t.Fatalf("Port of a name not mapped: %d", p)
+	}
+	ups := Upstreams(s)
+	if len(ups) != 2 || ups[0].String() != "192.0.2.10:47443" || ups[1].String() != "192.0.2.11:8443" {
+		t.Fatalf("Upstreams = %v, want each address and port once, in order, and none for an address alone", ups)
+	}
+	if Upstreams(nil) != nil {
+		t.Fatal("Upstreams(nil)")
+	}
+	for _, bad := range []string{"192.0.2.10:0", "192.0.2.10:65536", "192.0.2.10:", "[::1]:443", "::1", "host:443", "192.0.2.10:443:1"} {
+		if err := Check(&Settings{Hosts: map[string]string{"a.example.test": bad}}); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+		if ups := Upstreams(&Settings{Hosts: map[string]string{"a.example.test": bad}}); ups != nil {
+			t.Fatalf("Upstreams of refused settings %q: %v", bad, ups)
+		}
+	}
+	// Two spellings of one name must agree on the port too.
+	two := &Settings{Hosts: map[string]string{"a.example.test": "192.0.2.10:443", "A.example.test": "192.0.2.10:8443"}}
+	if err := Check(two); err == nil {
+		t.Fatal("two ports for one host accepted")
+	}
+}

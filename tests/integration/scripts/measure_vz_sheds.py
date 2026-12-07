@@ -37,6 +37,35 @@ root). The Mac's load average is recorded before and after.
         --binary FILE --config FILE --state-dir DIR --socket-dir DIR --https-port N --ssh-port N \\
         --log-path FILE [--image base] [-n 10] [--mib 1024] [--streams 1] [--port 47390] \\
         [--gated-rules bypass] [--json out.json]
+
+**Plan 045 (criteria 8 and 9, `fixtures/measure.py`).** With
+`--branch-binary` and `--main-binary` (both under --private-root by their
+real paths, different by sha256; --binary is the one the server runs now)
+it copies each into a fresh directory of its own under the private root,
+pinned by a descriptor (`fixtures/pinstage.py`: staged exclusively, checked
+by digest there, renamed relative to it), and measures open creates
+(create `total`, `agent`, wall) on each in turn, `--runs` rounds (at least
+and by default 3), main first, restarting the server on the other build's
+verified copy between runs (the copy checked by digest through the
+descriptor; stop the verified pid, start the copy with the same config and
+environment, verify it), checks each open create, untimed, for CA work and
+a source request (the server's log), and judges criterion 8 (branch within 10% of main, create p50 and
+agent_p50). With `--gate-credentials` (and `--gated-rules`, a rule set
+allowing the credentials' hosts) it makes `-n` gated creates as the itest
+user alice with gate credentials and `-n` without, in turn, the reference
+source (`make provision-ref`) started for each, checks each sample's
+credential state after it (`held` with, none without), and judges
+criterion 9 (+1.5 s each, all must hold) on `agent_p50` (the plan's
+threshold), `total` and the wall time, with the `delivery` phase beside
+them (`agent` excludes delivery; a sample without it is no result). The
+server needs the itest users (`auth.users`). `--json` is created at the
+start, exclusively, in a directory of this user's own (an existing file is
+refused). Either replaces the 044 runs (throughput and its gated
+loop). Use builds without the gatetest tag.
+
+    uv run python scripts/measure_vz_sheds.py ...the identity above... \\
+        --branch-binary FILE --main-binary FILE [--runs 3] \\
+        [--gate-credentials --gated-rules gatecred] [-n 10] [--json out.json]
 """
 
 from __future__ import annotations
@@ -55,9 +84,11 @@ from typing import Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fixtures import macproc as MP  # noqa: E402
+from fixtures import measure as M  # noqa: E402
 from fixtures import serverid as SID  # noqa: E402
 from fixtures import serverid_mac as SM  # noqa: E402
 from fixtures import vzgated as VG  # noqa: E402
+from fixtures.measure import alternation, criterion8, criterion9, render_table  # noqa: E402,F401
 from fixtures.server import LocalServer  # noqa: E402
 
 # The Mac's sink: accepts STREAMS connections; `up` reads each to EOF, `down`
@@ -108,6 +139,22 @@ def loadavg() -> str:
     return r.stdout.strip()
 
 
+def freemem() -> str:
+    """The Mac's free memory (vm_stat: free, and free + inactive + speculative), for each run's record."""
+    r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=10)
+    pages, size = {}, 4096
+    for line in r.stdout.splitlines():
+        if "page size of" in line:
+            size = int(line.split("page size of")[1].split()[0])
+        k, _, v = line.partition(":")
+        if v.strip().rstrip(".").isdigit():
+            pages[k.strip()] = int(v.strip().rstrip("."))
+    gib = lambda n: n * size / 2**30  # noqa: E731
+    f = pages.get("Pages free", 0)
+    avail = f + pages.get("Pages inactive", 0) + pages.get("Pages speculative", 0)
+    return f"free {gib(f):.1f} GiB, free+inactive+speculative {gib(avail):.1f} GiB"
+
+
 def shed_mode(server: str, name: str) -> Optional[str]:
     r = subprocess.run(["shed", "-s", server, "--json", "list"], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
@@ -135,6 +182,7 @@ def create(server: LocalServer, name: str, image: str, network: str, rules: str 
 def incomplete(creates: list[dict], network: str) -> list[str]:
     out = []
     for c in creates:
+        out += c.get("problems") or []
         missing = [k for k in ("agent_ms", "rootfs_ms", "total_ms") if c.get(k) is None]
         if missing:
             out.append(f"{c['name']}: no {', '.join(missing)}")
@@ -216,6 +264,95 @@ def throughput(server: LocalServer, name: str, root: str, port: int, mib: int, s
         subprocess.run(["rm", "-rf", "--", d], check=False)
 
 
+def ca_key_exists(instance_dir: str, name: str) -> Optional[bool]:
+    """Whether the shed's instance directory holds a gate CA key (None: it
+    could not be checked)."""
+    if not instance_dir:
+        return None
+    try:
+        os.lstat(os.path.join(instance_dir, name, M.CA_KEY_FILE))
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def open_rows(server: LocalServer, image: str, n: int, prefix: str, instance_dir: str = "") -> list[dict]:
+    """n open creates, each deleted before the next (fail-loud). With
+    instance_dir (criterion 8), each create is checked, untimed, for CA
+    work and a source request (M.open_create_problems: its row's
+    problems)."""
+    rows = []
+    for i in range(n):
+        name = f"{prefix}-{i}"
+        try:
+            offset = server._log_offset()
+            row = create(server, name, image, "open")
+            row["delivery_ms"] = None
+            if instance_dir:
+                guest = M.guest_ca_exists(server, name)
+                row["problems"] = M.open_create_problems(name, server._read_log_since(offset),
+                                                         ca_key_exists(instance_dir, name), guest)
+            rows.append(row)
+            print(f"{name}: {row['mode']}, wall {row['wall_ms']} ms, agent {row['agent_ms']} ms, "
+                  f"total {row['total_ms']} ms", file=sys.stderr)
+        finally:
+            server.delete(name, ignore_missing=True)
+    return rows
+
+
+def criterion8_run(server: LocalServer, args, expect, result: dict) -> list[str]:
+    log = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    sw = M.VzSwitcher(args.server, expect, {"branch": args.branch_binary, "main": args.main_binary}, log=log)
+    samples: dict[str, dict[str, list]] = {lab: {"agent_ms": [], "total_ms": [], "wall_ms": []} for lab in ("main", "branch")}
+    table, runs, problems = [], [], []
+    for i, label in enumerate(alternation(["main", "branch"], args.runs)):
+        sw.switch(label)
+        load, mem = loadavg(), freemem()
+        log(f"run {i + 1} ({label}): load {load}; {mem}")
+        rows = open_rows(server, args.image, args.n, M.unique_prefix(f"c8{label[0]}{i}"), sw.ident.instance_dir)
+        problems += [f"run {i + 1} ({label}): {b}" for b in incomplete(rows, "open")]
+        for k in samples[label]:
+            samples[label][k] += [r[k] for r in rows if r.get(k) is not None]
+        runs.append({"run": i + 1, "build": label, "load": load, "memory": mem, "creates": rows})
+        table.append([i + 1, label, len(rows), M.p50([r["agent_ms"] for r in rows]), M.p50([r["total_ms"] for r in rows]),
+                      M.p50([r["wall_ms"] for r in rows]), M.p50([r["rootfs_ms"] for r in rows]), load, mem])
+    sw.switch("branch")
+    rounds = M.rounds_problem(runs)
+    if rounds:
+        problems.append(f"criterion 8: {rounds}")
+    print(render_table(["run", "build", "creates", "agent_p50", "total_p50", "wall_p50", "rootfs_p50", "load", "memory"],
+                       table))
+    verdicts = {}
+    for metric in ("total_ms", "agent_ms"):
+        ok, why = criterion8({lab: samples[lab][metric] for lab in samples}, "branch", "main")
+        verdicts[metric] = {"ok": ok, "why": why}
+        print(f"criterion 8 ({metric.replace('_ms', '')} p50): {why}")
+        if not ok:
+            problems.append(f"criterion 8 ({metric}): {why}")
+    result["criterion8"] = {"runs": runs, "verdicts": verdicts}
+    return problems
+
+
+def criterion9_run(server: LocalServer, args, result: dict) -> list[str]:
+    log = lambda m: print(m, file=sys.stderr)  # noqa: E731
+    work = os.path.join(os.path.normpath(args.private_root), f"measure-gatecred-{uuid.uuid4().hex[:8]}")
+    os.mkdir(work, 0o700)
+    log(f"criterion 9: load {loadavg()}; {freemem()}")
+    try:
+        with M.CredsLegs(server, "vz", args.image, args.gated_rules, None, work, log=log) as legs:
+            got = legs.run(args.n, M.unique_prefix("c9"))
+        log(f"criterion 9 done: load {loadavg()}; {freemem()}")
+    finally:
+        subprocess.run(["rm", "-rf", "--", work], check=False)
+    print(M.creds_table(got))
+    ok, why, problems = M.judge_criterion9(got)
+    print(f"criterion 9 (plan 045): {why}")
+    result["criterion9_045"] = {"legs": got, "ok": ok, "why": why}
+    return problems
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--server", required=True, help="the scratch ~/.shed/config.yaml entry of the server")
@@ -235,13 +372,37 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--port", type=int, default=47390, help="the sink's port (a high port)")
     ap.add_argument("--gated-rules", default="", help="also N gated creates with these rule sets (criterion 9)")
     ap.add_argument("--json", dest="json_path")
+    ap.add_argument("--branch-binary", help="plan 045 criterion 8: the branch's shed-server (under --private-root)")
+    ap.add_argument("--main-binary", help="criterion 8: current main's shed-server (under --private-root)")
+    ap.add_argument("--runs", type=int, default=3, help="criterion 8: rounds of main then branch (default 3)")
+    ap.add_argument("--gate-credentials", action="store_true", help="plan 045 criterion 9: gated creates with and "
+                    "without gate credentials (as alice, the reference source started for each)")
     args = ap.parse_args(argv)
     if sys.platform != "darwin":
         ap.error("runs on the Mac (darwin) only")
+    c8 = bool(args.branch_binary or args.main_binary)
+    if c8 and not (args.branch_binary and args.main_binary) or c8 and args.runs < M.CRITERION8_MIN_ROUNDS:
+        ap.error(f"criterion 8 needs --branch-binary and --main-binary, and --runs at least {M.CRITERION8_MIN_ROUNDS} "
+                 "(three alternating rounds)")
+    if args.gate_credentials and not args.gated_rules:
+        ap.error("--gate-credentials needs --gated-rules (a rule set allowing the credentials' hosts)")
     if not 1024 < args.port < 65536 or args.n < 1 or args.streams < 1 or args.mib < args.streams \
             or args.mib % args.streams:
         ap.error("--port must be a high port, -n and --streams at least 1, --mib a multiple of --streams "
                  "(each stream moves whole MiB, the same count both ways)")
+    try:
+        report = M.open_report(args.json_path)
+    except ValueError as e:
+        print(f"refused, nothing is read or created: --json: {e}", file=sys.stderr)
+        return 2
+    try:
+        return run(args, c8, report)
+    finally:
+        if report is not None:
+            report.close()
+
+
+def run(args, c8: bool, report) -> int:
     root = os.path.normpath(args.private_root)
     bad = SM.root_problem(os.path.realpath(root), os.path.realpath(SM.account_home())) or SM.cli_dir_problem(root)
     if bad:
@@ -251,8 +412,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                        https_port=args.https_port, ssh_port=args.ssh_port, state_dir=os.path.normpath(args.state_dir),
                        socket_dir=os.path.normpath(args.socket_dir), log_path=args.log_path,
                        cli_entry=SID.cli_entry(args.server) or {})
+    if c8:
+        builds = {"branch": args.branch_binary, "main": args.main_binary}
+        bad = M.vz_builds_problem(builds, root, {lab: M.file_sha256(os.path.realpath(b)) for lab, b in builds.items()})
+        if bad:
+            print(f"refused, nothing is read or created: {bad}", file=sys.stderr)
+            return 2
     try:
-        ident = SM.verify(expect)
+        ident = SM.verify(expect, tuple(b for b in (args.binary, args.branch_binary, args.main_binary) if b))
     except (ValueError, OSError) as e:
         print(f"the server cannot be verified, so nothing is created: {e}", file=sys.stderr)
         return 2
@@ -262,6 +429,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 2
     version = server.server_version()
     print(f"server {args.server}: pid {ident.pid}, {ident.exe}, {version}", file=sys.stderr)
+    if c8 or args.gate_credentials:
+        result45: dict = {"server": args.server, "image": args.image, "n": args.n, "load_before": loadavg()}
+        problems: list[str] = []
+        try:
+            if c8:
+                problems += criterion8_run(server, args, expect, result45)
+            if args.gate_credentials:
+                problems += criterion9_run(server, args, result45)
+        except (RuntimeError, ValueError) as e:
+            problems.append(f"stopped: {e}")
+        result45.update(load_after=loadavg(), complete=not problems, problems=problems)
+        if report is not None:
+            json.dump(result45, report, indent=2)
+        for p in problems:
+            print(f"PROBLEM: {p}", file=sys.stderr)
+        return 1 if problems else 0
     result: dict = {"server": args.server, "version": version, "binary": ident.exe, "image": args.image, "n": args.n,
                     "load_before": loadavg()}
     prefix = f"measure-vz-{uuid.uuid4().hex[:6]}"
@@ -301,9 +484,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         o, g = result["open"]["agent_ms_p50"], result["gated"]["agent_ms_p50"]
         result["criterion9"] = {"open_agent_p50": o, "gated_agent_p50": g, "budget_ms": 500, "ok": g <= o + 500}
     result.update(complete=not bad, problems=bad)
-    if args.json_path:
-        with open(args.json_path, "w") as f:
-            json.dump(result, f, indent=2)
+    if report is not None:
+        json.dump(result, report, indent=2)
     if bad:
         print("incomplete run, no result: " + "; ".join(bad), file=sys.stderr)
         return 1

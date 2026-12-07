@@ -25,13 +25,19 @@ const EnvVar = "SHED_GATE_TEST"
 type Settings struct {
 	// Roots is PEM text: one or more certificates.
 	Roots string `json:"roots,omitempty"`
-	// Hosts maps a canonical host name to an IPv4 address.
+	// Hosts maps a canonical host name to an IPv4 address (`a.b.c.d`), or
+	// to an IPv4 address and port (`a.b.c.d:port`): the gate then dials
+	// that port instead of the one the guest asked for, so a fake upstream
+	// can listen on a high port of the server's own host as an ordinary
+	// user (plan 045 C5).
 	Hosts map[string]string `json:"hosts,omitempty"`
 }
 
 // seam is the gatetest build's implementation (active.go).
 type seam interface {
 	host(name string) (netip.Addr, bool)
+	port(name string) uint16
+	upstreams(s *Settings) []netip.AddrPort
 	roots() []*x509.Certificate
 	loadEnv() error
 	env(s *Settings) ([]string, error)
@@ -52,6 +58,29 @@ func Host(name string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return active.host(name)
+}
+
+// Port is the port the gate dials for name instead of the one the guest
+// asked for: 0 (the one asked for) for a name mapped to an address alone,
+// for a name not mapped, and always without the tag.
+func Port(name string) uint16 {
+	if active == nil {
+		return 0
+	}
+	return active.port(name)
+}
+
+// Upstreams are the address and port pairs s maps names to (the entries of
+// network.gate.test.hosts that name a port), each once, in order: a
+// Firecracker server lets its gate reach them past the fence's refusal of
+// the host's own addresses (plan 045 C5: a fake upstream on a high port of
+// the server's host). None without the tag, for a nil s, and for settings
+// that do not check.
+func Upstreams(s *Settings) []netip.AddrPort {
+	if active == nil || s == nil {
+		return nil
+	}
+	return active.upstreams(s)
 }
 
 // Roots are the extra upstream roots (none without the tag).

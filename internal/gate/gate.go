@@ -757,8 +757,13 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 	if a, ok := gatetest.Host(name); ok {
 		// The gatetest build's fixed name (plan 045 G16; never in a
 		// release): its address is exempt from the guard for this name
-		// only.
-		ap := netip.AddrPortFrom(a, uint16(port))
+		// only, and a mapped port replaces the one asked for (a fake
+		// upstream on a high port of the server's host).
+		p := uint16(port)
+		if mp := gatetest.Port(name); mp != 0 {
+			p = mp
+		}
+		ap := netip.AddrPortFrom(a, p)
 		c, err := g.dialExempt(ctx, ap)
 		if err != nil {
 			if ctx.Err() != nil {

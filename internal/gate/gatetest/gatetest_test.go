@@ -29,4 +29,11 @@ func TestNoGateTestInThisBuild(t *testing.T) {
 	if Check(&Settings{}) == nil {
 		t.Fatal("Check accepts settings without the tag")
 	}
+	// Plan 045 C5: no mapped port and no fake upstream for the fence.
+	if p := Port("upstream.example.test"); p != 0 {
+		t.Fatalf("Port without the tag: %d", p)
+	}
+	if ups := Upstreams(&Settings{Hosts: map[string]string{"a.example.test": "192.0.2.10:47443"}}); ups != nil {
+		t.Fatalf("Upstreams without the tag: %v", ups)
+	}
 }

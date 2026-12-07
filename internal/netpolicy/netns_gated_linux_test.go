@@ -45,6 +45,11 @@ const (
 	talkEnv = "SHED_NETNS_TALK" // what a talk probe sends
 	nameEnv = "SHED_NETNS_NAME" // the name a DNS probe asks
 
+	// gateAuditEnv sends the gate helper's audit lines to the gate's own
+	// audit file at this absolute path (gate.OpenAuditLog, as shed-gate
+	// writes it); any other value sends them to standard error.
+	gateAuditEnv = "SHED_NETNS_GATE_AUDIT"
+
 	wan2IP = "203.0.113.20" // a second outside address no name resolves to
 	// anyIP is where a guest sends HTTP and TLS: the gate goes by the Host
 	// header and the server name, never by the address (and nothing routes
@@ -257,6 +262,14 @@ type gateHelperConfig struct {
 	// NoPortGuard starts the gate without its generic TCP listener's
 	// dedicated-port guard (gate.Config.NoDedicatedPortGuard).
 	NoPortGuard bool `json:"no_port_guard,omitempty"`
+	// Roots are PEM certificates the gate trusts, besides the host's
+	// system roots, for the upstream of a terminated connection
+	// (gate.Config.UpstreamExtraRoots): a fake upstream's test CA.
+	Roots string `json:"roots,omitempty"`
+	// Mark, when set, is written to standard error through the gate's
+	// Logf once it listens: a test that sweeps the gate's standard error
+	// finds it there, so the file it sweeps is the gate's.
+	Mark string `json:"mark,omitempty"`
 }
 
 // gateHelperState is one state the gate helper applies (SetState).
@@ -281,8 +294,12 @@ func (stderrAudit) Record(v any) error {
 // configuration in SHED_NETNS_GATE, in the namespace it is started in. It
 // prints "ready" once its listeners are bound; then each line of stdin is a
 // state (gateHelperState) it applies, printing "ok <result>" or "error ...".
-// With SHED_NETNS_GATE_AUDIT set it writes its audit lines to stderr.
+// With SHED_NETNS_GATE_AUDIT set it writes its audit lines to the audit
+// file it names (an absolute path) or to stderr. As shed-gate does, it
+// discards the process's global logger, where net/http would write an
+// upstream's bytes and (with GODEBUG=http2debug) header values.
 func helperGate() int {
+	gate.QuietGlobalLog()
 	var hc gateHelperConfig
 	if err := json.Unmarshal([]byte(os.Getenv(gateEnv)), &hc); err != nil {
 		fmt.Printf("gate config: %v\n", err)
@@ -296,7 +313,24 @@ func helperGate() int {
 
 		NoDedicatedPortGuard: hc.NoPortGuard,
 	}
-	if os.Getenv("SHED_NETNS_GATE_AUDIT") != "" {
+	if hc.Roots != "" {
+		roots, err := parseCerts([]byte(hc.Roots))
+		if err != nil {
+			fmt.Printf("gate roots: %v\n", err)
+			return 2
+		}
+		cfg.UpstreamExtraRoots = roots
+	}
+	switch p := os.Getenv(gateAuditEnv); {
+	case filepath.IsAbs(p):
+		a, err := gate.OpenAuditLog(p, 0, 0)
+		if err != nil {
+			fmt.Printf("gate audit: %v\n", err)
+			return 2
+		}
+		defer func() { _ = a.Close() }()
+		cfg.Audit = a
+	case p != "":
 		cfg.Audit = stderrAudit{}
 	}
 	g, err := gate.New(cfg)
@@ -307,6 +341,9 @@ func helperGate() int {
 	if err := g.Listen(); err != nil {
 		fmt.Printf("gate: %v\n", err)
 		return 2
+	}
+	if hc.Mark != "" {
+		cfg.Logf("%s", hc.Mark)
 	}
 	go func() {
 		if err := g.Serve(context.Background()); err != nil {
@@ -341,9 +378,30 @@ func helperGate() int {
 
 // gateProc is a running gate helper.
 type gateProc struct {
+	cmd   *exec.Cmd
 	stdin io.WriteCloser
 	out   *bufio.Reader
 	gen   uint64
+	// replies are the lines the gate answered on its standard output
+	// (SetState's results), in order.
+	replies []string
+}
+
+// gateOpts are a gate helper's settings beyond its address, ports and
+// resolver.
+type gateOpts struct {
+	noPortGuard bool
+	// uid, when not 0, is the user (and group) the gate runs as.
+	uid uint32
+	// roots are PEM certificates trusted for a terminated connection's
+	// upstream; mark is written to its standard error at start.
+	roots, mark string
+	// stderr takes the gate's standard error (nil: the test's).
+	stderr io.Writer
+	// audit is the file the gate's audit lines go to ("": none).
+	audit string
+	// env is added to the gate's environment.
+	env []string
 }
 
 // startGate starts the gate helper in the host namespace, on the bridge's
@@ -371,20 +429,33 @@ func (tp *topo) startGateAs(ports GatePorts, upstream string, noPortGuard bool, 
 // gateway).
 func (tp *topo) startGateAt(listen string, ports GatePorts, upstream string, noPortGuard bool, uid uint32) *gateProc {
 	tp.t.Helper()
+	return tp.startGateOpts(listen, ports, upstream, gateOpts{noPortGuard: noPortGuard, uid: uid})
+}
+
+// startGateOpts starts the gate helper in the host namespace on listen and
+// ports, asking upstream, with o.
+func (tp *topo) startGateOpts(listen string, ports GatePorts, upstream string, o gateOpts) *gateProc {
+	tp.t.Helper()
 	conf, _ := json.Marshal(gateHelperConfig{
 		Listen:      listen,
 		Ports:       gate.Ports{HTTP: int(ports.HTTP), TLS: int(ports.TLS), TCP: int(ports.TCP), DNS: int(ports.DNS)},
 		Upstream:    upstream,
-		NoPortGuard: noPortGuard,
+		NoPortGuard: o.noPortGuard,
+		Roots:       o.roots,
+		Mark:        o.mark,
 	})
 	argv := []string{"netns", "exec", tp.ns("host")}
-	if uid != 0 {
-		u := strconv.FormatUint(uint64(uid), 10)
+	if o.uid != 0 {
+		u := strconv.FormatUint(uint64(o.uid), 10)
 		argv = append(argv, "setpriv", "--reuid="+u, "--regid="+u, "--clear-groups")
 	}
 	argv = append(argv, tp.exe, "-test.run=^$")
 	cmd := exec.Command("ip", argv...)
 	cmd.Env = append(os.Environ(), helperEnv+"=gate", gateEnv+"="+string(conf))
+	if o.audit != "" {
+		cmd.Env = append(cmd.Env, gateAuditEnv+"="+o.audit)
+	}
+	cmd.Env = append(cmd.Env, o.env...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		tp.t.Fatal(err)
@@ -394,6 +465,9 @@ func (tp *topo) startGateAt(listen string, ports GatePorts, upstream string, noP
 		tp.t.Fatal(err)
 	}
 	cmd.Stderr = os.Stderr
+	if o.stderr != nil {
+		cmd.Stderr = o.stderr
+	}
 	if err := cmd.Start(); err != nil {
 		tp.t.Fatal(err)
 	}
@@ -402,11 +476,31 @@ func (tp *topo) startGateAt(listen string, ports GatePorts, upstream string, noP
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
-	g := &gateProc{stdin: stdin, out: bufio.NewReader(stdout)}
+	g := &gateProc{cmd: cmd, stdin: stdin, out: bufio.NewReader(stdout)}
 	if line, err := g.out.ReadString('\n'); err != nil || strings.TrimSpace(line) != "ready" {
 		tp.t.Fatalf("gate helper: %q %v", line, err)
 	}
 	return g
+}
+
+// stop ends the gate the way shed-gate's own stop does (Close, which ends
+// every connection and writes their close lines) and waits for the helper
+// to exit: its standard error and audit file are then complete.
+func (g *gateProc) stop(t *testing.T) {
+	t.Helper()
+	_ = g.stdin.Close()
+	done := make(chan error, 1)
+	go func() { done <- g.cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("the gate helper ended with %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		_ = g.cmd.Process.Kill()
+		<-done
+		t.Errorf("the gate helper did not end within 15 s of its stdin closing")
+	}
 }
 
 // exeOwner is the test binary's owner: a user other than root that can run
@@ -441,6 +535,7 @@ func (g *gateProc) set(t *testing.T, sheds map[string]gate.ShedState) {
 	if err != nil {
 		t.Fatalf("gate helper: %v", err)
 	}
+	g.replies = append(g.replies, out)
 	ok, found := strings.CutPrefix(strings.TrimSpace(out), "ok ")
 	if !found {
 		t.Fatalf("gate helper: %s", out)

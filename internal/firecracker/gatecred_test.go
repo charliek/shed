@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -141,6 +142,56 @@ func TestAssignClearsGateCredentials(t *testing.T) {
 	calls := g.callList()
 	if len(calls) == 0 || !strings.HasPrefix(calls[len(calls)-1], "add ") {
 		t.Fatalf("no push after the clear: %v", calls)
+	}
+}
+
+// Plan 045 P13 (C5 round 3): values the store holds at the moment of the
+// assign are gone after it, both when a gate runs (the state pushed to it
+// carries none) and when none does (only the assign's own clear can remove
+// them: nothing else runs). Removing the assign's clear
+// (Client.clearGateCredentials in AssignUser) fails both cases.
+func TestAssignClearsValuesHeldAtTheAssign(t *testing.T) {
+	for _, withGate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("gate=%v", withGate), func(t *testing.T) {
+			c, g, cfg := gcredClient(t)
+			ctx := context.Background()
+			meta := gcredAssignable(t, c, cfg)
+			if !withGate {
+				c.gate = nil
+			}
+			pushed := -1
+			g.onAdd = func(netip.Addr) {
+				_, m, _ := c.gcred.Store().Credentials(incOf(meta))
+				_, v := c.gcred.Store().Values(incOf(meta))
+				pushed = len(m) + len(v)
+			}
+			// Seeded immediately before the assign: a fresh load over
+			// the one the helper made.
+			inc := incOf(meta)
+			seq := c.gcred.Store().Begin(inc)
+			c.gcred.Store().Load(inc, seq, []gatecred.Value{{Name: "github", Value: "held-at-the-assign"}})
+			if loaded, v := c.gcred.Store().Values(inc); !loaded || len(v) != 1 {
+				t.Fatalf("the seed did not hold: loaded=%v values=%d", loaded, len(v))
+			}
+			if _, err := c.AssignUser(ctx, "box", config.AssignShedRequest{User: "bob", AllowHostResources: true}); err != nil {
+				t.Fatal(err)
+			}
+			if _, m, _ := c.gcred.Store().Credentials(inc); len(m) != 0 {
+				t.Fatalf("%d credential(s) kept after the assign", len(m))
+			}
+			if _, v := c.gcred.Store().Values(inc); len(v) != 0 {
+				t.Fatalf("%d value(s) kept after the assign", len(v))
+			}
+			if lines := c.GateCredentialLines(metadataToShed(meta)); len(lines) != 0 {
+				t.Fatalf("lines after the assign: %+v", lines)
+			}
+			switch {
+			case withGate && pushed != 0:
+				t.Fatalf("the state pushed to the gate held %d credential(s) or value(s) (-1: no push)", pushed)
+			case !withGate && len(g.callList()) != 0:
+				t.Fatalf("a gate was called with none running: %v", g.callList())
+			}
+		})
 	}
 }
 

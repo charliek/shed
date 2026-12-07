@@ -1,4 +1,4 @@
-.PHONY: build build-cli build-server build-gate build-agent build-firstboot directory-ref provision-ref build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
+.PHONY: build build-cli build-server build-gate build-agent build-firstboot directory-ref provision-ref fake-upstream check-release-symbols build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
 
 GOARCH ?= $(shell go env GOARCH)
 
@@ -48,6 +48,23 @@ directory-ref:
 # mains explicitly).
 provision-ref:
 	go build -o bin/test/shed-provision-ref ./internal/delivery/refsource/cmd/shed-provision-ref
+
+# Plan 045's fake upstream, for the gate-credentials live suite only
+# (tests/integration/test_gate_credentials.py): an HTTPS server with its own
+# test CA that a gatetest gate reaches for *.example.test names, checking
+# each request carries the real credential (internal/gate/fakeupstream).
+# Built into bin/test/, never by `make build`, and part of no release (the
+# goreleaser configs list their mains explicitly). GOOS/GOARCH pass through
+# for the host it runs on (the shed-server's own).
+fake-upstream:
+	CGO_ENABLED=0 go build -o bin/test/shed-fake-upstream ./internal/gate/fakeupstream/cmd/shed-fake-upstream
+
+# Plan 045 criterion 12: release-shaped builds of shed-server, shed-gate and
+# shed (linux/amd64, linux/arm64, darwin/arm64; no tags) hold no gatetest
+# seam, fake upstream or no-substitution switch (go tool nm), with tagged
+# builds as the controls. Run by CI's test job.
+check-release-symbols:
+	scripts/check-release-symbols.sh
 
 # Desktop app targets live in desktop/Makefile; `make desktop-<target>` forwards
 # (e.g. `make desktop-build`, `make desktop-test`). `desktop-` is a reserved
@@ -102,7 +119,7 @@ test-integration-units:
 	  echo "Install: brew install uv  (or https://docs.astral.sh/uv/getting-started/installation/)"; \
 	  exit 1; \
 	}
-	cd tests/integration && uv sync && uv run pytest test_smoke_units.py test_fixture_units.py test_vz_fixture_units.py -v
+	cd tests/integration && uv sync && uv run pytest test_smoke_units.py test_fixture_units.py test_vz_fixture_units.py test_gatecred_units.py -v
 
 # The integration suite's one self-managed module: a server whose users come
 # from an account service (auth.directory), end to end, on this host

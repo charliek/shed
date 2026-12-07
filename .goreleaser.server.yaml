@@ -23,12 +23,18 @@ before:
     # (go mod tidy && git diff --exit-code go.mod go.sum).
     - sh -c 'sed "s/{{"{{"}}VERSION{{"}}"}}/{{ .Version }}/g" packaging/server.yaml.tmpl > packaging/server.yaml.generated'
 
+# Every build sets GOFLAGS= (plan 045 criterion 12): no -tags (gatetest
+# above all) or other flag reaches a release build from the job's
+# environment. An empty variable falls back to `go env -w GOFLAGS`'s file, so
+# scripts/check-release-symbols.sh (CI) also refuses a non-empty
+# `go env GOFLAGS`, and builds this whole matrix with each build's env.
 builds:
   - id: shed
     binary: shed
     main: ./cmd/shed
     env:
       - CGO_ENABLED=0
+      - GOFLAGS=
     goos:
       - linux
       - darwin
@@ -46,6 +52,7 @@ builds:
     main: ./cmd/shed-server
     env:
       - CGO_ENABLED=0
+      - GOFLAGS=
     goos:
       - linux
       - darwin
@@ -77,6 +84,7 @@ builds:
       # Required, not a default: the gate sets no_new_privs on every thread,
       # which the Go runtime refuses in a cgo build.
       - CGO_ENABLED=0
+      - GOFLAGS=
     goos:
       - linux
     goarch:
@@ -93,6 +101,7 @@ builds:
     main: ./cmd/shed-agent
     env:
       - CGO_ENABLED=0
+      - GOFLAGS=
     goos:
       - linux
     goarch:

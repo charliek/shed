@@ -1617,6 +1617,9 @@ class DirIdentity(Identity):
     # Where an agent identity's shim records each ssh run's arguments
     # (`World.agent_identity`); None for a one-key identity.
     argv_dir: Optional[Path] = None
+    # The world's cases check what the server saw themselves (an agent
+    # identity offers other keys on purpose).
+    verify_server_view: bool = False
 
     def env(self) -> dict:
         env = super().env()

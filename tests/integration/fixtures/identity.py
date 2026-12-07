@@ -489,11 +489,78 @@ exec {ssh} -F /dev/null -i {key} \\
 """
 
 
+# The system ssh, by absolute path: never the first `ssh` on PATH, which
+# can be a developer's wrapper that offers its own key first (every test
+# identity then logs in as the developer).
+SYSTEM_SSH = "/usr/bin/ssh"
+
+
 def _real_ssh() -> str:
-    path = shutil.which("ssh")
-    if not path:
-        raise RuntimeError("ssh is not on PATH")
+    path = SYSTEM_SSH
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        raise RuntimeError(f"the system ssh {path} is missing ({e.strerror}): the test identities use it alone") from e
+    if not stat.S_ISREG(st.st_mode) or not os.access(path, os.X_OK):
+        raise RuntimeError(f"the system ssh {path} is not an executable file")
     return path
+
+
+def key_fingerprint(public_key_text: str) -> str:
+    """The OpenSSH SHA-256 fingerprint (`SHA256:` + unpadded base64) of a
+    public key line."""
+    f = public_key_text.split()
+    if len(f) < 2:
+        raise ValueError("not a public key line")
+    try:
+        blob = base64.b64decode(f[1], validate=True)
+    except (binascii.Error, ValueError) as e:
+        raise ValueError("not a public key line") from e
+    import hashlib
+
+    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+
+
+def parse_rfc2253(subject: str) -> dict[str, str]:
+    """attribute -> value of `openssl x509 -noout -subject -nameopt
+    RFC2253`'s line (escapes undone; a repeated attribute keeps the last)."""
+    text = subject.strip()
+    if text.startswith("subject="):
+        text = text[len("subject="):]
+    out: dict[str, str] = {}
+    parts, cur, esc = [], "", False
+    for ch in text:
+        if esc:
+            cur += ch
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch in ",+":
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    for part in parts:
+        k, sep, v = part.partition("=")
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def cert_identity_problem(subject: str, fingerprint: str, user: str) -> Optional[str]:
+    """Why a client certificate (its RFC 2253 subject) was not issued to
+    this identity (None: it was): the server writes the SSH key it
+    authenticated as the CN (its fingerprint) and the user it resolved to
+    as userId (servertls.SignClientCSR)."""
+    attrs = parse_rfc2253(subject)
+    cn = attrs.get("CN")
+    got_user = attrs.get("UID", attrs.get("userId"))
+    if cn != fingerprint:
+        return f"the server issued the certificate to key {cn}, not this identity's {fingerprint}"
+    if got_user != user:
+        return f"the server issued the certificate to user {got_user!r}, not {user!r}"
+    return None
 
 
 def shim_text(user: str, key: Path, ssh: str) -> str:
@@ -519,6 +586,10 @@ class Identity:
     shim: Path
     # Extra identities that share this one's HOME (another key of the user).
     _owns_home: bool = field(default=True, repr=False)
+    # After each first contact, check the server saw this identity (its key
+    # and user in the certificate it issued). Off only for an identity
+    # whose ssh offers other keys on purpose (directory.DirIdentity).
+    verify_server_view: bool = field(default=True, repr=False)
 
     # -- construction ------------------------------------------------------
 
@@ -610,6 +681,30 @@ class Identity:
                 f"in {self.key.parent.parent} (print it with "
                 f"`cd tests/integration && uv run python -m fixtures.identity users-yaml`)."
             )
+        if not self.verify_server_view:
+            return
+        cert = (self.entry_config() or {}).get("client_cert_file")
+        if not cert:
+            raise AssertionError(f"identity {self.user}: the entry {self.entry!r} has no client certificate")
+        self.verify_cert(Path(cert))
+
+    def verify_cert(self, cert: Path) -> None:
+        """After a first contact: the server saw this identity. The
+        certificate it issued names this identity's key (CN, its SHA-256
+        fingerprint) and user (userId); anything else (a wrapper's key
+        offered first, another user) fails the session."""
+        openssl = shutil.which("openssl")
+        if not openssl:
+            raise AssertionError("openssl is needed to check which key and user the server saw")
+        r = subprocess.run([openssl, "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            raise AssertionError(f"identity {self.user}: reading {cert}: {r.stderr.strip()[-300:]}")
+        pub = self.key.with_name(self.key.name + ".pub").read_text(encoding="utf-8")
+        problem = cert_identity_problem(r.stdout, key_fingerprint(pub), self.user)
+        if problem:
+            raise AssertionError(f"identity {self.user} ({self.key.name}) at {self.entry}: {problem}: the server did "
+                                 f"not see this identity, so nothing it does would test it")
 
     def entry_config(self) -> Optional[dict]:
         """This identity's own CLI entry (`<home>/.shed/config.yaml`)."""
@@ -650,8 +745,11 @@ class Identity:
         Raises AssertionError with the server's refusal."""
         from .devcontrol import bootstrap_cert
 
-        return bootstrap_cert(self.entry, scope, directory, client_kind, ssh=str(self.shim),
+        cert = bootstrap_cert(self.entry, scope, directory, client_kind, ssh=str(self.shim),
                               known_hosts=self.known_hosts)
+        if self.verify_server_view:
+            self.verify_cert(Path(cert.cert_path))
+        return cert
 
     def pinned(self, cert) -> "object":
         """A pinned client presenting `cert` (a `BootstrapCert` from `enrol`)."""
@@ -811,8 +909,8 @@ def _check_host_resolves_without_ssh_config(host: str) -> None:
     reached, and the host key the CLI pinned would not match. Skip with the
     reason instead of failing for it."""
     try:
-        r = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
+        r = subprocess.run([_real_ssh(), "-G", host], capture_output=True, text=True, timeout=10)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return
     for line in r.stdout.splitlines():
         k, _, v = line.partition(" ")
