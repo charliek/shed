@@ -303,7 +303,7 @@ shed create <name> [flags]
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--repo` | `-r` | None | Repository to clone into `~/<reponame>` (`owner/repo` shorthand or full URL). The login lands in the cloned repo directory. Mutually exclusive with `--local-dir`/`--add-dir`. |
+| `--repo` | `-r` | None | Repository to clone into `~/<reponame>` (`owner/repo` shorthand or full URL). The shorthand expands to `git@github.com:owner/repo.git` (SSH), and on a `gated` shed to `https://github.com/owner/repo.git`; a full URL is used as given. The login lands in the cloned repo directory. Mutually exclusive with `--local-dir`/`--add-dir`. |
 | `--server` | `-s` | Default server | Target server |
 | `--image` | `-i` | Server default | Image [variant name](images.md) to use. On a server with users, a user who is not an admin may use only the server default or an `image_aliases` name. |
 | `--backend` | | Server default | Backend to use: `firecracker`, `vz` or `remote`. Must match the server's backend. |
@@ -312,7 +312,7 @@ shed create <name> [flags]
 | `--upper-size` | | Server default (`5G`) | Logical size of the per-shed writable overlay upper layer (e.g. `1G`, `5G`, `10G`, `100G`). Validated range: 1–100 GiB. The overlay grows copy-on-write, so this is the maximum, not the on-disk physical bytes. |
 | `--local-dir` | | None | Mount a local host directory into the guest at `~/<basename>`. The login lands there. Mutually exclusive with `--repo`. Admin only on a server with users. |
 | `--add-dir` | | None | Mount an additional local host directory at `~/<basename>` as a reference sibling. Repeatable. Requires `--local-dir`. Admin only on a server with users. |
-| `--mounts` | | `all` | Which server mounts (the server config's `mounts:`) the shed gets: `all`, `none`, or a comma-separated list of mount names (`claude,gh`). Stored with the shed and applied on every start. `none` and a list need a server that advertises `mount_selection`; the CLI refuses them before creating anything otherwise. On a server with users, server mounts are for admins: for a user who is not an admin `all` gives none, and a named mount is refused. |
+| `--mounts` | | `all` | Which server mounts (the server config's `mounts:`) the shed gets: `all`, `none`, or a comma-separated list of mount names (`claude,gh`). Stored with the shed and applied on every start. `none` and a list need a server that advertises `mount_selection`; the CLI refuses them before creating anything otherwise. On a server with users, server mounts are for admins: for a user who is not an admin `all` gives none, and a named mount is refused. A `gated` shed gets no server mounts unless they are named: `all` (or the flag omitted) means none for an admin, also when the server's default mode is gated and `--network` is not given, and `--network gated --mounts all` is refused (name the mounts). |
 | `--network` | | Server default (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only: no host, LAN, tailnet or other sheds), `gated` (only the hosts in its rule sets; Firecracker and VZ on Apple Silicon) or `none` (no network at all; Firecracker and VZ on Apple Silicon). Fixed for the shed's life. `isolated` needs a server that advertises `network_profiles` (Firecracker, VZ on Apple Silicon, or a [remote](remote-backend.md) server) and `gated` and `none` one that advertises `network_modes`; the CLI refuses them before creating anything otherwise. A backend that does not enforce the mode answers `422 NETWORK_PROFILE_UNSUPPORTED`. See [Network](network.md). |
 | `--rules` | | Server's `network.default_rules` | Rule sets a `gated` shed gets, comma-separated (`github,packages`); see `shed network rules` for the names. Goes only with `--network gated` (or a server whose default mode is `gated`), and needs a server that advertises `network_rules`; the CLI refuses it before creating anything otherwise. With no `--rules` and no server default, a gated create is refused (`NETWORK_RULES_REQUIRED`). Fixed for the shed's life |
 | `--no-provision` | | `false` | Skip the install hook (recorded as skipped, so `shed provision` does not run it later). [Credential delivery](delivery.md) still runs. |
@@ -342,7 +342,7 @@ shed create untrusted --repo https://github.com/someone/tool.git --mounts none -
 # Only the Claude Code and GitHub CLI mounts
 shed create agent --mounts claude,gh
 
-# Reaches only the hosts in two rule sets (Firecracker)
+# Reaches only the hosts in two rule sets (Firecracker); the clone is over HTTPS
 shed create bot --repo owner/repo --network gated --rules github,packages
 ```
 
@@ -490,6 +490,14 @@ shed provision <name> [flags]
 The shed must be running, and only its own user may provision it (an admin may not provision another user's shed; script keys and service clients are refused). It asks your credential source for a bundle: on a server with an account service, for a user who is not a local admin, the account service, unless that person has bound a machine of theirs with [`shed source use`](#shed-source); otherwise the machine bound with [`shed source use`](#shed-source). Then it runs stage 1, the clone, stage 2 and the install hook in that order, each only if it is owed or failed; the delivered files are written again whenever your source answers. On a shed whose create finished, this is a re-delivery and nothing else. An existing project directory is never removed. A failure prints `Credentials were not delivered (<reason>). Run: shed provision <name>`. Nothing is written when no answer is accepted (the source was offline or timed out, or the answer was refused), but a write failure can leave the items before the failed one written. A shed whose image is too old to take a delivery prints `Credentials were not delivered (image_too_old). Recreate the shed from a current image.` instead: its stages are skipped, so its clone and install hook still run. Run `shed provision <name> --status` to see what the shed holds and what is owed; its `Last:` line says who answered, `from <machine>` or `from the account service`. A delivery to a shed whose user's name has moved between the local admins and the account service since the shed was made is refused with `SHED_ORIGIN_CHANGED` (and a shed with no recorded origin with `SHED_ORIGIN_UNKNOWN`); create a new shed. See [Credential delivery](delivery.md#where-a-sheds-user-came-from). See [Credential delivery](delivery.md).
 
 On a Firecracker or VZ shed created before delivery existed with `--no-provision`, `shed provision` runs the install hook: the server kept no record of that flag for such a shed (the remote backend did). See [Sheds created before delivery](delivery.md#sheds-created-before-delivery).
+
+After a delivery that was accepted (delivered, or partial), and after `shed create`, a shed that is not `gated` gets one line per [gate credential](../guides/credentials-at-the-gate.md#a-shed-that-is-not-gated) it holds only as a placeholder:
+
+```text
+Credential github is a placeholder only in this open shed: its value is held only by a gated shed.
+```
+
+The line names the credential and the shed's mode. Nothing prints for a gated shed, or when the server's network route cannot be read.
 
 ```bash
 shed provision codelens
@@ -931,11 +939,18 @@ staging   this server                               api.staging.example.test   8
                                                     db.staging.example.test    5432
 ```
 
+An entry with `paths` or `methods` shows them in the `PORTS` column after `443`:
+
+```text
+SET      SOURCE       HOST             PORTS
+widgets  this server  api.example.test  443; paths /v1/widgets/*, /v1/status; methods GET, POST
+```
+
 `SOURCE` is `built in`, `this server`, or `this server (replaces the built-in set)`. With audit on, an `Audit:` line says so. `--json` prints the [`GET /api/network/rules`](api.md#get-apinetworkrules) document.
 
 ### shed network show
 
-Prints a shed's network mode, the fence's state for a running shed that is not open, and for a gated shed its rule sets, any missing ones, what it can reach and the gate's state for it.
+Prints a shed's network mode, the fence's state for a running shed that is not open, and for a gated shed its rule sets, any missing ones, what it can reach, the gate's state for it and its [gate credentials](../guides/credentials-at-the-gate.md#shed-network-show).
 
 ```bash
 shed network show <shed> [--json]
@@ -948,13 +963,15 @@ Fence:      open
 Rule sets:  github (built in), staging (this server)
 Reaches:    only the hosts in its rule sets
 Gate:       loaded
+Credential: github (github.com, api.github.com): held; host not allowed: codeload.github.com
+            anthropic-api-key (api.anthropic.com): missing (source offline)
 
 SET      HOST                       PORTS
 github   github.com                 80, 443
 ...
 ```
 
-`Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. A shed that is not gated shows its mode and, while it runs, the fence. `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
+`Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. `Credential:` has one line per gate credential: its name, its hosts and its state, never a value. The states are `held`, `missing` with a reason in parentheses (`source offline`, `the source answered, but the gate did not take the values`, `withheld from the gate: the shed's user could not be checked against the user list`, or `not asked for` after a start by a script key or a service client), `placeholder only (the shed is not gated: nothing swaps it)`, `host not allowed` (the shed's rule sets allow none of its hosts on 443) and `CA not installed`; where some hosts are allowed and others are not, the line ends with `host not allowed:` and the others. See [Credentials at the gate](../guides/credentials-at-the-gate.md#shed-network-show). A shed that is not gated shows its mode, while it runs the fence, and any gate credential (as `placeholder only`). `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
 
 ### shed network log
 
@@ -981,6 +998,13 @@ TIME                 VERDICT     PROTO  DESTINATION                 REASON      
 2026-12-03 10:21:07  deny        tls    registry.example.test:443   not_in_rules
 2026-12-03 10:21:09  allow       tls    github.com:443              in_rules       140.82.112.3
 2026-12-03 10:21:11  closed      tls    github.com:443              closed         sent 1204 B, received 53210 B, 1.8s
+```
+
+A request to a [terminated host](network.md#terminated-hosts) also shows, in `DETAIL`, the method, the `paths` rule that allowed it and the name of any credential swapped into it, and a refusal by a path or method rule has the reason `path_refused` or `method_refused`:
+
+```text
+2026-12-06 10:22:01  allow       tls    api.example.test:443        in_rules       GET rule /v1/widgets/* credential example-key
+2026-12-06 10:22:03  deny        tls    api.example.test:443        path_refused   GET
 ```
 
 The `REASON` values are listed under [Network](network.md#the-audit-log-and-shed-network-log). A shed that is not gated has no log: the command says so and prints nothing else. With `--json`, a read prints the [`GET /api/sheds/{name}/network/log`](api.md#get-apishedsnamenetworklog) document, and `-f` prints one JSON line per log line.

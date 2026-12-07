@@ -79,11 +79,14 @@ sign_commits = true                 # git signs commits with this key
 [github]
 enabled = true
 gh = "/opt/homebrew/bin/gh"         # optional; default "gh" on the PATH
+at_gate = false                     # optional; true holds the token at the gate
 
 [api-keys]
 enabled = true
 craze_providers = true              # optional; default true
 env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]                   # optional; hold this key at the gate
+variable = "ANTHROPIC_API_KEY"      # a preset names its host, header and form
 
 [envsecrets-login]
 enabled = true
@@ -102,6 +105,16 @@ base = "project"                    # "home" (default) or "project"
 mode = "0400"                       # "0600" (default) or "0400"
 only = { repos = ["example/widgets"] }
 ```
+
+### Holding a credential at the gate
+
+`at_gate = true` under `[github]`, and a `[[api-keys.gate]]` entry per key, mark a credential to be held at the gate: a gated shed gets a placeholder and the gate adds the value on its way to the hosts the credential names. The presets are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CODEX_API_KEY`; any other variable also needs `host`, `header` and `scheme`. See [Credentials at the gate](../guides/credentials-at-the-gate.md#set-it-up-on-the-desktop).
+
+The Credentials view has a switch, **Keep the token at the gate**, on GitHub, and a list, **Keys at the gate**, on API keys, with one entry per variable (**Variable**, and for a variable that is not a preset **Host**, **Header** and **Scheme**). Preview and Check say which delivery version they were built in: for v3, "values kept at the gate reach the shed as placeholders"; for v2, "no gate: items holding a value kept at the gate are left out".
+
+The app sends gate values only when the server confirmed version 3 on the stream (the `X-Shed-Delivery-Version: 3` echo on the `200`). A server that does not speak provision contract v3, or a stream whose echo was lost, is answered as for v2: those items are **left out**, never the value, and the preview shows a problem for each, in the form `<item> was left out: it holds a value bound at the gate, and this request (delivery v2) has no gate`.
+
+A variable named under `[[api-keys.gate]]` that no env file sets binds nothing and is a problem. Craze's `providers.toml` is held back whenever any `[[api-keys.gate]]` entry is set, with the problem `api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables`: the file is opaque to the app, so it could hold a key no env file accounts for. When craze has no such file, the app reports that it does not exist instead, as it does without gate entries; set `craze_providers = false` to drop that problem. A key in an env file the app refuses to bind (too large, readable by others, or not UTF-8) is still protected: its value is never sent in any item.
 
 A passphrase command runs as an argv with no shell, in its own process group, with a time and output bound, and its output never reaches a message. The app never shows a stored command.
 

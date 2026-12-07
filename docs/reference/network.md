@@ -93,9 +93,34 @@ network:
 | `allow` | A list of entries. An empty list (`allow: []`) is valid: a shed that names only that set is gated and reaches nothing |
 | `host` | A lower-case DNS name, or `*.name`. No address literal, no bare `*`, no `*` anywhere but as the whole first label, no trailing dot. An internationalised name is written in its ASCII (`xn--`) form |
 | `ports` | Optional, each 1 to 65535. Absent means 80 and 443. A port other than 80 and 443 needs an exact host: a wildcard entry may name only 80 and 443. A present `ports` must be a non-empty list |
-| `paths`, `methods` | Refused at load: they would need the gate to terminate TLS, which it does not do |
+| `paths`, `methods` | Optional lists that limit the entry to some requests; the gate terminates TLS to check them. See [Paths and methods](#paths-and-methods) |
 | Any other key | Refused at load, naming the set and the entry |
 | Limits | 64 sets, 256 entries per set, 1,024 entries in one shed's resolved policy (more than that and the shed gets no policy: it is closed) |
+
+### Paths and methods
+
+An entry may carry `paths`, `methods` or both, so that a host is reachable only for some requests:
+
+```yaml
+network:
+  rule_sets:
+    widgets:
+      allow:
+        - host: api.example.test
+          paths: ["/v1/widgets/*", "/v1/status"]
+          methods: [GET, POST]
+```
+
+| Field | Rule |
+|---|---|
+| `paths` | Each is an exact absolute path (`/v1/status`) or a prefix ending in `/*` (`/v1/widgets/*`, which matches `/v1/widgets/` and everything below it, never `/v1/widgets`). No other `*`, no query or fragment, no percent-encoding, no `;`, no dot segment, no empty segment; at most 256 characters and 64 paths. Matched against the path the gate forwards, never the query |
+| `methods` | Upper-case HTTP method tokens, compared exactly (`GET`, `POST`). At most 16. `CONNECT` and `TRACE` are refused in a rule |
+| The host | An entry with `paths` or `methods` names an **exact host** (no wildcard) and admits **port 443 only**: omit `ports`, or give `[443]`. Port 80 for that host is refused, so a plaintext request cannot go around the rule |
+| What is allowed | With `paths` only: any method on those paths. With `methods` only: those methods on any path. With both: both must match |
+
+**The entries of a shed's rule sets are a union.** A request is allowed when any entry for the host and port allows it, and an entry with neither `paths` nor `methods` allows every method and path. A narrow entry limits a host only when no other entry the shed uses allows that host plainly. The built-in `github` set names `api.github.com` plainly, so narrow it with a set of your own that replaces it ([operator sets](#operator-sets-and-default-rules)).
+
+A host that carries such an entry is **terminated** ([below](#terminated-hosts)), so a shed with one needs the CA in its guest.
 
 **Wildcards.** `*.example.test` matches one or more labels to the left of `example.test` (`a.example.test` and `a.b.example.test`) and never `example.test` itself; list both when you need both.
 
@@ -169,7 +194,8 @@ No entry is a wildcard: every host was seen exactly, or is named for a reason gi
 |---|---|
 | `ab.chatgpt.com` | An experiments and feature-flag endpoint one agent calls at start-up and sign-in: it looks like telemetry, and sign-in was reached without it |
 | `tuf-repo-cdn.sigstore.dev` | Checks a downloaded tool's signed attestation; seen once, not needed for the install to finish |
-| `codeload.github.com`, `objects.githubusercontent.com` | Older archive and release-asset hosts; not seen |
+| `objects.githubusercontent.com` | An older release-asset host; not seen |
+| `codeload.github.com`, `uploads.github.com`, `gist.github.com` | Not in the `github` set, which is unchanged. They are hosts of the [GitHub credential at the gate](../guides/credentials-at-the-gate.md#the-github-token): a shed whose rules lack them shows `host not allowed` for them. Name the ones you need in a set of your own |
 | An image's own apt sources | A third-party apt repository an image adds is the image's, not shed's: name it in your own set |
 | What an agent calls once signed in | No agent was signed in during the run, so session APIs and any later hosts are not recorded |
 
@@ -194,22 +220,51 @@ A stored shed that names a set the server no longer has (removed from `rule_sets
 
 This section describes Firecracker, where the gate is a program on the host. On VZ the same decisions are made inside the shed's [network helper](#restricted-modes-on-vz); the rule sets, audit mode and refusals below are the same.
 
-A `gated` shed has an address and a link, and everything it sends to the network is carried by **the gate**, `shed-gate`, a small program the server runs on the host (see [Firecracker operations](fc-operations.md#the-gate)). Nothing is configured inside the guest: no proxy variable, no certificate, no change to the image. The server's firewall redirects the guest's packets to the gate, so every process, container and boot-time service in the guest is covered, whatever it does with its own settings.
+A `gated` shed has an address and a link, and everything it sends to the network is carried by **the gate**, `shed-gate`, a small program the server runs on the host (see [Firecracker operations](fc-operations.md#the-gate)). The server's firewall redirects the guest's packets to the gate, so every process, container and boot-time service in the guest is covered, whatever it does with its own settings. Nothing is configured inside the guest, with one exception: a shed whose rules [terminate](#terminated-hosts) a host gets the shed's CA and six variables (see [The CA](#the-ca)). A gated shed that terminates nothing is as it was: no proxy variable, no certificate, no change to the image.
 
 ### How a gated shed reaches the internet
 
 | The guest sends | The gate does |
 |---|---|
 | A DNS query (UDP or TCP port 53, to **any** address, including the guest's configured `8.8.8.8`) | Answers it itself, from the host's resolvers, for names its rules cover. Other names are refused (`REFUSED`). `AAAA`, `HTTPS` and `SVCB` queries for a covered name answer with no records: no IPv6, no encrypted-hello hints. The shed's own name (its guest's hostname, which `sudo` and boot services look up) is answered with the shed's own address, and with no records for other types, without a log line; another shed's name is any other name |
-| TCP to port 443 | Reads the server name from the TLS ClientHello, checks it against the rules, resolves it itself and connects. The bytes are passed through untouched; the gate does not terminate TLS |
+| TCP to port 443 | Reads the server name from the TLS ClientHello, checks it against the rules, resolves it itself and connects. For most hosts the bytes are passed through untouched. For a host the shed [terminates](#terminated-hosts) (one with a bound credential, or a `paths` or `methods` entry), the gate ends the TLS connection and checks each request |
 | TCP to port 80 | Reads each request's `Host`, checks every request on the connection against the rules, and passes it on. A refused request is answered `403`, naming the host |
 | TCP to any other port | Allows it only when the rule names that exact host and port, and the address is one the gate itself resolved for that host a short time ago. Otherwise it resets the connection |
 
 Names are resolved **outside** the guest, so the address a guest sends to is never the address the gate connects to: an allowed name sent to a different address still reaches the real host, and a raw address (`curl https://203.0.113.9`) has no name and is refused. A name that resolves to a private, link-local, host or metadata address is refused too.
 
+### Server mounts
+
+A gated shed gets **no server mounts** unless they are named. A server mount such as `~/.config/gh` would put the server's own credentials in the guest, and the gate passes them, because they are not placeholders. So an admin's `shed create --network gated` with no `--mounts` stores none (also when the server's default mode is gated and `--network` is not given), and `--mounts all` there means none too. An explicit list (`--mounts claude,gh`) is honoured. The CLI refuses `--network gated --mounts all`: name the mounts instead. A person's sheds never get server mounts, and a [service client](security.md#service-clients)'s sheds keep its policy's `server_mounts`. A mount over a place that delivery writes (for example `~/.config/gh`) makes the writer refuse that item (`other_filesystem`), so a delivered credential is not written through a mount into the host's directory.
+
 ### Other ports
 
 On ports 80 and 443 the gate decides by **name**. On any other port a rule admits an **address and a port**: the gate cannot see a name inside an unknown protocol, so it allows the connection when the address is one it resolved for the allowed host. Another site served from that address on that port is reachable. Keep such rules to exact hosts that you trust on that port.
+
+### Terminated hosts
+
+The gate terminates TLS for a host only when it has to: the shed has a [gate credential](../guides/credentials-at-the-gate.md) with a rule for the host, or an entry for the host carries `paths` or `methods`. Every other allowed host on 443 stays a pass-through, byte for byte as before, and an `open` shed pays nothing: no CA is made and nothing is installed.
+
+For a terminated host the gate ends the guest's TLS connection with a certificate it signs, then makes its own TLS connection to the real host, which it verifies against the gate host's system roots. It serves HTTP/1.1 and HTTP/2 (a client that offers no ALPN gets HTTP/1.1), carries event streams without buffering, and checks **each request** before it forwards it. A WebSocket upgrade is carried over HTTP/1.1 only. The gate's own connection to the real host uses HTTP/2 when the host offers it, and HTTP/1.1 otherwise or for a WebSocket.
+
+| Check | Refused with a `403` (the upstream sees nothing) | Audit reason |
+|---|---|---|
+| The host | A `Host` or absolute-form URL that is not the TLS server name, with the port absent or 443; userinfo | `bad_request` |
+| The method | `CONNECT`, `TRACE` and `TRACK`, always; any method no entry allows | `method_refused` |
+| The path | A path no entry allows; a path with a percent-encoded `.`, `/` or `\`, a `;`, a dot segment or an empty segment, or a `%` that does not decode twice. These refusals apply to every terminated host, whatever its rules, a credential-only host included | `path_refused` |
+| An upgrade | Anything but a WebSocket upgrade over HTTP/1.1 | `bad_request` |
+| A bound header | A request that carries the credential's header twice | `bad_request` |
+| The rules at this request | A host the shed's current rules no longer admit or terminate | `not_in_rules`, or `revoked` when the shed changed under the request |
+
+A refusal is a `403` whose body is the fixed line `shed gate: refused`, naming nothing. A failure upstream is a `502` with the fixed line `shed gate: the upstream could not be reached`; a shed at its connection cap gets a `503`. Redirects are not followed, and the outbound host, `Host` header and dial address all come from the TLS server name, never from the request's URL.
+
+On a request that passed, the gate swaps a credential's placeholder for its value ([What the swap does](../guides/credentials-at-the-gate.md#what-the-swap-does)). The swap needs the same checks to have passed: the host allowed, and any `paths` and `methods`. It never happens on port 80, and never for an audit-mode `would_deny`. A change to the shed's rules cuts a connection whose host is no longer allowed or is newly terminated, and a request on a kept connection is checked against the new rules.
+
+#### The CA
+
+A shed that terminates a host has its own certificate authority, made when the shed needs it. It is ECDSA P-256 with a path length of 0, valid three years and made new when less than 90 days remain. Its key is in a file of mode `0600` (`gate-ca-key.pem`) in the shed's metadata directory, never inside the shed record, never in a snapshot, and never in a fork. The gate signs a certificate for each terminated host on demand, valid 24 hours, naming that host alone and signed by that shed's CA only. A shed that terminates nothing has no CA. Deleting the shed deletes its key. The key is in memory at the gate (and on VZ in the shed's network helper) too.
+
+The server puts the certificate in the guest, and six variables that point other trust stores at it, through the agent, as root, at create and at every start of a shed that terminates a host. The files and variables are listed in [the guide](../guides/credentials-at-the-gate.md#the-ca-and-the-six-variables). The guest change is made only for such a shed; an install that fails at create fails the create, and one that fails at start is a warning, with `CA not installed` in `shed network show`. The server does not restart Docker, so a container does not trust the CA.
 
 ### What is refused and how it fails
 
@@ -219,6 +274,7 @@ A refusal is fast, and looks like a refusal rather than a hang:
 |---|---|
 | A TCP connection the gate does not allow (an unlisted name, a raw address, an unlisted port) | The gate **resets** it. The kernel has already completed the guest's handshake, so a plain close would look like success |
 | An unlisted HTTP request | `403` with the host named |
+| A request to a [terminated host](#terminated-hosts) that a rule or a check refuses | `403`, and the request never reaches the host |
 | An unlisted DNS name | `REFUSED` |
 | Other TCP to the host or beyond, from outside the redirect | Reset by the host |
 | UDP other than port 53, ICMP, and anything else to the host or beyond | ICMP "administratively prohibited" |
@@ -229,7 +285,7 @@ Two limits apply to every shed: a cap on concurrent connections, and ten seconds
 
 ### The audit log and `shed network log`
 
-The gate writes one JSON line per decision: the time, the shed's name and incarnation, the verdict (`allow`, `deny` or `would_deny`), a reason, the host, the port and the protocol (`tls`, `http`, `tcp`, `dns`), and a second line when a connection closes, with its byte counts and duration. It records no request content: no path, header or body. The gate rotates the file by size (10 MiB, three rotated files kept; see [Firecracker operations](fc-operations.md#the-gate) for where it lives).
+The gate writes one JSON line per decision: the time, the shed's name and incarnation, the verdict (`allow`, `deny` or `would_deny`), a reason, the host, the port and the protocol (`tls`, `http`, `tcp`, `dns`), and a second line when a connection closes, with its byte counts and duration. It records no request content: no path, header or body. A request on a [terminated host](#terminated-hosts) adds three fields: `method`; `credential`, the name of each credential the gate swapped into the request (only when a swap happened, never a value); and `rule`, the `paths` pattern that allowed it (the rule's own text, not the request's path). The gate rotates the file by size (10 MiB, three rotated files kept; see [Firecracker operations](fc-operations.md#the-gate) for where it lives).
 
 `shed network log <shed>` and the desktop read it through the server, which returns only the lines of **the shed that holds the name now** (matched by name and creation time), so a shed deleted and made again under the same name starts with an empty log. The reasons:
 
@@ -241,12 +297,16 @@ The gate writes one JSON line per decision: the time, the shed's name and incarn
 | `no_server_name` | A TLS ClientHello with no server name |
 | `bad_name` | A name that is not a valid host name: an address literal, a trailing dot, non-ASCII |
 | `not_tls`, `not_http` | Bytes that are not a ClientHello, or not HTTP/1.x. A connection the guest closes before sending any byte is not one: it asked for nothing, so it gets a close line (reason `closed`, nothing carried) and no decision, and `--denied` and the desktop do not list it. Clients that race several connections and drop the losers make these |
-| `bad_request` | A request refused whatever the rules: two authorities, an absolute URL that disagrees with `Host`, `CONNECT`, an `h2c` or other non-WebSocket upgrade, or a malformed DNS query |
+| `bad_request` | A request refused whatever the rules: two authorities, an absolute URL that disagrees with `Host`, `CONNECT`, an `h2c` or other non-WebSocket upgrade, or a malformed DNS query. On a terminated host, a request that is malformed or that the checks above refuse |
 | `not_resolved` | Another port, to an address the gate did not resolve for an allowed host (or no longer holds as valid) |
 | `no_address`, `upstream_unreachable` | The name has no usable address, or the gate could not reach it |
 | `unknown_source`, `no_policy` | The source is not a shed of this gate, or the shed's policy was refused: it is closed |
 | `rate_limited`, `too_many_connections`, `timeout` | The shed's limits |
-| `revoked` | A change to the shed's rules no longer admits a connection that was open: the gate closed it |
+| `revoked` | A change to the shed's rules no longer admits a connection that was open, or a terminated request's rule or credential binding was removed while it was open: the gate closed it |
+| `path_refused` | A request to a terminated host whose path no entry allows, or which the gate refuses whatever the rules (an encoded slash, a dot segment, a `;`, a bad `%`). A `403` |
+| `method_refused` | A request to a terminated host whose path an entry allows, but not with that method, or any `CONNECT`, `TRACE` or `TRACK`. A `403` |
+| `no_ca` | A host the shed terminates, but the shed has no CA that can sign: the connection is reset |
+| `tls_handshake` | The guest's TLS handshake with the gate on a terminated connection failed |
 | `wrong_listener` | A connection reached the generic TCP port with an original port of 53, 80 or 443: another table's redirect, not this fence's |
 | `no_original_destination` | The redirected connection's original destination could not be read |
 | `closed` | A close line |
@@ -275,7 +335,7 @@ shed exec sealed -- curl -sS --max-time 5 https://example.test   # fails: no net
 
 ## Restricted modes on VZ
 
-On an Apple Silicon build, VZ holds `isolated`, `gated` and `none` itself, with no firewall rules on the Mac. Each restricted shed gets its own **network helper**: a small process pair the server starts before the VM, which runs a user-mode network stack. The shed's network card is not on vmnet's NAT; it is a socket the helper owns, so every packet the guest sends, from any program, container or boot-time unit, ends in the helper's stack. Nothing is configured inside the guest, and the published images boot as they are. See [VZ operations](vz-operations.md#the-network-helper) for the helper's files, lifecycle and troubleshooting.
+On an Apple Silicon build, VZ holds `isolated`, `gated` and `none` itself, with no firewall rules on the Mac. Each restricted shed gets its own **network helper**: a small process pair the server starts before the VM, which runs a user-mode network stack. The shed's network card is not on vmnet's NAT; it is a socket the helper owns, so every packet the guest sends, from any program, container or boot-time unit, ends in the helper's stack. The published images boot as they are, and a shed that terminates no host has nothing configured inside it (one that does gets the CA, as on Firecracker: see [Terminated hosts](#terminated-hosts)). See [VZ operations](vz-operations.md#the-network-helper) for the helper's files, lifecycle and troubleshooting.
 
 An `open` VZ shed is unchanged: it keeps vmnet's NAT, no helper runs for it, and nothing is added to its create, start, stop or delete. As on Firecracker, a shed's mode is fixed at create, so a shed does not change between open and restricted.
 

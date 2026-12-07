@@ -917,7 +917,7 @@ over pinned TLS or pinned-host-key SSH.
 
 [Credential delivery](delivery.md) puts a person's credentials into their shed when it is created and when they run `shed provision`: an SSH key, a GitHub token, API keys, an envsecrets login, named files. Earlier releases asked the person's machine for each use (a signing check and an approval prompt); v0.11 removed that. The trade is stated plainly here, and the [Credentials in a shed](../guides/credentials-in-a-shed.md) guide says what to deliver.
 
-- **A usable credential is inside the shed while it runs.** Anything in the shed can read it: the shed user, every process running as it, and the coding agents in the image. There is no per-use check and no signing check once it is in the shed. Deliver only what you would let that shed use.
+- **A usable credential is inside the shed while it runs,** except a [gate credential](#credentials-at-the-gate) in a gated shed. Anything in the shed can read it: the shed user, every process running as it, and the coding agents in the image. There is no per-use check and no signing check once it is in the shed. Deliver only what you would let that shed use.
 - **The server sees values in transit.** An answer passes through shed-server on its way to the shed's agent. The server holds it in memory for the create or provision, never stores it, and never logs or returns it, but a compromised server can see it. A compromised server can also ask a connected source for a bundle for a shed that does not exist, and the source answers without a prompt. What limits this is less than it may seem. Only the user's **bound** machine is asked, but for a local user the first machine that connects is bound automatically (a person on a directory server binds a machine only by choosing it), and the desktop app opens a delivery stream to every server in its shed config. Of a provider's `only` rules, only `only.servers` is judged on the person's machine (the server the request came in on); `only.backends` and `only.repos` are matched against the request the server wrote, so a dishonest server can satisfy them. With a provider enabled and no `only.servers`, any configured server can draw that provider's items with no prompt. **Give every enabled provider an `only.servers` list** ([What limits a source's answers](delivery.md#what-limits-a-sources-answers)).
 - **The files are plain files** (`0600`, or `0400` where asked) in the shed's home or project directory. They are in snapshots and on a stopped cloud shed's disk.
 - **A shed assigned to a person may hold what someone else put there.** `shed assign` gives an unassigned shed to a user; a provision of such a shed writes the new user's credentials into a filesystem they did not build. Assigning is rare and admin-only.
@@ -942,6 +942,20 @@ On a server that takes its users from an [account service](../guides/user-direct
 - **There is no fallback.** A person who has not bound a machine is never asked through one, so connecting a machine cannot be used to reach a person's sheds: a machine is bound only by `shed source use` or **Answer from here**, by the person or by an admin naming them. An admin can bind (the first time too), move or clear a person's pin, but only to a machine already remembered for that person, and cannot introduce one: a machine is remembered only when it presents that person's own credentials certificate. A bound machine replaces the service and is not merged with it. A service outage, or an offline bound machine, ends in a recorded failure, not another source. On a remote-backend server a person cannot bind a machine (a local admin there keeps their pin).
 - **Nothing the service sends as text is kept.** An error message, a token error description, a redirect target or an unparseable body is classified and dropped, and a reply that holds the token or assertion the server presented is refused.
 - **A name that changes sets is a different person.** Each shed records whether its user was local or from the directory; a delivery after the name moved is refused (`SHED_ORIGIN_CHANGED`), so one person's credentials do not go into a shed another person of that name made. On the remote backend the origin is also the VM's `shed_user_origin` label, and it is trusted when a VM is adopted or a lost user restored, so whoever can write the cloud project's instance labels is inside the trusted control plane.
+
+### Credentials at the gate
+
+A machine source may mark a credential to be held [at the gate](../guides/credentials-at-the-gate.md): in a `gated` shed the shed holds a placeholder, and the gate writes the real value into a request to the credential's hosts. [Credential delivery](delivery.md#gate-credentials) says how it is delivered. What it changes:
+
+- **What the gate holds, and for how long.** Values are in memory only: in the server for the shed's incarnation, and in the gate (on VZ, in the shed's network helper, which replays them to a restarted stack child). A restart of `shed-server` keeps what the gate holds; a stop drops it; a start asks the machine source again. No value is written to disk, a log, an audit line, a status, a route or a record. The gate and the helper refuse core dumps (`PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0` on Linux, `RLIMIT_CORE=0` on macOS). The exception to "nothing on disk" is the shed's CA key.
+- **The shed's CA.** A shed that terminates a host has a CA of its own (ECDSA P-256), whose key is a `0600` file in the shed's metadata directory. It is never in the guest, a snapshot, a fork or the shed record, and deleting the shed deletes it. A leaked key lets its holder intercept that one guest, not every guest on the server. The Firecracker gate still holds every shed's key and values, so a compromised gate has them all. The CA has no name constraints.
+- **No value in the guest.** The server replaces each value in the answer with a placeholder before anything is written, and refuses the whole answer if the value remains in a form it knows, or if substitution would overlap or leave a value to be completed by a placeholder. This is a guard against known encodings and accidental copies, not a proof; the live test's search of a guest is the evidence.
+- **The server's `env_file` is withheld from every gated shed.** Otherwise `gh` would send the server's own `GITHUB_TOKEN` in the clone, and the gate would pass it because it is not the placeholder. A gated shed's clone and stages never see the server's environment.
+- **A request is checked before it is swapped.** The gate terminates TLS only for the hosts that need it, checks the host, method and path of each request, refuses an encoded slash and its relatives, and swaps only a placeholder, never a value the shed chose.
+- **On VZ** the values and the CA key are in the memory of a process of the logged-in user, the same user whose desktop holds them.
+- **Release builds carry no test seam.** The settings that let the live tests point the gate at a fake upstream exist only in builds made with the `gatetest` tag. A release build of `shed-server`, `shed-gate` and `shed` holds none of that code, which `make check-release-symbols` asserts in CI for each release platform.
+
+What it cannot claim is long enough to have its own list, in [Limits](../guides/credentials-at-the-gate.md#limits): the value is used on the shed's behalf (anything in the shed can make the gate send it to the credential's hosts, so a token's own scope is the limit, with `paths` and `methods` rules narrowing it); responses are not redacted; the guard is not a proof, and is aimed at a cooperative source copying a value by accident, not at a source that wants a value in the guest (such a source could simply not mark the credential, and one that writes most of a value beside another value's occurrence can have a placeholder complete it); some APIs echo the last characters of a rejected key in a 401 body; a tool that sends its key outside a header, or to a host the credential is not bound to, is not covered; containers, systemd units and cron do not trust the CA or see its variables; and git over SSH, AWS signing and query-parameter keys are outside it. A shed that is not `gated` holds the placeholder only.
 
 ## Credential bus
 
@@ -1213,7 +1227,8 @@ shed. Of the ways a person (an admin) can reach into one:
 
 Every shed gets every server mount (`mounts:`) by default, as before; on a
 server with users, a user who is not an admin gets none (server mounts are
-[admin-only](#admin-only-resources)). A shed can be created with fewer, through `shed create --mounts none|a,b` or the
+[admin-only](#admin-only-resources)). A `gated` shed gets none unless they are
+named, so the server's credential directories never reach a guest past the gate. A shed can be created with fewer, through `shed create --mounts none|a,b` or the
 API's `mounts` field, and a service client's sheds get only its
 `server_mounts`. The choice is stored with the shed as an explicit mode
 (`all`, or `selected` plus names; a stored selection with no names is none,
@@ -1325,14 +1340,14 @@ This is the whole claim, for a `gated` Firecracker shed, and where it stops.
 - Names are resolved by the gate, outside the guest. The address the guest asked for is never the address the gate connects to.
 - Private, host, link-local and cloud-metadata addresses are unreachable, whatever name points at them, and whatever a host NAT rule rewrites the gate's own connection to: the gate's user is held to the same ranges after the host's NAT (`gate_egress`), with the host's resolvers on port 53 the only exception (see [Network](network.md#the-fence-for-a-gated-shed)).
 - A deleted gated shed's address is not given to another shed until the gate has acknowledged forgetting it, and the gate acknowledges only after it has replaced its listening sockets, dropping whatever the old shed left queued in them, so nothing it sent is ever read under another shed's policy.
-- It holds for every process, container and boot-time service in the guest, because the fence works on packets and nothing is configured inside the guest.
+- It holds for every process, container and boot-time service in the guest, because the fence works on packets. Nothing is configured inside the guest unless the shed [terminates a host](network.md#terminated-hosts), when it gets the shed's CA and six variables (a container does not trust the CA, but its traffic is still carried and checked by name).
 - Refusals are fast resets (see [Network](network.md#what-is-refused-and-how-it-fails)), recorded in the gate's [audit log](network.md#the-audit-log-and-shed-network-log) without request content.
 
 **It cannot claim:**
 
 - To tell two sites apart behind one allowed name. A site that shares a name and a CDN with an allowed one is reachable under the allowed name ("fronting"): the gate sees a server name, not a site.
-- To limit by path or method. The gate does not terminate TLS, so a rule is a host and ports, and `paths` and `methods` are refused at config load.
-- To keep a credential out of the guest. The gate holds none; anything a shed can read it can send to an allowed host.
+- To limit by path or method on a host that is not terminated. An entry with `paths` or `methods` makes the gate terminate TLS for that host and admits port 443 only; every other allowed host is a rule on a host and ports. See [Terminated hosts](network.md#terminated-hosts).
+- To keep a credential out of the guest, unless it is a [gate credential](#credentials-at-the-gate). A credential delivered as a file or variable is in the guest; anything a shed can read it can send to an allowed host.
 - A host name on any other port. A rule for another port admits an **address and a port**, not a name, so another site served from that address on that port is reachable ([other ports](network.md#other-ports)).
 - To stop a shed sending data to a host its rules allow. An allowed host is an allowed destination, for exfiltration as much as for a package download.
 
@@ -1356,7 +1371,7 @@ The Firecracker bullets above describe nftables rules; on VZ (Apple Silicon) `is
 
 **It can claim:**
 
-- Every packet the guest sends on its card, from any program, container or boot-time unit, ends in the helper's stack. Nothing is configured inside the guest.
+- Every packet the guest sends on its card, from any program, container or boot-time unit, ends in the helper's stack. Nothing is configured inside the guest, unless the shed [terminates a host](network.md#terminated-hosts): then it gets the shed's CA and six variables, as on Firecracker.
 - `gated` reaches only its rule sets' hosts, by name, with the gate's address guard. `none` reaches nothing beyond the link services (DHCP, DNS refusal, NTP and ping at the gateway).
 - The Mac's own addresses, its loopback services, the local network, the tailnet, private ranges and the cloud metadata address are refused in every restricted mode. The one exception is `isolated`: `network.allow_cidrs` can permit a range it lists (a private or link-local one, the cloud metadata address included, as on Firecracker), but never the Mac's own addresses, loopback or the helper's `192.168.127.0/24`. The guard reads the Mac's addresses at every TCP dial, every new UDP flow and every ping, and refuses when it cannot read them.
 - A crash of the stack child closes the network until the child restarts with the shed's state; it never opens it. A holder's death closes it until the shed restarts.
@@ -1367,6 +1382,7 @@ The Firecracker bullets above describe nftables rules; on VZ (Apple Silicon) `is
 | Limit | What it means |
 |---|---|
 | **Rolling back** | A server older than this release has no guard: it starts a restricted VZ shed with vmnet's NAT, open. Delete or recreate restricted VZ sheds as `open` before a rollback ([upgrade guide](../upgrades/v0.14-to-v0.15.md#rolling-back)) |
+| **Gate credentials' values and the CA key are in the helper's memory** | A shed with [gate credentials](#credentials-at-the-gate) has them held by the stack child, a process of the logged-in user, the same user whose desktop holds them. A malicious process of that user can read them |
 | **The helper parses guest traffic as the logged-in user** | The stack child reads the guest's frames with the privileges of the user running `shed-server`, and has no sandbox profile yet. A flaw in the stack that a guest could trigger would run with that user's rights |
 | **A malicious process of the same macOS user** | Out of scope. Such a process can signal the helper, read its files and the server's own, and reach the Mac as that user without the helper |
 | **The Mac's resolver** | The guest can make the Mac's resolver (or `network.gate.resolvers`) look up any name, private zones included |
@@ -1430,5 +1446,6 @@ Also not built yet (see the [Roadmap](../ROADMAP.md)):
   client is revoked as a whole.
 - **Running Firecracker under its `jailer`** (chroot, namespaces, privilege
   drop).
-- **TLS termination** at the gate: path and method rules, and credentials
-  held outside the guest.
+- **Credentials at the gate** for the account service as a source, for
+  service clients, and for credential plugins; git over SSH, AWS signing and
+  query-parameter keys; a CA name-constraint and a rotation command.
