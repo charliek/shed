@@ -45,6 +45,15 @@
           "title": "gh program"
         },
         {
+          "default": false,
+          "help": "The shed gets a placeholder; the shed's gate puts the token on requests to GitHub's hosts. On a server without the gate, the token is not delivered.",
+          "key": "at_gate",
+          "kind": "switch",
+          "place": "machine",
+          "required": false,
+          "title": "Keep the token at the gate"
+        },
+        {
           "help": "A fine-grained personal access token.",
           "key": "token",
           "kind": "secret",
@@ -84,6 +93,53 @@
           "place": "machine",
           "required": false,
           "title": "Env files"
+        },
+        {
+          "entry": [
+            {
+              "help": "Its name in the env files. ANTHROPIC_API_KEY, OPENAI_API_KEY and CODEX_API_KEY need nothing else.",
+              "key": "variable",
+              "kind": "text",
+              "place": "machine",
+              "required": true,
+              "title": "Variable"
+            },
+            {
+              "help": "The one host its value may go to (with header and scheme; none for a preset).",
+              "key": "host",
+              "kind": "text",
+              "place": "machine",
+              "required": false,
+              "title": "Host"
+            },
+            {
+              "help": "The request header its value goes in.",
+              "key": "header",
+              "kind": "text",
+              "place": "machine",
+              "required": false,
+              "title": "Header"
+            },
+            {
+              "choices": [
+                "bearer",
+                "basic",
+                "raw"
+              ],
+              "help": "bearer, basic or raw: how its value is written in the header.",
+              "key": "scheme",
+              "kind": "text",
+              "place": "machine",
+              "required": false,
+              "title": "Scheme"
+            }
+          ],
+          "help": "Variables of the env files whose values stay at the shed's gate: the shed gets a placeholder. On a server without the gate, they are not delivered.",
+          "key": "gate",
+          "kind": "list",
+          "place": "machine",
+          "required": false,
+          "title": "Keys at the gate"
         },
         {
           "entry": [

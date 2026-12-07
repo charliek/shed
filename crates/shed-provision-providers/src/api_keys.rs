@@ -8,16 +8,34 @@
 //! after the first `=`, byte for byte (no quoting, no expansion, no
 //! trimming); one trailing `\r` is a line end. Blank lines, and lines whose
 //! first non-blank character is `#`, are skipped.
+//!
+//! On a machine, each `[[api-keys.gate]]` entry binds its variable's value
+//! (its first in the env files) at the shed's gate as the gate credential
+//! named by [`gate_credential_name`] (plan 045): on a v3 request the server
+//! puts a placeholder wherever the value is (the env item, craze's file); on
+//! a v2 request every item holding it is left out (the builder sees to it).
+//! A variable in none of the env files binds nothing and is a
+//! `missing_input` problem. `build`, which an account service shares, binds
+//! nothing.
+//!
+//! Fail closed (R0): every value read for a variable an entry names is
+//! protected from the moment it is read, on any line, whether or not the
+//! line keeps the env rules (`export VAR=...`, a value with a space at an
+//! end, a later line for the same variable), so no item carries it unless
+//! the answer sends it in `gate`. When an entry's variable is bound from no
+//! line, craze's file, which could hold its value, is held back with a
+//! `missing_input` problem.
 
 use std::fmt;
 
 use shed_provision::{
     check_value, check_variable, limits::MAX_ENV_FILE_BYTES, limits::MAX_FILE_BYTES, valid_name,
-    Base, Context, Contribution, Mode, ProblemCode, ProblemDraft, Reader, Rule,
+    Base, Context, Contribution, GateCredential, Mode, ProblemCode, ProblemDraft, Protected,
+    Reader, Rule,
 };
 
 use crate::common::{desktop_provider, env_draft, file_draft, read_setting_file, Redacted};
-use crate::settings::ApiKeysSettings;
+use crate::settings::{gate_credential_name, ApiKeysSettings};
 use crate::Gathered;
 
 /// The provider's name.
@@ -78,8 +96,79 @@ impl fmt::Debug for Inputs {
 desktop_provider!(
     /// The `api-keys` provider.
     ApiKeys,
-    ApiKeysSettings
+    ApiKeysSettings,
+    bind = bind
 );
+
+/// The problem that holds craze's file back when a gate variable is bound
+/// from no line.
+pub const CRAZE_HELD_BACK: &str = "api-keys.craze was left out: a variable api-keys.gate names was bound from no env file line, and craze's file could hold its value";
+
+/// Each `[[api-keys.gate]]` entry's variable, bound at the gate with its
+/// rule: the value of its first line in the env files, or, when none has
+/// it, a `missing_input` problem and no credential; and then craze's file
+/// held back (R0), with [`CRAZE_HELD_BACK`].
+fn bind(settings: &ApiKeysSettings, inputs: &Inputs, c: &mut Contribution) {
+    let mut unbound = false;
+    for e in &settings.gate {
+        let (Some(name), Some(rule)) = (gate_credential_name(&e.variable), e.rule()) else {
+            // The settings walk lets neither through.
+            continue;
+        };
+        match inputs.env.iter().find(|i| i.variable == e.variable) {
+            Some(i) => c.gate.push(GateCredential {
+                name,
+                value: i.value.clone(),
+                rules: vec![rule],
+            }),
+            None => {
+                unbound = true;
+                c.problems.push(ProblemDraft::new(
+                    ProblemCode::MissingInput,
+                    format!(
+                        "api-keys.gate names {}, which no env file sets; nothing is bound at the gate for it",
+                        e.variable
+                    ),
+                ))
+            }
+        }
+    }
+    let craze = c.items.iter().position(|d| d.name == CRAZE_ITEM);
+    if let (true, Some(i)) = (unbound, craze) {
+        c.items.remove(i);
+        c.problems.push(ProblemDraft::new(
+            ProblemCode::MissingInput,
+            CRAZE_HELD_BACK,
+        ));
+    }
+}
+
+/// The variable a line sets, as a person may have written it: its key with
+/// white space and one leading `export ` taken off.
+fn line_variable(key: &str) -> &str {
+    let k = key.trim();
+    match k.strip_prefix("export") {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_whitespace()) => rest.trim_start(),
+        _ => k,
+    }
+}
+
+/// Protects each way `value` could be written into another file: as it is,
+/// trimmed, and trimmed of one pair of quotes.
+fn protect_value(value: &str, protected: &mut Protected) {
+    protected.add(value);
+    let t = value.trim();
+    protected.add(t);
+    for q in ['"', '\''] {
+        if let Some(inner) = t
+            .strip_prefix(q)
+            .and_then(|r| r.strip_suffix(q))
+            .filter(|_| t.len() >= 2)
+        {
+            protected.add(inner.trim());
+        }
+    }
+}
 
 fn line_problem(file: usize, line: usize, rule: Rule) -> String {
     let what = match rule {
@@ -94,12 +183,16 @@ fn line_problem(file: usize, line: usize, rule: Rule) -> String {
     format!("api-keys.env_files[{file}] line {line}: {what}; it was not delivered")
 }
 
-/// The variables of one env file's text, and its problems.
+/// The variables of one env file's text, and its problems. Every value of
+/// a line whose variable is in `marked` is protected, whether or not the
+/// line keeps the env rules.
 fn parse_env_file(
     file: usize,
     text: &str,
+    marked: &[&str],
     env: &mut Vec<EnvInput>,
     problems: &mut Vec<ProblemDraft>,
+    protected: &mut Protected,
 ) {
     let mut bad = 0usize;
     for (n, raw) in text.split('\n').enumerate() {
@@ -107,6 +200,11 @@ fn parse_env_file(
         let t = line.trim_start();
         if t.is_empty() || t.starts_with('#') {
             continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if marked.contains(&line_variable(key)) {
+                protect_value(value, protected);
+            }
         }
         let parsed = match line.split_once('=') {
             None => Err(Rule::BadValue),
@@ -163,6 +261,8 @@ pub fn gather(
 ) -> Gathered<Inputs> {
     let mut inputs = Inputs::default();
     let mut problems = Vec::new();
+    let mut protected = Protected::default();
+    let marked: Vec<&str> = settings.gate.iter().map(|e| e.variable.as_str()).collect();
     if settings.craze_providers {
         match read_setting_file(
             ctx,
@@ -198,11 +298,19 @@ pub fn gather(
             ));
             continue;
         };
-        parse_env_file(i, text, &mut inputs.env, &mut problems);
+        parse_env_file(
+            i,
+            text,
+            &marked,
+            &mut inputs.env,
+            &mut problems,
+            &mut protected,
+        );
     }
     Gathered {
         inputs: Some(inputs),
         problems,
+        protected,
     }
 }
 

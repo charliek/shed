@@ -419,6 +419,13 @@ const KNOWN_NAMES: &[&str] = &[
     "value",
     "code",
     "message",
+    // v3: gate credentials and their rules
+    "gate",
+    "rules",
+    "host",
+    "header",
+    "scheme",
+    "username",
     // request
     "reason",
     "deadline",

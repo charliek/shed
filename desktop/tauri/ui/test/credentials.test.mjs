@@ -51,6 +51,8 @@ import {
   configFromDraft,
   draftFromConfig,
   edit,
+  entryLabel,
+  entryOptions,
   fieldControl,
   formatSize,
   machineFields,
@@ -269,7 +271,8 @@ test("the descriptors read, and each machine field has its control", () => {
   const ctl = (p) => Object.fromEntries(machineFields(D[p]).map((f) => [f.key, fieldControl(f)]));
   assert.deepEqual(ctl("ssh-key"), { key_file: "text", sign_commits: "switch" });
   assert.deepEqual(ctl("envsecrets-login"), { passphrase_file: "text", passphrase_command: "command" });
-  assert.deepEqual(ctl("api-keys"), { craze_providers: "switch", env_files: "list" });
+  assert.deepEqual(ctl("github"), { gh: "text", at_gate: "switch" });
+  assert.deepEqual(ctl("api-keys"), { craze_providers: "switch", env_files: "list", gate: "entries" });
   assert.deepEqual(ctl("files"), { file: "entries" });
 });
 
@@ -279,9 +282,14 @@ const ROUND_TRIPS = [
   ["ssh-key", { enabled: true, key_file: "~/.ssh/id_ed25519", sign_commits: false,
     only: { servers: ["mock"], repos: ["example/*"] } }],
   ["ssh-key", { enabled: false, key_file: " ~/.ssh/with space ", sign_commits: true }],
-  ["github", { enabled: true, gh: "/opt/gh, the program" }],
+  ["github", { enabled: true, gh: "/opt/gh, the program", at_gate: false }],
+  ["github", { enabled: true, at_gate: true }],
   ["api-keys", { enabled: false, craze_providers: true,
-    env_files: ["~/keys,work.env", "~/a b.env", "~/x\ny.env"] }],
+    env_files: ["~/keys,work.env", "~/a b.env", "~/x\ny.env"], gate: [] }],
+  ["api-keys", { enabled: true, craze_providers: false, env_files: ["~/k.env"], gate: [
+    { variable: "ANTHROPIC_API_KEY" },
+    { variable: "EXAMPLE_API_KEY", host: "api.example.test", header: "Authorization", scheme: "basic" },
+  ] }],
   ["envsecrets-login", { enabled: true, passphrase_file: "~/p", passphrase_command: COMMAND_KEPT }],
   ["files", { enabled: true, file: [
     { from: "~/.npmrc", to: ".npmrc", base: "home" },
@@ -357,10 +365,41 @@ test("a provider cannot be turned on with a required field empty", () => {
   let files = draftFromConfig(D.files, null);
   assert.deepEqual(missing(D.files, files), ["At least one file is required."]);
   files = edit.add(files, "file", D.files);
-  assert.deepEqual(missing(D.files, files), ["File 1: From is required.", "File 1: To is required."]);
+  assert.deepEqual(missing(D.files, files), ["Entry 1 of Files: From is required.", "Entry 1 of Files: To is required."]);
   files = edit.entryValue(edit.entryValue(files, 0, "from", "~/a"), 0, "to", "a");
   files = edit.every(files, 0, false);
-  assert.deepEqual(missing(D.files, files), ["File 1: tick at least one server, or choose every server."]);
+  assert.deepEqual(missing(D.files, files), ["Entry 1 of Files: tick at least one server, or choose every server."]);
+  // Another list of entries may be empty, and its entries are named by its title.
+  let keys = draftFromConfig(D["api-keys"], { enabled: true, craze_providers: true });
+  assert.equal(keys.entriesKey, "gate");
+  assert.deepEqual(missing(D["api-keys"], keys), [], "no key at the gate is needed");
+  keys = edit.add(keys, "gate", D["api-keys"]);
+  const gate = D["api-keys"].fields.find((f) => f.key === "gate");
+  assert.deepEqual(missing(D["api-keys"], keys), [`${entryLabel(gate, 0)}: Variable is required.`]);
+  assert.match(entryLabel(gate, 0), /^Entry 1 of /);
+  keys = edit.entryValue(keys, 0, "variable", "ANTHROPIC_API_KEY");
+  assert.deepEqual(missing(D["api-keys"], keys), []);
+  assert.deepEqual(configFromDraft(D["api-keys"], keys, true).gate, [{ variable: "ANTHROPIC_API_KEY" }]);
+  // The settings walk's rule: host, header and scheme together, or none for a preset.
+  let other = edit.entryValue(keys, 0, "variable", "EXAMPLE_API_KEY");
+  assert.deepEqual(missing(D["api-keys"], other),
+    [`${entryLabel(gate, 0)}: this variable has no preset, so host, header and scheme are required.`]);
+  other = edit.entryValue(other, 0, "host", "api.example.test");
+  assert.deepEqual(missing(D["api-keys"], other), [`${entryLabel(gate, 0)}: host, header and scheme go together.`]);
+  other = edit.entryValue(edit.entryValue(other, 0, "header", "Authorization"), 0, "scheme", "bearer");
+  assert.deepEqual(missing(D["api-keys"], other), []);
+  assert.deepEqual(missing(D["api-keys"], edit.entryValue(keys, 0, "host", "api.example.test")),
+    [`${entryLabel(gate, 0)}: host, header and scheme go together.`], "a preset with part of a rule");
+});
+
+test("an entry's choice: a gate key's scheme can be unset (a preset), a file's base cannot", () => {
+  const gate = D["api-keys"].fields.find((f) => f.key === "gate");
+  const scheme = gate.entry.find((f) => f.key === "scheme");
+  assert.deepEqual(entryOptions(scheme).map((o) => o.value), ["", "bearer", "basic", "raw"]);
+  assert.equal(entryOptions(scheme)[0].label, "Not set");
+  const file = D.files.fields.find((f) => f.key === "file");
+  assert.deepEqual(entryOptions(file.entry.find((f) => f.key === "base")).map((o) => o.value), ["home", "project"]);
+  assert.deepEqual(entryOptions(file.entry.find((f) => f.key === "mode")).map((o) => o.value), ["", "0600", "0400"]);
 });
 
 test("each provider row says its state, scope, where it lands and its actions", () => {
@@ -507,6 +546,10 @@ test("a Check's result in words, details behind it", () => {
   assert.deepEqual(r.leftOut, ["envsecrets login"]);
   assert.equal(checkResult({ server: "mock", shed: "widgets", request: { backend: "firecracker", repo: null }, preview: {} }, DESCS).about,
     "widgets on mock · Firecracker");
+  // Which version the Check was built in, as the server's stream was given it.
+  assert.equal(r.version, "");
+  assert.match(checkResult({ server: "mock", version: 2, preview: {} }, DESCS).version, /delivery v2, no gate/);
+  assert.match(checkResult({ server: "mock", version: 3, preview: {} }, DESCS).version, /delivery v3/);
 });
 
 test("sizes", () => {
@@ -963,9 +1006,10 @@ test("a plugin's save sends only the fields that are stored or were changed", ()
   assert.equal(formStillCurrent(form, row), true);
   assert.equal(formStillCurrent(form, { ...row, stored: ["vault", "flag"] }), false);
   assert.equal(baseStored({ ...row, plugin: undefined }), undefined);
-  // A built-in's draft is unchanged by this.
+  // A built-in's draft is unchanged by this (its switch, `at_gate`, is always sent, as
+  // the view always shows it).
   assert.deepEqual(configFromDraft(D.github, draftFromConfig(D.github, { enabled: true, gh: "gh" }), true),
-    { enabled: true, gh: "gh" });
+    { enabled: true, gh: "gh", at_gate: false });
 });
 
 test("Check by server starts on the backend that server's sheds agree on", () => {

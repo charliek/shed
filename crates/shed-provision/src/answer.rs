@@ -4,15 +4,20 @@
 
 use base64::Engine as _;
 
+use crate::gate::{
+    across_refusal, forms_of, holds_any_value, raw_rule_rule, GateCredential, GateRule, GateScheme,
+};
 use crate::json::{
     check_members, check_types, index, join, parse_document, write_string, Kind, Node,
 };
 use crate::limits::{
-    HOME_DIR, MAX_BODY_BYTES, MAX_ENV_FILE_BYTES, MAX_FILE_BYTES, MAX_ITEMS, MAX_MESSAGE_BYTES,
-    MAX_PROBLEMS, MAX_PROJECT_DIR_BYTES, MAX_TOTAL_FILE_BYTES,
+    HOME_DIR, MAX_BODY_BYTES, MAX_ENV_FILE_BYTES, MAX_FILE_BYTES, MAX_GATE_CREDENTIALS,
+    MAX_GATE_RULES, MAX_ITEMS, MAX_MESSAGE_BYTES, MAX_PROBLEMS, MAX_PROJECT_DIR_BYTES,
+    MAX_TOTAL_FILE_BYTES, MAX_VALUE_BYTES, PLACEHOLDER_PREFIX, VERSION, VERSION_3,
 };
 use crate::request::Request;
 use crate::rules::{Refusal, Rule};
+use crate::substitute::{substitute_text, Substituted};
 use crate::text::{
     bounded_text, canonical_absolute, check_path, check_value, check_variable, printable,
     refused_home_target, valid_fingerprint, valid_id, valid_name, valid_time,
@@ -114,8 +119,9 @@ impl Stage {
     }
 }
 
-/// A file item's own members.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A file item's own members. Its `Debug` shows the content's length,
+/// never the content.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileItem {
     /// `1` or `2`; a `project` base is stage 2 only.
     pub stage: Stage,
@@ -129,14 +135,36 @@ pub struct FileItem {
     pub content: Vec<u8>,
 }
 
-/// An env item's own members. An env item is written at stage 1.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An env item's own members. An env item is written at stage 1. Its
+/// `Debug` shows the value's length, never the value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvItem {
     /// `[A-Z_][A-Z0-9_]{0,127}`, not refused.
     pub variable: String,
     /// 1 to 8,192 bytes of printable characters, no space at either end,
     /// used byte for byte.
     pub value: String,
+}
+
+impl std::fmt::Debug for FileItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileItem")
+            .field("stage", &self.stage)
+            .field("base", &self.base)
+            .field("path", &self.path)
+            .field("mode", &self.mode)
+            .field("content", &format_args!("<{} bytes>", self.content.len()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for EnvItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvItem")
+            .field("variable", &self.variable)
+            .field("value", &format_args!("<{} bytes>", self.value.len()))
+            .finish()
+    }
 }
 
 /// What an item writes.
@@ -268,17 +296,35 @@ pub struct Problem {
 /// What a source sends for one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
+    /// The contract version it is in: always the request's.
+    pub version: u32,
     /// The id of the request it answers.
     pub id: String,
     /// At most 64 items.
     pub items: Vec<Item>,
     /// At most 16 problems.
     pub problems: Vec<Problem>,
+    /// v3 only: at most 64 gate credentials, which the server binds at the
+    /// shed's gate. Never written in a v2 answer.
+    pub gate: Vec<GateCredential>,
 }
 
 impl Answer {
+    /// An answer in `request`'s version with no item, no gate credential and
+    /// `problems`.
+    pub fn empty(request: &Request, problems: Vec<Problem>) -> Answer {
+        Answer {
+            version: request.version,
+            id: request.id.clone(),
+            items: Vec::new(),
+            problems,
+            gate: Vec::new(),
+        }
+    }
+
     /// The answer's wire form: compact JSON, each item with the members of
-    /// its kind only, content as padded standard base64.
+    /// its kind only, content as padded standard base64; `gate` only in a
+    /// v3 answer that has gate credentials.
     pub fn to_json(&self) -> Vec<u8> {
         let mut out = String::with_capacity(
             256 + self
@@ -288,7 +334,7 @@ impl Answer {
                 .sum::<usize>(),
         );
         out.push_str("{\"version\":");
-        out.push_str(&crate::limits::VERSION.to_string());
+        out.push_str(&self.version.to_string());
         out.push_str(",\"id\":");
         write_string(&mut out, &self.id);
         out.push_str(",\"items\":[");
@@ -311,7 +357,18 @@ impl Answer {
             write_string(&mut out, &p.message);
             out.push('}');
         }
-        out.push_str("]}");
+        out.push(']');
+        if self.version >= VERSION_3 && !self.gate.is_empty() {
+            out.push_str(",\"gate\":[");
+            for (i, c) in self.gate.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_credential(&mut out, c);
+            }
+            out.push(']');
+        }
+        out.push('}');
         out.into_bytes()
     }
 
@@ -320,6 +377,31 @@ impl Answer {
     pub fn validate(&self, request: &Request) -> Result<(), Refusal> {
         parse_answer(&self.to_json(), Some(request)).map(|_| ())
     }
+}
+
+fn write_credential(out: &mut String, c: &GateCredential) {
+    out.push_str("{\"name\":");
+    write_string(out, &c.name);
+    out.push_str(",\"value\":");
+    write_string(out, &c.value);
+    out.push_str(",\"rules\":[");
+    for (i, r) in c.rules.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"host\":");
+        write_string(out, &r.host);
+        out.push_str(",\"header\":");
+        write_string(out, &r.header);
+        out.push_str(",\"scheme\":");
+        write_string(out, r.scheme.as_str());
+        if let Some(u) = &r.username {
+            out.push_str(",\"username\":");
+            write_string(out, u);
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
 }
 
 fn write_item(out: &mut String, it: &Item) {
@@ -370,11 +452,27 @@ fn write_item(out: &mut String, it: &Item) {
 }
 
 const ANSWER_MEMBERS: &[&str] = &["version", "id", "items", "problems"];
+const ANSWER_MEMBERS_V3: &[&str] = &["version", "id", "items", "problems", "gate"];
 const ANSWER_TYPES: &[(&str, Kind)] = &[
     ("version", Kind::Number),
     ("id", Kind::String),
     ("items", Kind::Array),
     ("problems", Kind::Array),
+    ("gate", Kind::Array),
+];
+const CREDENTIAL_MEMBERS: &[&str] = &["name", "value", "rules"];
+const CREDENTIAL_TYPES: &[(&str, Kind)] = &[
+    ("name", Kind::String),
+    ("value", Kind::String),
+    ("rules", Kind::Array),
+];
+const GATE_RULE_MEMBERS: &[&str] = &["host", "header", "scheme", "username"];
+const GATE_RULE_REQUIRED: &[&str] = &["host", "header", "scheme"];
+const GATE_RULE_TYPES: &[(&str, Kind)] = &[
+    ("host", Kind::String),
+    ("header", Kind::String),
+    ("scheme", Kind::String),
+    ("username", Kind::String),
 ];
 const ITEM_FILE: &[&str] = &["stage", "base", "path", "mode", "content"];
 const ITEM_ENV: &[&str] = &["variable", "value"];
@@ -418,15 +516,22 @@ const PROBLEM_TYPES: &[(&str, Kind)] = &[
 /// contract, in the contract's order, returning the answer or the first
 /// rule broken. One bad item refuses the whole answer.
 ///
-/// The answer is judged against its request: its id, and the shed's project
-/// directory, which places every `base: project` item at an absolute path so
-/// that the target rules (refused, duplicate and nested targets) see where
-/// each file really lands, across both bases. With no request, the id must
-/// still be well formed but matches nothing (`id_mismatch`).
+/// The answer is judged against its request: its version (an answer is in
+/// its request's version: a v2 request's answer has no `gate`, and an
+/// answer claiming another version is `unsupported_version`), its id, and
+/// the shed's project directory, which places every `base: project` item at
+/// an absolute path so that the target rules (refused, duplicate and nested
+/// targets) see where each file really lands, across both bases. With no
+/// request, the answer is judged as v2's and its id, which must still be
+/// well formed, matches nothing (`id_mismatch`).
+///
+/// This is the answer as its source sends it: a v3 answer's gate values are
+/// still in its items. The server's judgement, which first puts the shed's
+/// placeholders in their place, is [`judge_answer`].
 pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Refusal> {
-    let (request_id, project_dir) = match request {
-        Some(r) => (r.id.as_str(), r.shed.project_dir.as_deref()),
-        None => ("", None),
+    let (version, request_id, project_dir) = match request {
+        Some(r) => (r.version, r.id.as_str(), r.shed.project_dir.as_deref()),
+        None => (VERSION, "", None),
     };
     // The placement below is lexical, so it holds only for a canonical
     // absolute directory. parse_request checks that; a request built in
@@ -440,9 +545,16 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
         return Err(Refusal::new(Rule::BodyTooLarge, ""));
     }
     let root = parse_document(body)?;
-    check_members(&root, "", ANSWER_MEMBERS, ANSWER_MEMBERS)?;
+    let allowed = if version >= VERSION_3 {
+        ANSWER_MEMBERS_V3
+    } else {
+        ANSWER_MEMBERS
+    };
+    check_members(&root, "", allowed, ANSWER_MEMBERS)?;
     check_types(&root, "", ANSWER_TYPES)?;
-    if root.get("version").map(|v| v.text.as_str()) != Some("2") {
+    if !crate::limits::VERSIONS.contains(&version)
+        || root.get("version").map(|v| v.text.as_str()) != Some(version.to_string().as_str())
+    {
         return Err(Refusal::new(Rule::UnsupportedVersion, "version"));
     }
     let id = root.get("id").map(|v| v.text.clone()).unwrap_or_default();
@@ -460,6 +572,10 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     if problem_nodes.len() > MAX_PROBLEMS {
         return Err(Refusal::new(Rule::TooManyProblems, "problems"));
     }
+    let gate_nodes: &[Node] = root.get("gate").map_or(&[], |g| g.elems.as_slice());
+    if gate_nodes.len() > MAX_GATE_CREDENTIALS {
+        return Err(Refusal::new(Rule::GateTooManyCredentials, "gate"));
+    }
     let mut items = Vec::with_capacity(item_nodes.len());
     for (i, n) in item_nodes.iter().enumerate() {
         items.push(parse_item(n, &index("items", i), project_dir)?);
@@ -472,11 +588,346 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     for (i, n) in problem_nodes.iter().enumerate() {
         problems.push(parse_problem(n, &index("problems", i))?);
     }
+    let mut gate: Vec<GateCredential> = Vec::with_capacity(gate_nodes.len());
+    for (i, n) in gate_nodes.iter().enumerate() {
+        gate.push(parse_credential(n, &index("gate", i))?);
+    }
+    if let Some((rule, j, at)) = across_refusal(&gate) {
+        return Err(Refusal::new(rule, join(&index("gate", j), at)));
+    }
     Ok(Answer {
+        version,
         id,
         items,
         problems,
+        gate,
     })
+}
+
+/// Judges `body` as the server judges an answer to `request` (contract v3,
+/// steps 1 to 6): [`parse_answer`]; then each gate value replaced, in every
+/// item's content and every env value, by its credential's placeholder (from
+/// `placeholders`, by credential name; one the map lacks is given one of
+/// the placeholder's form), each text in one pass ([`substitute`]); then the
+/// size rules again, in v2's order (`file_too_large`, `value_too_long`,
+/// `total_too_large`, `env_too_large`); and last `gate_value_in_item`: a
+/// substituted text the substitution broke, or any form of a value
+/// ([`crate::gate::holds_value`]) left anywhere but `gate` (a substituted
+/// text read with each placeholder as `shedgate_` and one separator byte, a
+/// file's content also as the answer carried it), or in a credential's name or a
+/// rule's host, header, scheme or username (P-I), refuses the whole answer,
+/// located by where it is in the document's order, never by what. Returns
+/// the answer as the server would write it.
+pub fn judge_answer(
+    body: &[u8],
+    request: &Request,
+    placeholders: &std::collections::BTreeMap<String, String>,
+) -> Result<Answer, Refusal> {
+    let mut a = parse_answer(body, Some(request))?;
+    if a.gate.is_empty() {
+        return Ok(a);
+    }
+    // Parsed already: the document's order of members, for the leftover rule.
+    let root = parse_document(body)?;
+    let pairs: Vec<(String, String)> = a
+        .gate
+        .iter()
+        .enumerate()
+        .map(|(k, c)| {
+            let placeholder = placeholders
+                .get(&c.name)
+                .cloned()
+                .unwrap_or_else(|| stand_in_placeholder(&c.name, k));
+            (c.value.clone(), placeholder)
+        })
+        .collect();
+    let scans = substitute(&mut a.items, &pairs);
+    for (i, it) in a.items.iter().enumerate() {
+        match &it.body {
+            ItemBody::File(f) if f.content.len() > MAX_FILE_BYTES => {
+                return Err(Refusal::new(
+                    Rule::FileTooLarge,
+                    join(&index("items", i), "content"),
+                ))
+            }
+            ItemBody::Env(e) if e.value.len() > MAX_VALUE_BYTES => {
+                return Err(Refusal::new(
+                    Rule::ValueTooLong,
+                    join(&index("items", i), "value"),
+                ))
+            }
+            _ => {}
+        }
+    }
+    let total: usize = a
+        .items
+        .iter()
+        .map(|it| match &it.body {
+            ItemBody::File(f) => f.content.len(),
+            ItemBody::Env(_) => 0,
+        })
+        .sum();
+    if total > MAX_TOTAL_FILE_BYTES {
+        return Err(Refusal::new(Rule::TotalTooLarge, "items"));
+    }
+    if env_file_size(&a.items) > MAX_ENV_FILE_BYTES {
+        return Err(Refusal::new(Rule::EnvTooLarge, "items"));
+    }
+    if let Some(at) = leftover(&a, &root, &scans) {
+        return Err(Refusal::new(Rule::GateValueInItem, at));
+    }
+    Ok(a)
+}
+
+/// Every `(value, placeholder)` of `pairs` substituted in each item's
+/// decoded content and each env value, as the server does (G3): each text
+/// read once from its first byte ([`substitute_text`]). Returns, item by
+/// item, the text as the leftover rule reads it and whether the
+/// substitution broke an occurrence (its `out` moved into the item).
+pub(crate) fn substitute(items: &mut [Item], pairs: &[(String, String)]) -> Vec<Substituted> {
+    let creds: Vec<(&[u8], &[u8])> = pairs
+        .iter()
+        .map(|(v, p)| (v.as_bytes(), p.as_bytes()))
+        .collect();
+    let forms: Vec<Vec<Vec<u8>>> = pairs.iter().map(|(v, _)| forms_of(v.as_bytes())).collect();
+    items
+        .iter_mut()
+        .map(|it| match &mut it.body {
+            ItemBody::File(f) => {
+                let mut st = substitute_text(&f.content, &creds, &forms, true);
+                f.content = std::mem::take(&mut st.out);
+                st
+            }
+            ItemBody::Env(e) => {
+                let mut st = substitute_text(e.value.as_bytes(), &creds, &forms, false);
+                // Values and placeholders are ASCII, replaced whole: the
+                // result is UTF-8 whenever the value was.
+                e.value = String::from_utf8(std::mem::take(&mut st.out))
+                    .expect("ASCII replaced whole in UTF-8 stays UTF-8");
+                st
+            }
+        })
+        .collect()
+}
+
+/// `it` with its substituted text (content or env value) set to `text`:
+/// the item as the leftover rule reads it, when `text` is its scan.
+pub(crate) fn with_text(it: &Item, text: &[u8]) -> Item {
+    let mut out = it.clone();
+    match &mut out.body {
+        ItemBody::File(f) => f.content = text.to_vec(),
+        ItemBody::Env(e) => e.value = String::from_utf8_lossy(text).into_owned(),
+    }
+    out
+}
+
+/// A placeholder of the server's form (`shedgate_` and 32 of `a-z2-7`) for
+/// credential `name`, the `k`th: what [`judge_answer`] uses for one it was
+/// given none for. Every verdict depends only on a placeholder's form.
+pub(crate) fn stand_in_placeholder(name: &str, k: usize) -> String {
+    use sha2::Digest as _;
+    const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let sum = sha2::Sha256::digest(format!("{k}:{name}").as_bytes());
+    let body: String = sum
+        .iter()
+        .take(32)
+        .map(|b| B32[usize::from(b & 31)] as char)
+        .collect();
+    format!("{PLACEHOLDER_PREFIX}{body}")
+}
+
+/// Each place of `it` a value could be in, by member name, in the
+/// answer's document order (P-H): its name, provider and kind; a file's
+/// stage, base, path, mode and content (decoded, then as written: its
+/// standard base64); an env item's variable and value; its fingerprint and
+/// expiry.
+pub(crate) fn item_places(it: &Item) -> Vec<(&'static str, std::borrow::Cow<'_, [u8]>)> {
+    use base64::Engine as _;
+    use std::borrow::Cow;
+    let mut places: Vec<(&'static str, Cow<'_, [u8]>)> = vec![
+        ("name", Cow::Borrowed(it.name.as_bytes())),
+        ("provider", Cow::Borrowed(it.provider.as_bytes())),
+        ("kind", Cow::Borrowed(it.kind().as_str().as_bytes())),
+    ];
+    match &it.body {
+        ItemBody::File(f) => {
+            places.push((
+                "stage",
+                Cow::Owned(f.stage.number().to_string().into_bytes()),
+            ));
+            places.push(("base", Cow::Borrowed(f.base.as_str().as_bytes())));
+            places.push(("path", Cow::Borrowed(f.path.as_bytes())));
+            places.push(("mode", Cow::Borrowed(f.mode.as_str().as_bytes())));
+            places.push(("content", Cow::Borrowed(&f.content)));
+            places.push((
+                "content",
+                Cow::Owned(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(&f.content)
+                        .into_bytes(),
+                ),
+            ));
+        }
+        ItemBody::Env(e) => {
+            places.push(("variable", Cow::Borrowed(e.variable.as_bytes())));
+            places.push(("value", Cow::Borrowed(e.value.as_bytes())));
+        }
+    }
+    places.push(("fingerprint", Cow::Borrowed(it.fingerprint.as_bytes())));
+    if let Some(t) = &it.expires_at {
+        places.push(("expires_at", Cow::Borrowed(t.as_bytes())));
+    }
+    places
+}
+
+/// Each place of a gate credential that is not its value, as P-I names
+/// them under `at` (`gate[i]`): its name, then each rule's host, header,
+/// scheme and username. These are kept in the shed's credential metadata,
+/// so no value may be in them.
+pub(crate) fn credential_places<'a>(c: &'a GateCredential, at: &str) -> Vec<(String, &'a [u8])> {
+    let mut out = vec![(join(at, "name"), c.name.as_bytes())];
+    for (j, r) in c.rules.iter().enumerate() {
+        let rat = index(&join(at, "rules"), j);
+        out.push((join(&rat, "host"), r.host.as_bytes()));
+        out.push((join(&rat, "header"), r.header.as_bytes()));
+        out.push((join(&rat, "scheme"), r.scheme.as_str().as_bytes()));
+        if let Some(u) = &r.username {
+            out.push((join(&rat, "username"), u.as_bytes()));
+        }
+    }
+    out
+}
+
+/// Each place of `a` a value could be in but a credential's value, in the
+/// order [`Answer::to_json`] writes them (P-H, P-I): `id`; each item's
+/// places ([`item_places`]); each problem's provider, code and message; and
+/// last each gate credential's places ([`credential_places`]). Each is named
+/// by its location. The source's own answer is held to these; the server's
+/// judgement follows the document it is given ([`judge_answer`]).
+pub(crate) fn answer_places(a: &Answer) -> Vec<(String, std::borrow::Cow<'_, [u8]>)> {
+    use std::borrow::Cow;
+    let mut out: Vec<(String, Cow<'_, [u8]>)> = vec![("id".into(), Cow::Borrowed(a.id.as_bytes()))];
+    for (i, it) in a.items.iter().enumerate() {
+        let at = index("items", i);
+        out.extend(
+            item_places(it)
+                .into_iter()
+                .map(|(m, hay)| (join(&at, m), hay)),
+        );
+    }
+    for (j, p) in a.problems.iter().enumerate() {
+        let at = index("problems", j);
+        out.push((join(&at, "provider"), Cow::Borrowed(p.provider.as_bytes())));
+        out.push((join(&at, "code"), Cow::Borrowed(p.code.as_str().as_bytes())));
+        out.push((join(&at, "message"), Cow::Borrowed(p.message.as_bytes())));
+    }
+    for (i, c) in a.gate.iter().enumerate() {
+        out.extend(
+            credential_places(c, &index("gate", i))
+                .into_iter()
+                .map(|(at, hay)| (at, Cow::Borrowed(hay))),
+        );
+    }
+    out
+}
+
+/// Where a gate value of `a` is left over anywhere but a credential's value
+/// (P5(d) as P-H and P-I pin it, `internal/delivery/gate.go`'s `leftover`):
+/// the first place, in the order of `root` (the answer's document), that
+/// holds one in a form [`crate::gate::holds_value`] knows: `id`; then the items and the
+/// problems in the document's order, each one's members in its order (a
+/// file's content and an env value read as `scans` has them, each
+/// placeholder `shedgate_` and one separator byte; a file's content also as
+/// the answer carried it, each base64 group of a replaced byte one separator
+/// byte; a text the substitution broke holds one there); then each gate
+/// credential's places ([`credential_places`]).
+fn leftover(a: &Answer, root: &Node, scans: &[Substituted]) -> Option<String> {
+    let values: Vec<&[u8]> = a.gate.iter().map(|c| c.value.as_bytes()).collect();
+    let holds = |hay: &[u8]| holds_any_value(hay, &values);
+    if holds(a.id.as_bytes()) {
+        return Some("id".into());
+    }
+    for (top, list) in &root.members {
+        match top.as_str() {
+            "items" => {
+                for (i, (n, st)) in list.elems.iter().zip(scans).enumerate() {
+                    for (m, v) in &n.members {
+                        let hit = match m.as_str() {
+                            "content" => st.broken || holds(&st.scan) || holds(&st.sent),
+                            "value" => st.broken || holds(&st.scan),
+                            _ => holds(v.text.as_bytes()),
+                        };
+                        if hit {
+                            return Some(join(&index("items", i), m));
+                        }
+                    }
+                }
+            }
+            "problems" => {
+                for (j, n) in list.elems.iter().enumerate() {
+                    if let Some((m, _)) = n.members.iter().find(|(_, v)| holds(v.text.as_bytes())) {
+                        return Some(join(&index("problems", j), m));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    a.gate.iter().enumerate().find_map(|(i, c)| {
+        credential_places(c, &index("gate", i))
+            .into_iter()
+            .find(|(_, hay)| holds(hay))
+            .map(|(at, _)| at)
+    })
+}
+
+/// One gate credential, in the contract's order: its members and their
+/// types, `gate_bad_name`, `gate_value_invalid`, `gate_no_rules`,
+/// `gate_too_many_rules`, then each rule in order.
+fn parse_credential(n: &Node, at: &str) -> Result<GateCredential, Refusal> {
+    if n.kind != Kind::Object {
+        return Err(Refusal::new(Rule::WrongType, at));
+    }
+    check_members(n, at, CREDENTIAL_MEMBERS, CREDENTIAL_MEMBERS)?;
+    check_types(n, at, CREDENTIAL_TYPES)?;
+    let s = |name: &str| n.get(name).map(|v| v.text.clone()).unwrap_or_default();
+    let name = s("name");
+    if !valid_name(&name) {
+        return Err(Refusal::new(Rule::GateBadName, join(at, "name")));
+    }
+    let value = s("value");
+    if !crate::gate::valid_gate_value(&value) {
+        return Err(Refusal::new(Rule::GateValueInvalid, join(at, "value")));
+    }
+    let rule_nodes = &n.get("rules").expect("checked").elems;
+    if rule_nodes.is_empty() {
+        return Err(Refusal::new(Rule::GateNoRules, join(at, "rules")));
+    }
+    if rule_nodes.len() > MAX_GATE_RULES {
+        return Err(Refusal::new(Rule::GateTooManyRules, join(at, "rules")));
+    }
+    let mut rules = Vec::with_capacity(rule_nodes.len());
+    for (j, r) in rule_nodes.iter().enumerate() {
+        let rat = index(&join(at, "rules"), j);
+        if r.kind != Kind::Object {
+            return Err(Refusal::new(Rule::WrongType, rat));
+        }
+        check_members(r, &rat, GATE_RULE_MEMBERS, GATE_RULE_REQUIRED)?;
+        check_types(r, &rat, GATE_RULE_TYPES)?;
+        let rs = |name: &str| r.get(name).map(|v| v.text.clone()).unwrap_or_default();
+        let (host, header, scheme) = (rs("host"), rs("header"), rs("scheme"));
+        let username = r.get("username").map(|v| v.text.clone());
+        if let Some((rule, m)) = raw_rule_rule(&host, &header, &scheme, username.as_deref()) {
+            return Err(Refusal::new(rule, join(&rat, m)));
+        }
+        rules.push(GateRule {
+            host,
+            header,
+            scheme: GateScheme::from_name(&scheme).expect("checked"),
+            username,
+        });
+    }
+    Ok(GateCredential { name, value, rules })
 }
 
 fn parse_item(n: &Node, at: &str, project_dir: Option<&str>) -> Result<Item, Refusal> {

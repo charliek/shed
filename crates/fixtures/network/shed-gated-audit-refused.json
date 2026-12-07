@@ -5,7 +5,7 @@
     "state": "open"
   },
   "gate": {
-    "reason": "policy: the field \"paths\" needs TLS termination",
+    "reason": "policy: an entry with paths or methods must name an exact host, not a wildcard",
     "state": "refused"
   },
   "missing_rule_sets": [

@@ -10,7 +10,7 @@ use shed_provision::plugin::ConfigValue;
 use shed_provision::{Base, Only};
 
 use crate::describe::describe;
-use crate::settings::{FileEntry, Settings};
+use crate::settings::{FileEntry, GateEntry, Settings};
 
 /// A TOML basic string: quotes, backslashes and every control character escaped.
 fn string(s: &str) -> String {
@@ -109,6 +109,20 @@ fn entry(e: &FileEntry) -> Vec<(&'static str, SettingValue)> {
     out
 }
 
+fn gate_entry(e: &GateEntry) -> Vec<(&'static str, SettingValue)> {
+    let mut out = vec![("variable", SettingValue::Text(e.variable.clone()))];
+    if let Some(h) = &e.host {
+        out.push(("host", SettingValue::Text(h.clone())));
+    }
+    if let Some(h) = &e.header {
+        out.push(("header", SettingValue::Text(h.clone())));
+    }
+    if let Some(s) = e.scheme {
+        out.push(("scheme", SettingValue::Text(s.as_str().to_string())));
+    }
+    out
+}
+
 impl Settings {
     /// `provider`'s table, or `None` when the settings have none for it (or there is
     /// no such provider).
@@ -124,6 +138,9 @@ impl Settings {
             "github" => {
                 let s = self.github.as_ref()?;
                 values.push(("gh", text(&s.gh)));
+                // Written only when on: a file that binds nothing at the gate stays as
+                // an app without the gate wrote it (and reads there).
+                values.push(("at_gate", s.at_gate.then_some(SettingValue::Switch(true))));
                 (s.enabled, s.only.clone())
             }
             "api-keys" => {
@@ -135,6 +152,12 @@ impl Settings {
                 values.push((
                     "env_files",
                     (!s.env_files.is_empty()).then(|| SettingValue::List(s.env_files.clone())),
+                ));
+                // A list of tables, so after every key of the table itself.
+                values.push((
+                    "gate",
+                    (!s.gate.is_empty())
+                        .then(|| SettingValue::Entries(s.gate.iter().map(gate_entry).collect())),
                 ));
                 (s.enabled, s.only.clone())
             }
@@ -278,6 +301,32 @@ mod tests {
             Settings::parse(&Settings::default().to_toml()).unwrap(),
             Settings::default()
         );
+    }
+
+    /// `at_gate` and `[[api-keys.gate]]` read back the same, the entries written after
+    /// the table's own keys (a key written after `[[api-keys.gate]]` would land in its
+    /// last entry).
+    #[test]
+    fn gate_settings_read_back_the_same() {
+        let text = "[github]\nenabled = true\nat_gate = true\n\n[api-keys]\nenabled = true\n[[api-keys.gate]]\nvariable = \"ANTHROPIC_API_KEY\"\n[[api-keys.gate]]\nvariable = \"EXAMPLE_API_KEY\"\nhost = \"api.example.test\"\nheader = \"Authorization\"\nscheme = \"basic\"\n";
+        let s = Settings::parse(text).unwrap();
+        assert!(s.github.as_ref().unwrap().at_gate);
+        let keys = s.api_keys.as_ref().unwrap();
+        assert_eq!(keys.gate.len(), 2);
+        assert!(!keys.craze_providers || keys.env_files.is_empty());
+        let mut changed = s.clone();
+        changed.api_keys.as_mut().unwrap().env_files = vec!["~/k.env".into()];
+        changed.api_keys.as_mut().unwrap().craze_providers = false;
+        for s in [s, changed] {
+            let back = s.to_toml();
+            assert_eq!(Settings::parse(&back).unwrap(), s, "{back}");
+            let (head, entries) = back.split_once("[[api-keys.gate]]").unwrap();
+            assert!(head.contains("craze_providers = ") && !entries.contains("craze_providers"));
+        }
+        let off = Settings::parse("[github]\nenabled = true\n").unwrap();
+        assert!(!off.github.as_ref().unwrap().at_gate);
+        assert!(!off.to_toml().contains("at_gate"));
+        assert_eq!(Settings::parse(&off.to_toml()).unwrap(), off);
     }
 
     #[test]

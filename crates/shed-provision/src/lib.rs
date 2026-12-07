@@ -1,6 +1,7 @@
 //! # shed-provision
 //!
-//! The source side of the provision contract (`tests/provision-contract/v2/`):
+//! The source side of the provision contract (`tests/provision-contract/v2/`,
+//! and `v3/`: v2 with gate credentials, negotiated per stream):
 //! when a shed is created or provisioned, shed-server asks the person's
 //! source for the files and environment variables the shed should hold, and
 //! the source answers with items.
@@ -33,6 +34,7 @@
 mod answer;
 mod bundle;
 mod fingerprint;
+pub mod gate;
 mod json;
 pub mod limits;
 mod only;
@@ -44,21 +46,25 @@ mod record;
 mod request;
 mod rules;
 pub mod stream;
+mod substitute;
 pub mod testing;
 mod text;
 
 #[cfg(test)]
+mod answer_v3_tests;
+#[cfg(test)]
 mod contract_tests;
 
 pub use answer::{
-    env_file_size, landing, parse_answer, valid_message, Answer, Base, EnvItem, FileItem, Item,
-    ItemBody, ItemKind, Mode, Problem, ProblemCode, Stage,
+    env_file_size, judge_answer, landing, parse_answer, valid_message, Answer, Base, EnvItem,
+    FileItem, Item, ItemBody, ItemKind, Mode, Problem, ProblemCode, Stage,
 };
 pub use bundle::{
-    build_answer, check_draft, preview, render_git_config, Built, Preview, PreviewItem,
-    ProviderReport, GIT_CONFIG_NAME, GIT_CONFIG_PATH,
+    build_answer, build_answer_noted, check_draft, preview, render_git_config, Built, Preview,
+    PreviewItem, ProviderReport, GIT_CONFIG_NAME, GIT_CONFIG_PATH, MAX_NOTES,
 };
 pub use fingerprint::{fingerprint, fingerprint_body, FingerprintKey};
+pub use gate::{GateCredential, GateRule, GateScheme, Protected};
 pub use only::{repo_pattern_matches, valid_repo_pattern, Only};
 pub use provider::{Context, Contribution, Draft, GitSection, Prepared, ProblemDraft, Provider};
 pub use reader::{
@@ -69,7 +75,7 @@ pub use record::{
     SourceMachine, State, Step, StepReason, StepState, Steps, STEP_NAMES,
 };
 pub use request::{parse_request, Backend, Reason, Request, RequestRepo, RequestShed};
-pub use rules::{Refusal, Rule, ANSWER_RULES, RECORD_RULES};
+pub use rules::{answer_rules, Refusal, Rule, ANSWER_RULES, ANSWER_RULES_V2, RECORD_RULES};
 pub use text::{
     check_path, check_value, check_variable, format_time, has_control, parse_time, printable,
     printable_char, refused_home_target, refused_variable, unicode_version, valid_fingerprint,

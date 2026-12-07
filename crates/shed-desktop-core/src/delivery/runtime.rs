@@ -201,16 +201,7 @@ fn runtime_problem(message: &str) -> Problem {
 impl SourceAnswerer {
     /// The answer to `request` from `server`, and what it holds, redacted. Blocking.
     fn build(&self, server: &str, request: &Request) -> (Answer, Vec<PreviewItem>) {
-        let empty = |problem: Problem| {
-            (
-                Answer {
-                    id: request.id.clone(),
-                    items: Vec::new(),
-                    problems: vec![problem],
-                },
-                Vec::new(),
-            )
-        };
+        let empty = |problem: Problem| (Answer::empty(request, vec![problem]), Vec::new());
         let key = match &self.key {
             Ok(k) => k,
             Err(_) => {
@@ -225,7 +216,14 @@ impl SourceAnswerer {
             Err(e) => return empty(runtime_problem(&e)),
         };
         let now = shed_source::time::now_unix();
-        match shed_provision_providers::build_answer_with(
+        // Said first: the builder keeps its room before it caps the gate's problems,
+        // so neither is dropped unsaid.
+        let notes = if loaded.plugins_unsafe {
+            vec![runtime_problem(settings_file::PLUGINS_UNSAFE)]
+        } else {
+            Vec::new()
+        };
+        match shed_provision_providers::build_answer_noted(
             &settings,
             &self.plugins.opts(&settings),
             request,
@@ -234,21 +232,9 @@ impl SourceAnswerer {
             Some(budget(now, &request.deadline)),
             &self.reader,
             key,
+            notes,
         ) {
-            Ok(mut built) => {
-                if loaded.plugins_unsafe {
-                    // Said first, so the cap on problems never drops it.
-                    built
-                        .answer
-                        .problems
-                        .insert(0, runtime_problem(settings_file::PLUGINS_UNSAFE));
-                    built
-                        .answer
-                        .problems
-                        .truncate(shed_provision::limits::MAX_PROBLEMS);
-                }
-                (built.answer, built.preview.items)
-            }
+            Ok(built) => (built.answer, built.preview.items),
             // The builder exists to keep the rules; a refusal is a bug, said plainly.
             Err(_) => empty(runtime_problem(
                 "the answer broke the contract's rules and was not sent",
@@ -609,6 +595,15 @@ impl DeliveryRuntime {
             .collect()
     }
 
+    /// The delivery version `server`'s last admitted stream was given
+    /// ([`shed_source::delivery::StreamStatus::version`]); `0` before one.
+    pub fn stream_version(&self, server: &str) -> u32 {
+        self.streams()
+            .into_iter()
+            .find(|s| s.server == server)
+            .map_or(0, |s| s.status.version)
+    }
+
     /// Each server's stream, by name ([`shed_source::tasks::ServerStatus`]); none
     /// without an identity.
     pub fn streams(&self) -> Vec<shed_source::tasks::ServerStatus> {
@@ -786,6 +781,9 @@ impl DeliveryRuntime {
         }
         let answerer = self.answerer.clone();
         let server = server.to_string();
+        // The version this server's stream was given: a Check shows what that server
+        // would be sent (v2, with no gate, when it has not said 3).
+        let version = super::preview::preview_version(self.stream_version(&server));
         tokio::task::spawn_blocking(move || {
             let key = answerer
                 .key
@@ -801,7 +799,10 @@ impl DeliveryRuntime {
             // The request first: which plugins the Check runs is judged against it, as
             // the builder judges it. Everything has none to give a plugin: none runs,
             // and each is listed as not run.
-            let target = preview_target(of, &deadline)?;
+            let mut target = preview_target(of, &deadline)?;
+            if let Some((r, _)) = target.as_mut() {
+                r.version = version;
+            }
             let commands = settings_file::commands_run(
                 &settings,
                 target.as_ref().map(|(r, _)| (server.as_str(), r)),
@@ -852,6 +853,7 @@ impl DeliveryRuntime {
             .map_err(|r| ("preview_failed".to_string(), r.to_string()))?;
             Ok(json!({
                 "server": server,
+                "version": request.version,
                 "shed": if named { json!(request.shed.name) } else { Value::Null },
                 "request": {
                     "backend": request.shed.backend,
@@ -972,6 +974,7 @@ mod tests {
 
     fn request(repo: Option<&str>) -> Request {
         Request {
+            version: 2,
             id: "0123456789abcdef0123456789abcdef".into(),
             reason: Reason::Create,
             deadline: "2999-01-01T00:00:00Z".into(),

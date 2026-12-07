@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(g.state, GATE_REFUSED);
         assert_eq!(
             g.reason.as_deref(),
-            Some("policy: the field \"paths\" needs TLS termination")
+            Some("policy: an entry with paths or methods must name an exact host, not a wildcard")
         );
         let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated-down.json")).unwrap();
         assert!(s.audit);

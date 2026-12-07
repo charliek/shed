@@ -156,6 +156,14 @@ pub struct Contribution {
     pub git_config: Vec<GitSection>,
     /// What it could not deliver.
     pub problems: Vec<ProblemDraft>,
+    /// Values it binds at the shed's gate rather than writing them into the
+    /// shed: sent in a v3 answer's `gate`; on a v2 request, every item
+    /// holding one is left out instead (the builder sees to both).
+    pub gate: Vec<crate::gate::GateCredential>,
+    /// Every value the settings mark for the gate that it read, bound or
+    /// not (R0): no item holding one is sent, unless the answer sends that
+    /// value in `gate` (v3), and no problem holds one.
+    pub protected: crate::gate::Protected,
 }
 
 impl Contribution {

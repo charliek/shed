@@ -621,7 +621,8 @@ export function machineFields(d: ProviderDesc): FieldDesc[] {
   return d.fields.filter(onMachine);
 }
 
-/** A list field's entries' machine fields (the files' from, to, base, mode). */
+/** A list field's entries' machine fields (the files' from, to, base, mode; a gate
+ *  key's variable, host, header, scheme). */
 export function entryFields(f: FieldDesc): FieldDesc[] {
   return f.entry.filter(onMachine);
 }
@@ -651,6 +652,20 @@ export function fieldControl(f: FieldDesc): "text" | "switch" | "list" | "comman
 export function choiceOptions(f: FieldDesc): { value: string; label: string }[] {
   if (f.machineModes) return MACHINE_MODES.map((m) => ({ value: m, label: MODE_LABEL[m] }));
   return f.choices.map((c) => ({ value: c, label: c }));
+}
+
+/** The options an entry's choice draws: the machine modes for a file's `mode`; an
+ *  optional choice with no default (an `api-keys.gate` entry's `scheme`, unset for a
+ *  preset) after a "Not set" one; else its choices. */
+export function entryOptions(f: FieldDesc): { value: string; label: string }[] {
+  const opts = choiceOptions(f);
+  if (f.machineModes || f.required || f.default !== undefined) return opts;
+  return [{ value: "", label: "Not set" }, ...opts.filter((o) => o.value !== "")];
+}
+
+/** How an entry of the list field `f` is named in words: "Entry 2 of Files". */
+export function entryLabel(f: FieldDesc, i: number): string {
+  return `Entry ${i + 1} of ${f.title}`;
 }
 
 /** The options a top-level choice's Select draws: its choices, after an empty one
@@ -747,7 +762,8 @@ export const COMMAND_KEPT = "set";
 /** A passphrase command in the form: the stored one kept unseen, or a new argv. */
 export type CommandDraft = { keep: true } | { keep: false; args: string[] };
 
-/** One entry of a list of entries (a file): its fields as typed, and its own scope. */
+/** One entry of a list of entries (a file, a key at the gate): its fields as typed, and
+ *  its own scope (every server for a list whose entries have none). */
 export interface EntryDraft {
   values: Record<string, string>;
   scope: ScopeDraft;
@@ -763,7 +779,7 @@ export interface ProviderDraft {
   /** A command is stored now (shown as set). */
   commandStored: boolean;
   scope: ScopeDraft;
-  /** The list-of-entries field's key (`file`), and its entries. */
+  /** The list-of-entries field's key (`file`, `gate`), and its entries. */
   entriesKey: string | null;
   entries: EntryDraft[];
   /** A plugin's fields whose value a save sends: the ones stored now (the row's
@@ -914,8 +930,8 @@ export function redactedConfig(d: ProviderDesc, draft: ProviderDraft, enabled: b
 /** What a draft still needs before the provider can be turned on: fixed words, empty
  *  when it is complete. The descriptor's required fields, and what each provider needs
  *  to deliver anything: a passphrase from a file or a command (envsecrets), something
- *  to read (API keys), at least one file (files); a scope of "only these" needs a
- *  ticked server. */
+ *  to read (API keys), at least one file (files); each entry's required fields; a scope
+ *  of "only these" needs a ticked server. */
 export function missing(d: ProviderDesc, draft: ProviderDraft): string[] {
   const out: string[] = [];
   for (const f of machineFields(d)) {
@@ -926,10 +942,10 @@ export function missing(d: ProviderDesc, draft: ProviderDraft): string[] {
     if (ctl === "entries") {
       draft.entries.forEach((e, i) => {
         for (const ef of entryFields(f)) {
-          if (ef.required && (e.values[ef.key] ?? "") === "") out.push(`File ${i + 1}: ${ef.title} is required.`);
+          if (ef.required && (e.values[ef.key] ?? "") === "") out.push(`${entryLabel(f, i)}: ${ef.title} is required.`);
         }
-        if (!e.scope.every && e.scope.servers.length === 0) {
-          out.push(`File ${i + 1}: tick at least one server, or choose every server.`);
+        if (f.scoped && !e.scope.every && e.scope.servers.length === 0) {
+          out.push(`${entryLabel(f, i)}: tick at least one server, or choose every server.`);
         }
       });
     }
@@ -942,13 +958,35 @@ export function missing(d: ProviderDesc, draft: ProviderDraft): string[] {
   if (d.name === "api-keys") {
     const any = draft.bools.craze_providers === true || (draft.lists.env_files ?? []).some((v) => v !== "");
     if (!any) out.push("craze's providers.toml or an env file is required.");
+    // A key at the gate: host, header and scheme together, or none for a preset (the
+    // settings walk's rule, `GateEntry::rule`).
+    const gate = d.fields.find((f) => f.key === "gate");
+    if (gate && draft.entriesKey === "gate") {
+      draft.entries.forEach((e, i) => {
+        const set = ["host", "header", "scheme"].filter((k) => (e.values[k] ?? "") !== "");
+        const variable = e.values.variable ?? "";
+        if (set.length > 0 && set.length < 3) {
+          out.push(`${entryLabel(gate, i)}: host, header and scheme go together.`);
+        } else if (set.length === 0 && variable !== "" && !GATE_PRESETS.includes(variable)) {
+          out.push(`${entryLabel(gate, i)}: this variable has no preset, so host, header and scheme are required.`);
+        }
+      });
+    }
   }
-  if (draft.entriesKey && draft.entries.length === 0) out.push("At least one file is required.");
+  // The files provider delivers its entries and nothing else; another list of entries
+  // (`api-keys.gate`) may be empty.
+  if (d.name === "files" && !d.plugin && draft.entriesKey && draft.entries.length === 0) {
+    out.push("At least one file is required.");
+  }
   if (!draft.scope.every && draft.scope.servers.length === 0) {
     out.push("Tick at least one server, or choose every server.");
   }
   return out;
 }
+
+/** The variables a key at the gate may name alone (`GATE_PRESETS` in the providers'
+ *  settings). */
+export const GATE_PRESETS: readonly string[] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"];
 
 /* ---- 2. What: the form's changes ------------------------------------------------ */
 
@@ -1566,6 +1604,9 @@ export type CheckResult = {
   leftOut: string[];
   /** Plugins not run (a Check with no server): each in words. */
   notRun: string[];
+  /** Which delivery version the Check was built in, and what that means, in words
+   *  (empty for a Check of everything, which has no server). */
+  version: string;
   /** Where to read why a plugin failed: each failed plugin's log on this machine, in
    *  words (never what it printed). */
   logs: string[];
@@ -1622,7 +1663,12 @@ export function checkResult(
   const logs = providers
     .filter((p) => p.plugin && failed.has(p.name) && typeof p.log === "string" && p.log !== "")
     .map((p) => `The plugin ${p.name}'s log on this machine: ${p.log}`);
-  return { about, items, problems, leftOut, notRun, logs };
+  const version = o.version === 3
+    ? "Built as this server is sent it (delivery v3): values kept at the gate reach the shed as placeholders."
+    : o.version === 2
+      ? "Built as this server is sent it (delivery v2, no gate): items holding a value kept at the gate are left out."
+      : "";
+  return { about, items, problems, leftOut, notRun, logs, version };
 }
 
 /* ---- 4. Recent deliveries ----------------------------------------------------- */

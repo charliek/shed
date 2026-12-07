@@ -124,6 +124,7 @@ pub fn gather(
     Gathered {
         inputs: Some(inputs),
         problems,
+        protected: Default::default(),
     }
 }
 

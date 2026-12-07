@@ -14,11 +14,20 @@
 //! [github]
 //! enabled = true
 //! gh = "/opt/homebrew/bin/gh"         # optional; default "gh" on the PATH
+//! at_gate = true                      # optional; default false: the token stays at the
+//!                                     # shed's gate (a v3 server); the shed holds a placeholder
 //!
 //! [api-keys]
 //! enabled = true
 //! craze_providers = true              # optional; default true: ~/.craze/native/providers.toml
 //! env_files = ["~/.config/shed/keys.env"]   # KEY=VALUE lines, each file mode 0600
+//! [[api-keys.gate]]                   # a variable of the env files kept at the shed's gate
+//! variable = "ANTHROPIC_API_KEY"      # a preset: api.anthropic.com, x-api-key, raw
+//! [[api-keys.gate]]
+//! variable = "EXAMPLE_API_KEY"        # any other names all three:
+//! host = "api.example.test"           # the one exact host it may go to
+//! header = "Authorization"            # the header it goes in
+//! scheme = "bearer"                   # "bearer", "basic" or "raw"
 //!
 //! [envsecrets-login]
 //! enabled = true
@@ -73,8 +82,11 @@ use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use shed_provision::gate::{refused_header, valid_gate_host, valid_header_name};
 use shed_provision::plugin::{valid_config_text, valid_field_key, valid_plugin_name, ConfigValue};
-use shed_provision::{check_path, valid_repo_pattern, valid_variable, Backend, Base, Only};
+use shed_provision::{
+    check_path, valid_repo_pattern, valid_variable, Backend, Base, GateRule, GateScheme, Only,
+};
 
 use crate::describe::{describe, Descriptor};
 use crate::plugin::{
@@ -131,6 +143,9 @@ pub struct GithubSettings {
     pub only: Option<Only>,
     /// The `gh` program: a name on the PATH, or an absolute path.
     pub gh: Option<String>,
+    /// Whether the token is bound at the shed's gate (gate credential
+    /// `github`) rather than written into the shed (default false).
+    pub at_gate: bool,
 }
 
 /// `[api-keys]`: craze's API keys and env files.
@@ -145,6 +160,78 @@ pub struct ApiKeysSettings {
     pub craze_providers: bool,
     /// Files of `KEY=VALUE` lines, each readable by its owner only.
     pub env_files: Vec<String>,
+    /// `[[api-keys.gate]]`: variables of the env files bound at the shed's
+    /// gate rather than written into the shed.
+    pub gate: Vec<GateEntry>,
+}
+
+/// One `[[api-keys.gate]]` entry: a variable, and where the gate may send
+/// its value. With `variable` alone a preset says where ([`GATE_PRESETS`]);
+/// otherwise `host`, `header` and `scheme` are all given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateEntry {
+    /// The variable, as the env files name it.
+    pub variable: String,
+    /// The one exact host its value may go to.
+    pub host: Option<String>,
+    /// The header it goes in.
+    pub header: Option<String>,
+    /// How it is written there.
+    pub scheme: Option<GateScheme>,
+}
+
+/// The variables a `[[api-keys.gate]]` entry may name alone: each with its
+/// host, header and scheme.
+pub const GATE_PRESETS: [(&str, &str, &str, GateScheme); 3] = [
+    (
+        "ANTHROPIC_API_KEY",
+        "api.anthropic.com",
+        "x-api-key",
+        GateScheme::Raw,
+    ),
+    (
+        "OPENAI_API_KEY",
+        "api.openai.com",
+        "Authorization",
+        GateScheme::Bearer,
+    ),
+    (
+        "CODEX_API_KEY",
+        "api.openai.com",
+        "Authorization",
+        GateScheme::Bearer,
+    ),
+];
+
+impl GateEntry {
+    /// The gate rule the entry names: its own, or its variable's preset.
+    pub fn rule(&self) -> Option<GateRule> {
+        match (&self.host, &self.header, self.scheme) {
+            (Some(host), Some(header), Some(scheme)) => Some(GateRule {
+                host: host.clone(),
+                header: header.clone(),
+                scheme,
+                username: None,
+            }),
+            (None, None, None) => GATE_PRESETS.iter().find(|(v, ..)| *v == self.variable).map(
+                |(_, host, header, scheme)| GateRule {
+                    host: (*host).to_string(),
+                    header: (*header).to_string(),
+                    scheme: *scheme,
+                    username: None,
+                },
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// The gate credential name of `variable`: lower-cased, `_` made `-`
+/// (`ANTHROPIC_API_KEY` is `anthropic-api-key`); `None` when that is not a
+/// name the contract allows (a variable starting `_`, or over 64 bytes).
+pub fn gate_credential_name(variable: &str) -> Option<String> {
+    let name = variable.to_ascii_lowercase().replace('_', "-");
+    shed_provision::valid_name(&name).then_some(name)
 }
 
 /// `[envsecrets-login]`: the envsecrets config and its passphrase.
@@ -288,12 +375,18 @@ fn own(provider: &str) -> Vec<&'static str> {
 
 /// The keys of one `[[files.file]]` entry.
 fn file_entry_keys() -> Vec<&'static str> {
-    let d = descriptor("files");
+    entry_keys("files", "file")
+}
+
+/// The keys of one `[[<provider>.<list>]]` entry: the list's machine fields,
+/// and `only` when its entries are scoped.
+fn entry_keys(provider: &str, list: &str) -> Vec<&'static str> {
+    let d = descriptor(provider);
     let list = d
         .fields
         .iter()
-        .find(|f| f.key == "file")
-        .expect("files.file");
+        .find(|f| f.key == list)
+        .expect("a list of entries");
     let mut keys: Vec<&str> = list
         .entry
         .iter()
@@ -553,7 +646,16 @@ impl Walk<'_> {
                 Some(s)
             }
         };
-        Ok(GithubSettings { enabled, only, gh })
+        let at_gate = find(t, "at_gate")
+            .map(|b| self.boolean(b, "github.at_gate"))
+            .transpose()?
+            .unwrap_or(false);
+        Ok(GithubSettings {
+            enabled,
+            only,
+            gh,
+            at_gate,
+        })
     }
 
     fn api_keys(&self, v: &Value<'_>) -> Result<ApiKeysSettings, SettingsError> {
@@ -573,6 +675,38 @@ impl Walk<'_> {
                 env_files.push(self.path(e, &format!("api-keys.env_files[{i}]"))?);
             }
         }
+        let mut gate: Vec<GateEntry> = Vec::new();
+        if let Some(l) = find(t, "gate") {
+            let DeValue::Array(a) = l.get_ref() else {
+                return Err(self.err(
+                    l.span(),
+                    Some("api-keys.gate"),
+                    SettingsProblem::WrongType,
+                    Some("a list of tables"),
+                ));
+            };
+            if a.len() > shed_provision::limits::MAX_GATE_CREDENTIALS {
+                return Err(self.err(
+                    l.span(),
+                    Some("api-keys.gate"),
+                    SettingsProblem::InvalidValue,
+                    Some("at most 64 entries"),
+                ));
+            }
+            for (i, e) in a.iter().enumerate() {
+                let at = format!("api-keys.gate[{i}]");
+                let entry = self.gate_entry(e, &at)?;
+                if gate.iter().any(|g| g.variable == entry.variable) {
+                    return Err(self.err(
+                        e.span(),
+                        Some(&format!("{at}.variable")),
+                        SettingsProblem::InvalidValue,
+                        Some("each variable in one entry only"),
+                    ));
+                }
+                gate.push(entry);
+            }
+        }
         Ok(ApiKeysSettings {
             enabled,
             only,
@@ -581,7 +715,104 @@ impl Walk<'_> {
                 .transpose()?
                 .unwrap_or(true),
             env_files,
+            gate,
         })
+    }
+
+    /// One `[[api-keys.gate]]` entry: `variable` (whose gate credential name
+    /// is one the contract allows), and either none of `host`, `header` and
+    /// `scheme` (the variable's preset) or all three, each held to the gate's
+    /// rules.
+    fn gate_entry(&self, v: &Value<'_>, at: &str) -> Result<GateEntry, SettingsError> {
+        let t = self.table(v, at)?;
+        self.keys(t, &entry_keys("api-keys", "gate"))?;
+        let key = |k: &str| format!("{at}.{k}");
+        let Some(var) = find(t, "variable") else {
+            return Err(self.err(
+                v.span(),
+                Some(&key("variable")),
+                SettingsProblem::MissingKey,
+                None,
+            ));
+        };
+        let variable = self.string(var, &key("variable"))?;
+        if !valid_variable(&variable) || gate_credential_name(&variable).is_none() {
+            return Err(self.err(
+                var.span(),
+                Some(&key("variable")),
+                SettingsProblem::InvalidValue,
+                Some("a variable name of A-Z, 0-9 and _ (not first), at most 64 characters"),
+            ));
+        }
+        let host = match find(t, "host") {
+            None => None,
+            Some(h) => {
+                let s = self.string(h, &key("host"))?;
+                if !valid_gate_host(&s) {
+                    return Err(self.err(
+                        h.span(),
+                        Some(&key("host")),
+                        SettingsProblem::InvalidValue,
+                        Some("one exact host name, lower case, no wildcard or address"),
+                    ));
+                }
+                Some(s)
+            }
+        };
+        let header = match find(t, "header") {
+            None => None,
+            Some(h) => {
+                let s = self.string(h, &key("header"))?;
+                if !valid_header_name(&s) || refused_header(&s) {
+                    return Err(self.err(
+                        h.span(),
+                        Some(&key("header")),
+                        SettingsProblem::InvalidValue,
+                        Some("a header name a credential may set"),
+                    ));
+                }
+                Some(s)
+            }
+        };
+        let scheme = match find(t, "scheme") {
+            None => None,
+            Some(sv) => {
+                let s = self.string(sv, &key("scheme"))?;
+                Some(GateScheme::from_name(&s).ok_or_else(|| {
+                    self.err(
+                        sv.span(),
+                        Some(&key("scheme")),
+                        SettingsProblem::InvalidValue,
+                        Some("\"bearer\", \"basic\" or \"raw\""),
+                    )
+                })?)
+            }
+        };
+        let entry = GateEntry {
+            variable,
+            host,
+            header,
+            scheme,
+        };
+        if entry.rule().is_none() {
+            let missing = ["host", "header", "scheme"]
+                .into_iter()
+                .find(|k| find(t, k).is_none())
+                .unwrap_or("host");
+            return Err(self.err(
+                v.span(),
+                Some(&key(missing)),
+                SettingsProblem::MissingKey,
+                Some(
+                    if entry.host.is_none() && entry.header.is_none() && entry.scheme.is_none() {
+                        "host, header and scheme: the variable has no preset"
+                    } else {
+                        "host, header and scheme together"
+                    },
+                ),
+            ));
+        }
+        Ok(entry)
     }
 
     fn envsecrets_login(&self, v: &Value<'_>) -> Result<EnvsecretsLoginSettings, SettingsError> {

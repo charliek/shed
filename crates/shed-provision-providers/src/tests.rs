@@ -742,3 +742,508 @@ fn gather_keeps_to_the_budget() {
     assert_eq!(g.problems[0].code, ProblemCode::CommandFailed);
     assert_eq!(r.ran()[1].timeout, shed_provision::Command::DEFAULT_TIMEOUT);
 }
+
+// ---- gate credentials (plan 045) ----
+
+const ANTHROPIC: &str = "sk-ant-SENTINELanthropic0001";
+const OPENAI: &str = "sk-SENTINELopenai-0002";
+
+fn gate_home() -> FakeReader {
+    FakeReader::new(HOME)
+        .command(
+            &["gh", "auth", "token", "--hostname", "github.com"],
+            0,
+            &format!("{TOKEN}\n"),
+        )
+        .command(
+            &[
+                "gh",
+                "api",
+                "user",
+                "--hostname",
+                "github.com",
+                "--jq",
+                ".login",
+            ],
+            0,
+            "ada-example\n",
+        )
+        .file(
+            "~/.craze/native/providers.toml",
+            format!("[anthropic]\napi_key = \"{ANTHROPIC}\"\n"),
+            0o600,
+        )
+        .file(
+            "~/.config/shed/keys.env",
+            format!(
+                "ANTHROPIC_API_KEY={ANTHROPIC}\nOPENAI_API_KEY={OPENAI}\nPLAIN=nothing-secret\n"
+            ),
+            0o600,
+        )
+}
+
+const GATE_SETTINGS: &str = r#"
+[github]
+enabled = true
+at_gate = true
+
+[api-keys]
+enabled = true
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+[[api-keys.gate]]
+variable = "OPENAI_API_KEY"
+host = "api.example.test"
+header = "x-key"
+scheme = "raw"
+"#;
+
+/// A gate entry whose variable no env file sets.
+const MISSING_ENTRY: &str = r#"
+[[api-keys.gate]]
+variable = "MISSING_KEY"
+host = "api.example.test"
+header = "Authorization"
+scheme = "bearer"
+"#;
+
+fn v3(mut r: Request) -> Request {
+    r.version = 3;
+    r
+}
+
+fn holds_any_value(bytes: &[u8]) -> bool {
+    [TOKEN, ANTHROPIC, OPENAI]
+        .iter()
+        .any(|v| shed_provision::gate::holds_value(bytes, v.as_bytes()))
+}
+
+/// P1(b) through the providers: the same settings answered as v3 (the
+/// credentials in `gate`, the items kept for the server to put placeholders
+/// in) and as v2, as an older server or a stripped header asks (every item
+/// holding a gate value left out, each with a `missing_input` problem, and
+/// the answer's bytes holding no value in any form).
+#[test]
+fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
+    let r = gate_home();
+    let b3 = build_with(GATE_SETTINGS, &r, &v3(widgets()));
+    let gate: Vec<(&str, &str, Vec<&str>)> = b3
+        .answer
+        .gate
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.value.as_str(),
+                c.rules.iter().map(|r| r.host.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        gate,
+        vec![
+            (
+                "github",
+                TOKEN,
+                vec![
+                    "github.com",
+                    "gist.github.com",
+                    "api.github.com",
+                    "codeload.github.com",
+                    "uploads.github.com"
+                ]
+            ),
+            ("anthropic-api-key", ANTHROPIC, vec!["api.anthropic.com"]),
+            ("openai-api-key", OPENAI, vec!["api.example.test"]),
+        ]
+    );
+    let names: Vec<&str> = b3.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "github",
+            "api-keys.craze",
+            "api-keys.anthropic_api_key",
+            "api-keys.openai_api_key",
+            "api-keys.plain",
+            GIT_CONFIG_NAME
+        ]
+    );
+    assert_eq!(problems(&b3), vec![]);
+    no_sentinel_outside_items(&b3);
+    let text = String::from_utf8(b3.answer.to_json()).unwrap();
+    assert!(text.starts_with("{\"version\":3,") && text.contains("\"gate\":["));
+
+    // The same settings, a v2 request: nothing that holds a value goes.
+    let b2 = build_with(GATE_SETTINGS, &r, &widgets());
+    assert_eq!(b2.answer.version, 2);
+    assert!(b2.answer.gate.is_empty());
+    assert!(
+        !holds_any_value(&b2.answer.to_json()),
+        "a gate value in a v2 answer"
+    );
+    let names: Vec<&str> = b2.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["api-keys.plain", GIT_CONFIG_NAME]);
+    assert_eq!(
+        problems(&b2),
+        vec![
+            ("github".to_string(), ProblemCode::MissingInput),
+            ("api-keys".to_string(), ProblemCode::MissingInput),
+            ("api-keys".to_string(), ProblemCode::MissingInput),
+            ("api-keys".to_string(), ProblemCode::MissingInput),
+        ]
+    );
+    let words: Vec<&str> = b2
+        .answer
+        .problems
+        .iter()
+        .map(|p| p.message.as_str())
+        .collect();
+    assert!(words[0].starts_with("github was left out"), "{words:?}");
+    assert!(
+        words[1].starts_with("api-keys.craze was left out"),
+        "{words:?}"
+    );
+    no_sentinel_outside_items(&b2);
+    assert!(!holds_any_value(
+        serde_json::to_string(&b2.preview).unwrap().as_bytes()
+    ));
+
+    // Off, the token is delivered as before, on either version.
+    let off = GATE_SETTINGS.replace("at_gate = true", "at_gate = false");
+    for req in [widgets(), v3(widgets())] {
+        let b = build_with(&off, &r, &req);
+        assert!(b.answer.items.iter().any(|i| i.name == "github"));
+        assert!(b.answer.gate.iter().all(|c| c.name != "github"));
+    }
+}
+
+/// Whether `bytes` hold `value` in any form the source searches for.
+fn source_holds(bytes: &[u8], value: &str) -> bool {
+    shed_provision::gate::source_holds(bytes, value.as_bytes())
+}
+
+/// R0: a gate variable bound from no line holds craze's file back (it
+/// could hold the value), with a fixed problem, on v3 and v2; the entries
+/// that are bound still are.
+#[test]
+fn an_unbound_gate_variable_holds_crazes_file_back() {
+    let settings = format!("{GATE_SETTINGS}{MISSING_ENTRY}");
+    let r = gate_home();
+    let b3 = build_with(&settings, &r, &v3(widgets()));
+    let names: Vec<&str> = b3.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "github",
+            "api-keys.anthropic_api_key",
+            "api-keys.openai_api_key",
+            "api-keys.plain",
+            GIT_CONFIG_NAME
+        ]
+    );
+    assert_eq!(b3.answer.gate.len(), 3);
+    let words: Vec<&str> = b3
+        .answer
+        .problems
+        .iter()
+        .map(|p| p.message.as_str())
+        .collect();
+    assert!(words[0].contains("MISSING_KEY"), "{words:?}");
+    assert_eq!(words[1], crate::api_keys::CRAZE_HELD_BACK);
+    let b2 = build_with(&settings, &r, &widgets());
+    let names: Vec<&str> = b2.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["api-keys.plain", GIT_CONFIG_NAME]);
+    assert!(!holds_any_value(&b2.answer.to_json()));
+    assert!(!source_holds(&b2.answer.to_json(), ANTHROPIC));
+}
+
+/// R0, review item 1 (probe t3): a key written `export VAR=...` (a line the
+/// env rules refuse) is bound from no line, but it was read: it is
+/// protected, craze's file (which holds it) is held back, and an item from
+/// another provider holding it is left out. On v3 and v2 the answer's
+/// bytes hold the key in no form the source searches for.
+#[test]
+fn a_marked_key_on_a_refused_line_is_never_sent() {
+    let key = "sk-ant-SENTINELexported0003";
+    let r = FakeReader::new(HOME)
+        .file(
+            "~/.craze/native/providers.toml",
+            format!("[anthropic]\napi_key = \"{key}\"\n"),
+            0o600,
+        )
+        .file(
+            "~/.config/shed/keys.env",
+            format!("export ANTHROPIC_API_KEY={key}\nPLAIN=nothing-secret\n"),
+            0o600,
+        )
+        .file("~/.config/app/conf", format!("token: \"{key}\"\n"), 0o600)
+        .file("~/.config/app/other", "nothing to hide\n", 0o600);
+    let settings = r#"
+[api-keys]
+enabled = true
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/app/conf"
+to = ".config/app/conf"
+[[files.file]]
+from = "~/.config/app/other"
+to = ".config/app/other"
+"#;
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(settings, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["api-keys.plain", "files..config-app-other"],
+            "v{}",
+            req.version
+        );
+        assert!(b.answer.gate.is_empty());
+        let json = b.answer.to_json();
+        assert!(!source_holds(&json, key), "v{}", req.version);
+        assert!(!String::from_utf8(json).unwrap().contains("SENTINEL"));
+        let words: Vec<&str> = b
+            .answer
+            .problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect();
+        assert!(
+            words.contains(&crate::api_keys::CRAZE_HELD_BACK),
+            "{words:?}"
+        );
+    }
+}
+
+/// R0, review item 1: with `at_gate` on, the token is protected from the
+/// moment `gh auth token` printed it, though `gh api user` then failed and
+/// nothing was bound: another provider's item holding it stays out, on v3
+/// and v2. With `at_gate` off, that item goes.
+#[test]
+fn a_token_read_before_a_failed_login_is_still_protected() {
+    let r = FakeReader::new(HOME)
+        .command(
+            &["gh", "auth", "token", "--hostname", "github.com"],
+            0,
+            &format!("{TOKEN}\n"),
+        )
+        .command(
+            &[
+                "gh",
+                "api",
+                "user",
+                "--hostname",
+                "github.com",
+                "--jq",
+                ".login",
+            ],
+            1,
+            "",
+        )
+        .file(
+            "~/.config/gh/hosts.yml",
+            format!("github.com:\n    oauth_token: {TOKEN}\n"),
+            0o600,
+        );
+    let settings = r#"
+[github]
+enabled = true
+at_gate = true
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/gh/hosts.yml"
+to = ".config/gh-copy/hosts.yml"
+"#;
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(settings, &r, &req);
+        assert!(b.answer.items.is_empty(), "v{}", req.version);
+        assert!(b.answer.gate.is_empty());
+        assert!(
+            !source_holds(&b.answer.to_json(), TOKEN),
+            "v{}",
+            req.version
+        );
+        no_sentinel_outside_items(&b);
+    }
+    let off = settings.replace("at_gate = true", "at_gate = false");
+    let b = build_with(&off, &r, &v3(widgets()));
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["files..config-gh-copy-hosts.yml"]);
+}
+
+/// Review item 10: a marked value under 16 bytes (one the gate cannot
+/// carry, as while a person is setting up) is looked for as itself only, as
+/// a whole word: its own env item and craze's file (which hold it so) stay
+/// out, while items that merely hold its letter inside other words go.
+#[test]
+fn a_short_marked_value_holds_back_only_what_writes_it() {
+    let r = FakeReader::new(HOME)
+        .file(
+            "~/.craze/native/providers.toml",
+            "[anthropic]\napi_key = \"x\"\n",
+            0o600,
+        )
+        .file(
+            "~/.config/shed/keys.env",
+            "ANTHROPIC_API_KEY=x\nPLAIN=example-text-exists\n",
+            0o600,
+        )
+        .file(
+            "~/.config/app/conf",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIxyz example\n",
+            0o600,
+        );
+    let settings = r#"
+[api-keys]
+enabled = true
+env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]
+variable = "ANTHROPIC_API_KEY"
+
+[files]
+enabled = true
+[[files.file]]
+from = "~/.config/app/conf"
+to = ".config/app/conf"
+"#;
+    for req in [v3(widgets()), widgets()] {
+        let b = build_with(settings, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["api-keys.plain", "files..config-app-conf"],
+            "v{}",
+            req.version
+        );
+        assert!(b.answer.gate.is_empty());
+        assert!(b.answer.problems[0]
+            .message
+            .starts_with("gate credential anthropic-api-key was not sent"));
+    }
+}
+
+/// A value the gate cannot carry (here, with a space and a quote) is not
+/// bound, and its item is not delivered as itself either.
+#[test]
+fn a_value_the_gate_cannot_carry_is_not_delivered() {
+    let settings = "[api-keys]\nenabled = true\ncraze_providers = false\nenv_files = [\"~/.config/shed/keys.env\"]\n[[api-keys.gate]]\nvariable = \"EXAMPLE_API_KEY\"\nhost = \"api.example.test\"\nheader = \"Authorization\"\nscheme = \"bearer\"\n";
+    let b = build_with(settings, &home(), &v3(widgets()));
+    assert!(b.answer.gate.is_empty());
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["api-keys.other_key"]);
+    assert!(b.answer.problems[0]
+        .message
+        .starts_with("gate credential example-api-key was not sent"));
+    no_sentinel_outside_items(&b);
+}
+
+#[test]
+fn the_github_rules_are_a3s() {
+    use shed_provision::GateScheme::{Basic, Bearer};
+    let rules: Vec<(String, String, shed_provision::GateScheme, Option<String>)> =
+        crate::github::gate_rules()
+            .into_iter()
+            .map(|r| (r.host, r.header, r.scheme, r.username))
+            .collect();
+    let want = |h: &str, s| (h.to_string(), "Authorization".to_string(), s, None);
+    assert_eq!(
+        rules,
+        vec![
+            want("github.com", Basic),
+            want("gist.github.com", Basic),
+            want("api.github.com", Bearer),
+            want("codeload.github.com", Bearer),
+            want("uploads.github.com", Bearer),
+        ]
+    );
+}
+
+/// The presets, explicit entries, and the gate credential's name.
+#[test]
+fn gate_entries_presets_and_names() {
+    use crate::settings::{gate_credential_name, GateEntry};
+    use shed_provision::GateScheme;
+    let preset = |v: &str| {
+        GateEntry {
+            variable: v.into(),
+            host: None,
+            header: None,
+            scheme: None,
+        }
+        .rule()
+        .map(|r| (r.host, r.header, r.scheme, r.username))
+    };
+    let r = |h: &str, hd: &str, s| Some((h.to_string(), hd.to_string(), s, None));
+    assert_eq!(
+        preset("ANTHROPIC_API_KEY"),
+        r("api.anthropic.com", "x-api-key", GateScheme::Raw)
+    );
+    assert_eq!(
+        preset("OPENAI_API_KEY"),
+        r("api.openai.com", "Authorization", GateScheme::Bearer)
+    );
+    assert_eq!(
+        preset("CODEX_API_KEY"),
+        r("api.openai.com", "Authorization", GateScheme::Bearer)
+    );
+    assert_eq!(preset("EXAMPLE_API_KEY"), None);
+    let explicit = GateEntry {
+        variable: "ANTHROPIC_API_KEY".into(),
+        host: Some("api.example.test".into()),
+        header: Some("x-key".into()),
+        scheme: Some(GateScheme::Basic),
+    };
+    assert_eq!(explicit.rule().unwrap().host, "api.example.test");
+    assert_eq!(
+        gate_credential_name("ANTHROPIC_API_KEY").as_deref(),
+        Some("anthropic-api-key")
+    );
+    assert_eq!(
+        gate_credential_name("CODEX_API_KEY").as_deref(),
+        Some("codex-api-key")
+    );
+    assert_eq!(gate_credential_name("_X"), None);
+    assert_eq!(gate_credential_name(&"A".repeat(65)), None);
+    assert_eq!(
+        gate_credential_name(&"A".repeat(64)).map(|n| n.len()),
+        Some(64)
+    );
+}
+
+/// Each way a gate setting is wrong is refused where it is, in fixed words.
+#[test]
+fn gate_settings_are_refused_where_wrong() {
+    use crate::settings::SettingsProblem::*;
+    let entry = |body: &str| format!("[api-keys]\nenabled = true\n[[api-keys.gate]]\n{body}\n");
+    for (text, key, problem) in [
+        ("[github]\nenabled = true\nat_gate = \"SENTINEL-yes\"\n".to_string(), "github.at_gate", WrongType),
+        (entry("variable = \"EXAMPLE_API_KEY\""), "api-keys.gate[0].host", MissingKey),
+        (entry("variable = \"EXAMPLE_API_KEY\"\nhost = \"api.example.test\"\nheader = \"x\""), "api-keys.gate[0].scheme", MissingKey),
+        (entry("variable = \"ANTHROPIC_API_KEY\"\nheader = \"x\""), "api-keys.gate[0].host", MissingKey),
+        (entry("host = \"api.example.test\""), "api-keys.gate[0].variable", MissingKey),
+        (entry("variable = \"sentinel_lower\""), "api-keys.gate[0].variable", InvalidValue),
+        (entry("variable = \"_SENTINEL\""), "api-keys.gate[0].variable", InvalidValue),
+        (entry("variable = \"X\"\nhost = \"*.SENTINEL.test\"\nheader = \"x\"\nscheme = \"raw\""), "api-keys.gate[0].host", InvalidValue),
+        (entry("variable = \"X\"\nhost = \"127.0.0.1\"\nheader = \"x\"\nscheme = \"raw\""), "api-keys.gate[0].host", InvalidValue),
+        (entry("variable = \"X\"\nhost = \"a.test\"\nheader = \"Proxy-SENTINEL\"\nscheme = \"raw\""), "api-keys.gate[0].header", InvalidValue),
+        (entry("variable = \"X\"\nhost = \"a.test\"\nheader = \"x\"\nscheme = \"SENTINEL\""), "api-keys.gate[0].scheme", InvalidValue),
+        (format!("{}[[api-keys.gate]]\nvariable = \"ANTHROPIC_API_KEY\"\n", entry("variable = \"ANTHROPIC_API_KEY\"")), "api-keys.gate[1].variable", InvalidValue),
+        (entry("variable = \"ANTHROPIC_API_KEY\"\nonly = { servers = [\"x\"] }"), "", UnknownKey),
+        ("[api-keys]\nenabled = true\ngate = \"SENTINEL\"\n".to_string(), "api-keys.gate", WrongType),
+    ] {
+        let e = Settings::parse(&text).unwrap_err();
+        // An unknown key is not named (its name is the person's text).
+        let key = (!key.is_empty()).then_some(key);
+        assert_eq!((e.key.as_deref(), e.problem), (key, problem), "{text}");
+        assert!(!e.to_string().contains("SENTINEL"), "{e}");
+    }
+}

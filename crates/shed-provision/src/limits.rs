@@ -2,8 +2,32 @@
 //! section 3). Every size is in bytes; a size of content is of the decoded
 //! bytes.
 
-/// The contract number every request and answer carries.
+/// The contract number every v2 request and answer carries: what a stream
+/// that negotiated nothing speaks.
 pub const VERSION: u32 = 2;
+/// Contract v3: a v2 answer, and gate credentials (`gate`) the server binds
+/// at the shed's gate.
+pub const VERSION_3: u32 = 3;
+/// The versions this crate reads a request of and answers in.
+pub const VERSIONS: [u32; 2] = [VERSION, VERSION_3];
+
+/// The most gate credentials one answer may hold.
+pub const MAX_GATE_CREDENTIALS: usize = 64;
+/// The most rules one gate credential may hold (the gate's own bound).
+pub const MAX_GATE_RULES: usize = 16;
+/// The shortest gate credential value.
+pub const MIN_GATE_VALUE_BYTES: usize = 16;
+/// The longest gate credential value.
+pub const MAX_GATE_VALUE_BYTES: usize = 1024;
+/// The longest header a gate rule may name.
+pub const MAX_GATE_HEADER_BYTES: usize = 128;
+/// The longest username a `basic` gate rule may name.
+pub const MAX_GATE_USERNAME_BYTES: usize = 255;
+/// The longest host a gate rule may name.
+pub const MAX_GATE_HOST_BYTES: usize = 253;
+/// What every placeholder the server writes for a gate value starts with;
+/// no gate value may hold it.
+pub const PLACEHOLDER_PREFIX: &str = "shedgate_";
 
 /// The largest answer body the server reads: a body over it is refused
 /// (`413`, `body_too_large`) before it is read.
@@ -56,6 +80,15 @@ pub const HEADER_STREAM: &str = "X-Shed-Delivery-Stream";
 pub const HEADER_MACHINE_ID: &str = "X-Shed-Machine-Id";
 /// The machine's display name, percent-encoded UTF-8.
 pub const HEADER_MACHINE_NAME: &str = "X-Shed-Machine-Name";
+/// The versions a source speaks, on the stream's `GET` only (never on an
+/// answer): a comma list, no spaces.
+pub const HEADER_VERSIONS: &str = "X-Shed-Delivery-Versions";
+/// What a source sends in [`HEADER_VERSIONS`].
+pub const VERSIONS_OFFERED: &str = "2,3";
+/// The version a stream negotiated, on its `200`: present (and exactly `3`)
+/// on a v3 stream only. Informational: each request's own `version` is what
+/// its answer is in.
+pub const HEADER_VERSION: &str = "X-Shed-Delivery-Version";
 /// The one event type a stream carries.
 pub const EVENT_REQUEST: &str = "request";
 /// How often the server writes a keep-alive comment, in seconds.
