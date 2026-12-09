@@ -19,6 +19,42 @@ All notable changes to this project will be documented in this file.
   archived charliek/shed-desktop repo.
 -->
 
+## v0.15.0 — 2026-12-08
+
+**Ships:** server, desktop
+
+VZ gets the restricted network modes Firecracker gained in v0.14 (`isolated`, `gated` and `none`), and a gated shed on either backend can use a GitHub token or a model key without holding it: the shed holds a placeholder, and the gate swaps in the real value on its way out. Rule sets gain `paths` and `methods`. Open sheds, and everything on the remote backend, are unchanged.
+
+**Upgrade note.** Upgrade the server and the desktop app together: credentials at the gate need both, and an older desktop simply sends none. **Before any rollback to v0.14 or earlier, delete every restricted VZ shed**: an older server starts it open. Also take `network.gate.resolvers` and any rule-set `paths` or `methods` out of the config, and on a VZ server set `network.default_profile` and every service client's `policy.network` to `open`. A gated shed created before this release keeps its server mounts, which can carry the server's own credentials (for example `gh`) into the guest; recreate it. See the [v0.14 → v0.15 upgrade guide](docs/upgrades/v0.14-to-v0.15.md).
+
+### Restricted modes on VZ (plan 044, #521, #522)
+
+- **A per-shed network helper**: an `isolated`, `gated` or `none` VZ shed on Apple Silicon gets its network from a user-mode stack (gVisor's `tcpip`, pinned; not linked on Linux) that vfkit hands the guest's NIC to, so every guest packet ends in shed's code. A holder keeps vfkit's socket and a stack child parses traffic; they authenticate each other and acknowledge each state only once it applies. About 45–55 MB per restricted shed. **Open VZ sheds are unchanged**: vfkit's command line is byte-identical and nothing extra runs.
+- **Per mode**: `isolated` reaches public addresses and `allow_cidrs` (TCP, a UDP relay and ICMP echo); `gated` goes through the same gate core, rule sets, audit log, log route and desktop Network section as Firecracker; `none` refuses at once. The Mac's LAN, loopback, the tailnet, private ranges and the metadata address are refused in every restricted mode. No IPv6; throughput about 2 Gbit/s.
+- **Lifecycle**: one teardown path verifies vfkit gone before the helper; a teardown that cannot be verified leaves the shed in `error` ("network enforcement unverified", `503 NETWORK_ENFORCEMENT_UNAVAILABLE`) and is retried. A server restart adopts each helper and keeps its connections; a helper it cannot verify gets its shed stopped and is never signalled.
+- **A start refuses a mode the server cannot enforce** (`503 NETWORK_ENFORCEMENT_UNAVAILABLE`), so rolling forward from here is safe.
+- **Config**: `network.gate.resolvers` is new (VZ only); `network.gate.user` and `network.gate.ports` are refused on a VZ server. A restricted create whose socket paths would exceed macOS's limit is refused up front, naming `vz.socket_dir`.
+
+### Credentials at the gate (plan 045, #524)
+
+- **Add at the gate**: a person's desktop can mark the GitHub token (`[github] at_gate`) or an API key (`[[api-keys.gate]]`, with presets for `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CODEX_API_KEY`) to be held at the gate for named hosts. A `gated` shed holds only a placeholder (`shedgate_…`); a shed that is not gated gets the placeholder too, and `shed create` and `shed provision` print a notice. The value lives in the server's memory and the gate only, and is asked for again after a restart or at `shed start`.
+- **TLS termination, only where needed**: for a credential's hosts, and hosts with a `paths` or `methods` rule, the gate ends the guest's TLS with a per-shed CA (installed in the guest only then), checks each request and swaps the placeholder on its way out. Every other allowed host stays a pass-through. HTTP/2, HTTP/1.1, WebSocket and event streams work; a request is cut when its rule, binding or value is withdrawn.
+- **`paths` and `methods`** in a rule-set entry (an exact host, port 443 only); `shed network rules` and `shed network log` show them, and the log names the credential.
+- **Provision contract v3** beside a frozen v2 (`tests/provision-contract/v3/`), for machine sources, with version negotiation. The server refuses a whole answer that would put a marked value into the guest in any encoding. The hosted source and contract v2 are unchanged.
+- **`shed network show`** lists each credential's state (`held`, `missing`, `placeholder_only`, `host_not_allowed`, `ca_not_installed`), never its value.
+- **Server mounts**: an admin's gated shed created without `--mounts` gets none (a mounted credential directory would put a real token in the guest, which the gate passes). A named list is honoured, a service client keeps its policy's `server_mounts`, and `shed create --network gated --mounts all` is refused.
+- The gate speaks protocol 2 and replaces an older Firecracker gate on upgrade; the gate and the server refuse core dumps.
+
+### Desktop
+
+- The credentials form gains **Add at the gate** for the GitHub token and API keys. Every marked value is kept out of every other file or problem the desktop sends: copies, symlinks, every `.env` shape, every token in gh's `hosts.yml`, and providers that run late. craze's `providers.toml` is held back while any key is held at the gate.
+- The Network section shows VZ sheds too.
+
+### Tests and docs
+
+- New live suites: `tests/integration/test_network_gated_vz.py` (the VZ bypass suite) and `tests/integration/test_gate_credentials.py` (credentials at the gate, with a root search of the guest and a negative control). `scripts/check-release-symbols.sh` fails a release build that carries any `gatetest` seam.
+- New: the [Credentials at the gate](docs/guides/credentials-at-the-gate.md) guide and the [v0.14 → v0.15 upgrade guide](docs/upgrades/v0.14-to-v0.15.md); the Network, VZ operations, configuration, security and desktop credentials pages are updated.
+
 ## v0.14.1 — 2026-12-04
 
 **Ships:** server, desktop
