@@ -1,0 +1,39 @@
+{
+  "name": "not-delivered-answer-refused-gate-rule",
+  "description": "A create whose answer left a gate value in an item (gate_value_in_item): nothing written. A version 3 rule in a record of version 2's shape.",
+  "record": {
+    "state": "not_delivered",
+    "steps": {
+      "stage1": {
+        "state": "failed",
+        "reason": "answer_refused"
+      },
+      "clone": {
+        "state": "done"
+      },
+      "stage2": {
+        "state": "owed"
+      },
+      "install": {
+        "state": "owed"
+      }
+    },
+    "last": {
+      "at": "2026-11-23T10:00:00Z",
+      "reason": "create",
+      "outcome": "refused",
+      "source": {
+        "kind": "machine",
+        "machine_id": "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b",
+        "machine_name": "ada-laptop"
+      },
+      "failure": {
+        "reason": "answer_refused",
+        "rule": "gate_value_in_item"
+      }
+    }
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

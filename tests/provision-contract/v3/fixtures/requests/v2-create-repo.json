@@ -1,0 +1,21 @@
+{
+  "name": "v2-create-repo",
+  "description": "create-repo as a version 2 stream carries it: an answer to it is judged by version 2, whatever version it claims, and gate is an unknown member there.",
+  "request": {
+    "version": 2,
+    "id": "0123456789abcdef0123456789abcdef",
+    "reason": "create",
+    "deadline": "2026-11-23T10:00:30Z",
+    "user": "ada",
+    "shed": {
+      "name": "widgets",
+      "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu",
+      "backend": "firecracker",
+      "repo": {
+        "url": "git@git.example.test:example/widgets.git",
+        "name": "example/widgets"
+      },
+      "project_dir": "/home/shed/widgets"
+    }
+  }
+}

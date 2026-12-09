@@ -1,0 +1,26 @@
+{
+  "name": "version-2-to-v2-request",
+  "description": "A version 2 answer to a version 2 request (a version 2 stream): accepted, judged by version 2.",
+  "request": "v2-create-repo",
+  "answer": {
+    "version": 2,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/k",
+        "mode": "0600",
+        "content": "cGxhaW4K",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": []
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

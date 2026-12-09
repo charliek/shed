@@ -44,6 +44,10 @@ type Stream interface {
 	// Offer queues o for the stream to write, without blocking. It reports
 	// false when the stream has ended or its queue is full.
 	Offer(o Outgoing) bool
+	// Version is the contract version the stream negotiated when it opened
+	// (NegotiateVersion): VersionGate, or Version. Its requests are sent,
+	// and their answers judged, in it.
+	Version() int
 }
 
 // Outgoing is one request on its way to a source: its id, its line (the

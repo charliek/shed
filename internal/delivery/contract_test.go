@@ -9,14 +9,33 @@ import (
 // contractRoot is tests/provision-contract/ from this package's directory.
 const contractRoot = "../../tests/provision-contract"
 
-// contractDir is the version 2 contract.
+// contractVersions are the contract's versions in force, each a folder
+// under contractRoot.
+var contractVersions = []string{"v2", "v3"}
+
+// contractDir is the contract folder the helpers read: v2 unless a test
+// runs eachContract, which points it at each version in turn. No test of
+// this package runs in parallel, so switching it is safe.
 var contractDir = filepath.Join(contractRoot, "v2")
+
+// eachContract runs fn once per contract version, as a subtest named by
+// the version, with contractDir pointing at its folder.
+func eachContract(t *testing.T, fn func(t *testing.T, version string)) {
+	t.Helper()
+	saved := contractDir
+	defer func() { contractDir = saved }()
+	for _, v := range contractVersions {
+		contractDir = filepath.Join(contractRoot, v)
+		t.Run(v, func(t *testing.T) { fn(t, v) })
+	}
+}
 
 // updating reports whether this run records values instead of checking
 // them: UPDATE_CONTRACT=1 rewrites the manifest.
 func updating() bool { return os.Getenv("UPDATE_CONTRACT") == "1" }
 
-// readContractFile reads a file of the contract, by its path under v2/.
+// readContractFile reads a file of the contract, by its path under the
+// version's folder.
 func readContractFile(t *testing.T, rel string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(contractDir, filepath.FromSlash(rel)))
@@ -26,8 +45,8 @@ func readContractFile(t *testing.T, rel string) []byte {
 	return b
 }
 
-// fixtureFiles lists the .json files directly under v2/<dir>, by their paths
-// under v2/, and fails when there are none (a check over an empty folder
+// fixtureFiles lists the .json files directly under <version>/<dir>, by
+// their paths under the version's folder, and fails when there are none (a check over an empty folder
 // would pass vacuously).
 func fixtureFiles(t *testing.T, dir string) []string {
 	t.Helper()

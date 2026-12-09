@@ -805,6 +805,9 @@ impl ProvideAnswer {
                 .into_iter()
                 .map(|p| reported(plugin, p.code))
                 .collect(),
+            // A plugin binds nothing at the gate (its protocol has no `gate`).
+            gate: Vec::new(),
+            protected: Default::default(),
         }
     }
 }

@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-name",
+  "description": "The value in an item's name.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "n.fixture-lowercase-value-07",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/n",
+        "mode": "0600",
+        "content": "eAo=",
+        "fingerprint": "n-fixture-lowercase-value-07-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "low",
+        "value": "fixture-lowercase-value-07",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

@@ -84,7 +84,7 @@ func TestNetworkClientFixtures(t *testing.T) {
 	files["shed-gated.json"] = get(aliceFP, "/api/sheds/box/network")
 	files["shed-open.json"] = get(aliceFP, "/api/sheds/plain/network")
 	s.cfg.Network.Gate = &config.GateConfig{Audit: true}
-	be.states["box"] = config.ShedGateState{State: config.GateStateRefused, Reason: "policy: the field \"paths\" needs TLS termination"}
+	be.states["box"] = config.ShedGateState{State: config.GateStateRefused, Reason: "policy: an entry with paths or methods must name an exact host, not a wildcard"}
 	files["shed-gated-audit-refused.json"] = get(aliceFP, "/api/sheds/box/network")
 	be.states["box"] = config.ShedGateState{State: config.GateStateDown, Reason: "the gate does not hold this server's current state"}
 	files["shed-gated-down.json"] = get(aliceFP, "/api/sheds/box/network")

@@ -53,13 +53,33 @@ func TestLaunchReportsBoundAndStatus(t *testing.T) {
 	// The environment is read from procfs, so on Linux only (darwin's
 	// kern.procargs2 environment is not parsed here); there a failed read
 	// fails the test.
+	//
+	// The holder makes itself undumpable at start (plan 045 P16), so on
+	// Linux its environ is root's alone: a read refused, with the file
+	// owned by root while the process is ours, is that, and nobody but
+	// root reads its environment at all. A read that succeeds (the tests
+	// run as root) is checked for the credential; root without
+	// CAP_SYS_PTRACE is refused too, which is no failure.
 	if runtime.GOOS == "linux" {
-		env, err := os.ReadFile(filepathProc(w.holderPID(), "environ"))
-		if err != nil {
+		envPath := filepathProc(w.holderPID(), "environ")
+		env, err := os.ReadFile(envPath)
+		switch {
+		case err == nil:
+			if strings.Contains(strings.ToLower(string(env)), cred) {
+				t.Fatal("the credential is in the holder's environment")
+			}
+		case errors.Is(err, os.ErrPermission) && os.Geteuid() == 0:
+			t.Logf("the holder's environment is refused to root here (no CAP_SYS_PTRACE): %v", err)
+		case errors.Is(err, os.ErrPermission):
+			fi, serr := os.Stat(envPath)
+			if serr != nil {
+				t.Fatalf("the holder's environment: %v", serr)
+			}
+			if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
+				t.Fatalf("the holder's environment is refused but it is not undumpable: %v", err)
+			}
+		default:
 			t.Fatalf("the holder's environment: %v", err)
-		}
-		if strings.Contains(strings.ToLower(string(env)), cred) {
-			t.Fatal("the credential is in the holder's environment")
 		}
 	}
 	w.apply(1)

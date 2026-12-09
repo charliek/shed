@@ -307,8 +307,11 @@ func TestHostedRepliesClassified(t *testing.T) {
 					reached++
 				}
 			}
-			if svc.calls != reached {
-				t.Fatalf("%d calls reached the service, want %d", svc.calls, reached)
+			svc.mu.Lock()
+			calls := svc.calls
+			svc.mu.Unlock()
+			if calls != reached {
+				t.Fatalf("%d calls reached the service, want %d", calls, reached)
 			}
 		})
 	}

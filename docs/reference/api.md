@@ -435,7 +435,7 @@ Creates a new shed.
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `name` | Yes | - | Shed name (alphanumeric + hyphens) |
-| `repo` | No | null | Repository to clone (`owner/repo` shorthand or full URL) |
+| `repo` | No | null | Repository to clone (`owner/repo` shorthand or full URL). The shorthand expands to SSH, and on a `gated` shed to `https://github.com/owner/repo.git` |
 | `image` | No | `default_image` | Docker ref, `image_aliases` name, or local label (see [Images](images.md)) |
 | `backend` | No | Server default | Backend to use: `firecracker`, `vz`, or `detect` |
 | `local_dir` | No | null | Absolute path to a host directory to mount at `/home/shed/<basename>`; the shed's landing directory. Mutually exclusive with `repo`. |
@@ -445,7 +445,7 @@ Creates a new shed.
 | `from_snapshot` | No | null | Snapshot name to spawn from (mutually exclusive with `image` and `repo`). Provisioning is skipped because the snapshot is already provisioned. |
 | `upper_size_bytes` | No | Server default | Per-shed overlay upper size in bytes. Range-validated 1 GiB – 100 GiB. When omitted, the per-backend `upper_size_default` config value applies. |
 | `no_provision` | No | `false` | Skip provisioning hooks (repo clone, install hook, first-time auto-sync). |
-| `mounts` | No | every server mount | Which server mounts (top-level `mounts:`) the shed gets. Omitted: every one, as before. `[]`: none. `["claude", "gh"]`: exactly those; each must be a configured mount name (else `400 INVALID_REQUEST`). Stored with the shed and honoured on every later start, including an SSH auto-start. Needs the `mount_selection` feature. |
+| `mounts` | No | every server mount | Which server mounts (top-level `mounts:`) the shed gets. Omitted: every one, as before. `[]`: none. `["claude", "gh"]`: exactly those; each must be a configured mount name (else `400 INVALID_REQUEST`). Stored with the shed and honoured on every later start, including an SSH auto-start. Needs the `mount_selection` feature. A `gated` shed omitting it gets none for an admin (a service client keeps its policy's `server_mounts`); a list is honoured. |
 | `lease` | No | None | A duration of whole seconds, at least `1m` (`30h`). Remote, [service clients](#service-clients) only: how long the account service keeps the machine. Without it the client's `policy.max_age` applies. Above `max_age` is `403 POLICY_VIOLATION`; anyone else, or a server without the `lease` feature, gets `422 FEATURE_UNSUPPORTED`. A person's lease is the service's own, from its policy. |
 | `network` | No | `network.default_profile` (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only), `gated` (only the hosts in its rule sets; Firecracker and VZ on Apple Silicon) or `none` (no network; Firecracker and VZ on Apple Silicon). Fixed for the shed's life. `isolated` needs the `network_profiles` feature, the other values `network_modes`. A body that carries `egress` is refused with `400` (egress profiles were removed). |
 | `network_rules` | No | `network.default_rules` (a service client: its `policy.rules`) | Rule-set names, a list of strings. Only with `network` `gated` (a `gated` default included). Each must be a set the server has (built in or under `network.rule_sets`). Stored sorted, each once, and fixed for the shed's life. Needs the `network_rules` feature |
@@ -1016,7 +1016,7 @@ The rule sets this server offers. Any signed-in person. A service client may not
 | `rule_sets[].name` | string | The set's name |
 | `rule_sets[].built_in` | bool | `true` for a set from the binary |
 | `rule_sets[].replaces_built_in` | bool | `true` (omitted otherwise) for a server set that has a built-in set's name and replaces it |
-| `rule_sets[].allow` | array | The entries, as configured: `host`, and `ports` when given (absent means 80 and 443). Never null |
+| `rule_sets[].allow` | array | The entries, as configured: `host`, `ports` when given (absent means 80 and 443), and `paths` and `methods` when given ([see Network](network.md#paths-and-methods)). Never null |
 | `default_rules` | array | `network.default_rules`; empty when none |
 | `audit` | bool | `network.gate.audit` |
 
@@ -1050,6 +1050,7 @@ One shed's network status. The shed's user, an admin, or the service client that
 | `audit` | bool | Present (`true`) while audit is on |
 | `policy_error` | string | Present when the shed's sets cannot be turned into a policy (more than 1,024 entries): the gate is given none and the shed reaches nothing. Also present when the stored mode is not one the server knows: the shed is fenced as `none` until its record is repaired |
 | `gate` | object | For a running gated shed on a server that runs a gate: `state` is `loaded`, `refused` (with `reason`: the gate refused the shed's policy; the shed is closed) or `down` (the gate does not hold the server's state: it is not running, is restarting or did not acknowledge; the shed is closed) |
+| `gate_credentials` | array | The shed's [gate credentials](../guides/credentials-at-the-gate.md), omitted when it has none: `name`, `hosts`, `state` (`held`, `missing`, `placeholder_only`, `host_not_allowed` or `ca_not_installed`), `reason` (`source_offline` for a missing value) and `not_allowed`, the hosts of `hosts` its rule sets do not allow on 443. Never a value or a placeholder. A client shows an unknown `state` as it is |
 | `fence` | object | For a running shed that is not `open`, on a server that enforces network modes (Firecracker): the host rules' state. `state` is `open` (its rules are applied and verified and its TAP is up) or `closed` (the shed has no network for now), with `reason`, a code for this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for), `tap_down` (its TAP is down for now, for example a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name) or `fence_unverified` (the server's rules are not applied and verified). A client words the code and shows an unknown one as it is; the details are only in the server's log. A closed shed is never unguarded. A client reads an unknown `state` as closed. Added in v0.14; older servers omit it |
 
 ### GET /api/sheds/{name}/network/log
@@ -1092,10 +1093,11 @@ A bad `limit`, `verdict`, `since`, `follow` or `created_at` is `400 INVALID_REQU
 | `lines[].host`, `port` | string, int | The name and port asked for, when known |
 | `lines[].address` | string | The address the gate connected to, or (DNS) the addresses it answered, comma separated |
 | `lines[].qtype`, `rcode` | string | A DNS line's question type and the answer's code |
+| `lines[].method`, `credential`, `rule` | string | A request to a [terminated host](network.md#terminated-hosts): its method, the names of the credentials the gate swapped into it (comma separated, only when a swap happened, never a value) and the `paths` pattern that allowed it (the rule's own text, never the request's path) |
 | `lines[].bytes_up`, `bytes_down`, `duration_ms` | int | A `close` line's counts (`bytes_up` is shed to destination) |
 | `truncated` | bool | The read stopped at its bound before the start of the log with fewer lines than asked for: older matching lines may exist |
 
-A line carries no request content (no path, header or body) and does not name the shed or the log's own sequence number: the answer's `name` and `created_at` say which shed it is.
+A line carries no request content (no path, header or body; a terminated request adds only the three members above) and does not name the shed or the log's own sequence number: the answer's `name` and `created_at` say which shed it is.
 
 **Follow.** With `follow=true` the response is `application/x-ndjson`, one JSON object per line. It starts with the newest `limit` matching lines, **oldest first**, then sends each new line as the gate writes it. The server polls the log about once a second and writes an empty line (`\n`) when nothing was sent for 20 seconds, so a client that went away is noticed. Where lines may be missing (the follow fell behind what one read of the log reaches, or the log rotated past its place or was started again) it writes `{"gap":true}` before the lines that go on from the newest; the ones between were not sent. The stream ends when the client goes, when the caller may no longer see the shed (its certificate expired, its key or client was removed), when the shed is deleted or its name taken again, and at once for a shed with no log. A follow sends no `truncated`.
 

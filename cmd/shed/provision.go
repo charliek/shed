@@ -97,7 +97,19 @@ func runProvision(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(os.Stderr, "Still owed: %s. See: shed provision %s --status\n", strings.Join(d.Owed, ", "), name)
 		}
 	}
+	if provisionAccepted(d) {
+		printPlaceholderNotice(os.Stdout, client, name)
+	}
 	return nil
+}
+
+// provisionAccepted reports whether a provision ended with an accepted
+// answer (delivered, or partial: a problem or a failed write beside what was
+// written), after which shed provision prints the gate credentials the shed
+// holds only as placeholders (plan 045 O2, P15). A server with no delivery
+// record (nil) is asked too: its network route says.
+func provisionAccepted(d *config.ShedDelivery) bool {
+	return d == nil || d.State == delivery.StateDelivered || d.State == delivery.StatePartial
 }
 
 // deliveryStateText is a state as a person reads it.

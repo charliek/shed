@@ -1,7 +1,10 @@
 //! An in-process fake of the server side of the delivery transport, for the client's
 //! tests: plain HTTP/1.1 on 127.0.0.1, one connection per request (`Connection: close`).
 //! A stream is held until the test ends it; what is written on it is what the test
-//! pushes. Every stream opened and every answer posted is recorded.
+//! pushes. Every stream opened and every answer posted is recorded, with the versions
+//! header each carried. As a v3 server ([`Fake::speak_v3`]) it gives a stream whose
+//! `GET` names `3` the `X-Shed-Delivery-Version: 3` echo (P-B); by default it is a v2
+//! server, which echoes nothing (as an older server, or a stripped header, does).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -22,6 +25,10 @@ pub struct StreamRec {
     /// ([`Fake::start_tls`]); `None` on plain HTTP or with none.
     pub peer: Option<String>,
     pub at: std::time::Instant,
+    /// Each `X-Shed-Delivery-Versions` line the `GET` carried.
+    pub versions: Vec<String>,
+    /// Whether the `200` carried the v3 echo.
+    pub echoed: bool,
 }
 
 /// One answer posted.
@@ -33,6 +40,8 @@ pub struct PostRec {
     pub body: Vec<u8>,
     pub status: u16,
     pub peer: Option<String>,
+    /// Each `X-Shed-Delivery-Versions` line the post carried (none, by the contract).
+    pub versions: Vec<String>,
 }
 
 /// A scripted answer to the next stream or post: a status, a body and extra headers.
@@ -52,6 +61,8 @@ struct State {
     posts: Vec<PostRec>,
     live: Option<mpsc::UnboundedSender<Option<String>>>,
     counter: u64,
+    /// Behave as a v3 server: echo the version to a `GET` naming 3.
+    v3: bool,
 }
 
 /// A TLS fake's config, and the label of each client certificate (by its DER).
@@ -139,6 +150,13 @@ impl Fake {
             .unwrap()
             .stream_script
             .push_back(scripted(status, body, headers));
+    }
+
+    /// From now on, as a v3 server (`true`): a stream whose `GET` carries exactly one
+    /// well-formed `X-Shed-Delivery-Versions` naming 3 gets `X-Shed-Delivery-Version: 3`
+    /// on its `200`. As a v2 server (`false`, the default) no stream gets it.
+    pub fn speak_v3(&self, on: bool) {
+        self.state.lock().unwrap().v3 = on;
     }
 
     /// The next answer post is answered with `status` and `body`.
@@ -235,6 +253,32 @@ impl Head {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     }
+
+    /// Every line of header `name`, in order.
+    fn lines(&self, name: &str) -> Vec<String> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
+/// Whether a v3 server gives a stream v3 (P-B): exactly one line, a comma list of 1 to
+/// 16 numbers of 1 to 3 digits (no leading zero), no spaces, none twice, at most 64
+/// bytes, naming 3.
+fn names_v3(lines: &[String]) -> bool {
+    let [v] = lines else { return false };
+    let nums: Vec<&str> = v.split(',').collect();
+    v.len() <= 64
+        && nums.len() <= 16
+        && nums.iter().all(|n| {
+            (1..=3).contains(&n.len())
+                && !n.starts_with('0')
+                && n.bytes().all(|c| c.is_ascii_digit())
+        })
+        && nums.iter().collect::<std::collections::HashSet<_>>().len() == nums.len()
+        && nums.contains(&"3")
 }
 
 async fn read_head<S: AsyncRead + Unpin>(conn: &mut S) -> Option<(Head, Vec<u8>)> {
@@ -295,13 +339,20 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let bump = || changed.send_modify(|n| *n += 1);
     if head.method == "GET" && head.path == super::STREAM_PATH {
-        let scripted = state.lock().unwrap().stream_script.pop_front();
+        let (scripted, v3) = {
+            let mut st = state.lock().unwrap();
+            (st.stream_script.pop_front(), st.v3)
+        };
+        let versions = head.lines(super::HEADER_VERSIONS);
+        let echoed = v3 && names_v3(&versions) && scripted.is_none();
         let rec = |id: Option<String>| StreamRec {
             id,
             machine_id: head.header(super::HEADER_MACHINE_ID),
             machine_name: head.header(super::HEADER_MACHINE_NAME),
             peer: peer.clone(),
             at: std::time::Instant::now(),
+            versions: versions.clone(),
+            echoed,
         };
         if let Some(s) = scripted {
             state.lock().unwrap().streams.push(rec(None));
@@ -322,8 +373,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             st.live = Some(tx);
             id
         };
+        let echo = if echoed {
+            format!("{}: 3\r\n", super::HEADER_VERSION)
+        } else {
+            String::new()
+        };
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{}: {id}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{}: {id}\r\n{echo}Connection: close\r\n\r\n",
             super::HEADER_STREAM
         );
         if conn.write_all(header.as_bytes()).await.is_err() {
@@ -364,6 +420,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 body: rest,
                 status: s.status,
                 peer: peer.clone(),
+                versions: head.lines(super::HEADER_VERSIONS),
             });
             bump();
             if s.status == 204 {

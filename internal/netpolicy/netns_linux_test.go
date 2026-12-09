@@ -78,6 +78,12 @@ func TestMain(m *testing.M) {
 		os.Exit(helperTalk())
 	case "dnsq":
 		os.Exit(helperDNSQuery())
+	case "upstream":
+		os.Exit(helperUpstream())
+	case "guest":
+		os.Exit(helperGuest())
+	case "guesthold":
+		os.Exit(helperGuestHold())
 	}
 	os.Exit(m.Run())
 }
@@ -689,6 +695,21 @@ func (h *held) alive(t *testing.T) bool {
 func (h *held) state(t *testing.T) string {
 	t.Helper()
 	if _, err := io.WriteString(h.stdin, "probe\n"); err != nil {
+		t.Fatalf("hold helper: %v", err)
+	}
+	line, err := h.out.ReadString('\n')
+	if err != nil {
+		t.Fatalf("hold helper: %v", err)
+	}
+	return strings.TrimSpace(line)
+}
+
+// request asks the held request's helper for one more request on its
+// transport (helperGuestHold's events hold: holdRequest) and returns its
+// line.
+func (h *held) request(t *testing.T, path string) string {
+	t.Helper()
+	if _, err := io.WriteString(h.stdin, "request "+path+"\n"); err != nil {
 		t.Fatalf("hold helper: %v", err)
 	}
 	line, err := h.out.ReadString('\n')

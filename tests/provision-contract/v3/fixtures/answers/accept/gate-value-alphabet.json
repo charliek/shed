@@ -1,0 +1,27 @@
+{
+  "name": "gate-value-alphabet",
+  "description": "A value using every character a value may hold: A-Z a-z 0-9 . _ ~ + / = -.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "alpha",
+        "value": "AZaz09._~+/=-Zz9",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

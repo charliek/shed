@@ -1,0 +1,27 @@
+{
+  "name": "gate-wrong-type-rules",
+  "description": "rules is an object, not a list.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": {
+          "host": "api.model.example.test",
+          "header": "x-api-key",
+          "scheme": "raw"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "wrong_type"
+  }
+}

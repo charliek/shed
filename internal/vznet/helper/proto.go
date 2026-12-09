@@ -8,13 +8,16 @@ import (
 	"io"
 
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/gate/strictjson"
 )
 
 // ProtocolVersion is the server↔holder control protocol this build speaks.
 // The version is carried by hello: a holder answers a server of another
 // version unsupported_version and closes; a server refuses a holder of
-// another version (and stops its shed, V15).
-const ProtocolVersion = 1
+// another version (and stops its shed, V15). Version 2 (plan 045) adds a
+// gated state's credentials and ca and the credential names in status and
+// in set_shed_state's answer.
+const ProtocolVersion = 2
 
 // The calls, framed as 043's control channel frames them (one JSON object
 // per line, a request answered by a response with its id; control.Reader).
@@ -110,6 +113,9 @@ type ApplyResult struct {
 	Generation   uint64 `json:"generation"`
 	PolicyActive bool   `json:"policy_active"`
 	Error        string `json:"error,omitempty"`
+	// Credentials are the names of the gate credentials the child's gate
+	// holds a value for (plan 045); never a value.
+	Credentials []string `json:"credentials,omitempty"`
 }
 
 // VfkitIdentity is vfkit's process as the server spawned it (V14): its pid,
@@ -150,6 +156,10 @@ type Status struct {
 	// PolicyActive: a child runs, applied the stored state, and forwards.
 	PolicyActive bool           `json:"policy_active"`
 	Vfkit        *VfkitIdentity `json:"vfkit,omitempty"`
+	// Credentials are the names of the gate credentials the running
+	// child's gate holds a value for, as it reported them when it applied
+	// the stored state (plan 045); never a value.
+	Credentials []string `json:"credentials,omitempty"`
 }
 
 // StopResult answers stop: the child that was stopped and reaped, by its
@@ -210,7 +220,7 @@ func decodeStrict(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return err
+		return strictjson.Clean(err) // never a quoted value or name
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("trailing data after the value")

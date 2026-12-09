@@ -21,6 +21,15 @@ each `only` rule (server, backend, repo), that `delivery.preview`/`delivery.stat
 carry no value, that a request whose stream ended is never answered (no replay on the
 next stream), and that `delivery.set` round-trips. `shed.provision`, `shed.delivery`
 and `activity.server_list` run against the session app's mock.
+
+Contract v3 (plan 045): the stream's GET names the versions the app speaks; a v3
+request on a stream whose `200` echoed `3` is answered in v3, with the credentials
+`delivery.toml` binds at the gate (`[github] at_gate`, `[[api-keys.gate]]`) in its
+`gate`; a v2 request (an older server, or a v3 server's), and a v3 request on a stream
+whose echo was stripped, carry no gate value anywhere, the items holding one left out
+with a problem each (each answer labelled with its request's version). While any
+`[[api-keys.gate]]` entry is set, craze's `providers.toml` is held back with a fixed
+problem.
 """
 
 from __future__ import annotations
@@ -243,6 +252,135 @@ def test_a_request_is_answered_with_every_providers_items(settings):
                         timeout=10, what="the answer's outcome recorded")
     assert {i["target"] for i in recent()["items"]} >= {".ssh/id_ed25519",
                                                          "ENVSECRETS_PASSPHRASE"}
+
+
+# ---- contract v3: the versions header, and the gate (plan 045) ----
+
+GATE_ENTRY = """[[api-keys.gate]]
+variable = "EXAMPLE_API_KEY"
+host = "api.example.test"
+header = "Authorization"
+scheme = "bearer"
+"""
+CRAZE_HELD_BACK = ("api-keys.craze was left out: keys are held at the gate; craze in the "
+                   "shed takes them from the variables")
+GITHUB_HOSTS = ["github.com", "gist.github.com", "api.github.com", "codeload.github.com",
+                "uploads.github.com"]
+
+
+def _gate_settings(c: Ctx) -> None:
+    _write(c.settings, _settings(c.home, github_only="at_gate = true", api_only=GATE_ENTRY))
+
+
+def _holds(ans: dict, value: str) -> bool:
+    """Whether the posted answer holds `value`: in its bytes, or in a file's decoded
+    content."""
+    if value in ans["raw"] or base64.b64encode(value.encode()).decode() in ans["raw"]:
+        return True
+    return any(value in _content(i) for i in ans["body"]["items"] if i["kind"] == "file")
+
+
+def _reconnect(c: Ctx, *, v3: bool) -> dict:
+    """The mock as a v3 server (or not), and the app's next stream on it."""
+    n = len(c.mock.delivery_streams())
+    c.mock.delivery_v3 = v3
+    c.mock.end_delivery_stream()
+    c.mock.live_delivery_stream(timeout=30, after=n)
+    return c.mock.delivery_streams()[-1]
+
+
+@pytest.fixture
+def v3_mock(settings):
+    """The private mock as a v3 server for one cell, and back to v2 after it."""
+    c = settings
+    yield c, _reconnect(c, v3=True)
+    _reconnect(c, v3=False)
+
+
+def test_a_v3_request_sends_the_gate_and_a_v2_one_never_does(v3_mock):
+    """On a v3 stream (the GET named `2,3`; the mock echoed `3`) a v3 request's answer
+    is v3 and holds the bound credentials in `gate` with their rules (the items keep
+    the values: the server puts the placeholders in). A v2 request on that same stream
+    is answered in v2: no `gate`, no item holding a bound value, a problem for each."""
+    c, opened = v3_mock
+    _gate_settings(c)
+    assert opened["versions"] == ["2,3"] and opened["version"] == 3, opened
+    c.client.wait_until(lambda: _server(c.client).get("version") == 3, timeout=10,
+                        what="the stream's version shown as 3")
+    req = c.mock.push_delivery_request(repo="example/widgets", version=3)
+    ans = c.mock.await_delivery_answer(req["id"], timeout=30)
+    assert ans["versions"] == [], "an answer carries no versions header"
+    body = ans["body"]
+    assert (body["version"], body["id"]) == (3, req["id"])
+    gate = {g["name"]: g for g in body["gate"]}
+    assert set(gate) == {"github", "example-api-key"}, sorted(gate)
+    assert gate["github"]["value"] == GH_TOKEN
+    assert [(r["host"], r["header"], r["scheme"]) for r in gate["github"]["rules"]] == [
+        (h, "Authorization", "basic" if h in ("github.com", "gist.github.com") else "bearer")
+        for h in GITHUB_HOSTS]
+    assert all("username" not in r for r in gate["github"]["rules"])
+    assert gate["example-api-key"]["value"] == ENV_KEY
+    assert gate["example-api-key"]["rules"] == [
+        {"host": "api.example.test", "header": "Authorization", "scheme": "bearer"}]
+    items = _items(ans)
+    assert "github" in items and "api-keys.example_api_key" in items, sorted(items)
+    # craze's file is held back while a key is held at the gate (it could hold another).
+    assert "api-keys.craze" not in items, sorted(items)
+    assert [(p["provider"], p["code"], p["message"]) for p in body["problems"]] == [
+        ("api-keys", "missing_input", CRAZE_HELD_BACK)], body["problems"]
+    shown = json.dumps(c.client.call("delivery.status"))
+    for s in SENTINELS:
+        assert s not in shown, s
+
+    # The same stream, a v2 request: answered in v2, and no bound value goes.
+    req2 = c.mock.push_delivery_request(repo="example/widgets", version=2)
+    ans2 = c.mock.await_delivery_answer(req2["id"], timeout=30)
+    body2 = ans2["body"]
+    assert body2["version"] == 2 and "gate" not in body2, body2.keys()
+    for value in (GH_TOKEN, ENV_KEY):
+        assert not _holds(ans2, value), value
+    items2 = _items(ans2)
+    assert "github" not in items2 and "api-keys.example_api_key" not in items2, sorted(items2)
+    assert "ssh-key" in items2, "what holds no bound value goes"
+    assert "api-keys.craze" not in items2, sorted(items2)
+    left_out = [(p["provider"], p["code"]) for p in body2["problems"]]
+    assert ("github", "missing_input") in left_out, left_out
+    assert ("api-keys", "missing_input") in left_out, left_out
+
+
+def test_a_v2_server_gets_no_gate_value(settings):
+    """A server that echoes nothing (an older one) sends v2 requests: with the same
+    settings the answer is v2 and holds no bound value in any item."""
+    c = settings
+    _gate_settings(c)
+    opened = c.mock.delivery_streams()[-1]
+    assert opened["versions"] == ["2,3"] and opened["version"] == 2, opened
+    req = c.mock.push_delivery_request(repo="example/widgets")
+    ans = c.mock.await_delivery_answer(req["id"], timeout=30)
+    assert ans["body"]["version"] == 2 and "gate" not in ans["body"]
+    for value in (GH_TOKEN, ENV_KEY):
+        assert not _holds(ans, value), value
+    assert {"github", "api-keys.example_api_key"}.isdisjoint(_items(ans))
+
+
+def test_a_stripped_echo_sends_no_gate_value(settings):
+    """CONTRACT.md §3a: a source takes a stream as v3 only when its `200` echoed `3`.
+    A v3 request on a stream whose echo never arrived (stripped in transit) keeps its
+    label (the answer is v3) but sends no gate credential's value: no `gate`, no item
+    holding a bound value, and a `missing_input` problem for each left out."""
+    c = settings
+    _gate_settings(c)
+    assert c.mock.delivery_streams()[-1]["version"] == 2
+    req = c.mock.push_delivery_request(repo="example/widgets", version=3)
+    ans = c.mock.await_delivery_answer(req["id"], timeout=30)
+    body = ans["body"]
+    assert body["version"] == 3 and "gate" not in body, body.keys()
+    for value in (GH_TOKEN, ENV_KEY):
+        assert not _holds(ans, value), value
+    assert {"github", "api-keys.example_api_key"}.isdisjoint(_items(ans))
+    left_out = [(p["provider"], p["code"]) for p in body["problems"]]
+    assert ("github", "missing_input") in left_out, left_out
+    assert ("api-keys", "missing_input") in left_out, left_out
 
 
 def test_delivery_recent_lists_the_answers_with_no_value(settings):

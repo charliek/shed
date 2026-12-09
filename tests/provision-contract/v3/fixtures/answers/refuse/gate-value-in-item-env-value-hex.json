@@ -1,0 +1,38 @@
+{
+  "name": "gate-value-in-item-env-value-hex",
+  "description": "An env value holding the value as hex.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "466978747572652b56616c75652f4e6f743d412d43726564656e7469616c5f30377e7e7e",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "name": "gate-overlap-self-file",
+  "description": "A file in which one value overlaps itself (its first three bytes are its last three).",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "cfg",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/cfg",
+        "mode": "0600",
+        "content": "az1YWVotRml4dHVyZS0wMDAwWFlaLUZpeHR1cmUtMDAwMFhZWgo=",
+        "fingerprint": "cfg-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "self",
+        "value": "XYZ-Fixture-0000XYZ",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

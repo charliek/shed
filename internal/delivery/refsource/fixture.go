@@ -30,7 +30,11 @@ type AnswerFixture struct {
 	AnswerText   *string         `json:"answer_text,omitempty"`
 	AnswerBase64 *string         `json:"answer_base64,omitempty"`
 	Fill         []Fill          `json:"fill,omitempty"`
-	Expect       Expect          `json:"expect"`
+	// Placeholders (version 3, optional) are the placeholders the shed
+	// already has, by gate credential name: the judge gives those
+	// credentials these, and any other a fresh one.
+	Placeholders map[string]string `json:"placeholders,omitempty"`
+	Expect       Expect            `json:"expect"`
 }
 
 // Fill sets items[Item].content to the padded standard base64 of Bytes
@@ -130,6 +134,15 @@ func (f *AnswerFixture) Body(requestID string) ([]byte, error) {
 	return body, nil
 }
 
+// RequestHeaders is the header lines the source sent to open the stream
+// (none when the transcript gives none).
+func (t *Transcript) RequestHeaders() map[string][]string {
+	if t.Request == nil {
+		return nil
+	}
+	return t.Request.Headers
+}
+
 // fill decodes answer (numbers kept as written), sets each filled item's
 // content and encodes it again.
 func fill(answer json.RawMessage, fills []Fill) ([]byte, error) {
@@ -163,7 +176,13 @@ func fill(answer json.RawMessage, fills []Fill) ([]byte, error) {
 type Transcript struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
-	Response    struct {
+	// Request (version 3, optional) is what the source sent to open the
+	// stream: each header as its lines (a header sent twice is two lines).
+	// Absent, it sent none of the contract's.
+	Request *struct {
+		Headers map[string][]string `json:"headers"`
+	} `json:"request,omitempty"`
+	Response struct {
 		Status  int               `json:"status"`
 		Headers map[string]string `json:"headers"`
 	} `json:"response"`

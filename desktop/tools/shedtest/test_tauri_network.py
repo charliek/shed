@@ -261,7 +261,7 @@ def test_audit_on_is_a_warning(r: Rig):
 
 
 @pytest.mark.parametrize("state,reason,lead", [
-    ("refused", 'policy: the field "paths" needs TLS termination',
+    ("refused", 'policy: an entry with paths or methods must name an exact host, not a wildcard',
      "The gate refused this shed's rules, so the shed is closed"),
     ("down", "the gate does not hold this server's current state",
      "The gate is not running for this shed, so the shed is closed"),

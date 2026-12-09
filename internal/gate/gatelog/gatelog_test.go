@@ -265,3 +265,21 @@ func TestNewerGap(t *testing.T) {
 		}
 	})
 }
+
+// A terminated request's method, credential names and rule (plan 045 G12)
+// reach the API's line.
+func TestTerminatedRequestFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	r := rec("box", created, "allow", "api.example.test")
+	r.Protocol, r.Port, r.Reason = gate.ProtoTLS, 443, gate.ReasonInRules
+	r.Method, r.Credential, r.Rule = "POST", "forge,model", "/acme/*"
+	write(t, path, r)
+	q := gatelog.Query{Shed: gatelog.Incarnation{Name: "box", CreatedAt: created}, Limit: 10}
+	lines, _, _, err := gatelog.Read(context.Background(), path, q, gatelog.Budget)
+	if err != nil || len(lines) != 1 {
+		t.Fatalf("%v %d", err, len(lines))
+	}
+	if l := lines[0]; l.Method != "POST" || l.Credential != "forge,model" || l.Rule != "/acme/*" {
+		t.Fatalf("line %+v", l)
+	}
+}

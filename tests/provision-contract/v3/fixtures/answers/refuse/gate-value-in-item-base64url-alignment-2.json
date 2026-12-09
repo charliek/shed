@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-base64url-alignment-2",
+  "description": "The value in URL-safe base64 with no padding, 2 bytes into what was encoded.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "leak",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/leak/leak",
+        "mode": "0600",
+        "content": "dG9rZW49ZUhsR2FYaDBkWEpsSzFaaGJIVmxMMDV2ZEQxQkxVTnlaV1JsYm5ScFlXeGZNRGQtZm40Cg==",
+        "fingerprint": "leak-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

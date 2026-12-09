@@ -1,0 +1,30 @@
+{
+  "name": "gate-wrong-type-username",
+  "description": "A username that is a number.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "git.example.test",
+            "header": "Authorization",
+            "scheme": "basic",
+            "username": 7
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "wrong_type"
+  }
+}

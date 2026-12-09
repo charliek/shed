@@ -190,6 +190,11 @@ jobs:
       - run: go test -v ./...
         env:
           SHED_REQUIRE_SSHD: "1"
+      # Plan 045 criterion 12: the release-shaped builds (no tags) of
+      # shed-server, shed-gate and shed hold no gatetest seam, fake upstream
+      # or no-substitution switch; tagged builds are the controls.
+      - name: Release builds carry no gate test seam
+        run: make check-release-symbols
       # The one exception to the sdk rule above: sdk/bootstrap's text checks
       # against the Rust source (shed-source's bootstrap) run no ssh, so they run here, and nothing else
       # of the sdk module does. TestNoSSHIdentitiesTextMatchesRust reads the

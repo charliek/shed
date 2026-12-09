@@ -1,0 +1,49 @@
+{
+  "name": "gate-overlap-value-and-hex-form",
+  "description": "A value as written overlapping another value's hex form (its last four bytes are the hex's first four).",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "Fixture-One-0000466978747572652d54776f2d32323232",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "one",
+        "value": "Fixture-One-00004669",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "two",
+        "value": "Fixture-Two-2222",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

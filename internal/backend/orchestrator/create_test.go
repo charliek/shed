@@ -170,8 +170,8 @@ func createAll(ctx context.Context, b *mockBackend, req config.CreateShedRequest
 	if err != nil {
 		return nil, err
 	}
-	if got := pending.Run(ctx, b.local(req)); got == nil {
-		return shed, nil
+	if _, err := pending.Run(ctx, b.local(req)); err != nil {
+		return nil, err
 	}
 	return shed, nil
 }

@@ -311,16 +311,17 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Expand repo shorthand (e.g., "owner/repo" -> "git@github.com:owner/repo.git")
-	// and validate the resulting URL
-	req.Repo = config.ExpandRepoShorthand(req.Repo)
-	if err := config.ValidateGitRepoURL(req.Repo); err != nil {
+	// Validate the repository as its shorthand expands (e.g., "owner/repo"
+	// -> "git@github.com:owner/repo.git"); the expansion itself waits for
+	// the network mode (a gated shed's is the HTTPS URL, below).
+	if err := config.ValidateGitRepoURL(config.ExpandRepoShorthand(req.Repo)); err != nil {
 		writeError(w, http.StatusBadRequest, config.ErrInvalidRepoURL, err.Error())
 		return
 	}
 
 	// The stored server-mount selection (explicit, so it is honoured on
-	// every later start).
+	// every later start). An admin's gated shed narrows it once the network
+	// mode is known, below.
 	sel, ok := s.resolveMountSelection(w, caller, &req)
 	if !ok {
 		return
@@ -347,6 +348,22 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Network = network
 	req.NetworkRules = rules
+	// A gated shed's credentials reach it as gate credentials only (plan 045
+	// P6): a server mount such as ~/.config/gh would put the server's own
+	// credentials in the guest, which the gate passes because they are not
+	// the placeholder. So an admin who omits mounts stores none here, as a
+	// user who is not an admin already does; an explicit list is honoured,
+	// and a service client's omitted mounts stay its policy's server_mounts.
+	if network == config.NetworkProfileGated && req.Mounts == nil && !caller.IsClient() {
+		req.ResolvedMounts = config.SelectedMounts(nil)
+	}
+	// Now the mode is known: a gated shed's owner/repo shorthand is the
+	// HTTPS URL (plan 045 G13, A16); explicit URLs are kept as given.
+	req.Repo = config.ExpandRepoShorthandFor(req.Repo, network == config.NetworkProfileGated)
+	if err := config.ValidateGitRepoURL(req.Repo); err != nil {
+		writeError(w, http.StatusBadRequest, config.ErrInvalidRepoURL, err.Error())
+		return
+	}
 	// A mode the backend enforces but cannot now (a gated shed on a server
 	// whose gate cannot run) is a plain 503 here, before a streamed create
 	// commits its 200 (the stream would carry it only as an error event).

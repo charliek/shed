@@ -1,0 +1,29 @@
+{
+  "name": "gate-bad-host-inner-star",
+  "description": "A rule host with a star inside a label: a rule names one exact host.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "k",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "api*.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_bad_host"
+  }
+}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/charliek/shed/internal/netpolicy"
 	"github.com/charliek/shed/internal/stallwatch"
 	"github.com/vishvananda/netlink"
@@ -187,6 +188,10 @@ func newNetworkPolicy(cfg *config.FirecrackerConfig, serverCfg *config.ServerCon
 		// The gate's own traffic, held to the blocked ranges after NAT.
 		GateUID:       egress.uid,
 		GateUpstreams: egress.upstreams,
+		// A gatetest build's fake upstreams (plan 045 C5): none in any
+		// other build (gatetest.Upstreams is empty there, and the render
+		// leaves the field out).
+		GateTestUpstreams: gatetest.Upstreams(serverCfg.GateTest()),
 	}, netpolicy.ExecRunner{Bin: "nft"}, def)
 }
 
@@ -1141,7 +1146,7 @@ func (c *Client) ensureGuardedForStart(ctx context.Context, meta *Metadata) (err
 	if p == netpolicy.Gated {
 		// Its policy is at the gate, acknowledged, before its TAP comes up
 		// (the gate starts with the first gated shed).
-		if err := c.gateAdd(ctx, meta); err != nil {
+		if err := c.gateAdd(ctx, meta, false); err != nil {
 			return fmt.Errorf("start %s: %w", meta.Name, err)
 		}
 		c.raiseStartingGatedTAP(meta)

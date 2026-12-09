@@ -458,7 +458,7 @@ func startE2EServer(t *testing.T, ops *e2eIdentity) (*e2eServer, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeOnPublication(s.rt, sshServer)
+	onPublication(s.rt, sshServer, nil)
 	lookup.StartRefresh(ctx)
 
 	caCert, caKey := caCertPaths(serverStateDir(cfg))

@@ -269,10 +269,14 @@ def require_no_monitor(run: Run, ident: SID.Identity) -> None:
 def require_launcher(run: Run) -> str:
     """The third server's launcher, checked on the host: under the private
     root by its real path, a regular executable of root or the SSH user,
-    writable by nobody else. Unset, the case skips."""
+    writable by nobody else. Unset, the case FAILS: a configured run (its
+    required variables set) never hides a selected case behind a skip
+    (deselect the case to leave it out)."""
     t = run.target
     if not t.launcher:
-        pytest.skip("SHED_GATED_LAUNCHER is unset (the restart cases start the server only through it)")
+        pytest.fail("SHED_GATED_LAUNCHER (SHED_GATECRED_FC_LAUNCHER for the credential suite) is unset: this case "
+                    "restarts the server, which it does only through the launcher; set it, or deselect the case",
+                    pytrace=False)
     root_real = SID.parse_realpaths(host(run, SID.realpaths_command([t.private_root])).stdout).get(t.private_root, "")
     r = host(run, SID.launcher_check_command(t.launcher))
     problem = SID.launcher_problem(r.stdout, t.launcher, root_real) if root_real else \

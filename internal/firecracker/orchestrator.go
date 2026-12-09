@@ -382,8 +382,9 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		User:           req.User,
 		// Where the user came from, by the configuration now.
 		UserOrigin: b.c.serverCfg.UserOrigin(req.User),
-		// Always explicit for a new shed; nil (a non-API caller) is "all".
-		MountSelection: config.EffectiveMountSelection(req.ResolvedMounts),
+		// Always explicit for a new shed; nil (a non-API caller) is "all",
+		// or none for a gated shed (plan 045 P6).
+		MountSelection: config.NewShedMountSelection(req.ResolvedMounts, string(net.profile)),
 		NetworkProfile: string(net.profile),
 		// The names alone, for a gated shed only: its policy is resolved
 		// from the server's config when it starts.
@@ -397,6 +398,13 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 
 	cleanup.Register("delete instance dir", func() error {
 		return meta.Delete(b.c.cfg.InstanceDir)
+	})
+	// Runs before the instance dir goes (a rollback runs last first): a
+	// failed create keeps no gate credential or value of the shed in the
+	// server's memory (branch review, neon #10).
+	cleanup.Register("forget gate credentials", func() error {
+		b.c.gcred.Forget(incOf(meta))
+		return nil
 	})
 	if err := meta.Save(b.c.cfg.InstanceDir); err != nil {
 		return nil, fmt.Errorf("failed to save metadata: %w", err)
@@ -469,6 +477,12 @@ func (b *fcCreator) FinalizeStartedVM(ctx context.Context, metaRaw orchestrator.
 	return nil
 }
 
+// PrepareGuest installs a gated shed's gate CA when its rule sets
+// terminate a host (orchestrator.GuestPreparer; plan 045 G6).
+func (b *fcCreator) PrepareGuest(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) error {
+	return b.c.prepareGuestGate(ctx, metaRaw.(*fcMetaHandle).meta)
+}
+
 // MountLocalDir mounts each project directory (--local-dir / --add-dir) via
 // 9P when set; no-op otherwise. Each 9P server runs in-process on the host; we
 // start them after VM boot, then ask the guest to mount each.
@@ -515,6 +529,12 @@ func (b *fcCreator) SetupCredentials(ctx context.Context, req config.CreateShedR
 	b.c.credMgr.SetupCredentials(ctx, agent, req.Name, dirCreds, b.c.mount9PCredentialFunc(req.Name), vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
 }
 
+// GateBoot is the new shed's boot for its gate credentials
+// (orchestrator.GateBooter), read under the create's lock.
+func (b *fcCreator) GateBoot(metaRaw orchestrator.MetadataHandle) uint64 {
+	return b.c.gcred.Boot(incOf(metaRaw.(*fcMetaHandle).meta))
+}
+
 // ResetGeneration is the new shed's reset generation (orchestrator).
 func (b *fcCreator) ResetGeneration(metaRaw orchestrator.MetadataHandle) uint64 {
 	return metaRaw.(*fcMetaHandle).meta.ResetGen
@@ -531,8 +551,18 @@ func (b *fcCreator) CloneRepo(ctx context.Context, req config.CreateShedRequest,
 	backend.Phase(ctx, "repo")
 	backend.Status(ctx, "Cloning repository...")
 	return vmutil.CloneStep(ctx, agent, req.Repo, func(ctx context.Context) error {
-		return vmutil.CloneRepo(ctx, agent, b.c.serverCfg, req.Repo, req.ServerEnvWithheld(meta.Owner), nil)
+		return vmutil.CloneRepo(ctx, agent, b.c.serverCfg, req.Repo, cloneServerEnvWithheld(req, meta), nil)
 	})
+}
+
+// cloneServerEnvWithheld reports whether the clone of the shed meta records
+// is given none of the server's env_file variables: as the request says
+// (ServerEnvWithheld), and for a shed the create made gated whatever the
+// request's network named (its "" is the server's default_profile, which
+// AllocateNetwork resolved into meta), plan 045 P6.
+func cloneServerEnvWithheld(req config.CreateShedRequest, meta *Metadata) bool {
+	return req.ServerEnvWithheld(meta.Owner) ||
+		config.EffectiveNetworkProfile(meta.NetworkProfile) == config.NetworkProfileGated
 }
 
 // RunProvisioning runs the shed's hooks as the install step.

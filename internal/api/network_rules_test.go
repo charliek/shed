@@ -449,3 +449,28 @@ func TestClientRuleNamesRevealNoCatalog(t *testing.T) {
 		t.Errorf("the answers differ by whether the set exists:\n%s", strings.Join(bodies, "\n"))
 	}
 }
+
+// Plan 045 G13, A16: a gated shed's owner/repo shorthand is the HTTPS URL,
+// an open shed's stays the SSH URL, and an explicit URL is kept as given
+// for either.
+func TestRepoShorthandByMode(t *testing.T) {
+	for _, tc := range []struct {
+		network, repo, want string
+	}{
+		{"gated", "example/box", "https://github.com/example/box.git"},
+		{"open", "example/box", "git@github.com:example/box.git"},
+		{"gated", "git@github.com:example/box.git", "git@github.com:example/box.git"},
+		{"gated", "https://git.example.test/example/box.git", "https://git.example.test/example/box.git"},
+	} {
+		be := newClientFakeBackend()
+		s, router := clientTestServer(t, gatedFake{be}, ciTestPolicy())
+		s.cfg.Network = &config.NetworkConfig{DefaultRules: []string{"github"}}
+		body := fmt.Sprintf(`{"name":"a1","network":%q,"repo":%q}`, tc.network, tc.repo)
+		if r := do(router, adminLeaf(), "POST", "/api/sheds", body); r.code != http.StatusCreated {
+			t.Fatalf("%s %s: create = %d %s", tc.network, tc.repo, r.code, r.body)
+		}
+		if got := lastCreated(t, be).Repo; got != tc.want {
+			t.Errorf("%s %s: backend saw repo %q, want %q", tc.network, tc.repo, got, tc.want)
+		}
+	}
+}

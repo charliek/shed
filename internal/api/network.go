@@ -152,7 +152,8 @@ func apiRuleSet(set config.RuleSet, replaced []string) config.NetworkRuleSet {
 func apiRuleEntries(entries []policy.Entry) []config.NetworkRuleEntry {
 	out := make([]config.NetworkRuleEntry, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, config.NetworkRuleEntry{Host: e.Host, Ports: slices.Clone(e.Ports)})
+		out = append(out, config.NetworkRuleEntry{Host: e.Host, Ports: slices.Clone(e.Ports),
+			Paths: slices.Clone(e.Paths), Methods: slices.Clone(e.Methods)})
 	}
 	return out
 }
@@ -190,6 +191,9 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 			}
 			resp.Fence = &config.ShedFenceState{State: state, Reason: reason}
 		}
+	}
+	if gc, ok := backend.GateCredentialReporterOf(s.backend); ok {
+		resp.GateCredentials = gc.GateCredentialLines(sh)
 	}
 	if !config.ValidNetworkProfile(resp.Mode) {
 		resp.PolicyError = fmt.Sprintf("the stored network mode %q is not one this server knows; the shed is fenced as none (everything it sends is refused) until its record is repaired", resp.Mode)

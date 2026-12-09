@@ -204,6 +204,9 @@ pub fn describe() -> Vec<Descriptor> {
             fields: vec![
                 Field::new("gh", Text, Machine, "gh program",
                     "The gh this machine asks for your token and login: a name on your PATH (gh when unset) or an absolute path."),
+                Field::new("at_gate", Switch, Machine, "Keep the token at the gate",
+                    "The shed gets a placeholder; the shed's gate puts the token on requests to GitHub's hosts. On a server without the gate, the token is not delivered.")
+                    .default(FieldDefault::Switch(false)),
                 Field::new("token", Secret, Service, "Token",
                     "A fine-grained personal access token.")
                     .required(),
@@ -219,10 +222,27 @@ pub fn describe() -> Vec<Descriptor> {
             lands: "~/.craze/native/providers.toml (0600); one environment variable each",
             fields: vec![
                 Field::new("craze_providers", Switch, Machine, "craze's providers.toml",
-                    "Deliver ~/.craze/native/providers.toml from this machine.")
+                    "Deliver ~/.craze/native/providers.toml from this machine. While any key is held at the gate it is not delivered: craze in the shed takes its keys from the variables.")
                     .default(FieldDefault::Switch(true)),
                 Field::new("env_files", List, Machine, "Env files",
                     "Files of KEY=VALUE lines on this machine, each readable by you only (0600)."),
+                Field::new("gate", List, Machine, "Keys at the gate",
+                    "Variables of the env files whose values stay at the shed's gate: the shed gets a placeholder. On a server without the gate, they are not delivered.")
+                    .entry(
+                        vec![
+                            Field::new("variable", Text, Machine, "Variable",
+                                "Its name in the env files. ANTHROPIC_API_KEY, OPENAI_API_KEY and CODEX_API_KEY need nothing else.")
+                                .required(),
+                            Field::new("host", Text, Machine, "Host",
+                                "The one host its value may go to (with header and scheme; none for a preset)."),
+                            Field::new("header", Text, Machine, "Header",
+                                "The request header its value goes in."),
+                            Field::new("scheme", Text, Machine, "Scheme",
+                                "bearer, basic or raw: how its value is written in the header.")
+                                .choices(&["bearer", "basic", "raw"]),
+                        ],
+                        false,
+                    ),
                 Field::new("env", List, Service, "Variables", "One environment variable each.")
                     .entry(
                         vec![
@@ -295,23 +315,35 @@ mod tests {
         fn on(f: &Field) -> bool {
             f.default != Some(FieldDefault::Switch(true))
         }
+        // A text value each field's own rule allows (a variable is upper
+        // case, a gate host a host name, a header a header name).
+        fn text(f: &Field) -> &'static str {
+            match (f.choices.first(), f.key) {
+                (Some(c), _) => c,
+                (None, "variable") => "EXAMPLE_API_KEY",
+                (None, "host") => "api.example.test",
+                (None, "header") => "x-api-key",
+                (None, _) => "x",
+            }
+        }
         fn sample(f: &Field) -> String {
             match f.kind {
                 FieldKind::Switch => on(f).to_string(),
                 FieldKind::Path => "\"~/x\"".into(),
-                FieldKind::Text => format!("\"{}\"", f.choices.first().copied().unwrap_or("x")),
+                FieldKind::Text => format!("\"{}\"", text(f)),
                 FieldKind::List if f.entry.is_empty() => "[\"~/x\"]".into(),
                 FieldKind::List => {
-                    let parts: Vec<String> = f
+                    let mut parts: Vec<String> = f
                         .entry
                         .iter()
                         .filter(|e| e.place.on_machine())
                         .map(|e| format!("{} = {}", e.key, sample(e)))
                         .collect();
-                    format!(
-                        "[{{ {}, only = {{ servers = [\"x\"] }} }}]",
-                        parts.join(", ")
-                    )
+                    // Only a scoped list's entries have an `only`.
+                    if f.scoped {
+                        parts.push("only = { servers = [\"x\"] }".into());
+                    }
+                    format!("[{{ {} }}]", parts.join(", "))
                 }
                 FieldKind::Secret | FieldKind::File => unreachable!("not on a machine"),
             }
@@ -331,6 +363,22 @@ mod tests {
             // A key no descriptor names is refused.
             let text = format!("[{}]\nenabled = true\nnot_a_field = 1\n", d.name);
             assert!(Settings::parse(&text).is_err(), "{text}");
+            // So is one in an entry of a list, and `only` in an entry of a
+            // list whose entries have none.
+            for f in d.machine_fields().filter(|f| !f.entry.is_empty()) {
+                let sampled = sample(f);
+                let inner = &sampled[2..sampled.len() - 2];
+                for extra in ["not_a_field = 1", "only = { servers = [\"x\"] }"] {
+                    if extra.starts_with("only") && f.scoped {
+                        continue;
+                    }
+                    let text = format!(
+                        "[{}]\nenabled = true\n{} = [{{ {inner}, {extra} }}]\n",
+                        d.name, f.key
+                    );
+                    assert!(Settings::parse(&text).is_err(), "{text}");
+                }
+            }
         }
     }
 

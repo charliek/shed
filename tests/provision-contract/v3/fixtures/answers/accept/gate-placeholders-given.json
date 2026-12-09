@@ -1,0 +1,94 @@
+{
+  "name": "gate-placeholders-given",
+  "description": "The shed already has a placeholder for model-key (placeholders): the judge gives it that one, and forge, a new name, a fresh one.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "forge",
+        "provider": "github",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/gh/hosts.yml",
+        "mode": "0600",
+        "content": "Z2l0LmV4YW1wbGUudGVzdDoKICAgIHVzZXJzOgogICAgICAgIGFkYS1leGFtcGxlOgogICAgICAgICAgICBvYXV0aF90b2tlbjogZ2hwX0ZpeHR1cmVUb2tlbk5vdEFDcmVkZW50aWFsMDAwMQogICAgZ2l0X3Byb3RvY29sOiBodHRwcwogICAgb2F1dGhfdG9rZW46IGdocF9GaXh0dXJlVG9rZW5Ob3RBQ3JlZGVudGlhbDAwMDEKICAgIHVzZXI6IGFkYS1leGFtcGxlCg==",
+        "fingerprint": "forge-fp"
+      },
+      {
+        "name": "git-config",
+        "provider": "git-config",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/git/config",
+        "mode": "0600",
+        "content": "W2NyZWRlbnRpYWwgImh0dHBzOi8vZ2l0LmV4YW1wbGUudGVzdCJdCgloZWxwZXIgPQoJaGVscGVyID0gIWdoIGF1dGggZ2l0LWNyZWRlbnRpYWwKW2NyZWRlbnRpYWwgImh0dHBzOi8vZ2lzdC5naXQuZXhhbXBsZS50ZXN0Il0KCWhlbHBlciA9CgloZWxwZXIgPSAhZ2ggYXV0aCBnaXQtY3JlZGVudGlhbAo=",
+        "fingerprint": "git-config-fp"
+      },
+      {
+        "name": "api-keys.example_model_key",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_MODEL_KEY",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "fingerprint": "api-keys-example_model_key-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "forge",
+        "value": "ghp_FixtureTokenNotACredential0001",
+        "rules": [
+          {
+            "host": "git.example.test",
+            "header": "Authorization",
+            "scheme": "basic",
+            "username": "ada-example"
+          },
+          {
+            "host": "gist.git.example.test",
+            "header": "Authorization",
+            "scheme": "basic",
+            "username": "ada-example"
+          },
+          {
+            "host": "api.git.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "codeload.git.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          },
+          {
+            "host": "uploads.git.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      },
+      {
+        "name": "model-key",
+        "value": "sk-fixture-model-key-not-a-key-0001",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "placeholders": {
+    "model-key": "shedgate_abcdefghijklmnopqrstuvwxyz234567"
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

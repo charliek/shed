@@ -79,11 +79,14 @@ sign_commits = true                 # git signs commits with this key
 [github]
 enabled = true
 gh = "/opt/homebrew/bin/gh"         # optional; default "gh" on the PATH
+at_gate = false                     # optional; true holds the token at the gate
 
 [api-keys]
 enabled = true
 craze_providers = true              # optional; default true
 env_files = ["~/.config/shed/keys.env"]
+[[api-keys.gate]]                   # optional; hold this key at the gate
+variable = "ANTHROPIC_API_KEY"      # a preset names its host, header and form
 
 [envsecrets-login]
 enabled = true
@@ -102,6 +105,20 @@ base = "project"                    # "home" (default) or "project"
 mode = "0400"                       # "0600" (default) or "0400"
 only = { repos = ["example/widgets"] }
 ```
+
+### Holding a credential at the gate
+
+`at_gate = true` under `[github]`, and a `[[api-keys.gate]]` entry per key, mark a credential to be held at the gate: a gated shed gets a placeholder and the gate adds the value on its way to the hosts the credential names. The presets are `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `CODEX_API_KEY`; any other variable also needs `host`, `header` and `scheme`. See [Credentials at the gate](../guides/credentials-at-the-gate.md#set-it-up-on-the-desktop).
+
+The Credentials view has a switch, **Keep the token at the gate**, on GitHub, and a list, **Keys at the gate**, on API keys, with one entry per variable (**Variable**, and for a variable that is not a preset **Host**, **Header** and **Scheme**). Preview and Check say which delivery version they were built in: for v3, "values kept at the gate reach the shed as placeholders"; for v2, "no gate: items holding a value kept at the gate are left out".
+
+The app sends gate values only when the server confirmed version 3 on the stream (the `X-Shed-Delivery-Version: 3` echo on the `200`). A server that does not speak provision contract v3, or a stream whose echo was lost, is answered as for v2: those items are **left out**, never the value, and the preview shows a problem for each, in the form `<item> was left out: it holds a value bound at the gate, and this request (delivery v2) has no gate`.
+
+A variable named under `[[api-keys.gate]]` that no env file sets binds nothing and is a problem. Craze's `providers.toml` is held back whenever any `[[api-keys.gate]]` entry is set, with the problem `api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables`: the file is opaque to the app, so it could hold a key no env file accounts for. When craze has no such file, the app reports that it does not exist instead, as it does without gate entries; set `craze_providers = false` to drop that problem. A key in an env file the app refuses to bind (too large, readable by others, or not UTF-8) is still protected: its value is never sent in any item.
+
+The protection does not depend on scope. When a request falls outside the `only` rules of `api-keys` (or of `github` with `at_gate = true`), that provider delivers nothing, but the app still reads the values it marks (the env files' marked variables, or the token from `gh auth token`), so a `files` entry that copies the env file or gh's `hosts.yml` is left out. Within one answer each file is read once, as the file its path named when the answer first read it (so a link and its target are one file): if you rewrite, create or relink an env file while a delivery is being built, every provider sees the same contents, so the key bound at the gate is the key any copy holds. With `at_gate = true`, every token in gh's `hosts.yml` is protected too, for every host and account in it, not only the one `gh auth token` gives. The app finds that file as gh does, from the app's own environment (`GH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gh`, else `~/.config/gh`), and also reads every `files` entry that copies a file named `hosts.yml`. A copy of gh's file under another name, made outside the app, is not recognised.
+
+A marked line is protected in the shapes other dotenv readers accept, even where the app does not bind it: a byte order mark at the start of the file, lines ended by a lone carriage return, `export`, a quoted name (`"KEY"=value`), quoted values (`"`, `'` or a backtick), an inline comment (`KEY="value" # prod`), a trailing `;`, and `KEY: value`. The bare key is protected in each, so another item that holds it is left out. The same holds when the request's time runs out before `api-keys` can start: it still reads its env files (a short local read) and protects their marked keys. `github` with `at_gate = true` needs `gh auth token` for that. When it cannot be run (no `gh`, a failure, a timeout, or the time already up: the app runs no command after that), the token cannot be kept out of other items, so no item is delivered at all, with a problem from `github` (`timed_out` when the time ran out, else `unreadable`). A `gh` that answers that it is signed out is an answer, and the rest is delivered.
 
 A passphrase command runs as an argv with no shell, in its own process group, with a time and output bound, and its output never reaches a message. The app never shows a stored command.
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/miekg/dns"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -198,6 +199,8 @@ func New(cfg Config) (*Stack, error) {
 		Unreachable:            []netip.Prefix{Subnet},
 		Audit:                  cfg.Audit,
 		Logf:                   logf,
+		// Only a gatetest build has any (plan 045 G16).
+		UpstreamExtraRoots: gatetest.Roots(),
 	}
 	if cfg.gateConfig != nil {
 		cfg.gateConfig(&gcfg)
@@ -904,4 +907,10 @@ func (b *bucket) take(now time.Time) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// CredentialNames are the names of the gate credentials the shed's gate
+// holds a value for, sorted (plan 045); never a value.
+func (st *Stack) CredentialNames() []string {
+	return st.gate.Status()[GuestIP].Credentials
 }

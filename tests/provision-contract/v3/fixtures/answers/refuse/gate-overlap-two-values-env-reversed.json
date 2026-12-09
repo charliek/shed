@@ -1,0 +1,49 @@
+{
+  "name": "gate-overlap-two-values-env-reversed",
+  "description": "The same answer with the gate credentials in the other order: the same verdict.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "k",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_KEY",
+        "value": "Fixture-One-0000AAAAFixture-Two-2222",
+        "fingerprint": "k-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "two",
+        "value": "AAAAFixture-Two-2222",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      },
+      {
+        "name": "one",
+        "value": "Fixture-One-0000AAAA",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

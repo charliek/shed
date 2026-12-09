@@ -99,6 +99,12 @@ pub struct ProblemDraft {
     pub code: ProblemCode,
     /// For people.
     pub message: String,
+    /// Whether what went wrong left values the settings mark for the gate
+    /// unread (a command that could not be run, a read refused past the
+    /// budget): the builder then asks [`Provider::protect`], and leaves
+    /// every item out when that cannot read them either
+    /// ([`Contribution::marks_unread`]). Never sent.
+    pub leaves_marks_unread: bool,
 }
 
 impl ProblemDraft {
@@ -107,7 +113,14 @@ impl ProblemDraft {
         ProblemDraft {
             code,
             message: message.into(),
+            leaves_marks_unread: false,
         }
+    }
+
+    /// This problem, saying it left marked values unread when `unread`.
+    pub fn leaving_marks_unread(mut self, unread: bool) -> ProblemDraft {
+        self.leaves_marks_unread |= unread;
+        self
     }
 }
 
@@ -156,9 +169,25 @@ pub struct Contribution {
     pub git_config: Vec<GitSection>,
     /// What it could not deliver.
     pub problems: Vec<ProblemDraft>,
+    /// Values it binds at the shed's gate rather than writing them into the
+    /// shed: sent in a v3 answer's `gate`; on a v2 request, every item
+    /// holding one is left out instead (the builder sees to both).
+    pub gate: Vec<crate::gate::GateCredential>,
+    /// Every value the settings mark for the gate that it read, bound or
+    /// not (R0): no item holding one is sent, unless the answer sends that
+    /// value in `gate` (v3), and no problem holds one.
+    pub protected: crate::gate::Protected,
 }
 
 impl Contribution {
+    /// Whether it could not finish reading the values its settings mark for
+    /// the gate: one of its problems says so
+    /// ([`ProblemDraft::leaves_marks_unread`]). A provider that read all it
+    /// marks, whatever else failed, says no such thing.
+    pub fn marks_unread(&self) -> bool {
+        self.problems.iter().any(|p| p.leaves_marks_unread)
+    }
+
     /// A contribution of one problem and nothing else.
     pub fn problem(code: ProblemCode, message: impl Into<String>) -> Contribution {
         Contribution {
@@ -180,6 +209,23 @@ pub trait Provider {
 
     /// What it has for the shed `ctx` describes, read through `reader`.
     fn provide(&self, ctx: &Context<'_>, reader: &dyn Reader) -> Contribution;
+
+    /// What it protects when the builder does not ask it to provide (its
+    /// `only` leaves the delivery out, or the budget ran out before it could
+    /// start): every value its settings mark for the gate, read as
+    /// [`Provider::provide`] reads it, so no other provider's item carries
+    /// one (R0) whatever this provider's scope. The builder also asks one
+    /// that ran but could not finish reading what it marks
+    /// ([`Contribution::marks_unread`]). A local file may be read past the budget (a bounded read); a
+    /// command may not. `None` says it marks values it could not read (its
+    /// command could not be run, or not in time): the builder then leaves
+    /// out every item, since any could hold one (fail closed). The default
+    /// protects nothing: a provider that marks nothing for the gate has
+    /// nothing to protect.
+    fn protect(&self, ctx: &Context<'_>, reader: &dyn Reader) -> Option<crate::gate::Protected> {
+        let _ = (ctx, reader);
+        Some(crate::gate::Protected::default())
+    }
 }
 
 /// A provider whose contribution a host has already made: from inputs it
@@ -207,5 +253,9 @@ impl Provider for Prepared {
 
     fn provide(&self, _ctx: &Context<'_>, _reader: &dyn Reader) -> Contribution {
         self.contribution.clone()
+    }
+
+    fn protect(&self, _ctx: &Context<'_>, _reader: &dyn Reader) -> Option<crate::gate::Protected> {
+        Some(self.contribution.protected.clone())
     }
 }

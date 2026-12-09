@@ -467,26 +467,40 @@ fn toml_value(v: &Value) -> Result<String, SetError> {
     })
 }
 
-/// `provider`'s table from `config` (flat JSON) as TOML text.
+/// `provider`'s table from `config` (flat JSON) as TOML text. A list of entries
+/// (`files.file`, `api-keys.gate`: a field whose descriptor has an entry) is written as
+/// `[[provider.key]]` tables after every key of the table itself, since a key written
+/// after one would land in its last entry.
 fn render_table(provider: &str, config: &Map<String, Value>) -> Result<String, SetError> {
+    let lists: Vec<&'static str> = describe()
+        .into_iter()
+        .find(|d| d.name == provider)
+        .map(|d| {
+            d.fields
+                .iter()
+                .filter(|f| !f.entry.is_empty())
+                .map(|f| f.key)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut out = format!("[{provider}]\n");
-    let mut files = None;
+    let mut entries = Vec::new();
     for (k, v) in config {
-        if provider == "files" && k == "file" {
-            files = Some(v);
+        if lists.contains(&k.as_str()) {
+            entries.push((k, v));
             continue;
         }
         out.push_str(&format!("{} = {}\n", key(k), toml_value(v)?));
     }
-    if let Some(entries) = files {
-        let Value::Array(entries) = entries else {
-            return Err(bad("files.file is not a list"));
+    for (list, v) in entries {
+        let Value::Array(v) = v else {
+            return Err(bad(format!("{provider}.{list} is not a list")));
         };
-        for e in entries {
+        for e in v {
             let Value::Object(e) = e else {
-                return Err(bad("a files.file entry is not an object"));
+                return Err(bad(format!("a {provider}.{list} entry is not an object")));
             };
-            out.push_str("[[files.file]]\n");
+            out.push_str(&format!("[[{provider}.{list}]]\n"));
             for (k, v) in e {
                 out.push_str(&format!("{} = {}\n", key(k), toml_value(v)?));
             }
@@ -1351,6 +1365,50 @@ mod tests {
         assert_eq!(provider(&v, "files")["configured"], true);
     }
 
+    /// `[github] at_gate` and `[[api-keys.gate]]` (plan 045) are written by a change,
+    /// shown by the view, and set back from it unchanged; the entries go after the
+    /// table's own keys, so `env_files` and `craze_providers` stay the table's.
+    #[test]
+    fn gate_settings_round_trip_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.toml");
+        set(&path, "github", &json!({"enabled": true, "at_gate": true})).unwrap();
+        let keys = json!({"enabled": true, "env_files": ["~/k.env"], "craze_providers": false,
+            "gate": [{"variable": "ANTHROPIC_API_KEY"},
+                     {"variable": "EXAMPLE_API_KEY", "host": "api.example.test",
+                      "header": "Authorization", "scheme": "basic"}]});
+        set(&path, "api-keys", &keys).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("at_gate = true\n"), "{text}");
+        let (head, entries) = text.split_once("[[api-keys.gate]]").unwrap();
+        assert!(head.contains("env_files = ") && head.contains("craze_providers = false"));
+        assert!(!entries.contains("env_files") && !entries.contains("craze_providers"));
+        let s = load(&path).settings.unwrap();
+        assert!(s.github.as_ref().unwrap().at_gate);
+        assert_eq!(s.api_keys.as_ref().unwrap().gate.len(), 2);
+        let v = view(&path, &load(&path), &k());
+        let gh = provider(&v, "github");
+        let ak = provider(&v, "api-keys");
+        assert_eq!(gh["config"]["at_gate"], true);
+        assert_eq!(ak["config"]["gate"], keys["gate"]);
+        set(&path, "github", &gh["config"]).unwrap();
+        set(&path, "api-keys", &ak["config"]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // An entry the schema refuses is refused, and nothing is written.
+        let mut bad = keys.clone();
+        bad["gate"][1]["host"] = json!("*.example.test");
+        assert_eq!(set(&path, "api-keys", &bad).unwrap_err().0, "bad_request");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // Off, `at_gate` shows false, and the file does not name it (as an app without
+        // the gate wrote it); the view set back keeps it so.
+        set(&path, "github", &json!({"enabled": true, "at_gate": false})).unwrap();
+        let v = view(&path, &load(&path), &k());
+        assert_eq!(provider(&v, "github")["config"]["at_gate"], false);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("at_gate"));
+        set(&path, "github", &provider(&v, "github")["config"]).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("at_gate"));
+    }
+
     /// With a `base`, a write is a compare-and-swap on that provider's table, in the
     /// view's shape: a table changed since the base was read is refused `conflict` and
     /// nothing is written; the current table (or null for a provider not set up) is
@@ -2108,7 +2166,14 @@ mod tests {
             match f.kind {
                 FieldKind::Switch => json!(f.default != Some(FieldDefault::Switch(true))),
                 FieldKind::Path => json!("~/x"),
-                FieldKind::Text => json!(f.choices.last().copied().unwrap_or("x")),
+                // A value each field's own rule allows (a gate entry's variable is upper
+                // case, its host a host name).
+                FieldKind::Text => json!(match (f.choices.last(), f.key) {
+                    (Some(c), _) => c,
+                    (None, "variable") => "EXAMPLE_API_KEY",
+                    (None, "host") => "api.example.test",
+                    (None, _) => "x",
+                }),
                 FieldKind::List if f.entry.is_empty() => json!(["~/a", "~/b"]),
                 FieldKind::List => {
                     let mut e = Map::new();

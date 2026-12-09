@@ -75,6 +75,11 @@ const (
 	DefaultStopGrace    = 2 * time.Second
 	DefaultBackoffMin   = 500 * time.Millisecond
 	DefaultBackoffMax   = 30 * time.Second
+	// DefaultCloseWait bounds how long Close waits for a call to the gate
+	// under way (its steps have bounds of their own, together up to about
+	// a minute): past it the server's stop goes on, and the gate keeps
+	// what it holds (plan 043 Q2).
+	DefaultCloseWait = 5 * time.Second
 	// stableAfter is how long a gate must have run for the backoff to start
 	// again from its minimum after it fails.
 	stableAfter = time.Minute
@@ -115,6 +120,27 @@ type Config struct {
 	// ExtraArgs are added to the gate's command line (tests: --upstream).
 	ExtraArgs []string
 
+	// Env is added to the gate's environment (the gatetest build's
+	// settings, plan 045 G16; nothing in a release).
+	Env []string
+
+	// Attach gives a shed's gate credentials, values and CA for each push
+	// (plan 045 P2, P3; nil: none for any shed). Called with the
+	// supervisor's lock held, for each running gated shed, on every push:
+	// it must not call back into the supervisor.
+	Attach func(sh *config.Shed) *control.ShedGate
+	// OnHeld is told, after an acknowledged push that asked the gate to
+	// keep a shed's values (plan 045 G10, P2), the credential names the
+	// gate reports it holds for that shed (from status). Called with the
+	// supervisor's lock held: it must not call back into the supervisor.
+	OnHeld func(sh *config.Shed, names []string)
+	// OnPushed is told, after an acknowledged push, for each shed whose
+	// state carried its gate credentials' values (a list, not keep) and
+	// that the gate did not refuse, what Attach gave it (plan 045 P2: the
+	// values are held). Called with the supervisor's lock held: it must
+	// not call back into the supervisor.
+	OnPushed func(sh *config.Shed, g *control.ShedGate)
+
 	// OnClosed is called when the gate stops holding the server's state
 	// while gated sheds run: the server sets the gated sheds' TAPs down.
 	// OnOpen is called after each acknowledged state: the server may set
@@ -130,6 +156,9 @@ type Config struct {
 	StopGrace    time.Duration
 	BackoffMin   time.Duration
 	BackoffMax   time.Duration
+	// CloseWait is how long Close waits for a call under way
+	// (DefaultCloseWait).
+	CloseWait time.Duration
 
 	// Test seams.
 	// ProcRoot is the process table ("" is /proc).
@@ -204,6 +233,9 @@ type Supervisor struct {
 	attempts int
 	upSince  time.Time
 	closed   bool
+	// closing is set first by Close, without the lock: no call starts
+	// work once it is set, and nothing stops the gate.
+	closing atomic.Bool
 
 	open atomic.Bool
 	wake chan struct{}
@@ -278,6 +310,7 @@ func New(cfg Config) (*Supervisor, error) {
 	}{
 		{&cfg.AckTimeout, DefaultAckTimeout}, {&cfg.StartTimeout, DefaultStartTimeout},
 		{&cfg.StopGrace, DefaultStopGrace}, {&cfg.BackoffMin, DefaultBackoffMin}, {&cfg.BackoffMax, DefaultBackoffMax},
+		{&cfg.CloseWait, DefaultCloseWait},
 	} {
 		if *d.v <= 0 {
 			*d.v = d.def
@@ -368,9 +401,12 @@ func (s *Supervisor) ShedState(addr netip.Addr, sh *config.Shed) (state, reason 
 // and no gated shed added, the gate is stopped again, so a create that
 // failed before its shed was added leaves no gate running.
 func (s *Supervisor) Hold(ctx context.Context) (release func(), err error) {
+	if s.closing.Load() {
+		return nil, unavailable("the server is stopping")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.stoppingLocked() {
 		return nil, unavailable("the server is stopping")
 	}
 	s.pending++
@@ -391,7 +427,7 @@ func (s *Supervisor) releaseHold() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pending--
-	if s.pending > 0 || len(s.desired) > 0 || s.closed || s.g == nil {
+	if s.pending > 0 || len(s.desired) > 0 || s.stoppingLocked() || s.g == nil {
 		return
 	}
 	if err := s.stopLocked("no gated shed is running"); err != nil {
@@ -420,8 +456,17 @@ func (s *Supervisor) PID() int {
 
 // Close stops the supervisor's own goroutines and closes its connection.
 // It leaves the gate running (plan 043 Q2): the next server adopts it.
+// From its first instruction no call starts work (Add, Hold, Replace and
+// Remove refuse, and nothing stops the gate); a call under way is waited
+// for CloseWait at most: past it Close returns, logged, with the
+// connection left open (the process's exit ends it) and the gate keeping
+// what it holds.
 func (s *Supervisor) Close() {
-	s.mu.Lock()
+	s.closing.Store(true)
+	if !s.lockWithin(s.cfg.CloseWait) {
+		s.logf("Warning: gate: a call to the gate was still under way after %s at the server's stop; the gate is left running with the state it holds", s.cfg.CloseWait)
+		return
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return
@@ -442,6 +487,31 @@ func (s *Supervisor) Close() {
 		u.proc.Release()
 	}
 	s.unresolved = nil
+}
+
+// lockWithin takes s.mu, waiting d at most: whether it was taken.
+func (s *Supervisor) lockWithin(d time.Duration) bool {
+	if s.mu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(d)
+	t := time.NewTicker(10 * time.Millisecond)
+	defer t.Stop()
+	for range t.C {
+		if s.mu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return false
+}
+
+// stoppingLocked: Close was called (the server is stopping); nothing
+// starts work, and the gate is never stopped, from then on.
+func (s *Supervisor) stoppingLocked() bool {
+	return s.closed || s.closing.Load()
 }
 
 // unresolvedLocked reports whether a gate of this server may run that it
@@ -498,6 +568,9 @@ func (s *Supervisor) isSuspect(id procIdent) bool {
 func (s *Supervisor) Adopt(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stoppingLocked() {
+		return unavailable("the server is stopping")
+	}
 	if s.g != nil {
 		return nil
 	}
@@ -647,7 +720,7 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 	// socket. It is signalled only once it answers as that gate on that
 	// socket (the peer is its pid and user, and hello answers the recorded
 	// token), whatever its settings: one that does not is left alone.
-	conn, build, generation, hsReason := s.handshake(ctx, rec.Socket, id, rec.Instance)
+	conn, build, generation, hsReason, legacy := s.handshake(ctx, rec.Socket, id, rec.Instance)
 	if hsReason != "" {
 		pg.proc.Release()
 		s.addSuspect(id, rec, hsReason)
@@ -657,6 +730,10 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 	// answer.
 	reason := ""
 	switch {
+	case legacy:
+		// It answered the recorded token in the earlier protocol (an
+		// upgrade): this server cannot give it a state, so it is replaced.
+		reason = fmt.Sprintf("it speaks control protocol %d and this server %d; replacing it", channel.LegacyProtocolVersion, control.ProtocolVersion)
 	case uerr != nil:
 		reason = fmt.Sprintf("the gate user %q cannot be resolved (%v)", s.cfg.User, uerr)
 	case uid != rec.UID:
@@ -670,7 +747,7 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 	case !slices.Equal(rec.Args, s.cfg.ExtraArgs):
 		reason = fmt.Sprintf("it was started with %q and this server gives it %q (the host's resolvers changed); replacing it", rec.Args, s.cfg.ExtraArgs)
 	}
-	if reason != "" {
+	if reason != "" && conn != nil {
 		conn.Close()
 	}
 	if reason != "" {
@@ -692,50 +769,93 @@ func (s *Supervisor) adoptRecord(ctx context.Context, rec *Record, uid uint32, u
 // handshake connects to the gate at socket and checks that it is id: the
 // socket's peer is id's pid and user, hello answers instance and the
 // protocol. It returns the connection, the gate's build and last generation,
-// or the reason it is not that gate (and no connection).
-func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent, instance string) (*channel.Conn, string, uint64, string) {
-	conn, build, gen, reason, _ := handshakeAt(ctx, s.cfg.Dial, s.cfg.AckTimeout, socket, id, instance)
-	return conn, build, gen, reason
+// or the reason it is not that gate (and no connection). legacy is a gate
+// that is id by the same checks but speaks the earlier control protocol: it
+// comes with no connection, and is only ever stopped.
+func (s *Supervisor) handshake(ctx context.Context, socket string, id procIdent, instance string) (*channel.Conn, string, uint64, string, bool) {
+	h := handshakeAt(ctx, s.cfg.Dial, s.cfg.AckTimeout, socket, filepath.Dir(s.cfg.SocketPath), id, instance)
+	return h.conn, h.build, h.generation, h.reason, h.legacy
 }
 
-// handshakeAt is handshake with its dialler and time limit. answered is
-// false when nothing answered on socket (the connection failed).
-func handshakeAt(ctx context.Context, dial func(context.Context, string) (*channel.Conn, error), limit time.Duration, socket string, id procIdent, instance string) (conn *channel.Conn, build string, generation uint64, reason string, answered bool) {
+// shake is a handshake's outcome. answered is false when nothing answered
+// on the socket (the connection failed).
+type shake struct {
+	conn       *channel.Conn
+	build      string
+	generation uint64
+	reason     string
+	answered   bool
+	legacy     bool
+}
+
+// handshakeAt is handshake with its dialler and time limit. A gate that
+// refuses the hello as a protocol it does not speak is asked again, on a
+// new connection, in the earlier protocol (an upgrade left the earlier
+// gate running), but only when its socket is in this deployment's runtime
+// directory (home: the configured socket's directory), so a record copied
+// from another deployment never has its gate authenticated or signalled
+// that way: every check is made again (the peer's pid and user, the
+// recorded token), and a gate that passes them is legacy.
+func handshakeAt(ctx context.Context, dial func(context.Context, string) (*channel.Conn, error), limit time.Duration, socket, home string, id procIdent, instance string) shake {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	conn, err := dial(ctx, socket)
 	if err != nil {
-		return nil, "", 0, fmt.Sprintf("cannot connect to %s (%v)", socket, err), false
+		return shake{reason: fmt.Sprintf("cannot connect to %s (%v)", socket, err)}
 	}
-	build, generation, reason = checkHandshake(ctx, conn, id, instance)
+	build, generation, reason, older := checkHandshake(ctx, conn, id, instance, control.ProtocolVersion)
+	if older {
+		if filepath.Clean(filepath.Dir(socket)) != filepath.Clean(home) {
+			return shake{reason: fmt.Sprintf("it speaks control protocol %d on %s, outside this server's runtime directory %s", channel.LegacyProtocolVersion, socket, home), answered: true}
+		}
+		conn, err = dial(ctx, socket)
+		if err != nil {
+			return shake{reason: fmt.Sprintf("cannot connect to %s again (%v)", socket, err), answered: true}
+		}
+		_, _, reason, _ = checkHandshake(ctx, conn, id, instance, channel.LegacyProtocolVersion)
+		if reason != "" {
+			return shake{reason: reason, answered: true}
+		}
+		conn.Close()
+		return shake{answered: true, legacy: true}
+	}
 	if reason != "" {
-		return nil, "", 0, reason, true
+		return shake{reason: reason, answered: true}
 	}
-	return conn, build, generation, "", true
+	return shake{conn: conn, build: build, generation: generation, answered: true}
 }
 
-// checkHandshake checks that conn is id's and answers instance (closing it
-// when not).
-func checkHandshake(ctx context.Context, conn *channel.Conn, id procIdent, instance string) (string, uint64, string) {
+// checkHandshake checks that conn is id's and answers instance in protocol
+// (closing it when not). older is a gate whose peer is id's that refused
+// protocol as one it does not speak (the connection closed, no reason).
+// In the earlier protocol it asks hello only.
+func checkHandshake(ctx context.Context, conn *channel.Conn, id procIdent, instance string, protocol int) (build string, generation uint64, reason string, older bool) {
 	if p := conn.Peer(); p.PID != id.pid || p.UID != id.uid {
 		conn.Close()
-		return "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid)
+		return "", 0, fmt.Sprintf("the socket's peer is pid %d, uid %d, not pid %d, uid %d", p.PID, p.UID, id.pid, id.uid), false
 	}
-	hello, err := conn.Hello(ctx)
+	hello, err := conn.HelloAs(ctx, protocol)
 	if err != nil {
 		conn.Close()
-		return "", 0, fmt.Sprintf("hello failed (%v)", err)
+		var ce *control.Error
+		if protocol == control.ProtocolVersion && errors.As(err, &ce) && ce.Code == control.CodeUnsupportedVersion {
+			return "", 0, "", true
+		}
+		return "", 0, fmt.Sprintf("hello failed (%v)", err), false
 	}
 	if hello.Instance != instance {
 		conn.Close()
-		return "", 0, "it answered another instance token"
+		return "", 0, "it answered another instance token", false
+	}
+	if protocol != control.ProtocolVersion {
+		return hello.Build, 0, "", false
 	}
 	st, err := conn.Status(ctx)
 	if err != nil {
 		conn.Close()
-		return "", 0, fmt.Sprintf("status failed (%v)", err)
+		return "", 0, fmt.Sprintf("status failed (%v)", err), false
 	}
-	return hello.Build, st.Generation, ""
+	return hello.Build, st.Generation, "", false
 }
 
 // sweepLocked stops every gate of this server (a shed-gate with this
@@ -786,14 +906,16 @@ func (s *Supervisor) resolveSuspectsLocked() {
 			s.logf("Gate: pid %d, which did not answer as the gate, is gone", u.id.pid)
 			continue
 		}
-		conn, _, _, why := s.handshake(context.Background(), u.socket, pg.id, u.instance)
+		conn, _, _, why, _ := s.handshake(context.Background(), u.socket, pg.id, u.instance)
 		if why != "" {
 			pg.proc.Release()
 			u.why = why
 			left = append(left, u)
 			continue
 		}
-		conn.Close()
+		if conn != nil {
+			conn.Close()
+		}
 		s.logf("Gate: pid %d now answers as the recorded gate; stopping it", u.id.pid)
 		if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
 			pg.proc.Release()
@@ -850,11 +972,13 @@ func (s *Supervisor) resolveLocked() error {
 				}
 				if ok {
 					// Signalled only once it answers as the recorded gate.
-					if conn, _, _, why := s.handshake(context.Background(), rec.Socket, pg.id, rec.Instance); why != "" {
+					if conn, _, _, why, _ := s.handshake(context.Background(), rec.Socket, pg.id, rec.Instance); why != "" {
 						pg.proc.Release()
 						s.addSuspect(pg.id, rec, why)
 					} else {
-						conn.Close()
+						if conn != nil {
+							conn.Close()
+						}
 						if stopped, _ := stopProcess(pg.proc, s.cfg.StopGrace); stopped {
 							pg.proc.Release()
 						} else {
@@ -883,8 +1007,16 @@ func (s *Supervisor) resolveLocked() error {
 // and pushes it. On failure the gated sheds are closed (OnClosed) and the
 // gate is restarted in the background.
 func (s *Supervisor) Replace(ctx context.Context, sheds map[netip.Addr]*config.Shed) error {
+	if s.closing.Load() {
+		return unavailable("the server is stopping")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stoppingLocked() {
+		// The gate outlives the server (plan 043 Q2): nothing is pushed
+		// once the supervisor is closed.
+		return unavailable("the server is stopping")
+	}
 	s.desired = maps.Clone(sheds)
 	if s.desired == nil {
 		s.desired = map[netip.Addr]*config.Shed{}
@@ -906,9 +1038,12 @@ func (s *Supervisor) Add(ctx context.Context, addr netip.Addr, sh *config.Shed) 
 	if !addr.Is4() || sh == nil {
 		return errors.New("gate: a shed needs an IPv4 address and a record")
 	}
+	if s.closing.Load() {
+		return unavailable("the server is stopping")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.stoppingLocked() {
 		return unavailable("the server is stopping")
 	}
 	prev, had := s.desired[addr]
@@ -935,19 +1070,19 @@ func (s *Supervisor) Add(ctx context.Context, addr netip.Addr, sh *config.Shed) 
 	return unavailableErr(err)
 }
 
-// Remove removes the shed at addr and pushes the state. It returns nil only
-// once the gate has acknowledged a state without it, or the gate is
-// verifiably stopped (or never held it): only then may the shed's address be
-// released (R15). Otherwise it returns an error and the caller must not
-// release the address.
 // SetExtraArgs changes the gate's extra arguments (its resolvers, which the
 // fence allows). A running gate started with others is replaced: it is
 // stopped as a failed gate is (the gated sheds are closed until the new one
 // holds the server's state), and started again with these.
 func (s *Supervisor) SetExtraArgs(args []string) {
+	if s.closing.Load() {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slices.Equal(s.cfg.ExtraArgs, args) {
+	if s.stoppingLocked() || slices.Equal(s.cfg.ExtraArgs, args) {
+		// Once closed, the gate is left as it runs (plan 043 Q2): the next
+		// server reads the resolvers again.
 		return
 	}
 	s.cfg.ExtraArgs = slices.Clone(args)
@@ -956,9 +1091,23 @@ func (s *Supervisor) SetExtraArgs(args []string) {
 	}
 }
 
+// Remove removes the shed at addr and pushes the state. It returns nil only
+// once the gate has acknowledged a state without it, or the gate is
+// verifiably stopped (or never held it): only then may the shed's address be
+// released (R15). Otherwise it returns an error and the caller must not
+// release the address.
 func (s *Supervisor) Remove(ctx context.Context, addr netip.Addr) error {
+	if s.closing.Load() {
+		return unavailable("the server is stopping: the address %s is kept", addr)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stoppingLocked() {
+		// The gate outlives the server (plan 043 Q2): nothing is pushed,
+		// and the gate never stopped, once the supervisor is closed. The
+		// address is kept.
+		return unavailable("the server is stopping: the address %s is kept", addr)
+	}
 	if _, ok := s.desired[addr]; ok {
 		delete(s.desired, addr)
 		s.dirty = true
@@ -1000,6 +1149,13 @@ func (s *Supervisor) Remove(ctx context.Context, addr netip.Addr) error {
 // syncLocked makes the gate hold desired: with no shed it stops the gate;
 // otherwise it starts one if none runs and pushes the whole state.
 func (s *Supervisor) syncLocked(ctx context.Context) error {
+	// A caller's cancel (a client gone, the server stopping) never reaches
+	// the gate (plan 043 Q2, plan 045): a call cut off halfway leaves what
+	// the gate holds unknown, and the gate would be stopped as a failed one,
+	// closing every gated shed. Its deadline goes with it: every step has
+	// its own bound (StartTimeout, the handshake's, AckTimeout), and Close
+	// waits CloseWait at most for a call under way.
+	ctx = context.WithoutCancel(ctx)
 	// No gate is started, and no state pushed, while an earlier gate may
 	// still run.
 	if err := s.resolveLocked(); err != nil {
@@ -1028,7 +1184,11 @@ func (s *Supervisor) syncLocked(ctx context.Context) error {
 func (s *Supervisor) stateSheds() []control.StateShed {
 	out := make([]control.StateShed, 0, len(s.desired))
 	for addr, sh := range s.desired {
-		out = append(out, control.StateShed{Addr: addr, Shed: sh})
+		st := control.StateShed{Addr: addr, Shed: sh}
+		if s.cfg.Attach != nil {
+			st.Gate = s.cfg.Attach(sh)
+		}
+		out = append(out, st)
 	}
 	slices.SortFunc(out, func(a, b control.StateShed) int { return a.Addr.Compare(b.Addr) })
 	return out
@@ -1082,7 +1242,70 @@ func (s *Supervisor) pushLocked(ctx context.Context) error {
 			return err
 		}
 		s.acknowledged(built, res)
+		s.reportPushedLocked(sheds, built, res)
+		s.reportHeldLocked(ctx, built)
 		return nil
+	}
+}
+
+// reportPushedLocked tells OnPushed, for each shed whose acknowledged
+// state carried its values (not keep) or withheld them (branch re-review
+// G1), and was not refused, what Attach gave it.
+func (s *Supervisor) reportPushedLocked(sheds []control.StateShed, b *control.BuiltState, res *control.SetStateResult) {
+	if s.cfg.OnPushed == nil {
+		return
+	}
+	for _, st := range sheds {
+		g := st.Gate
+		if g == nil || (!g.Withheld && (g.Values == nil || g.Values.Keep)) {
+			continue
+		}
+		if _, sent := b.Params.Sheds[st.Addr]; !sent {
+			continue
+		}
+		if r, ok := res.Sheds[st.Addr]; ok && r.State == gate.ShedRefused {
+			continue
+		}
+		s.cfg.OnPushed(st.Shed, g)
+	}
+}
+
+// reportHeldLocked tells OnHeld, for each shed whose acknowledged state
+// asked the gate to keep its values (plan 045 G10, P2), which credential
+// names the gate holds for it: status names them, never a value. A status
+// that fails reports nothing (the next push asks again).
+func (s *Supervisor) reportHeldLocked(ctx context.Context, b *control.BuiltState) {
+	if s.cfg.OnHeld == nil || s.g == nil || s.g.conn == nil {
+		return
+	}
+	var keep []netip.Addr
+	for addr, st := range b.Params.Sheds {
+		if st.Credentials != nil && st.Credentials.Keep {
+			keep = append(keep, addr)
+		}
+	}
+	if len(keep) == 0 {
+		return
+	}
+	// Never the caller's cancel: a read cut off would end the connection.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.AckTimeout)
+	st, err := s.g.conn.Status(sctx)
+	cancel()
+	if err != nil {
+		s.logf("Warning: gate: the gate's status after a push could not be read (%v); the gate credentials it holds are not known", err)
+		return
+	}
+	slices.SortFunc(keep, func(a, b netip.Addr) int { return a.Compare(b) })
+	for _, addr := range keep {
+		sh := s.desired[addr]
+		if sh == nil {
+			continue
+		}
+		var names []string
+		if gs, ok := st.Sheds[addr]; ok && gs.Identity.SameIncarnation(gate.ShedIdentity{Name: sh.Name, CreatedAt: sh.CreatedAt}) {
+			names = gs.Credentials
+		}
+		s.cfg.OnHeld(sh, names)
 	}
 }
 
@@ -1246,7 +1469,7 @@ func (s *Supervisor) restarter() {
 		case <-timer.C:
 		}
 		s.mu.Lock()
-		if s.closed {
+		if s.stoppingLocked() {
 			s.mu.Unlock()
 			return
 		}
@@ -1267,9 +1490,9 @@ func (s *Supervisor) restarter() {
 			}
 		case healthy && !s.dirty && s.open.Load():
 		default:
-			ctx, cancel := context.WithTimeout(context.Background(), s.cfg.StartTimeout+2*s.cfg.AckTimeout)
-			err := s.syncLocked(ctx)
-			cancel()
+			// Bounded by its steps' own limits (syncLocked takes no
+			// deadline from its caller).
+			err := s.syncLocked(context.Background())
 			if err != nil {
 				s.failLocked(err.Error())
 			} else {
@@ -1298,7 +1521,7 @@ func (s *Supervisor) watch(g *running) {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.closed || s.g != g || g.failed {
+		if s.stoppingLocked() || s.g != g || g.failed {
 			return
 		}
 		s.failLocked(why)
@@ -1344,7 +1567,10 @@ func (s *Supervisor) ensureLocked(ctx context.Context) error {
 	// The child is stopped through its own handle: never through its pid,
 	// which another process may have by now.
 	id := procIdent{pid: sp.pid, start: sp.start, uid: uid}
-	conn, build, generation, reason := s.handshake(ctx, s.cfg.SocketPath, id, token)
+	conn, build, generation, reason, legacy := s.handshake(ctx, s.cfg.SocketPath, id, token)
+	if legacy {
+		reason = fmt.Sprintf("it speaks control protocol %d, and this server %d", channel.LegacyProtocolVersion, control.ProtocolVersion)
+	}
 	if reason != "" {
 		s.discardChildLocked(sp, uid)
 		return unavailable("the started gate (pid %d) is not usable: %s", sp.pid, reason)
@@ -1497,7 +1723,7 @@ func spawnGate(ctx context.Context, s *Supervisor, uid, gid uint32, token string
 	}
 	args = append(args, cfg.ExtraArgs...)
 	cmd := exec.Command(cfg.Binary, args...)
-	cmd.Env = []string{InstanceEnv + "=" + token, "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.Env = append([]string{InstanceEnv + "=" + token, "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}, cfg.Env...)
 	cmd.Dir = "/"
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -1630,10 +1856,11 @@ func StopServersGate(server, socket, gateUser, recordPath string) ([]int, error)
 			return nil, fmt.Errorf("read pid %d, which the gate record names: %w", rec.PID, err)
 		}
 		if ok {
-			conn, _, _, why, answered := handshakeAt(context.Background(), teardownDial, teardownHandshakeLimit, rec.Socket, g.id, rec.Instance)
-			if conn != nil {
-				conn.Close()
+			h := handshakeAt(context.Background(), teardownDial, teardownHandshakeLimit, rec.Socket, filepath.Dir(socket), g.id, rec.Instance)
+			if h.conn != nil {
+				h.conn.Close()
 			}
+			why, answered := h.reason, h.answered
 			if why != "" && answered {
 				g.proc.Release()
 				skip[g.id.pid] = true

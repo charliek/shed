@@ -1,0 +1,19 @@
+{
+  "name": "gate-wrong-type-object",
+  "description": "gate is an object, not a list.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": {
+      "model-key": "sk-fixture-model-key-not-a-key-0001"
+    }
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "wrong_type"
+  }
+}

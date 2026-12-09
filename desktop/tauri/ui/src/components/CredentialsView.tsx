@@ -45,7 +45,7 @@ import {
   checkBackendFor, readCheckPlan, samePlan,
   anyPending, baseStored, doneBusy, isBusy, checkAt, checkNotRun, checkRunRevisions, formStillCurrent, formable, own, pluginsKey, pluginsUnsafeText,
   selectOptions, setRevision, shownDescriptors,
-  checkErrorText, checkNote, checkRequest, checkResult, checkRuns, sameRuns, choiceOptions, clean, configFromDraft, draftFromConfig, edit,
+  checkErrorText, checkNote, checkRequest, checkResult, checkRuns, sameRuns, clean, configFromDraft, draftFromConfig, edit, entryOptions,
   configErrorText, entryFields, fieldControl, machineFields, missing, pausedErrorText, readDescriptors, recentRows,
   redactedConfig, refusalCode, refusalText, stopConfirmedAs, stopFoundMachine, stopOutcome, stopUnverifiedText, saveEnabled, saveLabel, serverTicks, shedPick, switched,
   whatView, whereRowOfMove, whereStatusOf, whereView,
@@ -1101,6 +1101,9 @@ export function CredentialsView({ sources, sheds, shown }: {
                 </button>
               )}
             </div>
+            {checkOut.version && (
+              <div className="px-3.5 pb-2 text-[11.5px] leading-snug text-shed-text-muted" data-check-version>{checkOut.version}</div>
+            )}
             {checkOut.items.map((it) => (
               <div key={it.name} className="border-t border-shed-border px-3.5 py-2" data-check-item={it.name}>
                 <div className="text-[12.5px] text-shed-text" data-col="words">{it.words}</div>
@@ -1352,9 +1355,9 @@ function ScopeEditor({ scope, at, ticks, set, prefix }: {
   );
 }
 
-/** One provider's form, drawn from its descriptor: its fields, its scope, and (files)
- *  each file with its mode and its own scope. Save stays disabled until what the
- *  provider requires is filled in. */
+/** One provider's form, drawn from its descriptor: its fields, its scope, and each entry
+ *  of a list of entries (a file with its mode and its own scope; a key at the gate).
+ *  Save stays disabled until what the provider requires is filled in. */
 function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, onCancel }: {
   desc: ProviderDesc;
   form: Form;
@@ -1376,12 +1379,15 @@ function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, o
         const ctl = fieldControl(f);
         if (ctl === "switch") {
           return (
-            <div key={f.key} className="flex items-center gap-3">
-              <span className="text-[12.5px] text-shed-text">{f.title}</span>
-              <span className="flex-1" />
-              <span data-delivery-button={`toggle:${f.key}`}>
-                <Switch on={draft.bools[f.key] === true} set={(v) => set((d) => edit.bool(d, f.key, v))} />
-              </span>
+            <div key={f.key}>
+              <div className="flex items-center gap-3">
+                <span className="text-[12.5px] text-shed-text">{f.title}</span>
+                <span className="flex-1" />
+                <span data-delivery-button={`toggle:${f.key}`}>
+                  <Switch on={draft.bools[f.key] === true} set={(v) => set((d) => edit.bool(d, f.key, v))} />
+                </span>
+              </div>
+              {f.help && <span className="mt-0.5 block text-[11.5px] leading-snug text-shed-text-muted" data-delivery-help={f.key}>{f.help}</span>}
             </div>
           );
         }
@@ -1390,6 +1396,7 @@ function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, o
             <div key={f.key}>
               <span className={label}>{f.title}</span>
               <ListEditor name={f.key} items={draft.lists[f.key] ?? []} set={set} placeholder={f.kind === "list" ? "~/" : ""} />
+              {f.help && <span className="mt-0.5 block text-[11.5px] leading-snug text-shed-text-muted" data-delivery-help={f.key}>{f.help}</span>}
             </div>
           );
         }
@@ -1429,6 +1436,14 @@ function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, o
           return (
             <div key={f.key}>
               <span className={label}>{f.title}</span>
+              {f.help && <span className="mb-1 block text-[11.5px] leading-snug text-shed-text-muted" data-delivery-help={f.key}>{f.help}</span>}
+              {fields.some((ef) => ef.help) && (
+                <ul className="mb-1 flex flex-col gap-0.5 text-[11.5px] leading-snug text-shed-text-muted" data-delivery-help={`${f.key}.fields`}>
+                  {fields.filter((ef) => ef.help).map((ef) => (
+                    <li key={ef.key}><span className="text-shed-text-secondary">{ef.title}:</span> {ef.help}</li>
+                  ))}
+                </ul>
+              )}
               <div className="flex flex-col gap-2">
                 {draft.entries.map((e, i) => (
                   <div key={i} className="flex flex-col gap-2 rounded-[8px] border border-shed-border p-2" data-delivery-entry={i}>
@@ -1436,13 +1451,13 @@ function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, o
                       {fields.map((ef) => (fieldControl(ef) === "choice" ? (
                         <span key={ef.key} className={ef.key === "mode" ? "w-[168px] flex-none" : "w-[118px] flex-none"} data-delivery-input={`${f.key}.${ef.key}`} data-index={i}>
                           <Select value={e.values[ef.key] ?? ""} onChange={(v) => set((d) => edit.entryValue(d, i, ef.key, v))}
-                            options={choiceOptions(ef)} />
+                            options={entryOptions(ef)} />
                         </span>
                       ) : (
                         <Entry key={ef.key} value={e.values[ef.key] ?? ""} onChange={(v) => set((d) => edit.entryValue(d, i, ef.key, v))}
                           placeholder={ef.key === "from" ? "~/from" : ef.title.toLowerCase()} field={`${f.key}.${ef.key}`} index={i} />
                       )))}
-                      <button type="button" title="Remove this file" onClick={() => set((d) => edit.remove(d, f.key, i))}
+                      <button type="button" title="Remove this entry" onClick={() => set((d) => edit.remove(d, f.key, i))}
                         className="hlink mt-1 flex h-6 w-6 flex-none items-center justify-center rounded-md text-shed-text-muted"
                         data-delivery-button={`remove:${f.key}:${i}`}>
                         <X size={14} />
@@ -1456,7 +1471,7 @@ function ProviderForm({ desc, form, current, ticksFor, setDraft, busy, onSave, o
                 <button type="button" onClick={() => set((d) => edit.add(d, f.key, desc))}
                   className="hlink inline-flex w-fit items-center gap-1 rounded-md px-1 py-0.5 text-[12px] font-medium text-shed-text-secondary"
                   data-delivery-button={`add:${f.key}`}>
-                  <Plus size={13} /> Add a file
+                  <Plus size={13} /> Add an entry
                 </button>
               </div>
             </div>

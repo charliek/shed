@@ -1,0 +1,1044 @@
+package gatecred
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/charliek/shed/internal/gate/policy"
+)
+
+// The files, in the shed's instance directory beside its metadata.json.
+const (
+	// FileName holds the metadata and the CA's certificate (not secret).
+	FileName = "gate-credentials.json"
+	// KeyFileName holds the CA's certificate and key together (one write),
+	// 0600.
+	KeyFileName = "gate-ca-key.pem"
+	fileVersion = 1
+)
+
+// record is FileName's content.
+type record struct {
+	Version     int       `json:"version"`
+	Name        string    `json:"name"`
+	CreatedAt   time.Time `json:"created_at"`
+	Owner       Owner     `json:"owner"`
+	Credentials []Meta    `json:"credentials,omitempty"`
+	// CACert is the CA's certificate, PEM: it binds KeyFileName (which
+	// holds this certificate and its key) to this incarnation.
+	CACert string `json:"ca_cert,omitempty"`
+	// NotAsked: this incarnation was last started by a script key or a
+	// service client, which asks for no values (plan 045 P12), so no
+	// refresh asks for them either, after a server restart too, until a
+	// create or a delivery (Replace), a person's start (SetNotAsked,
+	// written before the boot is published), or a person's provision whose
+	// request was answered or definitely got none (Asked). A provision's
+	// request admitted for dispatch (Asking) leaves it set until then, so
+	// a server that stops while the request is out (or a request the
+	// source then finds not applicable) leaves the boot suppressed.
+	NotAsked bool `json:"values_withheld_by_start,omitempty"`
+}
+
+// ErrStale is returned for a request whose answer is older than the last
+// one applied, or that a stop, an owner change or a newer request made
+// stale.
+var ErrStale = errors.New("gate credentials: the answer is stale")
+
+// Store holds every shed's gate credentials on one server: metadata and CA
+// on disk under each shed's instance directory, values and per-boot state
+// in memory. Its methods are safe for concurrent use. A caller writes
+// (Replace, Clear, EnsureCA) under the shed's lifecycle lock; pushes read
+// at any time.
+type Store struct {
+	dir func(name string) string
+	now func() time.Time
+
+	mu    sync.Mutex
+	sheds map[string]*entry
+	// fault, when set, is asked before each file is written (tests): its
+	// error fails the write, and nothing is written.
+	fault func(path string) error
+	// replaced, when set (tests), runs inside ReplaceAndLoad between its
+	// replace and its load, with s.mu held.
+	replaced func()
+}
+
+// entry is one incarnation's state.
+type entry struct {
+	inc  Incarnation
+	read bool
+	rec  record
+	ca   *caMaterial
+
+	// Values (plan 045 G10, P2): loaded or unknown, and the requests'
+	// sequence numbers (P12): next is the last handed out, applied the
+	// newest applied (or made stale).
+	loaded        bool
+	values        []Value
+	next, applied uint64
+	// gateHeld are the names the gate reported it holds while the values
+	// are unknown (after a server restart it keeps them).
+	gateHeld []string
+	// asked: a start or refresh request is out for this boot's unknown
+	// values; offline: the last one failed (the source did not answer).
+	asked, offline bool
+	// installed is the CA certificate the guest was given this boot;
+	// installFailed: the last install failed (ca_not_installed).
+	installed     string
+	installFailed bool
+	// unpushed: the values applied (applied's request) were loaded but the
+	// push that carried them failed, so the gate may not hold them: they
+	// are not reported held, and that request is still due (Pending),
+	// until a push carrying them is acknowledged (Pushed).
+	unpushed bool
+	// withheld: the gate acknowledged a push for inc that carried none of
+	// its gate credentials because its user could not be checked (the
+	// account service's list not trusted): the gate holds no value of
+	// them, even once the values are loaded, until a push carries them
+	// again (branch re-review G1: counted only once acknowledged).
+	withheld bool
+	// withholding: a push withholding them was built and is not
+	// acknowledged yet (Withholding): until it is (WithheldAcked), the gate
+	// may still hold them.
+	withholding bool
+	// owed is the request (gatecred.ReasonStart or ReasonRefresh) that was
+	// not sent because the gate credentials were withheld ("" none): it is
+	// sent once they no longer are (lifecycle's ListPublished).
+	owed string
+	// unwritten: a Clear emptied the record in memory but could not write
+	// it, so the file may still name the old owner and credentials: the
+	// next write of the record (Clear, Replace, EnsureCA, WritePending)
+	// writes the cleared one.
+	unwritten bool
+	// boot counts the boots of inc this server has seen begin or end (Boot,
+	// Drop): the values belong to one boot (plan 045 P2), and work begun
+	// for one (a provision's request, a start's request, an answer) carries
+	// it and is dropped once it moved (BootOf).
+	boot uint64
+}
+
+// NewStore returns a store whose sheds' files live in dir(name) (the
+// shed's instance directory).
+func NewStore(dir func(name string) string) *Store {
+	return &Store{dir: dir, now: time.Now, sheds: map[string]*entry{}}
+}
+
+// SetClock sets the store's clock (tests).
+func (s *Store) SetClock(now func() time.Time) {
+	s.mu.Lock()
+	s.now = now
+	s.mu.Unlock()
+}
+
+func (s *Store) path(name, file string) string { return filepath.Join(s.dir(name), file) }
+
+// SetWriteFault sets a function asked before each of the store's files is
+// written (tests: a write failure whoever runs them, root too): its error
+// fails the write, and nothing is written. nil removes it.
+func (s *Store) SetWriteFault(fault func(path string) error) {
+	s.mu.Lock()
+	s.fault = fault
+	s.mu.Unlock()
+}
+
+// writeLockedFile writes data to path (writeFileAtomic), unless the write
+// fault refuses it. The caller holds s.mu.
+func (s *Store) writeLockedFile(path string, data []byte) error {
+	if s.fault != nil {
+		if err := s.fault(path); err != nil {
+			return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+		}
+	}
+	return writeFileAtomic(path, data)
+}
+
+// entryLocked returns inc's entry, its files read once. A file of another
+// incarnation is read as none. A file that cannot be read (other than
+// missing) or does not decode is an error, and is read again next time
+// (never cached as empty): the entry then carries no gate credentials and
+// no CA, and a caller that writes must return the error first, so the
+// owner, credentials and CA on disk are never overwritten from a failed
+// read.
+func (s *Store) entryLocked(inc Incarnation) (*entry, error) {
+	e := s.sheds[inc.key()]
+	if e == nil {
+		e = &entry{inc: inc}
+		s.sheds[inc.key()] = e
+	}
+	if e.read {
+		return e, nil
+	}
+	data, err := os.ReadFile(s.path(inc.Name, FileName))
+	if errors.Is(err, os.ErrNotExist) {
+		e.read = true
+		return e, nil
+	}
+	if err != nil {
+		return e, fmt.Errorf("gate credentials of %s: %w", inc.Name, err)
+	}
+	var rec record
+	if err := json.Unmarshal(data, &rec); err != nil || rec.Version != fileVersion {
+		return e, fmt.Errorf("gate credentials of %s: %s does not decode", inc.Name, FileName)
+	}
+	if rec.Name != inc.Name || !rec.CreatedAt.Equal(inc.CreatedAt) {
+		// Another incarnation's: never this one's.
+		e.read = true
+		return e, nil
+	}
+	var ca *caMaterial
+	if rec.CACert != "" {
+		// Only a missing key file means no CA; any other read error is an
+		// error, read again next time, so EnsureCA never makes a new key
+		// over one it could not read. A file that does not hold this
+		// record's certificate and its key (a write cut short) is no CA,
+		// and a new one is made.
+		bundle, err := os.ReadFile(s.path(inc.Name, KeyFileName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return e, fmt.Errorf("gate CA of %s: %w", inc.Name, err)
+		}
+		if err == nil {
+			ca, _ = parseCABundle(rec.CACert, bundle)
+		}
+	}
+	e.read, e.rec, e.ca = true, rec, ca
+	return e, nil
+}
+
+// writeLocked writes e's record (temp file, fsync, rename).
+func (s *Store) writeLocked(e *entry, rec record) error {
+	rec.Version, rec.Name, rec.CreatedAt = fileVersion, e.inc.Name, e.inc.CreatedAt
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := s.writeLockedFile(s.path(e.inc.Name, FileName), data); err != nil {
+		return fmt.Errorf("gate credentials of %s: %w", e.inc.Name, err)
+	}
+	e.rec, e.unwritten = rec, false
+	return nil
+}
+
+// readRecordLocked reads inc's record alone, not its CA (ok false: none,
+// or another incarnation's). The caller holds s.mu.
+func (s *Store) readRecordLocked(inc Incarnation) (rec record, ok bool, err error) {
+	data, err := os.ReadFile(s.path(inc.Name, FileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return record{}, false, nil
+	}
+	if err != nil {
+		return record{}, false, fmt.Errorf("gate credentials of %s: %w", inc.Name, err)
+	}
+	if err := json.Unmarshal(data, &rec); err != nil || rec.Version != fileVersion {
+		return record{}, false, fmt.Errorf("gate credentials of %s: %s does not decode", inc.Name, FileName)
+	}
+	if rec.Name != inc.Name || !rec.CreatedAt.Equal(inc.CreatedAt) {
+		return record{}, false, nil
+	}
+	return rec, true, nil
+}
+
+// writeFileAtomic writes data to path 0600: a temporary file in the same
+// directory, synced, renamed over path, and the directory synced.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*")
+	if err != nil {
+		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("write %s: %w", filepath.Base(path), err)
+	}
+	ok = true
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// Credentials returns inc's metadata: the owner it was delivered for and
+// the credentials (none: an empty list).
+func (s *Store) Credentials(inc Incarnation) (Owner, []Meta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	return e.rec.Owner, cloneMetas(e.rec.Credentials), err
+}
+
+// Replace writes inc's metadata (plan 045 P2): the owner and origin it is
+// delivered for and the gate credentials, at create and every accepted
+// delivery (internal/delivery). The CA stays. A value whose name is gone,
+// or whose credential's rules or placeholder changed, is dropped from
+// memory (it is then missing: a value never follows its credential to a
+// rule the value was not delivered for). Every request out is made stale
+// (staleLocked): its answer was asked for the set replaced. metas are
+// checked as the gate checks a policy's credentials: an error names a
+// credential, never anything else.
+func (s *Store) Replace(inc Incarnation, owner Owner, metas []Meta) error {
+	if err := CheckMetas(metas); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		return err
+	}
+	if err := s.replaceLocked(e, owner, metas); err != nil {
+		return err
+	}
+	staleLocked(e)
+	return nil
+}
+
+// ReplaceAndLoad is Replace then Load as one change (a delivery's: the
+// metadata and its answer's values, the request numbered seq), under one
+// hold of the store's lock: a push built meanwhile (Gate) sees either the
+// old metadata with the old values or the new with the new, never one
+// with the other. The record is written first; when it cannot be, nothing
+// changes. loaded reports whether the values were applied (Load). As
+// Replace, it makes every other request out stale, so the values applied
+// are then numbered applied (the newest handed out, seq or later): the
+// number Unpushed and Pushed take for them.
+func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, metas []Meta, seq uint64, values []Value) (loaded bool, applied uint64, err error) {
+	if err := CheckMetas(metas); err != nil {
+		return false, 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		return false, 0, err
+	}
+	if err := s.replaceLocked(e, owner, metas); err != nil {
+		return false, 0, err
+	}
+	if s.replaced != nil {
+		s.replaced()
+	}
+	loaded = loadLocked(e, seq, values)
+	staleLocked(e)
+	return loaded, e.applied, nil
+}
+
+// staleLocked makes every request handed out so far stale (applied moves
+// to next), after the credential set was replaced: a start or refresh
+// request begun before (with the names and rules it read then) neither
+// applies its answer over the new set, nor is sent, retried or reported
+// failed (source_offline) once the delivery's own answer is in (branch
+// review, neon #4). The caller holds s.mu.
+func staleLocked(e *entry) {
+	if e.next > e.applied {
+		e.applied = e.next
+	}
+}
+
+// replaceLocked is Replace's change, with e read. The caller holds s.mu.
+func (s *Store) replaceLocked(e *entry, owner Owner, metas []Meta) error {
+	rec := e.rec
+	prev := e.rec.Credentials
+	rec.Owner, rec.Credentials, rec.NotAsked = owner, cloneMetas(metas), false
+	if len(metas) == 0 {
+		rec.Owner, rec.Credentials = Owner{}, nil
+	}
+	if err := s.writeLocked(e, rec); err != nil {
+		return err
+	}
+	e.values = keepBound(e.values, prev, metas)
+	return nil
+}
+
+// CheckMetas checks metas as the gate checks a policy's credentials member
+// (names, placeholders, rules, limits).
+func CheckMetas(metas []Meta) error {
+	p := policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Credentials: Credentials(metas)}
+	return p.Validate()
+}
+
+// Credentials returns metas as the policy's credentials member.
+func Credentials(metas []Meta) []policy.Credential {
+	if len(metas) == 0 {
+		return nil
+	}
+	out := make([]policy.Credential, 0, len(metas))
+	for _, m := range metas {
+		out = append(out, policy.Credential{Name: m.Name, Placeholder: m.Placeholder, Rules: slices.Clone(m.Rules)})
+	}
+	return out
+}
+
+// Clear removes inc's gate credentials for an owner change (plan 045 P13,
+// A4): the metadata's credentials and owner, and every value (the values
+// are then known: none, so a push sends an empty set, never keep);
+// requests out are made stale. The CA stays. It fails closed in memory:
+// when the file cannot be written, the error is returned, but the record
+// in memory is cleared all the same (no push carries the old credentials
+// from then on) and the write is left pending: the next write of the
+// record retries it, and a server restart that reads the old file clears
+// it again through the owner check. On an error reading the file, the
+// values are cleared and nothing is written (the record was never read,
+// so none is in memory).
+func (s *Store) Clear(inc Incarnation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
+	e.withheld, e.withholding, e.owed = false, false, ""
+	e.applied = e.next
+	if err != nil {
+		return err
+	}
+	if len(e.rec.Credentials) == 0 && e.rec.Owner == (Owner{}) && !e.unwritten {
+		return nil
+	}
+	rec := e.rec
+	rec.Owner, rec.Credentials, rec.NotAsked = Owner{}, nil, false
+	if err := s.writeLocked(e, rec); err != nil {
+		e.rec.Owner, e.rec.Credentials, e.rec.NotAsked, e.unwritten = Owner{}, nil, false, true
+		return err
+	}
+	return nil
+}
+
+// WritePending writes inc's record when a Clear emptied it in memory but
+// could not write it (nil when no write is pending).
+func (s *Store) WritePending(inc Incarnation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil || !e.unwritten {
+		return nil
+	}
+	return s.writeLocked(e, e.rec)
+}
+
+// Begin hands out the sequence number of a new request for inc's values
+// (plan 045 P12): its answer is applied only if no newer one was.
+func (s *Store) Begin(inc Incarnation) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	e.next++
+	e.owed = ""
+	return e.next
+}
+
+// Load applies the values a request numbered seq answered (plan 045 G10,
+// P12): only if seq is newer than the last applied, and then it replaces
+// the whole set (an empty one clears), filtered to the metadata's names.
+// It reports whether it applied. It does not push: a delivery loads before
+// it calls EnsureTermination, which pushes what is loaded.
+func (s *Store) Load(inc Incarnation, seq uint64, values []Value) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	return loadLocked(e, seq, values)
+}
+
+// loadLocked is Load's change. The caller holds s.mu.
+func loadLocked(e *entry, seq uint64, values []Value) bool {
+	if seq == 0 || seq <= e.applied || seq > e.next {
+		return false
+	}
+	e.applied = seq
+	e.loaded = true
+	e.values = filterValues(values, e.rec.Credentials)
+	e.gateHeld, e.asked, e.offline, e.unpushed, e.owed = nil, false, false, false, ""
+	return true
+}
+
+// Unpushed records that the push carrying the values the request numbered
+// seq answered failed (other than as stale), while they are still the
+// values applied: they are not reported held until a push carrying them is
+// acknowledged (Pushed) or newer ones are applied, and while seq is the
+// newest request the request is still due (Pending), so it is retried.
+func (s *Store) Unpushed(inc Incarnation, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil && seq != 0 && seq == e.applied {
+		e.unpushed = true
+	}
+}
+
+// Pushed records that the gate acknowledged a push carrying the values the
+// request numbered seq answered (Loaded's seq when the push was built):
+// when they are still the values applied, they are held again.
+func (s *Store) Pushed(inc Incarnation, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil && e.loaded && seq == e.applied {
+		e.unpushed = false
+	}
+}
+
+// Failed records that the request numbered seq (a start's or a refresh's,
+// Begin; a provision's, Asking) got no answer (the source offline), unless
+// a newer request was made or applied since, or a boot or a stop made it
+// stale: network show says so until an answer is applied.
+func (s *Store) Failed(inc Incarnation, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	if seq > e.applied && seq == e.next {
+		e.offline = true
+	}
+}
+
+// Current reports whether the request numbered seq may still apply its
+// answer: newer than the last applied, and handed out (Begin, Asking). A
+// request a newer one's answer overtook, or that a boot, a stop or an
+// owner change made stale, is not.
+func (s *Store) Current(inc Incarnation, seq uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	return seq != 0 && seq > e.applied && seq <= e.next
+}
+
+// ErrBootChanged is work begun for one boot of a shed (BootOf) that finds
+// another: the shed was stopped (and perhaps started again) since. The
+// work is dropped: nothing it carries is loaded, pushed or recorded.
+var ErrBootChanged = errors.New("gate credentials: the shed was stopped or started again since the work began")
+
+// Asking is a person's provision asking for inc's values (plan 045 P12),
+// at the moment its request is admitted for dispatch, for boot (BootOf,
+// read when the provision began): another boot is ErrBootChanged, and
+// nothing changes; a record that cannot be read is its error, and nothing
+// is asked. Otherwise the request is numbered as the newest (its seq): a
+// request begun before it is no longer due (Pending), and its failure
+// (Failed with seq) shows only while nothing newer was begun or applied.
+// The not_asked mark (SetNotAsked) stays until the request is answered or
+// definitely gets none (Asked): a server that stops while it is out reads
+// the boot as not asked, and a request the source then finds not
+// applicable leaves it. The owed request, if any, stays owed. The caller
+// holds the shed's lifecycle lock.
+func (s *Store) Asking(inc Incarnation, boot uint64) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if e.boot != boot {
+		return 0, ErrBootChanged
+	}
+	if err != nil {
+		return 0, err
+	}
+	e.next++
+	return e.next, nil
+}
+
+// Asked is a person's provision's request (Asking) answered, accepted or
+// refused, or definitely not (no answer from the source), for boot: the
+// not_asked mark is cleared and written (an error leaves it, on disk and in
+// memory), so a refresh after a server restart asks again. Another boot is
+// ErrBootChanged, and nothing changes. The caller holds the shed's
+// lifecycle lock.
+func (s *Store) Asked(inc Incarnation, boot uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if e.boot != boot {
+		return ErrBootChanged
+	}
+	if err != nil {
+		return err
+	}
+	if !e.rec.NotAsked {
+		return nil
+	}
+	rec := e.rec
+	rec.NotAsked = false
+	return s.writeLocked(e, rec)
+}
+
+// BootOf is inc's boot (see entry.boot): work begun for it is dropped once
+// it moved.
+func (s *Store) BootOf(inc Incarnation) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	return e.boot
+}
+
+// Pending reports whether the request numbered seq is still inc's newest
+// and due: unanswered, or answered with values whose push failed
+// (Unpushed), and nothing newer was applied, begun or dropped (a stop, a
+// boot, an owner change) since. A retry of it is worth sending only then.
+func (s *Store) Pending(inc Incarnation, seq uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil || seq == 0 || seq != e.next {
+		return false
+	}
+	return seq > e.applied || e.unpushed
+}
+
+// keepBound keeps, of the values held for the credentials prev, the first
+// of each name metas has whose credential is bound exactly as in prev (the
+// same placeholder and rules, policy.SameBinding), in metas' order: a value
+// was delivered for its credential's rules, and never follows the name to
+// other ones (branch review #1).
+func keepBound(values []Value, prev, metas []Meta) []Value {
+	if values == nil {
+		return nil
+	}
+	var same []Meta
+	for _, m := range metas {
+		for _, p := range prev {
+			if p.Name == m.Name && sameBinding(p, m) {
+				same = append(same, m)
+				break
+			}
+		}
+	}
+	return filterValues(values, same)
+}
+
+// sameBinding reports whether a and b bind a value alike (the same
+// placeholder and rules as a set).
+func sameBinding(a, b Meta) bool {
+	return policy.SameBinding(policy.Credential{Placeholder: a.Placeholder, Rules: a.Rules},
+		policy.Credential{Placeholder: b.Placeholder, Rules: b.Rules})
+}
+
+// filterValues keeps the first value of each name metas has, in metas'
+// order.
+func filterValues(values []Value, metas []Meta) []Value {
+	if values == nil {
+		return nil
+	}
+	out := []Value{}
+	for _, m := range metas {
+		for _, v := range values {
+			if v.Name == m.Name {
+				out = append(out, v)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// Boot starts a boot of inc (its create, or its start): the values and the
+// boot's state are dropped, and requests out are made stale. The values
+// are then known: none (plan 045 A6, §3.4: a stop drops them), so the
+// boot's first push sends an empty set, never keep, and network show says
+// missing until an answer is applied. asking says a start request for the
+// values follows.
+func (s *Store) Boot(inc Incarnation, asking bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	dropLocked(e)
+	e.asked = asking
+}
+
+// Drop forgets inc's values and boot state (its stop: the gate no longer
+// holds the shed). The values are known: none. Metadata and CA stay.
+func (s *Store) Drop(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	dropLocked(e)
+}
+
+func dropLocked(e *entry) {
+	e.boot++
+	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
+	e.withheld, e.withholding, e.owed = false, false, ""
+	e.installed, e.installFailed = "", false
+	e.applied = e.next
+}
+
+// Forget forgets inc entirely (its delete; the files go with the instance
+// directory).
+func (s *Store) Forget(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sheds, inc.key())
+}
+
+// EnsureCA makes inc's CA if it has none, or a new one when less than
+// RenewBefore remains (plan 045 G5, P10). The certificate and its key are
+// written first, together in one write, to their own 0600 file
+// (KeyFileName), then the certificate to the metadata, which binds that
+// file to inc (a write cut short between the two leaves a file that does
+// not match the metadata: no CA, and a new one is made). changed says a
+// new CA was made. The error never carries key material.
+func (s *Store) EnsureCA(inc Incarnation) (changed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		// Never a new key over a file that could not be read.
+		return false, err
+	}
+	now := s.now()
+	if e.ca != nil && e.ca.notAfter.Sub(now) >= RenewBefore {
+		return false, nil
+	}
+	ca, err := newCA(now)
+	if err != nil {
+		return false, err
+	}
+	// The certificate and its key in one file, one write.
+	if err := s.writeLockedFile(s.path(inc.Name, KeyFileName), []byte(ca.cert+string(ca.key))); err != nil {
+		return false, fmt.Errorf("gate CA of %s: %w", inc.Name, err)
+	}
+	rec := e.rec
+	rec.CACert = ca.cert
+	if err := s.writeLocked(e, rec); err != nil {
+		return false, err
+	}
+	e.ca = ca
+	return true, nil
+}
+
+// CA returns inc's CA, PEM (ok false: none).
+func (s *Store) CA(inc Incarnation) (cert string, key Secret, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	if e.ca == nil {
+		return "", "", false
+	}
+	return e.ca.cert, e.ca.key, true
+}
+
+// Gate is what one push carries of inc, read under one hold of the
+// store's lock (Store.Gate): the metadata and the values together, never
+// one from before a delivery's change (ReplaceAndLoad) and the other from
+// after it.
+type Gate struct {
+	Owner       Owner
+	Credentials []Meta
+	// Loaded: the values are known (Values, possibly none); otherwise a
+	// push asks the gate to keep what it holds. Seq is the request whose
+	// answer they are (Loaded's).
+	Loaded bool
+	Values []Value
+	Seq    uint64
+}
+
+// Gate returns inc's metadata and values as one read (Gate). The error is
+// the record's (Credentials'): the metadata is then none.
+func (s *Store) Gate(inc Incarnation) (Gate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	g := Gate{Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), Loaded: e.loaded, Seq: e.applied}
+	if e.loaded {
+		g.Values = slices.Clone(e.values)
+	}
+	return g, err
+}
+
+// Values returns inc's values: loaded with the set (possibly empty), or
+// not loaded (unknown).
+func (s *Store) Values(inc Incarnation) (loaded bool, values []Value) {
+	loaded, values, _ = s.Loaded(inc)
+	return loaded, values
+}
+
+// Loaded is Values with the sequence number of the request whose answer
+// they are (the last applied; Pushed takes it back after the push).
+func (s *Store) Loaded(inc Incarnation) (loaded bool, values []Value, seq uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	if !e.loaded {
+		return false, nil, e.applied
+	}
+	return true, slices.Clone(e.values), e.applied
+}
+
+// Held records the names the gate reports it holds a value for while inc's
+// values are unknown (plan 045 G10, P2). It reports whether a refresh is to
+// be asked for: a name of the metadata is missing, no request is out for
+// this boot, and none was before.
+func (s *Store) Held(inc Incarnation, names []string) bool {
+	ask, _ := s.HeldAt(inc, names)
+	return ask
+}
+
+// HeldAt is Held with the boot it decided for (BootOf): the refresh it
+// asks for is for that boot only.
+func (s *Store) HeldAt(inc Incarnation, names []string) (bool, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	if e.loaded {
+		return false, e.boot
+	}
+	e.gateHeld = slices.Clone(names)
+	if e.asked || len(e.rec.Credentials) == 0 || e.rec.NotAsked {
+		return false, e.boot
+	}
+	for _, m := range e.rec.Credentials {
+		if !slices.Contains(names, m.Name) {
+			e.asked = true
+			return true, e.boot
+		}
+	}
+	return false, e.boot
+}
+
+// SetNotAsked records, with inc's metadata, whether its last start asked
+// for no values (a script key's or a service client's, plan 045 P12): while
+// it did, Held asks for no refresh, after a server restart too. A shed
+// without gate credentials records nothing. The caller holds the shed's
+// lifecycle lock.
+//
+// The mark is read and written apart from the CA: when the entry cannot be
+// read (its CA's key file unreadable, say), the record alone is read and
+// the mark written to it, and the entry is read again next time (the CA's
+// error then surfaces where the CA is used). Only a record that cannot be
+// read or written is an error.
+func (s *Store) SetNotAsked(inc Incarnation, notAsked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		rec, ok, rerr := s.readRecordLocked(inc)
+		if rerr != nil {
+			return rerr
+		}
+		if !ok || rec.NotAsked == notAsked || (notAsked && len(rec.Credentials) == 0) {
+			return nil
+		}
+		// The entry stays unread: its record (and CA) are read again from
+		// the file this writes.
+		rec.NotAsked = notAsked
+		data, merr := json.MarshalIndent(rec, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		if werr := s.writeLockedFile(s.path(inc.Name, FileName), data); werr != nil {
+			return fmt.Errorf("gate credentials of %s: %w", inc.Name, werr)
+		}
+		return nil
+	}
+	if e.rec.NotAsked == notAsked || (notAsked && len(e.rec.Credentials) == 0) {
+		return nil
+	}
+	rec := e.rec
+	rec.NotAsked = notAsked
+	return s.writeLocked(e, rec)
+}
+
+// SetWithheld records whether the gate holds none of inc's gate
+// credentials' values because they are withheld (true: a close took the
+// shed from its gate), or that the push being built for inc carries them
+// again (false, which also ends a withholding not acknowledged).
+func (s *Store) SetWithheld(inc Incarnation, withheld bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil {
+		e.withheld, e.withholding = withheld, false
+	}
+}
+
+// HoldsNone reports whether the gate holds none of inc's gate credentials'
+// values by the server's account: they are loaded as none (a stop, a VZ
+// helper gone: Drop), and the push of that was not refused (not unpushed).
+// Values not loaded (after a server restart) may still be held.
+func (s *Store) HoldsNone(inc Incarnation) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	return e != nil && e.loaded && len(e.values) == 0 && !e.unpushed
+}
+
+// Withholding records that the push being built for inc withholds its gate
+// credentials (its user could not be checked). They count as withheld only
+// once the gate acknowledges it (WithheldAcked): until then the gate may
+// still hold them.
+func (s *Store) Withholding(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil {
+		e.withholding = true
+	}
+}
+
+// WithheldAcked takes the gate's acknowledgement of a push that withheld
+// inc's gate credentials (Withholding): from now on they are withheld, and
+// not reported held.
+func (s *Store) WithheldAcked(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil && e.withholding {
+		e.withheld, e.withholding = true, false
+	}
+}
+
+// Owe records that a request for inc's values (reason) was not sent while
+// its gate credentials were withheld; a start request owed stays one.
+func (s *Store) Owe(inc Incarnation, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	if e.owed != ReasonStart {
+		e.owed = reason
+	}
+}
+
+// TakeOwed returns and forgets the request owed for inc, if any.
+func (s *Store) TakeOwed(inc Incarnation) (reason string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil || e.owed == "" {
+		return "", false
+	}
+	reason, e.owed = e.owed, ""
+	return reason, true
+}
+
+// Withheld lists the incarnations whose last push withheld their gate
+// credentials, or that are owed a request.
+func (s *Store) Withheld() []Incarnation {
+	return s.Recheck("")
+}
+
+// Recheck lists the incarnations a publication of the account service's
+// list checks again (lifecycle's ListPublished): those whose last push
+// withheld their gate credentials, those owed a request, and, when origin
+// is not "", every one whose credentials were delivered under origin (the
+// account service's users': a list without its user clears them, one not
+// trusted withholds them from the gate).
+func (s *Store) Recheck(origin string) []Incarnation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Incarnation
+	for _, e := range s.sheds {
+		owned := origin != "" && e.rec.Owner.Origin == origin && len(e.rec.Credentials) > 0
+		if e.withheld || e.withholding || e.owed != "" || owned {
+			out = append(out, e.inc)
+		}
+	}
+	return out
+}
+
+// WithheldState reports whether the gate acknowledged a push that withheld
+// inc's gate credentials (withheld), whether one that withholds them is
+// built and not acknowledged (withholding), and whether a request is owed
+// (Owe).
+func (s *Store) WithheldState(inc Incarnation) (withheld, withholding, owed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil {
+		return false, false, false
+	}
+	return e.withheld, e.withholding, e.owed != ""
+}
+
+// SetInstalled records that the guest was given cert this boot.
+func (s *Store) SetInstalled(inc Incarnation, cert string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	e.installed, e.installFailed = cert, false
+}
+
+// SetInstallFailed records that the guest's install failed this boot.
+func (s *Store) SetInstallFailed(inc Incarnation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	e.installed, e.installFailed = "", true
+}
+
+// Installed is the CA certificate the guest was given this boot ("" none).
+func (s *Store) Installed(inc Incarnation) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.entryLocked(inc)
+	return e.installed
+}
+
+// State is a snapshot of inc's gate credentials for a status report:
+// names, never a value.
+type State struct {
+	Owner       Owner
+	Credentials []Meta
+	HasCA       bool
+	// Loaded: the values are known; Held then names those with a value
+	// (none while Unpushed). Otherwise Held are the names the gate last
+	// reported.
+	Loaded bool
+	Held   []string
+	// Unpushed: the loaded values' push failed (Store.Unpushed).
+	Unpushed bool
+	// Withheld: the gate acknowledged a push that withheld the gate
+	// credentials (Store.WithheldAcked).
+	Withheld bool
+	// NotAsked: the last start asked for no values (Store.SetNotAsked).
+	NotAsked      bool
+	Offline       bool
+	InstallFailed bool
+	Installed     bool
+}
+
+// Snapshot returns inc's state.
+func (s *Store) Snapshot(inc Incarnation) (State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	st := State{
+		Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), HasCA: e.ca != nil,
+		Loaded: e.loaded, Offline: e.offline, InstallFailed: e.installFailed, Installed: e.installed != "",
+		Unpushed: e.unpushed, Withheld: e.withheld, NotAsked: e.rec.NotAsked,
+	}
+	if e.loaded && !e.unpushed {
+		for _, v := range e.values {
+			st.Held = append(st.Held, v.Name)
+		}
+	} else if !e.loaded {
+		st.Held = slices.Clone(e.gateHeld)
+	}
+	return st, err
+}
+
+func cloneMetas(m []Meta) []Meta {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]Meta, len(m))
+	for i, x := range m {
+		out[i] = Meta{Name: x.Name, Placeholder: x.Placeholder, Rules: slices.Clone(x.Rules)}
+	}
+	return out
+}

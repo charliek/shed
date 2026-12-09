@@ -258,8 +258,10 @@ func ruleSetNames(cfg *config.ServerConfig) []string {
 }
 
 // resolveMountSelection turns a create request's mounts field into the
-// selection the shed stores. Admin: omitted is every server mount, a list must
-// name configured mounts (else 400) and is exactly those ([] = none). A user
+// selection the shed stores. Admin: omitted is every server mount (none for a
+// gated shed: the create handler applies that once the network mode is
+// resolved, plan 045 P6), a list must name configured mounts (else 400) and is
+// exactly those ([] = none), gated or not. A user
 // who is not an admin: none (a named mount was already refused by
 // userCreateRefusal). Service
 // client: omitted is its policy's server_mounts; a list was already checked

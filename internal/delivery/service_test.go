@@ -35,6 +35,8 @@ type fakeStream struct {
 	once   sync.Once
 	full   bool
 	out    chan Outgoing
+	// version is the stream's negotiated version (0: version 2).
+	version int
 }
 
 func newFakeStream() *fakeStream {
@@ -55,7 +57,8 @@ func (s *fakeStream) Offer(o Outgoing) bool {
 	s.out <- o
 	return true
 }
-func (s *fakeStream) end() { s.once.Do(func() { close(s.done) }) }
+func (s *fakeStream) end()         { s.once.Do(func() { close(s.done) }) }
+func (s *fakeStream) Version() int { return s.version }
 
 // next is the next request offered on the stream.
 func (s *fakeStream) next(t *testing.T) Outgoing {

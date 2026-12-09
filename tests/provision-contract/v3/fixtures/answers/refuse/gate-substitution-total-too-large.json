@@ -1,0 +1,107 @@
+{
+  "name": "gate-substitution-total-too-large",
+  "description": "Five files of 409,200 bytes of a, every 16 of them a gate value: each stays within 1 MiB once replaced, together they are over 4 MiB.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "f0",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/f0",
+        "mode": "0600",
+        "content": "",
+        "fingerprint": "f0-fp"
+      },
+      {
+        "name": "f1",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/f1",
+        "mode": "0600",
+        "content": "",
+        "fingerprint": "f1-fp"
+      },
+      {
+        "name": "f2",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/f2",
+        "mode": "0600",
+        "content": "",
+        "fingerprint": "f2-fp"
+      },
+      {
+        "name": "f3",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/f3",
+        "mode": "0600",
+        "content": "",
+        "fingerprint": "f3-fp"
+      },
+      {
+        "name": "f4",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/f4",
+        "mode": "0600",
+        "content": "",
+        "fingerprint": "f4-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "a16",
+        "value": "aaaaaaaaaaaaaaaa",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "fill": [
+    {
+      "item": 0,
+      "bytes": 409200
+    },
+    {
+      "item": 1,
+      "bytes": 409200
+    },
+    {
+      "item": 2,
+      "bytes": 409200
+    },
+    {
+      "item": 3,
+      "bytes": 409200
+    },
+    {
+      "item": 4,
+      "bytes": 409200
+    }
+  ],
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "total_too_large"
+  }
+}

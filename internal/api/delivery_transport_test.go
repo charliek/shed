@@ -104,6 +104,12 @@ func startSource(t *testing.T, server string, cfg refsource.Config) *refSource {
 	if cfg.MachineName == "" {
 		cfg.MachineName = "ada-laptop"
 	}
+	// A version 2 source unless the test asks for a version: the version 2
+	// transport tests stay as they were (a source that sends no versions
+	// header gets a version 2 stream).
+	if cfg.Versions == "" {
+		cfg.Versions = "none"
+	}
 	cfg.Report = func(e refsource.Event) { src.events <- e }
 	rs, err := refsource.New(cfg)
 	if err != nil {

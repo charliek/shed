@@ -115,22 +115,36 @@ pub(crate) fn gathered<I>(r: Result<I, Contribution>) -> Gathered<I> {
         Ok(inputs) => Gathered {
             inputs: Some(inputs),
             problems: Vec::new(),
+            protected: Default::default(),
         },
         Err(c) => Gathered {
             inputs: None,
             problems: c.problems,
+            protected: c.protected,
         },
     }
 }
 
 /// A provider's contribution on a machine: `build` over what `gathered`
-/// holds, with gather's problems appended to build's.
+/// holds, then `bind` (what the machine's settings bind at the gate, kept
+/// out of `build`, which an account service shares), with gather's problems
+/// appended to build's and every value it read for the gate protected,
+/// whether or not anything was built.
 pub(crate) fn provide<I>(
     gathered: Gathered<I>,
     build: impl FnOnce(&I) -> Contribution,
+    bind: impl FnOnce(&I, &mut Contribution),
 ) -> Contribution {
-    let mut c = gathered.inputs.as_ref().map(build).unwrap_or_default();
+    let mut c = match gathered.inputs.as_ref() {
+        Some(i) => {
+            let mut c = build(i);
+            bind(i, &mut c);
+            c
+        }
+        None => Contribution::default(),
+    };
     c.problems.extend(gathered.problems);
+    c.protected.extend(gathered.protected);
     c
 }
 
@@ -167,9 +181,14 @@ pub(crate) fn env_draft(name: &str, variable: &str, value: &str) -> Draft {
 
 /// The desktop's provider over one settings table: `name()` is the module's
 /// `NAME`, `only()` the table's, and `provide` the module's `gather` then
-/// `build`.
+/// `build`, then, when given, `bind = <fn>(&settings, &inputs, &mut
+/// contribution)`: the gate credentials the settings bind; and, when given,
+/// `protect = <fn>(&settings, ctx, reader)`: the values the settings mark
+/// for the gate, protected when the provider is not asked (its `only`
+/// leaves the delivery out, or the budget ran out first); `None` when they
+/// could not be read in time ([`shed_provision::Provider::protect`]).
 macro_rules! desktop_provider {
-    ($(#[$doc:meta])* $ty:ident, $settings:ty) => {
+    ($(#[$doc:meta])* $ty:ident, $settings:ty $(, bind = $bind:path, protect = $protect:path)?) => {
         $(#[$doc])*
         #[derive(Debug, Clone)]
         pub struct $ty {
@@ -197,8 +216,24 @@ macro_rules! desktop_provider {
                 ctx: &shed_provision::Context<'_>,
                 reader: &dyn shed_provision::Reader,
             ) -> shed_provision::Contribution {
-                $crate::common::provide(gather(&self.settings, ctx, reader), |i| build(i, ctx))
+                $crate::common::provide(
+                    gather(&self.settings, ctx, reader),
+                    |i| build(i, ctx),
+                    |_inputs, _c| {
+                        $( $bind(&self.settings, _inputs, _c); )?
+                    },
+                )
             }
+
+            $(
+            fn protect(
+                &self,
+                ctx: &shed_provision::Context<'_>,
+                reader: &dyn shed_provision::Reader,
+            ) -> Option<shed_provision::Protected> {
+                $protect(&self.settings, ctx, reader)
+            }
+            )?
         }
     };
 }

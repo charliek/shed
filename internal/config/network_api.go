@@ -12,10 +12,13 @@ import (
 
 // NetworkRuleEntry is one entry of a rule set: a host (an exact name, or
 // "*.name" for every name below it) and, when given, its ports (absent:
-// 80 and 443).
+// 80 and 443), and its path patterns and methods (absent: every one; an
+// entry with either reports its one port, 443).
 type NetworkRuleEntry struct {
-	Host  string `json:"host"`
-	Ports []int  `json:"ports,omitempty"`
+	Host    string   `json:"host"`
+	Ports   []int    `json:"ports,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Methods []string `json:"methods,omitempty"`
 }
 
 // NetworkRuleSet is one rule set as the API reports it.
@@ -139,6 +142,68 @@ type ShedNetworkResponse struct {
 	// Fence is the host rules' state for a running shed that is not open,
 	// on a server that enforces network modes; omitted otherwise.
 	Fence *ShedFenceState `json:"fence,omitempty"`
+	// GateCredentials are the shed's gate credentials (plan 045 P2): each
+	// one's name, hosts and state, never a value or a placeholder. Omitted
+	// for a shed with none.
+	GateCredentials []ShedGateCredential `json:"gate_credentials,omitempty"`
+}
+
+// The states of a gate credential (ShedGateCredential.State).
+const (
+	// GateCredentialHeld: the gate holds its value.
+	GateCredentialHeld = "held"
+	// GateCredentialMissing: no value is held (Reason says why when it is
+	// known).
+	GateCredentialMissing = "missing"
+	// GateCredentialPlaceholderOnly: the shed is not gated, so no gate
+	// swaps its placeholder.
+	GateCredentialPlaceholderOnly = "placeholder_only"
+	// GateCredentialHostNotAllowed: the shed's rule sets allow none of its
+	// hosts on 443, so the value is never sent. (A credential with some
+	// hosts allowed has its own state, and names the others in
+	// ShedGateCredential.NotAllowed.)
+	GateCredentialHostNotAllowed = "host_not_allowed"
+	// GateCredentialCANotInstalled: the shed's CA is not installed in the
+	// guest (the install failed), so the guest does not trust the gate.
+	GateCredentialCANotInstalled = "ca_not_installed"
+)
+
+// A missing credential's reasons (ShedGateCredential.Reason).
+const (
+	// GateCredentialReasonSourceOffline: the last start or refresh request
+	// got no answer.
+	GateCredentialReasonSourceOffline = "source_offline"
+	// GateCredentialReasonNotPushed: the source answered, but the push
+	// that carried the values to the gate failed (the request is retried
+	// while its retries last; a later push the gate takes ends it).
+	GateCredentialReasonNotPushed = "not_pushed"
+	// GateCredentialReasonOwnerUnknown: the shed's user cannot be checked
+	// now, or could not be when its state was last pushed (on a server
+	// whose users come from an account service, its list was not trusted:
+	// none pulled yet, or its trust time ended), so the gate credentials
+	// are withheld from the gate, not cleared; a push once the user can be
+	// checked carries them again.
+	GateCredentialReasonOwnerUnknown = "owner_unknown"
+	// GateCredentialReasonNotAsked: the shed was last started by a script
+	// key or a service client, which asks for no values (nor does a
+	// refresh after it, a server restart included); shed provision, or a
+	// start with a person's key, asks.
+	GateCredentialReasonNotAsked = "not_asked"
+)
+
+// ShedGateCredential is one gate credential in a shed's network status.
+type ShedGateCredential struct {
+	Name  string   `json:"name"`
+	Hosts []string `json:"hosts"`
+	State string   `json:"state"`
+	// Reason qualifies State: source_offline for a missing value.
+	Reason string `json:"reason,omitempty"`
+	// NotAllowed are the hosts of Hosts the shed's rule sets do not allow
+	// on 443 (plan 045 G11, A3): the value is never sent to them, whatever
+	// State says of the others. All of Hosts when State is
+	// host_not_allowed; omitted when every host is allowed or the shed is
+	// not gated.
+	NotAllowed []string `json:"not_allowed,omitempty"`
 }
 
 // Verdicts of a network log line (NetworkLogLine.Verdict).
@@ -201,6 +266,13 @@ type NetworkLogLine struct {
 	BytesUp    *int64 `json:"bytes_up,omitempty"`
 	BytesDown  *int64 `json:"bytes_down,omitempty"`
 	DurationMS *int64 `json:"duration_ms,omitempty"`
+	// Method, Credential and Rule are a terminated request's (plan 045
+	// G12): its method, the names of the credentials the gate swapped into
+	// it, and the path pattern of the rule that allowed it (the rule's own
+	// text, never the request's path).
+	Method     string `json:"method,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	Rule       string `json:"rule,omitempty"`
 }
 
 // NetworkLogGapLine is the line a follow (GET

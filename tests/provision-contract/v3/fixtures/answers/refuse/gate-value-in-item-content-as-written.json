@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-content-as-written",
+  "description": "A file whose content, as written (its base64 text), is the value: the decoded bytes are not, the text is.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "leak",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/leak",
+        "mode": "0600",
+        "content": "QUJDREVGR0hJSktM",
+        "fingerprint": "leak-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "b64",
+        "value": "QUJDREVGR0hJSktM",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

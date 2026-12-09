@@ -1077,7 +1077,7 @@ mod tests {
         );
         assert_eq!(
             v["warnings"][2]["words"],
-            "The gate refused this shed's rules, so the shed is closed: policy: the field \"paths\" needs TLS termination"
+            "The gate refused this shed's rules, so the shed is closed: policy: an entry with paths or methods must name an exact host, not a wildcard"
         );
         let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated-down.json")).unwrap();
         let v = status_view("mock", "box", &s);

@@ -41,6 +41,7 @@ pub struct FakeReader {
     files: HashMap<PathBuf, Entry>,
     commands: HashMap<Vec<String>, Result<CommandOutput, RunError>>,
     captured: HashMap<Vec<String>, Captured>,
+    vars: HashMap<String, String>,
     ran: Mutex<Vec<Command>>,
 }
 
@@ -52,6 +53,7 @@ impl FakeReader {
             files: HashMap::new(),
             commands: HashMap::new(),
             captured: HashMap::new(),
+            vars: HashMap::new(),
             ran: Mutex::new(Vec::new()),
         }
     }
@@ -61,6 +63,12 @@ impl FakeReader {
     pub fn captured(mut self, argv: &[&str], result: Captured) -> FakeReader {
         self.captured
             .insert(argv.iter().map(|s| (*s).to_string()).collect(), result);
+        self
+    }
+
+    /// Sets the environment variable `name` its commands would inherit.
+    pub fn var(mut self, name: &str, value: &str) -> FakeReader {
+        self.vars.insert(name.to_string(), value.to_string());
         self
     }
 
@@ -143,6 +151,25 @@ impl Reader for FakeReader {
             }
         }
         Err(ReadError::Other)
+    }
+
+    fn var(&self, name: &str) -> Option<std::ffi::OsString> {
+        self.vars
+            .get(name)
+            .filter(|v| !v.is_empty())
+            .map(std::ffi::OsString::from)
+    }
+
+    fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        let mut at = path.to_path_buf();
+        for _ in 0..=MAX_LINK_HOPS {
+            match self.files.get(&at) {
+                None => return None,
+                Some(Entry::Link(t)) => at = t.clone(),
+                Some(_) => return Some(at),
+            }
+        }
+        None
     }
 
     fn run(&self, command: &Command) -> Result<CommandOutput, RunError> {

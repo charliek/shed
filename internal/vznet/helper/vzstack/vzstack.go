@@ -78,17 +78,23 @@ func (n *stackNet) Apply(ps *helper.ParsedState) (bool, error) {
 	}
 	defer n.sinkFollows(ps.Generation, ps.Mode)
 	err := n.st.Apply(vznet.State{
-		Generation: ps.Generation,
-		Mode:       vznet.Mode(ps.Mode),
-		Identity:   ps.Identity,
-		Gated:      ps.Gated,
-		Audit:      ps.Audit,
-		AllowCIDRs: ps.AllowCIDRs,
-		Upstreams:  ps.Upstreams,
+		Generation:  ps.Generation,
+		Mode:        vznet.Mode(ps.Mode),
+		Identity:    ps.Identity,
+		Gated:       ps.Gated,
+		Audit:       ps.Audit,
+		AllowCIDRs:  ps.AllowCIDRs,
+		Upstreams:   ps.Upstreams,
+		Credentials: ps.Credentials,
+		CA:          ps.CA,
 	})
 	active, _ := n.st.PolicyActive()
 	return active, err
 }
+
+// CredentialNames are the names of the gate credentials the stack's gate
+// holds a value for (plan 045); never a value.
+func (n *stackNet) CredentialNames() []string { return n.st.CredentialNames() }
 
 // sinkFollows switches the audit file off once the stack runs mode, not
 // gated, at gen; a state not applied leaves it as it was.

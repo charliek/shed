@@ -1,0 +1,11 @@
+{
+  "name": "gate-null-value",
+  "description": "A gate credential whose value is null.",
+  "request": "create-repo",
+  "answer_text": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[],\"problems\":[],\"gate\":[{\"name\":\"k\",\"value\":null,\"rules\":[]}]}",
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "null_value"
+  }
+}

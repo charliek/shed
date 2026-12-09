@@ -165,3 +165,21 @@ func TestValidateGitRepoURLErrorHidesCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestExpandRepoShorthandFor(t *testing.T) {
+	for _, tc := range []struct {
+		repo  string
+		gated bool
+		want  string
+	}{
+		{"example/box", true, "https://github.com/example/box.git"},
+		{"example/box", false, "git@github.com:example/box.git"},
+		{"git@github.com:example/box.git", true, "git@github.com:example/box.git"},
+		{"https://git.example.test/example/box.git", true, "https://git.example.test/example/box.git"},
+		{"", true, ""},
+	} {
+		if got := ExpandRepoShorthandFor(tc.repo, tc.gated); got != tc.want {
+			t.Errorf("ExpandRepoShorthandFor(%q, %v) = %q, want %q", tc.repo, tc.gated, got, tc.want)
+		}
+	}
+}

@@ -85,6 +85,20 @@ rules! {
     EnvTooLarge => "env_too_large",
     BadProblemCode => "bad_problem_code",
     BadProblemMessage => "bad_problem_message",
+    GateTooManyCredentials => "gate_too_many_credentials",
+    GateBadName => "gate_bad_name",
+    GateValueInvalid => "gate_value_invalid",
+    GateNoRules => "gate_no_rules",
+    GateTooManyRules => "gate_too_many_rules",
+    GateBadHost => "gate_bad_host",
+    GateBadHeader => "gate_bad_header",
+    GateRefusedHeader => "gate_refused_header",
+    GateBadScheme => "gate_bad_scheme",
+    GateBadUsername => "gate_bad_username",
+    GateDuplicateName => "gate_duplicate_name",
+    GateDuplicateValue => "gate_duplicate_value",
+    GateNestedValue => "gate_nested_value",
+    GateValueInItem => "gate_value_in_item",
     UnexpectedMember => "unexpected_member",
     EmptyList => "empty_list",
     BadState => "bad_state",
@@ -100,9 +114,9 @@ rules! {
     BadValue => "bad_value",
 }
 
-/// Every answer rule, in the order the contract checks them. These are the
-/// rules that travel.
-pub const ANSWER_RULES: [Rule; 48] = [
+/// Every v2 answer rule, in the order contract v2 checks them: what an
+/// answer to a v2 request is judged by.
+pub const ANSWER_RULES_V2: [Rule; 48] = [
     Rule::BodyTooLarge,
     Rule::EchoesCredential,
     Rule::NotJson,
@@ -153,6 +167,85 @@ pub const ANSWER_RULES: [Rule; 48] = [
     Rule::BadProblemMessage,
 ];
 
+/// Every answer rule, in the order contract v3 lists them: v2's, with
+/// `gate_too_many_credentials` after `too_many_problems` and the other gate
+/// rules after `bad_problem_message`. These are the rules that travel; a v2
+/// request's answer breaks only those of [`ANSWER_RULES_V2`].
+pub const ANSWER_RULES: [Rule; 62] = [
+    Rule::BodyTooLarge,
+    Rule::EchoesCredential,
+    Rule::NotJson,
+    Rule::DuplicateMember,
+    Rule::NullValue,
+    Rule::UnknownMember,
+    Rule::MissingMember,
+    Rule::WrongType,
+    Rule::UnsupportedVersion,
+    Rule::BadId,
+    Rule::IdMismatch,
+    Rule::TooManyItems,
+    Rule::TooManyProblems,
+    Rule::GateTooManyCredentials,
+    Rule::BadKind,
+    Rule::WrongKindMember,
+    Rule::BadName,
+    Rule::BadProvider,
+    Rule::BadStage,
+    Rule::BadBase,
+    Rule::ProjectBaseStage,
+    Rule::PathEmpty,
+    Rule::PathTooLong,
+    Rule::PathNotPrintable,
+    Rule::PathBackslash,
+    Rule::PathAbsolute,
+    Rule::PathTrailingSlash,
+    Rule::PathEmptySegment,
+    Rule::PathDotSegment,
+    Rule::PathDotDotSegment,
+    Rule::RefusedTarget,
+    Rule::BadMode,
+    Rule::BadBase64,
+    Rule::FileTooLarge,
+    Rule::BadVariable,
+    Rule::RefusedVariable,
+    Rule::ValueEmpty,
+    Rule::ValueTooLong,
+    Rule::ValueNotPrintable,
+    Rule::ValueEdgeSpace,
+    Rule::BadFingerprint,
+    Rule::BadTime,
+    Rule::DuplicateName,
+    Rule::DuplicateTarget,
+    Rule::NestedTarget,
+    Rule::TotalTooLarge,
+    Rule::EnvTooLarge,
+    Rule::BadProblemCode,
+    Rule::BadProblemMessage,
+    Rule::GateBadName,
+    Rule::GateValueInvalid,
+    Rule::GateNoRules,
+    Rule::GateTooManyRules,
+    Rule::GateBadHost,
+    Rule::GateBadHeader,
+    Rule::GateRefusedHeader,
+    Rule::GateBadScheme,
+    Rule::GateBadUsername,
+    Rule::GateDuplicateName,
+    Rule::GateDuplicateValue,
+    Rule::GateNestedValue,
+    Rule::GateValueInItem,
+];
+
+/// The answer rules of contract `version` (2 or 3), in its order; none for
+/// another version.
+pub fn answer_rules(version: u32) -> &'static [Rule] {
+    match version {
+        crate::limits::VERSION => &ANSWER_RULES_V2,
+        crate::limits::VERSION_3 => &ANSWER_RULES,
+        _ => &[],
+    }
+}
+
 /// Every rule only a record can break, in the contract's order.
 pub const RECORD_RULES: [Rule; 12] = [
     Rule::UnexpectedMember,
@@ -170,7 +263,8 @@ pub const RECORD_RULES: [Rule; 12] = [
 ];
 
 impl Rule {
-    /// Whether the rule is an answer rule: one that travels in a refusal.
+    /// Whether the rule is an answer rule of either version: one that
+    /// travels in a refusal (and that a record's failure may name).
     pub fn is_answer_rule(self) -> bool {
         ANSWER_RULES.contains(&self)
     }
@@ -244,5 +338,33 @@ mod tests {
         assert_eq!(Rule::BodyTooLarge.status(), 413);
         assert_eq!(Rule::NotJson.status(), 400);
         assert_eq!(Rule::NestedTarget.status(), 422);
+        assert_eq!(Rule::GateValueInItem.status(), 422);
+    }
+
+    /// v3's list is v2's in v2's order, with the gate rules where contract
+    /// v3 puts them; each list names each rule once.
+    #[test]
+    fn v3_is_v2_and_the_gate_rules() {
+        let v2: Vec<Rule> = ANSWER_RULES
+            .iter()
+            .copied()
+            .filter(|r| !r.as_str().starts_with("gate_"))
+            .collect();
+        assert_eq!(v2, ANSWER_RULES_V2);
+        let at = |r: Rule| ANSWER_RULES.iter().position(|x| *x == r).unwrap();
+        assert_eq!(
+            at(Rule::GateTooManyCredentials),
+            at(Rule::TooManyProblems) + 1
+        );
+        assert_eq!(at(Rule::GateBadName), at(Rule::BadProblemMessage) + 1);
+        assert_eq!(ANSWER_RULES.last(), Some(&Rule::GateValueInItem));
+        for list in [&ANSWER_RULES[..], &ANSWER_RULES_V2[..]] {
+            let set: std::collections::HashSet<_> = list.iter().collect();
+            assert_eq!(set.len(), list.len());
+        }
+        assert_eq!(answer_rules(2), &ANSWER_RULES_V2[..]);
+        assert_eq!(answer_rules(3), &ANSWER_RULES[..]);
+        assert!(answer_rules(4).is_empty());
+        assert!(Rule::GateNestedValue.is_answer_rule());
     }
 }

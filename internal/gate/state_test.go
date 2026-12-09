@@ -66,7 +66,7 @@ func TestSetStateResults(t *testing.T) {
 			t.Errorf("%s refused with no reason", addr)
 		}
 	}
-	if !strings.Contains(res.Sheds[a("127.0.0.2")].Reason, "TLS termination") {
+	if !strings.Contains(res.Sheds[a("127.0.0.2")].Reason, "credentials[0] (x)") {
 		t.Errorf("credentials reason %q", res.Sheds[a("127.0.0.2")].Reason)
 	}
 	st := e.g.Status()

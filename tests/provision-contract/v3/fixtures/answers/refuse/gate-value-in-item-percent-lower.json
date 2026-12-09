@@ -1,0 +1,41 @@
+{
+  "name": "gate-value-in-item-percent-lower",
+  "description": "The value percent-encoded with lower-case hex digits.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "leak",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/leak/leak",
+        "mode": "0600",
+        "content": "dD1GaXh0dXJlJTJiVmFsdWUlMmZOb3QlM2RBLUNyZWRlbnRpYWxfMDd+fn4K",
+        "fingerprint": "leak-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "leak",
+        "value": "Fixture+Value/Not=A-Credential_07~~~",
+        "rules": [
+          {
+            "host": "api.leak.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

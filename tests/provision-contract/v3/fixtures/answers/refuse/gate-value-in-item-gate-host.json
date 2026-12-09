@@ -1,0 +1,29 @@
+{
+  "name": "gate-value-in-item-gate-host",
+  "description": "A rule host holding the value: hosts are stored in the shed's metadata.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [],
+    "problems": [],
+    "gate": [
+      {
+        "name": "low",
+        "value": "fixture-lowercase-value-07",
+        "rules": [
+          {
+            "host": "fixture-lowercase-value-07.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "gate_value_in_item"
+  }
+}

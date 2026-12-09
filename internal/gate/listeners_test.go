@@ -152,7 +152,7 @@ func TestUnknownSourceAndClosedShedAreReset(t *testing.T) {
 			return map[netip.Addr]ShedState{other: {Identity: alpha, Policy: polJSON(t, false, entry("api.example.test"))}}
 		}, ReasonUnknownSource},
 		{"refused policy", func(e *env) map[netip.Addr]ShedState {
-			return map[netip.Addr]ShedState{loopback: {Identity: alpha, Policy: []byte(`{"version":1,"mode":"gated","allow":[],"credentials":[]}`)}}
+			return map[netip.Addr]ShedState{loopback: {Identity: alpha, Policy: []byte(`{"version":1,"mode":"gated","allow":[],"rules":[]}`)}}
 		}, ReasonNoPolicy},
 	}
 	for _, c := range cases {

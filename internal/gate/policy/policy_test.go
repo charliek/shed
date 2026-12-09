@@ -2,7 +2,6 @@ package policy
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -43,48 +42,39 @@ func TestParseEmptyAllow(t *testing.T) {
 }
 
 func TestParseRefuses(t *testing.T) {
-	cases := []struct {
-		name, body  string
-		termination bool
-	}{
-		{"credentials member", `{"version":1,"mode":"gated","allow":[],"credentials":[]}`, true},
-		{"credentials null", `{"version":1,"mode":"gated","allow":[],"credentials":null}`, true},
-		{"paths", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/x"]}]}`, true},
-		{"methods", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","methods":["GET"]}]}`, true},
-		{"unknown top member", `{"version":1,"mode":"gated","allow":[],"rules":[]}`, false},
-		{"case-folded member", `{"version":1,"mode":"gated","Allow":[]}`, false},
-		{"unknown entry member", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","comment":"x"}]}`, false},
-		{"version 2", `{"version":2,"mode":"gated","allow":[]}`, false},
-		{"version string", `{"version":"1","mode":"gated","allow":[]}`, false},
-		{"version float", `{"version":1.5,"mode":"gated","allow":[]}`, false},
-		{"no version", `{"mode":"gated","allow":[]}`, false},
-		{"mode open", `{"version":1,"mode":"open","allow":[]}`, false},
-		{"no mode", `{"version":1,"allow":[]}`, false},
-		{"audit string", `{"version":1,"mode":"gated","audit":"yes","allow":[]}`, false},
-		{"bad set name", `{"version":1,"mode":"gated","sets":["Bad"],"allow":[]}`, false},
-		{"no host", `{"version":1,"mode":"gated","allow":[{"ports":[443]}]}`, false},
-		{"empty ports", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[]}]}`, false},
-		{"port 0", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[0]}]}`, false},
-		{"port 65536", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[65536]}]}`, false},
-		{"wildcard other port", `{"version":1,"mode":"gated","allow":[{"host":"*.example.test","ports":[8080]}]}`, false},
-		{"entry not object", `{"version":1,"mode":"gated","allow":["a.example.test"]}`, false},
-		{"not an object", `[]`, false},
-		{"null", `null`, false},
-		{"trailing data", `{"version":1,"mode":"gated","allow":[]} {}`, false},
-		{"trailing bracket", `{"version":1,"mode":"gated","allow":[]} ]`, false},
-		{"trailing brace", `{"version":1,"mode":"gated","allow":[]}}`, false},
-		{"trailing comma", `{"version":1,"mode":"gated","allow":[]},`, false},
-		{"trailing in a member", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[443]}]}]`, false},
-		{"bad host", `{"version":1,"mode":"gated","allow":[{"host":"1.2.3.4"}]}`, false},
+	cases := []struct{ name, body string }{
+		{"credentials null", `{"version":1,"mode":"gated","allow":[],"credentials":null}`},
+		{"unknown top member", `{"version":1,"mode":"gated","allow":[],"rules":[]}`},
+		{"case-folded member", `{"version":1,"mode":"gated","Allow":[]}`},
+		{"unknown entry member", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","comment":"x"}]}`},
+		{"version 2", `{"version":2,"mode":"gated","allow":[]}`},
+		{"version string", `{"version":"1","mode":"gated","allow":[]}`},
+		{"version float", `{"version":1.5,"mode":"gated","allow":[]}`},
+		{"no version", `{"mode":"gated","allow":[]}`},
+		{"mode open", `{"version":1,"mode":"open","allow":[]}`},
+		{"no mode", `{"version":1,"allow":[]}`},
+		{"audit string", `{"version":1,"mode":"gated","audit":"yes","allow":[]}`},
+		{"bad set name", `{"version":1,"mode":"gated","sets":["Bad"],"allow":[]}`},
+		{"no host", `{"version":1,"mode":"gated","allow":[{"ports":[443]}]}`},
+		{"empty ports", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[]}]}`},
+		{"port 0", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[0]}]}`},
+		{"port 65536", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[65536]}]}`},
+		{"wildcard other port", `{"version":1,"mode":"gated","allow":[{"host":"*.example.test","ports":[8080]}]}`},
+		{"entry not object", `{"version":1,"mode":"gated","allow":["a.example.test"]}`},
+		{"not an object", `[]`},
+		{"null", `null`},
+		{"trailing data", `{"version":1,"mode":"gated","allow":[]} {}`},
+		{"trailing bracket", `{"version":1,"mode":"gated","allow":[]} ]`},
+		{"trailing brace", `{"version":1,"mode":"gated","allow":[]}}`},
+		{"trailing comma", `{"version":1,"mode":"gated","allow":[]},`},
+		{"trailing in a member", `{"version":1,"mode":"gated","allow":[{"host":"a.example.test","ports":[443]}]}]`},
+		{"bad host", `{"version":1,"mode":"gated","allow":[{"host":"1.2.3.4"}]}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := Parse([]byte(c.body))
 			if err == nil {
 				t.Fatalf("accepted %s", c.body)
-			}
-			if got := errors.Is(err, ErrNeedsTermination); got != c.termination {
-				t.Fatalf("ErrNeedsTermination = %v, want %v (%v)", got, c.termination, err)
 			}
 		})
 	}

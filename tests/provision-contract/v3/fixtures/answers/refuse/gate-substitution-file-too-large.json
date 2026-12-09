@@ -1,0 +1,47 @@
+{
+  "name": "gate-substitution-file-too-large",
+  "description": "A file of 409,216 bytes of a, every 16 of them a gate value: replaced by 41-byte placeholders it is over 1 MiB.",
+  "request": "create-repo",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "big",
+        "provider": "files",
+        "kind": "file",
+        "stage": 1,
+        "base": "home",
+        "path": ".config/big",
+        "mode": "0600",
+        "content": "",
+        "fingerprint": "big-fp"
+      }
+    ],
+    "problems": [],
+    "gate": [
+      {
+        "name": "a16",
+        "value": "aaaaaaaaaaaaaaaa",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "fill": [
+    {
+      "item": 0,
+      "bytes": 409216
+    }
+  ],
+  "expect": {
+    "result": "refused",
+    "status": 422,
+    "rule": "file_too_large"
+  }
+}

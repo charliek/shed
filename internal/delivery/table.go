@@ -92,6 +92,12 @@ type entry struct {
 	stream   string
 	done     <-chan struct{}
 	deadline time.Time
+	// placeholders are the shed's gate credentials' placeholders, and gated
+	// whether its gate values are kept (Params); valuesOnly marks a start
+	// or refresh request, whose items are dropped as it is judged.
+	placeholders map[string]string
+	gated        bool
+	valuesOnly   bool
 
 	state   entryState
 	active  bool // waiting or claimed: not yet ended
