@@ -4,7 +4,7 @@ One roadmap for shed. It holds the order of the work in progress, what each
 step is for and when it is done, and the backlog of smaller items. Where a
 discovery page states an order of its own, this page wins.
 
-Last changed: 2026-12-06.
+Last changed: 2026-12-08.
 
 ## Where shed is going
 
@@ -46,9 +46,9 @@ and what it may reach.
 | # | Step | Plan | Status |
 |---|---|---|---|
 | 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
-| 2 | Restricted modes on VZ | 044 | Merged. Ships in v0.15 |
-| 3 | Credentials at the gate, from the desktop app | 045 | Being built. Ships in v0.15 |
-| 4 | Service clients at the account service | 046 | Planned; the build follows plan 045 |
+| 2 | Restricted modes on VZ | 044 | Released in v0.15.0 |
+| 3 | Credentials at the gate, from the desktop app | 045 | Released in v0.15.0 |
+| 4 | Service clients at the account service | 046 | Planned, not built |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
 | 6 | People sign in at the account service | | Designed, decisions recorded |
 | 7 | Credentials at the gate, from the account service | | Not designed |
@@ -94,7 +94,7 @@ and expression rules are removed. See [Network](reference/network.md).
 
 ### 2. Restricted modes on VZ
 
-Done, not yet released. A restricted VZ shed runs a helper of its own with a
+Done, released in v0.15.0. A restricted VZ shed runs a helper of its own with a
 user-mode network stack and the same gate. An open VZ shed is unchanged.
 
 Left open: the resolver shared with Firecracker accepts a DNS reply of the
@@ -103,15 +103,35 @@ stalls during a control call is stopped.
 
 ### 3. Credentials at the gate, from the desktop app
 
-In progress. A credential held by the desktop app can be marked to be added
-at the gate. The guest gets a placeholder. For the hosts named, the gate
-terminates TLS with a certificate authority made for that shed and swaps the
-placeholder for the value, after the request has passed the shed's rules.
-`paths` and `methods` rules use the same termination. Provision contract v3
-is added for machine sources.
+Done, released in v0.15.0. A credential held by the desktop app can be marked
+to be added at the gate. The guest gets a placeholder. For the hosts named,
+the gate terminates TLS with a certificate authority made for that shed and
+swaps the placeholder for the value, after the request has passed the shed's
+rules. `paths` and `methods` rules use the same termination. See
+[Credentials at the gate](guides/credentials-at-the-gate.md).
 
-Done when an agent in a gated shed pushes to a private repository and calls a
-model, and a search of the guest finds no real token.
+What later steps build on:
+
+- **Provision contract v3** sits beside v2, and a server and a source agree
+  on the version with each request. A machine source speaks v3. The hosted
+  source still speaks v2, and a v3 source leaves gate items out when it
+  answers a v2 request. Step 6 moves the hosted source to v3.
+- **The real value is held in the server's memory and the gate**, never on
+  disk and never in the guest. After a restart the server asks the source
+  again. Step 7 fills the same store from the account service.
+- **A gated shed gets no server environment file, and no server mounts
+  unless an admin names them**, because either would put the server's own
+  credentials in the guest, past the gate. A service client's gated shed
+  keeps the mounts its policy names.
+
+Proven on Firecracker and on VZ against a test upstream, and once on VZ with
+real tokens: an agent in a gated shed pushed to a private repository and
+called a model, and a search of the guest and of the host found no real
+token.
+
+Left open: the desktop's check of a credential does not say which values go
+to the gate, and a row of the network log does not name the rule set that
+decided it.
 
 Not in this step: credentials from the account service (step 7), service
 clients, and cloud sheds.
@@ -186,8 +206,8 @@ the server's word for all three.
 - SSH keys stay the way into a server and its sheds.
 - The desktop app signs in the same way. The phone app follows in a plan of
   its own; until then it cannot create or extend a cloud shed.
-- The hosted source moves to provision contract v3 with the person's grant,
-  and v2 is deleted.
+- The hosted source moves to provision contract v3, which step 3 added for
+  machine sources, and carries the person's grant. v2 is deleted.
 
 Done when:
 
@@ -204,11 +224,18 @@ Done when:
 
 A credential a person stores at the account service can be marked for the
 gate, as one on the desktop can after step 3. On a linked Firecracker or VZ
-server it reaches the gate and never the guest.
+server it reaches the gate and never the guest. The gate, the placeholder and
+the server's store of values are step 3's. This step adds the account service
+as a second place the values come from, over the provision contract v3 that
+step 6 moves it to.
 
 This step starts with a short discovery of one more question: whether the
 service should also hold the secrets of a service client, and how other
-products do it.
+products do it. Two facts from step 3 bear on it. A gated shed started by a
+service client receives no gate values today, because only a person's
+machine source supplies them. And a client whose policy names a server mount
+that holds a credential gets the server's real token in its gated guest,
+which the gate passes because it is not a placeholder.
 
 ### 8. Rules from the account service
 
