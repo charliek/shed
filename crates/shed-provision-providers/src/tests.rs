@@ -923,6 +923,86 @@ fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
     }
 }
 
+/// F10: the preview (what a Check shows) lists what is held at the gate, by
+/// name and where each may go, beside the delivered items; on v2 (no gate) it
+/// lists none; and no value is in it.
+#[test]
+fn the_preview_names_what_is_held_at_the_gate() {
+    let r = gate_home();
+    let b3 = build_with(GATE_SETTINGS, &r, &v3(widgets()));
+    let shown: Vec<_> = b3
+        .preview
+        .gate
+        .iter()
+        .map(|g| {
+            (
+                g.name.as_str(),
+                g.rules
+                    .iter()
+                    .map(|r| (r.host.as_str(), r.header.as_str(), r.scheme.as_str()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown.iter().map(|g| g.0).collect::<Vec<_>>(),
+        vec!["github", "anthropic-api-key", "openai-api-key"]
+    );
+    assert_eq!(
+        shown[2].1,
+        vec![("api.example.test", "x-key", "raw")],
+        "{shown:?}"
+    );
+    assert!(!holds_any_value(
+        serde_json::to_string(&b3.preview).unwrap().as_bytes()
+    ));
+    // v2 has no gate: none is listed (the items are left out instead).
+    let b2 = build_with(GATE_SETTINGS, &r, &widgets());
+    assert!(b2.preview.gate.is_empty());
+    assert!(!serde_json::to_string(&b2.preview)
+        .unwrap()
+        .contains("\"gate\""));
+    // The preview with no request lists them too, and holds no value.
+    let s = Settings::parse(GATE_SETTINGS).unwrap();
+    let p = crate::preview(&s, NOW, &r, &key());
+    assert_eq!(p.gate.len(), 3, "{:?}", p.gate);
+    assert!(!holds_any_value(
+        serde_json::to_string(&p).unwrap().as_bytes()
+    ));
+    // Two keys with one value are refused by a delivery, so neither is listed
+    // as held; the distinct github token still is (preview and build agree).
+    let same = FakeReader::new(HOME)
+        .command(
+            &["gh", "auth", "token", "--hostname", "github.com"],
+            0,
+            &format!("{TOKEN}\n"),
+        )
+        .command(
+            &[
+                "gh",
+                "api",
+                "user",
+                "--hostname",
+                "github.com",
+                "--jq",
+                ".login",
+            ],
+            0,
+            "ada-example\n",
+        )
+        .file(
+            "~/.config/shed/keys.env",
+            format!("ANTHROPIC_API_KEY={ANTHROPIC}\nOPENAI_API_KEY={ANTHROPIC}\n"),
+            0o600,
+        );
+    let p = crate::preview(&s, NOW, &same, &key());
+    let names: Vec<&str> = p.gate.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, vec!["github"], "{names:?}");
+    let b = build_with(GATE_SETTINGS, &same, &v3(widgets()));
+    let built: Vec<&str> = b.preview.gate.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(built, names);
+}
+
 /// Whether `bytes` hold `value` in any form the source searches for.
 fn source_holds(bytes: &[u8], value: &str) -> bool {
     shed_provision::gate::source_holds(bytes, value.as_bytes())

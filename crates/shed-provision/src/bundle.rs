@@ -91,6 +91,50 @@ pub struct Preview {
     pub problems: Vec<Problem>,
     /// Each provider asked, and what came of it.
     pub providers: Vec<ProviderReport>,
+    /// What is held at the gate rather than delivered (v3): each credential
+    /// by name and the hosts it may go to, never its value. Absent when
+    /// nothing is held there (and always on v2, which has no gate).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gate: Vec<PreviewGate>,
+}
+
+/// One credential held at the gate, redacted: its name and where the gate
+/// may use it. No value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreviewGate {
+    /// The credential's name.
+    pub name: String,
+    /// Where its value may go.
+    pub rules: Vec<PreviewGateRule>,
+}
+
+/// Where the gate may use a credential: one host, one header, one scheme.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreviewGateRule {
+    /// The host.
+    pub host: String,
+    /// The header the value is written into.
+    pub header: String,
+    /// How it is written (`bearer`, `basic` or `raw`).
+    pub scheme: String,
+}
+
+impl PreviewGate {
+    /// The redacted form of `c`.
+    pub fn of(c: &GateCredential) -> PreviewGate {
+        PreviewGate {
+            name: c.name.clone(),
+            rules: c
+                .rules
+                .iter()
+                .map(|r| PreviewGateRule {
+                    host: r.host.clone(),
+                    header: r.header.clone(),
+                    scheme: r.scheme.as_str().to_string(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// One item, redacted.
@@ -249,6 +293,7 @@ pub fn build_answer_noted(
         items: answer.items.iter().map(PreviewItem::of).collect(),
         problems,
         providers: assembled.reports,
+        gate: answer.gate.iter().map(PreviewGate::of).collect(),
     };
     Ok(Built { answer, preview })
 }
@@ -276,6 +321,14 @@ pub fn preview(
         withheld: read.values().to_vec(),
     };
     let all = values.all();
+    // The credentials a delivery would send, by the rule it applies
+    // ([`eligible_gate`]): the same list, so a Check cannot show as held
+    // what a delivery refuses.
+    let gate = eligible_gate(assembled.gate.clone(), &all)
+        .0
+        .iter()
+        .map(PreviewGate::of)
+        .collect();
     let items = assembled
         .items
         .iter()
@@ -294,6 +347,7 @@ pub fn preview(
             .map(|p| redacted(p, &values))
             .collect(),
         providers: assembled.reports,
+        gate,
     }
 }
 
@@ -620,42 +674,20 @@ fn capped(
     problems
 }
 
-/// Settles the gate credentials `bound` and the values `protected` against
-/// the answer's `items`, for a request of `version`, with `room` problems
-/// to say what became of them.
-///
-/// Each credential is held to the contract's rules (P5(a)(b)) before it is
-/// sent, and one that breaks one is not sent, with a problem: first each
-/// on its own; then any two whose values are equal or one inside the other
-/// are both not sent (never merged: a merge would leave the second name's
-/// placeholder with no value), with one problem naming both; then a name
-/// another kept credential has; then any past the 64th.
-///
-/// On v3 the credentials kept are sent in `gate`. Every other value read
-/// for the gate is withheld: on v2 all of them. An item holding a withheld
-/// value in any form the source searches for is left out. On v3 the server
-/// is then simulated: each kept value is replaced by a stand-in of the
-/// placeholder's length, and an item that still holds a kept value in any
-/// form or place, or that breaks its size rule, is left out; then, while
-/// the files' total or the env file is over its limit, the largest file or
-/// env item is. Each item left out has a `missing_input` problem (one for
-/// the rest past what fits).
-fn settle_gate(
-    version: u32,
-    items: Vec<Item>,
+/// The credentials of `bound` an answer would carry, and a problem for each
+/// it would not: the contract's rules, then (P-I) no value read for the gate
+/// in a name or a rule, equal or nested values (both out), a name kept before,
+/// and the 64th. `all` is every value read for the gate. One function for
+/// [`settle_gate`] and the preview, so what a Check lists as held is what a
+/// delivery sends.
+fn eligible_gate(
     bound: Vec<(String, GateCredential)>,
-    protected: Protected,
-    room: usize,
-) -> SettledGate {
-    let mut read = protected;
-    for (_, c) in &bound {
-        read.add(c.value.clone());
-    }
-    let all: Vec<&[u8]> = read.values().iter().map(|v| v.as_bytes()).collect();
+    all: &[&[u8]],
+) -> (Vec<GateCredential>, Vec<Problem>) {
     let name_of = |provider: &str, name: &str| {
         (
-            provider_named(provider, &all).to_string(),
-            unless_holds(name, &all, "a credential").to_string(),
+            provider_named(provider, all).to_string(),
+            unless_holds(name, all, "a credential").to_string(),
         )
     };
     let mut cred_problems: Vec<Problem> = Vec::new();
@@ -734,6 +766,42 @@ fn settle_gate(
             }
         }
     }
+    (kept, cred_problems)
+}
+
+/// Settles the gate credentials `bound` and the values `protected` against
+/// the answer's `items`, for a request of `version`, with `room` problems
+/// to say what became of them.
+///
+/// Each credential is held to the contract's rules (P5(a)(b)) before it is
+/// sent, and one that breaks one is not sent, with a problem: first each
+/// on its own; then any two whose values are equal or one inside the other
+/// are both not sent (never merged: a merge would leave the second name's
+/// placeholder with no value), with one problem naming both; then a name
+/// another kept credential has; then any past the 64th.
+///
+/// On v3 the credentials kept are sent in `gate`. Every other value read
+/// for the gate is withheld: on v2 all of them. An item holding a withheld
+/// value in any form the source searches for is left out. On v3 the server
+/// is then simulated: each kept value is replaced by a stand-in of the
+/// placeholder's length, and an item that still holds a kept value in any
+/// form or place, or that breaks its size rule, is left out; then, while
+/// the files' total or the env file is over its limit, the largest file or
+/// env item is. Each item left out has a `missing_input` problem (one for
+/// the rest past what fits).
+fn settle_gate(
+    version: u32,
+    items: Vec<Item>,
+    bound: Vec<(String, GateCredential)>,
+    protected: Protected,
+    room: usize,
+) -> SettledGate {
+    let mut read = protected;
+    for (_, c) in &bound {
+        read.add(c.value.clone());
+    }
+    let all: Vec<&[u8]> = read.values().iter().map(|v| v.as_bytes()).collect();
+    let (kept, cred_problems) = eligible_gate(bound, &all);
     let v3 = version >= VERSION_3;
     let gate = if v3 { kept } else { Vec::new() };
     let values = Values {
