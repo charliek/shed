@@ -43,16 +43,19 @@ and what it may reach.
 
 ## The order of work
 
+The table is in the order the steps are built. A step keeps its number when
+the order changes, so a plan or a page that names "step 4" stays right.
+
 | # | Step | Plan | Status |
 |---|---|---|---|
 | 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
 | 2 | Restricted modes on VZ | 044 | Released in v0.15.0 |
 | 3 | Credentials at the gate, from the desktop app | 045 | Released in v0.15.0 |
+| 8 | Rules from the account service | 047 | Being planned |
+| 7 | Credentials at the gate, from the account service | | Not designed |
 | 4 | Service clients at the account service | 046 | Planned. Deferred on 2026-12-10 |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
 | 6 | People sign in at the account service | | Designed, decisions recorded |
-| 7 | Credentials at the gate, from the account service | | Not designed |
-| 8 | Rules from the account service | | Rule format drafted |
 | 9 | Link certificates | | Outline, constraints recorded |
 
 Steps 1 to 3 and 5, 7 and 8 come from
@@ -64,32 +67,33 @@ Everything is built and proven on the existing cloud deployment first.
 
 ### Why this order
 
-Step 4 is planned and was deferred on 2026-12-10, while the orchestrator
-that uses a service client is itself being changed. A later step that needs
-nothing from step 4 is built first; steps 7 and 8 qualify. This section and
-the table are rewritten when that choice is made. Until then the reasons
-below describe the order as first decided.
+The order was first 1 to 9. On 2026-12-10 step 4 was deferred, because the
+orchestrator that uses a service client is itself being changed and step 4
+changes it again. Steps 8 and 7 moved ahead of it: they need the gate, which
+is released, and nothing from step 4.
 
-- **Step 4 follows the gate work directly** because it is the first step that
-  changes the cloud deployment, and it rewrites the compute contract once.
-  Version 2 of that contract carries the caller's token, the actor, and the
-  network mode of a create, so steps 5 and 9 and a later cloud gate add
-  members to a contract that already has their place.
+- **Step 8 is next.** It needs nothing that is unbuilt, its rule format is
+  drafted, and it touches neither the orchestrator nor the cloud path the
+  orchestrator uses.
+- **Step 7 follows, ahead of step 6.** Until step 6, the service releases a
+  credential to a gate when the server asks, as it releases every stored
+  credential today. The value stops entering the guest, so this is safer than
+  today. Step 6 then adds the person's grant to the same exchange.
+- **Step 4 returns when the orchestrator has settled.** It is the first step
+  that changes the cloud deployment, and it rewrites the compute contract
+  once. Version 2 of that contract carries the caller's token, the actor, and
+  the network mode of a create, so steps 5, 6 and 9 and a later cloud gate
+  add members to a contract that already has their place. Its plan is re-read
+  against all three codebases first.
 - **Step 5 needs step 4's contract** and is small. It gives every cloud shed
   made by a service client a stated limit on what it can reach.
 - **Step 6 is the largest step** and changes how a person's stored
-  credentials are released. It comes before step 7, so that the service hands
-  a credential to a gate only when the person asked.
-- **Steps 7 and 8 finish the egress work** for linked Firecracker and VZ
-  servers. They need the gate (steps 1 to 3) and nothing in the cloud.
+  credentials are released. If the orchestrator is still changing when step 7
+  is done, step 6 goes ahead of step 4, and its plan decides how the compute
+  contract's version 2 is split between the two.
 - **Step 9 is last** before any second cloud. Its design depends on what a
   shared cloud gate needs from a machine's identity. A short discovery after
   step 6 writes that down (see [Gated cloud sheds](#gated-cloud-sheds)).
-
-Running the three identity steps straight through (4, 6, 9) and the egress
-steps after them was considered. It is no easier to build: step 5 reuses the
-contract step 4 has just written, and step 7 needs step 6 in either order. It
-would also design step 9 before the cloud gate's needs are known.
 
 ### 1. One network setting, the gate, restricted modes on Firecracker
 
@@ -121,7 +125,7 @@ What later steps build on:
 - **Provision contract v3** sits beside v2, and a server and a source agree
   on the version with each request. A machine source speaks v3. The hosted
   source still speaks v2, and a v3 source leaves gate items out when it
-  answers a v2 request. Step 6 moves the hosted source to v3.
+  answers a v2 request. Step 7 moves the hosted source to v3.
 - **The real value is held in the server's memory and the gate**, never on
   disk and never in the guest. After a restart the server asks the source
   again. Step 7 fills the same store from the account service.
@@ -141,6 +145,36 @@ decided it.
 
 Not in this step: credentials from the account service (step 7), service
 clients, and cloud sheds.
+
+### 8. Rules from the account service
+
+An organisation publishes rule sets, defaults and locks once, through the
+directory contract's `rules` member. Every linked server enforces them.
+
+Done when a rule set published once is enforced on Firecracker and VZ, and on
+cloud machines where a cloud gate exists.
+
+### 7. Credentials at the gate, from the account service
+
+A credential a person stores at the account service can be marked for the
+gate, as one on the desktop can after step 3. On a linked Firecracker or VZ
+server it reaches the gate and never the guest. The gate, the placeholder and
+the server's store of values are step 3's. This step adds the account service
+as a second place the values come from. The hosted source moves to
+provision contract v3 here, and v2 is deleted.
+
+Until step 6 the service releases a credential to the gate when the server
+asks, as it releases every stored credential today. Step 6 adds the person's
+grant.
+
+This step starts with a short discovery of one more question: whether the
+service should also hold the secrets of a service client, and how other
+products do it. Two facts from step 3 bear on it. A gated shed started by a
+service client receives no gate values today, because only a person's
+machine source supplies them. And a client whose policy names a server mount
+that holds a credential gets the server's real token in its gated guest,
+which the gate passes because it is not a placeholder. Anything the
+discovery concludes for service clients is built after step 4.
 
 ### 4. Service clients at the account service
 
@@ -212,8 +246,8 @@ the server's word for all three.
 - SSH keys stay the way into a server and its sheds.
 - The desktop app signs in the same way. The phone app follows in a plan of
   its own; until then it cannot create or extend a cloud shed.
-- The hosted source moves to provision contract v3, which step 3 added for
-  machine sources, and carries the person's grant. v2 is deleted.
+- The hosted source, on provision contract v3 since step 7, carries the
+  person's grant from here on, and the service refuses a request without it.
 
 Done when:
 
@@ -225,31 +259,6 @@ Done when:
 - a session that has ended refuses the next create and leaves running sheds
   and SSH sessions alone;
 - rule 1 holds.
-
-### 7. Credentials at the gate, from the account service
-
-A credential a person stores at the account service can be marked for the
-gate, as one on the desktop can after step 3. On a linked Firecracker or VZ
-server it reaches the gate and never the guest. The gate, the placeholder and
-the server's store of values are step 3's. This step adds the account service
-as a second place the values come from, over the provision contract v3 that
-step 6 moves it to.
-
-This step starts with a short discovery of one more question: whether the
-service should also hold the secrets of a service client, and how other
-products do it. Two facts from step 3 bear on it. A gated shed started by a
-service client receives no gate values today, because only a person's
-machine source supplies them. And a client whose policy names a server mount
-that holds a credential gets the server's real token in its gated guest,
-which the gate passes because it is not a placeholder.
-
-### 8. Rules from the account service
-
-An organisation publishes rule sets, defaults and locks once, through the
-directory contract's `rules` member. Every linked server enforces them.
-
-Done when a rule set published once is enforced on Firecracker and VZ, and on
-cloud machines where a cloud gate exists.
 
 ### 9. Link certificates
 
