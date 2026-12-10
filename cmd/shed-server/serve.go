@@ -750,7 +750,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	sshServer.SetBootstrap(sshd.BootstrapInfo{
 		HTTPSPort:      cfg.HTTPSPort,
 		TLSFingerprint: tlsFingerprint,
-		TokenTTL:       cfg.TokenTTL(),
+		CertTTL:        cfg.CertTTL(),
 		CA:             clientCA,
 	})
 

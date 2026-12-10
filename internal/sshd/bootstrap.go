@@ -59,9 +59,9 @@ var errBootstrapOpenServer = errors.New("bootstrap requires auth.ssh.mode: enfor
 type BootstrapInfo struct {
 	HTTPSPort      int
 	TLSFingerprint string // sha256:... of the server cert; "" when TLS is off
-	// TokenTTL is the lifetime of the client certificate the bootstrap issues
-	// (auth.token_ttl, a name kept from the removed bearer-token mode).
-	TokenTTL time.Duration
+	// CertTTL is the lifetime of the client certificate the bootstrap issues
+	// (auth.cert_ttl).
+	CertTTL time.Duration
 	// CA issues client certificates. Set only in mtls mode; with it nil the
 	// bootstrap issues nothing.
 	CA *servertls.CA
@@ -223,7 +223,7 @@ func (s *Server) mintClientCert(key gossh.PublicKey, user string, req bootstrapR
 	}
 
 	certDER, err := s.bootstrap.CA.SignClientCSR(
-		csrDER, gossh.FingerprintSHA256(key), user, req.scope, req.kind, s.bootstrap.TokenTTL)
+		csrDER, gossh.FingerprintSHA256(key), user, req.scope, req.kind, s.bootstrap.CertTTL)
 	if err != nil {
 		return bootstrapBundle{}, clientIssuanceError(err)
 	}

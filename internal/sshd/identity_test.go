@@ -354,7 +354,7 @@ func TestBootstrapIdentityIsTheSigningKey(t *testing.T) {
 
 func bootstrapAsSigners(t *testing.T, who people, signers []gossh.Signer) {
 	s, addr := identityServer(t, &identityBackend{}, who.lookup)
-	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TLSFingerprint: "sha256:abc", TokenTTL: time.Hour, CA: testCA(t)})
+	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TLSFingerprint: "sha256:abc", CertTTL: time.Hour, CA: testCA(t)})
 
 	client := dialWith(t, addr, reservedBootstrapUser, signers...)
 	sess, err := client.NewSession()
@@ -390,7 +390,7 @@ func bootstrapAsSigners(t *testing.T, who people, signers []gossh.Signer) {
 func TestBootstrapRefusedOnceTheKeyLeaves(t *testing.T) {
 	who := newPeople(t)
 	s, addr := identityServer(t, &identityBackend{}, who.lookup)
-	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TokenTTL: time.Hour, CA: testCA(t)})
+	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, CertTTL: time.Hour, CA: testCA(t)})
 	client := dialWith(t, addr, reservedBootstrapUser, who.alice)
 	who.lookup.RemoveKey(gossh.FingerprintSHA256(who.alice.PublicKey()))
 	sess, err := client.NewSession()

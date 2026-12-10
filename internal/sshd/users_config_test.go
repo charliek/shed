@@ -338,7 +338,7 @@ func TestConfigUsersUnknownKeyIsNobodyInEveryMode(t *testing.T) {
 func TestConfigUsersScriptKeyAtBootstrap(t *testing.T) {
 	who := newConfigPeople(t)
 	s, addr := configServer(t, twoShedBackend{&identityBackend{}}, who.auth)
-	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TLSFingerprint: "sha256:abc", TokenTTL: time.Hour, CA: testCA(t)})
+	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TLSFingerprint: "sha256:abc", CertTTL: time.Hour, CA: testCA(t)})
 
 	bootstrap := func(signer gossh.Signer, scope string) (bootstrapBundle, string, error) {
 		t.Helper()
@@ -392,7 +392,7 @@ func TestConfigUsersIdentityIsTheSigningKey(t *testing.T) {
 				t.Fatalf("session identity %v, want alice", execs)
 			}
 
-			s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TokenTTL: time.Hour, CA: testCA(t)})
+			s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, CertTTL: time.Hour, CA: testCA(t)})
 			bc := dialWith(t, addr, reservedBootstrapUser, signers...)
 			sess, err := bc.NewSession()
 			if err != nil {

@@ -148,7 +148,7 @@ cannot tunnel into another user's shed. Two behaviors matter:
   problem fails the command in your terminal instead of silently resetting
   every connection. The probe does not touch the guest, so starting a tunnel
   before the in-VM service is up still succeeds.
-- **Transparent renewal.** The short-lived certificate (`auth.token_ttl`,
+- **Transparent renewal.** The short-lived certificate (`auth.cert_ttl`,
   default 24h) is re-enrolled automatically so a long-running background
   tunnel keeps working across expiry (proactively just before expiry, and
   reactively if a connection is rejected) over the same SSH `_bootstrap`

@@ -69,7 +69,7 @@ func TestSSHConnectionKeepsTheUserItAuthenticatedAs(t *testing.T) {
 	k := who.alice
 	be := &identityBackend{}
 	s, addr := identityServer(t, twoShedBackend{be}, who.lookup)
-	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TokenTTL: time.Hour, CA: testCA(t)})
+	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, CertTTL: time.Hour, CA: testCA(t)})
 
 	if user, bound, stderr, err := bootstrapOn(t, dialWith(t, addr, reservedBootstrapUser, k)); err != nil || !bound || user != "alice" {
 		t.Fatalf("enrolment before the move: user %q bound %v stderr %q err %v, want alice", user, bound, stderr, err)
@@ -161,7 +161,7 @@ func TestSSHImplicitConnectionIsNotANamedUsers(t *testing.T) {
 	lookup := userstest.Implicit(fp)
 	be := &identityBackend{}
 	s, addr := identityServer(t, be, lookup)
-	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TokenTTL: time.Hour, CA: testCA(t)})
+	s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, CertTTL: time.Hour, CA: testCA(t)})
 
 	box := dialWith(t, addr, "box", k)
 	boot := dialWith(t, addr, reservedBootstrapUser, k)

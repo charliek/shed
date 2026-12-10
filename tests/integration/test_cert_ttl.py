@@ -1,6 +1,6 @@
 """The configured credential lifetime reaches issuance and is enforced (live).
 
-`auth.token_ttl` (the name is kept from the removed bearer-token mode) is the
+`auth.cert_ttl` (named `auth.token_ttl` before v0.16.0) is the
 lifetime of the client certificate the `_bootstrap` channel issues. This
 restarts the VZ dev server with a short one and checks the whole path, from
 the YAML to the API refusing the credential:
@@ -51,7 +51,7 @@ def _not_after(cert_path) -> float:
 @pytest.mark.slow
 def test_configured_cert_lifetime_is_issued_and_enforced(vz_server_dev, tmp_path):
     server = vz_server_dev.name
-    with dev_config({"auth": {"token_ttl": f"{TTL_SECONDS}s"}}, server):
+    with dev_config({"auth": {"cert_ttl": f"{TTL_SECONDS}s"}}, server):
         entry = resolve_server_entry(server)
         assert entry is not None, f"{server!r} not found in ~/.shed/config.yaml"
         host = entry.get("host", "localhost")
@@ -62,7 +62,7 @@ def test_configured_cert_lifetime_is_issued_and_enforced(vz_server_dev, tmp_path
         # The configured lifetime, not the default: notAfter is now + TTL
         # (one second of slack each way for X.509's whole seconds).
         assert before + TTL_SECONDS - 1 <= not_after <= time.time() + TTL_SECONDS + 1, (
-            f"notAfter is {not_after - before:.0f}s after the bootstrap; auth.token_ttl is {TTL_SECONDS}s"
+            f"notAfter is {not_after - before:.0f}s after the bootstrap; auth.cert_ttl is {TTL_SECONDS}s"
         )
 
         # Fresh: accepted.

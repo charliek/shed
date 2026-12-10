@@ -148,10 +148,10 @@ func (c *ServerConfig) SSHAuth() *SSHAuthConfig {
 	return c.Auth.SSH
 }
 
-// DefaultTokenTTL is the lifetime of a bootstrap-issued client certificate
-// when auth.token_ttl is unset. The key keeps its historical name; since the
+// DefaultCertTTL is the lifetime of a bootstrap-issued client certificate
+// when auth.cert_ttl is unset. Since the
 // bearer-token mode was removed it sets only the certificate lifetime.
-const DefaultTokenTTL = 24 * time.Hour
+const DefaultCertTTL = 24 * time.Hour
 
 // MTLSMode reports whether the server runs in mtls mode (auth.mode: mtls):
 // the client credential is a short-lived certificate issued over the SSH
@@ -207,13 +207,13 @@ func (c *ServerConfig) EffectiveSSHAuth() *SSHAuthConfig {
 	return &eff
 }
 
-// TokenTTL is the lifetime of a bootstrap-issued client certificate
-// (auth.token_ttl), defaulting to DefaultTokenTTL when unset.
-func (c *ServerConfig) TokenTTL() time.Duration {
-	if c.Auth != nil && c.Auth.TokenTTL > 0 {
-		return c.Auth.TokenTTL.Duration()
+// CertTTL is the lifetime of a bootstrap-issued client certificate
+// (auth.cert_ttl), defaulting to DefaultCertTTL when unset.
+func (c *ServerConfig) CertTTL() time.Duration {
+	if c.Auth != nil && c.Auth.CertTTL > 0 {
+		return c.Auth.CertTTL.Duration()
 	}
-	return DefaultTokenTTL
+	return DefaultCertTTL
 }
 
 // Exec endpoint defaults (exec.* in server.yaml).
@@ -2022,6 +2022,12 @@ func rejectRemovedAuthKeys(data []byte) error {
 	// config that names it never loads and nothing falls back to open.
 	if mode, ok := stringValue(auth["mode"]); ok && (mode == AuthModeToken || mode == authModeSecureAlias) {
 		return removedAuthModeError(mode)
+	}
+	// auth.token_ttl was renamed auth.cert_ttl (the token mode it was named for
+	// is gone). Refused by name so the message names the new key.
+	if _, present := auth["token_ttl"]; present {
+		return fmt.Errorf("config key %q was renamed to %q in v0.16.0 (see https://github.com/charliek/shed/blob/main/docs/upgrades/v0.15-to-v0.16.md)",
+			"auth.token_ttl", "auth.cert_ttl")
 	}
 	// The entire auth.http subtree was removed long before the token mode
 	// itself. Reject the block wholesale, with a tokens-specific hint when

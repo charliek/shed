@@ -102,7 +102,7 @@ func TestBootstrapOpenServerRefusalOnTheWire(t *testing.T) {
 				t.Fatal(err)
 			}
 			// What serve wires for an open server: no CA.
-			s.SetBootstrap(BootstrapInfo{TokenTTL: time.Hour})
+			s.SetBootstrap(BootstrapInfo{CertTTL: time.Hour})
 			addr := serveForTest(t, s)
 
 			// What clients send: the CLI and the broker both put a CSR on

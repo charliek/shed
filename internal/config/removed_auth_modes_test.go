@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // platformBackendYAML is the backend half of a server.yaml that passes the
@@ -196,7 +197,7 @@ func TestLoadKeepsAcceptingWhatItAlwaysDid(t *testing.T) {
 		wantMode string
 	}{
 		{"every auth and auth.ssh key spelled right",
-			"auth:\n  mode: mtls\n  token_ttl: 2h\n  ssh:\n    github_users: [charliek]\n    authorized_keys: []\n    github_refresh: 30m\n    max_auth_tries: 20\n",
+			"auth:\n  mode: mtls\n  cert_ttl: 2h\n  ssh:\n    github_users: [charliek]\n    authorized_keys: []\n    github_refresh: 30m\n    max_auth_tries: 20\n",
 			AuthModeMTLS},
 		{"an empty auth block", "auth: {}\n", AuthModeOpen},
 		{"a null auth block", "auth:\n", AuthModeOpen},
@@ -259,5 +260,38 @@ func TestYAMLKeysCoverServerConfig(t *testing.T) {
 	}
 	if got["-"] || got["envvars"] {
 		t.Errorf("yamlKeys(ServerConfig) includes a skipped field: %v", got)
+	}
+}
+
+// TestAuthTokenTTLRenamedToCertTTL: auth.token_ttl was renamed auth.cert_ttl in
+// v0.16.0. The old key fails config load through both loaders with a message
+// naming the new key; the new key loads and sets the lifetime.
+func TestAuthTokenTTLRenamedToCertTTL(t *testing.T) {
+	keys := "  ssh:\n    github_users: [charliek]\n"
+	for _, l := range []struct {
+		name string
+		load func(string) (*ServerConfig, error)
+	}{{"serve", LoadServerConfigFromPath}, {"cli", LoadServerConfigForCLI}} {
+		t.Run("old key refused/"+l.name, func(t *testing.T) {
+			cfg, err := l.load(writeServerYAML(t, "auth:\n  mode: mtls\n  token_ttl: 2h\n"+keys))
+			if err == nil {
+				t.Fatalf("loaded with auth.token_ttl; want a refusal")
+			}
+			if cfg != nil {
+				t.Errorf("a refused load returned a config: %+v", cfg)
+			}
+			if !strings.Contains(err.Error(), `"auth.cert_ttl"`) || !strings.Contains(err.Error(), "renamed") {
+				t.Errorf("error %q does not say auth.token_ttl was renamed to auth.cert_ttl", err)
+			}
+		})
+		t.Run("new key loads/"+l.name, func(t *testing.T) {
+			cfg, err := l.load(writeServerYAML(t, "auth:\n  mode: mtls\n  cert_ttl: 2h\n"+keys))
+			if err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			if got := cfg.CertTTL(); got != 2*time.Hour {
+				t.Errorf("CertTTL=%v, want 2h", got)
+			}
+		})
 	}
 }

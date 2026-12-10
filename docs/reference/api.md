@@ -62,7 +62,7 @@ channel**:
 
 `shed server add` performs this exchange automatically; the desktop app enrolls
 its own `credentials` certificate the same way. The certificate lives
-`auth.token_ttl` (default 24h) and is **re-validated on every request**: its
+`auth.cert_ttl` (default 24h) and is **re-validated on every request**: its
 expiry, its key against the live key set (with a user list, also the key's
 `expires` and its user's current admin flag), and its scope. A refused
 certificate gets `401 UNAUTHORIZED`; a scope the route does not accept gets

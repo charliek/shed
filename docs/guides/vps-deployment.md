@@ -148,7 +148,7 @@ upgrade.
 
 ## 4. Rotation and expiry
 
-Client certificates are short-lived (`auth.token_ttl`, default 24h) and
+Client certificates are short-lived (`auth.cert_ttl`, default 24h) and
 renew themselves: near expiry, or on an auth-shaped failure, the client
 generates a fresh keypair + CSR and re-enrolls over SSH — the same
 `reqwest::Client`/`http.Transport` instance keeps running throughout (no

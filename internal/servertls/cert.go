@@ -96,7 +96,7 @@ type ClientCertSource func(ctx context.Context) *tls.Certificate
 //
 //   - The TLS stack consults the callback on every handshake, so a re-minted
 //     certificate is picked up with no transport rebuild. Certificates are
-//     short-lived (auth.token_ttl), so rotation is routine, not exceptional.
+//     short-lived (auth.cert_ttl), so rotation is routine, not exceptional.
 //   - A server that flips between token and mtls mode therefore needs no new
 //     transport either. The client's *http.Transport (and its connection pool,
 //     and every http.Client sharing it) is built once, at construction, from
