@@ -231,7 +231,7 @@ func TestSSHDirectoryKeyMove(t *testing.T) {
 	k := p.alice
 	be := &identityBackend{}
 	s, addr, closed := trackingServer(t, twoShedBackend{be}, p.lookup, func(s *Server) {
-		s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TokenTTL: time.Hour, CA: testCA(t)})
+		s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, CertTTL: time.Hour, CA: testCA(t)})
 	})
 
 	if user, bound, stderr, err := bootstrapOn(t, dialWith(t, addr, reservedBootstrapUser, k)); err != nil || !bound || user != "alice" {

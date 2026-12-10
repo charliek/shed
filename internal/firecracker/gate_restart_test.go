@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -376,16 +379,11 @@ func TestAStaleStoppedGatedShedLeavesTheGate(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// The background pass recordStaleStopped started may still hold the
-	// retry lock (TryLock: a second pass skips rather than waits); wait for
-	// it to finish so the explicit pass below is not that skipped one.
-	for !c.netpolSt.gateStaleMu.TryLock() {
-		if time.Now().After(deadline) {
-			t.Fatal("the background retry pass did not finish")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	c.netpolSt.gateStaleMu.Unlock()
+	// The first try recordStaleStopped started asks the gate under the
+	// shed's lock, and may still hold it (a pass skips a held lock rather
+	// than wait); wait for it to finish so the explicit pass below is not
+	// a skipped one.
+	c.shedLocks.Acquire("g")()
 	// Not acknowledged: the retry loop's tick retries it, until it is.
 	n := removes()
 	c.retryGateStale(context.Background())
@@ -428,6 +426,265 @@ func TestAStaleStoppedGatedShedLeavesTheGate(t *testing.T) {
 	c.netpolSt.mu.Unlock()
 	if left != 0 {
 		t.Errorf("still pending: %d", left)
+	}
+}
+
+// A gated shed whose VMM exited, found while its lock is held (a read
+// under the lock, as a delivery or an assign makes, or the read's own try
+// of it), leaves the gate as soon as the lock is free, without a retry
+// tick (none runs here): the retry waits for the lock rather than skip it.
+// What it finds then decides: the same incarnation still stopped is taken
+// from the gate; one started again, deleted or replaced since is not.
+func TestAStaleGatedShedLeavesTheGateOnceItsLockIsFree(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		between func(t *testing.T, dir string, meta *Metadata)
+		removes int
+	}{
+		{"still stopped", func(*testing.T, string, *Metadata) {}, 1},
+		{"started again", func(t *testing.T, dir string, meta *Metadata) {
+			cur, err := LoadMetadata(dir, "g")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur.Status = config.StatusRunning
+			if err := cur.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+		{"deleted", func(t *testing.T, dir string, meta *Metadata) {
+			if err := os.RemoveAll(filepath.Join(dir, "g")); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+		{"recreated", func(t *testing.T, dir string, meta *Metadata) {
+			if err := os.RemoveAll(filepath.Join(dir, "g")); err != nil {
+				t.Fatal(err)
+			}
+			again := writeNetInstance(t, dir, "g", config.StatusStopped, "gated", 0)
+			again.CreatedAt = meta.CreatedAt.Add(time.Second)
+			if err := again.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cfg, meta, g := newStaleGatedShed(t)
+			removes, pending := staleGateProbes(c, g)
+			// The caller holds the lock, and keeps it a while after the
+			// read: the retry the read started meets it held.
+			unlock := c.shedLocks.Acquire("g")
+			c.recordStaleStopped("g", meta, true)
+			if cur, _ := LoadMetadata(cfg.InstanceDir, "g"); cur.Status != config.StatusStopped {
+				t.Fatalf("status = %s", cur.Status)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if n := removes(); n != 0 {
+				unlock()
+				t.Fatalf("the gate was asked to forget the shed under a held lock: %v", g.callList())
+			}
+			tc.between(t, cfg.InstanceDir, meta)
+			unlock()
+			deadline := time.Now().Add(5 * time.Second)
+			for pending() != 0 {
+				if time.Now().After(deadline) {
+					t.Fatalf("the shed is still queued for the gate after its lock was freed (gate calls %v)", g.callList())
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if n := removes(); n != tc.removes {
+				t.Errorf("removes = %d, want %d: %v", n, tc.removes, g.callList())
+			}
+			// A retry pass that read the queue before the entry was
+			// dropped, and has the lock now, does not ask the gate again.
+			unlock = c.shedLocks.Acquire("g")
+			c.forgetGateStale(context.Background(), "g", meta.CreatedAt)
+			unlock()
+			if n := removes(); n != tc.removes {
+				t.Errorf("a late pass asked the gate again: removes = %d, want %d: %v", n, tc.removes, g.callList())
+			}
+		})
+	}
+}
+
+// newStaleGatedShed is a gated shed g recorded running whose VMM is gone,
+// on a client with a gate that acknowledges.
+func newStaleGatedShed(t *testing.T) (*Client, *config.FirecrackerConfig, *Metadata, *fakeGate) {
+	t.Helper()
+	c, cfg := newP9TeardownClient(t)
+	withFakeNetpol(c, netpolicy.Open)
+	meta := writeNetInstance(t, cfg.InstanceDir, "g", config.StatusRunning, "gated", 0)
+	meta.PID = 999999 // no such process: the VMM is gone
+	if err := meta.Save(cfg.InstanceDir); err != nil {
+		t.Fatal(err)
+	}
+	g := &fakeGate{}
+	c.gate = g
+	return c, cfg, meta, g
+}
+
+// staleGateProbes count the gate's removals of g's address and the sheds
+// queued for the gate.
+func staleGateProbes(c *Client, g *fakeGate) (removes, pending func() int) {
+	removes = func() int {
+		n := 0
+		for _, call := range g.callList() {
+			if call == "remove 172.30.0.2" {
+				n++
+			}
+		}
+		return n
+	}
+	pending = func() int {
+		c.netpolSt.mu.Lock()
+		defer c.netpolSt.mu.Unlock()
+		return len(c.netpolSt.gateStale)
+	}
+	return removes, pending
+}
+
+// A gated shed found stopped by a read while a held rules' recovery holds
+// the lifecycle lock (from its check of the scan to the gate's push) is
+// taken from the gate only after that push: the scan may have read it
+// running, and a removal before the push would be undone with nothing left
+// queued to take it out again. Neither the first try nor a tick's pass
+// removes it meanwhile.
+func TestAStaleGatedShedLeavesTheGateAfterARecoverysPush(t *testing.T) {
+	c, _, meta, g := newStaleGatedShed(t)
+	removes, pending := staleGateProbes(c, g)
+	c.netpolSt.lifecycleMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			c.netpolSt.lifecycleMu.Unlock()
+		}
+	}()
+	c.recordStaleStopped("g", meta, false)
+	c.retryGateStale(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	if n := removes(); n != 0 {
+		t.Fatalf("the gate was asked to forget the shed during the recovery: %v", g.callList())
+	}
+	if n := pending(); n != 1 {
+		t.Fatalf("pending = %d during the recovery, want 1", n)
+	}
+	// The recovery's push, from the scan that read g running.
+	addr := netip.MustParseAddr("172.30.0.2")
+	if err := g.Replace(context.Background(), map[netip.Addr]*config.Shed{addr: metadataToShed(meta)}); err != nil {
+		t.Fatal(err)
+	}
+	locked = false
+	c.netpolSt.lifecycleMu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for pending() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the shed is still queued for the gate after the recovery (gate calls %v)", g.callList())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if calls := g.callList(); !slices.Equal(calls, []string{"replace 1", "remove 172.30.0.2"}) {
+		t.Errorf("gate calls = %v, want the push and then the removal", calls)
+	}
+}
+
+// A read whose save of the stopped record fails queues nothing for the
+// gate and starts no retry: the record still says running, so a retry
+// would read it running and drop the entry, and every read while the disk
+// refuses would start another. The next read that can save queues it.
+func TestAFailedStaleSaveQueuesNothingForTheGate(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	c, cfg, meta, g := newStaleGatedShed(t)
+	removes, pending := staleGateProbes(c, g)
+	dir := InstanceDir(cfg.InstanceDir, "g")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	// Under the caller's lock: a retry started here would wait for it,
+	// with its entry still queued.
+	unlock := c.shedLocks.Acquire("g")
+	c.recordStaleStopped("g", meta, true)
+	if cur, _ := LoadMetadata(cfg.InstanceDir, "g"); cur.Status != config.StatusRunning {
+		unlock()
+		t.Fatalf("status = %s, want the record unchanged", cur.Status)
+	}
+	if n := pending(); n != 0 {
+		unlock()
+		t.Fatalf("pending = %d after a failed save, want 0", n)
+	}
+	unlock()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.recordStaleStopped("g", meta, false)
+	deadline := time.Now().Add(5 * time.Second)
+	for pending() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the shed is still queued for the gate (gate calls %v)", g.callList())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := removes(); n != 1 {
+		t.Errorf("removes = %d, want 1: %v", n, g.callList())
+	}
+}
+
+// A tick's pass takes the lifecycle lock for reading one shed at a time: a
+// held rules' recovery that asks for it during a removal waits for that
+// removal only, and the pass ends there, the rest left queued for the next
+// tick.
+func TestAStaleGatePassYieldsToARecovery(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	withFakeNetpol(c, netpolicy.Open)
+	a := writeNetInstance(t, cfg.InstanceDir, "a", config.StatusStopped, "gated", 0)
+	b := writeNetInstance(t, cfg.InstanceDir, "b", config.StatusStopped, "gated", 1)
+	c.queueGateStale("a", a.CreatedAt)
+	c.queueGateStale("b", b.CreatedAt)
+	g := &fakeGate{}
+	c.gate = g
+	_, pending := staleGateProbes(c, g)
+	removes := func() int {
+		n := 0
+		for _, call := range g.callList() {
+			if strings.HasPrefix(call, "remove ") {
+				n++
+			}
+		}
+		return n
+	}
+	recovering := make(chan struct{})
+	var once sync.Once
+	g.onRemove = func(netip.Addr) {
+		once.Do(func() {
+			// During the first removal a recovery asks for the lifecycle
+			// lock for writing; go on once it is waiting (no reader can
+			// take the lock then).
+			go func() {
+				c.netpolSt.lifecycleMu.Lock()
+				close(recovering)
+			}()
+			for c.netpolSt.lifecycleMu.TryRLock() {
+				c.netpolSt.lifecycleMu.RUnlock()
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	c.retryGateStale(context.Background())
+	select {
+	case <-recovering:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the recovery did not get the lifecycle lock")
+	}
+	if n, p := removes(), pending(); n != 1 || p != 1 {
+		t.Errorf("removes = %d, pending = %d, want 1 and 1 (the pass ends at the recovery): %v", n, p, g.callList())
+	}
+	c.netpolSt.lifecycleMu.Unlock()
+	// The next tick takes the rest.
+	c.retryGateStale(context.Background())
+	if n, p := removes(), pending(); n != 2 || p != 0 {
+		t.Errorf("after the next pass: removes = %d, pending = %d, want 2 and 0: %v", n, p, g.callList())
 	}
 }
 
@@ -683,7 +940,9 @@ func TestACrashFoundByAReadMakesAHeldScanStale(t *testing.T) {
 	watchEvents(c, f, g)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c.StartNetworkPolicy(ctx)
+	// Held at start, with no watch or retry loop: the recovery below is
+	// the only one, and nothing else asks for the lifecycle lock.
+	c.networkPolicyAtStart(ctx)
 	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
 	c.netpolSt.mu.Lock()
 	c.netpolSt.beforeScan = nil
@@ -702,6 +961,26 @@ func TestACrashFoundByAReadMakesAHeldScanStale(t *testing.T) {
 	if m, _ := LoadMetadata(cfg.InstanceDir, "g"); m.Status != config.StatusStopped {
 		t.Fatalf("g = %s, want stopped", m.Status)
 	}
+	// The read's first try of the gate's removal holds the lifecycle lock
+	// for reading while it runs, as a lifecycle change would (a recovery
+	// meanwhile is taken by a later tick); wait for it to finish.
+	_, pending := staleGateProbes(c, g)
+	deadline := time.Now().Add(5 * time.Second)
+	for pending() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the first try did not finish (gate calls %v)", g.callList())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The queue drains before the first try releases the lifecycle lock:
+	// wait until it can be taken for writing, so the recovery below finds it free.
+	for !c.netpolSt.lifecycleMu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("the first try did not release the lifecycle lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c.netpolSt.lifecycleMu.Unlock()
 	c.netpolSt.mu.Lock()
 	ch := make(chan heldScan, 1)
 	ch <- scan

@@ -655,8 +655,8 @@ either: upgrade the app.
 
 ### Short TTL, transparent renewal
 
-Certificates are short-lived: `auth.token_ttl`, default **24h** (the name is
-kept from the removed token mode). Every client renews transparently, so the
+Certificates are short-lived: `auth.cert_ttl`, default **24h** (named `auth.token_ttl`
+before v0.16.0). Every client renews transparently, so the
 TTL is invisible in normal use:
 
 - **CLI**: re-enrolls when the stored certificate is near expiry, and on an
@@ -704,7 +704,7 @@ client cannot request an identity it doesn't hold:
 - **O** = client kind (`cli`, `broker`, `desktop`, `mobile`; `broker` is the name the desktop app's own certificate kept from when it embedded the credential broker).
 - **userId** (RFC 4519 `uid`) = the user the key belonged to at enrolment
   (`!implicit` for the implicit user of a server with no user list).
-- TTL = `auth.token_ttl` (default 24h), extended-key-usage `ClientAuth` only.
+- TTL = `auth.cert_ttl` (default 24h), extended-key-usage `ClientAuth` only.
 
 The server ignores every requested subject field, SAN or extension in the
 CSR. A request acts as whoever the CN's key belongs to **now**, and only while

@@ -544,6 +544,20 @@ test("a Check's result in words, details behind it", () => {
   assert.deepEqual(r.items[0].details, { target: ".ssh/id_ed25519", kind: "file", stage: "1", mode: "0600", size: "411 B", fingerprint: "f".repeat(24) });
   assert.deepEqual(r.problems, ["GitHub: gh is not installed (unreadable)"]);
   assert.deepEqual(r.leftOut, ["envsecrets login"]);
+  // Nothing held at the gate: nothing listed (a v2 Check, or none set).
+  assert.deepEqual(r.held, []);
+  // F10: what is held at the gate is listed apart from what is delivered, by name and
+  // hosts, and never carries a value.
+  const g = checkResult({
+    server: "mock", version: 3,
+    preview: { items: [], gate: [
+      { name: "tokens", rules: [{ host: "a.example.test", header: "authorization", scheme: "basic" },
+        { host: "b.example.test", header: "authorization", scheme: "bearer" }, { host: "a.example.test", header: "x", scheme: "raw" }] },
+      { name: "anthropic-api-key", rules: [{ host: "api.anthropic.com", header: "x-api-key", scheme: "raw" }] },
+    ] },
+  }, DESCS);
+  assert.deepEqual(g.held, ["tokens: on a.example.test, b.example.test", "anthropic-api-key: on api.anthropic.com"]);
+  assert.equal(g.items.length, 0);
   assert.equal(checkResult({ server: "mock", shed: "widgets", request: { backend: "firecracker", repo: null }, preview: {} }, DESCS).about,
     "widgets on mock · Firecracker");
   // Which version the Check was built in, as the server's stream was given it.

@@ -619,11 +619,8 @@ func (c *Client) queueGateStale(name string, created time.Time) {
 }
 
 // retryGateStale takes each gated shed whose VMM exited on its own from the
-// gate's state, under the shed's lock and only while its record is still
-// that incarnation, stopped: a shed started again since is the gate's
-// again (its start added it), and one deleted since was removed by the
-// delete. A removal that fails, or a shed whose lock is held, is kept and
-// retried on the next tick of the retry loop.
+// gate's state (forgetGateStale). A removal that fails, or a shed whose
+// lock is held, is kept and retried on the next tick of the retry loop.
 func (c *Client) retryGateStale(ctx context.Context) {
 	if !c.netpolSt.gateStaleMu.TryLock() {
 		return
@@ -633,38 +630,80 @@ func (c *Client) retryGateStale(ctx context.Context) {
 	pending := maps.Clone(c.netpolSt.gateStale)
 	c.netpolSt.mu.Unlock()
 	for name, created := range pending {
-		done := func() bool {
-			// The shed's lock, not a lifecycle change's: this releases
-			// nothing (the address stays the stopped shed's), and the held
-			// rules' recovery pushes no stopped shed. Never waited for:
-			// one held by a lifecycle change is retried on the next tick.
-			unlock, ok := c.shedLocks.TryAcquire(name)
-			if !ok {
-				return false
-			}
-			defer unlock()
-			meta, err := LoadMetadata(c.cfg.InstanceDir, name)
-			if err != nil {
-				return errors.Is(err, ErrInstanceNotFound)
-			}
-			if !meta.CreatedAt.Equal(created) || meta.Status != config.StatusStopped || !isGated(meta.NetworkProfile) {
-				return true
-			}
-			if err := c.gateRemove(ctx, meta); err != nil {
-				log.Printf("Warning: gate: gated shed %s's VM exited, but the gate has not forgotten it: %v; retrying", name, err)
-				return false
-			}
-			log.Printf("Gate: gated shed %s's VM exited; the gate forgot it", name)
-			return true
-		}()
-		if done {
-			c.netpolSt.mu.Lock()
-			if c.netpolSt.gateStale[name].Equal(created) {
-				delete(c.netpolSt.gateStale, name)
-			}
-			c.netpolSt.mu.Unlock()
+		// The lifecycle lock for reading, as a lifecycle change holds it,
+		// one shed at a time: a held rules' recovery pushes the gate a
+		// scan that may have read the shed running, and a removal made
+		// before that push would be undone with its entry dropped
+		// (retryGateStaleOnce). Never waited for: a recovery that asks for
+		// it waits for this one removal only, and the pass ends, the rest
+		// left for the next tick.
+		if !c.netpolSt.lifecycleMu.TryRLock() {
+			return
 		}
+		// The shed's lock: this releases nothing (the address stays the
+		// stopped shed's). Never waited for: one held by a lifecycle
+		// change is retried on the next tick.
+		if unlock, ok := c.shedLocks.TryAcquire(name); ok {
+			c.forgetGateStale(ctx, name, created)
+			unlock()
+		}
+		c.netpolSt.lifecycleMu.RUnlock()
 	}
+}
+
+// retryGateStaleOnce is the first try of a gated shed's removal from the
+// gate once recordStaleStopped found its VMM gone, which it does under the
+// shed's lock (its own try of it, or the caller's): this waits for that
+// lock, in its own goroutine, so the removal does not fall to the next
+// tick. Whatever ran under the lock meanwhile (a start, a delete, a
+// recreate) is read under it by forgetGateStale.
+//
+// It takes the lifecycle lock for reading first, in the order a lifecycle
+// change does (acquireCreateLock): a held rules' recovery holds it for
+// writing from its check of the scan to the gate's push, and that push can
+// carry the shed as running from a scan taken before its VMM was found
+// gone. The removal therefore comes after any such push, never before it
+// (where the push would put the stopped shed back with nothing queued to
+// take it out). It waits holding nothing, so it cannot close a cycle:
+// every other wait for a shed's lock holds the lifecycle lock for reading
+// too, and the recovery takes no shed's lock.
+func (c *Client) retryGateStaleOnce(ctx context.Context, name string, created time.Time) {
+	c.netpolSt.lifecycleMu.RLock()
+	defer c.netpolSt.lifecycleMu.RUnlock()
+	unlock := c.shedLocks.Acquire(name)
+	defer unlock()
+	c.forgetGateStale(ctx, name, created)
+}
+
+// forgetGateStale takes the gated shed name's incarnation created from the
+// gate's state, if it is still queued (gateStale) and its record is still
+// that incarnation, stopped: a shed started again since is the gate's
+// again (its start added it), and one deleted since was removed by the
+// delete. It drops the queued entry unless the removal failed (kept for
+// the retry loop). The caller holds name's lock.
+func (c *Client) forgetGateStale(ctx context.Context, name string, created time.Time) {
+	c.netpolSt.mu.Lock()
+	queued, ok := c.netpolSt.gateStale[name]
+	c.netpolSt.mu.Unlock()
+	if !ok || !queued.Equal(created) {
+		return
+	}
+	meta, err := LoadMetadata(c.cfg.InstanceDir, name)
+	switch {
+	case err != nil && !errors.Is(err, ErrInstanceNotFound):
+		return
+	case err == nil && meta.CreatedAt.Equal(created) && meta.Status == config.StatusStopped && isGated(meta.NetworkProfile):
+		if err := c.gateRemove(ctx, meta); err != nil {
+			log.Printf("Warning: gate: gated shed %s's VM exited, but the gate has not forgotten it: %v; retrying", name, err)
+			return
+		}
+		log.Printf("Gate: gated shed %s's VM exited; the gate forgot it", name)
+	}
+	c.netpolSt.mu.Lock()
+	if c.netpolSt.gateStale[name].Equal(created) {
+		delete(c.netpolSt.gateStale, name)
+	}
+	c.netpolSt.mu.Unlock()
 }
 
 // registerGateCleanup takes a starting gated shed's policy from the gate

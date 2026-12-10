@@ -1599,6 +1599,9 @@ export type CheckResult = {
   /** What was checked, in words. */
   about: string;
   items: CheckItem[];
+  /** What is held at the gate instead of delivered (delivery v3), each in words:
+   *  the credential's name and the hosts it may be used on. Never a value. */
+  held: string[];
   problems: string[];
   /** Providers whose scope left them out. */
   leftOut: string[];
@@ -1649,6 +1652,12 @@ export function checkResult(
       },
     };
   });
+  const held = (Array.isArray(pv.gate) ? pv.gate : []).map(obj).filter((g): g is Record<string, unknown> => g !== null)
+    .map((g) => {
+      const hosts = (Array.isArray(g.rules) ? g.rules : []).map(obj)
+        .map((r) => (r && str(r.host)) || "").filter((h) => h !== "");
+      return `${str(g.name) ?? ""}${hosts.length ? `: on ${[...new Set(hosts)].join(", ")}` : ""}`;
+    });
   const problems = (Array.isArray(pv.problems) ? pv.problems : []).map(obj).filter((p): p is Record<string, unknown> => p !== null)
     .map((p) => `${title(str(p.provider) ?? "")}: ${str(p.message) ?? ""} (${str(p.code) ?? ""})`);
   const leftOut = (Array.isArray(pv.providers) ? pv.providers : []).map(obj)
@@ -1668,7 +1677,7 @@ export function checkResult(
     : o.version === 2
       ? "Built as this server is sent it (delivery v2, no gate): items holding a value kept at the gate are left out."
       : "";
-  return { about, items, problems, leftOut, notRun, logs, version };
+  return { about, items, held, problems, leftOut, notRun, logs, version };
 }
 
 /* ---- 4. Recent deliveries ----------------------------------------------------- */

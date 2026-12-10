@@ -113,6 +113,7 @@ type fakeDNS struct {
 	mu      sync.Mutex
 	answers map[string][]dns.RR // lower-case fqdn -> answer section
 	rcode   map[string]int
+	qclass  map[string]uint16 // lower-case fqdn -> the class the reply's question names
 	queries []string
 	holds   map[string]chan struct{}
 	addr    string
@@ -120,7 +121,7 @@ type fakeDNS struct {
 }
 
 func newFakeDNS(t *testing.T) *fakeDNS {
-	f := &fakeDNS{answers: map[string][]dns.RR{}, rcode: map[string]int{}}
+	f := &fakeDNS{answers: map[string][]dns.RR{}, rcode: map[string]int{}, qclass: map[string]uint16{}}
 	var pc net.PacketConn
 	var l net.Listener
 	for attempt := 0; ; attempt++ {
@@ -167,6 +168,9 @@ func (f *fakeDNS) serve(w dns.ResponseWriter, req *dns.Msg) {
 		resp.Rcode = rc
 	} else if q.Qtype == dns.TypeA {
 		resp.Answer = append(resp.Answer, f.answers[name]...)
+	}
+	if c, ok := f.qclass[name]; ok {
+		resp.Question[0].Qclass = c
 	}
 	hold := f.holds[name]
 	f.mu.Unlock()

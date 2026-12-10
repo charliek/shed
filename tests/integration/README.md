@@ -1564,7 +1564,7 @@ tests that skipped under mtls (`skip_mtls_reconfigure`,
 `skip_mtls_token_semantics`) were ported: the open-mode ones run the Mac dev
 server as an open server on loopback through `dev_config()`, the rest run
 against mtls with certificates. `test_token_ttl.py` became
-`test_cert_ttl.py` (VZ-only: `auth.token_ttl` reaches the certificate the
+`test_cert_ttl.py` (VZ-only: `auth.cert_ttl` reaches the certificate the
 bootstrap issues, which works at once and is refused once expired), and
 `test_mtls.py::test_mode_flip_migrates_live` was deleted with the token mode
 (there is no token server to flip from). Tests still skip for the usual reasons: a

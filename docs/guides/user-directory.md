@@ -493,7 +493,7 @@ ssh's own words come last, shown escaped: a line break in them reads `\n`,
 and any other control or non-ASCII character `\u{…}`.
 
 Use the admin entry. It works with the backup key out of the agent while its
-certificate is valid (`auth.token_ttl`, 24 hours by default); when a command
+certificate is valid (`auth.cert_ttl`, 24 hours by default); when a command
 through it fails with `Permission denied (publickey)`, load the key
 (`ssh-add -t 10m ~/.ssh/shed-admin`) and run it again.
 

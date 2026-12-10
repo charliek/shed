@@ -37,10 +37,11 @@ type scriptedChild struct {
 	// stuck: SIGKILL does not end it (it is never reaped). cutPipe: after
 	// its hello it closes its end of the pipe and keeps running. garbage:
 	// after its hello it sends a message the holder cannot read and keeps
-	// reading its pipe.
+	// reading its pipe. quit: after its hello it exits at once.
 	stuck   bool
 	cutPipe bool
 	garbage bool
+	quit    bool
 	// applyErr, when set, makes it apply each state closed with this
 	// error (as a gated child whose audit file cannot be opened).
 	applyErr string
@@ -77,6 +78,9 @@ func (c *scriptedChild) run() {
 		return
 	}
 	if err := p.send(&pipeMsg{Type: msgHello, Version: c.version, PID: c.pid, Build: "scripted"}); err != nil {
+		return
+	}
+	if c.quit {
 		return
 	}
 	if c.deaf {
@@ -1179,6 +1183,71 @@ func TestChildWithABrokenPipeIsRetired(t *testing.T) {
 	}
 	if sp.overlap {
 		t.Fatal("two children ran at once")
+	}
+}
+
+// A first child that says its hello and exits at once: its hello is still
+// read (it was sent), the holder comes up, and a successor runs.
+// Probabilistic (it races the exit): TestWaitMsgAfterTheChildExited is the deterministic proof.
+func TestChildThatExitsAfterItsHello(t *testing.T) {
+	sp := &spawner{configure: func(n int, c *scriptedChild) { c.quit = n == 1 }}
+	ip := startInproc(t, sp, func(c *HolderConfig) { c.BackoffMin, c.BackoffMax = 20*time.Millisecond, 20*time.Millisecond })
+	eventually(t, 5*time.Second, "a successor", func() bool { return sp.count() == 2 && ip.status().ChildPID == sp.child(2).pid })
+	r, err := ip.k.SetShedState(ip.ctx(), noneState(1))
+	if err != nil || !r.PolicyActive {
+		t.Fatalf("the successor's state: %+v, %v", r, err)
+	}
+	if sp.overlap {
+		t.Fatal("two children ran at once")
+	}
+}
+
+// waitMsg with the child gone (deterministic, unlike the end-to-end case
+// above): a hello it queued before its exit is returned whichever the
+// select sees first; with no hello, the wait ends once the pipe's messages
+// do; an acknowledgement is not waited for (the exit ends that wait at
+// once, the pipe still open).
+func TestWaitMsgAfterTheChildExited(t *testing.T) {
+	exited := make(chan struct{})
+	close(exited)
+	cases := []struct {
+		name   string
+		typ    string
+		queued []*pipeMsg
+		closed bool // msgs closed: the pipe ended
+		tries  int
+		hello  bool // want the hello; otherwise errChildExited within 1s
+	}{
+		{name: "queued hello then exit", typ: msgHello, queued: []*pipeMsg{{Type: msgHello, Version: ChildProtocolVersion}}, closed: true, tries: 1000, hello: true},
+		{name: "exit with no hello", typ: msgHello, closed: true, tries: 1},
+		{name: "applied with exit and open pipe", typ: msgApplied, tries: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range tc.tries {
+				c := &childProc{msgs: make(chan *pipeMsg, 16), exited: exited}
+				for _, m := range tc.queued {
+					c.msgs <- m
+				}
+				if tc.closed {
+					close(c.msgs)
+				}
+				start := time.Now()
+				m, err := c.waitMsg(tc.typ, 1, 5*time.Second)
+				if tc.hello {
+					if err != nil || m.Type != msgHello {
+						t.Fatalf("try %d: the queued hello: %+v, %v", i, m, err)
+					}
+					continue
+				}
+				if !errors.Is(err, errChildExited) {
+					t.Fatalf("try %d: %+v, %v, want %v", i, m, err, errChildExited)
+				}
+				if d := time.Since(start); d > time.Second {
+					t.Fatalf("try %d: waited %s for a gone child", i, d)
+				}
+			}
+		})
 	}
 }
 

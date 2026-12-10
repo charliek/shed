@@ -53,6 +53,15 @@
         },
         {
           "host": "release-assets.githubusercontent.com"
+        },
+        {
+          "host": "gist.github.com"
+        },
+        {
+          "host": "codeload.github.com"
+        },
+        {
+          "host": "uploads.github.com"
         }
       ],
       "built_in": true,

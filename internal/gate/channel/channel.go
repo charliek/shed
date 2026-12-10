@@ -363,21 +363,42 @@ func (k *Conn) call(ctx context.Context, id uint64, data []byte) (*control.Respo
 		k.end(err)
 		return nil, err
 	}
+	return k.await(ctx, id)
+}
+
+// await waits for the answer to request id. An answer read before the
+// connection ended is the answer, whichever the select sees first: a gate
+// may answer and close at once (unsupported_version). A call whose context
+// ends first is not answered, even if its answer came at the same moment:
+// the connection ends, so nothing else is ever read from it.
+func (k *Conn) await(ctx context.Context, id uint64) (*control.Response, error) {
 	select {
 	case resp := <-k.resps:
-		if resp.ID != id {
-			err := fmt.Errorf("%w: the answer to request %d carries id %d", ErrConnDead, id, resp.ID)
-			k.end(err)
-			return nil, err
-		}
-		return resp, nil
+		return k.answered(id, resp)
 	case <-k.dead:
-		return nil, k.deadErr
+		// readLoop queues an answer before it ends the connection.
+		select {
+		case resp := <-k.resps:
+			return k.answered(id, resp)
+		default:
+			return nil, k.deadErr
+		}
 	case <-ctx.Done():
 		err := fmt.Errorf("%w: no answer to request %d: %v", ErrConnDead, id, ctx.Err())
 		k.end(err)
 		return nil, err
 	}
+}
+
+// answered checks that resp answers request id; one that does not ends the
+// connection.
+func (k *Conn) answered(id uint64, resp *control.Response) (*control.Response, error) {
+	if resp.ID != id {
+		err := fmt.Errorf("%w: the answer to request %d carries id %d", ErrConnDead, id, resp.ID)
+		k.end(err)
+		return nil, err
+	}
+	return resp, nil
 }
 
 // newID returns the next request id (under callMu).

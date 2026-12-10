@@ -113,13 +113,13 @@ func TestEffectiveSSHAuthForcesEnforceInMTLSMode(t *testing.T) {
 	}
 }
 
-func TestTokenTTLDefaulting(t *testing.T) {
-	if got := (&ServerConfig{}).TokenTTL(); got != DefaultTokenTTL {
-		t.Errorf("default TokenTTL=%v, want %v", got, DefaultTokenTTL)
+func TestCertTTLDefaulting(t *testing.T) {
+	if got := (&ServerConfig{}).CertTTL(); got != DefaultCertTTL {
+		t.Errorf("default CertTTL=%v, want %v", got, DefaultCertTTL)
 	}
-	c := &ServerConfig{Auth: &AuthConfig{TokenTTL: Duration(2 * time.Hour)}}
-	if got := c.TokenTTL(); got != 2*time.Hour {
-		t.Errorf("TokenTTL=%v, want 2h", got)
+	c := &ServerConfig{Auth: &AuthConfig{CertTTL: Duration(2 * time.Hour)}}
+	if got := c.CertTTL(); got != 2*time.Hour {
+		t.Errorf("CertTTL=%v, want 2h", got)
 	}
 }
 

@@ -16,7 +16,9 @@
 # Needs Docker and curl on the host, no sudo. Each scenario runs in a fresh
 # ubuntu:24.04 container, and every apt-get call runs with stdin closed, as an
 # unattended upgrade does. There is no systemd in the container, so the postinst
-# stops at its systemd guard; everything this test asserts happens before it.
+# stops at its systemd guard; everything this test asserts happens before it,
+# except T14 and T15, which put a stub systemctl (and deb-systemd-invoke) on PATH
+# to reach the restart.
 #
 # Baselines, downloaded from the GitHub releases and pinned by sha256:
 #   v0.7.10  conffile era, and its packaged template differs from today's, so
@@ -34,8 +36,9 @@
 #
 # A1 (on the deb itself): conffiles does not list /etc/shed/server.yaml, the
 # deb ships /usr/share/shed/server.yaml.default (0644) and owns /etc/shed.
-# T1-T13: the rows in row_title below (T1-T10 plan 028 D1, the config; T11-T13
-# plan 037 A13, the unit). Each row prints every
+# T1-T17: the rows in row_title below (T1-T10 plan 028 D1, the config; T11-T13
+# plan 037 A13, the unit; T14-T17 plan 047 F1, the gate
+# user before the restart and its failures). Each row prints every
 # apt-get output and one ok/MISS line per assertion; the run ends with a
 # PASS/FAIL summary and exits 1 if anything failed.
 #
@@ -56,7 +59,7 @@ BASELINES=(
   "0.7.10 78ded347c0e5e7e2eb47834119d61d835ae737c2caf327b880d11350c6e8ddb8"
   "0.9.0 fb90307e8f586f80aafbd9befdf4dd911bb87e29c5886db6fbc04f909cd75a0a"
 )
-ROWS="T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13"
+ROWS="T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17"
 
 # Paths inside the containers.
 CFG=/etc/shed/server.yaml
@@ -82,6 +85,10 @@ row_title() {
     T11) echo "0.9.0 with an unedited unit, upgrade to new" ;;
     T12) echo "0.9.0, edit the unit, upgrade to new: stops at the prompt" ;;
     T13) echo "T12 with --force-confold" ;;
+    T14) echo "gate user created before the restart (stubbed deb-systemd-invoke); a second configure is a no-op" ;;
+    T15) echo "T14 through the systemctl restart fallback (no deb-systemd-invoke)" ;;
+    T16) echo "upgrade with a shed-gate group and no user: configure succeeds, warns" ;;
+    T17) echo "upgrade with no useradd: configure succeeds, warns" ;;
     *) return 1 ;;
   esac
 }
@@ -233,6 +240,47 @@ repack() {
   fi
   dpkg-deb --root-owner-group -b "${dir}" "$2" >/dev/null
   rm -rf "${dir}"
+}
+
+gate_user_absent() { ! getent passwd shed-gate >/dev/null 2>&1; }
+
+# gate_stubs <yes|no>: stub systemctl (--system and is-active succeed) and, for
+# yes, deb-systemd-invoke, plus a useradd wrapper; each records its call and
+# whether getent answered for shed-gate at that moment, in $STUBLOG. dpkg gives
+# maintainer scripts a fixed PATH without /usr/local, so the stubs go in
+# /usr/sbin, and the real useradd is moved aside and called by its wrapper.
+STUBLOG=/tmp/stub.log
+gate_stubs() {
+  local dir=/usr/sbin
+  mv /usr/sbin/useradd /usr/sbin/useradd.real
+  : >"${STUBLOG}"
+  cat >"${dir}/systemctl" <<'STUB'
+#!/bin/sh
+if getent passwd shed-gate >/dev/null 2>&1; then u=yes; else u=no; fi
+echo "systemctl $* user=$u" >>/tmp/stub.log
+exit 0
+STUB
+  cat >"${dir}/useradd" <<'STUB'
+#!/bin/sh
+echo "useradd $*" >>/tmp/stub.log
+exec /usr/sbin/useradd.real "$@"
+STUB
+  chmod 0755 "${dir}/systemctl" "${dir}/useradd"
+  if [ "$1" = yes ]; then
+    cat >"${dir}/deb-systemd-invoke" <<'STUB'
+#!/bin/sh
+if getent passwd shed-gate >/dev/null 2>&1; then u=yes; else u=no; fi
+echo "deb-systemd-invoke $* user=$u" >>/tmp/stub.log
+exit 0
+STUB
+    chmod 0755 "${dir}/deb-systemd-invoke"
+  else
+    # The image ships the real helper (init-system-helpers): hide it.
+    local real
+    real="$(command -v deb-systemd-invoke || true)"
+    [ -z "${real}" ] || mv "${real}" "${real}.gone"
+    not command -v deb-systemd-invoke >/dev/null
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -433,6 +481,71 @@ row() {
         check "new's unit is kept beside it as ${UNIT}.dpkg-dist" cmp -s "${UNIT}.dpkg-dist" "$(new_unit)"
       fi
       ;;
+    T14 | T15)
+      # The postinst must create shed-gate before it restarts the server (the
+      # server reads the uid once, at start). T14 restarts through
+      # deb-systemd-invoke, T15 (no such helper on PATH) through the
+      # `systemctl restart` fallback; both record the restart and whether the
+      # user existed at that moment.
+      local helper=yes restart_re='^deb-systemd-invoke try-restart shed-server.service'
+      if [ "$1" = T15 ]; then
+        helper=no
+        restart_re='^systemctl restart shed-server.service'
+      fi
+      gate_stubs "${helper}"
+      install_new
+      check "fresh install created shed-gate" getent passwd shed-gate
+      # A pre-0.14 host: the user does not exist when the upgrade runs.
+      userdel shed-gate
+      require "shed-gate removed before the upgrade" gate_user_absent
+      : >"${STUBLOG}"
+      require "new+1 was built" test -f "${NEXT}"
+      apt_get install "${NEXT}"
+      check "upgrade exits 0" exit_is 0
+      echo "  stub log:"
+      sed 's/^/    /' "${STUBLOG}"
+      check "the postinst reached the restart" grep -q "${restart_re}" "${STUBLOG}"
+      check "shed-gate existed when the restart ran" grep -q "${restart_re}.* user=yes\$" "${STUBLOG}"
+      check "useradd ran before the restart" bash -c "grep -n -e '^useradd ' -e '${restart_re}' '${STUBLOG}' | head -1 | grep -q 'useradd '"
+      check "useradd ran once, as a system user with a nologin shell" bash -c "[ \"\$(grep -c '^useradd ' '${STUBLOG}')\" = 1 ] && grep '^useradd ' '${STUBLOG}' | grep -Eq -- '--system .*--shell /(usr/)?sbin/nologin shed-gate\$'"
+      local gu gg
+      gu="$(getent passwd shed-gate | cut -d: -f3)"
+      gg="$(getent passwd shed-gate | cut -d: -f4)"
+      echo "  shed-gate uid=${gu} gid=${gg}"
+      check "uid is not 0" test -n "${gu}" -a "${gu:-0}" != 0
+      check "gid is not 0" test -n "${gg}" -a "${gg:-0}" != 0
+      # A second configure run (as a second upgrade or a reconfigure does).
+      : >"${STUBLOG}"
+      if /var/lib/dpkg/info/shed-server.postinst configure "$(dpkg-deb -f "${NEXT}" Version)" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+      check "a second postinst configure exits 0" exit_is 0
+      check "a second run did not call useradd" not grep -q '^useradd ' "${STUBLOG}"
+      check "shed-gate is unchanged" test "$(getent passwd shed-gate | cut -d: -f3,4)" = "${gu}:${gg}"
+      ;;
+    T16 | T17)
+      # The user step never fails the package: with a shed-gate group and no
+      # user (T16: useradd --user-group refuses, exit 9; `shed-server setup`
+      # refuses the same way) or no useradd at all (T17: exit 127), the
+      # upgrade exits 0, the package is configured, and the postinst warns.
+      install_new
+      userdel shed-gate
+      require "shed-gate removed before the upgrade" gate_user_absent
+      if [ "$1" = T16 ]; then
+        getent group shed-gate >/dev/null || groupadd --system shed-gate
+        require "a shed-gate group with no user" getent group shed-gate
+      else
+        mv /usr/sbin/useradd /usr/sbin/useradd.gone
+        require "no useradd on PATH" not command -v useradd
+      fi
+      require "new+1 was built" test -f "${NEXT}"
+      local next_ver
+      next_ver="$(dpkg-deb -f "${NEXT}" Version)"
+      apt_get install "${NEXT}"
+      check "upgrade exits 0" exit_is 0
+      check "installed and configured" state_is "${next_ver} install ok installed"
+      check "the postinst warned that the user could not be created" logged "WARNING: the gate's system user shed-gate could not be created"
+      check "the warning names setup" logged "sudo shed-server setup"
+      check "shed-gate still absent" gate_user_absent
+      ;;
     *)
       echo "unknown row: $1"
       exit 2
@@ -536,7 +649,7 @@ host() {
     echo "FAIL: the shed-server deb broke the config contract (#109) or the unit's upgrade rows; see the MISS lines above." >&2
     exit 1
   fi
-  echo "PASS: A1 and T1-T13"
+  echo "PASS: A1 and T1-T17"
 }
 
 case "${1:-}" in

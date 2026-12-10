@@ -1878,9 +1878,9 @@ type AuthConfig struct {
 	// SSH key source. Open is loopback only. The removed bearer-token mode
 	// ("token", formerly "secure") fails config load.
 	Mode string `yaml:"mode,omitempty"`
-	// TokenTTL is the lifetime of a bootstrap-issued client certificate
-	// (default 24h). The name is kept from the removed bearer-token mode.
-	TokenTTL Duration `yaml:"token_ttl,omitempty"`
+	// CertTTL is the lifetime of a bootstrap-issued client certificate
+	// (default 24h).
+	CertTTL Duration `yaml:"cert_ttl,omitempty"`
 	// SSH configures the SSH public-key allowlist (key sources + advanced mode).
 	SSH *SSHAuthConfig `yaml:"ssh,omitempty"`
 	// Clients are the service clients (mtls mode only): orchestrators that

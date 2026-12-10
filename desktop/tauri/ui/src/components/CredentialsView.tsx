@@ -1118,6 +1118,16 @@ export function CredentialsView({ sources, sheds, shown }: {
                 )}
               </div>
             ))}
+            {checkOut.held.length > 0 && (
+              <div className="border-t border-shed-border px-3.5 py-2" data-check-held>
+                <div className="text-[12.5px] text-shed-text">
+                  Held at the gate, not delivered ({checkOut.held.length}): a gated shed gets a placeholder, and the gate adds the value on the hosts named when its rules allow them. Any other shed gets only the placeholder.
+                </div>
+                {checkOut.held.map((h) => (
+                  <div key={h} className="mt-0.5 font-mono text-[11.5px] text-shed-text-muted" data-check-held-item>{h}</div>
+                ))}
+              </div>
+            )}
             {checkOut.problems.map((p, i) => (
               <div key={`p${i}`} className="border-t border-shed-border px-3.5 py-2 text-[12px] leading-snug"
                 style={{ color: "var(--shed-warn-fg)" }} data-check-problem>

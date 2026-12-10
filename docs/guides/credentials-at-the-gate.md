@@ -36,19 +36,7 @@ The token that `gh` holds is bound as the credential `github` with these hosts:
 
 The shed still gets its `hosts.yml` and the git config that makes `gh` the credential helper. The token in `hosts.yml` is the placeholder.
 
-The server's built-in `github` rule set allows `github.com` and `api.github.com`, but not `gist.github.com`, `codeload.github.com` or `uploads.github.com`. A shed on that set alone shows `host not allowed` for those three ([below](#shed-network-show)). Allow the ones you use in a rule set of your own, in `server.yaml`:
-
-```yaml
-network:
-  rule_sets:
-    github-extras:
-      allow:
-        - host: codeload.github.com
-        - host: uploads.github.com
-        - host: gist.github.com
-```
-
-Then create the shed with `--rules github,github-extras`.
+The server's built-in `github` rule set allows all five of these hosts.
 
 ### Model API keys
 
@@ -175,7 +163,7 @@ Each credential has one line: its name, its hosts and its state. No line holds a
 
 When more than one reason applies, the order is `not_pushed` (the values are loaded and the push failed), then `not_asked`, then `source_offline`. A person's `shed provision` clears `not_asked` when the request is dispatched to the source, so an offline source then shows `source_offline`.
 
-When some hosts are allowed and others are not, the line is the state followed by `; host not allowed:` and the names of the others, for example `held; host not allowed: codeload.github.com, uploads.github.com, gist.github.com`. The credential swaps nowhere on those hosts until the rules allow them. `CA not installed` is shown in place of `held`. The route, [`GET /api/sheds/{name}/network`](../reference/api.md#get-apishedsnamenetwork), carries the same states in `gate_credentials`.
+When some hosts are allowed and others are not, the line is the state followed by `; host not allowed:` and the names of the others, for example `held; host not allowed: api.example.test, files.example.test`. The credential swaps nowhere on those hosts until the rules allow them. `CA not installed` is shown in place of `held`. The route, [`GET /api/sheds/{name}/network`](../reference/api.md#get-apishedsnamenetwork), carries the same states in `gate_credentials`.
 
 ## A shed that is not gated
 

@@ -1048,3 +1048,74 @@ func TestSentinelValuesNeverLeak(t *testing.T) {
 		t.Fatal("test set-up: nothing was logged")
 	}
 }
+
+// TestWriteLogNamesTheFailedItem: the log line for a failed item carries the
+// item's name and the writer's result word, and never a value of any item.
+func TestWriteLogNamesTheFailedItem(t *testing.T) {
+	const secret = "SECRET-VALUE-91c4"
+	cases := []struct {
+		name   string
+		stage  int
+		bundle *Bundle
+		home   string
+		reply  func(*WriterInput) string
+		want   []string
+		absent []string
+	}{
+		{
+			name:   "a named item",
+			stage:  1,
+			bundle: bundleOf(fileItem("cfg", 1, BaseHome, "c"), envItem("tok", "TOK", secret)),
+			reply: func(*WriterInput) string {
+				return `{"name":"cfg","result":"symlink"}` + "\n" + `{"name":"tok","result":"not_written"}` + "\n"
+			},
+			want:   []string{`item "cfg"`, string(ResultSymlink), "writer exit"},
+			absent: []string{secret},
+		},
+		{
+			// A failure on no item in stage 1 is the user environment file.
+			name:   "the environment file",
+			stage:  1,
+			bundle: bundleOf(),
+			want:   []string{"the user environment file ~/" + EnvFile},
+		},
+		{
+			// Stage 2 never touches the env file: a no-item failure there names none.
+			name:   "stage 2 names no item",
+			stage:  2,
+			bundle: bundleOf(fileItem("dot", 2, BaseProject, "e")),
+			home:   "/home/shed/box",
+			reply: func(*WriterInput) string {
+				return `{"name":"dot","result":"not_written"}` + "\n"
+			},
+			want:   []string{"stage 2", "no item was named"},
+			absent: []string{"environment"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(prev) })
+
+			svc := NewService(newFakePin(), time.Minute)
+			a := &fakeAgent{protocol: guest.ApplyItemsProtocol, code: WriterExitFailed, reply: tc.reply}
+			svc.Write(context.Background(), a, tc.stage, tc.bundle, tc.home)
+			out := logged.String()
+			if strings.Count(out, "\n") != 1 {
+				t.Fatalf("want exactly one failure line, got %q", out)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("the log line lacks %q: %q", w, out)
+				}
+			}
+			for _, w := range tc.absent {
+				if strings.Contains(out, w) {
+					t.Errorf("the log line has %q: %q", w, out)
+				}
+			}
+		})
+	}
+}

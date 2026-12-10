@@ -45,12 +45,12 @@ const (
 
 // RefreshWindow is how long before expiry a credential is proactively re-minted
 // by EnsureFresh, so a request never races the expiry. It is a fixed threshold,
-// not derived from the TTL: a token_ttl at or below it makes EnsureFresh
+// not derived from the TTL: a cert_ttl at or below it makes EnsureFresh
 // re-mint eagerly (up to once per call) — still correct, and reactive Refresh
-// covers expiry regardless — but the default token_ttl (24h) sits far above it,
+// covers expiry regardless — but the default cert_ttl (24h) sits far above it,
 // so in normal operation a credential is re-minted at most once, within its
 // final 2h. The same window governs client certificates, whose TTL is the same
-// auth.token_ttl knob.
+// auth.cert_ttl knob.
 const RefreshWindow = 2 * time.Hour
 
 // ErrStatic is returned by Refresh when the Source has no refresh callback (a

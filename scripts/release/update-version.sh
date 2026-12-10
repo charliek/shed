@@ -137,6 +137,31 @@ if [ "${IS_PRERELEASE}" = "true" ]; then
   fi
 fi
 
+# --------------------------------------------------------- cargo probe (no writes)
+# The desktop bump regenerates both Cargo locks, so cargo must RUN (for every
+# component set, as the server bump writes first) before the first write of any kind (the plugin manifest included): a probe that fails
+# part way leaves a half-bumped tree. `command -v` is not enough: a mise shim
+# with no Rust set is found and then fails. Run it; when it cannot, put rustup's
+# bin first (sourcing ~/.cargo/env would not move it ahead of the shim), and
+# stop with nothing changed if it still cannot.
+# Probe from every directory cargo is later run in (the repo root, crates/ and
+# the Tauri workspace): their rust-toolchain.toml files pick the toolchain, so a
+# cargo that runs at the root can still fail in a workspace.
+cargo_works() {
+  local d
+  for d in "${REPO_ROOT}" "${REPO_ROOT}/crates" "${REPO_ROOT}/desktop/tauri/src-tauri"; do
+    # RUSTUP_AUTO_INSTALL=0: a probe never downloads a toolchain (no network).
+    (cd "$d" && RUSTUP_AUTO_INSTALL=0 cargo --version >/dev/null 2>&1) || return 1
+  done
+}
+if ! cargo_works && [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
+cargo_works || {
+  echo "error: cargo cannot run (a mise shim with no Rust set?); install Rust via rustup or put a working cargo on PATH. Nothing was changed." >&2
+  exit 1
+}
+
 # ------------------------------------------------------------ component: server
 if $DO_SERVER; then
   PLUGIN_JSON="${REPO_ROOT}/.claude-plugin/plugin.json"
@@ -158,17 +183,6 @@ fi
 
 # ----------------------------------------------------------- component: desktop
 if $DO_DESKTOP; then
-  # Resolve cargo even from a non-login shell (make / a release subprocess)
-  # via ~/.cargo/env.
-  if ! command -v cargo >/dev/null 2>&1 && [ -f "${HOME}/.cargo/env" ]; then
-    # shellcheck disable=SC1091
-    . "${HOME}/.cargo/env"
-  fi
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "error: cargo not found (install Rust via rustup, or put it on PATH)." >&2
-    exit 1
-  fi
-
   # 1. The macOS marketing version (the desktop component's ship selector).
   printf '%s\n' "${V}" > "${REPO_ROOT}/desktop/VERSION"
   echo "desktop/VERSION -> ${V}"

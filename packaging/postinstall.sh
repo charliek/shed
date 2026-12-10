@@ -42,6 +42,37 @@ case "$1" in
             echo "Removed $CONFIG.dpkg-new left by an interrupted upgrade; the packaged default is $CONFIG_DEFAULT."
         fi
 
+        # The gate's system user (the default network.gate.user), the same
+        # call `shed-server setup` makes (firecracker.EnsureGateUser). It must
+        # exist before the restart below: the server reads the user's uid once,
+        # at start, and with no user gated creates answer 503 until the next
+        # restart. Runs before the systemd guard, on install and upgrade, and
+        # is a no-op when the user exists. A custom network.gate.user is still
+        # made by `shed-server setup`.
+        #
+        # This step never fails the configure: a failure (no useradd, a group
+        # named shed-gate already there, a concurrent `shed-server setup`)
+        # warns and carries on. The existence test reads /etc/passwd only,
+        # as the server does (its release build has no NSS): an account that
+        # only a directory service holds does not count.
+        if ! grep -q '^shed-gate:' /etc/passwd 2>/dev/null; then
+            gate_shell=/usr/sbin/nologin
+            [ -x "$gate_shell" ] || gate_shell=/sbin/nologin
+            if ! gate_err="$(useradd --system --user-group --no-create-home --home-dir /nonexistent \
+                --shell "$gate_shell" shed-gate 2>&1)" &&
+                ! grep -q '^shed-gate:' /etc/passwd 2>/dev/null; then
+                {
+                    echo ""
+                    echo "WARNING: the gate's system user shed-gate could not be created: ${gate_err}"
+                    echo "Gated creates answer 503 NETWORK_ENFORCEMENT_UNAVAILABLE until it exists."
+                    echo "Fix the cause (a shed-gate group with no user, a missing useradd, an account that"
+                    echo "only a directory service holds), then run: sudo shed-server setup"
+                    echo "and restart the server: sudo systemctl restart shed-server"
+                    echo ""
+                } >&2
+            fi
+        fi
+
         # Upgrade with no config: the operator deleted it, and the package does
         # not recreate it. Say where the default is; the systemd section below
         # skips the validate and the restart.
@@ -109,7 +140,8 @@ if [ -n "${2:-}" ]; then
         echo "internal_http_port in v0.7.4, or in v0.10.0 auth.mode: token / secure,"
         echo "allow_insecure_exposure or an open server bound beyond loopback (move"
         echo "those to auth.mode: mtls), an unknown or differently cased key under"
-        echo "auth: (auth.Mode, a misspelt key), or a top-level key cased"
+        echo "auth: (auth.Mode, a misspelt key), auth.token_ttl (renamed"
+        echo "auth.cert_ttl in v0.16.0), or a top-level key cased"
         echo "differently (Auth:, Bind_Address:)). Migrate per the upgrade guides,"
         echo "then:"
         echo "  sudo /usr/local/bin/shed-server --config /etc/shed/server.yaml config-validate"
@@ -166,5 +198,7 @@ else
     echo "Next steps:"
     echo "  1. Edit /etc/shed/server.yaml"
     echo "  2. Run: sudo shed-server setup"
+    echo "     (on a Firecracker host it installs Firecracker and the kernel and sets up the"
+    echo "     network; the gate's user shed-gate is already created by this package)"
     echo "  3. Run: sudo systemctl start shed-server"
 fi

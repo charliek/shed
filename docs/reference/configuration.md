@@ -135,7 +135,7 @@ Current clients still speak the token protocol to servers older than v0.10.0.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `auth.mode` | string | `open` | `open` enforces nothing (plain HTTP, loopback only); `mtls` derives SSH-allowlist enforce + client-certificate enforce + TLS-only (`https_port` defaults to `8443`; **no plain-HTTP listener is served**), and **fails to start without a key source**. `token` and `secure` were removed in v0.10.0 and fail config load. |
-| `auth.token_ttl` | duration | `24h` | Lifetime of an issued client certificate (the name is kept from the removed token mode). Clients re-enroll transparently near expiry / on an auth failure. |
+| `auth.cert_ttl` | duration | `24h` | Lifetime of an issued client certificate (named `auth.token_ttl` before v0.16.0; the old key fails config load). Clients re-enroll transparently near expiry / on an auth failure. |
 | `auth.users` | map | `{}` | Named users, keyed by name. **Requires `auth.mode: mtls`**, and replaces `auth.ssh`'s key sources. See [Users](#users). Beside `auth.directory`, the local admins only. |
 | `auth.directory` | object | - | Take the users from an account service. **Requires `auth.mode: mtls`** and at least one local admin in `auth.users`. See [Users from an account service](#users-from-an-account-service). |
 | `auth.clients` | map | `{}` | Service clients, keyed by name. **Requires `auth.mode: mtls`** (refused at load otherwise). See [Service clients](#service-clients). |

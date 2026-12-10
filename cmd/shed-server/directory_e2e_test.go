@@ -475,7 +475,7 @@ func startE2EServer(t *testing.T, ops *e2eIdentity) (*e2eServer, string) {
 	_, port, _ := net.SplitHostPort(apiTS.Listener.Addr().String())
 	var httpsPort int
 	_, _ = fmt.Sscan(port, &httpsPort)
-	sshServer.SetBootstrap(sshd.BootstrapInfo{HTTPSPort: httpsPort, TLSFingerprint: servertls.Fingerprint(der), TokenTTL: time.Hour, CA: &ca})
+	sshServer.SetBootstrap(sshd.BootstrapInfo{HTTPSPort: httpsPort, TLSFingerprint: servertls.Fingerprint(der), CertTTL: time.Hour, CA: &ca})
 	go func() { _ = sshServer.Start() }()
 	t.Cleanup(func() {
 		sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)

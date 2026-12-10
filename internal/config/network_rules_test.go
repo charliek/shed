@@ -256,6 +256,40 @@ func TestDefaultRules(t *testing.T) {
 	}
 }
 
+// TestBuiltinGithubSetAdmitsTheGateCredentialHosts: every host the GitHub gate
+// credential binds is in the built-in github set, so a shed on that set alone
+// is not refused them. The Rust test of gate_rules() holds the same fixture to
+// the credential's own table.
+func TestBuiltinGithubSetAdmitsTheGateCredentialHosts(t *testing.T) {
+	raw, err := os.ReadFile("../../crates/fixtures/network/github-gate-hosts.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Hosts []string `json:"hosts"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Hosts) == 0 {
+		t.Fatal("fixture lists no hosts")
+	}
+	for _, h := range doc.Hosts {
+		t.Run(h, func(t *testing.T) {
+			found := false
+			for _, e := range builtinRuleSets["github"] {
+				// No ports: the entry admits 80 and 443.
+				if e.Host == h && len(e.Ports) == 0 {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("the github gate credential binds %s, which the built-in github set lacks", h)
+			}
+		})
+	}
+}
+
 func TestBuiltinRuleSets(t *testing.T) {
 	if got, want := BuiltinRuleSetNames(), []string{"containers", "github", "models", "packages"}; !slices.Equal(got, want) {
 		t.Fatalf("built-in sets %v, want %v", got, want)

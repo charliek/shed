@@ -146,6 +146,9 @@ type fakeDNS struct {
 	mu   sync.Mutex
 	a    map[string][]string
 	txt  map[string]string
+	// qclass is the class a reply's question names, by fqdn (unset: the
+	// query's).
+	qclass map[string]uint16
 }
 
 func newFakeDNS(t testing.TB) *fakeDNS {
@@ -153,7 +156,7 @@ func newFakeDNS(t testing.TB) *fakeDNS {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &fakeDNS{addr: pc.LocalAddr().String(), a: map[string][]string{}, txt: map[string]string{}}
+	d := &fakeDNS{addr: pc.LocalAddr().String(), a: map[string][]string{}, txt: map[string]string{}, qclass: map[string]uint16{}}
 	srv := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(d.serve)}
 	go func() { _ = srv.ActivateAndServe() }()
 	t.Cleanup(func() { _ = srv.Shutdown() })
@@ -173,7 +176,11 @@ func (d *fakeDNS) serve(w dns.ResponseWriter, req *dns.Msg) {
 	d.mu.Lock()
 	addrs, okA := d.a[q.Name]
 	txt, okT := d.txt[q.Name]
+	class, okC := d.qclass[q.Name]
 	d.mu.Unlock()
+	if okC {
+		resp.Question[0].Qclass = class
+	}
 	switch {
 	case q.Qtype == dns.TypeA && okA:
 		for _, a := range addrs {

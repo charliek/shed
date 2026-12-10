@@ -56,7 +56,7 @@ func TestBootstrapOpenServerRefusal(t *testing.T) {
 			t.Run(tc.name+"/"+strings.SplitN(cmd, " csr=", 2)[0], func(t *testing.T) {
 				s := &Server{keyAuth: tc.auth}
 				// Even a server that somehow has a CA wired must not issue.
-				s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, TokenTTL: time.Hour, CA: testCA(t)})
+				s.SetBootstrap(BootstrapInfo{HTTPSPort: 8443, CertTTL: time.Hour, CA: testCA(t)})
 				_, err := s.mintBootstrapKey(key, cmd)
 				if err == nil || err.Error() != want {
 					t.Fatalf("error = %v, want exactly %q", err, want)
@@ -145,7 +145,7 @@ func mtlsServer(t *testing.T, authorized gossh.PublicKey, ca *servertls.CA) *Ser
 	s.SetBootstrap(BootstrapInfo{
 		HTTPSPort:      8443,
 		TLSFingerprint: "sha256:abc",
-		TokenTTL:       time.Hour,
+		CertTTL:        time.Hour,
 		CA:             ca,
 	})
 	return s
