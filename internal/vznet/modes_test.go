@@ -365,6 +365,39 @@ func TestGatedDNSAnyAddress(t *testing.T) {
 	w.sink.wait(t, "a dns line", func(r gate.Record) bool { return r.Protocol == gate.ProtoDNS && r.Shed == "alpha" })
 }
 
+// gated and isolated | UDP and TCP 53 at the gateway: an upstream reply
+// whose question names another class than the query's is no answer (plan
+// 044 review #53): the guest gets SERVFAIL. A reply in the query's class is
+// still answered.
+func TestDNSReplyInAnotherClassRefused(t *testing.T) {
+	for _, mode := range []Mode{ModeGated, ModeIsolated} {
+		for _, class := range []uint16{dns.ClassCHAOS, dns.ClassANY} {
+			t.Run(fmt.Sprintf("%s/%s", mode, dns.ClassToString[class]), func(t *testing.T) {
+				w := newWorld(t)
+				w.dns.setA("api.example.test", "203.0.113.10")
+				w.dns.setA("odd.example.test", "203.0.113.20")
+				w.dns.mu.Lock()
+				w.dns.qclass["odd.example.test."] = class
+				w.dns.mu.Unlock()
+				g := w.startGuest(w.state(mode, policy.Entry{Host: "api.example.test"}, policy.Entry{Host: "odd.example.test"}))
+
+				m, err := lookup(t, g, GatewayIP, "odd.example.test", dns.TypeA)
+				if err != nil || m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
+					t.Fatalf("UDP 53, a reply in class %s: %v, %v; want SERVFAIL and no answer", dns.ClassToString[class], m, err)
+				}
+				m = tcpQuery(t, g.mustDial(t, ap(GatewayIP, 53)), "odd.example.test", dns.TypeA)
+				if m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
+					t.Fatalf("TCP 53, a reply in class %s: %v; want SERVFAIL and no answer", dns.ClassToString[class], m)
+				}
+				m, err = lookup(t, g, GatewayIP, "api.example.test", dns.TypeA)
+				if err != nil || m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 || m.Answer[0].(*dns.A).A.String() != "203.0.113.10" {
+					t.Fatalf("a reply in the query's class: %v, %v", m, err)
+				}
+			})
+		}
+	}
+}
+
 // gated | other UDP: ICMP administratively prohibited, rate-limited (P4).
 // gated | ICMP: echo to the gateway only.
 func TestGatedUDPAndICMP(t *testing.T) {

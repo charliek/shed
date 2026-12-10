@@ -65,6 +65,62 @@ func TestDNSAnswers(t *testing.T) {
 	}
 }
 
+// A reply whose question names another class than the query's is no
+// answer (plan 044 review #53): the shed gets SERVFAIL on every path to the
+// gate's resolver: a gated shed at the gate's own DNS port (Firecracker,
+// UDP and TCP) or through the VZ stack's front end (AnswerDNS), and an
+// isolated shed (VZ). A reply in the query's class is still answered.
+func TestDNSRefusesAReplyInAnotherClass(t *testing.T) {
+	viaPort := func(network string) func(*env, string) *dns.Msg {
+		return func(e *env, name string) *dns.Msg {
+			e.t.Helper()
+			m, err := e.query(network, name, dns.TypeA)
+			if err != nil {
+				e.t.Fatalf("query %s: %v", name, err)
+			}
+			return m
+		}
+	}
+	viaFrontEnd := func(e *env, name string) *dns.Msg { return askGate(e.t, e.g, name, dns.TypeA) }
+	paths := []struct {
+		name     string
+		isolated bool
+		ask      func(*env, string) *dns.Msg
+	}{
+		{"gated, DNS port, udp", false, viaPort("udp")},
+		{"gated, DNS port, tcp", false, viaPort("tcp")},
+		{"gated, AnswerDNS", false, viaFrontEnd},
+		{"isolated, AnswerDNS", true, viaFrontEnd},
+	}
+	for _, p := range paths {
+		for _, class := range []uint16{dns.ClassCHAOS, dns.ClassHESIOD, dns.ClassANY} {
+			t.Run(p.name+"/"+dns.ClassToString[class], func(t *testing.T) {
+				e := newEnv(t)
+				e.dns.setA("odd.example.test", 300, "127.0.0.1")
+				e.dns.mu.Lock()
+				e.dns.qclass["odd.example.test."] = class
+				e.dns.mu.Unlock()
+				if p.isolated {
+					e.loadIsolated()
+				} else {
+					e.load(entry("api.example.test"), entry("odd.example.test"))
+				}
+				m := p.ask(e, "odd.example.test")
+				if m.Rcode != dns.RcodeServerFailure || len(m.Answer) != 0 {
+					t.Fatalf("a reply in class %s: rcode %s, answer %v; want SERVFAIL and none", dns.ClassToString[class], dns.RcodeToString[m.Rcode], m.Answer)
+				}
+				if !p.isolated {
+					e.sink.wait(t, "upstream unreachable", isDecision(ProtoDNS, VerdictDeny, ReasonUpstreamUnreachable))
+				}
+				m = p.ask(e, "api.example.test")
+				if m.Rcode != dns.RcodeSuccess || !slices.Equal(aAddrs(m), []string{"127.0.0.1"}) {
+					t.Fatalf("a reply in the query's class: rcode %s, answer %v", dns.RcodeToString[m.Rcode], m.Answer)
+				}
+			})
+		}
+	}
+}
+
 func TestDNSFiltersAnswers(t *testing.T) {
 	cname := func(owner, target string) dns.RR {
 		return &dns.CNAME{Hdr: dns.RR_Header{Name: owner, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 300}, Target: target}

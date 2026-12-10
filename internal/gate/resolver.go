@@ -113,7 +113,8 @@ func (r *resolver) exchange(ctx context.Context, ups []string, name string) (*dn
 // name (fully qualified) and qtype, recursion desired, EDNS0 at 1232 bytes.
 // A failure to reach one (a timeout included) tries the next, and so does
 // a SERVFAIL with nextOnServfail (when every one fails so, the last
-// SERVFAIL is the answer).
+// SERVFAIL is the answer). A reply whose question is not the one asked
+// (its name, type or class) is no answer from that upstream.
 func (r *resolver) query(ctx context.Context, ups []string, name string, qtype uint16) (*dns.Msg, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(name, qtype)
@@ -136,7 +137,7 @@ func (r *resolver) query(ctx context.Context, ups []string, name string, qtype u
 			lastErr = err
 			continue
 		}
-		if len(in.Question) != 1 || !strings.EqualFold(in.Question[0].Name, name) || in.Question[0].Qtype != qtype {
+		if len(in.Question) != 1 || !strings.EqualFold(in.Question[0].Name, name) || in.Question[0].Qtype != qtype || in.Question[0].Qclass != m.Question[0].Qclass {
 			lastErr = fmt.Errorf("gate: upstream %s answered another question", up)
 			continue
 		}
