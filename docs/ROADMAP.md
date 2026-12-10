@@ -4,7 +4,7 @@ One roadmap for shed. It holds the order of the work in progress, what each
 step is for and when it is done, and the backlog of smaller items. Where a
 discovery page states an order of its own, this page wins.
 
-Last changed: 2026-12-08.
+Last changed: 2026-12-10.
 
 ## Where shed is going
 
@@ -48,7 +48,7 @@ and what it may reach.
 | 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
 | 2 | Restricted modes on VZ | 044 | Released in v0.15.0 |
 | 3 | Credentials at the gate, from the desktop app | 045 | Released in v0.15.0 |
-| 4 | Service clients at the account service | 046 | Planned, not built |
+| 4 | Service clients at the account service | 046 | Planned. Deferred on 2026-12-10 |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
 | 6 | People sign in at the account service | | Designed, decisions recorded |
 | 7 | Credentials at the gate, from the account service | | Not designed |
@@ -63,6 +63,12 @@ Everything is built and proven on the existing cloud deployment first.
 [Cloud sheds on AWS](discovery/cloud-sheds-on-aws.md) follows this list.
 
 ### Why this order
+
+Step 4 is planned and was deferred on 2026-12-10, while the orchestrator
+that uses a service client is itself being changed. A later step that needs
+nothing from step 4 is built first; steps 7 and 8 qualify. This section and
+the table are rewritten when that choice is made. Until then the reasons
+below describe the order as first decided.
 
 - **Step 4 follows the gate work directly** because it is the first step that
   changes the cloud deployment, and it rewrites the compute contract once.

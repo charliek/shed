@@ -6,6 +6,20 @@ on 2026-12-06. Nothing is built. The order of work is in the
 [Egress control and credentials at the gate](egress-and-credentials.md),
 [Cloud sheds on AWS](cloud-sheds-on-aws.md).
 
+The plan for step 4, written on 2026-12-06 from a closer reading of the code,
+proposes three changes to what this page says about service clients. They are
+not decided, and the plan is deferred:
+
+- The token a client presents is opaque, and the server asks the service to
+  check it. A client that is switched off is then refused at the exchange at
+  once. This page has the server check a signature and an expiry alone.
+- A service client cannot extend a lease today, and the plan keeps that. This
+  page has a client's extend carry a token.
+- The server's address comes from the server's config and is reported to the
+  service. This page does not say where it comes from.
+
+The affected sections are rewritten when step 4 is built.
+
 This page covers what changes when service clients and people get their
 identity from the account service: the goals, the design, what each kind of
 user sees, what is removed, how a server with no account service keeps
@@ -397,14 +411,17 @@ Done when:
    link opened on another computer and no local callback.
 2. Signed in, a person creates and extends a cloud shed and receives their
    stored credentials. Not signed in, each of the three is refused with a
-   message that names the command to run, and every other command works.
+   message that names the command to run, and every other command works. The
+   delivery at a shed's start under criterion 3's exception is not refused.
 3. The service refuses a create, an extend and a delivery for a person when
    the server presents no token from that person. A test with the server's own
    token alone is refused. One exception: a delivery at a shed's start is
    accepted on the grant the service recorded when it accepted that person's
    create, for that shed only and inside the grant's period (criterion 5).
 4. A person removes a device on the service's pages, or an operator disables
-   the person: tokens stop at once.
+   the person: tokens stop at once. Disabling a person also ends the grants
+   recorded for their sheds. Whether removing one device ends the grants made
+   from it is settled in the plan.
 5. A shed stopped and started again still receives its credentials, without
    the person signing in again inside the period the grant allows.
 6. The desktop app signs in and passes the same checks. (The phone app passes
