@@ -58,18 +58,21 @@ var errCopyPastTrust = errors.New("the kept copy is past its trust time")
 
 // parseCopy decodes users.json and checks it may be used at now, under
 // enrolment e, with organization the accepted one (rule 5: the configured
-// organization or the enrolment's) and trust today's trust time:
+// organization or the enrolment's), stated the rules version its pulls
+// state, and trust today's trust time:
 //
 //   - strictly decoded: one object, no member unknown or named twice,
 //     nothing after it, format 1;
 //   - its issuer and client id are the enrolment's;
 //   - its organization is the accepted one;
 //   - its fetched_at is set and not after now (no tolerance);
-//   - its body decodes as base64 and passes today's rules (DecodeList), and
-//     names the copy's organization and version;
+//   - its body decodes as base64 and passes today's rules (DecodeList, its
+//     rules member read as a pull stating stated reads it, so the list
+//     carries the rules the pull did), and names the copy's organization
+//     and version;
 //   - now is before fetched_at + trust: otherwise the copy is returned with
 //     errCopyPastTrust, for the caller to report its deadline.
-func parseCopy(data []byte, e *Enrolment, organization string, trust time.Duration, now time.Time) (*keptCopy, error) {
+func parseCopy(data []byte, e *Enrolment, organization string, stated int, trust time.Duration, now time.Time) (*keptCopy, error) {
 	var f copyFile
 	if err := decodeStrictObject(data, copyFileMembers, &f); err != nil {
 		return nil, fmt.Errorf("not a kept copy: %w", err)
@@ -98,7 +101,7 @@ func parseCopy(data []byte, e *Enrolment, organization string, trust time.Durati
 	if len(body) > MaxDirectoryBody {
 		return nil, fmt.Errorf("its body is over the %d bytes an answer may be", MaxDirectoryBody)
 	}
-	list, err := DecodeList(body, organization)
+	list, err := DecodeList(body, organization, stated)
 	if err != nil {
 		return nil, fmt.Errorf("its body is refused: %w", err)
 	}

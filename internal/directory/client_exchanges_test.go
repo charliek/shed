@@ -200,7 +200,7 @@ func worldListBody(t *testing.T) []byte {
 // TestClientOnDirectoryOK checks the recorded directory-ok answer admits the
 // world's users exactly, with every key used.
 func TestClientOnDirectoryOK(t *testing.T) {
-	p, err := classifyServed(served{status: 200, header: http.Header{}, body: worldListBody(t)}, worldOrg)
+	p, err := classifyServed(served{status: 200, header: http.Header{}, body: worldListBody(t)}, worldOrg, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

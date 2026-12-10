@@ -1,0 +1,10 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 1,
+    "rule_sets": {"s": {"allow": [{"host": "s.example.test"}]}},
+    "people": {"modes": ["gated", "gated"], "default_mode": "gated"}
+  },
+  "stated": 1,
+  "code": "mode"
+}

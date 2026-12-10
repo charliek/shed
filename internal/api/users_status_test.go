@@ -304,7 +304,7 @@ func TestUsersStatusWithTheDirectoryRuntime(t *testing.T) {
 	}
 	body := `{"contract":1,"organization":"example","version":"` + strings.Repeat("ab", 32) + `","users":[` +
 		entry("ada", false, adaLine) + "," + entry("root", true, shadowLine) + `]}`
-	list, err := directory.DecodeList([]byte(body), "example")
+	list, err := directory.DecodeList([]byte(body), "example", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

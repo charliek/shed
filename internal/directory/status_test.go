@@ -227,7 +227,7 @@ func TestRuntimeStatusOneSnapshotDuringARemoval(t *testing.T) {
 	clock.advance(time.Minute)
 	body := `{"contract":1,"organization":"` + worldOrg + `","version":"` + strings.Repeat("e", 64) + `","users":[` +
 		`{"name":"ada","admin":false,"keys":[{"key":` + strconv.Quote(ada.line) + `,"label":"laptop"}]}]}`
-	next, err := DecodeList([]byte(body), worldOrg)
+	next, err := DecodeList([]byte(body), worldOrg, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

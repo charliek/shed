@@ -15,11 +15,13 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // The assertion's fixed parts (section 2 and rule 10).
@@ -58,6 +60,18 @@ type ClientConfig struct {
 	Now func() time.Time
 	// Rand is the source of each assertion's jti; nil means crypto/rand.
 	Rand io.Reader
+	// StatedRulesVersion is the rules version this client states on every
+	// pull (X-Shed-Rules-Version) and reads the answer's rules member by: 0
+	// (rules ignored whole) or netrules.StatedVersion. A server states it
+	// only once it enforces every member of that version.
+	StatedRulesVersion int
+	// RulesRevisions answers, once at each pull, the revision of the rules
+	// the server last accepted and the one it has finished applying
+	// (X-Shed-Rules-Revision-Accepted, -In-Force), as one consistent pair;
+	// nil is 0 and 0. A pair the contract cannot carry (a revision above
+	// netrules.MaxRevision, or in force above accepted) fails the pull
+	// before anything is sent (KindInternal).
+	RulesRevisions func() (accepted, inForce uint64)
 
 	// baseTransport replaces the HTTP transport under the issuer and
 	// redirect rules: tests in this package only.
@@ -83,6 +97,10 @@ type Client struct {
 	chc  *http.Client
 	now  func() time.Time
 	rand io.Reader
+	// stated and revisions are the rules this client states and the
+	// revisions it reports (ClientConfig).
+	stated    int
+	revisions func() (accepted, inForce uint64)
 
 	mu         sync.Mutex
 	token      string
@@ -120,6 +138,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if e.TokenEndpoint != e.Issuer+"/oauth2/token" {
 		return nil, fmt.Errorf("token endpoint %q is not the issuer's", e.TokenEndpoint)
 	}
+	if cfg.StatedRulesVersion < 0 || cfg.StatedRulesVersion > netrules.StatedVersion {
+		return nil, fmt.Errorf("rules version %d is not one this client enforces (0 to %d)", cfg.StatedRulesVersion, netrules.StatedVersion)
+	}
 	hc, err := newHTTPClient(transportConfig{
 		issuer: e.Issuer, allowPlainHTTP: cfg.AllowPlainHTTP, rootCAs: cfg.RootCAs, base: cfg.baseTransport,
 	})
@@ -149,6 +170,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		hc:            hc,
 		now:           cfg.Now,
 		rand:          cfg.Rand,
+		stated:        cfg.StatedRulesVersion,
+		revisions:     cfg.RulesRevisions,
 	}
 	if c.now == nil {
 		c.now = time.Now
@@ -197,19 +220,23 @@ func (s *skew) see(a *answer) {
 // 401 refused is forgotten, so the next pull logs in again. Every failure
 // is a *Failure. ctx bounds the whole of it.
 func (c *Client) Pull(ctx context.Context) (*Pull, error) {
+	rv, f := c.rulesStatement()
+	if f != nil {
+		return nil, f
+	}
 	var sk skew
 	tok, err := c.accessToken(ctx, &sk)
 	if err != nil {
 		return nil, err
 	}
-	p, f := c.fetch(ctx, tok, &sk, nil)
+	p, f := c.fetch(ctx, tok, rv, &sk, nil)
 	if f != nil && f.Kind == KindInvalidToken {
 		c.forget(tok)
 		first := tok
 		if tok, err = c.accessToken(ctx, &sk); err != nil {
 			return nil, err
 		}
-		p, f = c.fetch(ctx, tok, &sk, []string{first})
+		p, f = c.fetch(ctx, tok, rv, &sk, []string{first})
 		if f != nil && f.Kind == KindInvalidToken {
 			c.forget(tok)
 		}
@@ -221,24 +248,55 @@ func (c *Client) Pull(ctx context.Context) (*Pull, error) {
 	return p, nil
 }
 
-// fetch is one GET of the directory with tok; earlier are the access tokens
+// rulesStatement is the rules this pull states: the version and the two
+// revisions, read once (RulesRevisions) so that every request of the pull
+// sends the same pair. A pair the headers cannot carry is the server's own
+// fault, never sent: a revision above netrules.MaxRevision (the header
+// would be read as 0, hiding a service that went back), or a revision in
+// force above the accepted one (the contract's invariant; it is not
+// clamped, as a lower value would claim what the server has not stated).
+// The pull fails, KindInternal, and is logged and shown in the status as
+// any failed pull, so the fault is seen; the copy and its trust time stand.
+func (c *Client) rulesStatement() (rulesStatement, *Failure) {
+	rv := rulesStatement{stated: c.stated}
+	if c.revisions != nil {
+		rv.accepted, rv.inForce = c.revisions()
+	}
+	if rv.accepted > netrules.MaxRevision || rv.inForce > rv.accepted {
+		return rv, &Failure{Step: StepDirectory, Kind: KindInternal, Local: wallClock(c.now),
+			Err: fmt.Errorf("this server's rules revisions (accepted %d, in force %d) cannot be stated: each is at most %d and in force is at most accepted; nothing was sent",
+				rv.accepted, rv.inForce, uint64(netrules.MaxRevision))}
+	}
+	return rv, nil
+}
+
+// rulesStatement is what a pull's requests state of the rules.
+type rulesStatement struct {
+	stated            int
+	accepted, inForce uint64
+}
+
+// fetch is one GET of the directory with tok, stating rv; earlier are the access tokens
 // this pull sent before it (the one a 401 refused). A 200 that would be a
 // good pull is refused when its body holds tok or one of earlier (echoes):
 // the service has reflected a credential this server sent, and nothing of
 // that answer may be kept or logged.
-func (c *Client) fetch(ctx context.Context, tok string, sk *skew, earlier []string) (*Pull, *Failure) {
+func (c *Client) fetch(ctx context.Context, tok string, rv rulesStatement, sk *skew, earlier []string) (*Pull, *Failure) {
 	sent := append([]string{tok}, earlier...)
 	req, err := newRequest(ctx, http.MethodGet, c.issuer+"/v1/directory", nil)
 	if err != nil {
 		return nil, &Failure{Step: StepDirectory, Kind: KindTransport, Err: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set(HeaderRulesVersion, strconv.Itoa(rv.stated))
+	req.Header.Set(HeaderRulesRevisionAccepted, strconv.FormatUint(rv.accepted, 10))
+	req.Header.Set(HeaderRulesRevisionInForce, strconv.FormatUint(rv.inForce, 10))
 	a, f := exchange(c.hc, req, StepDirectory, http.StatusOK, MaxDirectoryBody, c.now)
 	sk.see(a)
 	if f != nil {
 		return nil, scrub(f, sent...)
 	}
-	p, f := classifyDirectory(a, c.organization)
+	p, f := classifyDirectory(a, c.organization, rv.stated)
 	if f == nil {
 		echoed, err := echoes(a.body, sent)
 		switch {
@@ -297,15 +355,21 @@ func echoes(body []byte, sent []string) (bool, error) {
 }
 
 // classifyDirectory turns one answer of GET /v1/directory into a good pull
-// or a failure: a 200 whose body rules 1, 5 and 6 accept is good; anything
-// else fails.
-func classifyDirectory(a *answer, organization string) (*Pull, *Failure) {
+// or a failure: a 200 whose body rules 1, 5 and 6 accept, and whose rules
+// member a client stating stated accepts, is good; anything else fails. A
+// failure for the rules member carries its code in Rules.
+func classifyDirectory(a *answer, organization string, stated int) (*Pull, *Failure) {
 	if a.status != http.StatusOK {
 		return nil, statusFailure(StepDirectory, a)
 	}
-	list, err := DecodeList(a.body, organization)
+	list, err := DecodeList(a.body, organization, stated)
 	if err != nil {
-		return nil, a.fail(StepDirectory, KindBadAnswer, err)
+		f := a.fail(StepDirectory, KindBadAnswer, err)
+		var r *netrules.Refusal
+		if errors.As(err, &r) {
+			f.Rules = r.Code
+		}
+		return nil, f
 	}
 	return &Pull{List: list, Body: a.body, FetchedAt: a.local}, nil
 }

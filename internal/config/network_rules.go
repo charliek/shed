@@ -823,6 +823,18 @@ func normalizeStrings(v []string) []string {
 	return slices.Compact(out)
 }
 
+// ResolvedRuleEntryKey identifies a configured entry as a resolved policy
+// counts it (resolveNetworkRules): ruleEntry's port for an entry with paths
+// or methods, then its ports, paths and methods each sorted and once.
+// Entries of equal keys are one entry of a resolved policy.
+func ResolvedRuleEntryKey(e RuleEntryConfig) string {
+	pe := ruleEntry(e)
+	pe.Ports = normalizePorts(pe.Ports)
+	pe.Paths = normalizeStrings(pe.Paths)
+	pe.Methods = normalizeStrings(pe.Methods)
+	return entryKey(pe)
+}
+
 // entryKey identifies an entry by everything it allows: its host, ports,
 // paths and methods (normalized). A space, which no host, path pattern or
 // method holds, separates the parts.
@@ -1016,21 +1028,33 @@ func validateRuleSet(name string, s RuleSetConfig) error {
 		if e.Host != "" {
 			ek = fmt.Sprintf("%s.allow[%d] (%s)", key, i, e.Host)
 		}
-		if len(e.unknown) > 0 {
-			return fmt.Errorf("%s: unknown key %q (an entry has host, ports, paths and methods)", ek, e.unknown[0])
-		}
-		if e.bad != "" {
-			return fmt.Errorf("%s: %s", ek, e.bad)
-		}
-		if e.Ports != nil && len(e.Ports) == 0 {
-			return fmt.Errorf("%s: ports is empty (omit it for 80 and 443)", ek)
-		}
-		if err := validateRequestRules(ek, e); err != nil {
+		if err := ValidateRuleEntry(ek, e); err != nil {
 			return err
 		}
-		if err := policy.ValidateEntry(policy.Entry{Host: e.Host, Ports: e.Ports, Paths: e.Paths, Methods: e.Methods}); err != nil {
-			return fmt.Errorf("%s: %w", ek, err)
-		}
+	}
+	return nil
+}
+
+// ValidateRuleEntry checks one entry of a rule set's allow list, as
+// network.rule_sets does: no unknown key, a non-empty ports when given, its
+// paths and methods (validateRequestRules), and its host and ports
+// (policy.ValidateEntry). ek names the entry in the error. The rules
+// published by an account service (internal/netrules) are held to it too.
+func ValidateRuleEntry(ek string, e RuleEntryConfig) error {
+	if len(e.unknown) > 0 {
+		return fmt.Errorf("%s: unknown key %q (an entry has host, ports, paths and methods)", ek, e.unknown[0])
+	}
+	if e.bad != "" {
+		return fmt.Errorf("%s: %s", ek, e.bad)
+	}
+	if e.Ports != nil && len(e.Ports) == 0 {
+		return fmt.Errorf("%s: ports is empty (omit it for 80 and 443)", ek)
+	}
+	if err := validateRequestRules(ek, e); err != nil {
+		return err
+	}
+	if err := policy.ValidateEntry(policy.Entry{Host: e.Host, Ports: e.Ports, Paths: e.Paths, Methods: e.Methods}); err != nil {
+		return fmt.Errorf("%s: %w", ek, err)
 	}
 	return nil
 }

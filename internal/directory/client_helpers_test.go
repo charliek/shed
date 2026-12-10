@@ -87,6 +87,7 @@ type fakeService struct {
 	assertions []string // every client_assertion received
 	tokenForms []string // every token request's body, as sent
 	bearers    []string // every Authorization header on the directory
+	dirHeader  []http.Header
 	enrolBody  [][]byte
 	paths      []string
 }
@@ -128,6 +129,7 @@ func (fs *fakeService) serve(w http.ResponseWriter, r *http.Request) {
 		s, ok = take(&fs.tokens)
 	case "GET /v1/directory":
 		fs.bearers = append(fs.bearers, r.Header.Get("Authorization"))
+		fs.dirHeader = append(fs.dirHeader, r.Header.Clone())
 		s, ok = take(&fs.directory)
 	case "POST /v1/servers/enroll":
 		body, _ := io.ReadAll(r.Body)
@@ -167,7 +169,23 @@ func (fs *fakeService) client(t *testing.T, org string) *Client {
 // clientAt is client with its clock reading *clock.
 func (fs *fakeService) clientAt(t *testing.T, org string, clock *time.Time) *Client {
 	t.Helper()
-	c, err := NewClient(ClientConfig{Enrolment: worldEnrolment(t, fs.srv.URL), Organization: org, AllowPlainHTTP: true, Now: fixedClock(clock)})
+	return fs.clientWith(t, ClientConfig{Organization: org, Now: fixedClock(clock)})
+}
+
+// statedClient is client stating the rules version stated.
+func (fs *fakeService) statedClient(t *testing.T, org string, stated int) *Client {
+	t.Helper()
+	clock := worldClock
+	return fs.clientWith(t, ClientConfig{Organization: org, Now: fixedClock(&clock), StatedRulesVersion: stated})
+}
+
+// clientWith is a Client for this fake service as cfg says, with the
+// world's enrolment and plain HTTP allowed.
+func (fs *fakeService) clientWith(t *testing.T, cfg ClientConfig) *Client {
+	t.Helper()
+	cfg.Enrolment = worldEnrolment(t, fs.srv.URL)
+	cfg.AllowPlainHTTP = true
+	c, err := NewClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -848,7 +848,7 @@ An entry allows one host:
   ``!#$%&'*+-.^_`|~`` (no lower-case letter), and never `CONNECT`, `TRACE`
   or `TRACK`.
 - An entry with a non-empty `paths` or `methods` names a host without
-  `*.`, and its `ports`, if present, is exactly `[443]`. An empty `paths`
+  `*.`, and its `ports`, if present, is exactly `[443]` (not `[443, 443]`). An empty `paths`
   or `methods` is the same as absent.
 
 ### The version-1 boundary
@@ -889,9 +889,13 @@ member, unlike one bad user (rule 7).
 The boundary is read first: `rules` itself, then `version`, so its codes
 come before the others. Then `json` comes before every code after it in
 the table: `"default_mode": null`, `"revision": null`, `"ports": null`
-and `"ports": [null]` are each refused `json`. A member with more than one
-other fault is refused with the code of one of them; which one is not
-specified (each document of the corpus has exactly one fault).
+and `"ports": [null]` are each refused `json`. `default_mode` is judged
+against `modes` only when `modes` itself is good, so a bad `modes` is
+refused `mode` whatever `default_mode` holds (`"modes": []` beside
+`"default_mode": "gated"` is one fault, `mode`). A member with more than
+one other fault is refused with the code of one of them; which one is not
+specified (the corpus holds such a member only where the order above
+settles its code).
 
 ### What the service sends
 
@@ -969,7 +973,8 @@ service never publishes what a client refuses:
 `member` is the value of a `rules` member as a body carries it, any JSON
 value; a reader takes its exact bytes from the file, never a re-encoding
 (a refuse document may name a member twice). `stated` is an integer from
-0 to 999. Each refuse document has exactly one fault. For every code at
+0 to 999. Each refuse document has exactly one fault, except those named
+`precedence-*`, whose code the order of the codes settles. For every code at
 least one document is refused with it and one accepted near it, and every
 limit is given at its edge (accepted) and one past it (refused). A client
 runs every document through the reader it applies to a body; a service

@@ -26,6 +26,20 @@ const (
 	MaxErrorBody = 4 << 10
 )
 
+// The rules headers every GET /v1/directory carries ("Rules, version 1",
+// "The request headers").
+const (
+	// HeaderRulesVersion is the stated version: the highest rules version
+	// the client enforces.
+	HeaderRulesVersion = "X-Shed-Rules-Version"
+	// HeaderRulesRevisionAccepted is the revision of the rules the client
+	// last accepted; 0: none.
+	HeaderRulesRevisionAccepted = "X-Shed-Rules-Revision-Accepted"
+	// HeaderRulesRevisionInForce is the revision of the rules the client
+	// has finished applying; 0: none.
+	HeaderRulesRevisionInForce = "X-Shed-Rules-Revision-In-Force"
+)
+
 // HTTP timeouts and limits of the client's transport.
 const (
 	tlsHandshakeTimeout    = 10 * time.Second

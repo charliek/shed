@@ -1,0 +1,35 @@
+{
+  "name": "rules-version-0-extra-members",
+  "description": "A rules member of version 0 beside other members, one of them naming a member twice and one null: a client that states 1 reads version and ignores the rest. A good pull, nothing held. The body is given as text because it names a member twice.",
+  "stated": 1,
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    },
+    "text": "{\"contract\":1,\"organization\":\"example\",\"version\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"generated_at\":\"2026-11-16T06:00:00Z\",\"rules\":{\"version\":0,\"rule_sets\":{\"s\":{\"allow\":[]},\"s\":{\"allow\":[]}},\"people\":null},\"users\":[{\"name\":\"ada\",\"admin\":true,\"keys\":[{\"key\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy7bQtK7HKLg24Jda/ypO5MK6DYapUE7szlye2w4Phe\",\"label\":\"laptop\"}]}]}"
+  },
+  "expect": {
+    "result": "good",
+    "users": [
+      {
+        "name": "ada",
+        "admin": true,
+        "keys": [
+          {
+            "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy7bQtK7HKLg24Jda/ypO5MK6DYapUE7szlye2w4Phe",
+            "label": "laptop"
+          }
+        ]
+      }
+    ],
+    "skipped": [],
+    "rules": {
+      "version": 0,
+      "revision": 0,
+      "sets": {},
+      "people": {}
+    }
+  }
+}

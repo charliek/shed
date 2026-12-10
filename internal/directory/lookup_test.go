@@ -56,7 +56,7 @@ func listEntry(name string, admin bool, keys ...string) string {
 // decoded is the List DecodeList makes of these entries.
 func decoded(t *testing.T, entries ...string) *List {
 	t.Helper()
-	l, err := DecodeList(listBody(entries...), worldOrg)
+	l, err := DecodeList(listBody(entries...), worldOrg, 0)
 	if err != nil {
 		t.Fatalf("DecodeList: %v", err)
 	}

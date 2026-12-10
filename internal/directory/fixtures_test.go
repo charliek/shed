@@ -35,6 +35,8 @@ func TestNoGitHubMember(t *testing.T) {
 		{"fixtures/keys/accept", ".json"},
 		{"fixtures/keys/refuse", ".json"},
 		{"fixtures/keys/sources", ".pub"},
+		{"fixtures/rules/accept", ".json"},
+		{"fixtures/rules/refuse", ".json"},
 	} {
 		files = append(files, fixtureFiles(t, d.dir, d.ext)...)
 	}
@@ -67,9 +69,10 @@ var (
 	tokenMembers          = memberSet("client_id", "scope", "nbf_offset", "sub", "aud", "gty", "iss", "typ", "kid", "corrupt_signature")
 	comparedHeaders       = memberSet("Cache-Control", "Content-Type", "ETag", "Pragma", "Retry-After", "WWW-Authenticate")
 	placeholderNames      = memberSet("client_id", "assertion", "access_token", "message", "description", "version")
-	clientMembers         = memberSet("name", "description", "response", "expect")
+	clientMembers         = memberSet("name", "description", "stated", "response", "expect")
 	clientResponseMembers = memberSet("status", "headers", "body", "text", "body_base64")
-	goodExpectMembers     = memberSet("result", "users", "skipped")
+	goodExpectMembers     = memberSet("result", "users", "skipped", "rules")
+	expectRulesMembers    = memberSet("version", "revision", "sets", "people")
 	failedExpectMembers   = memberSet("result", "retry_after_seconds")
 	expectUserMembers     = memberSet("name", "admin", "keys")
 	expectKeyMembers      = memberSet("key", "label", "expires")
@@ -471,6 +474,12 @@ func clientProblems(raw []byte) []string {
 	if !isNonEmptyString(top["name"]) || !isNonEmptyString(top["description"]) {
 		c.addf("the fixture has no name or description")
 	}
+	stated, hasStated := top["stated"]
+	if n, ok := stated.(json.Number); hasStated {
+		if v, err := n.Int64(); !ok || err != nil || v < 0 || v > 999 {
+			c.addf("stated %v is not an integer from 0 to 999", stated)
+		}
+	}
 
 	resp := c.object("response", top["response"], clientResponseMembers)
 	var entries []any // the body's users, when it has a readable list
@@ -535,6 +544,26 @@ func clientProblems(raw []byte) []string {
 	switch result := expect["result"]; result {
 	case "good":
 		c.object("expect", expect, goodExpectMembers)
+		rules, hasRules := expect["rules"]
+		switch {
+		case hasRules && !hasStated:
+			c.addf("expect.rules in a fixture without stated")
+		case !hasRules && hasStated:
+			c.addf("expect.rules is missing in a fixture with stated")
+		case hasRules:
+			if r := c.object("expect.rules", rules, expectRulesMembers); r != nil {
+				for _, k := range []string{"version", "revision"} {
+					if !isInteger(r[k]) {
+						c.addf("expect.rules.%s is not an integer", k)
+					}
+				}
+				for _, k := range []string{"sets", "people"} {
+					if _, ok := r[k].(map[string]any); !ok {
+						c.addf("expect.rules.%s is not an object", k)
+					}
+				}
+			}
+		}
 		users, ok := expect["users"].([]any)
 		if !ok {
 			c.addf("expect.users is not an array")
@@ -649,10 +678,12 @@ func TestFixtureShapes(t *testing.T) {
 }
 
 const (
-	shapeHeaders  = `{"Cache-Control":"no-store","Content-Type":"application/json","ETag":null,"Pragma":null,"Retry-After":null,"WWW-Authenticate":null}`
-	shapeExchange = `{"name":"x","description":"d","assertion":{"key":"server-ed25519","client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","lifetime":60},"request":{"method":"POST","path":"/oauth2/token","headers":{"Content-Type":"application/x-www-form-urlencoded"},"body":"client_assertion={{assertion}}"},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"access_token":"{{access_token}}"}},"then":[{"before":[{"clock.set":"2026-11-16T06:01:00Z"}],"token":{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["directory:read"],"nbf_offset":120},"request":{"method":"GET","path":"/v1/directory","headers":{"Authorization":"Bearer {{access_token}}"},"body":null},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"version":"{{version}}","users":[]}}}]}`
-	shapeGoodCase = `{"name":"x","description":"d","response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]},{"name":"bob"}]}},"expect":{"result":"good","users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]}],"skipped":[{"entry":1,"reason":"malformed"}]}}`
-	shapeFailCase = `{"name":"y","description":"d","response":{"status":429,"headers":{"Retry-After":["30","30"]}},"expect":{"result":"failed","retry_after_seconds":null}}`
+	shapeHeaders    = `{"Cache-Control":"no-store","Content-Type":"application/json","ETag":null,"Pragma":null,"Retry-After":null,"WWW-Authenticate":null}`
+	shapeExchange   = `{"name":"x","description":"d","assertion":{"key":"server-ed25519","client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","lifetime":60},"request":{"method":"POST","path":"/oauth2/token","headers":{"Content-Type":"application/x-www-form-urlencoded"},"body":"client_assertion={{assertion}}"},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"access_token":"{{access_token}}"}},"then":[{"before":[{"clock.set":"2026-11-16T06:01:00Z"}],"token":{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["directory:read"],"nbf_offset":120},"request":{"method":"GET","path":"/v1/directory","headers":{"Authorization":"Bearer {{access_token}}"},"body":null},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"version":"{{version}}","users":[]}}}]}`
+	shapeGoodCase   = `{"name":"x","description":"d","response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]},{"name":"bob"}]}},"expect":{"result":"good","users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]}],"skipped":[{"entry":1,"reason":"malformed"}]}}`
+	shapeHeldRules  = `{"version":0,"revision":0,"sets":{},"people":{}}`
+	shapeStatedCase = `{"name":"z","description":"d","stated":1,"response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[]}},"expect":{"result":"good","users":[],"skipped":[],"rules":` + shapeHeldRules + `}}`
+	shapeFailCase   = `{"name":"y","description":"d","response":{"status":429,"headers":{"Retry-After":["30","30"]}},"expect":{"result":"failed","retry_after_seconds":null}}`
 )
 
 // TestFixtureShapeChecker is the checker's own control: a well-formed
@@ -668,6 +699,9 @@ func TestFixtureShapeChecker(t *testing.T) {
 	}
 	if p := clientProblems([]byte(shapeFailCase)); len(p) != 0 {
 		t.Fatalf("the checker refuses a well-formed failed client fixture: %v", p)
+	}
+	if p := clientProblems([]byte(shapeStatedCase)); len(p) != 0 {
+		t.Fatalf("the checker refuses a well-formed client fixture with stated: %v", p)
 	}
 	for _, tc := range []struct{ base, old, new string }{
 		{shapeExchange, `"nbf_offset"`, `"nbf_ofset"`},
@@ -695,6 +729,13 @@ func TestFixtureShapeChecker(t *testing.T) {
 		{shapeGoodCase, `"label":"l"}]}],"skipped"`, `"label":"l","fingerprint":"f"}]}],"skipped"`},
 		{shapeFailCase, `"retry_after_seconds"`, `"retry_after_second"`},
 		{shapeFailCase, `"retry_after_seconds":null`, `"retry_after_seconds":7200`},
+		{shapeGoodCase, `"description":"d",`, `"description":"d","stated":1,`},
+		{shapeGoodCase, `"result":"good",`, `"result":"good","rules":` + shapeHeldRules + `,`},
+		{shapeStatedCase, `"stated":1,`, `"stated":1000,`},
+		{shapeStatedCase, `"stated":1,`, `"stated":"1",`},
+		{shapeStatedCase, `"sets":{}`, `"set":{}`},
+		{shapeStatedCase, `"revision":0`, `"revision":"0"`},
+		{shapeStatedCase, `"people":{}`, `"people":[]`},
 	} {
 		if !strings.Contains(tc.base, tc.old) {
 			t.Fatalf("the control's base fixture does not hold %q", tc.old)
@@ -832,7 +873,7 @@ func TestFixturesTurnOnTheirPoint(t *testing.T) {
 			t.Errorf("%s: the body holds %q %d times, want once", tc.name, tc.old, n)
 			continue
 		}
-		l, err := DecodeList([]byte(strings.Replace(body, tc.old, tc.new, 1)), worldOrg)
+		l, err := DecodeList([]byte(strings.Replace(body, tc.old, tc.new, 1)), worldOrg, 0)
 		if tc.refused {
 			if err == nil {
 				t.Errorf("%s with %q for %q: accepted, want refused: %s", tc.name, tc.new, tc.old, describeList(l))
