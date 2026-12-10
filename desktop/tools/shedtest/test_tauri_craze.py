@@ -3124,9 +3124,20 @@ def test_a_name_at_create_titles_the_session_from_its_first_frame(app, rig):
     host = answer["hostId"]
 
     # What the app shows — EVENTUAL checks (`_poll`), not the first frame.
-    shown = _poll(lambda: next(iter(_rows_in(app, cwd)), None), "the new session's row in rc.list")
+    # The roster can list the host before it has read the session's row, and
+    # such a row is titled with the workspace's basename until it has: wait
+    # for the name, not just for a row.
+    rows: list = []
+
+    def titled_row():
+        rows[:] = _rows_in(app, cwd)
+        return next((r for r in rows if r["display_name"] == name), None)
+
+    try:
+        shown = _poll(titled_row, "the new session's row in rc.list, titled")
+    except AssertionError as e:
+        raise AssertionError(f"the session's row is titled: {rows}") from e
     assert shown["slug"] == host, (shown, answer)
-    assert shown["display_name"] == name, f"the session's row is titled: {shown}"
     seeded = _poll(lambda: v if (v := _messages(app, host))["generation"] >= 1 else None,
                    "the lane's seeded view")
     assert seeded["generation"] == 1, seeded["generation"]

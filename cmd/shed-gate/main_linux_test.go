@@ -19,11 +19,13 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/gate/channel"
+	"github.com/charliek/shed/internal/gate/gatetest"
 )
 
 // These tests start the real shed-gate, built here as it ships
 // (CGO_ENABLED=0: its all-threads no_new_privs needs it), as the current
-// user.
+// user. Under -tags gatetest it is built with that tag too, so the build it
+// reports in hello is the test binary's channel.Build().
 var gateBin struct {
 	path, cgoPath string
 	err           error
@@ -38,7 +40,11 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(dir)
 		build := func(cgo, out string) error {
-			cmd := exec.Command("go", "build", "-o", out, ".")
+			args := []string{"build", "-o", out}
+			if gatetest.Built() {
+				args = append(args, "-tags", "gatetest")
+			}
+			cmd := exec.Command("go", append(args, ".")...)
 			cmd.Env = append(os.Environ(), "CGO_ENABLED="+cgo)
 			if b, err := cmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("go build (CGO_ENABLED=%s): %v: %s", cgo, err, b)

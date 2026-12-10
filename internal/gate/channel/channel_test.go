@@ -176,6 +176,39 @@ func TestVersionMismatchAndHelloFirst(t *testing.T) {
 	}
 }
 
+// A gate that answers and closes at once (a hello in a protocol it does
+// not speak): its answer is the call's answer even when the caller waits
+// only after the connection has ended. The select's choice between the two
+// is random, so it is asked many times.
+func TestAnAnswerBeforeTheCloseIsTheAnswer(t *testing.T) {
+	path := serve(t, ServeConfig{Instance: "tok", AllowUID: uint32(os.Getuid())})
+	for i := range 64 {
+		c := dial(t, path)
+		c.callMu.Lock()
+		id := c.newID()
+		req, err := control.NewRequest(id, control.CallHello, control.HelloParams{Protocol: LegacyProtocolVersion})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := control.Encode(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRaw(c.c, data); err != nil {
+			t.Fatal(err)
+		}
+		<-c.Dead() // answered, then closed: the caller is late for both
+		resp, err := c.await(context.Background(), id)
+		c.callMu.Unlock()
+		if err != nil {
+			t.Fatalf("attempt %d: await = %v, want the gate's answer", i, err)
+		}
+		if resp.Error == nil || resp.Error.Code != control.CodeUnsupportedVersion {
+			t.Fatalf("attempt %d: answer = %+v, want unsupported_version", i, resp)
+		}
+	}
+}
+
 func TestSetStateRoundTripAndStale(t *testing.T) {
 	be := &backend{}
 	path := serve(t, ServeConfig{Backend: be, Instance: "tok", AllowUID: uint32(os.Getuid())})

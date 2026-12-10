@@ -233,8 +233,16 @@ func TestALegacyGateOutsideTheRuntimeDirectoryIsNeverSignalled(t *testing.T) {
 		t.Fatal("stopped")
 	default:
 	}
-	if got := strings.Join(calls.all(), ","); got != "hello/2" {
-		t.Fatalf("the gate got %s", got)
+	// Asked hello in this protocol only: the restarter's retry may ask it
+	// again, never in protocol 1.
+	got := calls.all()
+	if len(got) == 0 {
+		t.Fatal("the gate was never asked")
+	}
+	for _, c := range got {
+		if c != "hello/2" {
+			t.Fatalf("the gate got %s", strings.Join(got, ","))
+		}
 	}
 	if !w.logged("outside this server's runtime directory") {
 		t.Fatalf("no reason logged: %v", w.logs)
