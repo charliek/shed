@@ -972,8 +972,14 @@ func (c *Client) recordStaleStopped(name string, seen *Metadata, held bool) {
 	}
 	cur.Status = config.StatusStopped
 	cur.PID = 0
+	// A save that fails changes nothing else: the record still says
+	// running, so the gate keeps the shed as the record has it, and the
+	// next read finds the VMM gone and tries again. Nothing is queued for
+	// the gate (a retry would read running and drop it) and no retry is
+	// started (one per read while the disk refuses).
 	if err := cur.Save(c.cfg.InstanceDir); err != nil {
 		log.Printf("Warning: failed to save updated metadata for %q: %v", name, err)
+		return
 	}
 	// A lifecycle change like a stop: a held scan that read the shed as
 	// running before this is stale, so a recovery discards it rather than
@@ -985,10 +991,11 @@ func (c *Client) recordStaleStopped(name string, seen *Metadata, held bool) {
 	}
 	// A gated shed's VMM is gone: the gate forgets it (retried until it
 	// acknowledges, or the gate is stopped), as a stop would. Not here:
-	// a read must not wait on the gate, and the lock is held.
+	// a read must not wait on the gate, and the lock is held, here or by
+	// the caller; the first try waits for it.
 	if isGated(cur.NetworkProfile) && c.gate != nil {
 		c.queueGateStale(cur.Name, cur.CreatedAt)
-		go c.retryGateStale(context.Background())
+		go c.retryGateStaleOnce(context.Background(), cur.Name, cur.CreatedAt)
 	}
 }
 

@@ -108,7 +108,8 @@ type netpolState struct {
 	// gate's state until a removal is acknowledged. Retried on every watch
 	// tick; dropped when that incarnation is gone or runs again.
 	gateStale map[string]time.Time
-	// gateStaleMu lets one retry of gateStale run at a time.
+	// gateStaleMu lets one retry pass of gateStale (retryGateStale) run at
+	// a time.
 	gateStaleMu sync.Mutex
 	// lifecycleMu is held for reading by every shed lifecycle change
 	// (acquireCreateLock: create, start, stop, delete and their rollbacks,
