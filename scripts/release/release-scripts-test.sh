@@ -85,11 +85,19 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-if ! command -v cargo >/dev/null 2>&1 && [ -f "${HOME}/.cargo/env" ]; then
-  # shellcheck disable=SC1091
-  . "${HOME}/.cargo/env"
+# Run cargo, not just find it: a mise shim with no Rust set is found and fails.
+# Put rustup's bin first when it cannot run (update-version.sh does the same).
+REAL_HOME="${HOME}"
+cargo_works() {
+  local d
+  for d in "${REPO_ROOT}" "${REPO_ROOT}/crates" "${REPO_ROOT}/desktop/tauri/src-tauri"; do
+    (cd "$d" && cargo --version >/dev/null 2>&1) || return 1
+  done
+}
+if ! cargo_works && [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
-command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found — the desktop bump regenerates Cargo locks" >&2; exit 1; }
+cargo_works || { echo "error: cargo cannot run (a mise shim with no Rust set?) — the desktop bump regenerates Cargo locks; install Rust via rustup or put a working cargo on PATH" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "error: jq not found" >&2; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "error: git not found — the recommender fixture builds a temp repo" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found — the signing-gate wiring guard parses publish-images.yaml" >&2; exit 1; }
@@ -646,6 +654,61 @@ if out="$("${UV}" 0.07.11 --components server 2>&1)"; then
 fi
 echo "${out}" | grep -q "not semver" || fail "leading-zero error missing 'not semver': ${out}"
 ok "0.07.11 rejected (leading zeros barred)"
+
+# ---------------------------------------------------------------------------
+# A cargo that cannot run (a mise shim with no Rust set) must stop the bump
+# before ANY write, and rustup's bin is the fallback. REAL_CARGO is resolved
+# after the probe above has fixed PATH.
+REAL_CARGO="$(command -v cargo)"
+STUBS="${SCRATCH}/cargo-stubs"
+mkdir -p "${STUBS}/shim" "${STUBS}/home-with/.cargo/bin" "${STUBS}/home-without"
+printf '#!/bin/sh\nexit 1\n' > "${STUBS}/shim/cargo"
+# Keep the real toolchain homes: the fake HOME must not hide rustup's state or
+# the cargo registry cache the offline update reads.
+printf '#!/usr/bin/env bash\nexport RUSTUP_HOME=%q CARGO_HOME=%q\nexec %q "$@"\n' \
+  "${RUSTUP_HOME:-${REAL_HOME}/.rustup}" "${CARGO_HOME:-${REAL_HOME}/.cargo}" "${REAL_CARGO}" \
+  > "${STUBS}/home-with/.cargo/bin/cargo"
+chmod +x "${STUBS}/shim/cargo" "${STUBS}/home-with/.cargo/bin/cargo"
+
+# The whole scratch tree, byte for byte: every path (empty dirs and untracked
+# files included) and every file's checksum.
+all_state() {
+  (cd "${SCRATCH}" && find . | LC_ALL=C sort && find . -type f -exec shasum -a 256 {} + | LC_ALL=C sort -k2)
+}
+
+# bump_with_stub <home> <version> <components> -> $out, $rc
+bump_with_stub() {
+  rc=0
+  out="$(env -u CARGO_HOME HOME="$1" PATH="${STUBS}/shim:${PATH}" "${UV}" "$2" --components "$3" 2>&1)" || rc=$?
+}
+
+step "update-version.sh: a cargo that cannot run, no fallback: fails, nothing changed"
+before="$(all_state)"
+bump_with_stub "${STUBS}/home-without" 6.5.0 server
+[ "${rc}" -ne 0 ] || fail "server-only bump succeeded with a failing cargo and no fallback"
+echo "${out}" | grep -q "cargo cannot run" || fail "server-only error is not the cargo message: ${out}"
+[ "$(all_state)" = "${before}" ] || fail "a failed server-only cargo probe changed a file (plugin.json?)"
+ok "server: exit ${rc}, scratch tree byte-identical"
+bump_with_stub "${STUBS}/home-without" 6.5.0 desktop
+[ "${rc}" -ne 0 ] || fail "desktop bump succeeded with a failing cargo and no fallback"
+echo "${out}" | grep -q "cargo cannot run" || fail "no-fallback error is not the cargo message: ${out}"
+[ "$(all_state)" = "${before}" ] || fail "a failed cargo probe changed a file"
+ok "desktop: exit ${rc}, tree byte-identical"
+
+step "update-version.sh: combined bump with a cargo that cannot run: nothing changed, plugin.json included"
+bump_with_stub "${STUBS}/home-without" 6.5.0 server,desktop
+[ "${rc}" -ne 0 ] || fail "combined bump succeeded with a failing cargo and no fallback"
+echo "${out}" | grep -q "cargo cannot run" || fail "combined error is not the cargo message: ${out}"
+[ "$(jq -r '.version' "${SCRATCH}/.claude-plugin/plugin.json")" = "6.3.0" ] || fail "combined bump wrote plugin.json before the cargo probe"
+[ "$(all_state)" = "${before}" ] || fail "a failed combined cargo probe changed a file"
+ok "server,desktop: exit ${rc}, plugin.json and every desktop surface byte-identical"
+
+step "update-version.sh: a cargo that cannot run, ~/.cargo/bin as fallback: the bump succeeds"
+bump_with_stub "${STUBS}/home-with" 6.5.0 server,desktop
+[ "${rc}" -eq 0 ] || fail "bump with the rustup fallback exited ${rc}: ${out}"
+[ "$(jq -r '.version' "${SCRATCH}/.claude-plugin/plugin.json")" = "6.5.0" ] || fail "fallback bump: plugin.json didn't bump"
+grep -q '^version = "6.5.0"' "${SCRATCH}/crates/Cargo.lock" || fail "fallback bump: crates/Cargo.lock didn't regenerate"
+ok "fallback found: both components at 6.5.0, lock regenerated"
 
 # ===========================================================================
 # Phase 3: recommend-components.sh against a throwaway git repo with synthetic
