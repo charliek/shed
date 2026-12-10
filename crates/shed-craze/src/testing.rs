@@ -110,17 +110,33 @@ pub struct Bins {
 /// instead when `SHED_CRAZE_REQUIRE=1`.
 pub fn bins(cell: &str) -> Option<Bins> {
     let required = std::env::var(REQUIRE_ENV).is_ok_and(|v| v == "1");
-    let skip = |why: String| -> Option<Bins> {
-        assert!(
-            !required,
-            "{cell}: {REQUIRE_ENV}=1 but {why} — a craze cell may not skip here"
-        );
-        eprintln!("skipping {cell}: {why} (run `make craze-binaries` and export the SHED_CRAZE_BIN_DIR= line it prints)");
-        None
-    };
-    let dir = match std::env::var_os(BIN_DIR_ENV) {
+    bins_in(cell, required, std::env::var_os(BIN_DIR_ENV))
+}
+
+/// [`bins`] with the environment already read: a skip (`None`), or, when
+/// `required`, a panic whose message names the file and the fix.
+fn bins_in(cell: &str, required: bool, dir: Option<std::ffi::OsString>) -> Option<Bins> {
+    match locate_bins(dir) {
+        Ok(bins) => Some(bins),
+        Err(why) => {
+            assert!(
+                !required,
+                "{cell}: {REQUIRE_ENV}=1 but {why} — a craze cell may not skip here"
+            );
+            eprintln!("skipping {cell}: {why}");
+            None
+        }
+    }
+}
+
+/// The binaries under `dir`, or why not: the message names the missing file
+/// and the action (`make craze-binaries`), in the skip line and the
+/// `SHED_CRAZE_REQUIRE=1` failure alike.
+fn locate_bins(dir: Option<std::ffi::OsString>) -> Result<Bins, String> {
+    const FIX: &str = "run `make craze-binaries` and export the SHED_CRAZE_BIN_DIR= line it prints";
+    let dir = match dir {
         Some(d) if !d.is_empty() => PathBuf::from(d),
-        _ => return skip(format!("{BIN_DIR_ENV} is not set")),
+        _ => return Err(format!("{BIN_DIR_ENV} is not set ({FIX})")),
     };
     let bins = Bins {
         craze: dir.join("craze"),
@@ -136,10 +152,13 @@ pub fn bins(cell: &str) -> Option<Bins> {
         &bins.craze_0_0_1,
     ] {
         if !is_executable(p) {
-            return skip(format!("{} is missing or not executable", p.display()));
+            return Err(format!(
+                "{} is missing or not executable ({FIX})",
+                p.display()
+            ));
         }
     }
-    Some(bins)
+    Ok(bins)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -1639,5 +1658,49 @@ impl AsyncWrite for TeeWrite {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_binary_is_named_with_its_path_and_the_fix() {
+        let dir = std::env::temp_dir().join("shed-craze-locate-empty-dir");
+        let why = locate_bins(Some(dir.clone().into_os_string())).unwrap_err();
+        assert!(
+            why.contains(&dir.join("craze").display().to_string()),
+            "{why}"
+        );
+        assert!(why.contains("make craze-binaries"), "{why}");
+        let unset = locate_bins(None).unwrap_err();
+        assert!(
+            unset.contains(BIN_DIR_ENV) && unset.contains("make craze-binaries"),
+            "{unset}"
+        );
+    }
+
+    #[test]
+    fn required_mode_panics_naming_the_file_and_the_fix() {
+        let dir = std::env::temp_dir().join("shed-craze-required-empty-dir");
+        let msg =
+            std::panic::catch_unwind(|| bins_in("cell", true, Some(dir.clone().into_os_string())))
+                .map(|_| String::new())
+                .unwrap_or_else(|e| e.downcast_ref::<String>().cloned().unwrap_or_default());
+        assert!(
+            msg.contains(&dir.join("craze").display().to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("make craze-binaries"), "{msg}");
+        assert!(
+            msg.contains("SHED_CRAZE_REQUIRE=1 but"),
+            "it must panic: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn not_required_skips() {
+        assert!(bins_in("cell", false, None).is_none());
     }
 }

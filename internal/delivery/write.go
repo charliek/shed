@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"time"
@@ -173,7 +174,7 @@ func (s *Service) Write(ctx context.Context, agent Agent, stage int, bundle *Bun
 		log.Printf("delivery: stage %d: the writer did not run or did not finish (exec failed)", stage)
 		code = -1
 	case code == WriterExitFailed:
-		log.Printf("delivery: stage %d: the writer stopped at a failed item (writer exit 1)", stage)
+		// Logged once, below, with the item or the file it stopped at.
 	case code == WriterExitRefused:
 		log.Printf("delivery: stage %d: the writer refused its input (writer exit 2)", stage)
 	case code != WriterExitOK:
@@ -184,7 +185,31 @@ func (s *Service) Write(ctx context.Context, agent Agent, stage int, bundle *Bun
 	if out.over {
 		output = nil // past the limit nothing of it counts: every item is io
 	}
-	return judgeWriter(res, code, output, len(items) == 0)
+	res = judgeWriter(res, code, output, len(items) == 0)
+	if code == WriterExitFailed && res.Failure != nil {
+		// One line: the exit, and what failed. An item is named; a failure on
+		// no item is the user environment file. Never a value.
+		what := "no item was named"
+		switch {
+		case res.Failure.Item != "":
+			what = fmt.Sprintf("item %q (%s)", res.Failure.Item, res.Failure.Result)
+		case stage == 1 && allItemsOK(res.Items):
+			// Every file item is written, so what failed is the env file,
+			// which only stage 1 touches.
+			what = "the user environment file ~/" + EnvFile
+		}
+		log.Printf("delivery: stage %d: the writer stopped at a failed write (writer exit 1): %s", stage, what)
+	}
+	return res
+}
+
+func allItemsOK(items []ItemOutcome) bool {
+	for _, it := range items {
+		if it.Result != ResultOK {
+			return false
+		}
+	}
+	return true
 }
 
 // judgeWriter fills res from the writer's exit code and output, trusting

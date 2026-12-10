@@ -1048,3 +1048,52 @@ func TestSentinelValuesNeverLeak(t *testing.T) {
 		t.Fatal("test set-up: nothing was logged")
 	}
 }
+
+// TestWriteLogNamesTheFailedItem: the log line for a failed item carries the
+// item's name and the writer's result word, and never a value of any item.
+func TestWriteLogNamesTheFailedItem(t *testing.T) {
+	const secret = "SECRET-VALUE-91c4"
+	var logged bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	svc := NewService(newFakePin(), time.Minute)
+	bundle := bundleOf(fileItem("cfg", 1, BaseHome, "c"), envItem("tok", "TOK", secret))
+	a := &fakeAgent{protocol: guest.ApplyItemsProtocol, code: WriterExitFailed, reply: func(*WriterInput) string {
+		return `{"name":"cfg","result":"symlink"}` + "\n" + `{"name":"tok","result":"not_written"}` + "\n"
+	}}
+	svc.Write(context.Background(), a, 1, bundle, "")
+	out := logged.String()
+	if !strings.Contains(out, `item "cfg"`) || !strings.Contains(out, string(ResultSymlink)) {
+		t.Fatalf("the log line does not name the item: %q", out)
+	}
+	if strings.Contains(out, secret) {
+		t.Fatalf("a value reached the log: %q", out)
+	}
+	if n := strings.Count(out, "writer exit"); n != 1 || strings.Count(out, "\n") != 1 {
+		t.Fatalf("want exactly one failure line, got %q", out)
+	}
+
+	// A failure on no item is the user environment file.
+	logged.Reset()
+	a = &fakeAgent{protocol: guest.ApplyItemsProtocol, code: WriterExitFailed}
+	svc.Write(context.Background(), a, 1, bundleOf(), "")
+	out = logged.String()
+	if !strings.Contains(out, "the user environment file ~/"+EnvFile) || strings.Count(out, "\n") != 1 {
+		t.Fatalf("the env-file failure is not named once: %q", out)
+	}
+
+	// Stage 2 never touches the env file: a no-item failure there names none.
+	logged.Reset()
+	a = &fakeAgent{protocol: guest.ApplyItemsProtocol, code: WriterExitFailed, reply: func(*WriterInput) string {
+		return `{"name":"dot","result":"not_written"}` + "\n"
+	}}
+	dot := fileItem("dot", 2, BaseProject, "e")
+	svc.Write(context.Background(), a, 2, bundleOf(dot), "/home/shed/box")
+	out = logged.String()
+	if strings.Contains(out, "environment") || !strings.Contains(out, "stage 2") ||
+		!strings.Contains(out, "no item was named") || strings.Count(out, "\n") != 1 {
+		t.Fatalf("the stage 2 failure is misattributed: %q", out)
+	}
+}
