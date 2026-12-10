@@ -126,6 +126,8 @@ nav = [
     { "craze in shed" = "discovery/craze-lane.md" },
     { "Egress & Credentials at the Gate" = "discovery/egress-and-credentials.md" },
     { "Egress Spikes" = "discovery/egress-spikes.md" },
+    { "Identity at the Account Service" = "discovery/identity-at-the-account-service.md" },
+    { "Cloud Sheds on AWS" = "discovery/cloud-sheds-on-aws.md" },
   ] },
   { "Development" = [
     { "Setup" = "development/setup.md" },

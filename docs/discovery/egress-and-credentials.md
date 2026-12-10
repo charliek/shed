@@ -499,14 +499,18 @@ Still true:
 
 ## Roadmap
 
-| Step | Work | Done when |
+The order of this work, with the identity work beside it, is now kept in
+[the roadmap](../ROADMAP.md), which wins where the two differ. The steps
+this page first listed, for the decisions below that name them by number:
+
+| Step here | Work | In the roadmap |
 |---|---|---|
-| 1 | Spikes and the rule format | This page. |
-| 2 | The gate and the Firecracker fence. The old proxy, egress profiles and the expression rules are removed in the same step, with nothing kept for compatibility. | The bypass suite passes on Firecracker, and open sheds show no change in create time or throughput. |
-| 3 | The VZ fence | The bypass suite passes on VZ, and open sheds stay on vmnet NAT with no helper. |
-| 4 | Credentials at the gate | An agent in a gated shed pushes to a private repository and calls a model, and a search of the guest finds no real token. |
-| 5 | Cloud, in the account service: the private-address rule, then the gate as an option per deployment. The private-address rule depends on nothing above and can be done at any time. | The bypass suite passes against a real machine. |
-| 6 | Rules from the account service | A rule set published once is enforced on all three backends. |
+| 1 | Spikes and the rule format | This page |
+| 2 | The gate and the Firecracker fence | Step 1 |
+| 3 | The VZ fence | Step 2 |
+| 4 | Credentials at the gate | Step 3 |
+| 5 | Cloud, in the account service: the private-address rule, then the gate as an option per deployment | Step 5, and "Gated cloud sheds" after the list |
+| 6 | Rules from the account service | Step 8 |
 
 ## Decisions
 
