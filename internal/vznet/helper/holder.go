@@ -601,10 +601,16 @@ func (c *childProc) readPipe() {
 }
 
 // waitMsg waits for the child's next message of type typ (for applied, of
-// generation gen), skipping others.
+// generation gen), skipping others. A hello the child sent before it
+// exited is still its hello: on the exit, the wait for one reads on until
+// the pipe's messages end (the reader closes msgs once the pipe ends, and
+// the pipe is closed before exited is). An exit ends the wait for any
+// other message at once: an acknowledgement is not waited for from a
+// child that is gone.
 func (c *childProc) waitMsg(typ string, gen uint64, timeout time.Duration) (*pipeMsg, error) {
 	t := time.NewTimer(timeout)
 	defer t.Stop()
+	exited := c.exited
 	for {
 		select {
 		case m, ok := <-c.msgs:
@@ -614,8 +620,11 @@ func (c *childProc) waitMsg(typ string, gen uint64, timeout time.Duration) (*pip
 			if m.Type == typ && (typ != msgApplied || m.Generation == gen) {
 				return m, nil
 			}
-		case <-c.exited:
-			return nil, errChildExited
+		case <-exited:
+			if typ != msgHello {
+				return nil, errChildExited
+			}
+			exited = nil
 		case <-t.C:
 			return nil, fmt.Errorf("no %s from the stack child within %s", typ, timeout)
 		}
