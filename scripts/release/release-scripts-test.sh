@@ -665,8 +665,12 @@ mkdir -p "${STUBS}/shim" "${STUBS}/home-with/.cargo/bin" "${STUBS}/home-without"
 printf '#!/bin/sh\nexit 1\n' > "${STUBS}/shim/cargo"
 # Keep the real toolchain homes: the fake HOME must not hide rustup's state or
 # the cargo registry cache the offline update reads.
-printf '#!/usr/bin/env bash\nexport RUSTUP_HOME=%q CARGO_HOME=%q\nexec %q "$@"\n' \
-  "${RUSTUP_HOME:-${REAL_HOME}/.rustup}" "${CARGO_HOME:-${REAL_HOME}/.cargo}" "${REAL_CARGO}" \
+# A mise shim finds its tools under mise's data and config directories, which
+# default to the real HOME's: keep those too.
+printf '#!/usr/bin/env bash\nexport RUSTUP_HOME=%q CARGO_HOME=%q MISE_DATA_DIR=%q MISE_CONFIG_DIR=%q\nexec %q "$@"\n' \
+  "${RUSTUP_HOME:-${REAL_HOME}/.rustup}" "${CARGO_HOME:-${REAL_HOME}/.cargo}" \
+  "${MISE_DATA_DIR:-${XDG_DATA_HOME:-${REAL_HOME}/.local/share}/mise}" \
+  "${MISE_CONFIG_DIR:-${XDG_CONFIG_HOME:-${REAL_HOME}/.config}/mise}" "${REAL_CARGO}" \
   > "${STUBS}/home-with/.cargo/bin/cargo"
 chmod +x "${STUBS}/shim/cargo" "${STUBS}/home-with/.cargo/bin/cargo"
 
