@@ -468,6 +468,14 @@ func (c *Client) StartNetworkPolicy(ctx context.Context) {
 	if c.netpol == nil {
 		return
 	}
+	c.networkPolicyAtStart(ctx)
+	go c.networkPolicyLoop(ctx, networkPolicyFastInterval, networkPolicyCheckInterval)
+	go c.retryLoop(ctx, networkPolicyFastInterval)
+}
+
+// networkPolicyAtStart is StartNetworkPolicy's work before its watch and
+// retry loops start: the claim, the rules (or their hold) and the gate.
+func (c *Client) networkPolicyAtStart(ctx context.Context) {
 	// This server's table name is its own on this host while it runs: one
 	// whose name gives the same table name holds it, and this server then
 	// touches no table and refuses guarded modes.
@@ -502,8 +510,6 @@ func (c *Client) StartNetworkPolicy(ctx context.Context) {
 	// The gate: adopt this server's running gate and give it the running
 	// gated sheds' state (none: no gate runs).
 	c.startGate(ctx, records)
-	go c.networkPolicyLoop(ctx, networkPolicyFastInterval, networkPolicyCheckInterval)
-	go c.retryLoop(ctx, networkPolicyFastInterval)
 }
 
 // holdNetworkPolicy holds the rules at start: the Manager keeps this

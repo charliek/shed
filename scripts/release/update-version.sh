@@ -150,7 +150,8 @@ fi
 cargo_works() {
   local d
   for d in "${REPO_ROOT}" "${REPO_ROOT}/crates" "${REPO_ROOT}/desktop/tauri/src-tauri"; do
-    (cd "$d" && cargo --version >/dev/null 2>&1) || return 1
+    # RUSTUP_AUTO_INSTALL=0: a probe never downloads a toolchain (no network).
+    (cd "$d" && RUSTUP_AUTO_INSTALL=0 cargo --version >/dev/null 2>&1) || return 1
   done
 }
 if ! cargo_works && [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then

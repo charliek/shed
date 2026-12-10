@@ -631,6 +631,63 @@ func TestAFailedStaleSaveQueuesNothingForTheGate(t *testing.T) {
 	}
 }
 
+// A tick's pass takes the lifecycle lock for reading one shed at a time: a
+// held rules' recovery that asks for it during a removal waits for that
+// removal only, and the pass ends there, the rest left queued for the next
+// tick.
+func TestAStaleGatePassYieldsToARecovery(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	withFakeNetpol(c, netpolicy.Open)
+	a := writeNetInstance(t, cfg.InstanceDir, "a", config.StatusStopped, "gated", 0)
+	b := writeNetInstance(t, cfg.InstanceDir, "b", config.StatusStopped, "gated", 1)
+	c.queueGateStale("a", a.CreatedAt)
+	c.queueGateStale("b", b.CreatedAt)
+	g := &fakeGate{}
+	c.gate = g
+	_, pending := staleGateProbes(c, g)
+	removes := func() int {
+		n := 0
+		for _, call := range g.callList() {
+			if strings.HasPrefix(call, "remove ") {
+				n++
+			}
+		}
+		return n
+	}
+	recovering := make(chan struct{})
+	var once sync.Once
+	g.onRemove = func(netip.Addr) {
+		once.Do(func() {
+			// During the first removal a recovery asks for the lifecycle
+			// lock for writing; go on once it is waiting (no reader can
+			// take the lock then).
+			go func() {
+				c.netpolSt.lifecycleMu.Lock()
+				close(recovering)
+			}()
+			for c.netpolSt.lifecycleMu.TryRLock() {
+				c.netpolSt.lifecycleMu.RUnlock()
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	c.retryGateStale(context.Background())
+	select {
+	case <-recovering:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the recovery did not get the lifecycle lock")
+	}
+	if n, p := removes(), pending(); n != 1 || p != 1 {
+		t.Errorf("removes = %d, pending = %d, want 1 and 1 (the pass ends at the recovery): %v", n, p, g.callList())
+	}
+	c.netpolSt.lifecycleMu.Unlock()
+	// The next tick takes the rest.
+	c.retryGateStale(context.Background())
+	if n, p := removes(), pending(); n != 2 || p != 0 {
+		t.Errorf("after the next pass: removes = %d, pending = %d, want 2 and 0: %v", n, p, g.callList())
+	}
+}
+
 // The gate's retry passes never delay the table watch: with a gated shed's
 // removal queued (its VM exited) and a reservation pending, both while a
 // lifecycle change holds their sheds' locks and the gate does not answer,
@@ -883,7 +940,9 @@ func TestACrashFoundByAReadMakesAHeldScanStale(t *testing.T) {
 	watchEvents(c, f, g)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c.StartNetworkPolicy(ctx)
+	// Held at start, with no watch or retry loop: the recovery below is
+	// the only one, and nothing else asks for the lifecycle lock.
+	c.networkPolicyAtStart(ctx)
 	writeNetInstance(t, cfg.InstanceDir, "lost", config.StatusRunning, "none", 1)
 	c.netpolSt.mu.Lock()
 	c.netpolSt.beforeScan = nil

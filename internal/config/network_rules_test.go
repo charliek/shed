@@ -275,16 +275,18 @@ func TestBuiltinGithubSetAdmitsTheGateCredentialHosts(t *testing.T) {
 		t.Fatal("fixture lists no hosts")
 	}
 	for _, h := range doc.Hosts {
-		found := false
-		for _, e := range builtinRuleSets["github"] {
-			// No ports: the entry admits 80 and 443.
-			if e.Host == h && len(e.Ports) == 0 {
-				found = true
+		t.Run(h, func(t *testing.T) {
+			found := false
+			for _, e := range builtinRuleSets["github"] {
+				// No ports: the entry admits 80 and 443.
+				if e.Host == h && len(e.Ports) == 0 {
+					found = true
+				}
 			}
-		}
-		if !found {
-			t.Errorf("the github gate credential binds %s, which the built-in github set lacks", h)
-		}
+			if !found {
+				t.Errorf("the github gate credential binds %s, which the built-in github set lacks", h)
+			}
+		})
 	}
 }
 

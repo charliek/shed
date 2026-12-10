@@ -626,28 +626,28 @@ func (c *Client) retryGateStale(ctx context.Context) {
 		return
 	}
 	defer c.netpolSt.gateStaleMu.Unlock()
-	// The lifecycle lock for reading, as a lifecycle change holds it: a
-	// held rules' recovery pushes the gate a scan that may have read the
-	// shed running, and a removal made before that push would be undone
-	// with its entry dropped (retryGateStaleOnce). Never waited for: the pass
-	// is retried on the next tick.
-	if !c.netpolSt.lifecycleMu.TryRLock() {
-		return
-	}
-	defer c.netpolSt.lifecycleMu.RUnlock()
 	c.netpolSt.mu.Lock()
 	pending := maps.Clone(c.netpolSt.gateStale)
 	c.netpolSt.mu.Unlock()
 	for name, created := range pending {
+		// The lifecycle lock for reading, as a lifecycle change holds it,
+		// one shed at a time: a held rules' recovery pushes the gate a
+		// scan that may have read the shed running, and a removal made
+		// before that push would be undone with its entry dropped
+		// (retryGateStaleOnce). Never waited for: a recovery that asks for
+		// it waits for this one removal only, and the pass ends, the rest
+		// left for the next tick.
+		if !c.netpolSt.lifecycleMu.TryRLock() {
+			return
+		}
 		// The shed's lock: this releases nothing (the address stays the
 		// stopped shed's). Never waited for: one held by a lifecycle
 		// change is retried on the next tick.
-		unlock, ok := c.shedLocks.TryAcquire(name)
-		if !ok {
-			continue
+		if unlock, ok := c.shedLocks.TryAcquire(name); ok {
+			c.forgetGateStale(ctx, name, created)
+			unlock()
 		}
-		c.forgetGateStale(ctx, name, created)
-		unlock()
+		c.netpolSt.lifecycleMu.RUnlock()
 	}
 }
 
