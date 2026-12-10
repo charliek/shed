@@ -963,7 +963,8 @@ Fence:      open
 Rule sets:  github (built in), staging (this server)
 Reaches:    only the hosts in its rule sets
 Gate:       loaded
-Credential: github (github.com, api.github.com): held; host not allowed: codeload.github.com
+Credential: github (github.com, api.github.com): held
+            deploy-token (git.example.test, api.example.test): held; host not allowed: api.example.test
             anthropic-api-key (api.anthropic.com): missing (source offline)
 
 SET      HOST                       PORTS

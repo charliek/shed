@@ -141,8 +141,11 @@ No entry is a wildcard: every host was seen exactly, or is named for a reason gi
 | `api.github.com` | 80, 443 |
 | `raw.githubusercontent.com` | 80, 443 |
 | `release-assets.githubusercontent.com` | 80, 443 |
+| `gist.github.com` | 80, 443 |
+| `codeload.github.com` | 80, 443 |
+| `uploads.github.com` | 80, 443 |
 
-**What `github` admits.** Like any git host, `github` admits arbitrary publishers' content, not only yours: any public repository can be cloned and any release downloaded. Two of its hosts are shared-content hosts with that reach on their own: `raw.githubusercontent.com` serves any file of any public repository, and `release-assets.githubusercontent.com` serves every publisher's release uploads. They are in the set because the recorded runs needed them: a coding agent fetches files from `raw.githubusercontent.com` at start-up, and toolchain installs (mise and the tools it installs) download release assets from `release-assets.githubusercontent.com`. A set meant to admit only trusted publishers should not include `github`; write your own set naming the hosts you need.
+**What `github` admits.** Like any git host, `github` admits arbitrary publishers' content, not only yours: any public repository can be cloned and any release downloaded. Two of its hosts are shared-content hosts with that reach on their own: `raw.githubusercontent.com` serves any file of any public repository, and `release-assets.githubusercontent.com` serves every publisher's release uploads. They are in the set because the recorded runs needed them: a coding agent fetches files from `raw.githubusercontent.com` at start-up, and toolchain installs (mise and the tools it installs) download release assets from `release-assets.githubusercontent.com`. The last three are the hosts the [GitHub credential at the gate](../guides/credentials-at-the-gate.md#the-github-token) binds. `codeload.github.com` serves any public repository's archive, the same reach as `github.com`; `gist.github.com` and `uploads.github.com` can carry writes, as a push to `github.com` already can. A set meant to admit only trusted publishers should not include `github`; write your own set naming the hosts you need.
 
 **`packages`**: the Ubuntu archive (`ports.ubuntu.com` is the arm64 mirror), the image's Docker and GitHub CLI apt sources, the npm, Python, Go and Rust package registries, and the hosts that install a missing language toolchain.
 
@@ -195,7 +198,6 @@ No entry is a wildcard: every host was seen exactly, or is named for a reason gi
 | `ab.chatgpt.com` | An experiments and feature-flag endpoint one agent calls at start-up and sign-in: it looks like telemetry, and sign-in was reached without it |
 | `tuf-repo-cdn.sigstore.dev` | Checks a downloaded tool's signed attestation; seen once, not needed for the install to finish |
 | `objects.githubusercontent.com` | An older release-asset host; not seen |
-| `codeload.github.com`, `uploads.github.com`, `gist.github.com` | Not in the `github` set, which is unchanged. They are hosts of the [GitHub credential at the gate](../guides/credentials-at-the-gate.md#the-github-token): a shed whose rules lack them shows `host not allowed` for them. Name the ones you need in a set of your own |
 | An image's own apt sources | A third-party apt repository an image adds is the image's, not shed's: name it in your own set |
 | What an agent calls once signed in | No agent was signed in during the run, so session APIs and any later hosts are not recorded |
 

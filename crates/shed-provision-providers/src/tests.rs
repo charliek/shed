@@ -1338,6 +1338,29 @@ fn the_github_rules_are_a3s() {
     );
 }
 
+/// The hosts the GitHub gate credential binds are the fixture's, which the Go
+/// test of the built-in `github` rule set also reads: one list for both.
+#[test]
+fn the_github_gate_hosts_are_the_shared_fixtures() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fixtures/network/github-gate-hosts.json"
+    ))
+    .unwrap();
+    let mut want: Vec<String> = doc["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap().to_string())
+        .collect();
+    let mut got: Vec<String> = crate::github::gate_rules()
+        .into_iter()
+        .map(|r| r.host)
+        .collect();
+    want.sort();
+    got.sort();
+    assert_eq!(got, want);
+}
+
 /// The presets, explicit entries, and the gate credential's name.
 #[test]
 fn gate_entries_presets_and_names() {

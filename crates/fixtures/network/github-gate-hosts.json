@@ -1,0 +1,9 @@
+{
+  "hosts": [
+    "github.com",
+    "gist.github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "uploads.github.com"
+  ]
+}

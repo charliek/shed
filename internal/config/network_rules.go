@@ -406,7 +406,9 @@ type RuleSet struct {
 // pip, go and cargo, pulling a container image, and starting each coding
 // agent in the image as far as its sign-in. Every host here was seen
 // exactly, so no entry is a wildcard; an entry without ports allows 80 and
-// 443. Four were not seen but are added on purpose: ports.ubuntu.com (the
+// 443. Three more in github were not seen but are the hosts the GitHub gate
+// credential binds (gist.github.com, codeload.github.com, uploads.github.com;
+// crates/fixtures/network/github-gate-hosts.json lists them). Four were not seen but are added on purpose: ports.ubuntu.com (the
 // arm64 mirror; the audit host was amd64), and ghcr.io, its blob host
 // pkg-containers.githubusercontent.com and production.cloudflare.docker.com
 // (registry hosts the run's single Docker Hub pull did not reach).
@@ -415,7 +417,7 @@ type RuleSet struct {
 // looks like telemetry and was not needed to reach sign-in); an image's own
 // third-party apt sources (an operator adds them in their own set);
 // tuf-repo-cdn.sigstore.dev (a download's attestation check, not needed to
-// install); codeload.github.com and objects.githubusercontent.com (not seen).
+// install); objects.githubusercontent.com (not seen).
 // The agents were not signed in, so what they call after sign-in is not
 // here.
 var builtinRuleSets = map[string][]policy.Entry{
@@ -425,6 +427,11 @@ var builtinRuleSets = map[string][]policy.Entry{
 		{Host: "api.github.com"},
 		{Host: "raw.githubusercontent.com"},
 		{Host: "release-assets.githubusercontent.com"},
+		// Appended after the audited hosts (a Rust test reads the set by
+		// position): the hosts the GitHub gate credential binds.
+		{Host: "gist.github.com"},
+		{Host: "codeload.github.com"},
+		{Host: "uploads.github.com"},
 	},
 	"packages": {
 		{Host: "archive.ubuntu.com"},
