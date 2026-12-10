@@ -39,6 +39,10 @@ Firecracker unit tests (metadata, rootfs, networking) use the `linux` build tag 
 go test ./internal/firecracker/...
 ```
 
+### Tests that need a renamed binary
+
+GitHub's Ubuntu 26.04 runner ships multicall coreutils (uutils/coreutils as a single multicall binary) that refuse to run under another name. A test that needs a renamed binary, such as a copy of a system binary under a different name to get a process with a chosen `argv[0]` or `comm`, must copy `bash` instead of `sleep` or another coreutil. Two places already do this: `PLANT_SCRIPT` in `tests/integration/fixtures/guestsearch.py` copies `/bin/bash` to `gcplantproc` and has the copy wait on a `sleep` run under its own name, and `_tree_with_parent` in `tests/integration/test_fixture_units.py` copies `bash` to the requested parent name.
+
 ### Remote transport suite
 
 The remote backend reaches a shed's agent through a transport link (`internal/remote/transport`). One conformance suite (`internal/remote/transport/conformance`) runs against every link, driving a real `shed-agent` the way the server does. It is part of `go test ./...`:
