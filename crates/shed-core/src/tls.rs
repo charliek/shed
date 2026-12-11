@@ -12,25 +12,21 @@
 //! handshake wiring is the production path (test mode drops the pin, so e2e can't
 //! reach it).
 //!
-//! # The adaptive transport (plan 001 D5)
+//! # Presenting a client certificate (plan 047 U1)
 //!
-//! Client identity is presented through a [`ClientCertResolver`] that is
-//! installed on EVERY pinned config ([`pinned_client_config_with_client_auth`]),
-//! whether or not a certificate exists yet. The resolver reads shared state at
-//! handshake time: it hands back the credential provider's current certificate
-//! in mtls state and `None` — "continue without client authentication" — in token
-//! state. A credential rotation, and even a token↔mtls mode flip, is therefore a
-//! write into that shared state, never a rebuild of the `reqwest::Client`, and no
-//! layer above the transport has to own a swap.
+//! A control request presents its certificate through a transport built for exactly
+//! that certificate ([`presenting_client_builder`]): its resolver can return nothing
+//! else, a connection carries HTTP only after the pinned server asked for and received
+//! the certificate on it ([`CertificateNotPresented`] otherwise), and no session is
+//! resumed. `http.rs` keeps one such pool per certificate, so a rotation starts a new
+//! pool and a refused certificate's pool is dropped — the Rust half of Go's
+//! `servertls.PinnedMTLSTransport`.
 //!
-//! One case is deliberately outside that: a connection POOL holding connections
-//! authenticated as an identity the server has refused. Those are stale
-//! credentials rather than reusable state, and `http.rs` purges them
-//! (`Client::recycle_transport`) — the analogue of Go's
-//! `Transport.CloseIdleConnections()` after a refresh, which reqwest 0.12 has no
-//! direct equivalent for. Rotations and mode flips that are NOT refusals still
-//! keep their pool.
+//! A [`ClientCertResolver`] is the shared, swappable cell: the credential sources keep
+//! their current certificate in one, and [`pinned_client_config_with_client_auth`]
+//! installs one on a config that reads it at handshake time.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -152,6 +148,149 @@ pub fn pinned_client_config_with_client_auth(
     // so that is a rare event rather than a per-request one.
     config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
+}
+
+tokio::task_local! {
+    /// Whether the connection being established in the current
+    /// [`ProofService`] call presented its client certificate: set by
+    /// [`PresentingResolver::resolve`], read by the service once the connector
+    /// (TCP and the whole TLS handshake) has finished.
+    static PRESENTED: Arc<AtomicBool>;
+}
+
+/// The error a connection ends with when the pinned server did not ask for the
+/// client certificate (or asked, and none could be sent): the connection is closed
+/// before any HTTP byte is written on it (plan 047 U1).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the pinned server did not ask for this client's certificate, so none was presented; \
+     the connection was closed and nothing was sent"
+)]
+pub struct CertificateNotPresented;
+
+/// A resolver for exactly ONE certificate, fixed for its life: a transport built
+/// with it ([`presenting_client_builder`]) can only ever present that certificate,
+/// so no connection of it carries another identity, and none of it can be emptied
+/// mid-handshake.
+///
+/// It records, for the connection being established, that the certificate was
+/// actually sent: rustls asks a resolver only when the server sends a
+/// CertificateRequest, and sends the certificate only when the key can sign with
+/// one of the schemes the server offered, so the same check is made here before
+/// the record.
+#[derive(Debug)]
+struct PresentingResolver {
+    certified: Arc<CertifiedKey>,
+}
+
+impl ResolvesClientCert for PresentingResolver {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        if self.certified.cert.is_empty() || self.certified.key.choose_scheme(sigschemes).is_none()
+        {
+            return None;
+        }
+        // Outside a proof scope nothing is recorded; such a connection is refused.
+        let _ = PRESENTED.try_with(|presented| presented.store(true, Ordering::SeqCst));
+        Some(self.certified.clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// The connector layer that refuses a connection on which the client certificate
+/// was not presented ([`ProofService`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct ProofLayer;
+
+impl<S> tower_layer::Layer<S> for ProofLayer {
+    type Service = ProofService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        ProofService { inner }
+    }
+}
+
+/// Runs the inner connector (TCP and the TLS handshake) inside a fresh
+/// [`PRESENTED`] scope and hands the connection on only when the certificate was
+/// presented on it; otherwise the connection is dropped (closed) and the connect
+/// fails with [`CertificateNotPresented`], so hyper never writes a request on it.
+/// The scope is entered on every poll of the connecting future, wherever it is
+/// polled.
+#[derive(Clone, Debug)]
+struct ProofService<S> {
+    inner: S,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl<S, R> tower_service::Service<R> for ProofService<S>
+where
+    S: tower_service::Service<R>,
+    S::Future: Send + 'static,
+    S::Response: Send + 'static,
+    S::Error: Into<BoxError>,
+{
+    type Response = S::Response;
+    type Error = BoxError;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<S::Response, BoxError>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(Into::into)
+    }
+
+    fn call(&mut self, req: R) -> Self::Future {
+        let presented = Arc::new(AtomicBool::new(false));
+        let inner = &mut self.inner;
+        let connecting = PRESENTED.sync_scope(presented.clone(), || inner.call(req));
+        let connecting = PRESENTED.scope(presented.clone(), connecting);
+        Box::pin(async move {
+            let conn = connecting.await.map_err(Into::into)?;
+            if presented.load(Ordering::SeqCst) {
+                Ok(conn)
+            } else {
+                drop(conn);
+                Err(Box::new(CertificateNotPresented) as BoxError)
+            }
+        })
+    }
+}
+
+/// A `reqwest` builder for a pinned https server that presents exactly `certified`
+/// (plan 047 U1, the Rust half of Go's `servertls.PinnedMTLSTransport`):
+///
+///   * every connection is checked: HTTP bytes are written on it only after the
+///     pinned server asked for the client certificate and it was sent on that
+///     connection ([`CertificateNotPresented`] otherwise, with the connection closed);
+///   * the certificate is fixed for the transport's life, so its pool never holds a
+///     connection another certificate authenticated;
+///   * no session is resumed (a resumed handshake sends no certificate).
+///
+/// The caller adds its own options (redirects, timeouts) and builds.
+pub fn presenting_client_builder(
+    pin: &str,
+    certified: Arc<CertifiedKey>,
+) -> Result<reqwest::ClientBuilder, ShedError> {
+    if certified.cert.is_empty() {
+        return Err(ShedError::Config(
+            "no client certificate to present; nothing is sent without one".into(),
+        ));
+    }
+    let mut config =
+        pinned_builder(pin)?.with_client_cert_resolver(Arc::new(PresentingResolver { certified }));
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls(config)
+        .connector_layer(ProofLayer))
 }
 
 /// Shared tail of both config constructors: the ring provider + the leaf-pin

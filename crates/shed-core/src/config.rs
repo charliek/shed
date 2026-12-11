@@ -1,11 +1,11 @@
 //! Host discovery: parse `~/.shed/config.yaml` — the multi-host server list that
 //! shed and shed-remote-agent both read: a deliberately tiny
 //! indentation-aware reader scoped to the machine-generated shape
-//! (`servers: {NAME: {host, http_port, ssh_port, control_token, api_url,
-//! tls_cert_fingerprint, auth_mode, client_cert_file, client_key_file,
-//! client_cert_expires_at, user, identity_file}}` + `default_server`), so no client takes on a
-//! YAML dependency. The GTK client (M2) reads secure/token-gated Linux hosts through
-//! this, so it carries **all** per-server fields — not just host/ports.
+//! (`servers: {NAME: {host, http_port, ssh_port, api_url, tls_cert_fingerprint, auth_mode,
+//! client_cert_file, client_key_file, client_cert_expires_at, user, identity_file}}` +
+//! `default_server`), so no client takes on a YAML dependency. A stale `control_token`
+//! key (an entry written for a token-mode server) is ignored: such an entry has no
+//! `auth_mode` this client can use and is refused ([`ShedServerEntry::auth_mode`]).
 //!
 //! A parity fixture (`fixtures/config_sample.yaml`) pins this parser's output —
 //! the config analog of Phase 1's golden-JSON backbone.
@@ -38,23 +38,16 @@ pub struct ShedServerEntry {
     pub host: String,
     pub http_port: u16,
     pub ssh_port: u16,
-    /// Control-scoped bearer token; empty when the server isn't token-gated.
-    pub control_token: String,
     /// HTTPS control-plane URL (`api_url`); overrides host+http_port when set.
     pub api_url: String,
     /// Pinned TLS cert fingerprint (`sha256:<hex>`, lowercased); empty for plain HTTP.
     pub tls_cert_fingerprint: String,
-    /// The credential shape the server issued at the last bootstrap: `"token"` or
-    /// `"mtls"` (Go `config.ServerEntry.AuthMode`).
-    ///
-    /// **ABSENT MEANS TOKEN.** Every entry written before client-certificate
-    /// support has no `auth_mode` key and every one of those is a token/open
-    /// server, so an empty value must never be read as "unknown, go find out". It
-    /// is a CACHE of what the server last said, not a setting — a bootstrap that
-    /// comes back in the other mode rewrites it, which is what lets an operator
-    /// flip a server's `auth.mode` without re-adding every client. Kept as the raw
-    /// string (rather than an enum) because this parser's job is to reproduce the
-    /// file; interpretation is [`crate::token::AuthMode::from_wire`]'s.
+    /// The entry's mode as written (Go `config.ServerEntry.AuthMode`), lower-cased:
+    /// `"mtls"` (present a client certificate, enrolled over SSH) or `"open"` (present
+    /// nothing). Kept as the raw string because this parser's job is to reproduce the
+    /// file; interpretation is [`Self::auth_mode`]'s, which refuses an absent or any
+    /// other value (plan 047: an entry for a token-mode server, or one written before
+    /// `auth_mode: open` existed).
     pub auth_mode: String,
     /// Path to this entry's client certificate (mtls only). A PATH, not inline
     /// PEM: the key beside it must live in a 0600 file of its own, not inside a
@@ -90,54 +83,72 @@ pub struct ResolvedEndpoint {
     pub pin: String,
 }
 
-impl ShedServerEntry {
-    /// The credential shape this entry last saw the server issue (absent ⇒
-    /// [`crate::token::AuthMode::Token`]).
-    pub fn auth_mode(&self) -> crate::token::AuthMode {
-        crate::token::AuthMode::from_wire(Some(&self.auth_mode))
-    }
+/// The two modes a stored entry can be used in (plan 047 §2). Nothing else is usable: an
+/// absent `auth_mode`, `token`, `secure` or any other value is refused
+/// ([`ShedServerEntry::auth_mode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuthMode {
+    /// Present a client certificate, enrolled and renewed over SSH.
+    Mtls,
+    /// Present nothing: never mint, never try SSH for a credential.
+    Open,
+}
 
-    /// Is this entry's control plane HTTPS — which, for a shed-server, means the
-    /// server enforces auth (token or mtls)? Open mode serves plain HTTP and has
-    /// no HTTPS listener at all, so this is the one durable signal in a stored
-    /// entry that separates "wants a credential" from "wants nothing".
-    ///
-    /// Either marker alone is enough (Go parity, `ServerEntry.UsesTLS`): an entry
-    /// is user-editable, and a half-filled one still points at a listener that
-    /// will demand a credential.
-    pub fn uses_tls(&self) -> bool {
-        !self.tls_cert_fingerprint.is_empty() || self.api_url.to_lowercase().starts_with("https://")
-    }
-
-    /// Does this entry hold NOTHING it could present to a server that demands a
-    /// credential, while having enough information (host + ssh port) to obtain one
-    /// over the `_bootstrap` SSH channel?
-    ///
-    /// The Go rule verbatim (`ServerEntry.NeedsEnrollment`, fix `4553cc8`), because
-    /// "no credential recorded" is ambiguous in a stored entry and the two readings
-    /// need opposite handling:
-    ///
-    ///   * an OPEN server legitimately has none, and must never pay an SSH
-    ///     round-trip to discover that — it is plain HTTP, so `uses_tls` is false;
-    ///   * a SECURE server's entry that LOST its credential fields must enroll.
-    ///     That is routine during an upgrade, not a corner case: a pre-mtls client
-    ///     that loads and re-saves `config.yaml` silently drops every key its own
-    ///     struct does not know (`auth_mode`, `client_cert_file`,
-    ///     `client_key_file`, `client_cert_expires_at`), leaving exactly this
-    ///     shape. Without enrollment such an entry fails FOREVER: the client holds
-    ///     no credential to be rejected, so it never reaches its reactive re-mint.
-    ///
-    /// A legacy static token (a `control_token` with no expiry) is NOT this case —
-    /// it has something to present and is deliberately never re-minted.
-    pub fn needs_enrollment(&self) -> bool {
-        if !self.uses_tls() || self.host.is_empty() || self.ssh_port == 0 {
-            return false;
+impl AuthMode {
+    /// The literal `config.yaml` (and `hosts.auth`) holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMode::Mtls => "mtls",
+            AuthMode::Open => "open",
         }
-        match self.auth_mode() {
-            crate::token::AuthMode::Mtls => {
-                self.client_cert_file.is_empty() || self.client_key_file.is_empty()
-            }
-            crate::token::AuthMode::Token => self.control_token.is_empty(),
+    }
+}
+
+/// The refusal of a stored entry whose `auth_mode` this client cannot use (plan 047 §2),
+/// naming the entry. `raw` is the entry's `auth_mode` as read; empty is shown as
+/// `(no auth_mode)`. The commands name the entry through [`shell_server_name`]; a name
+/// that cannot be pasted as one word gets the same advice in words.
+///
+/// [`shell_server_name`]: crate::token::shell_server_name
+pub fn entry_mode_refusal(name: &str, raw: &str) -> String {
+    let shown_mode = if raw.is_empty() {
+        "(no auth_mode)".to_string()
+    } else {
+        format!("(auth_mode {raw:?})")
+    };
+    let shown = crate::token::display_server_name(name);
+    let fix = match crate::token::shell_server_name(name) {
+        Some(word) => format!(
+            "Note its ports, TLS and identity file first, then remove it and add it again \
+             with the same flags: shed server remove {word}, then shed server add HOST \
+             --name {word} with its original --port or --https-port, --ssh-port, \
+             --tls-fingerprint and --identity-file; or, for a server that runs auth.mode: \
+             mtls, shed server update {word} --refetch"
+        ),
+        None => "Note its ports, TLS and identity file first, then remove it and add it \
+                 again with shed server remove and shed server add, under the same name and \
+                 with its original --port or --https-port, --ssh-port, --tls-fingerprint and \
+                 --identity-file; or, for a server that runs auth.mode: mtls, run shed \
+                 server update for the entry with --refetch"
+            .to_string(),
+    };
+    format!(
+        "server entry {shown} records no auth mode this client can use {shown_mode}: the \
+         server and client versions do not match. {fix}"
+    )
+}
+
+impl ShedServerEntry {
+    /// The mode this entry is used in: `mtls` or `open` (any case), else the refusal
+    /// ([`entry_mode_refusal`]) every way in — HTTP, SSH and delivery — reports, with
+    /// nothing dialled (plan 047 U2).
+    pub fn auth_mode(&self) -> Result<AuthMode, String> {
+        if self.auth_mode.eq_ignore_ascii_case("mtls") {
+            Ok(AuthMode::Mtls)
+        } else if self.auth_mode.eq_ignore_ascii_case("open") {
+            Ok(AuthMode::Open)
+        } else {
+            Err(entry_mode_refusal(&self.name, &self.auth_mode))
         }
     }
 
@@ -268,7 +279,6 @@ impl ShedConfig {
                     ssh_port: scalar("ssh_port")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(22),
-                    control_token: scalar("control_token").unwrap_or("").to_string(),
                     api_url: scalar("api_url").unwrap_or("").to_string(),
                     // Canonicalize to the lowercase "sha256:<hex>" the server emits,
                     // so a hand-edited upper/mixed-case pin still matches at
@@ -278,8 +288,7 @@ impl ShedConfig {
                         .to_lowercase(),
                     // Lower-cased like the pin: the writer always emits the
                     // canonical literal, and a hand-edited `MTLS` should mean what
-                    // it obviously means rather than silently falling back to
-                    // token mode.
+                    // it obviously means rather than being refused.
                     auth_mode: scalar("auth_mode").unwrap_or("").to_lowercase(),
                     client_cert_file: scalar("client_cert_file").unwrap_or("").to_string(),
                     client_key_file: scalar("client_key_file").unwrap_or("").to_string(),
@@ -1205,7 +1214,7 @@ servers:
         host: mini2
         http_port: 8080
         ssh_port: 2222
-        control_token: shed_control_abc123
+        auth_mode: open
         added_at: 2026-05-09T01:44:44.395385-05:00
     my-server:
         host: localhost
@@ -1221,9 +1230,9 @@ sheds: {}
         assert_eq!(mini2.host, "mini2");
         assert_eq!(mini2.http_port, 8080);
         assert_eq!(mini2.ssh_port, 2222);
-        assert_eq!(mini2.control_token, "shed_control_abc123");
-        // An entry without a token parses to an empty control_token.
-        assert_eq!(by_name(&config, "my-server").control_token, "");
+        assert_eq!(mini2.auth_mode, "open");
+        // An entry without the key parses to an empty auth_mode.
+        assert_eq!(by_name(&config, "my-server").auth_mode, "");
     }
 
     #[test]
@@ -1331,6 +1340,7 @@ default_server: ghost
         assert_eq!(
             names,
             [
+                "legacy",
                 "mini2",
                 "minimal",
                 "secure",
@@ -1350,7 +1360,7 @@ default_server: ghost
         assert_eq!(mini2.host, "mini2");
         assert_eq!(mini2.http_port, 8080);
         assert_eq!(mini2.ssh_port, 2222);
-        assert_eq!(mini2.control_token, "shed_control_abc123");
+        assert_eq!(mini2.auth_mode, "open");
         assert_eq!(mini2.api_url, "");
         assert_eq!(mini2.tls_cert_fingerprint, "");
         assert_eq!(mini2.resolved_endpoint().base_url, "http://mini2:8080");
@@ -1358,7 +1368,6 @@ default_server: ghost
 
         let secure = by_name(&config, "secure");
         assert_eq!(secure.host, "localhost");
-        assert_eq!(secure.control_token, "");
         assert_eq!(secure.api_url, "https://localhost:8443");
         // Mixed-case pin lowercased.
         assert_eq!(secure.tls_cert_fingerprint, "sha256:aabbcc");
@@ -1388,12 +1397,11 @@ default_server: ghost
     /// The mtls half of the same fixture (plan 001 D6).
     #[test]
     fn parity_fixture_carries_the_mtls_entry_fields() {
-        use crate::token::AuthMode;
         let config = ShedConfig::parse(include_str!("../../fixtures/config_sample.yaml"));
 
         let secure = by_name(&config, "secure");
         assert_eq!(secure.auth_mode, "mtls");
-        assert_eq!(secure.auth_mode(), AuthMode::Mtls);
+        assert_eq!(secure.auth_mode(), Ok(AuthMode::Mtls));
         assert_eq!(
             secure.client_cert_file,
             "/Users/dev/.shed/creds/secure/client.crt"
@@ -1441,108 +1449,140 @@ default_server: ghost
         // read at all, so it has no host and no port either.
         let flat = by_name(&config, "u-listflat");
         assert_eq!((flat.host.as_str(), flat.ssh_port), ("", 0));
-        assert!(secure.uses_tls());
-        // It holds both credential files, so nothing to enroll.
-        assert!(!secure.needs_enrollment());
 
-        // ABSENT auth_mode is token, not "unknown" — the legacy-entry rule.
+        // The open entry is used in open mode.
         let mini2 = by_name(&config, "mini2");
-        assert_eq!(mini2.auth_mode, "");
-        assert_eq!(mini2.auth_mode(), AuthMode::Token);
-        assert!(!mini2.uses_tls()); // plain http entry → open server, never enrolls
-        assert!(!mini2.needs_enrollment());
+        assert_eq!(mini2.auth_mode(), Ok(AuthMode::Open));
+
+        // An entry from a token-mode server: its stale `control_token` is not read, and
+        // its absent mode is refused by name (plan 047 §2).
+        let legacy = by_name(&config, "legacy");
+        assert_eq!(legacy.auth_mode, "");
+        assert_eq!(legacy.auth_mode(), Err(entry_mode_refusal("legacy", "")),);
     }
 
-    /// The "no usable credential ⇒ enroll" discrimination (Go `4553cc8` parity).
+    /// The entry decode table (plan 047 §2, §5): `mtls` and `open` in any case are
+    /// used; absent, `token`, `secure` and anything else are refused with the text that
+    /// names the entry and says how to fix it.
     #[test]
-    fn needs_enrollment_discriminates_open_from_stripped_secure_entries() {
-        let base = ShedServerEntry {
-            name: "s".into(),
-            host: "h".into(),
-            http_port: 8080,
-            ssh_port: 2222,
-            control_token: String::new(),
-            api_url: "https://h:8443".into(),
-            tls_cert_fingerprint: "sha256:aa".into(),
-            auth_mode: String::new(),
-            client_cert_file: String::new(),
-            client_key_file: String::new(),
-            client_cert_expires_at: String::new(),
-            user: String::new(),
-            identity_file: String::new(),
-        };
-
-        // (a) an https entry stripped of every credential field by an older
-        // client — the reproduced-live case — enrolls.
-        assert!(base.needs_enrollment());
-
-        // (b) the same entry with an mtls mode but no files still enrolls...
-        let mtls_stripped = ShedServerEntry {
-            auth_mode: "mtls".into(),
-            ..base.clone()
-        };
-        assert!(mtls_stripped.needs_enrollment());
-
-        // ...and does not once both files are present.
-        let mtls_ready = ShedServerEntry {
-            client_cert_file: "/creds/c.crt".into(),
-            client_key_file: "/creds/c.key".into(),
-            ..mtls_stripped.clone()
-        };
-        assert!(!mtls_ready.needs_enrollment());
-        // A half-written pair is as unusable as none.
-        assert!(ShedServerEntry {
-            client_key_file: String::new(),
-            ..mtls_ready.clone()
-        }
-        .needs_enrollment());
-
-        // (c) a token entry that still holds its token does not enroll.
-        assert!(!ShedServerEntry {
-            control_token: "shed_control_x".into(),
-            ..base.clone()
-        }
-        .needs_enrollment());
-
-        // (d) an OPEN server (plain http, no pin) never enrolls, credential or
-        // not — it must not pay an SSH round-trip to discover it needs nothing.
-        assert!(!ShedServerEntry {
-            api_url: String::new(),
-            tls_cert_fingerprint: String::new(),
-            ..base.clone()
-        }
-        .needs_enrollment());
-
-        // (e) no way to reach SSH → nothing to enroll WITH.
-        assert!(!ShedServerEntry {
-            ssh_port: 0,
-            ..base.clone()
-        }
-        .needs_enrollment());
-        assert!(!ShedServerEntry {
-            host: String::new(),
-            ..base.clone()
-        }
-        .needs_enrollment());
-    }
-
-    #[test]
-    fn auth_mode_is_lowercased_and_unknown_values_read_as_token() {
-        use crate::token::AuthMode;
+    fn auth_mode_table() {
         let yaml = "\
 servers:
     a:
         host: a
-        auth_mode: MTLS
+        auth_mode: mtls
     b:
         host: b
+        auth_mode: MTLS
+    c:
+        host: c
+        auth_mode: open
+    d:
+        host: d
+        auth_mode: Open
+    e:
+        host: e
+    f:
+        host: f
+        auth_mode: token
+    g:
+        host: g
+        auth_mode: secure
+    h:
+        host: h
         auth_mode: something-new
+    i:
+        host: i
+        auth_mode:
 ";
         let config = ShedConfig::parse(yaml);
-        assert_eq!(by_name(&config, "a").auth_mode(), AuthMode::Mtls);
-        // Forward-compat: an unrecognized mode is the shape whose fields are
-        // actually populated (Go `sdk.Bundle.Mode` parity), never mtls.
-        assert_eq!(by_name(&config, "b").auth_mode(), AuthMode::Token);
+        let mode = |n: &str| by_name(&config, n).auth_mode();
+        assert_eq!(mode("a"), Ok(AuthMode::Mtls));
+        assert_eq!(mode("b"), Ok(AuthMode::Mtls));
+        assert_eq!(mode("c"), Ok(AuthMode::Open));
+        assert_eq!(mode("d"), Ok(AuthMode::Open));
+        assert_eq!(AuthMode::Mtls.as_str(), "mtls");
+        assert_eq!(AuthMode::Open.as_str(), "open");
+
+        let fix = |n: &str| {
+            format!(
+                "the server and client versions do not match. Note its ports, TLS and \
+                 identity file first, then remove it and add it again with the same flags: \
+                 shed server remove {n}, then shed server add HOST --name {n} with its \
+                 original --port or --https-port, --ssh-port, --tls-fingerprint and \
+                 --identity-file; or, for a server that runs auth.mode: mtls, shed server \
+                 update {n} --refetch"
+            )
+        };
+        assert_eq!(
+            mode("e"),
+            Err(format!(
+                "server entry \"e\" records no auth mode this client can use (no auth_mode): {}",
+                fix("e")
+            ))
+        );
+        assert_eq!(
+            mode("f"),
+            Err(format!(
+                "server entry \"f\" records no auth mode this client can use \
+                 (auth_mode \"token\"): {}",
+                fix("f")
+            ))
+        );
+        assert_eq!(
+            mode("g"),
+            Err(format!(
+                "server entry \"g\" records no auth mode this client can use \
+                 (auth_mode \"secure\"): {}",
+                fix("g")
+            ))
+        );
+        assert_eq!(
+            mode("h"),
+            Err(format!(
+                "server entry \"h\" records no auth mode this client can use \
+                 (auth_mode \"something-new\"): {}",
+                fix("h")
+            ))
+        );
+        assert_eq!(
+            mode("i"),
+            Err(format!(
+                "server entry \"i\" records no auth mode this client can use (no auth_mode): {}",
+                fix("i")
+            ))
+        );
+    }
+
+    /// A name that needs quoting is quoted in the commands; one that cannot be pasted
+    /// as one word gets the advice in words, and is shown escaped.
+    #[test]
+    fn entry_mode_refusal_quotes_or_words_the_name() {
+        let quoted = entry_mode_refusal("my server", "token");
+        assert!(
+            quoted.contains(
+                "shed server remove 'my server', then shed server add HOST --name 'my server' \
+                 with its original --port or --https-port, --ssh-port, --tls-fingerprint and \
+                 --identity-file"
+            ),
+            "{quoted}"
+        );
+        let words = entry_mode_refusal("bad\nname", "");
+        assert!(
+            words.starts_with("server entry \"bad\\nname\" records"),
+            "{words}"
+        );
+        assert!(!words.contains("bad\nname"), "{words}");
+        assert!(
+            words.ends_with(
+                "Note its ports, TLS and identity file first, then remove it and add it \
+                 again with shed server remove and shed server add, under the same name and \
+                 with its original --port or --https-port, --ssh-port, --tls-fingerprint and \
+                 --identity-file; or, for a server that runs auth.mode: mtls, run shed \
+                 server update for the entry with --refetch"
+            ),
+            "{words}"
+        );
     }
 
     /// `user: null` and `user: ~` are no user, as Go's reader and the broker's discovery
@@ -2168,6 +2208,17 @@ servers:
                 got.identity_file,
                 w["identity_file"].as_str().unwrap(),
                 "{name} identity_file"
+            );
+            // The decoded mode (plan 047 U9): the CLI records the mode it uses the
+            // entry in ("mtls", "open", or "" for one it refuses), and this reader
+            // decodes the same entry to the same mode.
+            let want_mode = w["auth_mode"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: the fixture records no auth_mode"));
+            assert_eq!(
+                got.auth_mode().map(AuthMode::as_str).unwrap_or(""),
+                want_mode,
+                "{name} mode"
             );
         }
         assert_eq!(

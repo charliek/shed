@@ -78,6 +78,8 @@ const TAG_PRINTABLE_STRING: u8 = 0x13;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
 const TAG_VERSION: u8 = 0xA0; // [0] EXPLICIT, constructed
+const TAG_UTC_TIME: u8 = 0x17;
+const TAG_GENERALIZED_TIME: u8 = 0x18;
 
 /// The user the DER certificate `der` names. See the module docs for the three answers and
 /// what is refused.
@@ -110,6 +112,80 @@ pub fn cert_user(der: &[u8]) -> Result<CertUser, CertUserError> {
     tbs.read_expect(TAG_SEQUENCE, "the validity is not a SEQUENCE")?;
     let subject = tbs.read_expect(TAG_SEQUENCE, "the subject is not a SEQUENCE")?;
     subject_user(subject)
+}
+
+/// The NotAfter of the DER certificate `der`, as unix seconds, read with this module's
+/// strict TLV reader (plan 047 U1: the leaf's own validity, never a bundle's word for
+/// it). `None` when the certificate or its time cannot be read: every caller treats that
+/// as a certificate it must not present.
+pub fn cert_not_after(der: &[u8]) -> Option<i64> {
+    cert_validity(der).map(|(_, not_after)| not_after)
+}
+
+/// A certificate's validity, `(notBefore, notAfter)` in unix seconds, read as strictly
+/// as [`cert_not_after`].
+pub fn cert_validity(der: &[u8]) -> Option<(i64, i64)> {
+    let mut input = Der::new(der);
+    let cert = input.read_expect(TAG_SEQUENCE, "").ok()?;
+    if !input.is_empty() {
+        return None;
+    }
+    let tbs = Der::new(cert).read_expect(TAG_SEQUENCE, "").ok()?;
+    let mut tbs = Der::new(tbs);
+    if tbs.peek_tag() == Some(TAG_VERSION) {
+        tbs.read().ok()?;
+    }
+    tbs.read_expect(TAG_INTEGER, "").ok()?;
+    tbs.read_expect(TAG_SEQUENCE, "").ok()?;
+    tbs.read_expect(TAG_SEQUENCE, "").ok()?;
+    let mut validity = Der::new(tbs.read_expect(TAG_SEQUENCE, "").ok()?);
+    let (before_tag, before) = validity.read().ok()?;
+    let (after_tag, after) = validity.read().ok()?;
+    if !validity.is_empty() {
+        return None;
+    }
+    Some((
+        asn1_time_to_unix(before_tag, before)?,
+        asn1_time_to_unix(after_tag, after)?,
+    ))
+}
+
+/// [`cert_validity`] over the first `CERTIFICATE` block of a PEM text.
+pub fn cert_validity_pem(pem: &str) -> Option<(i64, i64)> {
+    cert_validity(&pem_decode("CERTIFICATE", pem).ok()?)
+}
+
+/// [`cert_not_after`] over the first `CERTIFICATE` block of a PEM text.
+pub fn cert_not_after_pem(pem: &str) -> Option<i64> {
+    cert_not_after(&pem_decode("CERTIFICATE", pem).ok()?)
+}
+
+/// A UTCTime (`YYMMDDHHMMSSZ`, a two-digit year of 50 or more is 19xx) or a
+/// GeneralizedTime (`YYYYMMDDHHMMSSZ`) as unix seconds; RFC 5280 fixes both to UTC with
+/// seconds and no fraction.
+fn asn1_time_to_unix(tag: u8, value: &[u8]) -> Option<i64> {
+    let s = std::str::from_utf8(value).ok()?.strip_suffix('Z')?;
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (year, rest) = match (tag, s.len()) {
+        (TAG_UTC_TIME, 12) => {
+            let yy: i64 = s.get(..2)?.parse().ok()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, s.get(2..)?)
+        }
+        (TAG_GENERALIZED_TIME, 14) => (s.get(..4)?.parse().ok()?, s.get(4..)?),
+        _ => return None,
+    };
+    let f = |a: usize| rest.get(a..a + 2);
+    let rfc3339 = format!(
+        "{year:04}-{}-{}T{}:{}:{}Z",
+        f(0)?,
+        f(2)?,
+        f(4)?,
+        f(6)?,
+        f(8)?
+    );
+    crate::token::parse_rfc3339_to_unix(&rfc3339).ok()
 }
 
 /// [`cert_user`] over the first `CERTIFICATE` block of a PEM text.
@@ -557,5 +633,50 @@ mod tests {
             "the client certificate cannot be read for its user: a length is indefinite"
         );
         assert_eq!(err.reason(), "a length is indefinite");
+    }
+
+    /// Plan 047 U1: the leaf's own NotAfter, in both of RFC 5280's time forms (a year
+    /// before 2050 is a UTCTime, from 2050 a GeneralizedTime), and nothing for a
+    /// certificate that cannot be read.
+    #[test]
+    fn not_after_is_the_leafs_own() {
+        use crate::testtls::TestCa;
+        use std::time::{Duration, UNIX_EPOCH};
+        let ca = TestCa::new("shed-ca");
+        for not_after in [1_893_456_000u64, 4_102_444_800] {
+            let issued = ca.client_cert(
+                "SHA256:x",
+                "control",
+                (
+                    UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+                    UNIX_EPOCH + Duration::from_secs(not_after),
+                ),
+            );
+            assert_eq!(cert_not_after(&issued.der), Some(not_after as i64));
+            assert_eq!(cert_not_after_pem(&issued.cert_pem), Some(not_after as i64));
+            assert_eq!(
+                cert_validity_pem(&issued.cert_pem),
+                Some((1_700_000_000, not_after as i64))
+            );
+            let trailing = cat(&[&issued.der, &[0x00]]);
+            assert_eq!(cert_not_after(&trailing), None, "trailing bytes");
+            assert_eq!(cert_not_after(&issued.der[..issued.der.len() - 1]), None);
+        }
+        assert_eq!(cert_not_after(&[0x30, 0x80]), None);
+        assert_eq!(cert_not_after_pem("not a certificate"), None);
+        // A time that is not one of the two forms.
+        assert_eq!(asn1_time_to_unix(TAG_UTC_TIME, b"300101000000+0000"), None);
+        assert_eq!(
+            asn1_time_to_unix(TAG_GENERALIZED_TIME, b"300101000000Z"),
+            None
+        );
+        assert_eq!(
+            asn1_time_to_unix(TAG_UTC_TIME, b"300101000000Z"),
+            Some(1_893_456_000)
+        );
+        assert_eq!(
+            asn1_time_to_unix(TAG_UTC_TIME, b"991231235959Z"),
+            Some(946_684_799)
+        );
     }
 }

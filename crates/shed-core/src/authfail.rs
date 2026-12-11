@@ -3,20 +3,14 @@
 //! The Rust sibling of Go's `internal/clienttoken/authfail.go`, and it has to
 //! answer the same question for the same three situations:
 //!
-//!   * token mode — an HTTP **401**;
-//!   * mtls mode, TLS 1.2 — the server rejects the client certificate inside the
+//!   * an HTTP **401** — the server's per-request re-validation rejects an expired
+//!     or de-authorized certificate on an established connection;
+//!   * TLS 1.2 — the server rejects the client certificate inside the
 //!     handshake, so the failure surfaces while CONNECTING, with no HTTP response
 //!     at all;
-//!   * mtls mode, TLS 1.3 — the client finishes its half of the handshake
+//!   * TLS 1.3 — the client finishes its half of the handshake
 //!     optimistically and only learns of the rejection when the alert arrives, so
 //!     the failure surfaces on the first request SENT over the connection.
-//!
-//! It is applied REGARDLESS of the mode the client believes it is in: an entry
-//! that says "token" against a server flipped to mtls sees a TLS alert, and an
-//! entry that says "mtls" against a server flipped back to token sees a 401.
-//! Keying the trigger on the observed failure rather than the recorded mode is
-//! what makes a server-side mode flip recoverable in both directions with no
-//! operator action (plan 001 D5).
 //!
 //! # Empirically derived shapes (do not edit from memory)
 //!
@@ -122,9 +116,9 @@ const AUTH_ALERTS: &[&str] = &[
 /// keeps the classifier from silently degrading to "401 only".
 const AUTH_ALERT_CODES: &[u8] = &[42, 43, 44, 45, 46, 48, 49, 116];
 
-/// HTTP status that means "credential refused" — in token mode, and in mtls mode
-/// when the server's per-request re-validation rejects an expired or
-/// de-authorized certificate on an already-established connection.
+/// HTTP status that means "credential refused": the server's per-request
+/// re-validation rejects an expired or de-authorized certificate on an
+/// already-established connection.
 pub const UNAUTHORIZED: u16 = 401;
 
 /// Flatten an error and its `source()` chain into one line.

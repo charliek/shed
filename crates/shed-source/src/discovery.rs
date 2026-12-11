@@ -14,8 +14,9 @@
 //! cannot disagree on a file's form), and that port is the one the entry holds;
 //! otherwise it is 0. A port it is 0 for mints nothing, which fails closed.
 //!
-//! `ShedServerEntry` has no `credentials_token`, so [`ServerTarget::token`] is always
-//! empty here: a source authenticates with its certificate (or nothing, in open mode).
+//! A source authenticates with its certificate (`auth_mode: mtls`) or with nothing
+//! (`auth_mode: open`); an entry in any other mode is a target whose
+//! [`ServerTarget::mode`] is its refusal.
 
 use std::sync::Arc;
 
@@ -62,7 +63,6 @@ fn target_of(e: &ShedServerEntry, explicit_port: Option<u16>) -> ServerTarget {
     ServerTarget {
         name: e.name.clone(),
         url: endpoint.base_url,
-        token: String::new(),
         tls_fingerprint: endpoint.pin,
         ssh_host: e.host.clone(),
         // Only a port the entry names itself.
@@ -121,8 +121,13 @@ default_server: named
         assert_eq!(named.ssh_port, 2222);
         assert_eq!(named.auth_mode, "mtls");
         assert_eq!(named.user, "ada");
-        assert!(named.token.is_empty(), "no credentials_token is ever read");
-        assert!(named.is_secure() && named.is_mtls());
+        assert!(named.is_https());
+        assert_eq!(named.mode(), Ok(shed_core::config::AuthMode::Mtls));
+        // An entry with no mode is refused by name.
+        assert_eq!(
+            by_name(&targets, "portless").mode(),
+            Err(shed_core::config::entry_mode_refusal("portless", ""))
+        );
         let quoted = by_name(&targets, "quoted");
         assert_eq!(quoted.url, "http://127.0.0.1:8080");
         assert_eq!(quoted.ssh_port, 2200);
@@ -163,18 +168,19 @@ default_server: named
         let path = dir.path().join("config.yaml");
         let text = CONFIG.replace("http://", "https://").replace(
             "        http_port: 8080\n    \"quoted\"",
-            "        http_port: 8080\n        api_url: https://portless.example.test:18443\n    \"quoted\"",
+            "        http_port: 8080\n        api_url: https://portless.example.test:18443\n        \
+             auth_mode: mtls\n    \"quoted\"",
         );
         std::fs::write(&path, text).unwrap();
         let provider =
             ControlTokenProvider::new(Arc::new(Never), path.to_str().unwrap(), resolver());
         let err = provider
-            .mint_control_credential("portless", "")
+            .mint_control_credential("portless", "Y3Ny")
             .await
             .unwrap_err();
         assert!(err.contains("no ssh endpoint"), "{err}");
         let err = provider
-            .mint_control_credential("absent", "")
+            .mint_control_credential("absent", "Y3Ny")
             .await
             .unwrap_err();
         assert!(err.contains("unknown server"), "{err}");

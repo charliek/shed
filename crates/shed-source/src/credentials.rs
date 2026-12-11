@@ -14,8 +14,8 @@
 //! * **One certificate per stream.** [`StreamCredentials::certificate`] is the
 //!   certificate armed when [`StreamCredentials::ready`] returned; the stream client
 //!   fixes it on that stream's transport. [`StreamCredentials::needs_refresh`] says when
-//!   the source would mint (its refresh window, or a refusal), and the stream is ended so
-//!   the next opens renewed.
+//!   the source would mint (its refresh window, or a refusal; not inside a failed
+//!   renewal's cooldown), and the stream ends once a renewed certificate is armed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -60,15 +60,15 @@ impl SourceCredentials {
 
 #[async_trait::async_trait]
 impl StreamCredentials for SourceCredentials {
-    async fn ready(&self) -> Result<String, String> {
+    async fn ready(&self) -> Result<(), String> {
         if self.refused.swap(false, Ordering::SeqCst) {
             self.source.invalidate();
         }
-        self.source.token_for_request().await.map_err(|e| e.message)
+        self.source.ready_for_request().await.map_err(|e| e.message)
     }
 
     fn certificate(&self) -> Option<Arc<CertifiedKey>> {
-        self.source.cert_resolver().current()
+        self.source.armed_certificate()
     }
 
     fn refused(&self) {
@@ -78,13 +78,17 @@ impl StreamCredentials for SourceCredentials {
     fn needs_refresh(&self) -> bool {
         self.refused.load(Ordering::SeqCst) || self.source.would_mint()
     }
+
+    fn requires_certificate(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::credstore::CredStore;
-    use crate::minter::tests::{minted_cert_for, FakeMinter, TestCa, TestUser};
+    use crate::minter::tests::{minted_cert_for, FakeMinter, TestCa, TestUser, WallClock};
     use crate::minter::{new_credential_source_with_store, new_group_credential_source_with_store};
     use crate::minter::{Minted, MinterError};
     use std::sync::atomic::AtomicUsize;
@@ -94,7 +98,6 @@ mod tests {
         ServerTarget {
             name: "mini".into(),
             url: "https://mini.example.test:18443".into(),
-            token: String::new(),
             tls_fingerprint: "sha256:00".into(),
             ssh_host: "mini.example.test".into(),
             ssh_port: 2222,
@@ -163,7 +166,7 @@ mod tests {
         let minter = CountingMinter::new(None);
         let a = over(&store, minter.clone());
         assert!(a.certificate().is_none());
-        assert_eq!(a.ready().await.unwrap(), "");
+        a.ready().await.unwrap();
         assert!(a.certificate().is_some(), "the certificate is armed");
         let b = over(&store, minter.clone());
         assert!(b.certificate().is_some(), "hydrated at build");
@@ -255,6 +258,59 @@ mod tests {
             FakeMinter::new(vec![Err(false)]),
         );
         assert!(c.ready().await.is_err());
+        assert!(c.certificate().is_none());
+    }
+
+    /// A renewal ahead of expiry that fails leaves the stream's credential up (review
+    /// neon 5): the stream's next `ready` answers and the same valid certificate is the
+    /// one it presents, so delivery keeps answering through a short outage of the mint.
+    #[tokio::test]
+    async fn a_failed_renewal_keeps_the_stream_credential() {
+        let ca = TestCa::new();
+        let expiry = crate::time::now_unix() + 3_600; // inside the refresh window
+        let fm = FakeMinter::new(vec![
+            Ok(minted_cert_for(&ca, 1, Some(expiry), &TestUser::Implicit)),
+            Err(false),
+        ]);
+        let c = SourceCredentials::over(new_credential_source_with_store(
+            fm.clone(),
+            target(),
+            SCOPE_CREDENTIALS,
+            None,
+        ));
+        c.ready().await.unwrap();
+        let first = c.certificate().unwrap();
+        assert!(c.needs_refresh(), "due for renewal");
+        c.ready().await.unwrap();
+        assert_eq!(fm.calls.load(Ordering::SeqCst), 2, "the renewal was tried");
+        assert!(Arc::ptr_eq(&first, &c.certificate().unwrap()));
+        // Inside the cooldown nothing is due and nothing mints (review neon r2 1).
+        assert!(!c.needs_refresh());
+        c.ready().await.unwrap();
+        assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Review neon r2 5: a certificate past its NotAfter is not handed to a stream,
+    /// even when nothing has read the source since it expired.
+    #[tokio::test]
+    async fn an_expired_certificate_is_not_handed_to_a_stream() {
+        let expiry = crate::time::now_unix() + 86_400;
+        let fm = FakeMinter::new(vec![Ok(minted_cert_for(
+            &TestCa::new(),
+            1,
+            Some(expiry),
+            &TestUser::Implicit,
+        ))]);
+        let wall = WallClock::at(crate::time::now_unix());
+        let c = SourceCredentials::over(wall.on(new_credential_source_with_store(
+            fm,
+            target(),
+            SCOPE_CREDENTIALS,
+            None,
+        )));
+        c.ready().await.unwrap();
+        assert!(c.certificate().is_some());
+        wall.set(expiry);
         assert!(c.certificate().is_none());
     }
 }

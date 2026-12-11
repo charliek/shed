@@ -9,9 +9,11 @@ servers:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     down2:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
 default_server: down1
 sheds: {}

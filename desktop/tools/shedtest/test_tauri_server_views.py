@@ -89,9 +89,9 @@ MOCK2_ACTIVITY = [
 def _config(path: Path) -> Path:
     path.write_text(
         "servers:\n"
-        "    mock:\n        host: 127.0.0.1\n        http_port: 8080\n        ssh_port: 2222\n"
-        "    mock2:\n        host: 127.0.0.1\n        http_port: 8081\n        ssh_port: 2222\n"
-        "    down:\n        host: 127.0.0.1\n        http_port: 8082\n        ssh_port: 2222\n"
+        "    mock:\n        host: 127.0.0.1\n        http_port: 8080\n        ssh_port: 2222\n        auth_mode: open\n"
+        "    mock2:\n        host: 127.0.0.1\n        http_port: 8081\n        ssh_port: 2222\n        auth_mode: open\n"
+        "    down:\n        host: 127.0.0.1\n        http_port: 8082\n        ssh_port: 2222\n        auth_mode: open\n"
         "default_server: mock\nsheds: {}\n")
     return path
 

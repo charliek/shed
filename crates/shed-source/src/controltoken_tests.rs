@@ -1,5 +1,5 @@
-//! The control-token provider ([`crate::controltoken`]), resolving servers from a real
-//! shed CLI config through [`crate::discovery::resolver`], the resolver production
+//! The control-credential provider ([`crate::controltoken`]), resolving servers from a
+//! real shed CLI config through [`crate::discovery::resolver`], the resolver production
 //! passes (plan 039 PR B; these moved here from the retired broker, which resolved
 //! through its own reader).
 
@@ -24,187 +24,73 @@ fn write_config(content: &str) -> (tempfile::TempDir, String) {
 const PROD_SECURE: &str = "\
 servers:
   prod:
-    api_url: https://prod.example:8443
-    host: prod.example
+    api_url: https://prod.example.test:8443
+    host: prod.example.test
+    tls_cert_fingerprint: sha256:0000000000000000000000000000000000000000000000000000000000000000
     ssh_port: 2222
-";
-
-/// A `Minter` returning canned tokens in sequence (repeating the last) + call count.
-struct FakeMinter {
-    results: Mutex<Vec<String>>,
-    calls: AtomicUsize,
-    /// Every (scope, csr) the provider submitted — how the tests see that `token.get`
-    /// sends NO `csr=` argument.
-    csrs: Mutex<Vec<(String, String)>>,
-}
-impl FakeMinter {
-    fn new(tokens: &[&str]) -> Arc<Self> {
-        Arc::new(Self {
-            results: Mutex::new(tokens.iter().map(|s| s.to_string()).collect()),
-            calls: AtomicUsize::new(0),
-            csrs: Mutex::new(Vec::new()),
-        })
-    }
-}
-#[async_trait::async_trait]
-impl Minter for FakeMinter {
-    async fn mint(&self, _t: &ServerTarget, _scope: &str) -> Result<Minted, MinterError> {
-        unreachable!("the control paths never take the key-generating mint")
-    }
-    async fn mint_relayed(
-        &self,
-        _t: &ServerTarget,
-        scope: &str,
-        csr_base64: &str,
-    ) -> Result<RelayedCredential, MinterError> {
-        let i = self.calls.fetch_add(1, Ordering::SeqCst);
-        self.csrs
-            .lock()
-            .unwrap()
-            .push((scope.to_string(), csr_base64.to_string()));
-        let toks = self.results.lock().unwrap();
-        let idx = i.min(toks.len() - 1);
-        Ok(RelayedCredential {
-            token: toks[idx].clone(),
-            ..RelayedCredential::default()
-        })
-    }
-}
-
-#[tokio::test]
-async fn always_mints_fresh() {
-    let (_d, cfg) = write_config(PROD_SECURE);
-    let fm = FakeMinter::new(&["ctl-1", "ctl-2"]);
-    let p = provider(fm.clone(), &cfg);
-
-    assert_eq!(p.mint_control("prod").await.unwrap().token, "ctl-1");
-    // A second sequential call re-mints — no completed-cache short-circuit.
-    assert_eq!(p.mint_control("prod").await.unwrap().token, "ctl-2");
-    assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn errors_before_any_mint() {
-    let (_d, cfg) = write_config(
-        "\
-servers:
-  open-no-ssh:
-    host: open1.example
-    http_port: 8080
-  open-http:
-    host: open2.example
-    http_port: 8080
-    ssh_port: 2222
-",
-    );
-    let fm = FakeMinter::new(&["x"]);
-    let p = provider(fm.clone(), &cfg);
-
-    // unknown / no-ssh-endpoint / open-http-with-ssh all error before minting.
-    assert!(p.mint_control("missing").await.is_err());
-    assert!(p.mint_control("open-no-ssh").await.is_err());
-    assert!(p.mint_control("open-http").await.is_err());
-    assert_eq!(fm.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn error_strings_match_go() {
-    let (_d, cfg) = write_config(
-        "\
-servers:
-  open-no-ssh:
-    host: open1.example
-    http_port: 8080
-  open-http:
-    host: open2.example
-    http_port: 8080
-    ssh_port: 2222
-",
-    );
-    let p = provider(FakeMinter::new(&["x"]), &cfg);
-    assert_eq!(
-        p.mint_control("missing").await.unwrap_err(),
-        "unknown server \"missing\""
-    );
-    assert_eq!(
-        p.mint_control("open-no-ssh").await.unwrap_err(),
-        "server \"open-no-ssh\" has no ssh endpoint to mint a control credential over"
-    );
-    assert_eq!(
-            p.mint_control("open-http").await.unwrap_err(),
-            "server \"open-http\" is not a secure (https) server; control-credential minting is unavailable"
-        );
-}
-
-const MTLS_SERVERS: &str = "\
-servers:
-  certs:
-    api_url: https://certs.example:8443
-    host: certs.example
-    ssh_port: 2222
-    auth_mode: mtls
-  certs-shouty:
-    api_url: https://certs2.example:8443
-    host: certs2.example
-    ssh_port: 2222
-    auth_mode: MTLS
-  certs-no-ssh:
-    api_url: https://certs3.example:8443
-    host: certs3.example
     auth_mode: mtls
 ";
 
-/// `token.get` against a server that issues certificates fails with the explicit
-/// upgrade instruction, before any SSH round trip. Rejected AFTER the ssh-endpoint and
-/// https gates, so a misconfigured entry still gets the more specific diagnosis first.
-#[tokio::test]
-async fn token_get_on_an_mtls_server_says_upgrade_the_app() {
-    let (_d, cfg) = write_config(MTLS_SERVERS);
-    let fm = FakeMinter::new(&["x"]);
-    let p = provider(fm.clone(), &cfg);
-
-    assert_eq!(
-        p.mint_control("certs").await.unwrap_err(),
-        "server \"certs\" issues client certificates (auth.mode: mtls); \
-             this shed-desktop is too old to use one — upgrade the app"
-    );
-    // Case-insensitive, matching Go's EqualFold.
-    assert!(p
-        .mint_control("certs-shouty")
-        .await
-        .unwrap_err()
-        .contains("upgrade the app"));
-    // The ssh-endpoint gate still wins — it names the more specific problem.
-    assert!(p
-        .mint_control("certs-no-ssh")
-        .await
-        .unwrap_err()
-        .contains("no ssh endpoint"));
-
-    assert_eq!(fm.calls.load(Ordering::SeqCst), 0, "no SSH round trip");
-}
+/// Every entry the resolver refuses, each before any SSH round trip, in the gate order:
+/// the SSH endpoint, then the mode (plan 047 U3: the mode, not the transport, selects
+/// minting), then https, then the pin (plan 047 U1).
+const REFUSED: &str = "\
+servers:
+  no-ssh:
+    api_url: https://nossh.example.test:8443
+    host: nossh.example.test
+    tls_cert_fingerprint: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    auth_mode: mtls
+  no-mode:
+    api_url: https://nomode.example.test:8443
+    host: nomode.example.test
+    ssh_port: 2222
+  token:
+    api_url: https://token.example.test:8443
+    host: token.example.test
+    ssh_port: 2222
+    auth_mode: token
+  open-http:
+    host: open.example.test
+    http_port: 8080
+    ssh_port: 2222
+    auth_mode: open
+  open-https:
+    api_url: https://openhttps.example.test:8443
+    host: openhttps.example.test
+    ssh_port: 2222
+    auth_mode: open
+  mtls-http:
+    host: mtlshttp.example.test
+    http_port: 8080
+    ssh_port: 2222
+    auth_mode: mtls
+  mtls-unpinned:
+    api_url: https://unpinned.example.test:8443
+    host: unpinned.example.test
+    ssh_port: 2222
+    auth_mode: mtls
+";
 
 /// A `Minter` that records the relayed CSR + scope and answers with a scripted bundle.
 struct RelayMinter {
     reply: RelayedCredential,
     seen: Mutex<Vec<(String, String)>>, // (scope, csr)
-    keygen_calls: AtomicUsize,
+    calls: AtomicUsize,
 }
 impl RelayMinter {
     fn new(reply: RelayedCredential) -> Arc<Self> {
         Arc::new(Self {
             reply,
             seen: Mutex::new(Vec::new()),
-            keygen_calls: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
         })
     }
 }
 #[async_trait::async_trait]
 impl Minter for RelayMinter {
     async fn mint(&self, _t: &ServerTarget, _scope: &str) -> Result<Minted, MinterError> {
-        // The key-generating path must never be taken by the relay.
-        self.keygen_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Minted::token("should-not-be-used", None))
+        panic!("the relay must not mint with a key of its own")
     }
     async fn mint_relayed(
         &self,
@@ -212,6 +98,7 @@ impl Minter for RelayMinter {
         scope: &str,
         csr_base64: &str,
     ) -> Result<RelayedCredential, MinterError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen
             .lock()
             .unwrap()
@@ -220,28 +107,118 @@ impl Minter for RelayMinter {
     }
 }
 
-/// The relay passes the caller's CSR through verbatim on the CONTROL scope, never
-/// generates a keypair, and maps an mtls bundle onto the certificate fields.
-#[tokio::test]
-async fn credential_get_relays_the_callers_csr() {
-    let (_d, cfg) = write_config(PROD_SECURE);
-    let rm = RelayMinter::new(RelayedCredential {
-        is_mtls: true,
-        token: String::new(),
+fn certificate() -> RelayedCredential {
+    RelayedCredential {
         client_cert: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
         cert_serial: "0a1b".into(),
         expiry: Some(1_893_456_000),
-    });
+    }
+}
+
+#[tokio::test]
+async fn every_refused_entry_is_refused_before_any_mint() {
+    let (_d, cfg) = write_config(REFUSED);
+    let rm = RelayMinter::new(certificate());
+    let p = provider(rm.clone(), &cfg);
+    let err = |name: &'static str| {
+        let p = &p;
+        async move { p.mint_control_credential(name, "QUJD").await.unwrap_err() }
+    };
+
+    assert_eq!(err("missing").await, "unknown server \"missing\"");
+    assert_eq!(
+        err("no-ssh").await,
+        "server \"no-ssh\" has no ssh endpoint to mint a control credential over"
+    );
+    assert_eq!(
+        err("no-mode").await,
+        shed_core::config::entry_mode_refusal("no-mode", "")
+    );
+    assert_eq!(
+        err("token").await,
+        shed_core::config::entry_mode_refusal("token", "token")
+    );
+    // An open entry is never minted for, over https or not.
+    for name in ["open-http", "open-https"] {
+        assert_eq!(
+            err(name).await,
+            format!(
+                "server \"{name}\" runs auth.mode: open; it takes no credential, so none is minted"
+            )
+        );
+    }
+    assert_eq!(
+        err("mtls-http").await,
+        "server \"mtls-http\" is not a secure (https) server; control-credential minting is unavailable"
+    );
+    // Review neon 7: the pin is checked before SSH too.
+    assert_eq!(
+        err("mtls-unpinned").await,
+        "server \"mtls-unpinned\": an auth.mode: mtls entry needs a pinned https URL \
+         (tls_cert_fingerprint); nothing is sent without one"
+    );
+    assert_eq!(rm.calls.load(Ordering::SeqCst), 0, "no SSH round trip");
+}
+
+/// Review O5: every refusal shows a hand-edited name escaped, never its control
+/// characters, before any mint.
+#[tokio::test]
+async fn a_refusal_shows_the_name_escaped() {
+    let rm = RelayMinter::new(certificate());
+    let entry = |name: &str, url: &str, ssh_port: u16, mode: &str| ServerTarget {
+        name: name.into(),
+        url: url.into(),
+        tls_fingerprint: String::new(),
+        ssh_host: "127.0.0.1".into(),
+        ssh_port,
+        auth_mode: mode.into(),
+        user: String::new(),
+        identity_file: String::new(),
+    };
+    let targets = vec![
+        entry("open\u{1b}[2J", "https://127.0.0.1:18443", 2222, "open"),
+        entry("plain\r", "http://127.0.0.1:8080", 2222, "mtls"),
+        entry("nossh\u{7}", "https://127.0.0.1:18443", 0, "mtls"),
+    ];
+    let p = ControlTokenProvider::new(
+        rm.clone(),
+        "/unused",
+        Arc::new(move |_: &str| Ok(targets.clone())),
+    );
+    let err = |name: &'static str| {
+        let p = &p;
+        async move { p.mint_control_credential(name, "QUJD").await.unwrap_err() }
+    };
+    assert_eq!(
+        err("open\u{1b}[2J").await,
+        "server \"open\\u{1b}[2J\" runs auth.mode: open; it takes no credential, so none is minted"
+    );
+    assert_eq!(
+        err("plain\r").await,
+        "server \"plain\\r\" is not a secure (https) server; control-credential minting is unavailable"
+    );
+    assert_eq!(
+        err("nossh\u{7}").await,
+        "server \"nossh\\u{7}\" has no ssh endpoint to mint a control credential over"
+    );
+    assert_eq!(err("gone\n").await, "unknown server \"gone\\n\"");
+    assert_eq!(rm.calls.load(Ordering::SeqCst), 0, "no SSH round trip");
+}
+
+/// The relay passes the caller's CSR through verbatim on the CONTROL scope, never
+/// generates a keypair, and maps the bundle onto the certificate fields.
+#[tokio::test]
+async fn credential_get_relays_the_callers_csr() {
+    let (_d, cfg) = write_config(PROD_SECURE);
+    let rm = RelayMinter::new(certificate());
     let p = provider(rm.clone(), &cfg);
 
     let got = p
         .mint_control_credential("prod", "QUJDREVG==")
         .await
         .unwrap();
-    assert_eq!(got.auth_mode, "mtls");
     assert_eq!(got.cert_serial, "0a1b");
     assert!(got.client_cert.contains("BEGIN CERTIFICATE"));
-    assert_eq!(got.token, "", "an mtls credential carries no bearer");
     assert_eq!(got.expires_at.as_deref(), Some("2030-01-01T00:00:00Z"));
 
     assert_eq!(
@@ -249,102 +226,37 @@ async fn credential_get_relays_the_callers_csr() {
         vec![("control".to_string(), "QUJDREVG==".to_string())],
         "the CSR must cross verbatim on the control scope"
     );
-    assert_eq!(
-        rm.keygen_calls.load(Ordering::SeqCst),
-        0,
-        "the relay must not mint with a key of its own"
+
+    // Debug elides the certificate.
+    assert!(!format!("{got:?}").contains("BEGIN CERTIFICATE"));
+}
+
+/// The mode gate is case-insensitive (Go's EqualFold); the endpoint gate still applies.
+#[tokio::test]
+async fn credential_get_resolves_the_mode_case_insensitively() {
+    let (_d, cfg) = write_config(
+        "\
+servers:
+  certs-shouty:
+    api_url: https://certs2.example.test:8443
+    host: certs2.example.test
+    tls_cert_fingerprint: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    ssh_port: 2222
+    auth_mode: MTLS
+",
     );
-
-    // Debug never renders the token.
-    assert!(format!("{got:?}").contains("<redacted>"));
-}
-
-/// The same call against a TOKEN-mode server degrades to today's behavior: the server
-/// ignores the CSR and the bearer comes back, so a mode flip needs no app change.
-#[tokio::test]
-async fn credential_get_degrades_to_a_token_bundle() {
-    let (_d, cfg) = write_config(PROD_SECURE);
-    let rm = RelayMinter::new(RelayedCredential {
-        is_mtls: false,
-        token: "ctl-tok".into(),
-        client_cert: String::new(),
-        cert_serial: String::new(),
-        expiry: None,
-    });
-    let p = provider(rm, &cfg);
-
-    let got = p.mint_control_credential("prod", "QUJD").await.unwrap();
-    assert_eq!(got.auth_mode, "token");
-    assert_eq!(got.token, "ctl-tok");
-    assert_eq!(got.client_cert, "");
-    assert_eq!(got.expires_at, None);
-}
-
-/// The relay is NOT mode-gated — it is the path that works against either mode — but
-/// the resolve-time gates still apply, before any SSH round trip.
-#[tokio::test]
-async fn credential_get_is_not_mode_gated_but_still_resolves() {
-    let (_d, cfg) = write_config(MTLS_SERVERS);
-    let rm = RelayMinter::new(RelayedCredential {
-        is_mtls: true,
-        client_cert: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
-        ..RelayedCredential::default()
-    });
+    let rm = RelayMinter::new(certificate());
     let p = provider(rm.clone(), &cfg);
-
-    // An mtls-recorded server IS served here, unlike `token.get`.
-    let got = p.mint_control_credential("certs", "QUJD").await.unwrap();
-    assert_eq!(got.auth_mode, "mtls");
-
-    assert!(p
-        .mint_control_credential("certs-no-ssh", "QUJD")
+    p.mint_control_credential("certs-shouty", "QUJD")
         .await
-        .unwrap_err()
-        .contains("no ssh endpoint"));
-    assert!(p
-        .mint_control_credential("missing", "QUJD")
-        .await
-        .unwrap_err()
-        .contains("unknown server"));
+        .unwrap();
+    assert_eq!(rm.calls.load(Ordering::SeqCst), 1);
 }
 
-/// `token.get` sends NO `csr=` argument — the wire divergence the Go-vs-Rust
-/// differential harness caught. The reply cannot carry a certificate, so requesting
-/// one is pointless against a token server and actively wrong against an mtls one
-/// (it would mint a certificate for a key THIS process holds).
+/// Concurrent asks do NOT coalesce: two requests carry two different CSRs, so one
+/// answer cannot serve both.
 #[tokio::test]
-async fn token_get_sends_no_csr() {
-    let (_d, cfg) = write_config(PROD_SECURE);
-    let fm = FakeMinter::new(&["ctl-1"]);
-    let p = provider(fm.clone(), &cfg);
-    p.mint_control("prod").await.unwrap();
-    assert_eq!(
-        *fm.csrs.lock().unwrap(),
-        vec![("control".to_string(), String::new())],
-        "token.get must run a CSR-free control bootstrap"
-    );
-}
-
-/// A server that answers with a certificate despite a token-recorded entry (the STALE
-/// entry case) still produces the explicit upgrade error, not an empty token.
-#[tokio::test]
-async fn token_get_rejects_a_certificate_the_server_returned() {
-    let (_d, cfg) = write_config(PROD_SECURE); // recorded WITHOUT auth_mode
-    let rm = RelayMinter::new(RelayedCredential {
-        is_mtls: true,
-        client_cert: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into(),
-        ..RelayedCredential::default()
-    });
-    let p = provider(rm, &cfg);
-    let err = p.mint_control("prod").await.unwrap_err();
-    assert!(err.contains("upgrade the app"), "{err}");
-}
-
-/// Concurrent `token.get` asks for one server coalesce onto a single SSH round trip
-/// (Go's `singleflight.Group`), while `credential.get` deliberately does NOT — two
-/// requests carry two different CSRs, so one answer cannot serve both.
-#[tokio::test]
-async fn token_get_coalesces_but_credential_get_does_not() {
+async fn credential_get_does_not_coalesce() {
     struct GatedRelay {
         calls: AtomicUsize,
         release: tokio::sync::Semaphore,
@@ -362,10 +274,7 @@ async fn token_get_coalesces_but_credential_get_does_not() {
         ) -> Result<RelayedCredential, MinterError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let _p = self.release.acquire().await.unwrap();
-            Ok(RelayedCredential {
-                token: "ctl".into(),
-                ..RelayedCredential::default()
-            })
+            Ok(certificate())
         }
     }
     let (_d, cfg) = write_config(PROD_SECURE);
@@ -375,24 +284,6 @@ async fn token_get_coalesces_but_credential_get_does_not() {
     });
     let p = Arc::new(provider(gm.clone(), &cfg));
 
-    let mut handles = Vec::new();
-    for _ in 0..6 {
-        let p = p.clone();
-        handles.push(tokio::spawn(async move { p.mint_control("prod").await }));
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    gm.release.add_permits(6);
-    for h in handles {
-        assert_eq!(h.await.unwrap().unwrap().token, "ctl");
-    }
-    assert_eq!(gm.calls.load(Ordering::SeqCst), 1, "one SSH round trip");
-
-    // The flight is dropped on completion: the NEXT ask mints fresh.
-    gm.release.add_permits(1);
-    p.mint_control("prod").await.unwrap();
-    assert_eq!(gm.calls.load(Ordering::SeqCst), 2, "never a cache");
-
-    // credential.get does not coalesce.
     let mut handles = Vec::new();
     for i in 0..3 {
         let p = p.clone();
@@ -407,27 +298,11 @@ async fn token_get_coalesces_but_credential_get_does_not() {
     }
     assert_eq!(
         gm.calls.load(Ordering::SeqCst),
-        5,
-        "each credential.get carries its own CSR and must get its own mint"
+        3,
+        "each request carries its own CSR and must get its own mint"
     );
 }
 
 // The `load_discovered_servers` unit + golden tests moved to `discovery.rs`
 // alongside the hoisted function (the ssh_port=0-vs-22 + empty-host + sort +
 // malformed divergences it pins).
-
-#[test]
-fn debug_redacts_token() {
-    let secret = "super-secret-control-token-value";
-    let minted = MintedControlToken {
-        token: secret.to_string(),
-        expires_at: Some("2026-07-15T00:00:00Z".to_string()),
-    };
-    let debug_str = format!("{minted:?}");
-    assert!(
-        !debug_str.contains(secret),
-        "Debug output leaked the token: {debug_str}"
-    );
-    assert!(debug_str.contains("<redacted>"));
-    assert!(debug_str.contains("2026-07-15T00:00:00Z"));
-}

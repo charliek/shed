@@ -1,98 +1,58 @@
-//! The client's in-memory record of which credential shape each configured
-//! server issues (plan 002 §7 P1).
+//! The client's in-memory record of each configured server's mode (plan 002 §7 P1,
+//! plan 047 §2).
 //!
 //! # Why in memory, and nowhere else
 //!
-//! `~/.shed/config.yaml` is CLI-owned. This layer's parser is read-only and
-//! lossy (it models a subset of the keys), so writing a learned mode back would
-//! drop every key it does not model, race the CLI, and wake the config watcher
-//! into rebuilding clients mid-mint. The cost of not persisting is one silent
-//! re-bootstrap on a cold launch against a server that flipped — which is the
-//! trade plan 002 pins for the desktop client.
+//! `~/.shed/config.yaml` is CLI-owned. This layer's parser is read-only and lossy (it
+//! models a subset of the keys), so writing anything back would drop every key it does
+//! not model, race the CLI, and wake the config watcher into rebuilding clients
+//! mid-mint.
 //!
-//! # The three writers, and why there are three
+//! # What it holds
 //!
-//! One registry serves every server, and three sources feed it:
+//! An entry's mode comes from config alone ([`Self::seed_from_config`]): `mtls`, `open`,
+//! or the entry's refusal (absent, `token`, anything else). Nothing switches mode on its
+//! own: a server that changes mode needs the entry re-added or refetched with the CLI.
+//! The core's [`CredentialObserver`] marks an `mtls` server `learned` once a certificate
+//! minted in this session was adopted, which is what a driver asserts to tell "the CLI
+//! recorded mtls" from "a mint proved it".
 //!
-//!   1. **config** — [`Self::seed_from_config`] at Backend build: the entry's
-//!      `auth_mode`, the CLI's cache of what the server last issued. Absent
-//!      means token (an entry written before certificates existed).
-//!   2. **the minter, synchronously** — [`Self::record`] as a
-//!      `credential.response` is mapped, BEFORE the core has adopted anything.
-//!      This is what closes the TOCTOU the observer alone would leave: the
-//!      observer fires on the core's dispatcher thread, i.e. possibly after the
-//!      provider has already asked `supports_mtls()` again.
-//!   3. **the core's `CredentialObserver`** — the sanctioned §7 P1 event, and
-//!      the only one that reports what was actually ADOPTED (a mint the core
-//!      then refused never reaches it).
-//!
-//! # Ordering: why the observer cannot walk back the minter
-//!
-//! Writers 2 and 3 are NOT interchangeable, and "last write wins" is wrong.
-//! The observer fires on the core's dispatcher, so mint N's callback can land
-//! AFTER mint N+1's synchronous write — and if mint N+1 is the one that learned
-//! the server flipped to certificates, a late N callback saying `token` would
-//! walk it back. The very next mint would then read `expects_mtls == false`,
-//! skip the CSR, and send a `token.get` to an mtls-only server: exactly the §7
-//! P5 bug the tri-state exists to prevent. (The inverse interleaving produces
-//! the mirror image — a false upgrade-required error against a token server.)
-//!
-//! [`CredentialAdopted`] carries no ordering token, so the rule is a priority
-//! one, and it is sound by construction:
-//!
-//! * every credential the observer can report was produced by a mint that
-//!   [`AuthModeRegistry::record`]ed its shape SYNCHRONOUSLY first, so each
-//!   observer event has a synchronous write that happens-before it;
-//! * therefore, if an observer event DISAGREES with the latest synchronous
-//!   write, a newer mint has already superseded it — the event is stale, and it
-//!   is dropped ([`AuthModeRegistry::record_observed`]);
-//! * where no synchronous write exists at all (a minter that holds no
-//!   registry, as the desktop's `shed-source` minter does), the observer is the
-//!   only writer and always applies.
-//!
-//! The per-server `sync_seq` is the monotonic ordinal of the last synchronous
-//! write. It is what makes "has the minter spoken for this server, and how
-//! recently" answerable rather than inferred, and it is surfaced to tests.
+//! A reseed rebuilds the map from the config as it reads now (plan 047 U9): an entry
+//! that left the config leaves the registry, and `learned` survives only while the
+//! entry is still `mtls` and still names the same server (its endpoint, pin, SSH
+//! endpoint, user and identity file): a certificate proved one server, not the next.
+//! An adoption arrives on the provider's own thread, possibly after a reseed, so each
+//! provider reports through an observer bound to the server its entry named when it was
+//! built and to the reseed it was built after ([`AuthModeRegistry::observer_for`]): an
+//! event from a provider built before the last reseed marks nothing, even for an entry
+//! that names the same server again.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use shed_core::config::ShedConfig;
-use shed_core::token::{AuthMode, CredentialAdopted, CredentialObserver};
+use shed_core::config::{AuthMode, ShedConfig, ShedServerEntry};
+use shed_core::token::{CredentialAdopted, CredentialObserver};
 
-/// What is known about one server's credential shape.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What is known about one server's mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthModeState {
-    pub mode: AuthMode,
-    /// `true` once a mint has actually produced this shape in THIS session;
-    /// `false` while the value is still just the config entry's cached claim.
+    /// The entry's mode, or its refusal ([`shed_core::config::entry_mode_refusal`]).
+    pub mode: Result<AuthMode, String>,
+    /// `true` once a certificate minted in THIS session was adopted; `false` while the
+    /// value is only the config entry's claim.
     pub learned: bool,
 }
 
-/// Per-server credential-mode state, shared by the minter (which reads it to
-/// decide whether to expect a certificate) and the app surface (which renders
-/// it). Interior-mutable so it can be handed to the minter BEFORE the Backend
-/// that seeds it from config exists — the desktop's launch order (minter
-/// before Backend).
+/// Per-server mode state, rendered by the app surface. Interior-mutable so it can be
+/// handed to the providers before the Backend that seeds it exists.
 #[derive(Default)]
 pub struct AuthModeRegistry {
-    inner: Mutex<Inner>,
-}
-
-#[derive(Default)]
-struct Inner {
-    modes: HashMap<String, Entry>,
-    /// Hands out the monotonic ordinals stamped on synchronous writes. Shared
-    /// across servers (one clock, not one per name) so the ordering is total.
-    next_seq: u64,
-}
-
-#[derive(Clone, Copy)]
-struct Entry {
-    state: AuthModeState,
-    /// The ordinal of the last SYNCHRONOUS ([`AuthModeRegistry::record`]) write,
-    /// or `0` when only config/the observer has ever spoken for this server.
-    sync_seq: u64,
+    modes: Mutex<HashMap<String, AuthModeState>>,
+    /// Each entry's server as last seeded ([`server_of`]), so a reseed can tell an
+    /// entry that now names another server.
+    servers: Mutex<HashMap<String, String>>,
+    /// Counts the reseeds; changed under the `modes` lock.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl AuthModeRegistry {
@@ -100,334 +60,310 @@ impl AuthModeRegistry {
         Self::default()
     }
 
-    /// Seed from the parsed config. Only fills entries nothing has been LEARNED
-    /// for: a config reload must not walk back what this session proved (the
-    /// CLI writes `auth_mode` at its own bootstrap, so its copy can be older
-    /// than ours).
+    /// Rebuild from the parsed config: one entry per configured server, none for a
+    /// server that left it. An entry still in `auth_mode: mtls` and naming the same
+    /// server keeps what this session learned; any other change starts it unlearned.
     pub fn seed_from_config(&self, config: &ShedConfig) {
-        let mut inner = self.inner.lock().unwrap();
-        for s in &config.servers {
-            let e = inner.modes.entry(s.name.clone()).or_insert(Entry {
-                state: AuthModeState {
-                    mode: s.auth_mode(),
-                    learned: false,
-                },
-                sync_seq: 0,
-            });
-            if !e.state.learned {
-                e.state.mode = s.auth_mode();
+        let mut modes = self.modes.lock().unwrap();
+        let mut servers = self.servers.lock().unwrap();
+        let mut fresh_servers = HashMap::new();
+        let fresh = config
+            .servers
+            .iter()
+            .map(|s| {
+                let mode = s.auth_mode();
+                let server = server_of(s);
+                let learned = mode == Ok(AuthMode::Mtls)
+                    && servers.get(&s.name) == Some(&server)
+                    && modes
+                        .get(&s.name)
+                        .is_some_and(|e| e.learned && e.mode == Ok(AuthMode::Mtls));
+                fresh_servers.insert(s.name.clone(), server);
+                (s.name.clone(), AuthModeState { mode, learned })
+            })
+            .collect();
+        *modes = fresh;
+        *servers = fresh_servers;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The observer for a provider built for `entry` as it reads now, after the last
+    /// reseed: it marks the entry learned only while the registry still holds the entry
+    /// naming that same server ([`server_of`]) and has not been reseeded since, so an
+    /// adoption that arrives after a reseed, or from a provider built before one, marks
+    /// nothing (review sol 6, neon r2 4).
+    pub fn observer_for(self: &Arc<Self>, entry: &ShedServerEntry) -> Arc<dyn CredentialObserver> {
+        Arc::new(BoundObserver {
+            registry: Arc::clone(self),
+            name: entry.name.clone(),
+            server: server_of(entry),
+            generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
+        })
+    }
+
+    /// Mark `name` learned when it is still `mtls` and, with a binding given, still names
+    /// that server in that reseed. Both maps are read under their locks, in
+    /// [`Self::seed_from_config`]'s order.
+    fn learn(&self, name: &str, bound: Option<(&str, u64)>) {
+        let mut modes = self.modes.lock().unwrap();
+        let servers = self.servers.lock().unwrap();
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        if bound.is_some_and(|(server, seeded)| {
+            seeded != generation || servers.get(name).map(String::as_str) != Some(server)
+        }) {
+            return;
+        }
+        if let Some(e) = modes.get_mut(name) {
+            if e.mode == Ok(AuthMode::Mtls) {
+                e.learned = true;
             }
         }
     }
 
-    /// Record a mode the minter observed SYNCHRONOUSLY, as it maps a
-    /// `credential.response` arm. Always wins — over a config seed, over an
-    /// earlier synchronous write, and (see the module docs) over any observer
-    /// callback that disagrees with it.
-    ///
-    /// Returns the ordinal stamped on the write, so a caller can reason about
-    /// (and a test can assert) the ordering.
-    pub fn record(&self, server: &str, mode: AuthMode) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
-        inner.next_seq += 1;
-        let seq = inner.next_seq;
-        inner.modes.insert(
-            server.to_string(),
-            Entry {
-                state: AuthModeState {
-                    mode,
-                    learned: true,
-                },
-                sync_seq: seq,
-            },
-        );
-        seq
-    }
-
-    /// Record a mode reported by the core's [`CredentialObserver`] — a write
-    /// that is strictly LOWER priority than [`Self::record`].
-    ///
-    /// Applied only when it cannot be stale: either the minter has never spoken
-    /// for this server (a minter with no registry, where the observer is the only
-    /// writer), or it agrees with what the minter last said. A disagreement
-    /// means a newer synchronous write already superseded the mint this event
-    /// describes, so the event is dropped rather than allowed to walk it back.
-    ///
-    /// Returns whether it applied (for the tests and for symmetry with
-    /// [`Self::record`]'s ordinal).
-    pub fn record_observed(&self, server: &str, mode: AuthMode) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(e) = inner.modes.get_mut(server) {
-            if e.sync_seq != 0 && e.state.mode != mode {
-                return false; // stale: mint N's callback, after mint N+1's write
-            }
-            e.state = AuthModeState {
-                mode,
-                learned: true,
-            };
-            return true;
-        }
-        inner.modes.insert(
-            server.to_string(),
-            Entry {
-                state: AuthModeState {
-                    mode,
-                    learned: true,
-                },
-                sync_seq: 0,
-            },
-        );
-        true
-    }
-
-    /// The state known for `server`, or `None` for a name nothing has been
-    /// recorded or configured for.
+    /// The state known for `server`, or `None` for a name not configured.
     pub fn get(&self, server: &str) -> Option<AuthModeState> {
-        self.inner
-            .lock()
-            .unwrap()
-            .modes
-            .get(server)
-            .map(|e| e.state)
+        self.modes.lock().unwrap().get(server).cloned()
     }
 
-    /// Does `server` issue certificates, as far as anything here knows?
-    pub fn expects_mtls(&self, server: &str) -> bool {
-        self.get(server).is_some_and(|s| s.mode == AuthMode::Mtls)
-    }
-
-    /// Does ANY known server issue certificates?
-    ///
-    /// The answer to a question the per-server one cannot be asked: shed-core's
-    /// [`shed_core::token::TokenMinter::supports_mtls`] takes no server (it is a
-    /// capability advertisement, not a preference), while one minter instance
-    /// serves every configured host. Erring towards `true` costs a keypair
-    /// generation and a `csr=` argument a token-mode server ignores; erring
-    /// towards `false` costs a `token.get` against a server that only accepts
-    /// certificates — the §7 P5 bug. So the OR is the safe direction.
-    pub fn any_expects_mtls(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .modes
-            .values()
-            .any(|e| e.state.mode == AuthMode::Mtls)
-    }
-
-    /// Every known server + its state, sorted by name (a stable wire order for
-    /// the app surface / the harness).
+    /// Every known server + its state, sorted by name (a stable wire order for the app
+    /// surface / the harness).
     pub fn snapshot(&self) -> Vec<(String, AuthModeState)> {
         let mut v: Vec<_> = self
-            .inner
+            .modes
             .lock()
             .unwrap()
-            .modes
             .iter()
-            .map(|(k, e)| (k.clone(), e.state))
+            .map(|(k, e)| (k.clone(), e.clone()))
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
+}
 
-    /// The ordinal of the last synchronous write for `server` (`0` = none).
-    #[cfg(test)]
-    fn sync_seq(&self, server: &str) -> u64 {
-        self.inner
-            .lock()
-            .unwrap()
-            .modes
-            .get(server)
-            .map_or(0, |e| e.sync_seq)
+/// The server an entry names, as one comparable value: its endpoint and pin, its SSH
+/// endpoint, its user and its identity file.
+fn server_of(s: &ShedServerEntry) -> String {
+    let r = s.resolved_endpoint();
+    format!(
+        "{:?}",
+        (
+            r.base_url,
+            r.pin,
+            &s.host,
+            s.ssh_port,
+            &s.user,
+            &s.identity_file
+        )
+    )
+}
+
+/// The §7 P1 consumer: an adopted certificate marks its server learned, and NOTHING is
+/// persisted. Only an `mtls` entry builds a provider, so only one can adopt; a server
+/// not (or no longer) configured as `mtls` is left as the config says.
+impl CredentialObserver for AuthModeRegistry {
+    fn on_credential_adopted(&self, event: &CredentialAdopted) {
+        self.learn(&event.server, None);
     }
 }
 
-/// The §7 P1 consumer: every adoption updates the learned mode, and NOTHING is
-/// persisted. The event's `token` is deliberately dropped — this client's
-/// storage is not the token's home (that is `~/.shed/config.yaml`, CLI-owned).
-impl CredentialObserver for AuthModeRegistry {
+/// [`AuthModeRegistry::observer_for`]'s observer: one entry, as it named its server when
+/// the provider was built.
+struct BoundObserver {
+    registry: Arc<AuthModeRegistry>,
+    name: String,
+    server: String,
+    generation: u64,
+}
+
+impl CredentialObserver for BoundObserver {
     fn on_credential_adopted(&self, event: &CredentialAdopted) {
-        // NOT `record`: this arrives on the core's dispatcher and may be older
-        // than a synchronous minter write. See the module docs' ordering rule.
-        self.record_observed(&event.server, event.mode);
+        if event.server == self.name {
+            self.registry
+                .learn(&self.name, Some((&self.server, self.generation)));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shed_core::config::entry_mode_refusal;
 
     fn config(yaml: &str) -> ShedConfig {
         ShedConfig::parse(yaml)
     }
 
-    #[test]
-    fn config_seed_reads_auth_mode_with_absent_meaning_token() {
-        let r = AuthModeRegistry::new();
-        r.seed_from_config(&config(
-            "servers:\n  a:\n    host: a\n    auth_mode: mtls\n  b:\n    host: b\n",
-        ));
-        assert_eq!(
-            r.get("a"),
-            Some(AuthModeState {
-                mode: AuthMode::Mtls,
-                learned: false
-            })
-        );
-        assert_eq!(
-            r.get("b"),
-            Some(AuthModeState {
-                mode: AuthMode::Token,
-                learned: false
-            })
-        );
-        assert!(r.expects_mtls("a"));
-        assert!(!r.expects_mtls("b"));
-        assert!(r.any_expects_mtls());
-        assert!(!r.expects_mtls("never-heard-of-it"));
-    }
-
-    #[test]
-    fn a_learned_mode_survives_a_config_reseed() {
-        // The flip case: the server now issues certificates, the CLI has not
-        // rewritten its entry yet. A config watcher re-seed must not undo it.
-        let r = AuthModeRegistry::new();
-        let cfg = config("servers:\n  a:\n    host: a\n");
-        r.seed_from_config(&cfg);
-        r.record("a", AuthMode::Mtls);
-        r.seed_from_config(&cfg);
-        assert_eq!(
-            r.get("a"),
-            Some(AuthModeState {
-                mode: AuthMode::Mtls,
-                learned: true
-            })
-        );
-    }
-
-    #[test]
-    fn the_observer_records_the_adopted_mode_and_drops_the_token() {
-        let r = AuthModeRegistry::new();
-        r.on_credential_adopted(&CredentialAdopted {
-            server: "a".into(),
-            mode: AuthMode::Token,
-            expires_at_unix: Some(1),
-            token: Some("shed_control_secret".into()),
-        });
-        assert_eq!(
-            r.sync_seq("a"),
-            0,
-            "the observer is not a synchronous write"
-        );
-        assert_eq!(
-            r.get("a"),
-            Some(AuthModeState {
-                mode: AuthMode::Token,
-                learned: true
-            })
-        );
-        // Nothing here can hold the token: the registry has no field for it.
-        r.on_credential_adopted(&CredentialAdopted {
-            server: "a".into(),
-            mode: AuthMode::Mtls,
-            expires_at_unix: None,
-            token: None,
-        });
-        assert!(r.expects_mtls("a"));
-    }
-
-    fn adopted(server: &str, mode: AuthMode) -> CredentialAdopted {
+    fn adopted(server: &str) -> CredentialAdopted {
         CredentialAdopted {
             server: server.into(),
-            mode,
             expires_at_unix: None,
-            token: None,
         }
     }
 
-    /// The reported interleaving, in the direction that BREAKS mtls: mint N is a
-    /// token answer, mint N+1 learns the server flipped to certificates, and
-    /// only then does the core's dispatcher deliver mint N's adoption.
-    ///
-    /// Without the guard the late callback wins, `expects_mtls` goes false, and
-    /// the next forced mint skips the CSR and sends a `token.get` to a
-    /// certificate-only server — the §7 P5 bug.
     #[test]
-    fn a_delayed_observer_callback_cannot_walk_back_a_newer_synchronous_write() {
+    fn config_seed_reads_every_mode_and_refuses_the_rest() {
         let r = AuthModeRegistry::new();
-        let n = r.record("a", AuthMode::Token); // mint N, synchronous
-        let n1 = r.record("a", AuthMode::Mtls); // mint N+1, synchronous
-        assert!(n1 > n, "synchronous writes are monotonically ordered");
-        assert_eq!(r.sync_seq("a"), n1);
-
-        // ... and NOW mint N's callback lands.
-        r.on_credential_adopted(&adopted("a", AuthMode::Token));
-
-        assert!(
-            r.expects_mtls("a"),
-            "a delayed mint-N callback must not walk back mint N+1's observation"
-        );
-        assert!(r.any_expects_mtls());
+        r.seed_from_config(&config(
+            "servers:\n  a:\n    host: a\n    auth_mode: mtls\n  b:\n    host: b\n  \
+             c:\n    host: c\n    auth_mode: open\n  d:\n    host: d\n    auth_mode: token\n",
+        ));
+        let state = |mode| AuthModeState {
+            mode,
+            learned: false,
+        };
+        assert_eq!(r.get("a"), Some(state(Ok(AuthMode::Mtls))));
+        assert_eq!(r.get("b"), Some(state(Err(entry_mode_refusal("b", "")))));
+        assert_eq!(r.get("c"), Some(state(Ok(AuthMode::Open))));
         assert_eq!(
-            r.sync_seq("a"),
-            n1,
-            "a dropped observer write must not disturb the ordinal"
+            r.get("d"),
+            Some(state(Err(entry_mode_refusal("d", "token"))))
         );
+        assert_eq!(r.get("never-heard-of-it"), None);
     }
 
-    /// The mirror image: mint N was mtls, mint N+1 saw the server back on
-    /// tokens, and N's late callback would re-assert certificates — producing a
-    /// false "upgrade the app" refusal against a token server.
+    /// Plan 047 U9: a reload drops an entry that left the config, and `learned` survives
+    /// only while the entry is still mtls.
     #[test]
-    fn the_inverse_interleaving_cannot_re_assert_certificates() {
+    fn a_reseed_drops_stale_entries_and_keeps_learned_only_for_mtls() {
         let r = AuthModeRegistry::new();
-        r.record("a", AuthMode::Mtls);
-        r.record("a", AuthMode::Token);
-        // Through the OBSERVER, not `record_observed` directly, so this also
-        // pins the wiring: `on_credential_adopted` must take the low-priority
-        // path.
-        r.on_credential_adopted(&adopted("a", AuthMode::Mtls));
-        assert!(!r.expects_mtls("a"));
-        assert!(!r.any_expects_mtls());
-        assert!(!r.record_observed("a", AuthMode::Mtls), "stale, dropped");
-    }
+        r.seed_from_config(&config(
+            "servers:\n  a:\n    host: a\n    auth_mode: mtls\n  b:\n    host: b\n    \
+             auth_mode: mtls\n  gone:\n    host: g\n    auth_mode: open\n",
+        ));
+        r.on_credential_adopted(&adopted("a"));
+        r.on_credential_adopted(&adopted("b"));
+        assert!(r.get("a").unwrap().learned);
 
-    /// The guard is a PRIORITY rule, not a mute: an observer write that agrees
-    /// with the minter still applies (it is the same fact), and where the minter
-    /// has never spoken — a minter that holds no registry — the observer is the only writer
-    /// and always applies.
-    #[test]
-    fn the_observer_still_writes_when_it_is_not_contradicting_the_minter() {
-        // (a) no synchronous write has ever landed for this server.
-        let r = AuthModeRegistry::new();
-        assert!(r.record_observed("embedded", AuthMode::Mtls));
-        assert!(r.expects_mtls("embedded"));
-        assert_eq!(r.sync_seq("embedded"), 0);
-
-        // (b) a config seed is not a synchronous write either — the observer
-        //     must be able to correct a stale `auth_mode` the CLI cached.
-        let r = AuthModeRegistry::new();
-        r.seed_from_config(&config("servers:\n  a:\n    host: a\n"));
-        assert!(r.record_observed("a", AuthMode::Mtls));
+        r.seed_from_config(&config(
+            "servers:\n  a:\n    host: a\n    auth_mode: mtls\n  b:\n    host: b\n    \
+             auth_mode: open\n",
+        ));
         assert_eq!(
-            r.get("a"),
+            r.snapshot().into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            vec!["a".to_string(), "b".to_string()],
+            "the stale entry is gone"
+        );
+        assert!(r.get("a").unwrap().learned, "still mtls: still learned");
+        assert_eq!(
+            r.get("b"),
             Some(AuthModeState {
-                mode: AuthMode::Mtls,
-                learned: true
+                mode: Ok(AuthMode::Open),
+                learned: false
             })
         );
+    }
 
-        // (c) agreeing with the minter applies (and marks it learned).
+    /// Review O6: an mtls entry that now names another server (its URL, pin, SSH
+    /// endpoint, user or identity file) starts unlearned; the same entry keeps it.
+    #[test]
+    fn a_reseed_to_another_server_starts_unlearned() {
+        let base = "servers:\n  a:\n    host: a.example.test\n    api_url: \
+                    https://a.example.test:18443\n    tls_cert_fingerprint: sha256:aa\n    \
+                    ssh_port: 2222\n    auth_mode: mtls\n";
+        let changes = [
+            base.replace(
+                "api_url: https://a.example.test:18443",
+                "api_url: https://b.example.test:18443",
+            ),
+            base.replace("sha256:aa", "sha256:bb"),
+            base.replace("host: a.example.test", "host: b.example.test"),
+            base.replace("ssh_port: 2222", "ssh_port: 2223"),
+            format!("{base}    user: bob\n"),
+            format!("{base}    identity_file: /keys/b\n"),
+        ];
         let r = AuthModeRegistry::new();
-        r.record("a", AuthMode::Mtls);
-        assert!(r.record_observed("a", AuthMode::Mtls));
-        assert!(r.expects_mtls("a"));
+        for changed in &changes {
+            r.seed_from_config(&config(base));
+            r.on_credential_adopted(&adopted("a"));
+            r.seed_from_config(&config(base));
+            assert!(
+                r.get("a").unwrap().learned,
+                "the same server: still learned"
+            );
+            r.seed_from_config(&config(changed));
+            assert!(!r.get("a").unwrap().learned, "another server: {changed}");
+        }
+    }
+
+    #[test]
+    fn the_observer_marks_only_an_mtls_entry_learned() {
+        let r = AuthModeRegistry::new();
+        r.seed_from_config(&config(
+            "servers:\n  a:\n    host: a\n    auth_mode: mtls\n  o:\n    host: o\n    \
+             auth_mode: open\n",
+        ));
+        r.on_credential_adopted(&adopted("a"));
+        r.on_credential_adopted(&adopted("o"));
+        r.on_credential_adopted(&adopted("unknown"));
+        assert!(r.get("a").unwrap().learned);
+        assert!(!r.get("o").unwrap().learned);
+        assert_eq!(r.get("unknown"), None, "the observer adds no server");
+    }
+
+    /// Review sol 6: an adoption is bound to the server its provider was built for. One
+    /// from a provider for the earlier server, arriving after a reseed to another, marks
+    /// nothing; the provider built for the entry as it reads now does.
+    #[test]
+    fn a_late_adoption_for_an_earlier_server_marks_nothing() {
+        let entry = |host: &str| {
+            format!(
+                "servers:\n  a:\n    host: {host}\n    api_url: https://{host}:18443\n    \
+                 tls_cert_fingerprint: sha256:aa\n    ssh_port: 2222\n    auth_mode: mtls\n"
+            )
+        };
+        let r = Arc::new(AuthModeRegistry::new());
+        let old = config(&entry("a.example.test"));
+        r.seed_from_config(&old);
+        let old_observer = r.observer_for(&old.servers[0]);
+
+        let new = config(&entry("b.example.test"));
+        r.seed_from_config(&new);
+        old_observer.on_credential_adopted(&adopted("a"));
+        assert!(!r.get("a").unwrap().learned, "the earlier server's event");
+
+        let new_observer = r.observer_for(&new.servers[0]);
+        new_observer.on_credential_adopted(&adopted("other"));
+        assert!(!r.get("a").unwrap().learned, "another entry's name");
+        new_observer.on_credential_adopted(&adopted("a"));
+        assert!(r.get("a").unwrap().learned);
+    }
+
+    /// Review neon r2 4: A, then B, then A again. A provider built for the first A
+    /// names the same server as the entry does now, but was built before the reseeds:
+    /// its late event marks nothing. The provider built after the last reseed does.
+    #[test]
+    fn a_late_adoption_from_before_a_reseed_marks_nothing_after_a_to_b_to_a() {
+        let entry = |host: &str| {
+            format!(
+                "servers:\n  a:\n    host: {host}\n    api_url: https://{host}:18443\n    \
+                 tls_cert_fingerprint: sha256:aa\n    ssh_port: 2222\n    auth_mode: mtls\n"
+            )
+        };
+        let r = Arc::new(AuthModeRegistry::new());
+        let a = config(&entry("a.example.test"));
+        r.seed_from_config(&a);
+        let p1 = r.observer_for(&a.servers[0]);
+        r.seed_from_config(&config(&entry("b.example.test")));
+        r.seed_from_config(&a);
+
+        p1.on_credential_adopted(&adopted("a"));
+        assert!(
+            !r.get("a").unwrap().learned,
+            "P1's event is from before the reseeds"
+        );
+        r.observer_for(&a.servers[0])
+            .on_credential_adopted(&adopted("a"));
+        assert!(r.get("a").unwrap().learned);
     }
 
     #[test]
     fn snapshot_is_name_sorted() {
         let r = AuthModeRegistry::new();
-        r.record("z", AuthMode::Token);
-        r.record("a", AuthMode::Mtls);
+        r.seed_from_config(&config(
+            "servers:\n  z:\n    host: z\n    auth_mode: open\n  a:\n    host: a\n    \
+             auth_mode: mtls\n",
+        ));
         let names: Vec<_> = r.snapshot().into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, vec!["a".to_string(), "z".to_string()]);
     }

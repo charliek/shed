@@ -2,9 +2,9 @@
 //! `shed-mobile/lib/control/control_token_provider.dart` (itself a faithful
 //! port of the orchestrator's controlToken.ts).
 //!
-//! Caches a shed-server CONTROL token, refreshing it near expiry or on demand
-//! (`invalidate*`, called on a 401). The mint primitive is a foreign
-//! `TokenMinter` (the broker; a mock in tests) — this crate owns
+//! Caches a shed-server CONTROL credential (a client certificate), refreshing it
+//! near expiry or on demand (`invalidate*`, called on a 401). The mint primitive is a
+//! foreign `TokenMinter` (the SSH bootstrap; a mock in tests) — this crate owns
 //! only the cache/refresh/single-flight logic, so it stays pure.
 //!
 //! FSM extensions (all builder-opted, defaults preserve the pre-existing
@@ -13,50 +13,33 @@
 //!   * deterministic per-name refresh jitter ([`name_jitter`],
 //!     [`ControlTokenProvider::with_name_jitter`])
 //!   * a mint-failure cooldown ([`ControlTokenProvider::with_mint_cooldown`])
-//!   * a persisted seed token ([`ControlTokenProvider::with_seed`])
 //!   * an injectable clock ([`ControlTokenProvider::with_now`])
 //!
 //! Two unconditional semantics ported as strict improvements (§3.4):
 //!   * keep-valid-on-proactive-failure — a failed refresh mint inside the
-//!     refresh window returns the still-valid cached token instead of erroring
-//!     (`control_token_provider.dart:82-92`)
-//!   * the stale-401 guard — [`ControlTokenProvider::invalidate_if_current`]
-//!     ignores a 401 for a token already rotated past
-//!     (`control_token_provider.dart:99-105`)
+//!     refresh window returns the still-valid cached certificate instead of
+//!     erroring (`control_token_provider.dart:82-92`)
 //!
-//! Fail-closed contract (mirrors the SDK/CLI, guarded by the tests here since
-//! test mode drops the token path so e2e can't reach it): a mint failure with
-//! no still-valid cached token yields an error and the client then sends NO
-//! token — never a static downgrade.
+//! Fail-closed contract (mirrors the SDK/CLI): a mint failure with nothing usable
+//! held yields an error and the client then sends NOTHING (plan 047 U1: an mtls
+//! entry never sends a request without a certificate).
 //!
-//! # From token cache to CREDENTIAL provider (plan 001 D5)
+//! # A certificate provider (plan 001 D5, plan 047 phase 4)
 //!
-//! The same FSM now holds either shape a shed-server issues:
+//! The FSM holds one credential shape: a client certificate (`auth.mode: mtls`) bound
+//! to a key this provider generated. Token mode is gone from the clients: a bundle in
+//! any other mode is refused as a version mismatch ([`bundle_mode_refusal`]), and an
+//! `auth.mode: open` server gets no provider at all (the client presents nothing and
+//! never mints).
 //!
-//! ```text
-//! token(bearer, expiry)      — auth.mode: token (and legacy/open servers)
-//! mtls(certificate, expiry)  — auth.mode: mtls
-//! ```
+//! Every successful mint emits [`CredentialAdopted`], delivered off the provider —
+//! enqueued under its lock, run on its own dispatcher thread — so a foreign handler
+//! can neither block a mint nor re-enter the provider unsafely.
 //!
-//! Which one it holds is decided by the SERVER at each mint, never by local
-//! configuration: the provider hands the minter a fresh CSR, and adopts whichever
-//! credential comes back ([`MintedCredential`]). An operator flipping a server
-//! between token and mtls therefore needs no client reconfiguration — the next
-//! mint moves the provider (and, via [`CredentialObserver`], the app's stored
-//! entry) to the other state, in either direction.
-//!
-//! Every successful mint emits [`CredentialAdopted`], and a mint that changed the
-//! SHAPE additionally emits the derived `mode_changed` (plan 002 §7 P1). Both are
-//! delivered off the provider — enqueued under its lock, run on its own dispatcher
-//! thread — so a foreign handler can neither block a mint nor re-enter the
-//! provider unsafely.
-//!
-//! The transport above NEVER branches on the state it expects to be in and is
-//! never rebuilt: the bearer header is populated from
-//! [`Credential::bearer_token`] (empty in mtls state) and the client certificate
-//! is presented by the [`crate::tls::ClientCertResolver`] this provider owns and
-//! writes on every mint. Rotation and mode flips are writes into that shared
-//! state; the `reqwest::Client` is untouched.
+//! The transport above is never rebuilt for a credential change: the client
+//! certificate is presented by the [`crate::tls::ClientCertResolver`] this provider
+//! owns and writes on every mint. A rotation is a write into that shared state; the
+//! `reqwest::Client` is untouched.
 
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -66,7 +49,7 @@ use rustls::sign::CertifiedKey;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::certuser::{cert_user_pem, is_user_name, CertUser};
+use crate::certuser::{cert_not_after_pem, cert_user_pem, is_user_name, CertUser};
 use crate::csr::ClientKeyPair;
 use crate::http::ShedError;
 use crate::tls::{certified_key_from_pem, ClientCertResolver};
@@ -75,19 +58,16 @@ use shed_lane::text::dart_trim;
 /// Size caps on the credential exchange, in both directions — the SINGLE
 /// source of truth for every Rust consumer.
 ///
-/// A control credential is a small, bounded thing — a token, a leaf
-/// certificate, a hex serial — so a field arriving orders of magnitude larger
-/// is a bug or an attempt to make this process carry something it should not.
-/// Refusing costs one re-mint; accepting costs whatever the oversized value was
-/// for.
+/// A control credential is a small, bounded thing — a leaf certificate, a hex
+/// serial — so a field arriving orders of magnitude larger is a bug or an attempt
+/// to make this process carry something it should not. Refusing costs one re-mint;
+/// accepting costs whatever the oversized value was for.
 ///
 /// These live in `shed-core` (rather than in one of the layers above it)
 /// because every credential mapper the clients ship must enforce the SAME
-/// numbers: `shed-app`'s `credential_shape::credential_from_parts` (the
-/// embedded broker's mapper) reads these constants — a cap that differed by
-/// crate would be a cross-client divergence.
+/// numbers: `shed-source`'s `credential_from_parts` reads these constants — a cap
+/// that differed by crate would be a cross-client divergence.
 pub mod limits {
-    pub const MAX_TOKEN_BYTES: usize = 4 * 1024;
     pub const MAX_CLIENT_CERT_BYTES: usize = 64 * 1024;
     pub const MAX_CERT_SERIAL_BYTES: usize = 128;
     pub const MAX_ERROR_BYTES: usize = 4 * 1024;
@@ -96,68 +76,25 @@ pub mod limits {
     pub const MAX_CSR_BYTES: usize = 16 * 1024;
 }
 
-/// A minted control token plus its optional expiry (unix seconds). `None` expiry
-/// → only an explicit `invalidate*()` forces a refresh (mirrors `MintedToken`).
-/// A foreign minter parses the broker's ISO-8601 expiry to epoch before
-/// handing it over; the SSH-bundle path parses RFC3339 in this module instead
-/// ([`parse_token_bundle`]), and always yields `Some` — a bundle without a
-/// parseable expiry is rejected, never treated as non-expiring (plan 001 §3.5).
-#[derive(Clone, PartialEq, Eq)]
-pub struct MintedToken {
-    pub token: String,
-    pub expires_at_unix: Option<u64>,
-}
+/// The one `auth_mode` a bootstrap bundle may carry for this client (Go
+/// `sdk.AuthModeMTLS`).
+pub const BUNDLE_AUTH_MODE_MTLS: &str = "mtls";
 
-/// Redacted Debug (mirrors [`ClientKeyPair`]'s): the token IS the credential, so
-/// a derived Debug would print a live bearer into any log line, `anyhow` chain,
-/// or `{:?}` of an enclosing type — including [`MintedCredential`], which nests
-/// this. The expiry is kept: it is the field anyone debugging a credential
-/// actually needs.
-impl std::fmt::Debug for MintedToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MintedToken")
-            .field("token", &"<redacted>")
-            .field("token_len", &self.token.len())
-            .field("expires_at_unix", &self.expires_at_unix)
-            .finish()
-    }
-}
-
-/// The credential shape a shed-server issues — the wire value of a bootstrap
-/// bundle's `auth_mode`.
-///
-/// **Absent means token.** A server built before client-certificate support omits
-/// the key entirely, and so does every stored client entry written by such a
-/// build, so [`AuthMode::from_wire`] is the single place that rule is decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthMode {
-    /// A bearer token (`auth.mode: token`, and legacy/open servers).
-    Token,
-    /// A client certificate bound to a key this process generated
-    /// (`auth.mode: mtls`).
-    Mtls,
-}
-
-impl AuthMode {
-    /// The wire/config literal (`"token"` / `"mtls"`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AuthMode::Token => "token",
-            AuthMode::Mtls => "mtls",
-        }
-    }
-
-    /// Decode a wire/config value. `None`, `""`, and any UNRECOGNIZED value all
-    /// decode as [`AuthMode::Token`] — matching Go's `sdk.Bundle.Mode`: an unknown
-    /// future mode is not something this client can act on, and treating it as
-    /// mtls (the branch that expects a certificate) would fail more confusingly
-    /// than treating it as the shape whose fields are actually populated.
-    pub fn from_wire(raw: Option<&str>) -> Self {
-        match raw.map(str::trim) {
-            Some("mtls") => AuthMode::Mtls,
-            _ => AuthMode::Token,
-        }
-    }
+/// The refusal of a bootstrap bundle whose `auth_mode` is not `mtls` (plan 047 §2): a
+/// server that answered with a bearer token (absent, `token`, `secure`), with nothing
+/// this client can present (`open`), or with a mode it does not know. `auth_mode` is
+/// the bundle's value as it came; absent or empty is shown as `(no auth_mode)`, any
+/// other value quoted and escaped (it is the server's text).
+pub fn bundle_mode_refusal(auth_mode: Option<&str>) -> String {
+    let shown = match auth_mode.filter(|m| !m.is_empty()) {
+        None => "(no auth_mode)".to_string(),
+        Some(m) => format!("(auth_mode {m:?})"),
+    };
+    format!(
+        "the server answered the bootstrap with a credential this client does not use \
+         {shown}: the server and client versions do not match; this client enrols client \
+         certificates only (auth.mode: mtls, shed-server 0.10.0 or later)"
+    )
 }
 
 /// A client certificate issued for the CSR the provider submitted. The matching
@@ -174,191 +111,84 @@ pub struct MintedCertificate {
     pub expires_at_unix: Option<u64>,
 }
 
-/// What a mint returns — the SERVER's choice of credential shape, not the
-/// client's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MintedCredential {
-    Token(MintedToken),
-    Certificate(MintedCertificate),
-}
-
-impl MintedCredential {
-    pub fn mode(&self) -> AuthMode {
-        match self {
-            MintedCredential::Token(_) => AuthMode::Token,
-            MintedCredential::Certificate(_) => AuthMode::Mtls,
-        }
-    }
-}
-
-/// What the provider hands a minter for one mint attempt.
-///
-/// It carries the base64 CSR when — and only when — the minter advertised
-/// [`TokenMinter::supports_mtls`]. A minter that cannot enroll never pays for a
-/// keypair generation it would ignore, and a server that answers a CSR-less
-/// bootstrap in mtls mode returns its explicit "upgrade" error rather than a
-/// certificate this client could not use.
-#[derive(Clone, Debug, Default)]
+/// What the provider hands a minter for one mint attempt: the base64 CSR of the
+/// keypair the provider just generated. Every mint carries one.
+#[derive(Clone, Debug)]
 pub struct CredentialRequest {
-    csr_base64: Option<String>,
+    csr_base64: String,
 }
 
 impl CredentialRequest {
-    /// The `csr=<base64 std DER>` argument value for the `_bootstrap` request
-    /// line, or `None` for a token-only mint.
-    pub fn csr_base64(&self) -> Option<&str> {
-        self.csr_base64.as_deref()
+    /// The `csr=<base64 std DER>` argument value for the `_bootstrap` request line.
+    pub fn csr_base64(&self) -> &str {
+        &self.csr_base64
     }
 
     /// Build a request carrying `csr_base64`.
     ///
     /// Production never calls this — the provider constructs the request from the
     /// keypair it just generated, which is what keeps the private half here. It
-    /// exists for the foreign minters' own tests (the embedded broker adapter, the
+    /// exists for the foreign minters' own tests (the desktop's mint adapter, the
     /// mobile bridge): asserting "the CSR I was handed is the one I relayed" is the
     /// property that proves a bridge generated no second keypair, and it should not
     /// require standing up a whole provider to state. The CSR is public material,
     /// so a constructor for it widens nothing.
     pub fn with_csr(csr_base64: impl Into<String>) -> Self {
         Self {
-            csr_base64: Some(csr_base64.into()),
+            csr_base64: csr_base64.into(),
         }
     }
 }
 
-/// The mint primitive: request a fresh CONTROL credential for `server`.
-/// Implemented by the embedded broker, the mobile bridge, or a test mock. A failure (Err) is fail-closed — the provider
-/// surfaces it and the caller sends no credential.
-///
-/// **Extending an implementation for mtls** (plan 001 D5): override
-/// [`Self::supports_mtls`] to return `true` and [`Self::mint_credential`] to run
-/// the bootstrap with the request's `csr=` argument appended, returning whatever
-/// the bundle carried. Implementations that do neither keep working unchanged —
-/// the default `mint_credential` delegates to [`Self::mint`] and wraps the token,
-/// which is the entire token-mode fleet's behavior today.
+/// The mint primitive: request a client certificate for `server`, for the CSR in
+/// `req`. Implemented by the SSH-bootstrap adapter, the mobile bridge, or a test
+/// mock. A failure (Err) is fail-closed — the provider surfaces it and the caller
+/// sends nothing.
 #[async_trait::async_trait]
 pub trait TokenMinter: Send + Sync {
-    async fn mint(&self, server: &str) -> Result<MintedToken, ShedError>;
-
-    /// Can this minter carry a CSR to the server and a certificate back?
-    ///
-    /// Default `false`: a token-only minter. This is a capability advertisement,
-    /// not a preference — an mtls-capable minter still receives whatever the
-    /// server chooses to issue.
-    fn supports_mtls(&self) -> bool {
-        false
-    }
-
-    /// Mint whatever credential the server issues for `req`.
-    ///
-    /// The default implementation ignores the request (it can only be empty for a
-    /// minter that did not advertise mtls) and wraps [`Self::mint`].
     async fn mint_credential(
         &self,
         server: &str,
         req: &CredentialRequest,
-    ) -> Result<MintedCredential, ShedError> {
-        let _ = req;
-        self.mint(server).await.map(MintedCredential::Token)
-    }
+    ) -> Result<MintedCertificate, ShedError>;
 }
 
 /// What the provider adopted, emitted after EVERY successful mint — plan 002 §7
-/// P1's `credential_adopted`, the persistence primitive every client bridge hangs
-/// its stored-entry write on.
+/// P1's `credential_adopted`.
 ///
-/// # What it carries, and what it deliberately does not
-///
-/// The mint outcome minus everything a consumer has no business holding:
-///   * `server` + `mode` + `expires_at_unix` — enough to persist a learned
-///     `auth_mode` and to render "renews at …" in a UI;
-///   * `token` — populated in [`AuthMode::Token`] ONLY, because the token IS the
-///     credential there and the consumer's store is the sanctioned home for it
-///     (mobile's `ServerRecord` seed);
-///   * in [`AuthMode::Mtls`], NOTHING that could authenticate: no certificate, no
-///     serial, and above all no private key. The key never leaves the provider
-///     (plan 001 D6 / 002 §7 P3), and a certificate without it is useless, so
-///     shipping either across a foreign boundary would buy a consumer nothing
-///     while widening the surface an audit has to reason about.
-#[derive(Clone, PartialEq, Eq)]
+/// It carries nothing that could authenticate: no certificate, no serial, and above
+/// all no private key. The key never leaves the provider (plan 001 D6 / 002 §7 P3),
+/// and a certificate without it is useless, so shipping either across a foreign
+/// boundary would buy a consumer nothing while widening the surface an audit has to
+/// reason about.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialAdopted {
     /// The server name this provider was constructed for.
     pub server: String,
-    /// The shape just adopted.
-    pub mode: AuthMode,
     /// Unix seconds; `None` for a credential the minter reported no expiry for.
     pub expires_at_unix: Option<u64>,
-    /// The bearer token — `Some` in [`AuthMode::Token`], ALWAYS `None` in
-    /// [`AuthMode::Mtls`].
-    pub token: Option<String>,
-}
-
-/// Redacted Debug, for the same reason [`MintedToken`]'s is: the event travels to
-/// app-layer code that logs liberally, and in token mode it holds a live bearer.
-impl std::fmt::Debug for CredentialAdopted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CredentialAdopted")
-            .field("server", &self.server)
-            .field("mode", &self.mode)
-            .field("expires_at_unix", &self.expires_at_unix)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
 }
 
 /// Notified about the provider's credential adoptions — plan 002 §7 P1.
 ///
-/// The app layer owns persistence (writing `auth_mode`, and on mobile the token,
-/// into its stored entry); the provider owns correctness. A client that misses an
-/// event pays one re-learn on next launch and nothing more — no behavior here
-/// depends on the write succeeding.
-///
 /// # Delivery contract (read before implementing)
 ///
-/// Both callbacks run on the provider's own dispatcher THREAD, in emission order,
+/// The callback runs on the provider's own dispatcher THREAD, in emission order,
 /// with NO provider lock held and nothing of the provider's on the stack:
 ///   * a handler may block for as long as it likes — it delays only later events,
 ///     never a mint (the mint path enqueues and returns);
 ///   * a handler may call back into the provider it was registered on without
 ///     deadlocking (it is not re-entrancy — the mint that produced the event has
 ///     already released the lock and returned to its caller);
-///   * the callbacks are consequently ASYNCHRONOUS with respect to the
-///     `credential()` call that produced them: a test (or a UI) that must see an
+///   * the callback is consequently ASYNCHRONOUS with respect to the
+///     `credential()` call that produced it: a test (or a UI) that must see an
 ///     event waits for it rather than reading immediately after the mint returns.
 pub trait CredentialObserver: Send + Sync {
     /// A mint succeeded and the provider adopted `event`'s credential. Fires on
-    /// EVERY successful mint — including a plain rotation that changed nothing but
-    /// the credential's value.
+    /// EVERY successful mint, a plain rotation included.
     fn on_credential_adopted(&self, event: &CredentialAdopted) {
         let _ = event;
     }
-
-    /// The DERIVED transition event (plan 001 D5's `mode_changed`): the provider
-    /// adopted a credential of a different shape than the one it last ANNOUNCED,
-    /// in either direction. Emitted from the same queue as
-    /// [`Self::on_credential_adopted`] and always immediately after it, so a
-    /// consumer that handles both sees the adoption first.
-    ///
-    /// "Last announced" rather than "last cached" is what makes it a transition
-    /// event: an invalidation (a 401, a refused certificate) drops the cached
-    /// credential, and the re-mint that follows almost always lands on the SAME
-    /// shape — a rotation, which this event must stay silent for.
-    fn on_mode_changed(&self, server: &str, mode: AuthMode) {
-        let _ = (server, mode);
-    }
-}
-
-/// One queued observer notification: the adoption, plus whether this adoption was
-/// also a mode TRANSITION.
-///
-/// The transition is decided by the provider (which knows the shape it last
-/// announced, and knows a seeded credential was never announced at all because its
-/// consumer supplied it) rather than by the dispatcher, which could only infer it
-/// from the event stream and would report a spurious flip for the first mint after
-/// a seed of the same shape.
-struct Emission {
-    event: CredentialAdopted,
-    mode_changed: bool,
 }
 
 /// The non-blocking delivery seam (plan 002 §7 P1): the provider ENQUEUES under
@@ -366,45 +196,41 @@ struct Emission {
 ///
 /// # Why a thread and not a task
 ///
-/// [`CredentialObserver`]'s callbacks are synchronous and foreign — a Dart
-/// `StreamSink`, a UI store's mutex. Any of them may
-/// block. Delivering them from a `tokio::spawn`ed task would put that block on a
-/// runtime worker, and on a current-thread runtime (which is what a test, and any
-/// embedder that builds one, gets) it would stall the entire executor — including
-/// the mint path this design exists to protect. A thread is the only delivery
-/// vehicle whose worst case is "this observer falls behind".
+/// [`CredentialObserver`]'s callback is synchronous and foreign — a Dart
+/// `StreamSink`, a UI store's mutex. Any of them may block. Delivering them from a
+/// `tokio::spawn`ed task would put that block on a runtime worker, and on a
+/// current-thread runtime (which is what a test, and any embedder that builds one,
+/// gets) it would stall the entire executor — including the mint path this design
+/// exists to protect. A thread is the only delivery vehicle whose worst case is
+/// "this observer falls behind".
 ///
 /// The thread is started only when an observer is registered ([`with_observer`]),
 /// so a provider without one pays nothing, and it exits when the provider is
 /// dropped (the channel closes and the `for` loop ends — after the callback
 /// currently in flight returns). That last clause is the observer CONTRACT: a
 /// handler may block briefly, but it must return. A handler that never returns
-/// pins this thread, the observer, and any queued emissions (token values
-/// included) for the life of the process — the design trades that bounded,
-/// foreign-bug-only leak for the guarantee that no handler can ever stall the
-/// mint path or the async runtime. If the thread cannot be spawned at all — a
-/// process out of thread handles — the provider keeps working and simply emits
-/// no events, which is the same degradation a consumer already tolerates when
-/// it misses one.
+/// pins this thread, the observer, and any queued emissions for the life of the
+/// process — the design trades that bounded, foreign-bug-only leak for the
+/// guarantee that no handler can ever stall the mint path or the async runtime. If
+/// the thread cannot be spawned at all — a process out of thread handles — the
+/// provider keeps working and simply emits no events, which is the same
+/// degradation a consumer already tolerates when it misses one.
 ///
 /// [`with_observer`]: ControlTokenProvider::with_observer
 struct CredentialEvents {
-    tx: std::sync::mpsc::Sender<Emission>,
+    tx: std::sync::mpsc::Sender<CredentialAdopted>,
 }
 
 impl CredentialEvents {
     fn start(observer: Arc<dyn CredentialObserver>) -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<Emission>();
+        let (tx, rx) = std::sync::mpsc::channel::<CredentialAdopted>();
         std::thread::Builder::new()
             // Linux caps thread names at 15 bytes; keep it inside that so the name
             // survives into `ps`/Instruments where it is actually useful.
             .name("shed-credevent".into())
             .spawn(move || {
-                for em in rx {
-                    observer.on_credential_adopted(&em.event);
-                    if em.mode_changed {
-                        observer.on_mode_changed(&em.event.server, em.event.mode);
-                    }
+                for event in rx {
+                    observer.on_credential_adopted(&event);
                 }
             })
             .ok()
@@ -414,117 +240,43 @@ impl CredentialEvents {
     /// Enqueue one notification. Never blocks and never fails loudly: a receiver
     /// that has gone away (only possible if the dispatcher thread panicked inside
     /// a foreign handler) must not turn into a mint failure.
-    fn emit(&self, em: Emission) {
-        let _ = self.tx.send(em);
+    fn emit(&self, event: CredentialAdopted) {
+        let _ = self.tx.send(event);
     }
 }
 
 /// The credential a request should present — the public snapshot of the
-/// provider's state. Deliberately carries NO private key: the key lives only
-/// inside the provider and inside the rustls resolver it feeds.
-#[derive(Clone, Default, PartialEq, Eq)]
+/// provider's state: a client certificate. Deliberately carries NO private key:
+/// the key lives only inside the provider and inside the rustls resolver it feeds.
+/// The certificate PEM is public material and the serial is the rotation-visible
+/// identity, so a derived `Debug` leaks nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credential {
-    /// `None` when nothing is held at all (fresh provider, or a mint that never
-    /// succeeded).
-    pub mode: Option<AuthMode>,
-    /// Bearer token; meaningful only in [`AuthMode::Token`].
-    pub token: String,
-    /// PEM leaf; meaningful only in [`AuthMode::Mtls`].
+    /// PEM leaf; empty when nothing is held.
     pub cert_pem: String,
-    /// Issued certificate serial (mtls only) — the rotation-visible identity.
+    /// Issued certificate serial — the rotation-visible identity.
     pub cert_serial: String,
     /// Unix seconds; `None` means "never proactively re-mint".
     pub expires_at_unix: Option<u64>,
 }
 
-/// Redacted Debug (mirrors [`ClientKeyPair`]'s). `Credential` is the value that
-/// travels furthest — it is returned to callers, held by the request path, and
-/// captured in retry-decision logs — so a derived Debug is the most likely place
-/// for a live bearer token to escape. The certificate PEM is public material and
-/// the serial is the rotation-visible identity, so both stay readable; only the
-/// token is withheld.
-impl std::fmt::Debug for Credential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credential")
-            .field("mode", &self.mode)
-            .field("token", &"<redacted>")
-            .field("token_len", &self.token.len())
-            .field("cert_pem_len", &self.cert_pem.len())
-            .field("cert_serial", &self.cert_serial)
-            .field("expires_at_unix", &self.expires_at_unix)
-            .finish()
-    }
-}
-
 impl Credential {
-    /// The token to send in an `Authorization` header, or `None` when this
-    /// credential is not a bearer token.
-    ///
-    /// The mode gate is load-bearing, not tidiness: in mtls mode the server never
-    /// reads the header, so a client that kept sending a stale bearer alongside
-    /// its certificate would be shipping a live credential to an endpoint that
-    /// ignores it — pure downside.
-    pub fn bearer_token(&self) -> Option<&str> {
-        match self.mode {
-            Some(AuthMode::Token) if !self.token.is_empty() => Some(&self.token),
-            _ => None,
-        }
-    }
-
     /// Does this credential have anything to present?
     ///
-    /// The default (nothing held) is NOT usable, and neither is a mode whose
-    /// payload is missing — the shape a stored entry degrades to when its
-    /// certificate files are gone or an older client stripped its fields. Both
-    /// mean the same thing to a request: it goes out unauthenticated and a server
-    /// that demands a credential refuses it. This is what the provider keys its
+    /// The default (nothing held) is NOT usable. This is what the provider keys its
     /// "mint before the first request" decision on, because expiry cannot express
     /// it: a credential you never had has no expiry to be near (Go parity —
     /// `clienttoken.Credential.Usable`).
     pub fn usable(&self) -> bool {
-        match self.mode {
-            Some(AuthMode::Token) => !self.token.is_empty(),
-            Some(AuthMode::Mtls) => !self.cert_pem.is_empty(),
-            None => false,
-        }
+        !self.cert_pem.is_empty()
     }
 
-    /// The identity a reactive invalidation compares against: the token string in
-    /// token state, the certificate serial in mtls state. Two credentials with the
-    /// same identity are the same credential.
-    ///
-    /// # It is VALUE identity, not a generation counter — deliberately
-    ///
-    /// A generation counter ("is the cache still on the mint I used?") would be
-    /// strictly more precise, and it is not adopted because the two places this is
-    /// consulted both want the value:
-    ///
-    ///   * the retry-skip in `http::Client::request` asks "would re-sending
-    ///     change anything?" — a re-mint that returns a byte-identical token
-    ///     would be refused identically, so treating it as the same credential is
-    ///     the CORRECT answer and a generation counter would give the wrong one
-    ///     (a pointless retry);
-    ///   * [`ControlTokenProvider::invalidate_if_current_credential`] asks "is
-    ///     what I hold the thing the server refused?" — for a re-issued identical
-    ///     token the answer is materially yes, whatever generation it came from.
-    ///
-    /// The two shapes a value cannot distinguish are covered:
-    ///   * a certificate issued WITHOUT a serial has no identity at all, so the
-    ///     caller treats an empty identity as "always invalidate";
-    ///   * and in mtls state attribution is skipped entirely now (see
-    ///     `invalidate_if_current_credential`), so a missing serial cannot
-    ///     produce a missed invalidation there in the first place.
-    ///
-    /// The residue is a TOKEN-state stale-401 for a token that was rotated away
-    /// and then re-minted to the identical string; it invalidates where a
-    /// generation counter would not, which costs one mint and is the safe
-    /// direction. Threading a real generation would mean putting it on this
-    /// public struct and through every construction site for that single case.
+    /// The identity the retry-skip in `http::Client` compares: the certificate
+    /// serial. Two credentials with the same serial are the same credential, so a
+    /// re-mint that returns the same one would be refused identically and is not
+    /// retried.
     pub(crate) fn identity(&self) -> &str {
-        match self.mode {
-            Some(AuthMode::Mtls) => &self.cert_serial,
-            _ => &self.token,
-        }
+        &self.cert_serial
     }
 }
 
@@ -540,7 +292,7 @@ const REFRESH_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 /// stored and replayed to later callers. The immediate caller of the failing
 /// mint still receives the minter's real error (matching the pre-existing
 /// propagation and Dart's rethrow, `control_token_provider.dart:149`).
-const MINT_FAILED_REDACTED: &str = "control token mint failed";
+const MINT_FAILED_REDACTED: &str = "control certificate mint failed";
 
 /// The wait after a held-user refusal ([`held_user_refusal`]) before this provider asks
 /// for another certificate (plan 037 A23): the first refusal waits this long, each
@@ -706,8 +458,8 @@ enum LastError {
 enum AdoptFailure {
     /// The certificate is for the wrong user, or names none ([`held_user_refusal`]).
     Refused(String),
-    /// Any other failure (the key does not match, the certificate cannot be read, an
-    /// empty token): its text is returned to the immediate caller and never kept.
+    /// Any other failure (the key does not match, the certificate cannot be read):
+    /// its text is returned to the immediate caller and never kept.
     Other(ShedError),
 }
 
@@ -733,10 +485,12 @@ impl CredentialFailure {
 /// A minted credential that passed every check, ready to be stored.
 struct Adopted {
     cred: Credential,
-    keypair: Option<Arc<ClientKeyPair>>,
-    certified: Option<Arc<CertifiedKey>>,
-    /// The user the certificate names (`None` for a token).
-    user: Option<CertUser>,
+    keypair: Arc<ClientKeyPair>,
+    certified: Arc<CertifiedKey>,
+    /// The leaf's own NotAfter (unix seconds).
+    leaf_not_after: u64,
+    /// The user the certificate names.
+    user: CertUser,
 }
 
 /// Deterministic per-name jitter in `[0, max_ms)` — stable across restarts, no
@@ -760,8 +514,9 @@ pub fn name_jitter(name: &str, max_ms: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// SSH token-bundle parsing (plan 001 §3.5) — fail-closed ports of mobile's
-// `token_bundle.dart` (itself a port of the orchestrator's controlToken.ts).
+// SSH bootstrap-bundle parsing (plan 001 §3.5) — fail-closed ports of mobile's
+// `token_bundle.dart` (itself a port of the orchestrator's controlToken.ts),
+// certificate-only since plan 047 phase 4.
 //
 // Sibling, NOT a duplicate: `shed-source/src/bootstrap.rs:decode_bundle` also
 // decodes a `_bootstrap` bundle, but with Go-parity semantics — expiry is
@@ -771,67 +526,52 @@ pub fn name_jitter(name: &str, max_ms: u64) -> u64 {
 // shed-source (the dependency direction is source → core).
 // ---------------------------------------------------------------------------
 
-/// Fail-closed rejection of an SSH `_bootstrap` token bundle. Mirrors the
-/// mobile error codes (`app_error.dart`): `SHED_AUTH_EXPIRED`,
-/// `SHED_TLS_PIN_MISMATCH`, `SHED_TLS_PIN_MISSING`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Fail-closed rejection of an SSH `_bootstrap` bundle. Mirrors the mobile error
+/// codes (`app_error.dart`): `SHED_AUTH_EXPIRED`, `SHED_TLS_PIN_MISMATCH`,
+/// `SHED_TLS_PIN_MISSING`, plus the version-mismatch refusal of a bundle that is not
+/// a certificate.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TokenBundleError {
-    /// Bad JSON, non-`control` scope, empty token, or a missing / unparseable
-    /// / pre-epoch `expires_at` (mobile `SHED_AUTH_EXPIRED`).
-    #[error("control token bundle rejected: expired or malformed (SHED_AUTH_EXPIRED)")]
+    /// Bad JSON, non-`control` scope, no usable certificate, or a missing /
+    /// unparseable / pre-epoch `expires_at` (mobile `SHED_AUTH_EXPIRED`).
+    #[error("control bundle rejected: expired or malformed (SHED_AUTH_EXPIRED)")]
     AuthExpired,
     /// The bundle's TLS fingerprint differs from the already-configured pin —
     /// a trust-model change we refuse to make silently
     /// (mobile `SHED_TLS_PIN_MISMATCH`).
-    #[error("control token bundle TLS fingerprint does not match the configured pin (SHED_TLS_PIN_MISMATCH)")]
+    #[error(
+        "control bundle TLS fingerprint does not match the configured pin (SHED_TLS_PIN_MISMATCH)"
+    )]
     PinMismatch,
     /// The bundle omits a well-formed TLS fingerprint where one is REQUIRED
     /// (the add-server flow, [`parse_control_bundle`]; mobile
     /// `SHED_TLS_PIN_MISSING`).
-    #[error("control token bundle omits a valid tls_cert_fingerprint (SHED_TLS_PIN_MISSING)")]
+    #[error("control bundle omits a valid tls_cert_fingerprint (SHED_TLS_PIN_MISSING)")]
     PinMissing,
+    /// The bundle's `auth_mode` is not `mtls` ([`bundle_mode_refusal`]'s text): the
+    /// server and client versions do not match.
+    #[error("{0}")]
+    VersionMismatch(String),
+    /// An mtls bundle that also carries a bearer token (`token` or `token_id`): a
+    /// server that does not know its own mode. Refused, never half-read.
+    #[error("control bundle carries a bearer token beside its certificate; refused")]
+    CarriesToken,
 }
 
-/// The full `_bootstrap control` bundle (token + TLS pin + https port), used by
+/// The full `_bootstrap control` bundle (certificate + TLS pin + https port), used by
 /// the add-server flow, which bootstraps the TLS pin from this SSH-delivered
-/// value (the SSH channel is host-key-pinned). Stricter than
-/// [`parse_token_bundle`]: the fingerprint and a positive `https_port` are
-/// REQUIRED. Port of `token_bundle.dart:66-78`.
-#[derive(Clone, PartialEq, Eq)]
+/// value (the SSH channel is host-key-pinned). The fingerprint and a positive
+/// `https_port` are REQUIRED. Port of `token_bundle.dart:66-78`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlBundle {
-    /// The credential shape the server issued. ABSENT `auth_mode` decodes as
-    /// [`AuthMode::Token`] — a pre-mtls server omits the key entirely, and this is
-    /// what keeps a new client working against a released server (plan 001 D4,
-    /// compat matrix leg 4).
-    pub auth_mode: AuthMode,
-    /// Bearer token; empty in mtls mode (the bundle carries no token at all).
-    pub token: String,
-    /// PEM client certificate; empty in token mode.
+    /// PEM client certificate.
     pub client_cert: String,
-    /// Issued certificate serial, lower-case hex; empty in token mode.
+    /// Issued certificate serial, lower-case hex.
     pub cert_serial: String,
     pub expires_at_unix: u64,
     /// Canonical `sha256:<lowercase hex>` leaf-cert pin (`fingerprint.dart:5-8`).
     pub tls_cert_fingerprint: String,
     pub https_port: u16,
-}
-
-/// Redacted Debug, for the same reason as [`MintedToken`]'s: a decoded bundle
-/// holds the live bearer token in token mode, and the add-server flow logs
-/// liberally around it.
-impl std::fmt::Debug for ControlBundle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ControlBundle")
-            .field("auth_mode", &self.auth_mode)
-            .field("token", &"<redacted>")
-            .field("token_len", &self.token.len())
-            .field("client_cert_len", &self.client_cert.len())
-            .field("cert_serial", &self.cert_serial)
-            .field("expires_at_unix", &self.expires_at_unix)
-            .field("tls_cert_fingerprint", &self.tls_cert_fingerprint)
-            .field("https_port", &self.https_port)
-            .finish()
-    }
 }
 
 /// Canonical TLS pin form: `sha256:` + lowercase hex of SHA-256(DER leaf) —
@@ -840,78 +580,15 @@ impl std::fmt::Debug for ControlBundle {
 static RE_TLS_FINGERPRINT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap());
 
-/// Validate an SSH bootstrap bundle (one JSON line) into a [`MintedToken`],
-/// failing closed. Rule-for-rule port of `token_bundle.dart:29-60`
-/// (`parseTokenBundle`):
-///   * bad JSON, a non-object, non-`control` scope, an empty/whitespace
-///     token, or a missing/unparseable `expires_at` →
-///     [`TokenBundleError::AuthExpired`]
-///   * a minted `tls_cert_fingerprint` that is malformed or differs from an
-///     already-configured `expected_pin` → [`TokenBundleError::PinMismatch`]
-///     (a trust-model change we refuse to make silently)
-///
-/// When `expected_pin` is `Some`, a present bundle fingerprint must match; an
-/// ABSENT one (or a non-string value) is tolerated — the bundle still arrived
-/// over a host-key-pinned SSH channel (`token_bundle.dart:25-28,45-52`). The
-/// add-server flow additionally requires the pin — that is
-/// [`parse_control_bundle`]. `expected_pin` must already be in canonical
-/// lowercase `sha256:<hex>` form (mobile stores it canonicalized).
-///
-/// The result's `expires_at_unix` is always `Some` — elsewhere in this module
-/// `None` means non-expiring, but the bundle parse REJECTS an absent expiry
-/// instead (plan 001 §3.5). One deliberate divergence from Dart: mobile keeps
-/// the parsed expiry as a signed `DateTime`, while `MintedToken` carries
-/// `u64` unix seconds — a PRE-EPOCH (negative) expiry therefore maps to
-/// [`TokenBundleError::AuthExpired`] here. Justified fail-closed: a control
-/// token that expired before 1970 is already expired / nonsensical, and no
-/// live mint emits one.
-pub fn parse_token_bundle(
-    stdout: &str,
-    expected_pin: Option<&str>,
-) -> Result<MintedToken, TokenBundleError> {
-    let raw: Value = serde_json::from_str(stdout).map_err(|_| TokenBundleError::AuthExpired)?;
-    let obj = raw.as_object().ok_or(TokenBundleError::AuthExpired)?;
-
-    if obj.get("scope").and_then(Value::as_str) != Some("control") {
-        return Err(TokenBundleError::AuthExpired);
-    }
-
-    // Dart-set trim ([`dart_trim`]): Dart's `String.trim()` strips U+FEFF
-    // (BOM) where Rust's `str::trim` does not — a BOM-only token must fail
-    // closed here exactly as it does on mobile (`token_bundle.dart:42-43`).
-    let token = dart_trim(
-        obj.get("token")
-            .and_then(Value::as_str)
-            .ok_or(TokenBundleError::AuthExpired)?,
-    );
-    if token.is_empty() {
-        return Err(TokenBundleError::AuthExpired);
-    }
-
-    // Conditional/tolerant pin check (`token_bundle.dart:45-52`): only when a
-    // pin is configured AND the bundle carries a string fingerprint.
-    if let Some(pin) = expected_pin {
-        if let Some(minted_fp) = obj.get("tls_cert_fingerprint").and_then(Value::as_str) {
-            let minted = dart_trim(minted_fp).to_lowercase();
-            if !RE_TLS_FINGERPRINT.is_match(&minted) || minted != pin {
-                return Err(TokenBundleError::PinMismatch);
-            }
-        }
-    }
-
-    let expires_at_unix = require_expiry_unix(obj)?;
-
-    Ok(MintedToken {
-        token: token.to_string(),
-        expires_at_unix: Some(expires_at_unix),
-    })
-}
-
 /// Parse the full `_bootstrap control` bundle for the add-server flow. Rule-
-/// for-rule port of `token_bundle.dart:80-118` (`parseControlBundle`) —
-/// STRICTER than [`parse_token_bundle`]:
-///   * JSON / object / `scope == "control"` / non-blank token / required
-///     parseable `expires_at` → [`TokenBundleError::AuthExpired`] on failure
+/// for-rule port of `token_bundle.dart:80-118` (`parseControlBundle`), for the one
+/// shape this client uses:
+///   * JSON / object / `scope == "control"` → [`TokenBundleError::AuthExpired`]
+///   * `auth_mode` other than `mtls` → [`TokenBundleError::VersionMismatch`]; a
+///     `token` or `token_id` beside the certificate →
+///     [`TokenBundleError::CarriesToken`]
+///   * a `client_cert` that is not a PEM certificate, or a missing / unparseable
+///     `expires_at` → [`TokenBundleError::AuthExpired`]
 ///   * `tls_cert_fingerprint` REQUIRED: not a string, or malformed after
 ///     trim+lowercase → [`TokenBundleError::PinMissing`]; well-formed but
 ///     different from a `Some` `expected_pin` →
@@ -919,13 +596,9 @@ pub fn parse_token_bundle(
 ///   * `https_port` REQUIRED: not an integer or outside `1..=65535` →
 ///     [`TokenBundleError::AuthExpired`]
 ///
-/// Same pre-epoch-expiry divergence as [`parse_token_bundle`] (see its doc).
-///
-/// mtls (plan 001 D4): when `auth_mode` is `"mtls"` the bundle carries a
-/// `client_cert` PEM instead of a token, and the token rules above are replaced
-/// by "the certificate must be a non-empty PEM CERTIFICATE block". Everything
-/// else — scope, required pin, required `https_port`, required expiry — is
-/// identical, because those describe the SERVER, not the credential.
+/// A PRE-EPOCH expiry maps to [`TokenBundleError::AuthExpired`] (mobile keeps a
+/// signed `DateTime`; this keeps `u64` unix seconds — a credential that expired
+/// before 1970 is nonsensical, and no live mint emits one).
 pub fn parse_control_bundle(
     stdout: &str,
     expected_pin: Option<&str>,
@@ -937,8 +610,7 @@ pub fn parse_control_bundle(
         return Err(TokenBundleError::AuthExpired);
     }
 
-    let auth_mode = AuthMode::from_wire(obj.get("auth_mode").and_then(Value::as_str));
-    let (token, client_cert, cert_serial) = credential_fields(obj, auth_mode)?;
+    let (client_cert, cert_serial) = certificate_fields(obj)?;
 
     let fp = dart_trim(
         obj.get("tls_cert_fingerprint")
@@ -969,8 +641,6 @@ pub fn parse_control_bundle(
     let expires_at_unix = require_expiry_unix(obj)?;
 
     Ok(ControlBundle {
-        auth_mode,
-        token,
         client_cert,
         cert_serial,
         expires_at_unix,
@@ -979,65 +649,61 @@ pub fn parse_control_bundle(
     })
 }
 
-/// The credential half of a bundle, per mode: `(token, client_cert, cert_serial)`.
+/// The credential half of a bundle: `(client_cert, cert_serial)`.
 ///
-/// Token mode keeps the exact pre-existing rules (Dart-trimmed, non-blank, else
-/// [`TokenBundleError::AuthExpired`]). mtls mode requires a `client_cert` that
-/// actually looks like a PEM certificate — a bundle claiming mtls with no usable
-/// certificate is rejected rather than adopted as an empty credential that would
-/// fail every later handshake with no explanation.
-fn credential_fields(
+/// The private wire view (plan 047 U4): the legacy token fields are still looked at
+/// here, before the certificate-only value is built. The mode must be exactly `mtls`
+/// (anything else, absent included, is the version-mismatch refusal); a `token` or
+/// `token_id` beside the certificate is refused; and the `client_cert` must look like
+/// a PEM certificate — a bundle claiming mtls with no usable certificate is rejected
+/// rather than adopted as an empty credential that would fail every later handshake
+/// with no explanation.
+fn certificate_fields(
     obj: &serde_json::Map<String, Value>,
-    mode: AuthMode,
-) -> Result<(String, String, String), TokenBundleError> {
-    match mode {
-        AuthMode::Token => {
-            // Dart-set trim (BOM parity, `token_bundle.dart:90-93`).
-            let token = dart_trim(
-                obj.get("token")
-                    .and_then(Value::as_str)
-                    .ok_or(TokenBundleError::AuthExpired)?,
-            );
-            if token.is_empty() {
-                return Err(TokenBundleError::AuthExpired);
-            }
-            Ok((token.to_string(), String::new(), String::new()))
-        }
-        AuthMode::Mtls => {
-            let cert = obj
-                .get("client_cert")
-                .and_then(Value::as_str)
-                .ok_or(TokenBundleError::AuthExpired)?;
-            if crate::csr::pem_decode(crate::csr::PEM_LABEL_CERTIFICATE, cert).is_err() {
-                return Err(TokenBundleError::AuthExpired);
-            }
-            let serial = obj
-                .get("cert_serial")
-                .and_then(Value::as_str)
-                .map(dart_trim)
-                .unwrap_or_default()
-                .to_string();
-            Ok((String::new(), cert.to_string(), serial))
-        }
+) -> Result<(String, String), TokenBundleError> {
+    let mode = obj.get("auth_mode").and_then(Value::as_str);
+    if mode != Some(BUNDLE_AUTH_MODE_MTLS) {
+        return Err(TokenBundleError::VersionMismatch(bundle_mode_refusal(mode)));
     }
+    let carries = |key: &str| match obj.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !dart_trim(s).is_empty(),
+        Some(_) => true,
+    };
+    if carries("token") || carries("token_id") {
+        return Err(TokenBundleError::CarriesToken);
+    }
+    let cert = obj
+        .get("client_cert")
+        .and_then(Value::as_str)
+        .ok_or(TokenBundleError::AuthExpired)?;
+    if crate::csr::pem_decode(crate::csr::PEM_LABEL_CERTIFICATE, cert).is_err() {
+        return Err(TokenBundleError::AuthExpired);
+    }
+    let serial = obj
+        .get("cert_serial")
+        .and_then(Value::as_str)
+        .map(dart_trim)
+        .unwrap_or_default()
+        .to_string();
+    Ok((cert.to_string(), serial))
 }
 
-/// Decode one `_bootstrap` bundle into the credential the provider should adopt.
+/// Decode one `_bootstrap` bundle into the certificate the provider should adopt.
 ///
 /// The MINT-path parse, sibling to [`parse_control_bundle`]'s add-server parse:
 /// the TLS pin and `https_port` are already known here (the transport exists), so
 /// only the credential and its expiry are required. `expected_pin`, when given,
 /// is still enforced against a PRESENT fingerprint — a mid-life re-pin is a
 /// trust-model change this client refuses to make silently — while an absent one
-/// is tolerated, exactly as [`parse_token_bundle`] does.
+/// is tolerated (the bundle arrived over a host-key-pinned SSH channel).
 ///
-/// This is the decoder a foreign minter (the mobile mint sink, the broker's SSH
-/// bootstrap) runs over the raw bundle line to
-/// produce a [`MintedCredential`].
+/// This is the decoder a foreign minter (the mobile mint sink) runs over the raw
+/// bundle line to produce a [`MintedCertificate`].
 pub fn parse_credential_bundle(
     stdout: &str,
     expected_pin: Option<&str>,
-) -> Result<MintedCredential, TokenBundleError> {
+) -> Result<MintedCertificate, TokenBundleError> {
     let raw: Value = serde_json::from_str(stdout).map_err(|_| TokenBundleError::AuthExpired)?;
     let obj = raw.as_object().ok_or(TokenBundleError::AuthExpired)?;
 
@@ -1053,27 +719,20 @@ pub fn parse_credential_bundle(
         }
     }
 
-    let auth_mode = AuthMode::from_wire(obj.get("auth_mode").and_then(Value::as_str));
-    let (token, client_cert, cert_serial) = credential_fields(obj, auth_mode)?;
+    let (client_cert, cert_serial) = certificate_fields(obj)?;
     let expires_at_unix = require_expiry_unix(obj)?;
 
-    Ok(match auth_mode {
-        AuthMode::Token => MintedCredential::Token(MintedToken {
-            token,
-            expires_at_unix: Some(expires_at_unix),
-        }),
-        AuthMode::Mtls => MintedCredential::Certificate(MintedCertificate {
-            cert_pem: client_cert,
-            serial: cert_serial,
-            expires_at_unix: Some(expires_at_unix),
-        }),
+    Ok(MintedCertificate {
+        cert_pem: client_cert,
+        serial: cert_serial,
+        expires_at_unix: Some(expires_at_unix),
     })
 }
 
 /// The shared REQUIRED-expiry tail of both bundle parses
 /// (`token_bundle.dart:54-57,107-110`): `expires_at` must be a string that
-/// parses as RFC3339; anything else — including the pre-epoch u64 divergence
-/// documented on [`parse_token_bundle`] — is [`TokenBundleError::AuthExpired`].
+/// parses as RFC3339; anything else — including a pre-epoch value — is
+/// [`TokenBundleError::AuthExpired`].
 fn require_expiry_unix(obj: &serde_json::Map<String, Value>) -> Result<u64, TokenBundleError> {
     let raw = obj
         .get("expires_at")
@@ -1103,7 +762,7 @@ fn require_expiry_unix(obj: &serde_json::Map<String, Value>) -> Result<u64, Toke
 /// than silently normalized through the civil-date math (the broker parser)
 /// or by `DateTime.tryParse` (Dart). The one permissive carve-out is
 /// `second == 60`, kept because real RFC3339 timestamps carry leap seconds.
-fn parse_rfc3339_to_unix(s: &str) -> Result<i64, ()> {
+pub(crate) fn parse_rfc3339_to_unix(s: &str) -> Result<i64, ()> {
     let (date, time_and_zone) = s.split_once('T').ok_or(())?;
     let (y, mo, d) = {
         let mut it = date.split('-');
@@ -1218,28 +877,22 @@ fn parse_fixed<T: std::str::FromStr>(s: &str, width: usize) -> Result<T, ()> {
 /// the mint).
 #[derive(Default)]
 struct State {
-    /// The credential currently held, plus the private key that belongs to it in
-    /// mtls state. The key is NEVER part of [`Credential`] (the public snapshot),
-    /// so it cannot leak through a clone, a log line, or the FFI surface.
+    /// The certificate currently held, plus the private key that belongs to it.
+    /// The key is NEVER part of [`Credential`] (the public snapshot), so it cannot
+    /// leak through a clone, a log line, or the FFI surface.
     cached: Option<Credential>,
     keypair: Option<Arc<ClientKeyPair>>,
-    /// A 401 was observed for the cached token (`invalidate*`) — the next
-    /// `token()` must mint and may never return the rejected token
+    /// The rustls identity of the cached certificate and its leaf's own NotAfter
+    /// (plan 047 U1): what a request presents, and when it stops being presentable,
+    /// whatever the bundle said. Set and cleared with [`Self::cached`].
+    key: Option<HeldKey>,
+    /// A refusal was observed for the cached certificate (`invalidate`) — the next
+    /// `credential()` must mint and may never return the rejected one
     /// (`control_token_provider.dart:72-79`).
     must_mint: bool,
     /// Unix second before which no mint attempt is made (set by a mint
     /// failure; `control_token_provider.dart:52,147`).
     cooldown_until: u64,
-    /// The shape most recently ANNOUNCED through `mode_changed`, kept separate
-    /// from `cached` so the derived event describes a real transition.
-    ///
-    /// It must survive an invalidation: `reject_cached` drops the credential, so
-    /// deriving the transition from `cached` alone would report a "flip" for every
-    /// post-401 re-mint that landed on the same shape — a rotation dressed up as a
-    /// mode change, which is exactly the event a consumer acts on by rewriting its
-    /// stored entry. Seeded credentials pre-set it ([`ControlTokenProvider::with_seed`]):
-    /// the consumer that supplied the seed already knows that shape.
-    last_announced_mode: Option<AuthMode>,
     /// Presence of a recorded mint failure (`_lastError`,
     /// `control_token_provider.dart:53,148`), surfaced when a later call must
     /// error without attempting a mint (cooldown). The fixed
@@ -1264,22 +917,70 @@ struct State {
 }
 
 impl State {
-    /// The cached credential was rejected (a 401, or a TLS alert naming our
-    /// certificate): drop it — key and all — and force the next `credential()` to
-    /// mint, never returning the rejected value
-    /// (`control_token_provider.dart:72-79`). The shared tail of every
-    /// `invalidate*` variant.
+    /// The cached certificate was rejected (a 401, or a TLS alert naming it): drop
+    /// it — key and all — and force the next `credential()` to mint, never returning
+    /// the rejected value (`control_token_provider.dart:72-79`).
     fn reject_cached(&mut self) {
         self.cached = None;
         self.keypair = None;
+        self.key = None;
         self.must_mint = true;
+    }
+
+    /// The cached credential with its key, when both are held.
+    fn held(&self) -> Option<Held> {
+        match (&self.cached, &self.key) {
+            (Some(cred), Some(key)) if cred.usable() => Some(Held {
+                cred: cred.clone(),
+                certified: key.certified.clone(),
+                leaf_not_after: key.leaf_not_after,
+            }),
+            _ => None,
+        }
     }
 }
 
-/// Caches a control token, refreshing when missing or within the refresh window
-/// of expiry. Concurrent `token()` callers serialize on the mint (single-flight:
-/// a late caller re-checks the cache under the lock and returns the fresh token
-/// rather than minting again).
+/// The rustls identity of the held certificate and its leaf's NotAfter.
+#[derive(Clone)]
+struct HeldKey {
+    certified: Arc<CertifiedKey>,
+    leaf_not_after: u64,
+}
+
+/// A credential to present, with the identity a transport presents it as (plan 047
+/// U1): `http::Client` keys its connection pools by `certified` and checks
+/// [`Held::expired`] before every send.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub(crate) cred: Credential,
+    pub(crate) certified: Arc<CertifiedKey>,
+    /// The leaf's own NotAfter (unix seconds), read at adoption.
+    leaf_not_after: u64,
+}
+
+impl Held {
+    /// When this credential stops being presentable: the bundle's expiry or the leaf's
+    /// own NotAfter, whichever is first.
+    fn expiry(&self) -> u64 {
+        effective_expiry(&self.cred, self.leaf_not_after)
+    }
+
+    /// Past [`Self::expiry`] at `now`.
+    pub(crate) fn expired(&self, now: u64) -> bool {
+        now >= self.expiry()
+    }
+}
+
+/// The bundle's expiry or the leaf's NotAfter, whichever is first.
+fn effective_expiry(cred: &Credential, leaf_not_after: u64) -> u64 {
+    cred.expires_at_unix
+        .map_or(leaf_not_after, |exp| exp.min(leaf_not_after))
+}
+
+/// Caches a control certificate, refreshing when missing or within the refresh
+/// window of expiry. Concurrent `credential()` callers serialize on the mint
+/// (single-flight: a late caller re-checks the cache under the lock and returns the
+/// fresh certificate rather than minting again).
 ///
 /// Transport-identity binding is deliberately NOT ported from the Dart
 /// provider (plan 001 §3.4): a shed-core `Client` + provider pair is immutable
@@ -1288,19 +989,17 @@ impl State {
 /// managing it. Recorded as a Phase B invariant.
 ///
 /// Cancellation caveat (accepted limitation — C6 adversarial review #3, plan
-/// §9): because the lock is held ACROSS the mint, cancelling a `token()`
-/// future from outside (e.g. `Client::rc_events` bounds bearer resolution
-/// with its connect timeout) can drop the very future that holds the lock
-/// mid-mint. The lock frees on drop, but a remote mint side effect (host
-/// agent request, SSH mint) may still complete out-of-band, so the caller's
-/// immediate retry can start a SECOND concurrent mint. For this crate's
-/// minters a rare double-mint costs one extra round trip plus one abandoned
-/// short-TTL token — never a lockout (cooldown state mutates only when a mint
-/// COMPLETES as a failure) and never a wrong cached token (the cancelled
-/// mint's result is dropped, not cached). The upgrade, if it ever matters, is
-/// provider-owned in-flight mint state joined by waiters off the lock —
-/// shed-source's watch-based single-flight (`shed-source/src/minter.rs`,
-/// module docs) is the in-repo pattern.
+/// §9): because the lock is held ACROSS the mint, cancelling a `credential()`
+/// future from outside can drop the very future that holds the lock mid-mint.
+/// The lock frees on drop, but a remote mint side effect (an SSH mint) may still
+/// complete out-of-band, so the caller's immediate retry can start a SECOND
+/// concurrent mint. A rare double-mint costs one extra round trip plus one
+/// abandoned short-lived certificate — never a lockout (cooldown state mutates
+/// only when a mint COMPLETES as a failure) and never a wrong cached credential
+/// (the cancelled mint's result is dropped, not cached). The upgrade, if it ever
+/// matters, is provider-owned in-flight mint state joined by waiters off the lock
+/// — shed-source's watch-based single-flight (`shed-source/src/minter.rs`, module
+/// docs) is the in-repo pattern.
 pub struct ControlTokenProvider {
     server: String,
     minter: Arc<dyn TokenMinter>,
@@ -1316,13 +1015,13 @@ pub struct ControlTokenProvider {
     /// threshold, so refresh happens EARLIER — a fleet of providers with the
     /// same expiry de-synchronizes instead of thundering the minter together.
     jitter: Duration,
-    /// Cooldown started by a mint failure; while it runs, `token()` makes no
-    /// mint attempt (returns the cached still-valid token, or the last error).
+    /// Cooldown started by a mint failure; while it runs, `credential()` makes no
+    /// mint attempt (returns the cached still-valid certificate, or the last error).
     mint_cooldown: Duration,
-    /// The handshake-time client-certificate source installed on the transport
-    /// this provider backs. Created here, handed to the `Client` at build time,
-    /// and rewritten on every mint — the seam that makes rotation and mode flips
-    /// invisible to the `reqwest::Client` (plan 001 D5).
+    /// The certificate this provider holds now, mirrored from the state under its
+    /// lock: written on every adoption, emptied on a rejection. Read without the state
+    /// lock ([`Self::still_holds`]), so a request never waits on a mint to learn whether
+    /// its certificate is still the one held.
     cert_resolver: Arc<ClientCertResolver>,
     /// The observer delivery seam ([`CredentialEvents`]) — `None` until an
     /// observer is registered, so an unobserved provider allocates no channel and
@@ -1347,17 +1046,16 @@ impl ControlTokenProvider {
         }
     }
 
-    /// The client-certificate resolver to install on this provider's transport.
-    ///
-    /// [`crate::http::Client`] takes it at build time and never looks at it again:
-    /// every later credential change is a write THROUGH this handle, which is what
-    /// keeps the `reqwest::Client` immutable across rotations and mode flips.
+    /// The cell holding this provider's current certificate (`None` when nothing is
+    /// held). [`crate::http::Client`] does not present through it: each of its
+    /// transports presents one fixed certificate
+    /// ([`crate::tls::presenting_client_builder`]).
     pub fn cert_resolver(&self) -> Arc<ClientCertResolver> {
         self.cert_resolver.clone()
     }
 
-    /// Observe this provider's adoptions — `credential_adopted` (every successful
-    /// mint) and the derived `mode_changed` (plan 002 §7 P1 / 001 D5).
+    /// Observe this provider's adoptions — `credential_adopted` on every successful
+    /// mint (plan 002 §7 P1).
     ///
     /// Starts the dispatcher thread that owns `observer` and delivers to it; see
     /// [`CredentialObserver`]'s delivery contract for what a handler may and may
@@ -1411,8 +1109,8 @@ impl ControlTokenProvider {
 
     /// After a mint failure, make no further mint attempt until `cooldown` has
     /// elapsed — a polling caller can't storm a host with doomed mints
-    /// (`control_token_provider.dart:107-123`). During the cooldown `token()`
-    /// returns the cached still-valid token if one exists, else the recorded
+    /// (`control_token_provider.dart:107-123`). During the cooldown `credential()`
+    /// returns the cached still-valid certificate if one exists, else the recorded
     /// last error. Default `0` = off (every call may attempt a mint), except after a
     /// held-user refusal, which always waits its own backoff ([`next_refusal_backoff`]),
     /// or this cooldown when it is longer.
@@ -1444,66 +1142,30 @@ impl ControlTokenProvider {
         self
     }
 
-    /// Pre-populate the cache with a persisted token (mobile's config seed,
-    /// `control_token_provider.dart:153-157`) so the first `token()` can skip
-    /// the mint. An empty/whitespace token is IGNORED — an unusable credential
-    /// is never cached (plan 001 §3.4).
-    pub fn with_seed(mut self, seed: MintedToken) -> Self {
-        if !seed.token.trim().is_empty() {
-            let st = self.state.get_mut();
-            st.cached = Some(Credential {
-                mode: Some(AuthMode::Token),
-                token: seed.token,
-                expires_at_unix: seed.expires_at_unix,
-                ..Credential::default()
-            });
-            // The consumer that persisted this seed already knows the shape, so a
-            // first mint that stays in token mode is a rotation, not a transition.
-            st.last_announced_mode = Some(AuthMode::Token);
-        }
-        self
-    }
-
-    /// The current token, minting/refreshing when it is missing or near expiry.
-    /// FSM ported from Dart's `get()` (`control_token_provider.dart:57-97`),
-    /// minus the identity-binding and legacy-host branches (see the type-level
-    /// docs / the test-module note):
-    ///   * after an `invalidate*` the mint is FORCED — on failure this errors,
-    ///     never returning the rejected token (`:72-79`)
-    ///   * a still-valid cached token inside the refresh window mints
-    ///     proactively but KEEPS the cached token when that mint fails
-    ///     (`:81-92`)
-    ///   * missing/expired → mint; a failure here is fail-closed (the caller
-    ///     then sends no token) (`:94-96`)
-    pub async fn token(&self) -> Result<String, ShedError> {
-        let cred = self.credential().await?;
-        match cred.mode {
-            // Fail LOUD rather than returning an empty string: a caller reaching
-            // for a bearer while the server issues certificates is asking the
-            // wrong question, and silently sending no header would surface as an
-            // unexplained 401 much further away.
-            Some(AuthMode::Mtls) => Err(ShedError::Config(
-                "this server issues client certificates; there is no bearer token".into(),
-            )),
-            _ => Ok(cred.token),
-        }
-    }
-
-    /// The current credential, minting/refreshing when it is missing, unusable,
-    /// or near expiry. The generalization of [`Self::token`] — same FSM, either
-    /// credential shape (plan 001 D5).
+    /// The current certificate, minting/refreshing when it is missing, unusable, or
+    /// near expiry. FSM ported from Dart's `get()` (`control_token_provider.dart:57-97`),
+    /// minus the identity-binding and legacy-host branches (see the type-level docs):
+    ///   * after an `invalidate` the mint is FORCED — on failure this errors, never
+    ///     returning the rejected certificate (`:72-79`)
+    ///   * a still-valid cached certificate inside the refresh window mints
+    ///     proactively but KEEPS the cached one when that mint fails (`:81-92`)
+    ///   * missing/expired → mint; a failure here is fail-closed (the caller then
+    ///     sends nothing) (`:94-96`)
     ///
     /// The "unusable" trigger is not a corner case (Go parity, `4553cc8`): a
     /// provider that holds NOTHING must mint before the first request, not fail
     /// it. Expiry cannot express that state — a credential you never had has no
     /// expiry to be near — so [`Credential::usable`] is checked separately.
     pub async fn credential(&self) -> Result<Credential, ShedError> {
-        self.credential_checked().await.map_err(|f| f.error)
+        self.credential_checked()
+            .await
+            .map(|held| held.cred)
+            .map_err(|f| f.error)
     }
 
     /// [`Self::credential`], with whether a failure is the held-user refusal
     /// ([`CredentialFailure`]).
-    pub(crate) async fn credential_checked(&self) -> Result<Credential, CredentialFailure> {
+    pub(crate) async fn credential_checked(&self) -> Result<Held, CredentialFailure> {
         // Hold the lock across the mint so concurrent callers serialize: the
         // first mints, the rest re-check here and return its result.
         let mut st = self.state.lock().await;
@@ -1521,8 +1183,8 @@ impl ControlTokenProvider {
             };
         }
 
-        if let Some(current) = st.cached.clone() {
-            if current.usable() && !expired(&current, now) {
+        if let Some(current) = st.held() {
+            if !current.expired(now) {
                 if self.needs_refresh(&current, now) {
                     match self.mint_locked(&mut st, now).await {
                         Ok(minted) => return Ok(minted),
@@ -1530,15 +1192,15 @@ impl ControlTokenProvider {
                             // Keep-valid-on-proactive-failure (strict
                             // improvement #1, `control_token_provider.dart:82-92`):
                             // the refresh mint failed — normally fall through and
-                            // return the cached token rather than erroring. BUT
-                            // `now` was read before awaiting the minter: a slow
-                            // mint can finish AFTER the cached token expired, and
+                            // return the cached certificate rather than erroring.
+                            // BUT `now` was read before awaiting the minter: a slow
+                            // mint can finish AFTER the cached one expired, and
                             // returning it then would hand back a dead credential.
-                            // Re-read the clock and only keep the token if it is
-                            // STILL valid against the fresh now; otherwise fail
-                            // closed with the real mint error.
+                            // Re-read the clock and only keep it if it is STILL
+                            // valid against the fresh now; otherwise fail closed
+                            // with the real mint error.
                             let fresh_now = (self.now_unix)();
-                            if expired(&current, fresh_now) {
+                            if current.expired(fresh_now) {
                                 return Err(e);
                             }
                             // A refused replacement keeps the held credential
@@ -1559,123 +1221,84 @@ impl ControlTokenProvider {
 
     /// The credential still HELD right now, without minting anything — the
     /// "surviving credential" a caller presents when [`Self::credential`] failed
-    /// (Go parity: `clienttoken.Source.Current`, which `sdk` `setAuth` and
-    /// `cmd/shed`'s `pinCredential` read after a failed mint, `66abaa9`).
+    /// (Go parity: `clienttoken.Source.Current`, which `cmd/shed`'s client reads
+    /// after a failed mint, `66abaa9`).
     ///
     /// A failed mint says nothing about what is already held: `mint_locked`
-    /// deliberately leaves the cache alone, so a client whose refresh/enrollment
-    /// just failed can still present what it has — the server may well accept it,
-    /// and presenting something beats presenting nothing. `None` means there is
-    /// genuinely nothing to send, which is what makes the mint error the
-    /// request's error rather than a downstream 401 with no explanation (see
-    /// `http::Client::credential`).
+    /// deliberately leaves the cache alone, so a client whose refresh just failed can
+    /// still present what it has — the server may well accept it, and presenting
+    /// something beats presenting nothing. `None` means there is genuinely nothing to
+    /// send, which is what makes the mint error the request's error: the request is
+    /// then not sent at all (`http::Client::credential`).
     ///
     /// Two properties are deliberate:
     ///
     ///   * it never mints and never blocks on one — it takes the same state lock,
     ///     so a call racing an in-flight mint waits for that mint and then sees
     ///     its result, which is the answer the caller wants anyway;
-    ///   * a REJECTED credential does not survive here. Go's `Source.Reject`
-    ///     keeps the refused credential presentable and only marks it; this
-    ///     provider's `reject_cached` drops it (Dart parity — "never return the
-    ///     rejected token", pinned by
-    ///     `must_mint_failure_errs_even_with_an_unexpired_cached_token`). So on
-    ///     this side "surviving" means held-and-not-refused: the stale/expired
-    ///     cache a failed refresh left behind, or a credential a concurrent
-    ///     caller minted in the meantime.
-    ///
-    /// Unusable shapes ([`Credential::usable`]) are filtered out: a credential
-    /// with no payload is indistinguishable from having none.
+    ///   * a REJECTED credential does not survive here: `reject_cached` drops it
+    ///     (Dart parity — "never return the rejected token", pinned by
+    ///     `must_mint_failure_errs_even_with_an_unexpired_cached_certificate`). So
+    ///     "surviving" means held-and-not-refused: the stale/expired cache a failed
+    ///     refresh left behind, or a credential a concurrent caller minted in the
+    ///     meantime.
     pub async fn surviving_credential(&self) -> Option<Credential> {
-        self.surviving_credential_after(false).await
+        self.survivor().await.map(|held| held.cred)
     }
 
-    /// [`Self::surviving_credential`] for a request whose own credential resolution
-    /// failed, given whether that failure is the held-user refusal
-    /// ([`CredentialFailure::held_user_refused`]).
+    /// [`Self::surviving_credential`] with its key: what a request whose own
+    /// resolution failed may still present.
     ///
-    /// While a held-user refusal stands, a certificate past its expiry (on this
-    /// provider's clock, the one [`Self::credential`] judges expiry by) is not
-    /// something to present (plan 037 A25): the server could accept it no more than it
-    /// accepts the refused one, so there is no survivor and the request is not sent at
-    /// all. A still-valid certificate is a survivor as before. After any other failure
-    /// the rule above is unchanged, an expired survivor included (the C2(i) contract,
-    /// `http::mtls_tests::an_armed_certificate_is_still_presented_when_the_re_mint_fails`).
-    pub(crate) async fn surviving_credential_after(
-        &self,
-        held_user_refused: bool,
-    ) -> Option<Credential> {
+    /// A certificate past its expiry (the bundle's or its leaf's own NotAfter, on this
+    /// provider's clock) is never a survivor, whatever the failure was (plan 047 U1): no
+    /// server would accept it, so there is no survivor and the request is not sent at
+    /// all. A still-valid certificate is a survivor as before.
+    pub(crate) async fn survivor(&self) -> Option<Held> {
         let st = self.state.lock().await;
         let now = (self.now_unix)();
-        st.cached
-            .clone()
-            .filter(Credential::usable)
-            .filter(|c| !(held_user_refused && c.mode == Some(AuthMode::Mtls) && expired(c, now)))
+        st.held().filter(|held| !held.expired(now))
     }
 
-    /// Drop the cached token UNCONDITIONALLY so the next `token()` force-mints.
-    /// Kept for back-compat; prefer [`Self::invalidate_if_current`] when the
-    /// rejected token is known — this variant can erase a NEWER token when a
-    /// stale 401 races a rotation.
+    /// Whether `held` is past its expiry on this provider's clock (plan 047 U1: checked
+    /// before every send).
+    pub(crate) fn expired_now(&self, held: &Held) -> bool {
+        held.expired((self.now_unix)())
+    }
+
+    /// Whether `held` is still the certificate this provider holds: not rejected and not
+    /// replaced since it was resolved. Read from the resolver, which mirrors the held
+    /// key under the state lock, so it never waits on a mint.
+    pub(crate) fn still_holds(&self, held: &Held) -> bool {
+        self.cert_resolver
+            .current()
+            .is_some_and(|current| Arc::ptr_eq(&current, &held.certified))
+    }
+
+    /// Reject `held` if it is still the certificate held (a request that presented it
+    /// was refused); a certificate already replaced is left alone, so a refusal of an
+    /// older certificate never discards a newer one (Go's `Reject(sentGen)`).
+    pub(crate) async fn reject_held(&self, held: &Held) {
+        let mut st = self.state.lock().await;
+        if st
+            .key
+            .as_ref()
+            .is_some_and(|key| Arc::ptr_eq(&key.certified, &held.certified))
+        {
+            self.reject_locked(&mut st);
+        }
+    }
+
+    /// Drop the cached certificate so the next `credential()` force-mints: a request
+    /// that presented it was refused.
+    ///
+    /// Unconditional: whatever is held now is dropped. [`crate::http::Client`] knows
+    /// which certificate a refused request presented (each of its transports presents
+    /// one) and uses [`Self::reject_held`], which leaves a newer certificate alone.
+    ///
+    /// The cost of an unattributed call is bounded and small: at worst one extra mint,
+    /// because the mint is single-flighted under this same lock.
     pub async fn invalidate(&self) {
         let mut st = self.state.lock().await;
-        self.reject_locked(&mut st);
-    }
-
-    /// Stale-401 guard (strict improvement #2,
-    /// `control_token_provider.dart:99-105`): drop the cache ONLY if the
-    /// cached token is `observed` (the one the 401 rejected) — a 401 for a
-    /// token already rotated past is ignored. Sets the must-mint flag so the
-    /// next `token()` force-mints and never returns the rejected token.
-    pub async fn invalidate_if_current(&self, observed: &str) {
-        let mut st = self.state.lock().await;
-        if let Some(c) = &st.cached {
-            if c.identity() != observed {
-                return; // stale 401 — the rejected token is already gone
-            }
-        }
-        self.reject_locked(&mut st);
-    }
-
-    /// The credential-shaped [`Self::invalidate_if_current`]: drop the cache
-    /// because a request that carried `observed` was refused.
-    ///
-    /// # Why the mtls case is attribution-FREE
-    ///
-    /// In token state the guard is exact: the caller pinned the bearer into the
-    /// request's own header, so "was the rejected credential still the current
-    /// one" is answerable and a 401 for an already-rotated token is correctly
-    /// ignored.
-    ///
-    /// A certificate cannot be attributed that way. `reqwest` offers no
-    /// per-request TLS control: the transport reads the LIVE resolver during the
-    /// handshake, so a request that recorded credential N can transmit N+1 if a
-    /// mint lands in between (and, worse, a POOLED connection presents whatever
-    /// was current when it was dialed — which may be neither). Applying the
-    /// identity guard there produces the exact failure it was meant to prevent:
-    /// the rejection of N+1 is dismissed as "stale, we already hold N+1", nothing
-    /// is invalidated, and the retry re-sends the credential the server just
-    /// refused. So in mtls state a refusal invalidates whatever is CURRENT,
-    /// unconditionally.
-    ///
-    /// The cost is bounded and small: at worst one extra mint, because the mint
-    /// is single-flighted under this same lock. The alternative — having the
-    /// resolver record what it last handed out — was evaluated and rejected: it
-    /// records the last HANDSHAKE, not the one this response came back on, so it
-    /// answers a different question while looking authoritative.
-    pub async fn invalidate_if_current_credential(&self, observed: &Credential) {
-        let mut st = self.state.lock().await;
-        let attributable = !matches!(
-            st.cached.as_ref().and_then(|c| c.mode),
-            Some(AuthMode::Mtls)
-        );
-        if attributable {
-            if let Some(c) = &st.cached {
-                if !observed.identity().is_empty() && c.identity() != observed.identity() {
-                    return; // stale failure — already rotated past
-                }
-            }
-        }
         self.reject_locked(&mut st);
     }
 
@@ -1685,13 +1308,12 @@ impl ControlTokenProvider {
     /// The ordering is the point. These are two writes to two different cells,
     /// and the state lock is what serializes every other mutation of the pair
     /// (`mint_locked` installs a credential and its certificate under it). An
-    /// invalidation that dropped the lock first — as this code used to — leaves a
-    /// window in which a concurrent mint can acquire the lock, install credential
-    /// N+1, and publish its certificate, only for the older invalidation to then
-    /// clear the resolver: the provider believes it holds N+1 and hands out its
-    /// bearer/serial while the transport presents nothing. Taking `&mut State`
-    /// rather than `&self` is deliberate — the caller cannot invoke this without
-    /// the guard in hand.
+    /// invalidation that dropped the lock first leaves a window in which a
+    /// concurrent mint can acquire the lock, install credential N+1, and publish
+    /// its certificate, only for the older invalidation to then clear the
+    /// resolver: the provider believes it holds N+1 while the transport presents
+    /// nothing. Taking `&mut State` rather than `&self` is deliberate — the caller
+    /// cannot invoke this without the guard in hand.
     fn reject_locked(&self, st: &mut State) {
         st.reject_cached();
         self.cert_resolver.set(None);
@@ -1705,9 +1327,8 @@ impl ControlTokenProvider {
     /// the cooldown, records the fixed [`MINT_FAILED_REDACTED`] marker (never
     /// the minter's Display text — it can embed secrets), returns the REAL
     /// error to this immediate caller, and leaves the cache alone (an
-    /// expired-but-cached token stays for a later retry; a still-valid one
-    /// backs keep-valid). An empty minted token is a failure, not a usable
-    /// credential (fail-closed), even if the minter reported success.
+    /// expired-but-cached certificate stays for a later retry; a still-valid one
+    /// backs keep-valid).
     ///
     /// The mint and the adoption are two steps with two failure kinds (plan 037
     /// §3.2.2): a MINTER failure always records the fixed marker, whatever its
@@ -1723,7 +1344,7 @@ impl ControlTokenProvider {
     /// as one ([`CredentialFailure`]). Its wait is the backoff or the configured mint
     /// cooldown, whichever is longer, measured on the monotonic clock
     /// ([`State::refusal_until`]), never on the wall clock the other failures use.
-    async fn mint_locked(&self, st: &mut State, now: u64) -> Result<Credential, CredentialFailure> {
+    async fn mint_locked(&self, st: &mut State, now: u64) -> Result<Held, CredentialFailure> {
         if let Some(until) = st.refusal_until {
             if (self.now_mono)() < until {
                 return Err(CredentialFailure {
@@ -1739,17 +1360,10 @@ impl ControlTokenProvider {
             });
         }
         // A fresh keypair per mint keeps key lifetime == certificate lifetime
-        // (plan 001 D5). Generated only for a minter that can actually carry a
-        // CSR, so token-only minters pay nothing.
-        let keypair = if self.minter.supports_mtls() {
-            Some(Arc::new(
-                ClientKeyPair::generate().map_err(CredentialFailure::other)?,
-            ))
-        } else {
-            None
-        };
+        // (plan 001 D5).
+        let keypair = Arc::new(ClientKeyPair::generate().map_err(CredentialFailure::other)?);
         let req = CredentialRequest {
-            csr_base64: keypair.as_ref().map(|k| k.csr_base64()),
+            csr_base64: keypair.csr_base64(),
         };
         let minted = match self.minter.mint_credential(&self.server, &req).await {
             Ok(minted) => minted,
@@ -1761,27 +1375,32 @@ impl ControlTokenProvider {
                 )))
             }
         };
-        match self.adopt(minted, keypair.as_ref(), st.held_user.as_deref()) {
+        match self.adopt(minted, &keypair, st.held_user.as_deref(), now) {
             Ok(adopted) => {
                 // The first named certificate sets the held user, in the same
                 // critical section that caches it: no later read can see the
                 // certificate without the binding. An implicit one changes nothing.
-                if let (None, Some(CertUser::Named(name))) = (&st.held_user, &adopted.user) {
+                if let (None, CertUser::Named(name)) = (&st.held_user, &adopted.user) {
                     st.held_user = Some(name.clone());
                 }
                 let cred = adopted.cred;
-                let prior_mode = st.last_announced_mode;
                 st.cached = Some(cred.clone());
-                st.keypair = adopted.keypair;
+                st.keypair = Some(adopted.keypair);
+                st.key = Some(HeldKey {
+                    certified: adopted.certified.clone(),
+                    leaf_not_after: adopted.leaf_not_after,
+                });
                 st.last_error = None;
                 st.refusal_backoff = None;
                 st.refusal_until = None;
-                st.last_announced_mode = cred.mode;
-                // Present (mtls) or withdraw (token) the certificate BEFORE
-                // returning: the caller's very next request may handshake.
-                self.cert_resolver.set(adopted.certified);
-                self.emit_adopted(&cred, prior_mode);
-                Ok(cred)
+                // Mirror the held key BEFORE returning ([`Self::still_holds`]).
+                self.cert_resolver.set(Some(adopted.certified.clone()));
+                self.emit_adopted(&cred);
+                Ok(Held {
+                    cred,
+                    certified: adopted.certified,
+                    leaf_not_after: adopted.leaf_not_after,
+                })
             }
             Err(AdoptFailure::Refused(msg)) => {
                 // The held credential stays (it is presented while still valid),
@@ -1834,12 +1453,9 @@ impl ControlTokenProvider {
     /// dropped and withdrawn from the transport. Every certificate this provider
     /// adopted already passed the same rule, so this drops nothing in practice: it
     /// is the check that keeping the held credential rests on, made where it is
-    /// kept rather than assumed. A token credential has no user and is kept.
+    /// kept rather than assumed.
     fn keep_only_held_locked(&self, st: &mut State) {
         let Some(cached) = &st.cached else { return };
-        if cached.mode != Some(AuthMode::Mtls) {
-            return;
-        }
         let keep = match cert_user_pem(&cached.cert_pem) {
             Ok(CertUser::Implicit) => true,
             Ok(CertUser::Named(name)) => st.held_user.as_deref() == Some(name.as_str()),
@@ -1850,9 +1466,7 @@ impl ControlTokenProvider {
         }
     }
 
-    /// Queue the `credential_adopted` notification for a credential just adopted,
-    /// plus the derived `mode_changed` when `prior_mode` — the shape last
-    /// ANNOUNCED, not the one last cached — differed.
+    /// Queue the `credential_adopted` notification for a credential just adopted.
     ///
     /// Called from [`Self::mint_locked`], i.e. with the state lock HELD — but only
     /// the ENQUEUE happens here (a channel send, O(1), no foreign code). Every
@@ -1862,107 +1476,88 @@ impl ControlTokenProvider {
     /// Emitting under the lock rather than after it is deliberate: the lock is what
     /// serializes adoptions, so enqueueing inside it is what guarantees the queue's
     /// order IS the adoption order. Post-lock emission would let two mints reorder.
-    fn emit_adopted(&self, cred: &Credential, prior_mode: Option<AuthMode>) {
-        let (Some(events), Some(mode)) = (&self.events, cred.mode) else {
-            return; // no observer, or (unreachable) an adopted credential with no mode
+    fn emit_adopted(&self, cred: &Credential) {
+        let Some(events) = &self.events else {
+            return;
         };
-        events.emit(Emission {
-            event: CredentialAdopted {
-                server: self.server.clone(),
-                mode,
-                expires_at_unix: cred.expires_at_unix,
-                // Token mode only — see [`CredentialAdopted`]'s doc for why the
-                // mtls event carries no credential material at all.
-                token: match mode {
-                    AuthMode::Token => Some(cred.token.clone()),
-                    AuthMode::Mtls => None,
-                },
-            },
-            mode_changed: prior_mode != Some(mode),
+        events.emit(CredentialAdopted {
+            server: self.server.clone(),
+            expires_at_unix: cred.expires_at_unix,
         });
     }
 
-    /// Validate a freshly minted credential and turn it into the triple the state
+    /// Validate a freshly minted certificate and turn it into the triple the state
     /// machine stores: the public snapshot, the private key it belongs to, and the
     /// rustls identity to present.
     ///
     /// Fail-closed on every shape that cannot authenticate:
-    ///   * an empty token (a minter reporting success with nothing to send);
-    ///   * a certificate when this mint carried NO CSR — that credential's key
-    ///     lives in another process (or nowhere), so it could never be presented;
     ///   * a certificate that does not match the key we generated for the CSR
     ///     (caught by [`certified_key_from_pem`], which verifies the pairing);
     ///   * a certificate whose user cannot be read ([`cert_user_pem`] errs);
     ///   * a certificate the held-user rule refuses ([`held_user_refusal`]: one that
     ///     names no user, or a named user other than `held`) — the one
-    ///     [`AdoptFailure::Refused`] case.
+    ///     [`AdoptFailure::Refused`] case;
+    ///   * a leaf whose NotAfter cannot be read, or has passed at `now` (plan 047 U1:
+    ///     the leaf's own validity, which a bundle's `expires_at` cannot extend).
     fn adopt(
         &self,
-        minted: MintedCredential,
-        keypair: Option<&Arc<ClientKeyPair>>,
+        c: MintedCertificate,
+        keypair: &Arc<ClientKeyPair>,
         held: Option<&str>,
+        now: u64,
     ) -> Result<Adopted, AdoptFailure> {
-        match minted {
-            MintedCredential::Token(t) if t.token.is_empty() => Err(AdoptFailure::Other(
-                ShedError::Transport("control-token mint returned an empty token".into()),
-            )),
-            MintedCredential::Token(t) => Ok(Adopted {
-                cred: Credential {
-                    mode: Some(AuthMode::Token),
-                    token: t.token,
-                    expires_at_unix: t.expires_at_unix,
-                    ..Credential::default()
-                },
-                keypair: None,
-                certified: None,
-                user: None,
-            }),
-            MintedCredential::Certificate(c) => {
-                let keypair = keypair.ok_or_else(|| {
-                    AdoptFailure::Other(ShedError::Transport(
-                        "mint returned a client certificate for a request that carried no CSR"
-                            .into(),
-                    ))
-                })?;
-                // The user first: a refusal names the users, and must not depend on
-                // whether the key happened to match.
-                let user = cert_user_pem(&c.cert_pem).map_err(|e| {
-                    AdoptFailure::Other(ShedError::Transport(format!(
-                        "minted client certificate unusable: {e}"
-                    )))
-                })?;
-                if let Some(msg) = held_user_refusal(&self.server, held, &user) {
-                    return Err(AdoptFailure::Refused(msg));
-                }
-                let certified = certified_key_from_pem(&c.cert_pem, keypair.key_pkcs8_der())
-                    .map_err(|e| {
-                        AdoptFailure::Other(ShedError::Transport(format!(
-                            "minted client certificate unusable: {e}"
-                        )))
-                    })?;
-                Ok(Adopted {
-                    cred: Credential {
-                        mode: Some(AuthMode::Mtls),
-                        cert_pem: c.cert_pem,
-                        cert_serial: c.serial,
-                        expires_at_unix: c.expires_at_unix,
-                        ..Credential::default()
-                    },
-                    keypair: Some(keypair.clone()),
-                    certified: Some(Arc::new(certified)),
-                    user: Some(user),
-                })
-            }
+        // The user first: a refusal names the users, and must not depend on
+        // whether the key happened to match.
+        let user = cert_user_pem(&c.cert_pem).map_err(|e| {
+            AdoptFailure::Other(ShedError::Transport(format!(
+                "minted client certificate unusable: {e}"
+            )))
+        })?;
+        if let Some(msg) = held_user_refusal(&self.server, held, &user) {
+            return Err(AdoptFailure::Refused(msg));
         }
+        let certified =
+            certified_key_from_pem(&c.cert_pem, keypair.key_pkcs8_der()).map_err(|e| {
+                AdoptFailure::Other(ShedError::Transport(format!(
+                    "minted client certificate unusable: {e}"
+                )))
+            })?;
+        let leaf_not_after = cert_not_after_pem(&c.cert_pem)
+            .and_then(|t| u64::try_from(t).ok())
+            .ok_or_else(|| {
+                AdoptFailure::Other(ShedError::Transport(
+                    "minted client certificate unusable: its validity cannot be read".into(),
+                ))
+            })?;
+        if now >= leaf_not_after {
+            return Err(AdoptFailure::Other(ShedError::Transport(
+                "minted client certificate unusable: it has already expired".into(),
+            )));
+        }
+        Ok(Adopted {
+            leaf_not_after,
+            cred: Credential {
+                cert_pem: c.cert_pem,
+                cert_serial: c.serial,
+                expires_at_unix: c.expires_at_unix,
+            },
+            keypair: keypair.clone(),
+            certified: Arc::new(certified),
+            user,
+        })
     }
 
     /// Within the refresh window of expiry: `now >= exp - window - jitter`
     /// (`control_token_provider.dart:162-166`; the jitter subtraction makes
-    /// refresh earlier). No expiry → never (only `invalidate*` refreshes).
+    /// refresh earlier). No expiry → never (only `invalidate` refreshes).
     /// `saturating_sub` matches Dart's signed math: a threshold below zero
     /// means "always refresh".
-    fn needs_refresh(&self, t: &Credential, now: u64) -> bool {
-        match t.expires_at_unix {
+    ///
+    /// The schedule follows the bundle's expiry, as Go's does; whether the certificate
+    /// may still be presented follows the leaf too ([`Held::expired`]), so a leaf that
+    /// ends before its bundle says is renewed when it expires rather than presented.
+    fn needs_refresh(&self, t: &Held, now: u64) -> bool {
+        match t.cred.expires_at_unix {
             None => false,
             Some(exp) => {
                 now >= exp.saturating_sub(self.refresh_window.as_secs() + self.jitter.as_secs())
@@ -1971,12 +1566,7 @@ impl ControlTokenProvider {
     }
 }
 
-/// Past expiry (`control_token_provider.dart:159-160`). No expiry → never.
-fn expired(t: &Credential, now: u64) -> bool {
-    matches!(t.expires_at_unix, Some(exp) if now >= exp)
-}
-
-/// The error for a `token()` call blocked from minting (cooldown): the
+/// The error for a `credential()` call blocked from minting (cooldown): the
 /// recorded redacted marker, a recorded held-user refusal (as
 /// [`ShedError::Config`], the shape its first caller got), or a generic
 /// fail-closed message (Dart's `_lastError ?? AppError.authExpired()`,
@@ -1986,7 +1576,9 @@ fn last_error(st: &State) -> ShedError {
     match &st.last_error {
         Some(LastError::Refused(msg)) => ShedError::Config(msg.clone()),
         Some(LastError::Redacted) => ShedError::Transport(MINT_FAILED_REDACTED.into()),
-        None => ShedError::Transport("control token expired and mint unavailable".into()),
+        None => ShedError::Transport(
+            "no valid client certificate is held and none can be minted now".into(),
+        ),
     }
 }
 
@@ -2061,39 +1653,43 @@ impl TestClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testtls::{valid_window, TestCa};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     // Port coverage of mobile's `control_token_provider_test.dart:28-252`
-    // (plan 001 §7 AC#4). NOT ported (§3.4 decision, see the type docs): the
-    // two identity-binding cases (`drops the cached token when the host
-    // transport identity changes`, `does not hand an in-flight mint to a
-    // changed identity`) — a shed-core Client+provider pair is immutable per
-    // transport identity; the app layer constructs a NEW Client (and provider)
-    // on a host/port/pin change, deleting the identity-race class those cases
-    // guard. TRANSLATED rather than ported: `returns null for a legacy
-    // (non-secure) host` — Rust represents "legacy" at Client construction (a
-    // minter-less Client resolves its bearer from the static token or sends
-    // none; http.rs `static_token_used_without_provider` +
-    // `mint_failure_is_fail_closed_no_downgrade` pin that contract), not as a
-    // provider state.
+    // (plan 001 §7 AC#4), on certificates since plan 047 (the token cases became
+    // certificate cases; a credential's identity is its serial, `1`, `2`, ...). NOT
+    // ported (§3.4 decision, see the type docs): the two identity-binding cases — a
+    // shed-core Client+provider pair is immutable per transport identity. Gone with
+    // token mode: the config seed (`with_seed`) — a provider's first credential is
+    // always minted, so the seed cases mint it first ([`prime`]) — and the stale-401
+    // guard (a certificate cannot be attributed to a request, so invalidation is
+    // unconditional).
 
-    /// A minter that counts calls and returns `tok-<n>` (or fails — the
-    /// switch is runtime-flippable, the Dart tests' `shouldFail` captures; a
-    /// FAILED attempt is counted in `n` too). Optional expiry lets a test
-    /// force the refresh-window path; a delay lets one force single-flight.
+    /// A minter that counts calls and signs the provider's CSR with serial `<n>` (or
+    /// fails — the switch is runtime-flippable, the Dart tests' `shouldFail`
+    /// captures; a FAILED attempt is counted in `n` too). Each successful mint takes
+    /// the next expiry from `expiries` (the last repeats), so a test can mint a
+    /// "seed" with one expiry and its replacements with another; a delay lets one
+    /// force single-flight.
     struct MockMinter {
+        ca: TestCa,
         calls: AtomicUsize,
         fail: AtomicBool,
-        expires_at_unix: Option<u64>,
+        expiries: std::sync::Mutex<Vec<Option<u64>>>,
         delay_ms: u64,
     }
 
     impl MockMinter {
         fn new(fail: bool, expires_at_unix: Option<u64>, delay_ms: u64) -> Arc<Self> {
+            Self::scripted(fail, vec![expires_at_unix], delay_ms)
+        }
+        fn scripted(fail: bool, expiries: Vec<Option<u64>>, delay_ms: u64) -> Arc<Self> {
             Arc::new(Self {
+                ca: TestCa::new("shed-ca"),
                 calls: AtomicUsize::new(0),
                 fail: AtomicBool::new(fail),
-                expires_at_unix,
+                expiries: std::sync::Mutex::new(expiries),
                 delay_ms,
             })
         }
@@ -2103,10 +1699,10 @@ mod tests {
         fn failing() -> Arc<Self> {
             Self::new(true, None, 0)
         }
-        /// The Dart FSM tests' minter shape: flippable failure, far-future
-        /// expiry.
-        fn flaky(fail: bool) -> Arc<Self> {
-            Self::new(fail, Some(FAR_FUTURE), 0)
+        /// The Dart FSM tests' minter shape: a first credential (the "seed")
+        /// expiring at `seed_exp`, then far-future replacements.
+        fn seeded(seed_exp: u64) -> Arc<Self> {
+            Self::scripted(false, vec![Some(seed_exp), Some(FAR_FUTURE)], 0)
         }
         fn set_fail(&self, v: bool) {
             self.fail.store(v, Ordering::SeqCst);
@@ -2118,7 +1714,12 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TokenMinter for MockMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
+        async fn mint_credential(
+            &self,
+            _server: &str,
+            req: &CredentialRequest,
+        ) -> Result<MintedCertificate, ShedError> {
+            use base64::Engine as _;
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if self.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
@@ -2126,9 +1727,24 @@ mod tests {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(ShedError::Transport("mint failed".into()));
             }
-            Ok(MintedToken {
-                token: format!("tok-{n}"),
-                expires_at_unix: self.expires_at_unix,
+            let expires_at_unix = {
+                let mut script = self.expiries.lock().unwrap();
+                if script.len() > 1 {
+                    script.remove(0)
+                } else {
+                    script[0]
+                }
+            };
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(req.csr_base64())
+                .unwrap();
+            let (cert_pem, serial) =
+                self.ca
+                    .sign_csr(&der, "SHA256:abc", "control", n as u64, valid_window());
+            Ok(MintedCertificate {
+                cert_pem,
+                serial,
+                expires_at_unix,
             })
         }
     }
@@ -2137,19 +1753,25 @@ mod tests {
     /// beyond every test clock" matters).
     const FAR_FUTURE: u64 = 99_999_999;
 
-    fn seed(exp: u64) -> MintedToken {
-        MintedToken {
-            token: "seed".into(),
-            expires_at_unix: Some(exp),
-        }
+    /// The serial of the credential `p` resolves now.
+    async fn serial(p: &ControlTokenProvider) -> Result<String, ShedError> {
+        p.credential().await.map(|c| c.cert_serial)
+    }
+
+    /// Mint `p`'s first credential (serial `1`) with the minter succeeding, then put
+    /// the minter's failure switch back: the seed of the Dart cases.
+    async fn prime(p: &ControlTokenProvider, minter: &MockMinter, fail_after: bool) {
+        minter.set_fail(false);
+        assert_eq!(serial(p).await.unwrap(), "1");
+        minter.set_fail(fail_after);
     }
 
     #[tokio::test]
-    async fn caches_a_no_expiry_token() {
+    async fn caches_a_no_expiry_certificate() {
         let minter = MockMinter::ok();
         let p = ControlTokenProvider::new("mini2".into(), minter.clone());
-        assert_eq!(p.token().await.unwrap(), "tok-1");
-        assert_eq!(p.token().await.unwrap(), "tok-1"); // cached, no re-mint
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(serial(&p).await.unwrap(), "1"); // cached, no re-mint
         assert_eq!(minter.count(), 1);
     }
 
@@ -2157,9 +1779,9 @@ mod tests {
     async fn invalidate_forces_remint() {
         let minter = MockMinter::ok();
         let p = ControlTokenProvider::new("mini2".into(), minter.clone());
-        assert_eq!(p.token().await.unwrap(), "tok-1");
+        assert_eq!(serial(&p).await.unwrap(), "1");
         p.invalidate().await;
-        assert_eq!(p.token().await.unwrap(), "tok-2");
+        assert_eq!(serial(&p).await.unwrap(), "2");
         assert_eq!(minter.count(), 2);
     }
 
@@ -2169,8 +1791,8 @@ mod tests {
         let now = default_now_unix();
         let minter = MockMinter::new(false, Some(now), 0);
         let p = ControlTokenProvider::new("mini2".into(), minter.clone());
-        assert_eq!(p.token().await.unwrap(), "tok-1");
-        assert_eq!(p.token().await.unwrap(), "tok-2");
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(serial(&p).await.unwrap(), "2");
         assert_eq!(minter.count(), 2);
     }
 
@@ -2179,8 +1801,8 @@ mod tests {
         let far = default_now_unix() + 10 * 60 * 60; // 10h out, beyond the 2h window
         let minter = MockMinter::new(false, Some(far), 0);
         let p = ControlTokenProvider::new("mini2".into(), minter.clone());
-        assert_eq!(p.token().await.unwrap(), "tok-1");
-        assert_eq!(p.token().await.unwrap(), "tok-1"); // still fresh
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(serial(&p).await.unwrap(), "1"); // still fresh
         assert_eq!(minter.count(), 1);
     }
 
@@ -2188,188 +1810,198 @@ mod tests {
     async fn mint_failure_is_fail_closed() {
         let minter = MockMinter::failing();
         let p = ControlTokenProvider::new("mini2".into(), minter);
-        assert!(p.token().await.is_err()); // caller then sends NO token
+        assert!(p.credential().await.is_err()); // caller then sends nothing
+        assert_eq!(p.surviving_credential().await, None);
     }
 
     #[tokio::test]
-    async fn empty_minted_token_is_fail_closed() {
+    async fn an_unreadable_minted_certificate_is_fail_closed() {
         struct EmptyMinter;
         #[async_trait::async_trait]
         impl TokenMinter for EmptyMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-                Ok(MintedToken {
-                    token: String::new(),
+            async fn mint_credential(
+                &self,
+                _server: &str,
+                _req: &CredentialRequest,
+            ) -> Result<MintedCertificate, ShedError> {
+                Ok(MintedCertificate {
+                    cert_pem: String::new(),
+                    serial: "1".into(),
                     expires_at_unix: None,
                 })
             }
         }
         let p = ControlTokenProvider::new("mini2".into(), Arc::new(EmptyMinter));
-        assert!(p.token().await.is_err()); // empty token → mint failure, not cached
+        assert!(p.credential().await.is_err()); // mint failure, not cached
+        assert_eq!(p.surviving_credential().await, None);
     }
 
     // Also the port of Dart's `collapses concurrent mints into one
-    // (single-flight)` (`control_token_provider_test.dart:114-134`): no seed →
-    // every caller must mint, and the held lock collapses them to one.
+    // (single-flight)` (`control_token_provider_test.dart:114-134`): every caller
+    // must mint, and the held lock collapses them to one.
     #[tokio::test]
     async fn concurrent_callers_mint_once() {
         // Single-flight: a slow mint + concurrent callers → exactly one mint.
         let minter = MockMinter::new(false, None, 40);
         let p = Arc::new(ControlTokenProvider::new("mini2".into(), minter.clone()));
-        let (a, b, c) = tokio::join!(p.token(), p.token(), p.token());
-        assert_eq!(a.unwrap(), "tok-1");
-        assert_eq!(b.unwrap(), "tok-1");
-        assert_eq!(c.unwrap(), "tok-1");
+        let (a, b, c) = tokio::join!(serial(&p), serial(&p), serial(&p));
+        assert_eq!(a.unwrap(), "1");
+        assert_eq!(b.unwrap(), "1");
+        assert_eq!(c.unwrap(), "1");
         assert_eq!(minter.count(), 1);
     }
 
     // ---- mobile FSM ports (control_token_provider_test.dart:28-252) ----
 
-    // Dart `uses the config seed without minting when it is fresh` (:47-62).
+    // Dart `uses the config seed without minting when it is fresh` (:47-62): a
+    // fresh held credential is used without minting.
     #[tokio::test]
-    async fn uses_the_seed_without_minting_when_fresh() {
-        let minter = MockMinter::flaky(false);
+    async fn uses_a_fresh_credential_without_minting() {
+        let minter = MockMinter::seeded(FAR_FUTURE);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now(|| 0)
-            .with_refresh_window(Duration::from_secs(1000))
-            .with_seed(seed(FAR_FUTURE));
-        assert_eq!(p.token().await.unwrap(), "seed");
-        assert_eq!(minter.count(), 0);
+            .with_refresh_window(Duration::from_secs(1000));
+        prime(&p, &minter, false).await;
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(minter.count(), 1);
     }
 
     // Dart `proactively mints when within the refresh window` (:64-79).
     #[tokio::test]
     async fn proactively_mints_within_the_refresh_window() {
-        let minter = MockMinter::flaky(false);
+        let minter = MockMinter::seeded(10_000);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now(|| 9000)
-            .with_refresh_window(Duration::from_secs(5000))
-            .with_seed(seed(10_000));
+            .with_refresh_window(Duration::from_secs(5000));
+        prime(&p, &minter, false).await;
         // 9000 >= 10000 - 5000 → inside the window (not yet expired) → mint.
-        assert_eq!(p.token().await.unwrap(), "tok-1");
-        assert_eq!(minter.count(), 1);
+        assert_eq!(serial(&p).await.unwrap(), "2");
+        assert_eq!(minter.count(), 2);
     }
 
     // Dart `keeps a still-valid token when a proactive mint fails` (:81-91) —
     // strict improvement #1 over the pre-C6 Rust FSM, which errored here.
     #[tokio::test]
-    async fn keeps_a_still_valid_token_when_a_proactive_mint_fails() {
-        let minter = MockMinter::flaky(true);
+    async fn keeps_a_still_valid_certificate_when_a_proactive_mint_fails() {
+        let minter = MockMinter::seeded(10_000);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now(|| 9000)
-            .with_refresh_window(Duration::from_secs(5000))
-            .with_seed(seed(10_000));
-        assert_eq!(p.token().await.unwrap(), "seed"); // kept, not an error
-        assert_eq!(minter.count(), 1); // the refresh mint WAS attempted
+            .with_refresh_window(Duration::from_secs(5000));
+        prime(&p, &minter, true).await;
+        assert_eq!(serial(&p).await.unwrap(), "1"); // kept, not an error
+        assert_eq!(minter.count(), 2); // the refresh mint WAS attempted
     }
 
     // Finding 4 (fail-closed correctness): `now` is captured BEFORE awaiting the
-    // minter, so a SLOW proactive mint can finish after the cached token has
+    // minter, so a SLOW proactive mint can finish after the cached certificate has
     // expired. Keep-valid must re-check the clock and NOT serve a now-expired
-    // token. A minter that advances the shared clock while it runs models the
+    // one. A minter that advances the shared clock while it runs models the
     // slow mint; the two sub-cases are (a) clock crosses expiry → Err, and (b)
-    // clock stays before expiry → the still-valid cached token.
+    // clock stays before expiry → the still-valid cached certificate.
     #[tokio::test]
     async fn proactive_mint_failure_fails_closed_when_the_clock_crossed_expiry() {
-        // A failing minter that, mid-mint, advances the shared clock to a target
-        // (simulating wall-clock elapsing during a slow doomed mint).
+        // Mints the seed (expiry 1000) on its first call; every later call fails
+        // and, mid-mint, advances the shared clock to a target (simulating
+        // wall-clock elapsing during a slow doomed mint).
         struct SlowFailMinter {
+            seed: Arc<MockMinter>,
             clock: Arc<AtomicU64>,
             advance_to: u64,
         }
         #[async_trait::async_trait]
         impl TokenMinter for SlowFailMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
+            async fn mint_credential(
+                &self,
+                server: &str,
+                req: &CredentialRequest,
+            ) -> Result<MintedCertificate, ShedError> {
+                if self.seed.count() == 0 {
+                    return self.seed.mint_credential(server, req).await;
+                }
                 self.clock.store(self.advance_to, Ordering::SeqCst);
                 Err(ShedError::Transport("mint failed".into()))
             }
         }
+        let provider = |clock: &Arc<AtomicU64>, advance_to: u64| {
+            ControlTokenProvider::new(
+                "box.example.test".into(),
+                Arc::new(SlowFailMinter {
+                    seed: MockMinter::seeded(1000),
+                    clock: clock.clone(),
+                    advance_to,
+                }),
+            )
+            .with_now({
+                let clock = clock.clone();
+                move || clock.load(Ordering::SeqCst)
+            })
+            .with_refresh_window(Duration::from_secs(5000)) // 900 >= 1000-5000 → in window
+        };
 
         // (a) clock advances 900 -> 1500, past the 1000 expiry → fail closed.
         let clock = Arc::new(AtomicU64::new(900));
-        let p = ControlTokenProvider::new(
-            "mini3".into(),
-            Arc::new(SlowFailMinter {
-                clock: clock.clone(),
-                advance_to: 1500,
-            }),
-        )
-        .with_now({
-            let clock = clock.clone();
-            move || clock.load(Ordering::SeqCst)
-        })
-        .with_refresh_window(Duration::from_secs(5000)) // 900 >= 1000-5000 → in window
-        .with_seed(seed(1000));
-        // In the refresh window, mint attempted, fails, and by the time it
-        // returns the clock reads 1500 >= 1000 → the cached token is now expired.
+        let p = provider(&clock, 1500);
+        assert_eq!(serial(&p).await.unwrap(), "1"); // the seed
+                                                    // In the refresh window, mint attempted, fails, and by the time it
+                                                    // returns the clock reads 1500 >= 1000 → the cached one is now expired.
         assert!(
-            p.token().await.is_err(),
-            "must not return the now-expired cached token"
+            p.credential().await.is_err(),
+            "must not return the now-expired cached certificate"
         );
         assert_eq!(clock.load(Ordering::SeqCst), 1500);
 
         // (b) clock stays at 900 (mint fails without wall-clock crossing expiry)
-        // → the still-valid cached token is kept.
+        // → the still-valid cached certificate is kept.
         let clock = Arc::new(AtomicU64::new(900));
-        let p = ControlTokenProvider::new(
-            "mini3".into(),
-            Arc::new(SlowFailMinter {
-                clock: clock.clone(),
-                advance_to: 900, // no advance past expiry
-            }),
-        )
-        .with_now({
-            let clock = clock.clone();
-            move || clock.load(Ordering::SeqCst)
-        })
-        .with_refresh_window(Duration::from_secs(5000))
-        .with_seed(seed(1000));
-        assert_eq!(p.token().await.unwrap(), "seed"); // still valid → kept
+        let p = provider(&clock, 900);
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(serial(&p).await.unwrap(), "1"); // still valid → kept
     }
 
     // Dart `mints when the seed is expired, throwing if that mint fails`
     // (:93-112). Cooldown 0 (the default) so the immediate retry may mint.
     #[tokio::test]
-    async fn expired_seed_mints_and_errs_when_that_mint_fails() {
-        let minter = MockMinter::flaky(true);
-        let p = ControlTokenProvider::new("mini3".into(), minter.clone())
-            .with_now(|| 5000)
-            .with_seed(seed(1000)); // expired
-        assert!(p.token().await.is_err());
+    async fn expired_credential_mints_and_errs_when_that_mint_fails() {
+        let minter = MockMinter::seeded(1000);
+        let p =
+            ControlTokenProvider::new("box.example.test".into(), minter.clone()).with_now(|| 5000);
+        prime(&p, &minter, true).await; // the seed is already expired at 5000
+        assert!(p.credential().await.is_err());
         minter.set_fail(false);
-        assert_eq!(p.token().await.unwrap(), "tok-2"); // attempt 1 failed
-        assert_eq!(minter.count(), 2);
+        assert_eq!(serial(&p).await.unwrap(), "3"); // attempt 2 failed
+        assert_eq!(minter.count(), 3);
     }
 
     // Dart `forces a fresh mint on invalidate (401), never the rejected token`
     // (:136-155).
     #[tokio::test]
-    async fn invalidate_if_current_forces_a_fresh_mint_never_the_rejected_token() {
-        let minter = MockMinter::flaky(false);
+    async fn invalidate_forces_a_fresh_mint_never_the_rejected_certificate() {
+        let minter = MockMinter::seeded(FAR_FUTURE);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now(|| 0)
-            .with_refresh_window(Duration::from_secs(1))
-            .with_seed(seed(FAR_FUTURE));
-        assert_eq!(p.token().await.unwrap(), "seed");
-        p.invalidate_if_current("seed").await;
-        assert_eq!(p.token().await.unwrap(), "tok-1");
-        assert_eq!(minter.count(), 1);
+            .with_refresh_window(Duration::from_secs(1));
+        prime(&p, &minter, false).await;
+        p.invalidate().await;
+        assert_eq!(serial(&p).await.unwrap(), "2");
+        assert_eq!(minter.count(), 2);
     }
 
     // The must-mint failure half of Dart's `get()` reactive branch (:72-79):
     // after an invalidate, a failed mint is an ERROR — the still-valid (but
-    // rejected) seed is never handed back.
+    // rejected) certificate is never handed back.
     #[tokio::test]
-    async fn must_mint_failure_errs_even_with_an_unexpired_cached_token() {
-        let minter = MockMinter::flaky(true);
+    async fn must_mint_failure_errs_even_with_an_unexpired_cached_certificate() {
+        let minter = MockMinter::seeded(FAR_FUTURE);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now(|| 0)
-            .with_refresh_window(Duration::from_secs(1))
-            .with_seed(seed(FAR_FUTURE));
-        assert_eq!(p.token().await.unwrap(), "seed"); // far from expiry: no mint
-        assert_eq!(minter.count(), 0);
-        p.invalidate_if_current("seed").await;
-        assert!(p.token().await.is_err()); // forced mint failed → Err, not "seed"
+            .with_refresh_window(Duration::from_secs(1));
+        prime(&p, &minter, true).await;
+        assert_eq!(serial(&p).await.unwrap(), "1"); // far from expiry: no mint
         assert_eq!(minter.count(), 1);
+        p.invalidate().await;
+        assert!(p.credential().await.is_err()); // forced mint failed → Err, not "1"
+        assert_eq!(minter.count(), 2);
+        assert_eq!(p.surviving_credential().await, None);
     }
 
     // Dart `does not re-mint within the cooldown after a failed mint`
@@ -2378,44 +2010,43 @@ mod tests {
     #[tokio::test]
     async fn does_not_remint_within_the_cooldown_after_a_failed_mint() {
         let now = Arc::new(AtomicU64::new(5000));
-        let minter = MockMinter::flaky(true);
+        let minter = MockMinter::new(true, Some(FAR_FUTURE), 0);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now({
                 let now = now.clone();
                 move || now.load(Ordering::SeqCst)
             })
-            .with_mint_cooldown(Duration::from_secs(1000))
-            .with_seed(seed(1000)); // expired
-        assert!(p.token().await.is_err()); // fails; cooldown until 6000
+            .with_mint_cooldown(Duration::from_secs(1000));
+        assert!(p.credential().await.is_err()); // fails; cooldown until 6000
         assert_eq!(minter.count(), 1);
         now.store(5500, Ordering::SeqCst); // within cooldown → NO mint attempt
-        assert!(p.token().await.is_err());
+        assert!(p.credential().await.is_err());
         assert_eq!(minter.count(), 1);
         now.store(6000, Ordering::SeqCst); // cooldown elapsed → mints again
-        assert!(p.token().await.is_err());
+        assert!(p.credential().await.is_err());
         assert_eq!(minter.count(), 2);
     }
 
     // The cooldown's still-valid half (plan §3.4): during a cooldown a cached
-    // still-valid token is returned WITHOUT a mint attempt.
+    // still-valid certificate is returned WITHOUT a mint attempt.
     #[tokio::test]
-    async fn cooldown_returns_the_cached_still_valid_token_without_minting() {
+    async fn cooldown_returns_the_cached_still_valid_certificate_without_minting() {
         let now = Arc::new(AtomicU64::new(9000));
-        let minter = MockMinter::flaky(true);
+        let minter = MockMinter::seeded(10_000);
         let p = ControlTokenProvider::new("mini3".into(), minter.clone())
             .with_now({
                 let now = now.clone();
                 move || now.load(Ordering::SeqCst)
             })
             .with_refresh_window(Duration::from_secs(5000))
-            .with_mint_cooldown(Duration::from_secs(1000))
-            .with_seed(seed(10_000));
+            .with_mint_cooldown(Duration::from_secs(1000));
+        prime(&p, &minter, true).await;
         // In the refresh window: the mint fails (keep-valid) + starts cooldown.
-        assert_eq!(p.token().await.unwrap(), "seed");
-        assert_eq!(minter.count(), 1);
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(minter.count(), 2);
         now.store(9100, Ordering::SeqCst); // still in window, cooldown active
-        assert_eq!(p.token().await.unwrap(), "seed");
-        assert_eq!(minter.count(), 1); // no second attempt
+        assert_eq!(serial(&p).await.unwrap(), "1");
+        assert_eq!(minter.count(), 2); // no second attempt
     }
 
     // C6 adversarial review #2b: the PERSISTED last_error (served on later
@@ -2428,9 +2059,13 @@ mod tests {
         struct SecretErrMinter;
         #[async_trait::async_trait]
         impl TokenMinter for SecretErrMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
+            async fn mint_credential(
+                &self,
+                _server: &str,
+                _req: &CredentialRequest,
+            ) -> Result<MintedCertificate, ShedError> {
                 Err(ShedError::Transport(
-                    "mint blew up: SECRET-TOKEN-MATERIAL".into(),
+                    "mint blew up: SECRET-KEY-MATERIAL".into(),
                 ))
             }
         }
@@ -2440,59 +2075,24 @@ mod tests {
                 let now = now.clone();
                 move || now.load(Ordering::SeqCst)
             })
-            .with_mint_cooldown(Duration::from_secs(1000))
-            .with_seed(seed(1000)); // expired seed → the mint is forced
-        let immediate = p.token().await.unwrap_err().to_string();
+            .with_mint_cooldown(Duration::from_secs(1000));
+        let immediate = p.credential().await.unwrap_err().to_string();
         // The immediate failure surfaces the minter's real error.
         assert!(
-            immediate.contains("SECRET-TOKEN-MATERIAL"),
+            immediate.contains("SECRET-KEY-MATERIAL"),
             "got: {immediate}"
         );
         // A later cooldown-blocked call serves only the redacted marker.
         now.store(5500, Ordering::SeqCst);
-        let blocked = p.token().await.unwrap_err().to_string();
+        let blocked = p.credential().await.unwrap_err().to_string();
         assert!(
             !blocked.contains("SECRET"),
             "persisted error leaked: {blocked}"
         );
         assert!(
-            blocked.contains("control token mint failed"),
+            blocked.contains("control certificate mint failed"),
             "got: {blocked}"
         );
-    }
-
-    // Dart `ignores a stale 401 for a token it has already rotated past`
-    // (:181-203) — strict improvement #2.
-    #[tokio::test]
-    async fn ignores_a_stale_401_for_an_already_rotated_token() {
-        let minter = MockMinter::flaky(false);
-        let p = ControlTokenProvider::new("mini3".into(), minter.clone())
-            .with_now(|| 0)
-            .with_refresh_window(Duration::from_secs(1))
-            .with_seed(seed(FAR_FUTURE));
-        assert_eq!(p.token().await.unwrap(), "seed");
-        p.invalidate_if_current("seed").await; // real 401 on the seed
-        assert_eq!(p.token().await.unwrap(), "tok-1"); // rotated
-        p.invalidate_if_current("seed").await; // stale 401 → ignored
-        assert_eq!(p.token().await.unwrap(), "tok-1"); // still cached
-        assert_eq!(minter.count(), 1);
-    }
-
-    // Plan §3.4: `with_seed` ignores an empty/whitespace token — never caches
-    // an unusable credential; the first token() mints as if unseeded.
-    #[tokio::test]
-    async fn with_seed_ignores_empty_and_whitespace_tokens() {
-        for junk in ["", "   \t "] {
-            let minter = MockMinter::flaky(false);
-            let p = ControlTokenProvider::new("mini3".into(), minter.clone())
-                .with_now(|| 0)
-                .with_seed(MintedToken {
-                    token: junk.into(),
-                    expires_at_unix: Some(FAR_FUTURE),
-                });
-            assert_eq!(p.token().await.unwrap(), "tok-1", "seed {junk:?}");
-            assert_eq!(minter.count(), 1);
-        }
     }
 
     // Jitter is SUBTRACTED from the refresh threshold — refresh happens
@@ -2502,22 +2102,22 @@ mod tests {
     // jittered provider refreshes.
     #[tokio::test]
     async fn name_jitter_is_subtracted_so_refresh_happens_earlier() {
-        let jittered_minter = MockMinter::flaky(false);
+        let jittered_minter = MockMinter::seeded(100_000);
         let jittered = ControlTokenProvider::new("my-server".into(), jittered_minter.clone())
             .with_now(|| 98_900)
             .with_refresh_window(Duration::from_secs(1000))
-            .with_name_jitter(Duration::from_secs(300))
-            .with_seed(seed(100_000));
-        assert_eq!(jittered.token().await.unwrap(), "tok-1");
-        assert_eq!(jittered_minter.count(), 1);
+            .with_name_jitter(Duration::from_secs(300));
+        prime(&jittered, &jittered_minter, false).await;
+        assert_eq!(serial(&jittered).await.unwrap(), "2");
+        assert_eq!(jittered_minter.count(), 2);
 
-        let plain_minter = MockMinter::flaky(false);
+        let plain_minter = MockMinter::seeded(100_000);
         let plain = ControlTokenProvider::new("my-server".into(), plain_minter.clone())
             .with_now(|| 98_900)
-            .with_refresh_window(Duration::from_secs(1000))
-            .with_seed(seed(100_000));
-        assert_eq!(plain.token().await.unwrap(), "seed");
-        assert_eq!(plain_minter.count(), 0);
+            .with_refresh_window(Duration::from_secs(1000));
+        prime(&plain, &plain_minter, false).await;
+        assert_eq!(serial(&plain).await.unwrap(), "1");
+        assert_eq!(plain_minter.count(), 1);
     }
 
     // Cross-language vectors for [`name_jitter`] (plan §3.4/AC#5): expected
@@ -2577,15 +2177,23 @@ mod bundle_tests {
     use super::*;
     use serde_json::json;
 
-    // Port of mobile's `token_bundle_test.dart:29-152` (plan 001 §7 AC#5),
-    // plus the RFC3339 parser's own unit tests and the documented pre-epoch
-    // u64 divergence.
+    // Port of mobile's `token_bundle_test.dart:29-152` (plan 001 §7 AC#5), on
+    // certificate bundles since plan 047 (the token-bundle parser is gone; its
+    // cases became [`parse_credential_bundle`]'s), plus the mode table (U4), the
+    // RFC3339 parser's own unit tests and the documented pre-epoch u64 divergence.
 
-    /// Dart's `bundle()` helper (`token_bundle_test.dart:17-27`).
-    fn bundle(scope: &str, token: &str, fp: Option<&str>, expires_at: Option<&str>) -> String {
+    /// A PEM block the parsers accept as a certificate (they read its framing and
+    /// base64; the provider checks the certificate itself at adoption).
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+    /// A mint-path bundle (`auth_mode: mtls`) with the given scope, optional
+    /// fingerprint and optional expiry.
+    fn bundle(scope: &str, fp: Option<&str>, expires_at: Option<&str>) -> String {
         let mut m = serde_json::Map::new();
+        m.insert("auth_mode".into(), json!("mtls"));
         m.insert("scope".into(), json!(scope));
-        m.insert("token".into(), json!(token));
+        m.insert("client_cert".into(), json!(CERT));
+        m.insert("cert_serial".into(), json!("abc1"));
         if let Some(fp) = fp {
             m.insert("tls_cert_fingerprint".into(), json!(fp));
         }
@@ -2596,12 +2204,7 @@ mod bundle_tests {
     }
 
     fn default_bundle() -> String {
-        bundle(
-            "control",
-            "shed_control_abc",
-            None,
-            Some("2026-06-27T19:09:50.730171-05:00"),
-        )
+        bundle("control", None, Some("2026-06-27T19:09:50.730171-05:00"))
     }
 
     /// Dart's `cbundle()` helper (`token_bundle_test.dart:98-111`): like its
@@ -2610,8 +2213,10 @@ mod bundle_tests {
     /// builds its map by hand).
     fn cbundle(fp: Option<&str>, port: Value, exp: &str) -> String {
         let mut m = serde_json::Map::new();
+        m.insert("auth_mode".into(), json!("mtls"));
         m.insert("scope".into(), json!("control"));
-        m.insert("token".into(), json!("tok"));
+        m.insert("client_cert".into(), json!(CERT));
+        m.insert("cert_serial".into(), json!("abc1"));
         m.insert(
             "tls_cert_fingerprint".into(),
             json!(fp.map_or_else(|| pin('a'), str::to_string)),
@@ -2621,45 +2226,186 @@ mod bundle_tests {
         Value::Object(m).to_string()
     }
 
+    /// `src`'s JSON object with `edit` applied, re-serialized.
+    fn with(src: &str, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
+        let mut v: Value = serde_json::from_str(src).unwrap();
+        edit(v.as_object_mut().unwrap());
+        v.to_string()
+    }
+
     fn pin(c: char) -> String {
         format!("sha256:{}", c.to_string().repeat(64))
     }
 
-    // ---- parseTokenBundle ports (`token_bundle_test.dart:30-95`) ----
+    // ---- the mode table (plan 047 §2, U4), in both parsers ----
+
+    /// Absent, `token`, `secure`, `open`, an unknown value and a different case are
+    /// all the version-mismatch refusal, with the bundle's value shown as it came.
+    #[test]
+    fn a_bundle_in_any_mode_but_mtls_is_a_version_mismatch() {
+        let refusal = |shown: &str| {
+            TokenBundleError::VersionMismatch(format!(
+                "the server answered the bootstrap with a credential this client does not \
+                 use {shown}: the server and client versions do not match; this client \
+                 enrols client certificates only (auth.mode: mtls, shed-server 0.10.0 or \
+                 later)"
+            ))
+        };
+        let cases: [(Option<Value>, &str); 8] = [
+            (None, "(no auth_mode)"),
+            (Some(json!("")), "(no auth_mode)"),
+            (Some(Value::Null), "(no auth_mode)"),
+            (Some(json!("token")), "(auth_mode \"token\")"),
+            (Some(json!("secure")), "(auth_mode \"secure\")"),
+            (Some(json!("open")), "(auth_mode \"open\")"),
+            (Some(json!("quantum")), "(auth_mode \"quantum\")"),
+            (Some(json!("MTLS")), "(auth_mode \"MTLS\")"),
+        ];
+        for (mode, shown) in cases {
+            let set = |m: &mut serde_json::Map<String, Value>| match &mode {
+                None => {
+                    m.remove("auth_mode");
+                }
+                Some(v) => {
+                    m.insert("auth_mode".into(), v.clone());
+                }
+            };
+            let mint = with(&default_bundle(), set);
+            assert_eq!(
+                parse_credential_bundle(&mint, None),
+                Err(refusal(shown)),
+                "mint path, mode {mode:?}"
+            );
+            let add = with(&cbundle(None, json!(8443), "2026-06-27T19:09:50Z"), set);
+            assert_eq!(
+                parse_control_bundle(&add, None),
+                Err(refusal(shown)),
+                "add path, mode {mode:?}"
+            );
+        }
+        // The message itself, for an absent mode.
+        assert_eq!(
+            bundle_mode_refusal(None),
+            "the server answered the bootstrap with a credential this client does not use \
+             (no auth_mode): the server and client versions do not match; this client enrols \
+             client certificates only (auth.mode: mtls, shed-server 0.10.0 or later)"
+        );
+    }
+
+    /// A token bundle as a pre-0.10 server sends it (a token, no `auth_mode`) is the
+    /// version mismatch, not a credential.
+    #[test]
+    fn a_token_bundle_is_a_version_mismatch() {
+        let src = json!({
+            "scope": "control",
+            "token": "shed_control_abc",
+            "token_id": "tid",
+            "expires_at": "2026-06-27T19:09:50Z",
+        })
+        .to_string();
+        assert_eq!(
+            parse_credential_bundle(&src, None),
+            Err(TokenBundleError::VersionMismatch(bundle_mode_refusal(None)))
+        );
+    }
+
+    /// U4: a bundle claiming mtls that ALSO carries a bearer token (`token` or
+    /// `token_id`) is refused in both parsers, never half-read. Blank or null token
+    /// fields are no token.
+    #[test]
+    fn a_mixed_mtls_bundle_carrying_a_token_is_refused() {
+        for (key, value) in [
+            ("token", json!("shed_control_abc")),
+            ("token_id", json!("tid")),
+            ("token", json!(5)),
+        ] {
+            let mint = with(&default_bundle(), |m| {
+                m.insert(key.into(), value.clone());
+            });
+            assert_eq!(
+                parse_credential_bundle(&mint, None),
+                Err(TokenBundleError::CarriesToken),
+                "mint path, {key}={value}"
+            );
+            let add = with(&cbundle(None, json!(8443), "2026-06-27T19:09:50Z"), |m| {
+                m.insert(key.into(), value.clone());
+            });
+            assert_eq!(
+                parse_control_bundle(&add, None),
+                Err(TokenBundleError::CarriesToken),
+                "add path, {key}={value}"
+            );
+        }
+        for value in [json!(""), json!("  "), Value::Null] {
+            let mint = with(&default_bundle(), |m| {
+                m.insert("token".into(), value.clone());
+                m.insert("token_id".into(), value.clone());
+            });
+            assert!(
+                parse_credential_bundle(&mint, None).is_ok(),
+                "blank token {value}"
+            );
+        }
+    }
+
+    /// An mtls bundle with no usable certificate is rejected, never adopted as an
+    /// empty credential.
+    #[test]
+    fn an_mtls_bundle_without_a_certificate_is_rejected() {
+        for cert in [
+            None,
+            Some(json!("")),
+            Some(json!("not a pem")),
+            Some(json!(7)),
+        ] {
+            let src = with(&default_bundle(), |m| match &cert {
+                None => {
+                    m.remove("client_cert");
+                }
+                Some(v) => {
+                    m.insert("client_cert".into(), v.clone());
+                }
+            });
+            assert_eq!(
+                parse_credential_bundle(&src, None),
+                Err(TokenBundleError::AuthExpired),
+                "client_cert {cert:?}"
+            );
+        }
+    }
+
+    // ---- the mint-path parse (`token_bundle_test.dart:30-95`, on certificates) ----
 
     // Dart `accepts a valid control bundle` (:31-35).
     #[test]
-    fn token_accepts_a_valid_control_bundle() {
-        let t = parse_token_bundle(&default_bundle(), None).unwrap();
-        assert_eq!(t.token, "shed_control_abc");
-        assert!(t.expires_at_unix.is_some());
+    fn credential_accepts_a_valid_control_bundle() {
+        let c = parse_credential_bundle(&default_bundle(), None).unwrap();
+        assert_eq!(c.cert_pem, CERT);
+        assert_eq!(c.serial, "abc1");
+        assert!(c.expires_at_unix.is_some());
     }
 
     // Dart `accepts a matching minted fingerprint` (:37-41).
     #[test]
-    fn token_accepts_a_matching_minted_fingerprint() {
+    fn credential_accepts_a_matching_minted_fingerprint() {
         let p = pin('a');
         let src = bundle(
             "control",
-            "shed_control_abc",
             Some(&p),
             Some("2026-06-27T19:09:50.730171-05:00"),
         );
-        let t = parse_token_bundle(&src, Some(&p)).unwrap();
-        assert_eq!(t.token, "shed_control_abc");
+        assert_eq!(
+            parse_credential_bundle(&src, Some(&p)).unwrap().serial,
+            "abc1"
+        );
     }
 
     // Dart `rejects a non-control scope` (:43-50).
     #[test]
-    fn token_rejects_a_non_control_scope() {
-        let src = bundle(
-            "session",
-            "shed_control_abc",
-            None,
-            Some("2026-06-27T19:09:50.730171-05:00"),
-        );
+    fn credential_rejects_a_non_control_scope() {
+        let src = bundle("session", None, Some("2026-06-27T19:09:50.730171-05:00"));
         assert_eq!(
-            parse_token_bundle(&src, None),
+            parse_credential_bundle(&src, None),
             Err(TokenBundleError::AuthExpired)
         );
     }
@@ -2667,63 +2413,45 @@ mod bundle_tests {
     // Dart `rejects a minted fingerprint that differs from the pin (no silent
     // re-pin)` (:52-69).
     #[test]
-    fn token_rejects_a_differing_minted_fingerprint() {
+    fn credential_rejects_a_differing_minted_fingerprint() {
         let src = bundle(
             "control",
-            "shed_control_abc",
             Some(&pin('b')),
             Some("2026-06-27T19:09:50.730171-05:00"),
         );
         assert_eq!(
-            parse_token_bundle(&src, Some(&pin('a'))),
+            parse_credential_bundle(&src, Some(&pin('a'))),
             Err(TokenBundleError::PinMismatch)
         );
     }
 
     // Dart `rejects unparseable JSON` (:71-76).
     #[test]
-    fn token_rejects_unparseable_json() {
+    fn credential_rejects_unparseable_json() {
         assert_eq!(
-            parse_token_bundle("not json", None),
+            parse_credential_bundle("not json", None),
             Err(TokenBundleError::AuthExpired)
         );
         // A parseable non-object is equally rejected (`raw is! Map`, :36).
         assert_eq!(
-            parse_token_bundle("\"a string\"", None),
-            Err(TokenBundleError::AuthExpired)
-        );
-    }
-
-    // Dart `rejects an empty or whitespace-only token` (:78-83).
-    #[test]
-    fn token_rejects_an_empty_or_whitespace_only_token() {
-        let src = bundle("control", "   ", None, Some("2026-06-27T19:09:50Z"));
-        assert_eq!(
-            parse_token_bundle(&src, None),
+            parse_credential_bundle("\"a string\"", None),
             Err(TokenBundleError::AuthExpired)
         );
     }
 
     // BOM parity (codex C7 review): Dart's `String.trim()` strips U+FEFF,
-    // Rust's `str::trim` does not — [`dart_trim`] closes the gap. A BOM-only
-    // token must fail closed in BOTH parsers, exactly as on mobile.
+    // Rust's `str::trim` does not — [`dart_trim`] closes the gap. A BOM-only token
+    // beside a certificate is no token, in both parsers.
     #[test]
-    fn bom_only_token_is_auth_expired_in_both_parsers() {
-        let t = bundle("control", "\u{FEFF}", None, Some("2026-06-27T19:09:50Z"));
-        assert_eq!(
-            parse_token_bundle(&t, None),
-            Err(TokenBundleError::AuthExpired)
-        );
-        let mut m = serde_json::Map::new();
-        m.insert("scope".into(), json!("control"));
-        m.insert("token".into(), json!("\u{FEFF}"));
-        m.insert("tls_cert_fingerprint".into(), json!(pin('a')));
-        m.insert("https_port".into(), json!(8443));
-        m.insert("expires_at".into(), json!("2026-06-27T19:09:50Z"));
-        assert_eq!(
-            parse_control_bundle(&Value::Object(m).to_string(), None),
-            Err(TokenBundleError::AuthExpired)
-        );
+    fn bom_only_token_is_no_token_in_both_parsers() {
+        let mint = with(&default_bundle(), |m| {
+            m.insert("token".into(), json!("\u{FEFF}"));
+        });
+        assert!(parse_credential_bundle(&mint, None).is_ok());
+        let add = with(&cbundle(None, json!(8443), "2026-06-27T19:09:50Z"), |m| {
+            m.insert("token".into(), json!("\u{FEFF}"));
+        });
+        assert!(parse_control_bundle(&add, None).is_ok());
     }
 
     // The BOM half of the fingerprint normalization: a BOM-wrapped but
@@ -2731,14 +2459,8 @@ mod bundle_tests {
     #[test]
     fn bom_wrapped_fingerprint_matches_after_dart_trim() {
         let wrapped = format!("\u{FEFF}{}\u{FEFF}", pin('a'));
-        let t = bundle(
-            "control",
-            "shed_control_abc",
-            Some(&wrapped),
-            Some("2026-06-27T19:09:50Z"),
-        );
-        let minted = parse_token_bundle(&t, Some(&pin('a'))).unwrap();
-        assert_eq!(minted.token, "shed_control_abc");
+        let t = bundle("control", Some(&wrapped), Some("2026-06-27T19:09:50Z"));
+        assert!(parse_credential_bundle(&t, Some(&pin('a'))).is_ok());
 
         let c = cbundle(Some(&wrapped), json!(8443), "2026-06-27T19:09:50Z");
         let b = parse_control_bundle(&c, Some(&pin('a'))).unwrap();
@@ -2746,17 +2468,12 @@ mod bundle_tests {
     }
 
     // Strict calendar validation surfaces as AuthExpired at the bundle level:
-    // an impossible expiry date is a failed parse, never a usable token.
+    // an impossible expiry date is a failed parse, never a usable credential.
     #[test]
     fn impossible_expiry_date_is_auth_expired() {
-        let t = bundle(
-            "control",
-            "shed_control_abc",
-            None,
-            Some("2023-02-29T00:00:00Z"),
-        );
+        let t = bundle("control", None, Some("2023-02-29T00:00:00Z"));
         assert_eq!(
-            parse_token_bundle(&t, None),
+            parse_credential_bundle(&t, None),
             Err(TokenBundleError::AuthExpired)
         );
         let c = cbundle(None, json!(8443), "2023-02-29T00:00:00Z");
@@ -2769,15 +2486,15 @@ mod bundle_tests {
     // Dart `rejects a missing or unparseable expiry (never non-expiring)`
     // (:85-94).
     #[test]
-    fn token_rejects_a_missing_or_unparseable_expiry() {
-        let missing = bundle("control", "shed_control_abc", None, None);
+    fn credential_rejects_a_missing_or_unparseable_expiry() {
+        let missing = bundle("control", None, None);
         assert_eq!(
-            parse_token_bundle(&missing, None),
+            parse_credential_bundle(&missing, None),
             Err(TokenBundleError::AuthExpired)
         );
-        let junk = bundle("control", "shed_control_abc", None, Some("soon"));
+        let junk = bundle("control", None, Some("soon"));
         assert_eq!(
-            parse_token_bundle(&junk, None),
+            parse_credential_bundle(&junk, None),
             Err(TokenBundleError::AuthExpired)
         );
     }
@@ -2786,39 +2503,37 @@ mod bundle_tests {
     // case): a configured pin with an ABSENT bundle fingerprint is accepted —
     // the bundle arrived over a host-key-pinned SSH channel.
     #[test]
-    fn token_tolerates_an_absent_fingerprint_when_a_pin_is_configured() {
-        let t = parse_token_bundle(&default_bundle(), Some(&pin('a'))).unwrap();
-        assert_eq!(t.token, "shed_control_abc");
+    fn credential_tolerates_an_absent_fingerprint_when_a_pin_is_configured() {
+        assert!(parse_credential_bundle(&default_bundle(), Some(&pin('a'))).is_ok());
     }
 
     // The regex half of the pin gate (`token_bundle.dart:49`): a present but
     // MALFORMED fingerprint under a configured pin is PinMismatch.
     #[test]
-    fn token_rejects_a_malformed_fingerprint_when_a_pin_is_configured() {
+    fn credential_rejects_a_malformed_fingerprint_when_a_pin_is_configured() {
         let src = bundle(
             "control",
-            "shed_control_abc",
             Some("sha256:nothex"),
             Some("2026-06-27T19:09:50Z"),
         );
         assert_eq!(
-            parse_token_bundle(&src, Some(&pin('a'))),
+            parse_credential_bundle(&src, Some(&pin('a'))),
             Err(TokenBundleError::PinMismatch)
         );
     }
 
-    // Exact expiry pin: trimmed token + a known epoch instant.
+    // Exact expiry pin: a trimmed serial + a known epoch instant.
     #[test]
-    fn token_yields_exact_unix_expiry() {
-        let src = bundle(
-            "control",
-            "  shed_control_abc  ",
-            None,
-            Some("2001-09-09T01:46:40Z"),
+    fn credential_yields_exact_unix_expiry() {
+        let src = with(
+            &bundle("control", None, Some("2001-09-09T01:46:40Z")),
+            |m| {
+                m.insert("cert_serial".into(), json!("  abc1  "));
+            },
         );
-        let t = parse_token_bundle(&src, None).unwrap();
-        assert_eq!(t.token, "shed_control_abc"); // trimmed (:42)
-        assert_eq!(t.expires_at_unix, Some(1_000_000_000));
+        let c = parse_credential_bundle(&src, None).unwrap();
+        assert_eq!(c.serial, "abc1"); // trimmed
+        assert_eq!(c.expires_at_unix, Some(1_000_000_000));
     }
 
     // ---- parseControlBundle ports (`token_bundle_test.dart:97-152`) ----
@@ -2830,20 +2545,17 @@ mod bundle_tests {
             .unwrap();
         assert_eq!(b.https_port, 8443);
         assert_eq!(b.tls_cert_fingerprint, pin('a'));
-        assert_eq!(b.token, "tok");
+        assert_eq!(b.client_cert, CERT);
+        assert_eq!(b.cert_serial, "abc1");
     }
 
     // Dart `requires the TLS fingerprint` (:120-127). `cbundle(None, ...)`
-    // defaults the fingerprint like Dart's `includeFp: true`; build without it
-    // here.
+    // defaults the fingerprint like Dart's `includeFp: true`; remove it here.
     #[test]
     fn control_requires_the_tls_fingerprint() {
-        let mut m = serde_json::Map::new();
-        m.insert("scope".into(), json!("control"));
-        m.insert("token".into(), json!("tok"));
-        m.insert("https_port".into(), json!(8443));
-        m.insert("expires_at".into(), json!("2026-06-27T19:09:50Z"));
-        let src = Value::Object(m).to_string();
+        let src = with(&cbundle(None, json!(8443), "2026-06-27T19:09:50Z"), |m| {
+            m.remove("tls_cert_fingerprint");
+        });
         assert_eq!(
             parse_control_bundle(&src, None),
             Err(TokenBundleError::PinMissing)
@@ -2851,7 +2563,7 @@ mod bundle_tests {
     }
 
     // A malformed fingerprint is PinMissing in the control variant
-    // (`token_bundle.dart:98`), unlike the token variant's PinMismatch.
+    // (`token_bundle.dart:98`), unlike the mint path's PinMismatch.
     #[test]
     fn control_rejects_a_malformed_fingerprint_as_pin_missing() {
         let src = cbundle(Some("sha256:nothex"), json!(8443), "2026-06-27T19:09:50Z");
@@ -2905,17 +2617,17 @@ mod bundle_tests {
     // ---- the documented pre-epoch u64 divergence (plan 001 §3.5) ----
 
     // Dart's `DateTime.tryParse` parses a pre-epoch expiry (incl. the Go zero
-    // time) into a negative instant; `MintedToken.expires_at_unix` is u64, so
-    // both parses map it to AuthExpired — a control token that expired before
-    // 1970 is already expired.
+    // time) into a negative instant; the parsed expiry is u64, so both parses map
+    // it to AuthExpired — a credential that expired before 1970 is already
+    // expired.
     #[test]
     fn pre_epoch_expiry_is_auth_expired() {
         for exp in ["0001-01-01T00:00:00Z", "1969-12-31T23:59:59Z"] {
-            let t = bundle("control", "shed_control_abc", None, Some(exp));
+            let t = bundle("control", None, Some(exp));
             assert_eq!(
-                parse_token_bundle(&t, None),
+                parse_credential_bundle(&t, None),
                 Err(TokenBundleError::AuthExpired),
-                "token bundle, expiry {exp}"
+                "mint bundle, expiry {exp}"
             );
             let c = cbundle(None, json!(8443), exp);
             assert_eq!(
@@ -2925,9 +2637,9 @@ mod bundle_tests {
             );
         }
         // The epoch itself is representable and accepted.
-        let ok = bundle("control", "t", None, Some("1970-01-01T00:00:00Z"));
+        let ok = bundle("control", None, Some("1970-01-01T00:00:00Z"));
         assert_eq!(
-            parse_token_bundle(&ok, None).unwrap().expires_at_unix,
+            parse_credential_bundle(&ok, None).unwrap().expires_at_unix,
             Some(0)
         );
     }
@@ -3038,10 +2750,10 @@ mod bundle_tests {
     }
 }
 
-/// The credential-provider half of plan 001 D5 at the FSM level: bundle decoding
-/// across both modes, the legacy-minter compat path, and the state transitions a
-/// transport never sees. The end-to-end proof (real handshakes, rotation, mode
-/// flip on one `reqwest::Client`) lives in `http::mtls_tests`.
+/// The credential-provider half of plan 001 D5 at the FSM level: bundle decoding,
+/// the CSR every mint carries, and the state transitions a transport never sees.
+/// The end-to-end proof (real handshakes, rotation on one `reqwest::Client`) lives
+/// in `http::mtls_tests`.
 #[cfg(test)]
 mod credential_tests {
     use super::*;
@@ -3062,54 +2774,10 @@ mod credential_tests {
         .to_string()
     }
 
-    fn token_bundle_json(auth_mode: Option<&str>) -> String {
-        let mut m = serde_json::Map::new();
-        if let Some(mode) = auth_mode {
-            m.insert("auth_mode".into(), json!(mode));
-        }
-        m.insert("http_port".into(), json!(8080));
-        m.insert("https_port".into(), json!(8443));
-        m.insert(
-            "tls_cert_fingerprint".into(),
-            json!(format!("sha256:{}", "a".repeat(64))),
-        );
-        m.insert("token".into(), json!("shed_control_abc"));
-        m.insert("scope".into(), json!("control"));
-        m.insert("token_id".into(), json!("id-1"));
-        m.insert("expires_at".into(), json!("2036-01-01T00:00:00Z"));
-        Value::Object(m).to_string()
-    }
-
-    // ---- absent auth_mode means token (the compat-matrix rule) ----
-
-    #[test]
-    fn absent_auth_mode_decodes_as_token_in_both_parsers() {
-        // A pre-mtls server emits no auth_mode key at all.
-        let legacy = token_bundle_json(None);
-        let b = parse_control_bundle(&legacy, None).unwrap();
-        assert_eq!(b.auth_mode, AuthMode::Token);
-        assert_eq!(b.token, "shed_control_abc");
-        assert!(b.client_cert.is_empty());
-        assert_eq!(
-            parse_credential_bundle(&legacy, None).unwrap(),
-            MintedCredential::Token(MintedToken {
-                token: "shed_control_abc".into(),
-                expires_at_unix: Some(2_082_758_400),
-            })
-        );
-
-        // An explicit "token" is the same thing, and so is an UNRECOGNIZED value
-        // (never mtls — Go `sdk.Bundle.Mode` parity).
-        for mode in ["token", "", "future-mode"] {
-            let b = parse_control_bundle(&token_bundle_json(Some(mode)), None).unwrap();
-            assert_eq!(b.auth_mode, AuthMode::Token, "mode {mode:?}");
-            assert_eq!(b.token, "shed_control_abc");
-        }
-        assert_eq!(AuthMode::from_wire(None), AuthMode::Token);
-        assert_eq!(AuthMode::from_wire(Some(" mtls ")), AuthMode::Mtls);
-        assert_eq!(AuthMode::Mtls.as_str(), "mtls");
-        assert_eq!(AuthMode::Token.as_str(), "token");
-    }
+    /// 2100-01-01. Unlike the FSM tests above (which drive an injected clock),
+    /// these run on the real clock, so the expiry has to be genuinely far away or
+    /// every call would re-mint.
+    const FAR_FUTURE: u64 = 4_102_444_800;
 
     #[test]
     fn mtls_bundles_decode_to_a_certificate_and_reject_unusable_ones() {
@@ -3118,19 +2786,14 @@ mod credential_tests {
         let raw = cert_bundle(&issued.cert_pem, "01ff");
 
         let b = parse_control_bundle(&raw, None).unwrap();
-        assert_eq!(b.auth_mode, AuthMode::Mtls);
         assert_eq!(b.cert_serial, "01ff");
-        assert!(b.token.is_empty(), "an mtls bundle carries no bearer token");
+        assert_eq!(b.client_cert, issued.cert_pem);
         assert_eq!(b.https_port, 8443);
 
-        match parse_credential_bundle(&raw, None).unwrap() {
-            MintedCredential::Certificate(c) => {
-                assert_eq!(c.serial, "01ff");
-                assert_eq!(c.cert_pem, issued.cert_pem);
-                assert_eq!(c.expires_at_unix, Some(2_082_758_400));
-            }
-            other => panic!("expected a certificate, got {other:?}"),
-        }
+        let c = parse_credential_bundle(&raw, None).unwrap();
+        assert_eq!(c.serial, "01ff");
+        assert_eq!(c.cert_pem, issued.cert_pem);
+        assert_eq!(c.expires_at_unix, Some(2_082_758_400));
 
         // Fail-closed: mtls with no / unusable certificate is rejected, never
         // adopted as an empty credential that fails every later handshake.
@@ -3157,115 +2820,35 @@ mod credential_tests {
         );
     }
 
-    // ---- the legacy minter compat path ----
-
-    /// A pre-mtls [`TokenMinter`]: it implements only `mint`, exactly as every
-    /// in-tree implementation did before this change.
-    struct LegacyMinter {
-        calls: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl TokenMinter for LegacyMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MintedToken {
-                token: "legacy-tok".into(),
-                expires_at_unix: Some(FAR_FUTURE),
-            })
-        }
-    }
-
-    /// 2100-01-01. Unlike the FSM tests above (which drive an injected clock),
-    /// these run on the real clock, so the expiry has to be genuinely far away or
-    /// every call would re-mint.
-    const FAR_FUTURE: u64 = 4_102_444_800;
-
-    #[tokio::test]
-    async fn a_legacy_token_only_minter_still_works_and_is_never_asked_for_a_csr() {
-        let minter = Arc::new(LegacyMinter {
-            calls: AtomicUsize::new(0),
-        });
-        assert!(!minter.supports_mtls());
-        // The default `mint_credential` wraps `mint` — and the request it would
-        // receive carries no CSR, so no keypair is generated for a minter that
-        // could not use one.
-        let req = CredentialRequest::default();
-        assert_eq!(req.csr_base64(), None);
-        assert_eq!(
-            minter.mint_credential("s", &req).await.unwrap(),
-            MintedCredential::Token(MintedToken {
-                token: "legacy-tok".into(),
-                expires_at_unix: Some(FAR_FUTURE),
-            })
-        );
-
-        let p = ControlTokenProvider::new("s".into(), minter.clone());
-        assert_eq!(p.token().await.unwrap(), "legacy-tok");
-        let cred = p.credential().await.unwrap();
-        assert_eq!(cred.mode, Some(AuthMode::Token));
-        assert_eq!(cred.bearer_token(), Some("legacy-tok"));
-        // Nothing is ever installed on the transport in token state.
-        assert!(p.cert_resolver().current().is_none());
-        // Two mints total: the direct trait call above, plus the provider's one —
-        // the second `credential()` was served from the cache.
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 2);
-    }
-
     // ---- Credential semantics ----
 
     #[test]
-    fn usable_and_bearer_token_gate_on_the_mode() {
+    fn usable_gates_on_the_certificate_and_identity_is_the_serial() {
         assert!(!Credential::default().usable());
-        let tok = Credential {
-            mode: Some(AuthMode::Token),
-            token: "t".into(),
-            ..Default::default()
-        };
-        assert!(tok.usable());
-        assert_eq!(tok.bearer_token(), Some("t"));
-        // A mode whose payload is missing is NOT usable — the shape a stripped
-        // entry degrades to.
-        assert!(!Credential {
-            mode: Some(AuthMode::Token),
-            ..Default::default()
-        }
-        .usable());
         let cert = Credential {
-            mode: Some(AuthMode::Mtls),
             cert_pem: "PEM".into(),
             cert_serial: "ab".into(),
             ..Default::default()
         };
         assert!(cert.usable());
-        // Load-bearing: an mtls credential never sends a bearer, even if some
-        // caller stuffed one into the struct.
-        assert_eq!(
-            Credential {
-                token: "leftover".into(),
-                ..cert.clone()
-            }
-            .bearer_token(),
-            None
-        );
+        assert_eq!(cert.identity(), "ab");
+        // A serial with nothing to present is NOT usable — the shape a stripped
+        // entry degrades to.
         assert!(!Credential {
-            mode: Some(AuthMode::Mtls),
+            cert_serial: "ab".into(),
             ..Default::default()
         }
         .usable());
-        // Identity: the token in token state, the serial in mtls state.
-        assert_eq!(tok.identity(), "t");
-        assert_eq!(cert.identity(), "ab");
     }
 
     /// A minter whose next answer is scripted, recording the CSRs it received.
     struct ScriptMinter {
-        answers: std::sync::Mutex<Vec<Result<MintedCredential, String>>>,
-        csrs: std::sync::Mutex<Vec<Option<String>>>,
+        answers: std::sync::Mutex<Vec<Result<MintedCertificate, String>>>,
+        csrs: std::sync::Mutex<Vec<String>>,
     }
 
     impl ScriptMinter {
-        fn new(answers: Vec<Result<MintedCredential, String>>) -> Arc<Self> {
+        fn new(answers: Vec<Result<MintedCertificate, String>>) -> Arc<Self> {
             Arc::new(Self {
                 answers: std::sync::Mutex::new(answers),
                 csrs: std::sync::Mutex::new(Vec::new()),
@@ -3275,21 +2858,12 @@ mod credential_tests {
 
     #[async_trait::async_trait]
     impl TokenMinter for ScriptMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            unreachable!()
-        }
-        fn supports_mtls(&self) -> bool {
-            true
-        }
         async fn mint_credential(
             &self,
             _server: &str,
             req: &CredentialRequest,
-        ) -> Result<MintedCredential, ShedError> {
-            self.csrs
-                .lock()
-                .unwrap()
-                .push(req.csr_base64().map(str::to_string));
+        ) -> Result<MintedCertificate, ShedError> {
+            self.csrs.lock().unwrap().push(req.csr_base64().to_string());
             let mut answers = self.answers.lock().unwrap();
             if answers.is_empty() {
                 return Err(ShedError::Transport("script exhausted".into()));
@@ -3299,137 +2873,52 @@ mod credential_tests {
     }
 
     #[tokio::test]
-    async fn an_mtls_capable_minter_always_receives_a_fresh_csr() {
+    async fn every_mint_receives_a_fresh_csr_and_a_foreign_key_is_refused() {
         let ca = TestCa::new("shed-ca");
         let issued = ca.client_cert("SHA256:abc", "control", valid_window());
-        // The certificate is issued for an UNRELATED key, so adoption must fail —
-        // what this asserts is the CSR handed out, not the outcome.
-        let minter =
-            ScriptMinter::new(vec![Ok(MintedCredential::Certificate(MintedCertificate {
-                cert_pem: issued.cert_pem,
-                serial: "01".into(),
-                expires_at_unix: Some(FAR_FUTURE),
-            }))]);
+        // The certificate is issued for an UNRELATED key, so adoption must fail.
+        let foreign = MintedCertificate {
+            cert_pem: issued.cert_pem,
+            serial: "01".into(),
+            expires_at_unix: Some(FAR_FUTURE),
+        };
+        let minter = ScriptMinter::new(vec![Ok(foreign.clone()), Ok(foreign)]);
         let p = ControlTokenProvider::new("s".into(), minter.clone());
-        let err = p.credential().await.unwrap_err();
-        assert!(
-            err.to_string().contains("unusable"),
-            "a certificate for a key we do not hold must be refused: {err}"
-        );
+        for _ in 0..2 {
+            let err = p.credential().await.unwrap_err();
+            assert!(
+                err.to_string().contains("unusable"),
+                "a certificate for a key we do not hold must be refused: {err}"
+            );
+        }
         let csrs = minter.csrs.lock().unwrap().clone();
-        assert_eq!(csrs.len(), 1);
-        assert!(csrs[0].is_some(), "an mtls-capable minter is handed a CSR");
+        assert_eq!(csrs.len(), 2);
+        assert!(!csrs[0].is_empty(), "every mint is handed a CSR");
+        assert_ne!(csrs[0], csrs[1], "a fresh keypair per mint");
         assert!(p.cert_resolver().current().is_none());
     }
 
     #[tokio::test]
-    async fn a_certificate_answer_without_a_csr_is_refused() {
-        // Only reachable through the trait directly (the provider always sends a
-        // CSR to an mtls-capable minter), but it is the one shape that would
-        // otherwise install a certificate whose key lives in another process.
-        struct NoCsrCertMinter(String);
-        #[async_trait::async_trait]
-        impl TokenMinter for NoCsrCertMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-                unreachable!()
-            }
-            fn supports_mtls(&self) -> bool {
-                false // ...yet answers with a certificate anyway
-            }
-            async fn mint_credential(
-                &self,
-                _server: &str,
-                _req: &CredentialRequest,
-            ) -> Result<MintedCredential, ShedError> {
-                Ok(MintedCredential::Certificate(MintedCertificate {
-                    cert_pem: self.0.clone(),
-                    serial: "01".into(),
-                    expires_at_unix: Some(FAR_FUTURE),
-                }))
-            }
-        }
-        let ca = TestCa::new("shed-ca");
-        let issued = ca.client_cert("SHA256:abc", "control", valid_window());
-        let p = ControlTokenProvider::new("s".into(), Arc::new(NoCsrCertMinter(issued.cert_pem)));
-        let err = p.credential().await.unwrap_err();
-        assert!(err.to_string().contains("no CSR"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn token_accessor_errors_in_mtls_state_instead_of_sending_nothing() {
-        // The provider generates its OWN keypair, so a certificate minted for any
-        // other key could not be adopted — drive the state through a matching mint
-        // instead, by letting the provider's own CSR be signed (`FlipMinter` in
-        // certificate mode does exactly that).
-        let p = ControlTokenProvider::new("s".into(), FlipMinter::new(true));
-        let cred = p.credential().await.unwrap();
-        assert_eq!(cred.mode, Some(AuthMode::Mtls));
-        assert!(p.cert_resolver().current().is_some());
-        let err = p.token().await.unwrap_err();
-        assert!(err.to_string().contains("no bearer token"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn invalidate_if_current_credential_ignores_a_stale_rejection() {
-        let ca = TestCa::new("shed-ca");
-        let issued = ca.client_cert("SHA256:abc", "control", valid_window());
-        let _ = issued;
-        let minter = ScriptMinter::new(vec![
-            Ok(MintedCredential::Token(MintedToken {
-                token: "tok-1".into(),
-                expires_at_unix: Some(FAR_FUTURE),
-            })),
-            Ok(MintedCredential::Token(MintedToken {
-                token: "tok-2".into(),
-                expires_at_unix: Some(FAR_FUTURE),
-            })),
-        ]);
-        let p = ControlTokenProvider::new("s".into(), minter);
-        assert_eq!(p.credential().await.unwrap().token, "tok-1");
-
-        // A stale rejection naming a credential we have already rotated past is
-        // ignored (no re-mint, cache intact).
-        p.invalidate_if_current_credential(&Credential {
-            mode: Some(AuthMode::Mtls),
-            cert_serial: "long-gone".into(),
-            ..Default::default()
-        })
-        .await;
-        assert_eq!(p.credential().await.unwrap().token, "tok-1");
-
-        // The current one does invalidate.
-        let current = p.credential().await.unwrap();
-        p.invalidate_if_current_credential(&current).await;
-        assert_eq!(p.credential().await.unwrap().token, "tok-2");
-    }
-
-    #[tokio::test]
     async fn an_unusable_cached_credential_is_re_minted_rather_than_served() {
-        // The stripped-entry shape at the FSM level: a seed that holds a mode but
+        // The stripped-entry shape at the FSM level: a cached credential with
         // nothing to present must mint, not be handed out.
-        let minter = ScriptMinter::new(vec![Ok(MintedCredential::Token(MintedToken {
-            token: "fresh".into(),
-            expires_at_unix: Some(FAR_FUTURE),
-        }))]);
-        let p = ControlTokenProvider::new("s".into(), minter);
+        let p = ControlTokenProvider::new("s".into(), SignMinter::new());
         {
-            // Reach into the state the way a persisted-but-degraded entry would
-            // arrive (with_seed refuses an empty token outright, which is the
-            // other half of the same rule).
             let mut st = p.state.lock().await;
             st.cached = Some(Credential {
-                mode: Some(AuthMode::Mtls),
                 cert_serial: "01".into(),
                 expires_at_unix: Some(FAR_FUTURE),
                 ..Default::default()
             });
         }
-        assert_eq!(p.credential().await.unwrap().token, "fresh");
+        let cred = p.credential().await.unwrap();
+        assert!(cred.usable());
+        assert_ne!(cred.cert_serial, "01");
     }
 
-    /// Put the provider into the mtls steady state without a live minter: a
-    /// cached certificate credential plus the matching identity installed on the
-    /// resolver, exactly as a successful mint leaves things.
+    /// Put the provider into the steady state without a live minter: a cached
+    /// certificate plus the matching identity installed on the resolver, exactly as
+    /// a successful mint leaves things.
     async fn mtls_state(p: &ControlTokenProvider, serial: &str) {
         let ca = TestCa::new("shed-ca");
         let kp = crate::csr::ClientKeyPair::generate().unwrap();
@@ -3437,36 +2926,25 @@ mod credential_tests {
         let certified = Arc::new(certified_key_from_pem(&pem, kp.key_pkcs8_der()).unwrap());
         let mut st = p.state.lock().await;
         st.cached = Some(Credential {
-            mode: Some(AuthMode::Mtls),
             cert_pem: pem,
             cert_serial: serial.into(),
             expires_at_unix: Some(FAR_FUTURE),
-            ..Default::default()
         });
         p.cert_resolver.set(Some(certified));
     }
 
     #[tokio::test]
-    async fn an_mtls_rejection_invalidates_whatever_is_current() {
+    async fn a_rejection_invalidates_whatever_is_current() {
         // The capture/transmit race, at the provider level: reqwest reads the
         // resolver LIVE during the handshake, so the request can transmit
         // credential N+1 while the caller recorded N — and a pooled connection
         // presents whatever was current when it was dialed, which may be neither.
-        // A certificate rejection therefore cannot be attributed, and dismissing
-        // it as stale is how the retry ends up re-sending the refused credential.
-        let minter = ScriptMinter::new(vec![Ok(MintedCredential::Token(MintedToken {
-            token: "fresh".into(),
-            expires_at_unix: Some(FAR_FUTURE),
-        }))]);
-        let p = ControlTokenProvider::new("s".into(), minter);
+        // A certificate rejection therefore cannot be attributed, and `invalidate`
+        // drops whatever is current.
+        let p = ControlTokenProvider::new("s".into(), ScriptMinter::new(Vec::new()));
         mtls_state(&p, "current-serial").await;
 
-        p.invalidate_if_current_credential(&Credential {
-            mode: Some(AuthMode::Mtls),
-            cert_serial: "some-other-serial".into(),
-            ..Default::default()
-        })
-        .await;
+        p.invalidate().await;
 
         let st = p.state.lock().await;
         assert!(
@@ -3494,10 +2972,7 @@ mod credential_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::await_holding_lock)] // the point of the test is to hold it
     async fn resolver_withdrawal_is_ordered_under_the_state_lock() {
-        let minter = ScriptMinter::new(vec![Ok(MintedCredential::Token(MintedToken {
-            token: "fresh".into(),
-            expires_at_unix: Some(FAR_FUTURE),
-        }))]);
+        let minter = ScriptMinter::new(Vec::new());
         let p = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
         mtls_state(&p, "serial-1").await;
 
@@ -3531,7 +3006,7 @@ mod credential_tests {
         assert!(p.cert_resolver.current().is_none());
     }
 
-    // ---- credential_adopted + the derived mode_changed (plan 002 §7 P1) ----
+    // ---- credential_adopted (plan 002 §7 P1) ----
 
     /// Poll `done` for up to ~2s, then return regardless — every assertion about
     /// a delivered event goes through this, because delivery is asynchronous BY
@@ -3546,133 +3021,54 @@ mod credential_tests {
         }
     }
 
-    /// One entry per callback, in a SINGLE interleaved log — so the
-    /// adoption-before-mode_changed ordering contract is assertable, not just
-    /// each stream independently.
-    #[derive(Clone, Debug)]
-    enum Fired {
-        Adopted(CredentialAdopted),
-        Mode(String, AuthMode),
-    }
-
     /// Records every delivered notification, in order.
     #[derive(Default)]
     struct EventLog {
-        fired: std::sync::Mutex<Vec<Fired>>,
+        adopted: std::sync::Mutex<Vec<CredentialAdopted>>,
     }
 
     impl EventLog {
-        fn adopted_snapshot(&self) -> Vec<CredentialAdopted> {
-            self.fired
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|f| match f {
-                    Fired::Adopted(e) => Some(e.clone()),
-                    Fired::Mode(..) => None,
-                })
-                .collect()
-        }
-
         async fn wait_adopted(&self, n: usize) -> Vec<CredentialAdopted> {
-            wait_until(|| self.adopted_snapshot().len() >= n).await;
-            let got = self.adopted_snapshot();
+            wait_until(|| self.adopted.lock().unwrap().len() >= n).await;
+            let got = self.adopted.lock().unwrap().clone();
             assert_eq!(got.len(), n, "expected {n} adoption events, got {got:?}");
             got
-        }
-
-        async fn wait_modes(&self, expected: &[AuthMode]) {
-            let count = || {
-                self.fired
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|f| matches!(f, Fired::Mode(..)))
-                    .count()
-            };
-            wait_until(|| count() >= expected.len()).await;
-            let fired = self.fired.lock().unwrap().clone();
-            let modes: Vec<AuthMode> = fired
-                .iter()
-                .filter_map(|f| match f {
-                    Fired::Mode(_, m) => Some(*m),
-                    Fired::Adopted(_) => None,
-                })
-                .collect();
-            assert_eq!(modes, expected, "mode_changed sequence");
-            // The ordering contract: every mode_changed is preceded, somewhere
-            // earlier in the interleaved log, by the adoption that caused it —
-            // and never fires as the very first event.
-            for (i, f) in fired.iter().enumerate() {
-                if matches!(f, Fired::Mode(..)) {
-                    assert!(
-                        fired[..i].iter().any(|p| matches!(p, Fired::Adopted(_))),
-                        "mode_changed fired before any credential_adopted: {fired:?}"
-                    );
-                }
-            }
         }
     }
 
     impl CredentialObserver for EventLog {
         fn on_credential_adopted(&self, event: &CredentialAdopted) {
-            self.fired
-                .lock()
-                .unwrap()
-                .push(Fired::Adopted(event.clone()));
-        }
-        fn on_mode_changed(&self, server: &str, mode: AuthMode) {
-            self.fired
-                .lock()
-                .unwrap()
-                .push(Fired::Mode(server.to_string(), mode));
+            self.adopted.lock().unwrap().push(event.clone());
         }
     }
 
-    /// Answers with whichever shape the test currently selects, signing the
-    /// PROVIDER's own CSR in certificate mode so the adoption actually succeeds.
-    struct FlipMinter {
+    /// Signs the PROVIDER's own CSR so the adoption actually succeeds; the n-th
+    /// mint's expiry is `FAR_FUTURE + n`, so events can be told apart.
+    struct SignMinter {
         ca: TestCa,
-        issue_cert: AtomicBool,
         n: AtomicUsize,
     }
 
-    impl FlipMinter {
-        fn new(issue_cert: bool) -> Arc<Self> {
+    impl SignMinter {
+        fn new() -> Arc<Self> {
             Arc::new(Self {
                 ca: TestCa::new("shed-ca"),
-                issue_cert: AtomicBool::new(issue_cert),
                 n: AtomicUsize::new(0),
             })
-        }
-        fn set_issue_cert(&self, v: bool) {
-            self.issue_cert.store(v, Ordering::SeqCst);
         }
     }
 
     #[async_trait::async_trait]
-    impl TokenMinter for FlipMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            unreachable!("an mtls-capable minter is always asked through mint_credential")
-        }
-        fn supports_mtls(&self) -> bool {
-            true
-        }
+    impl TokenMinter for SignMinter {
         async fn mint_credential(
             &self,
             _server: &str,
             req: &CredentialRequest,
-        ) -> Result<MintedCredential, ShedError> {
+        ) -> Result<MintedCertificate, ShedError> {
             use base64::Engine as _;
             let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
-            if !self.issue_cert.load(Ordering::SeqCst) {
-                return Ok(MintedCredential::Token(MintedToken {
-                    token: format!("tok-{n}"),
-                    expires_at_unix: Some(FAR_FUTURE),
-                }));
-            }
             let der = base64::engine::general_purpose::STANDARD
-                .decode(req.csr_base64().expect("a CSR for an mtls-capable minter"))
+                .decode(req.csr_base64())
                 .unwrap();
             // A distinctive serial so a leak assertion on it cannot pass by
             // coincidence against a short number that occurs in a timestamp.
@@ -3683,23 +3079,22 @@ mod credential_tests {
                 0x00c0_ffee_0000 + n as u64,
                 valid_window(),
             );
-            Ok(MintedCredential::Certificate(MintedCertificate {
+            Ok(MintedCertificate {
                 cert_pem: pem,
                 serial,
-                expires_at_unix: Some(FAR_FUTURE),
-            }))
+                expires_at_unix: Some(FAR_FUTURE + n as u64),
+            })
         }
     }
 
     // Every successful mint emits an adoption — including the ROTATIONS that
     // change nothing but the credential's value. That is what makes the event
-    // usable as a persistence primitive (a consumer that only heard about shape
-    // changes would never learn a refreshed token or a new expiry).
+    // usable as a persistence primitive (a consumer that only heard about some
+    // changes would never learn a new expiry).
     #[tokio::test]
     async fn credential_adopted_fires_on_every_successful_mint() {
         let log = Arc::new(EventLog::default());
-        let minter = FlipMinter::new(false);
-        let p = ControlTokenProvider::new("mini2".into(), minter)
+        let p = ControlTokenProvider::new("mini2".into(), SignMinter::new())
             .with_observer(log.clone() as Arc<dyn CredentialObserver>);
 
         for _ in 0..3 {
@@ -3710,27 +3105,19 @@ mod credential_tests {
         let adopted = log.wait_adopted(3).await;
         for (i, ev) in adopted.iter().enumerate() {
             assert_eq!(ev.server, "mini2");
-            assert_eq!(ev.mode, AuthMode::Token);
-            assert_eq!(ev.expires_at_unix, Some(FAR_FUTURE));
-            assert_eq!(ev.token.as_deref(), Some(format!("tok-{}", i + 1).as_str()));
+            assert_eq!(ev.expires_at_unix, Some(FAR_FUTURE + i as u64 + 1));
         }
-        // ...while the DERIVED transition event fired only once: three mints, one
-        // shape.
-        log.wait_modes(&[AuthMode::Token]).await;
     }
 
-    // The payload split (plan 002 §7 P1 / §7 P3): an mtls adoption carries no
-    // credential material at all — no token, and nothing else that could be
-    // presented to a server either.
+    // The payload split (plan 002 §7 P1 / §7 P3): an adoption carries no credential
+    // material at all — nothing that could be presented to a server.
     #[tokio::test]
-    async fn an_mtls_adoption_event_carries_no_credential_material() {
+    async fn an_adoption_event_carries_no_credential_material() {
         let log = Arc::new(EventLog::default());
-        let minter = FlipMinter::new(true);
-        let p = ControlTokenProvider::new("mini2".into(), minter)
+        let p = ControlTokenProvider::new("mini2".into(), SignMinter::new())
             .with_observer(log.clone() as Arc<dyn CredentialObserver>);
 
         let cred = p.credential().await.unwrap();
-        assert_eq!(cred.mode, Some(AuthMode::Mtls));
         assert!(
             !cred.cert_pem.is_empty(),
             "the PROVIDER holds the certificate"
@@ -3738,9 +3125,7 @@ mod credential_tests {
 
         let ev = log.wait_adopted(1).await.remove(0);
         assert_eq!(ev.server, "mini2");
-        assert_eq!(ev.mode, AuthMode::Mtls);
-        assert_eq!(ev.expires_at_unix, Some(FAR_FUTURE));
-        assert_eq!(ev.token, None, "an mtls event never carries a bearer token");
+        assert_eq!(ev.expires_at_unix, Some(FAR_FUTURE + 1));
         // The whole rendered event: no certificate, no key, no serial — the
         // structural audit plan 002 §7 P3 asks for, run against the REAL event.
         let rendered = format!("{ev:?}");
@@ -3755,52 +3140,6 @@ mod credential_tests {
                 "adoption event leaked {forbidden:?}: {rendered}"
             );
         }
-        // ...and the token-mode Debug still redacts the bearer it does carry.
-        let rendered = format!(
-            "{:?}",
-            CredentialAdopted {
-                server: "mini2".into(),
-                mode: AuthMode::Token,
-                expires_at_unix: None,
-                token: Some("sk-live-do-not-log-me".into()),
-            }
-        );
-        assert!(!rendered.contains("sk-live"), "{rendered}");
-        assert!(rendered.contains("<redacted>"), "{rendered}");
-    }
-
-    // `mode_changed` survives as a DERIVED event: it still fires on a transition,
-    // in BOTH directions, and stays silent for a mint that kept the shape.
-    #[tokio::test]
-    async fn mode_changed_is_derived_and_still_fires_on_flips_both_directions() {
-        let log = Arc::new(EventLog::default());
-        let minter = FlipMinter::new(false);
-        let p = ControlTokenProvider::new("mini2".into(), minter.clone())
-            .with_observer(log.clone() as Arc<dyn CredentialObserver>);
-
-        // token → token (a rotation: adoption, no transition)
-        p.credential().await.unwrap();
-        p.invalidate().await;
-        p.credential().await.unwrap();
-
-        // token → mtls
-        minter.set_issue_cert(true);
-        p.invalidate().await;
-        assert_eq!(p.credential().await.unwrap().mode, Some(AuthMode::Mtls));
-
-        // ...and back again.
-        minter.set_issue_cert(false);
-        p.invalidate().await;
-        assert_eq!(p.credential().await.unwrap().mode, Some(AuthMode::Token));
-
-        log.wait_adopted(4).await;
-        log.wait_modes(&[AuthMode::Token, AuthMode::Mtls, AuthMode::Token])
-            .await;
-        // The event names the server the app has to migrate.
-        assert!(log.fired.lock().unwrap().iter().all(|f| match f {
-            Fired::Mode(s, _) => s == "mini2",
-            Fired::Adopted(e) => e.server == "mini2",
-        }));
     }
 
     // A foreign handler that blocks — a closure taking a UI lock, a Dart sink
@@ -3817,7 +3156,7 @@ mod credential_tests {
         struct BlockingObserver {
             entered: AtomicUsize,
             release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-            delivered: std::sync::Mutex<Vec<String>>,
+            delivered: std::sync::Mutex<Vec<Option<u64>>>,
         }
         impl CredentialObserver for BlockingObserver {
             fn on_credential_adopted(&self, event: &CredentialAdopted) {
@@ -3825,10 +3164,7 @@ mod credential_tests {
                     // Park inside the handler until the test lets go.
                     let _ = self.release.lock().unwrap().recv();
                 }
-                self.delivered
-                    .lock()
-                    .unwrap()
-                    .push(event.token.clone().unwrap_or_default());
+                self.delivered.lock().unwrap().push(event.expires_at_unix);
             }
         }
 
@@ -3838,8 +3174,7 @@ mod credential_tests {
             release: std::sync::Mutex::new(release_rx),
             delivered: std::sync::Mutex::new(Vec::new()),
         });
-        let minter = FlipMinter::new(false);
-        let p = ControlTokenProvider::new("mini2".into(), minter)
+        let p = ControlTokenProvider::new("mini2".into(), SignMinter::new())
             .with_observer(obs.clone() as Arc<dyn CredentialObserver>);
 
         // Three mints while the first handler is wedged. Each is bounded: a mint
@@ -3863,7 +3198,11 @@ mod credential_tests {
         wait_until(|| obs.delivered.lock().unwrap().len() >= 3).await;
         assert_eq!(
             *obs.delivered.lock().unwrap(),
-            vec!["tok-1".to_string(), "tok-2".into(), "tok-3".into()]
+            vec![
+                Some(FAR_FUTURE + 1),
+                Some(FAR_FUTURE + 2),
+                Some(FAR_FUTURE + 3)
+            ]
         );
     }
 
@@ -3897,7 +3236,7 @@ mod credential_tests {
                     tokio::time::timeout(Duration::from_secs(5), p.credential()).await
                 });
                 self.reentered.lock().unwrap().push(match got {
-                    Ok(Ok(c)) => c.token,
+                    Ok(Ok(c)) => c.cert_serial,
                     Ok(Err(e)) => format!("mint error: {e}"),
                     Err(_) => "DEADLOCK".into(),
                 });
@@ -3910,73 +3249,19 @@ mod credential_tests {
             once: AtomicBool::new(false),
             reentered: std::sync::Mutex::new(Vec::new()),
         });
-        let minter = FlipMinter::new(false);
         let p = Arc::new(
-            ControlTokenProvider::new("mini2".into(), minter)
+            ControlTokenProvider::new("mini2".into(), SignMinter::new())
                 .with_observer(obs.clone() as Arc<dyn CredentialObserver>),
         );
         obs.provider.set(Arc::downgrade(&p)).ok().unwrap();
 
-        assert_eq!(p.credential().await.unwrap().token, "tok-1");
+        let first = p.credential().await.unwrap().cert_serial;
         wait_until(|| !obs.reentered.lock().unwrap().is_empty()).await;
         assert_eq!(
             *obs.reentered.lock().unwrap(),
-            vec!["tok-1".to_string()],
+            vec![first],
             "the re-entrant credential() must return the cached credential, not deadlock"
         );
-    }
-
-    // ---- Debug redaction ----
-
-    #[test]
-    fn debug_impls_never_render_the_bearer_token() {
-        const SECRET: &str = "sk-live-do-not-log-me";
-        let minted = MintedToken {
-            token: SECRET.into(),
-            expires_at_unix: Some(FAR_FUTURE),
-        };
-        for rendered in [
-            format!("{minted:?}"),
-            format!("{:?}", MintedCredential::Token(minted.clone())),
-            format!("{:?}", Some(minted.clone())),
-            format!(
-                "{:?}",
-                Credential {
-                    mode: Some(AuthMode::Token),
-                    token: SECRET.into(),
-                    ..Default::default()
-                }
-            ),
-            format!(
-                "{:?}",
-                ControlBundle {
-                    auth_mode: AuthMode::Token,
-                    token: SECRET.into(),
-                    client_cert: String::new(),
-                    cert_serial: String::new(),
-                    expires_at_unix: FAR_FUTURE,
-                    tls_cert_fingerprint: "sha256:aa".into(),
-                    https_port: 8443,
-                }
-            ),
-        ] {
-            assert!(
-                !rendered.contains(SECRET),
-                "a live token reached a Debug rendering: {rendered}"
-            );
-            assert!(rendered.contains("<redacted>"), "{rendered}");
-        }
-        // The non-secret fields stay legible — a redacted Debug still has to be
-        // useful for debugging.
-        let cred = Credential {
-            mode: Some(AuthMode::Mtls),
-            cert_serial: "0a1b".into(),
-            expires_at_unix: Some(FAR_FUTURE),
-            ..Default::default()
-        };
-        let rendered = format!("{cred:?}");
-        assert!(rendered.contains("Mtls"), "{rendered}");
-        assert!(rendered.contains("0a1b"), "{rendered}");
     }
 }
 
@@ -4023,17 +3308,11 @@ mod held_user_tests {
 
     #[async_trait::async_trait]
     impl TokenMinter for UserMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            unreachable!("an mtls-capable minter is asked through mint_credential")
-        }
-        fn supports_mtls(&self) -> bool {
-            true
-        }
         async fn mint_credential(
             &self,
             _server: &str,
             req: &CredentialRequest,
-        ) -> Result<MintedCredential, ShedError> {
+        ) -> Result<MintedCertificate, ShedError> {
             use base64::Engine as _;
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let answer = {
@@ -4055,7 +3334,7 @@ mod held_user_tests {
                 Answer::Fail(e) => return Err(e),
                 Answer::Sign(user) => {
                     let der = base64::engine::general_purpose::STANDARD
-                        .decode(req.csr_base64().expect("a CSR"))
+                        .decode(req.csr_base64())
                         .unwrap();
                     self.ca
                         .sign_csr_for(
@@ -4074,11 +3353,11 @@ mod held_user_tests {
                         .cert_pem
                 }
             };
-            Ok(MintedCredential::Certificate(MintedCertificate {
+            Ok(MintedCertificate {
                 cert_pem,
                 serial: format!("{n:x}"),
                 expires_at_unix: Some(FAR_FUTURE),
-            }))
+            })
         }
     }
 
@@ -4736,11 +4015,9 @@ mod held_user_tests {
         {
             let mut st = p.state.lock().await;
             st.cached = Some(Credential {
-                mode: Some(AuthMode::Mtls),
                 cert_pem: pem,
                 cert_serial: "7".into(),
                 expires_at_unix: Some(FAR_FUTURE),
-                ..Default::default()
             });
             p.cert_resolver.set(Some(certified));
         }

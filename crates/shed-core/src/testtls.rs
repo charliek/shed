@@ -273,6 +273,8 @@ pub struct TlsServer {
     /// Number of TCP connections accepted, whether or not their handshake then
     /// completed: a request that was never sent leaves it unchanged.
     pub accepts: Arc<AtomicUsize>,
+    /// Number of HTTP requests read, on any connection.
+    pub requests: Arc<AtomicUsize>,
     /// The client-certificate serials seen, in arrival order (hex of the DER's
     /// serial as rendered by the CN we put in — see [`Self::client_cns`]).
     pub seen_cns: Arc<std::sync::Mutex<Vec<String>>>,
@@ -307,6 +309,10 @@ impl TlsServer {
         self.accepts.load(Ordering::SeqCst)
     }
 
+    pub fn request_count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
     pub fn base_url(&self) -> String {
         format!("https://localhost:{}", self.addr.port())
     }
@@ -338,6 +344,9 @@ pub struct ServerOpts {
     /// Answer every authorized request `302 Found` with this `Location` instead of
     /// its body (the client must not follow it).
     pub redirect_to: Option<String>,
+    /// Do no client authentication at all: the handshake sends no
+    /// CertificateRequest (a pinned server that stopped asking).
+    pub no_client_auth: bool,
 }
 
 impl Default for ServerOpts {
@@ -349,6 +358,7 @@ impl Default for ServerOpts {
             allow_unauthenticated: false,
             handshake_delay: Duration::ZERO,
             redirect_to: None,
+            no_client_auth: false,
         }
     }
 }
@@ -377,8 +387,6 @@ pub async fn spawn_mtls_server(
 /// What a [`spawn_flip_server`] listener demands of a request.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ServerAuthMode {
-    /// mtls: a client certificate is required; a request without one gets 401.
-    Mtls,
     /// mtls with a LIVE allowlist, i.e. the Go middleware's per-request
     /// re-validation: the handshake accepts any CA-issued certificate, and each
     /// request is authorized only while the CN it presented is still listed.
@@ -386,22 +394,16 @@ pub enum ServerAuthMode {
     /// connection — the case `Connection: close` (server side) and the
     /// fresh-transport retry (client side) exist for.
     MtlsAllow(Vec<String>),
-    /// token: a `Authorization: Bearer <expected>` header is required; any
-    /// certificate presented is IGNORED (parity with the Go middleware, which
-    /// does not read the header in mtls mode and does not read the certificate in
-    /// token mode).
-    Token(String),
 }
 
-/// A listener that can be FLIPPED between token and mtls at runtime — the
-/// client-side half of plan 001 D5's migration story.
+/// A listener whose per-request posture can be changed at runtime (for example a
+/// live allowlist that revokes an identity on a pooled connection).
 ///
-/// Client certificates are `allow_unauthenticated` here, so one live listener can
-/// serve both postures without a rebind. That is a deliberate simplification of
-/// the real server (which would reject a certificate-less peer during the
-/// handshake in mtls mode): what this exercises is the CLIENT's adaptation —
-/// 401 → re-mint → adopt whatever shape came back → retry — not the server's
-/// handshake enforcement, which `spawn_mtls_server` covers with a genuine
+/// Client certificates are `allow_unauthenticated` here, so a certificate-less
+/// peer is refused per request (401) rather than in the handshake. That is a
+/// deliberate simplification of the real server: what this exercises is the
+/// CLIENT's adaptation — 401 → re-mint → retry — not the server's handshake
+/// enforcement, which `spawn_mtls_server` covers with a genuine
 /// `RequireAndVerifyClientCert` listener.
 ///
 /// `close_after_each` forces a reconnect per request. Pass `false` to exercise
@@ -441,10 +443,15 @@ pub async fn spawn_server(ca: &TestCa, opts: ServerOpts) -> TlsServer {
         TlsVersion::V13 => &[&rustls::version::TLS13],
         TlsVersion::Any => &[&rustls::version::TLS12, &rustls::version::TLS13],
     };
-    let config = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
-        .unwrap()
-        .with_client_cert_verifier(verifier.build().unwrap())
+        .unwrap();
+    let builder = if opts.no_client_auth {
+        builder.with_no_client_auth()
+    } else {
+        builder.with_client_cert_verifier(verifier.build().unwrap())
+    };
+    let config = builder
         .with_single_cert(
             vec![CertificateDer::from(leaf.der.clone())],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.clone())),
@@ -462,11 +469,13 @@ async fn spawn_with_config(config: ServerConfig, pin: String, opts: ServerOpts) 
     let addr = listener.local_addr().unwrap();
     let handshakes = Arc::new(AtomicUsize::new(0));
     let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
     let seen_cns = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mode = Arc::new(std::sync::Mutex::new(auth_mode));
     let task = {
         let handshakes = handshakes.clone();
         let accepts = accepts.clone();
+        let requests = requests.clone();
         let seen_cns = seen_cns.clone();
         let mode = mode.clone();
         tokio::spawn(async move {
@@ -477,6 +486,7 @@ async fn spawn_with_config(config: ServerConfig, pin: String, opts: ServerOpts) 
                 accepts.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let handshakes = handshakes.clone();
+                let requests = requests.clone();
                 let seen_cns = seen_cns.clone();
                 let mode = mode.clone();
                 let redirect_to = redirect_to.clone();
@@ -505,13 +515,9 @@ async fn spawn_with_config(config: ServerConfig, pin: String, opts: ServerOpts) 
                             Ok(0) | Err(_) => return,
                             Ok(n) => String::from_utf8_lossy(&buf[..n]).to_string(),
                         };
+                        requests.fetch_add(1, Ordering::SeqCst);
                         let status = match &*mode.lock().unwrap() {
                             None => None,
-                            Some(ServerAuthMode::Mtls) => {
-                                // A certificate is the credential; the header is
-                                // never read (Go middleware parity).
-                                peer_cn.is_none().then_some(401)
-                            }
                             Some(ServerAuthMode::MtlsAllow(allowed)) => {
                                 // Re-derived per request off the certificate this
                                 // CONNECTION presented at its handshake — which is
@@ -522,10 +528,6 @@ async fn spawn_with_config(config: ServerConfig, pin: String, opts: ServerOpts) 
                                     Some(cn) if allowed.contains(cn) => None,
                                     _ => Some(401),
                                 }
-                            }
-                            Some(ServerAuthMode::Token(expected)) => {
-                                let want = format!("authorization: bearer {expected}");
-                                (!head.to_lowercase().contains(&want)).then_some(401)
                             }
                         };
                         // An SSE route answers with an event stream that ENDS
@@ -581,6 +583,7 @@ async fn spawn_with_config(config: ServerConfig, pin: String, opts: ServerOpts) 
         pin,
         handshakes,
         accepts,
+        requests,
         seen_cns,
         mode,
         task,

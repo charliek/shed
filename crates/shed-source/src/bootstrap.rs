@@ -1,6 +1,6 @@
-//! The SSH `_bootstrap` credential/control-token mint — a faithful Rust port of the
-//! Go `sdk/bootstrap` package (`sdk/bootstrap/bootstrap.go`). It mints a shed HTTP
-//! token over a server's reserved `_bootstrap` SSH channel by invoking the **system
+//! The SSH `_bootstrap` credential mint — a faithful Rust port of the Go
+//! `sdk/bootstrap` package (`sdk/bootstrap/bootstrap.go`). It mints a shed client
+//! certificate over a server's reserved `_bootstrap` SSH channel by invoking the **system
 //! `ssh` client** (never an in-process SSH library), so the exchange transparently
 //! honors the user's agent, macOS Keychain, 1Password/Secretive `IdentityAgent`,
 //! hardware keys, and `~/.ssh/config` — exactly as `shed server add`/`shed attach` do.
@@ -10,7 +10,7 @@
 //! module only *classifies* a failure as terminal (a confirmed host-key change) vs
 //! retryable, so a caller can fail closed without re-implementing host-key
 //! verification. It never logs or returns stdout, which carries the freshly minted
-//! token.
+//! credential.
 //!
 //! **Wire-compat is load-bearing:** [`ssh_args`] is byte-identical to Go `sshArgs`
 //! (`bootstrap.go:109`) — the differential harness captures the argv both daemons
@@ -75,8 +75,10 @@ pub struct Params {
     pub scope: String,
     pub client_kind: String,
     /// A standard-base64 PKCS#10 CertificationRequest DER, sent as the `csr=<value>`
-    /// request argument so an mtls-mode server can issue a client certificate. Empty
-    /// means "no CSR" — the legacy, token-only shape (mirror Go `Params.CSRBase64`).
+    /// request argument so an mtls-mode server can issue a client certificate (mirror Go
+    /// `Params.CSRBase64`). Required: an empty one is refused by [`validate`] before ssh
+    /// is spawned (plan 047 U4), since a server answers a CSR-less request with no
+    /// certificate.
     ///
     /// Callers do not build this themselves: [`crate::minter::CredentialMinter`]
     /// generates the keypair and fills it in. It is a field (rather than an internal
@@ -94,62 +96,66 @@ pub struct Params {
     pub identity_file: String,
 }
 
-/// The ssh stdout JSON (mirrors Go `sdk.Bundle`, `sdk/bundle.go:16`). Every field is
+/// The ssh stdout JSON as it came (mirrors Go `sdk.Bundle`, `sdk/bundle.go:16`),
+/// before [`decode_bundle`] validates it into a [`Bundle`]. Every field is
 /// `#[serde(default)]` because Go's `json.Unmarshal` leaves zero values for missing
-/// fields, which [`decode_bundle`] THEN validates — so a Bundle missing e.g. both
-/// ports must reach the "no usable API port" error, not a deserialization failure.
-/// `expires_at` is parsed via [`de_expires_at`] to the same `Option<i64>` unix-seconds
-/// shape Go's `time.Time` collapses to (absent / Go-zero → `None`; malformed → a
-/// decode error, matching Go's `json.Unmarshal` into `time.Time` failing).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// fields, which [`decode_bundle`] THEN validates — so a bundle missing e.g. both ports
+/// must reach the validation error, not a deserialization failure. `expires_at` is
+/// parsed via [`de_expires_at`] to the same `Option<i64>` unix-seconds shape Go's
+/// `time.Time` collapses to (absent / Go-zero → `None`; malformed → a decode error,
+/// matching Go's `json.Unmarshal` into `time.Time` failing).
+///
+/// The legacy bearer-token fields are still read here, privately, so a bundle that
+/// carries one is refused rather than silently dropped (plan 047 U4).
+#[derive(Deserialize)]
+struct WireBundle {
+    /// The credential shape: only `"mtls"` is usable. Absent stays `None`, so the
+    /// refusal can say so.
+    #[serde(default)]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    http_port: u32,
+    #[serde(default)]
+    https_port: u32,
+    #[serde(default)]
+    tls_cert_fingerprint: String,
+    /// Legacy: absent, `null` or blank is no token; anything else is refused.
+    #[serde(default)]
+    token: Option<serde_json::Value>,
+    #[serde(default)]
+    client_cert: String,
+    #[serde(default)]
+    scope: String,
+    /// Legacy, as `token`.
+    #[serde(default)]
+    token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    cert_serial: String,
+    #[serde(default, deserialize_with = "de_expires_at")]
+    expires_at: Option<i64>,
+}
+
+/// A validated bootstrap bundle: a client certificate issued for the submitted CSR,
+/// and where to present it (mirror Go `sdk.Bundle`, certificate fields only).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bundle {
-    /// The credential shape this bundle carries (`"token"` / `"mtls"`). **ABSENT MEANS
-    /// TOKEN** — a server built before client-certificate support omits the key entirely,
-    /// so `""` must decode as the bearer-token shape. [`Bundle::is_mtls`] is the single
-    /// place that rule is decided (mirror Go `sdk.Bundle.Mode`).
-    #[serde(default)]
-    pub auth_mode: String,
-    #[serde(default)]
     pub http_port: u32,
-    #[serde(default)]
     pub https_port: u32,
-    #[serde(default)]
     pub tls_cert_fingerprint: String,
-    #[serde(default)]
-    pub token: String,
-    /// The PEM leaf the server's internal CA issued for the submitted CSR. Set in mtls
-    /// mode only (mirror Go `sdk.Bundle.ClientCert`).
-    #[serde(default)]
+    /// The PEM leaf the server's internal CA issued for the submitted CSR (mirror Go
+    /// `sdk.Bundle.ClientCert`).
     pub client_cert: String,
-    #[serde(default)]
     pub scope: String,
-    #[serde(default)]
-    pub token_id: String,
     /// The issued certificate's serial in lower-case hex. Opaque to the client — it
     /// exists for logs and rotation proofs (mirror Go `sdk.Bundle.CertSerial`).
-    #[serde(default)]
     pub cert_serial: String,
-    /// Parsed to unix seconds; `None` when absent, empty, or Go's zero time
-    /// (`0001-01-01T00:00:00Z`) — the states for which Go omits `token.response`'s
-    /// `expires_at`. A present-but-malformed value fails the decode.
-    #[serde(default, deserialize_with = "de_expires_at")]
+    /// Unix seconds; `None` when absent, empty, or Go's zero time
+    /// (`0001-01-01T00:00:00Z`). A present-but-malformed value fails the decode.
     pub expires_at: Option<i64>,
 }
 
 /// The `auth_mode` literal for a client-certificate bundle (mirror `sdk.AuthModeMTLS`).
 const AUTH_MODE_MTLS: &str = "mtls";
-
-impl Bundle {
-    /// Whether this bundle carries a client certificate rather than a bearer token.
-    ///
-    /// Absent, empty, and any UNRECOGNIZED future value all decode as token — matching
-    /// Go's `sdk.Bundle.Mode`: an unknown mode is not something this client can act on,
-    /// and treating it as mtls (the branch that expects a certificate) would fail more
-    /// confusingly than treating it as the shape whose fields are actually populated.
-    pub fn is_mtls(&self) -> bool {
-        self.auth_mode == AUTH_MODE_MTLS
-    }
-}
 
 /// Outcome sentinels for a bootstrap exchange (mirror Go's `Err*` vars). Only
 /// [`BootstrapError::HostKeyMismatch`] is terminal — the rest are retryable so a
@@ -329,8 +335,10 @@ pub fn validate(p: &Params) -> Result<(), BootstrapError> {
     validate_csr_arg(&p.csr)
 }
 
-/// Enforce that the CSR argument is a single argv token of standard-base64 characters
-/// (mirror Go `validateCSRArg`). Empty (no CSR) is valid.
+/// Enforce that the CSR argument is present and a single argv token of standard-base64
+/// characters (mirror Go `validateCSRArg`). An empty CSR is refused here, at the
+/// bootstrap boundary, as the relay refuses it before any SSH
+/// ([`crate::minter::CredentialMinter`]'s `mint_relayed`, plan 047 U4).
 ///
 /// The CSR rides in ONE argv element (`csr=<base64>`) that the server splits on the
 /// FIRST `=` and then base64-decodes. Whitespace would split it into two request
@@ -344,6 +352,11 @@ pub fn validate(p: &Params) -> Result<(), BootstrapError> {
 /// token. The value itself is never echoed — it is long, and a corrupted one is no more
 /// legible printed in full.
 fn validate_csr_arg(csr: &str) -> Result<(), BootstrapError> {
+    if csr.is_empty() {
+        return Err(BootstrapError::Validate(
+            "a certificate signing request is required".into(),
+        ));
+    }
     for (i, c) in csr.bytes().enumerate() {
         let ok = c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=';
         if !ok {
@@ -382,63 +395,57 @@ fn classify(exit: i32, host_key_changed: bool, stderr_text: &str) -> BootstrapEr
     BootstrapError::SshFailed(format!("ssh exited {exit}"))
 }
 
-/// Validate ssh stdout: a single JSON object, no trailing garbage, the credential its
-/// declared mode requires, and (when the server echoes one) a matching scope. Mirrors Go
-/// `decodeBundle`, IN THE SAME ORDER. The raw stdout is NEVER included in an error — it
-/// carries the credential.
+/// Validate ssh stdout: a single JSON object, no trailing garbage, an `mtls` bundle with
+/// the certificate it requires, and (when the server echoes one) a matching scope.
+/// Mirrors Go `decodeBundle`, IN THE SAME ORDER. The raw stdout is NEVER included in an
+/// error — it carries the credential.
 ///
-/// Mode dispatch is the subtle part: a bundle with NO `auth_mode` key is a pre-mtls
-/// server's token bundle and must validate exactly as it always did — see
-/// [`Bundle::is_mtls`], which owns that rule.
+/// A bundle in any other mode (absent, `token`, `secure`, `open`, unknown) is refused
+/// with shed-core's version-mismatch text ([`shed_core::token::bundle_mode_refusal`]),
+/// and an `mtls` bundle that also carries a bearer token is refused (plan 047 U4).
 pub fn decode_bundle(out: &[u8], want_scope: &str) -> Result<Bundle, BootstrapError> {
+    // One JSON object: serde's derive would also build the struct from a positional
+    // array, which no server sends.
+    if out.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(BootstrapError::Decode(
+            "ssh produced no valid bootstrap bundle".into(),
+        ));
+    }
     let mut de = serde_json::Deserializer::from_slice(out);
-    let b = Bundle::deserialize(&mut de)
+    let b = WireBundle::deserialize(&mut de)
         .map_err(|_| BootstrapError::Decode("ssh produced no valid bootstrap bundle".into()))?;
     // Require EOF after the single object (trailing whitespace is fine) — Go reads the
     // next token and insists the stream is exhausted.
     de.end().map_err(|_| {
         BootstrapError::Decode("unexpected trailing data after bootstrap bundle".into())
     })?;
-    if b.is_mtls() {
-        validate_mtls_bundle(&b)?;
-    } else {
-        validate_token_bundle(&b)?;
+    if b.auth_mode.as_deref() != Some(AUTH_MODE_MTLS) {
+        return Err(BootstrapError::Decode(
+            shed_core::token::bundle_mode_refusal(b.auth_mode.as_deref()),
+        ));
     }
+    validate_mtls_bundle(&b)?;
     if !b.scope.is_empty() && b.scope != want_scope {
         return Err(BootstrapError::Decode(format!(
             "scope mismatch: requested {want_scope:?}, got {:?}",
             b.scope
         )));
     }
-    Ok(b)
+    Ok(Bundle {
+        http_port: b.http_port,
+        https_port: b.https_port,
+        tls_cert_fingerprint: b.tls_cert_fingerprint,
+        client_cert: b.client_cert,
+        scope: b.scope,
+        cert_serial: b.cert_serial,
+        expires_at: b.expires_at,
+    })
 }
 
-/// The pre-mtls validation ladder, unchanged: what a legacy bundle (no `auth_mode`) and
-/// an explicit token bundle both go through (mirror Go `validateTokenBundle`).
-fn validate_token_bundle(b: &Bundle) -> Result<(), BootstrapError> {
-    if b.token.trim().is_empty() {
-        return Err(BootstrapError::Decode(
-            "bootstrap returned an empty token".into(),
-        ));
-    }
-    if b.https_port == 0 && b.http_port == 0 {
-        return Err(BootstrapError::Decode(
-            "bootstrap bundle has no usable API port".into(),
-        ));
-    }
-    if b.https_port != 0 && b.tls_cert_fingerprint.trim().is_empty() {
-        return Err(BootstrapError::Decode(
-            "bootstrap bundle advertises HTTPS without a TLS fingerprint to pin".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// What an mtls bundle must carry (mirror Go `validateMTLSBundle`). The requirements are
-/// strictly TIGHTER than the token shape's: the certificate is the entire credential, and
-/// mtls exists only on the TLS listener, so an https port and a pin are not optional the
-/// way they are for a token (which a legacy server may still serve over plain HTTP).
-fn validate_mtls_bundle(b: &Bundle) -> Result<(), BootstrapError> {
+/// What an mtls bundle must carry (mirror Go `validateMTLSBundle`): the certificate is
+/// the entire credential, and mtls exists only on the TLS listener, so an https port and
+/// a pin are required.
+fn validate_mtls_bundle(b: &WireBundle) -> Result<(), BootstrapError> {
     if b.client_cert.trim().is_empty() {
         return Err(BootstrapError::Decode(
             "mtls bundle carries no client certificate".into(),
@@ -457,12 +464,26 @@ fn validate_mtls_bundle(b: &Bundle) -> Result<(), BootstrapError> {
     // A bearer token alongside a certificate would be a server that does not know its own
     // mode; the mtls middleware never reads the Authorization header, so carrying one
     // could only mislead.
-    if !b.token.trim().is_empty() {
+    if carries_legacy(&b.token) || carries_legacy(&b.token_id) {
         return Err(BootstrapError::Decode(
             "mtls bundle unexpectedly carries a bearer token".into(),
         ));
     }
     Ok(())
+}
+
+/// Whether a legacy bearer field carries anything: absent or `null` (both `None`: serde
+/// reads a JSON `null` into an `Option` as `None`), or a string that is blank
+/// (whitespace or a byte-order mark only, as shed-core's decoder trims), carries
+/// nothing; any other string or any other JSON type does.
+fn carries_legacy(v: &Option<serde_json::Value>) -> bool {
+    match v {
+        None => false,
+        Some(serde_json::Value::String(s)) => !s
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .is_empty(),
+        Some(_) => true,
+    }
 }
 
 /// Resolve the ssh binary: `$PATH` search, falling back to the standard macOS path so a
@@ -772,7 +793,7 @@ mod tests {
             known_hosts_path: "/home/x/.shed/known_hosts".into(),
             scope: "credentials".into(),
             client_kind: CLIENT_KIND_BROKER.into(),
-            csr: String::new(),
+            csr: "Q1NS".into(),
             identity_file: String::new(),
         }
     }
@@ -832,16 +853,18 @@ mod tests {
                 known_hosts_path: expected["known_hosts"].as_str().unwrap().into(),
                 scope: "control".into(),
                 client_kind: "cli".into(),
-                csr: String::new(),
+                csr: "Q1NS".into(),
                 identity_file: want["identity_file"].as_str().unwrap().into(),
             };
             validate(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let want_argv: Vec<String> = want["bootstrap_argv"]
+            // The fixture's argv carries no CSR; ours ends with one.
+            let mut want_argv: Vec<String> = want["bootstrap_argv"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|a| a.as_str().unwrap().to_string())
                 .collect();
+            want_argv.push("csr=Q1NS".into());
             assert_eq!(ssh_args(&p), want_argv, "{name}");
         }
 
@@ -942,6 +965,7 @@ mod tests {
             "mini3",
             "credentials",
             "broker",
+            "csr=Q1NS",
         ];
         assert_eq!(got, want);
         // Exactly 17 `-o` flags (Codex: 17, not 20).
@@ -952,6 +976,7 @@ mod tests {
     fn ssh_args_omits_empty_client_kind() {
         let mut p = params();
         p.client_kind = String::new();
+        p.csr = String::new();
         let got = ssh_args(&p);
         assert_eq!(got.last().unwrap(), "credentials"); // scope is the final element
     }
@@ -981,10 +1006,10 @@ mod tests {
             &["credentials".to_string(), "csr=QUJD+/aa==".to_string()]
         );
 
-        // Empty CSR → the legacy, token-only argv (no trailing element at all).
+        // Empty CSR → no trailing element at all (which `validate` refuses).
         p.csr = String::new();
         p.client_kind = CLIENT_KIND_BROKER.into();
-        assert_eq!(ssh_args(&p), ssh_args(&params()));
+        assert_eq!(ssh_args(&p).last().unwrap(), "broker");
     }
 
     /// A real generated CSR survives argv composition as one token the server can split
@@ -1049,12 +1074,17 @@ mod tests {
         assert!(bad("QUJD-REVG_"), "url-safe alphabet");
         assert!(bad("-oProxyCommand=x"), "option injection");
 
-        // Standard base64 (with padding) and the empty value both pass.
+        // Standard base64 (with padding) passes.
         let mut ok = params();
         ok.csr = "QUJDREVG+/12==".into();
         assert!(validate(&ok).is_ok());
+        // An empty CSR is refused at this boundary too (review neon 7, plan 047 U4).
         ok.csr = String::new();
-        assert!(validate(&ok).is_ok());
+        assert_eq!(
+            validate(&ok).unwrap_err().to_string(),
+            BootstrapError::Validate("a certificate signing request is required".into())
+                .to_string()
+        );
 
         // The rejection names the offending byte offset and never echoes the value.
         let mut p = params();
@@ -1153,70 +1183,33 @@ mod tests {
         }
     }
 
-    fn bundle_json(token: &str, https: bool, scope: &str) -> String {
-        let fp = if https {
-            r#""tls_cert_fingerprint":"sha256:abc","#
-        } else {
-            ""
-        };
-        let port = if https {
-            r#""https_port":8443,"#
-        } else {
-            r#""http_port":8080,"#
-        };
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\\n";
+
+    /// An mtls bundle with `extra` appended to its fields.
+    fn mtls(extra: &str) -> String {
         format!(
-            r#"{{{port}{fp}"token":"{token}","scope":"{scope}","token_id":"t1","expires_at":"2030-01-01T00:00:00Z"}}"#
+            r#"{{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc",
+                 "client_cert":"{CERT}","scope":"control","cert_serial":"0a1b",
+                 "expires_at":"2030-01-01T00:00:00Z"{extra}}}"#
         )
     }
 
-    #[test]
-    fn decode_bundle_matrix() {
-        // Happy paths.
-        let b = decode_bundle(bundle_json("tok", true, "control").as_bytes(), "control").unwrap();
-        assert_eq!(b.token, "tok");
-        assert_eq!(b.expires_at, Some(1_893_456_000)); // 2030-01-01T00:00:00Z
-        decode_bundle(bundle_json("tok", false, "").as_bytes(), "control").unwrap();
-
-        // Bad: empty input / not json / empty token / trailing data / no port /
-        // https-without-fingerprint / scope mismatch.
-        assert!(decode_bundle(b"", "control").is_err());
-        assert!(decode_bundle(b"not json", "control").is_err());
-        assert!(decode_bundle(bundle_json("", true, "control").as_bytes(), "control").is_err());
-        let trailing = format!("{} garbage", bundle_json("tok", true, "control"));
-        assert!(decode_bundle(trailing.as_bytes(), "control").is_err());
-        assert!(decode_bundle(br#"{"token":"tok"}"#, "control").is_err()); // no port
-        assert!(decode_bundle(br#"{"https_port":8443,"token":"tok"}"#, "control").is_err()); // https w/o fingerprint
-        assert!(decode_bundle(
-            bundle_json("tok", true, "credentials").as_bytes(),
-            "control"
-        )
-        .is_err()); // scope mismatch
-    }
-
-    /// The mtls leg of the D4 matrix: a certificate bundle decodes, and every shape that
-    /// could not authenticate is refused.
+    /// The mtls bundle decodes, and every shape that could not authenticate is refused.
     #[test]
     fn decode_bundle_mtls_matrix() {
-        const CERT: &str = "-----BEGIN CERTIFICATE-----\\nMIIB\\n-----END CERTIFICATE-----\\n";
-        let mtls = |extra: &str| {
-            format!(
-                r#"{{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc",
-                     "client_cert":"{CERT}","scope":"control","cert_serial":"0a1b",
-                     "expires_at":"2030-01-01T00:00:00Z"{extra}}}"#
-            )
-        };
-
-        // Happy path: the certificate + serial land on the bundle, the token stays empty.
+        // Happy path: the certificate + serial land on the bundle.
         let b = decode_bundle(mtls("").as_bytes(), "control").unwrap();
-        assert!(b.is_mtls());
         assert_eq!(b.cert_serial, "0a1b");
-        assert_eq!(b.token, "");
         assert!(b.client_cert.contains("BEGIN CERTIFICATE"));
-        assert_eq!(b.expires_at, Some(1_893_456_000));
+        assert_eq!(b.expires_at, Some(1_893_456_000)); // 2030-01-01T00:00:00Z
+        assert_eq!(b.https_port, 8443);
+        assert_eq!(b.tls_cert_fingerprint, "sha256:abc");
 
-        // A bearer token ALONGSIDE the certificate is a server that does not know its
-        // own mode — refused rather than silently half-adopted.
-        assert!(decode_bundle(mtls(r#","token":"tok""#).as_bytes(), "control").is_err());
+        // Bad: empty input / not json / trailing data.
+        assert!(decode_bundle(b"", "control").is_err());
+        assert!(decode_bundle(b"not json", "control").is_err());
+        let trailing = format!("{} garbage", mtls(""));
+        assert!(decode_bundle(trailing.as_bytes(), "control").is_err());
 
         // Missing certificate / no https port / no fingerprint each fail closed.
         assert!(decode_bundle(
@@ -1235,48 +1228,108 @@ mod tests {
         )
         .is_err());
 
-        // The scope check is mode-independent.
+        // The scope check.
         assert!(decode_bundle(mtls("").as_bytes(), "credentials").is_err());
     }
 
-    /// Absent `auth_mode` means TOKEN: a pre-mtls server's bundle keeps validating (and
-    /// decoding) exactly as it always did, and an UNRECOGNIZED future mode falls through
-    /// to the same branch rather than being treated as a certificate bundle.
+    /// Plan 047 U4: a bundle that carries a legacy bearer-token field ALONGSIDE the
+    /// certificate is a server that does not know its own mode — refused rather than
+    /// silently half-adopted, whether it is the token or its id.
     #[test]
-    fn decode_bundle_absent_auth_mode_is_token() {
-        // Legacy bundle: no auth_mode key at all.
-        let b = decode_bundle(bundle_json("tok", true, "control").as_bytes(), "control").unwrap();
-        assert_eq!(b.auth_mode, "");
-        assert!(!b.is_mtls());
-        assert_eq!(b.token, "tok");
-        assert_eq!(b.client_cert, "");
+    fn decode_bundle_refuses_a_mixed_bundle() {
+        for extra in [
+            r#","token":"tok""#,
+            r#","token_id":"t1""#,
+            r#","token":7"#,
+            r#","token_id":{"id":"t1"}"#,
+        ] {
+            match decode_bundle(mtls(extra).as_bytes(), "control") {
+                Err(BootstrapError::Decode(m)) => {
+                    assert_eq!(
+                        m, "mtls bundle unexpectedly carries a bearer token",
+                        "{extra}"
+                    )
+                }
+                other => panic!("{extra}: want the mixed-bundle refusal, got {other:?}"),
+            }
+        }
+        // Blank, null and byte-order-mark-only token fields are not a token, as in
+        // shed-core's decoder.
+        for extra in [
+            r#","token":"  ","token_id":"""#,
+            r#","token":null,"token_id":null"#,
+            r#","token":"\ufeff","token_id":" \ufeff ""#,
+        ] {
+            decode_bundle(mtls(extra).as_bytes(), "control")
+                .unwrap_or_else(|e| panic!("{extra}: {e:?}"));
+        }
+    }
 
-        // Explicit "token" behaves identically.
-        let explicit = br#"{"auth_mode":"token","http_port":8080,"token":"tok"}"#;
-        let b = decode_bundle(explicit, "control").unwrap();
-        assert!(!b.is_mtls());
-        assert_eq!(b.token, "tok");
+    /// Review CR9: one JSON object, never a positional array (serde's derive would
+    /// build the bundle from one in field order).
+    #[test]
+    fn decode_bundle_refuses_an_array() {
+        // Every field in order, as a complete bundle: only the shape refuses it.
+        let array = format!(
+            r#"["mtls",0,8443,"sha256:abc",null,"{CERT}","control",null,"0a1b","2030-01-01T00:00:00Z"]"#
+        );
+        for out in [array.clone(), format!("  \n{array}")] {
+            match decode_bundle(out.as_bytes(), "control") {
+                Err(BootstrapError::Decode(m)) => {
+                    assert_eq!(m, "ssh produced no valid bootstrap bundle")
+                }
+                other => panic!("want the decode refusal, got {other:?}"),
+            }
+        }
+    }
 
-        // An unknown future mode is validated as a token bundle (the shape whose fields
-        // are actually populated), not as mtls.
-        let future = br#"{"auth_mode":"quantum","http_port":8080,"token":"tok"}"#;
-        assert!(!decode_bundle(future, "control").unwrap().is_mtls());
-        // ...so a bundle claiming that mode with no token is still rejected.
-        let future_empty = br#"{"auth_mode":"quantum","http_port":8080,"client_cert":"x"}"#;
-        assert!(decode_bundle(future_empty, "control").is_err());
+    /// Plan 047 §2: a bundle in any mode but `mtls` is refused with the version-mismatch
+    /// text — absent (a pre-mtls server's token bundle), `token`, the legacy `secure`,
+    /// `open`, an unknown mode, and a case variant — however complete its fields.
+    #[test]
+    fn decode_bundle_refuses_every_mode_but_mtls() {
+        let token_fields = r#""http_port":8080,"https_port":8443,"tls_cert_fingerprint":"sha256:abc","token":"tok","token_id":"t1","scope":"control""#;
+        let cases: [(&str, Option<&str>); 7] = [
+            ("", None),
+            (r#""auth_mode":"","#, Some("")),
+            (r#""auth_mode":"token","#, Some("token")),
+            (r#""auth_mode":"secure","#, Some("secure")),
+            (r#""auth_mode":"open","#, Some("open")),
+            (r#""auth_mode":"quantum","#, Some("quantum")),
+            (r#""auth_mode":"MTLS","#, Some("MTLS")),
+        ];
+        for (mode, shown) in cases {
+            let json = format!("{{{mode}{token_fields},\"client_cert\":\"{CERT}\"}}");
+            match decode_bundle(json.as_bytes(), "control") {
+                Err(BootstrapError::Decode(m)) => {
+                    assert_eq!(m, shed_core::token::bundle_mode_refusal(shown), "{mode:?}")
+                }
+                other => panic!("{mode:?}: want the mode refusal, got {other:?}"),
+            }
+        }
+        let absent = shed_core::token::bundle_mode_refusal(None);
+        assert!(absent.contains("(no auth_mode)"), "{absent}");
+        assert!(
+            absent.contains("the server and client versions do not match"),
+            "{absent}"
+        );
     }
 
     #[test]
     fn decode_bundle_trailing_whitespace_ok() {
-        let s = format!("{}\n  \n", bundle_json("tok", false, ""));
-        assert!(decode_bundle(s.as_bytes(), "credentials").is_ok());
+        let s = format!("{}\n  \n", mtls(""));
+        assert!(decode_bundle(s.as_bytes(), "control").is_ok());
     }
 
     #[test]
     fn decode_bundle_scope_absent_is_accepted() {
         // A bundle that omits `scope` is accepted for any want_scope (Go only checks a
         // NON-empty echoed scope).
-        let b = decode_bundle(br#"{"http_port":8080,"token":"tok"}"#, "control").unwrap();
+        let b = decode_bundle(
+            br#"{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc","client_cert":"x"}"#,
+            "control",
+        )
+        .unwrap();
         assert_eq!(b.scope, "");
         assert_eq!(b.expires_at, None); // absent expires_at → None (non-expiring)
     }
@@ -1285,7 +1338,7 @@ mod tests {
     fn expires_at_zero_time_is_none() {
         // Go's zero time → omitted (IsZero) → None.
         let b = decode_bundle(
-            br#"{"http_port":8080,"token":"tok","expires_at":"0001-01-01T00:00:00Z"}"#,
+            br#"{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc","client_cert":"x","expires_at":"0001-01-01T00:00:00Z"}"#,
             "control",
         )
         .unwrap();
@@ -1297,7 +1350,7 @@ mod tests {
         // A present-but-malformed expires_at fails the whole decode (Go: json.Unmarshal
         // into time.Time errors).
         assert!(decode_bundle(
-            br#"{"http_port":8080,"token":"tok","expires_at":"not-a-time"}"#,
+            br#"{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc","client_cert":"x","expires_at":"not-a-time"}"#,
             "control"
         )
         .is_err());
@@ -1388,12 +1441,12 @@ mod tests {
 
     #[tokio::test]
     async fn system_runner_success_via_shim() {
-        let bundle = r#"{"https_port":8443,"tls_cert_fingerprint":"sha256:abc","token":"minted","scope":"credentials","token_id":"t1","expires_at":"2030-01-01T00:00:00Z"}"#;
+        let bundle = r#"{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc","client_cert":"minted","scope":"credentials","cert_serial":"0a","expires_at":"2030-01-01T00:00:00Z"}"#;
         let body = format!("printf '%s' '{bundle}'\nexit 0\n");
         let b = run_shim(&body, &params(), Duration::from_secs(5))
             .await
             .expect("shim mint");
-        assert_eq!(b.token, "minted");
+        assert_eq!(b.client_cert, "minted");
         assert_eq!(b.expires_at, Some(1_893_456_000));
     }
 
@@ -1406,7 +1459,7 @@ mod tests {
         // `: >` truncates first so an ETXTBSY retry (run_shim) can't double the
         // captured argv via the appends below.
         let body = format!(
-            ": > '{p}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{p}'; done\nprintf '{{\"http_port\":8080,\"token\":\"t\"}}'\n",
+            ": > '{p}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{p}'; done\nprintf '{{\"auth_mode\":\"mtls\",\"https_port\":8443,\"tls_cert_fingerprint\":\"sha256:abc\",\"client_cert\":\"c\"}}'\n",
             p = argv_file.display()
         );
         run_shim(&body, &params(), Duration::from_secs(5))
@@ -1433,12 +1486,12 @@ mod tests {
 
     #[tokio::test]
     async fn system_runner_uses_c_locale() {
-        // The shim echoes $LC_ALL back on stdout as the token; assert it is "C".
-        let body = "printf '{\"http_port\":8080,\"token\":\"%s\"}' \"$LC_ALL\"\nexit 0\n";
+        // The shim echoes $LC_ALL back on stdout as the certificate; assert it is "C".
+        let body = "printf '{\"auth_mode\":\"mtls\",\"https_port\":8443,\"tls_cert_fingerprint\":\"sha256:abc\",\"client_cert\":\"%s\"}' \"$LC_ALL\"\nexit 0\n";
         let b = run_shim(body, &params(), Duration::from_secs(5))
             .await
             .unwrap();
-        assert_eq!(b.token, "C");
+        assert_eq!(b.client_cert, "C");
     }
 
     #[tokio::test]

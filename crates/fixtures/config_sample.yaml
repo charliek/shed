@@ -1,14 +1,15 @@
 # shed config — the parity fixture for the Rust `shed_core::config` parser
 # (config.rs), whose `parity_fixture_*` tests pin what it parses from this file.
-# Exercises: multiple servers (sorted by name), default_server, a control token
-# present + absent, api_url + a mixed-case pin (lowercased), an inline comment,
-# an ignored field (added_at), and an inline empty map `{}` (all-defaults).
+# Exercises: multiple servers (sorted by name), default_server, api_url + a
+# mixed-case pin (lowercased), an inline comment, an ignored field (added_at), and
+# an inline empty map `{}` (all-defaults).
 #
-# The `secure` entry additionally carries the mtls credential keys a real entry
-# gets once its server runs `auth.mode: mtls` (plan 001 D6), and the `user` the
-# CLI records for it — and `mini2`, which omits `auth_mode` and `user` entirely,
-# pins the absent-means-token rule and an absent user parsing to "". The `u-*`
-# entries pin how a `user` that is not a plain name reads.
+# The `secure` entry carries the mtls credential keys a real entry gets once its
+# server runs `auth.mode: mtls` (plan 001 D6), and the `user` the CLI records for
+# it. `mini2` is an `auth_mode: open` entry with no `user` (an absent user parses
+# to ""). `legacy` is an entry from a token-mode server: no `auth_mode` and a
+# stale `control_token`, which the reader ignores; its mode is refused (plan 047).
+# The `u-*` entries pin how a `user` that is not a plain name reads.
 #
 # The `machines:` block (plan 009 §3.3) is the Rust-owned native-RC-host section:
 # a full entry (`localmac`), a defaults-only one (`mini2box` — host falls back to
@@ -16,11 +17,16 @@
 # map (`bare`).
 default_server: mini2
 servers:
+    legacy:
+        host: legacy
+        http_port: 8080
+        ssh_port: 2222
+        control_token: shed_control_abc123
     mini2:
         host: mini2
         http_port: 8080
         ssh_port: 2222
-        control_token: shed_control_abc123
+        auth_mode: open
         added_at: 2026-05-09T01:44:44.395385-05:00
     secure:
         host: localhost

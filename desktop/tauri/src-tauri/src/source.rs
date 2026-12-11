@@ -1224,8 +1224,15 @@ mod tests {
     fn write_config(path: &Path, servers: &[(&str, &str)]) {
         let mut text = String::from("servers:\n");
         for (name, extra) in servers {
+            // An entry is open unless `extra` names its mode (plan 047 §2: one with
+            // none is refused).
+            let mode = if extra.contains("auth_mode:") {
+                ""
+            } else {
+                "        auth_mode: open\n"
+            };
             text.push_str(&format!(
-                "    {name}:\n        host: {name}.example.test\n{extra}"
+                "    {name}:\n        host: {name}.example.test\n{extra}{mode}"
             ));
         }
         std::fs::write(path, text).unwrap();

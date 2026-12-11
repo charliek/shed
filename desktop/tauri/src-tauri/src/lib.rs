@@ -1440,11 +1440,12 @@ pub fn run() {
             // The control-certificate mint (plan 039 PR B): `shed-source`'s SSH-bootstrap
             // minter over the shed CLI config, handed to the Backend BEFORE its first
             // request, so a cold launch enrols against an mtls server with no broker.
-            // `backend_modes` is the per-server credential-mode registry (plan 002 §7
-            // P1/P5), seeded from the config's `auth_mode` entries and attached as every
-            // provider's CredentialObserver, so an adopted mode is learned. In-memory
-            // only: config.yaml is CLI-owned and this app never writes it. Hermetic in
-            // test mode (every host → the mock, which nothing mints for).
+            // `auth_modes` is the per-server mode registry (plan 047 §2), seeded from
+            // the config's `auth_mode` entries (mtls, open, or the entry's refusal) and
+            // attached as every provider's CredentialObserver, so a session's
+            // certificate is recorded as learned. In-memory only: config.yaml is
+            // CLI-owned and this app never writes it. Hermetic in test mode (every
+            // host → the mock, which nothing mints for).
             let auth_modes = Arc::new(shed_app::AuthModeRegistry::new());
             let minter = shed_desktop_core::control_mint::control_minter(
                 &env.config_path.to_string_lossy(),

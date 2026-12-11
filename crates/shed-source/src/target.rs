@@ -10,28 +10,14 @@
 pub struct ServerTarget {
     pub name: String,
     pub url: String,
-    /// The credentials-scoped bearer token from config (empty when not token-gated). In
-    /// secure mode the agent mints this itself; carried for the (deferred) bus provider.
-    pub token: String,
     pub tls_fingerprint: String,
     pub ssh_host: String,
     pub ssh_port: u16,
-    /// The credential shape the server last issued, as recorded in the shed CLI config
-    /// (`"token"`, `"mtls"`, or `""` for an entry written before the field existed).
-    /// Mirror `config.go:ServerTarget.AuthMode`.
-    ///
-    /// It is knowledge, NOT policy. Every enrollment is CSR-first
-    /// ([`crate::minter::CredentialMinter`] always sends a `csr=` argument) and the
-    /// server's answer decides the mode, so a stale value can never lock the agent into
-    /// the wrong one. What it buys is the two places where acting on stale knowledge is
-    /// harmless but acting on none is not: whether a persisted certificate is worth
-    /// loading at startup, and whether the desktop's `token.get` can be answered with an
-    /// explicit "this server issues certificates" error instead of a mint that returns
-    /// no token.
-    ///
-    /// The EMPTY string is preserved verbatim rather than defaulted to `"token"`, so
-    /// "never recorded" and "recorded as token" stay distinguishable — the Go mirror
-    /// keeps the same distinction and the shared golden fixture pins it.
+    /// The entry's mode as recorded in the shed CLI config (`"mtls"`, `"open"`, or
+    /// anything else, `""` for an entry with none), kept verbatim. Mirror
+    /// `config.go:ServerTarget.AuthMode`. Interpreted by [`Self::mode`]: `mtls` mints a
+    /// certificate over SSH, `open` takes no credential, and anything else is refused
+    /// with the entry's refusal, nothing dialled (plan 047 §2).
     pub auth_mode: String,
     /// The named user the shed CLI recorded for this entry (`user`; empty when absent or
     /// null; [`shed_core::config::USER_NOT_A_STRING`] when it is a list or a map).
@@ -46,26 +32,50 @@ pub struct ServerTarget {
     /// [`shed_core::identityfile::IDENTITY_FILE_ENTRY_UNREADABLE`] for an entry with a merge
     /// key or a tagged key, each of which every check refuses). The minter runs ssh with it (`-i <path> -o
     /// IdentitiesOnly=yes -o ControlMaster=no -o ControlPath=none`), checking the file
-    /// first, and a group that does not mint never sends a stored `credentials_token` for
-    /// it (plan 037 A8). Part of the target, so a changed `identity_file` restarts the
+    /// first (plan 037 A8). Part of the target, so a changed `identity_file` restarts the
     /// server's sources.
     pub identity_file: String,
 }
 
 impl ServerTarget {
-    /// Whether the server is reached over https — the authoritative local signal that
-    /// it runs in secure mode (tokens ⟺ TLS ⟺ secure) and that the agent should
-    /// self-mint (mirror `config.go:IsSecure`: scheme, not fingerprint presence).
-    pub fn is_secure(&self) -> bool {
+    /// Whether the server is reached over https (scheme, not fingerprint presence).
+    /// A certificate is only ever presented to a pinned https server; this is the
+    /// transport half of that rule, [`Self::mode`] the other.
+    pub fn is_https(&self) -> bool {
         self.url.to_lowercase().starts_with("https://")
     }
 
-    /// Whether the server was last seen issuing client certificates (mirror
-    /// `config.go:ServerTarget.IsMTLS` — `strings.EqualFold`, so the comparison is
-    /// case-insensitive on both sides).
-    ///
-    /// Deliberately NOT the signal that decides whether to enroll: see [`Self::auth_mode`].
-    pub fn is_mtls(&self) -> bool {
-        self.auth_mode.eq_ignore_ascii_case("mtls")
+    /// The mode this server is used in: `mtls` or `open` (any case, mirror
+    /// `strings.EqualFold`), else the entry's refusal
+    /// ([`shed_core::config::entry_mode_refusal`]), the same text every way in reports.
+    pub fn mode(&self) -> Result<shed_core::config::AuthMode, String> {
+        if self.auth_mode.eq_ignore_ascii_case("mtls") {
+            Ok(shed_core::config::AuthMode::Mtls)
+        } else if self.auth_mode.eq_ignore_ascii_case("open") {
+            Ok(shed_core::config::AuthMode::Open)
+        } else {
+            Err(shed_core::config::entry_mode_refusal(
+                &self.name,
+                &self.auth_mode,
+            ))
+        }
+    }
+
+    /// [`Self::mode`], with the transport rule the control path applies too (plan 047
+    /// U1): an `mtls` entry is used only at a pinned https URL, since its certificate
+    /// is never presented without a pin. One that has none is refused with the text
+    /// shed-core's client gives the same entry, and nothing is minted or dialled.
+    pub fn usable(&self) -> Result<shed_core::config::AuthMode, String> {
+        let mode = self.mode()?;
+        if mode == shed_core::config::AuthMode::Mtls
+            && (!self.is_https() || self.tls_fingerprint.is_empty())
+        {
+            return Err(format!(
+                "server {}: an auth.mode: mtls entry needs a pinned https URL \
+                 (tls_cert_fingerprint); nothing is sent without one",
+                shed_core::token::display_server_name(&self.name)
+            ));
+        }
+        Ok(mode)
     }
 }
