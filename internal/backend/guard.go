@@ -15,6 +15,7 @@ import (
 
 	"github.com/charliek/shed/internal/audit"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Guard is the Backend the API server and the SSH server are built with. It
@@ -71,9 +72,12 @@ type Guard struct {
 	// written (nil: none). See SetAuditLog.
 	audit atomic.Pointer[audit.Log]
 
-	// missingRules computes a gated shed's network_rules_missing in the
-	// report step (nil: none is computed). See SetNetworkRulesMissing.
-	missingRules atomic.Pointer[func(*config.Shed) []string]
+	// rules is the rule-set catalog: a start and an assignment are
+	// admitted against a snapshot of it (netrules.Admit, AdmitAssign), and
+	// the report step computes a record's network_rules_missing and
+	// network_outside_settings from one. nil: none of these (a guard with
+	// no catalog, as some tests build one). See SetRules.
+	rules atomic.Pointer[netrules.Catalog]
 }
 
 // maskedLogInterval is how often a lookup failure answered as not found is
@@ -107,16 +111,26 @@ func Guarded(b Backend) *Guard {
 	return NewGuard(b)
 }
 
-// SetNetworkRulesMissing sets how the report step finds the rule-set names
-// a shed record names that the server no longer has (its
-// network_rules_missing, plan 043 R7): the rule-set catalog answers it
-// (netrules.Snapshot.Missing, one snapshot per shed). nil computes none.
-func (g *Guard) SetNetworkRulesMissing(fn func(*config.Shed) []string) {
-	if fn == nil {
-		g.missingRules.Store(nil)
+// SetRules gives the guard the rule-set catalog (the one the API and the
+// backends read). A start and an assignment are then admitted against a
+// fresh snapshot of it (plan 047 §3.3.6), and the report step computes each
+// record's network_rules_missing (plan 043 R7) and network_outside_settings
+// from one snapshot per shed. nil sets none.
+func (g *Guard) SetRules(c netrules.Catalog) {
+	if c == nil {
+		g.rules.Store(nil)
 		return
 	}
-	g.missingRules.Store(&fn)
+	g.rules.Store(&c)
+}
+
+// snapshot is a new snapshot of the guard's catalog (nil: it has none).
+func (g *Guard) snapshot() *netrules.Snapshot {
+	c := g.rules.Load()
+	if c == nil {
+		return nil
+	}
+	return (*c).Snapshot()
 }
 
 // SetAuditLog attaches the server's audit log. The guard then writes a
@@ -386,9 +400,15 @@ func (g *Guard) shownWith(ctx context.Context, caps Capabilities, shed *config.S
 	}
 	cp := *shed
 	cp.Isolation = IsolationOf(caps, cp.NetworkProfile)
-	cp.NetworkRulesMissing = nil
-	if fn := g.missingRules.Load(); fn != nil && (len(cp.NetworkRules) > 0 || len(cp.NetworkRulesOrganization) > 0) {
-		cp.NetworkRulesMissing = (*fn)(&cp)
+	cp.NetworkRulesMissing, cp.NetworkOutsideSettings = nil, false
+	if snap := g.snapshot(); snap != nil {
+		if len(cp.NetworkRules) > 0 || len(cp.NetworkRulesOrganization) > 0 {
+			cp.NetworkRulesMissing = snap.Missing(&cp)
+		}
+		// A bound shed outside the settings in force (a start would be
+		// refused): one launched before they arrived keeps running (plan
+		// 047 L9), and its record says so.
+		cp.NetworkOutsideSettings = netrules.Outside(snap, &cp)
 	}
 	if cp.Arch == "" {
 		cp.Arch = caps.GuestArch
@@ -534,11 +554,22 @@ func (g *Guard) recordOn(ctx context.Context, kind string, shed *config.Shed, er
 	g.record(ctx, p, kind, shedRef(shed), err)
 }
 
-// StartShed needs the right to enter the shed.
+// StartShed needs the right to enter the shed, and is admitted against the
+// organization's settings for the shed's user (netrules.Admit, on a fresh
+// snapshot of the catalog): every door (the API, the SSH server's wakes)
+// comes through here. Only a stopped or stopping shed is admitted here: any
+// other gets the backend's own answer (SHED_ALREADY_RUNNING, SHED_NOT_STOPPED),
+// and the backend checks again at the launch.
 func (g *Guard) StartShed(ctx context.Context, name string) (*config.Shed, error) {
 	bctx, shed, err := g.bind(ctx, "StartShed", name, ActionEnter)
 	if err != nil {
 		return nil, err
+	}
+	if snap := g.snapshot(); snap != nil && (shed.Status == config.StatusStopped || shed.Status == config.StatusStopping) {
+		if err := netrules.Admit(snap, shed, netrules.ActionStart); err != nil {
+			g.recordOn(ctx, audit.EventShedStart, shed, err)
+			return nil, err
+		}
 	}
 	started, err := g.inner.StartShed(bctx, name)
 	g.recordOn(ctx, audit.EventShedStart, shed, err)
@@ -564,7 +595,13 @@ func (g *Guard) StopShed(ctx context.Context, name string) (*config.Shed, error)
 // under its lock (CheckAssignable); the admin's own right lasts only for this
 // call (nothing records who assigned a shed). AllowHostResources is never
 // taken from a caller: only the server's start-up pass, on the raw backend,
-// sets it.
+// sets it. The assignment is admitted against the organization's settings
+// for the target user (netrules.AdmitAssign, on a fresh snapshot: a running
+// gated shed is not given to a person, then the decision table) only once
+// the backend's own refusals have had their say: a backend with no assign
+// answers 501, and a shed CheckAssignable refuses (someone's already, a
+// service client's, host resources) gets that answer from the backend. The
+// backend checks again under its lock.
 func (g *Guard) AssignUser(ctx context.Context, name string, req config.AssignShedRequest) (*config.Shed, error) {
 	p, err := principal(ctx)
 	if err != nil {
@@ -580,6 +617,12 @@ func (g *Guard) AssignUser(ctx context.Context, name string, req config.AssignSh
 	bctx, shed, err := g.bind(ctx, "AssignUser", name, ActionManage)
 	if err != nil {
 		return nil, err
+	}
+	if snap := g.snapshot(); snap != nil && CapabilitiesOf(g.inner).Assign && CheckAssignable(shed, req) == nil {
+		if err := netrules.AdmitAssign(snap, shed, req.User); err != nil {
+			g.record(ctx, p, audit.EventShedAssign, shedRef(shed), err)
+			return nil, err
+		}
 	}
 	assigned, err := g.inner.AssignUser(bctx, name, req)
 	// An assignment is the new user's from here on: the event names the

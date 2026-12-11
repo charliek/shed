@@ -1290,7 +1290,7 @@ func (f *fence) buildStateGate(sh *config.Shed, gen uint64, ups []string) (helpe
 		if len(missing) > 0 {
 			f.logf("Warning: vz-net: gated shed %s: rule sets %v are not in the config; they give it nothing", sh.Name, missing)
 		}
-		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: raw, Audit: srv.GateAudit(), Upstreams: slices.Clone(ups)}
+		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: raw, Audit: pol.Audit, Upstreams: slices.Clone(ups)}
 		var g *control.ShedGate
 		if f.gateAttach != nil {
 			if g = f.gateAttach(sh); g != nil {

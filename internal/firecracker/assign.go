@@ -10,6 +10,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // AssignUser gives a shed with no user and no service client to req.User (see
@@ -39,6 +40,20 @@ func (c *Client) AssignUser(ctx context.Context, name string, req config.AssignS
 	if err := backend.CheckAssignable(metadataToShed(meta), req); err != nil {
 		return nil, err
 	}
+	// Under the lock, the organization's settings for the user it is given
+	// to (plan 047 §3.3.6): a running gated shed is not given to a person,
+	// then the decision table, on a fresh snapshot. A shed this process
+	// holds a VM for is running whatever its stored status says: an
+	// unlocked read can save an obsolete "stopped" over a VM a start has
+	// just brought up.
+	running := meta.Status == config.StatusRunning || c.holdsVM(name)
+	assignee := metadataToShed(meta)
+	if running {
+		assignee.Status = config.StatusRunning
+	}
+	if err := netrules.AdmitAssign(c.rules.Snapshot(), assignee, req.User); err != nil {
+		return nil, err
+	}
 	// The old user's gate credentials go first, from the server and from
 	// the gate: an assign whose gate keeps them fails (plan 045 P13).
 	if err := c.clearGateCredentials(ctx, meta); err != nil {
@@ -63,7 +78,7 @@ func (c *Client) AssignUser(ctx context.Context, name string, req config.AssignS
 	// meanwhile never checks the new owner's gate credentials against the
 	// old record (branch re-review G2). A failure is logged: such a push
 	// then sends none of them and checks again under this shed's lock.
-	if meta.Status == config.StatusRunning && c.gate != nil && isGated(meta.NetworkProfile) {
+	if running && c.gate != nil && isGated(meta.NetworkProfile) {
 		if err := (gcredHost{c: c}).Push(ctx, metadataToShed(meta)); err != nil {
 			log.Printf("Warning: [%s] the gate was not given the shed's record after its assign: %v", name, err)
 		}
@@ -102,4 +117,11 @@ func (c *Client) StampSnapshotUser(ctx context.Context, name, user string) (*con
 	}
 	c.augmentSnapshot(snap)
 	return snap, nil
+}
+
+// holdsVM reports whether this process holds a VM for the shed (c.vms).
+func (c *Client) holdsVM(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.vms[name] != nil
 }

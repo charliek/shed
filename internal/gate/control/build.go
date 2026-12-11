@@ -113,7 +113,8 @@ func policyBound(p *policy.Policy) int {
 // A shed whose policy cannot be resolved is left out (closed) and reported
 // in Unresolved. Two sheds at one address are an error.
 func BuildSetState(snap *netrules.Snapshot, id, generation uint64, sheds []StateShed) (*BuiltState, error) {
-	return buildSetState(snap.ResolveShed, id, generation, sheds, MaxMessageBytes)
+	auditOff := func(sh *config.Shed) bool { return netrules.AuditOff(snap, sh) }
+	return buildSetState(snap.ResolveShed, auditOff, id, generation, sheds, MaxMessageBytes)
 }
 
 // resolved is one resolution, shared by the sheds with the same key
@@ -125,7 +126,9 @@ type resolved struct {
 	err     error
 }
 
-func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), id, generation uint64, sheds []StateShed, limit int) (*BuiltState, error) {
+// auditOff reports whether the operator's audit is off for a shed's policy
+// (netrules.AuditOff; nil: never), which its resolution key must hold.
+func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), auditOff func(*config.Shed) bool, id, generation uint64, sheds []StateShed, limit int) (*BuiltState, error) {
 	order := slices.Clone(sheds)
 	slices.SortFunc(order, func(a, b StateShed) int { return a.Addr.Compare(b.Addr) })
 	out := &BuiltState{
@@ -147,7 +150,7 @@ func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), 
 		if err != nil {
 			return nil, fmt.Errorf("control: set_state: %s: %w", s.Addr, err)
 		}
-		key := resolutionKey(s.Shed)
+		key := resolutionKey(s.Shed, auditOff != nil && auditOff(s.Shed))
 		r := cache[key]
 		if r == nil {
 			r = &resolved{}
@@ -221,16 +224,21 @@ const (
 )
 
 // resolutionKey is what a shed's resolution reads of its record (the
-// snapshot is the same for every shed of one build): its mode and each of
+// snapshot is the same for every shed of one build): its mode, each of
 // its rule-set names with the origin it was stored with, from all three
-// stored lists. Two sheds with a name of one spelling from different
-// origins never share a resolution. Stored names are not checked on this
+// stored lists, and whether the operator's audit is off for it (a bound
+// shed on a server that has received published rules, plan 047 §3.3.7).
+// Two sheds with a name of one spelling from different origins, or with
+// the same names and different audit, never share a resolution. Stored names are not checked on this
 // path (a malformed one gives nothing), so each is quoted whole
 // (strconv.Quote, which keeps every byte apart), never joined with a
 // separator a name could hold.
-func resolutionKey(sh *config.Shed) string {
+func resolutionKey(sh *config.Shed, auditOff bool) string {
 	var b strings.Builder
 	b.WriteString(strconv.Quote(sh.NetworkProfile))
+	if auditOff {
+		b.WriteString(" audit:off")
+	}
 	for _, n := range config.NormalizeRuleNames(sh.NetworkRules) {
 		origin := keyOperatorOrBuiltIn
 		if slices.Contains(sh.NetworkRulesServer, n) {

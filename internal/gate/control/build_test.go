@@ -94,7 +94,7 @@ func TestBuildSetStateKeyHasOrigins(t *testing.T) {
 	builtIn := gatedShed("built-in", "github")
 	recorded := gatedShed("recorded", "github")
 	recorded.NetworkRulesServer = []string{"github"}
-	if resolutionKey(builtIn) == resolutionKey(recorded) {
+	if resolutionKey(builtIn, false) == resolutionKey(recorded, false) {
 		t.Fatal("one key for a name from two origins")
 	}
 	addrs := [2]netip.Addr{mustAddr("172.30.0.5"), mustAddr("172.30.0.6")}
@@ -144,7 +144,7 @@ func TestBuildSetStateKeyHasTheOrganization(t *testing.T) {
 	org := gatedShed("org")
 	org.NetworkRulesOrganization = []string{"staging"}
 	for _, other := range []*config.Shed{operator, unrecorded, nothing} {
-		if resolutionKey(org) == resolutionKey(other) {
+		if resolutionKey(org, false) == resolutionKey(other, false) {
 			t.Fatalf("one key for the organization's staging and %s's names", other.Name)
 		}
 	}
@@ -254,7 +254,7 @@ func TestBuildSetStateStopsEarly(t *testing.T) {
 	ident, _ := json.Marshal(gate.ShedIdentity{Name: "s0", CreatedAt: t0})
 	perShed := shedOverhead + len("172.30.0.10") + len(ident)
 	limit := setStateOverhead + 3*(perShed+len(one)) + perShed + policyBound(&p0) - 1
-	_, err := buildSetState(resolve, 1, 1, sheds, limit)
+	_, err := buildSetState(resolve, nil, 1, 1, sheds, limit)
 	var tooLarge *StateTooLargeError
 	if !errors.As(err, &tooLarge) || !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("err %v", err)
@@ -268,7 +268,7 @@ func TestBuildSetStateStopsEarly(t *testing.T) {
 
 	// With room, the same sheds assemble.
 	resolved = nil
-	b, err := buildSetState(resolve, 1, 1, sheds, MaxMessageBytes)
+	b, err := buildSetState(resolve, nil, 1, 1, sheds, MaxMessageBytes)
 	if err != nil || len(b.Params.Sheds) != 10 || len(resolved) != 10 {
 		t.Fatalf("%v %d", err, len(resolved))
 	}
@@ -302,5 +302,56 @@ func TestPolicyBound(t *testing.T) {
 		if b := policyBound(&cases[i]); b < len(data) {
 			t.Errorf("case %d: bound %d below %d", i, b, len(data))
 		}
+	}
+}
+
+// Two sheds with the same names share a resolution only when the
+// operator's audit is the same for both (plan 047 §3.3.7, P-i): on a server
+// that has received published rules, a person's shed has none while a
+// local admin's keeps it, whichever is resolved first.
+func TestBuildSetStateKeyHasTheAuditBit(t *testing.T) {
+	cfg := &config.ServerConfig{
+		Network: &config.NetworkConfig{
+			Gate: &config.GateConfig{Audit: true},
+			RuleSets: map[string]config.RuleSetConfig{
+				"staging": {Allow: []config.RuleEntryConfig{{Host: "db.staging.example.test", Ports: []int{5432}}}},
+			},
+		},
+		Auth: &config.AuthConfig{Users: map[string]config.UserConfig{"root": {Admin: true}}, Directory: &config.DirectoryConfig{}},
+	}
+	snap := netrules.Linked(cfg, netrules.Layer{
+		Published: &netrules.Member{Version: 1, Revision: 1, RuleSets: map[string]netrules.RuleSet{}},
+		Received:  true, Trusted: true, HasUser: func(string) bool { return true },
+	})
+	person := gatedShed("person", "staging")
+	person.User, person.UserOrigin = "alice", "directory"
+	local := gatedShed("local", "staging")
+	local.User, local.UserOrigin = "root", "local"
+	if resolutionKey(person, true) == resolutionKey(local, false) {
+		t.Fatal("one key for the same names with and without the operator's audit")
+	}
+	addrs := [2]netip.Addr{mustAddr("172.30.0.5"), mustAddr("172.30.0.6")}
+	for _, tc := range []struct {
+		name  string
+		order [2]*config.Shed
+	}{
+		{"person first", [2]*config.Shed{person, local}},
+		{"local first", [2]*config.Shed{local, person}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := BuildSetState(snap, 1, 1, []StateShed{{Addr: addrs[0], Shed: tc.order[0]}, {Addr: addrs[1], Shed: tc.order[1]}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, sh := range tc.order {
+				pol, err := policy.Parse(b.Params.Sheds[addrs[i]].Policy)
+				if err != nil {
+					t.Fatalf("%s: %v", sh.Name, err)
+				}
+				if want := sh == local; pol.Audit != want {
+					t.Errorf("%s: audit %v, want %v", sh.Name, pol.Audit, want)
+				}
+			}
+		})
 	}
 }

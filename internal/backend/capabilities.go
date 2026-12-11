@@ -225,6 +225,9 @@ type Capabilities struct {
 	Reset bool
 	// ImageManagement: image inspect, tag, pull, push, delete and prune.
 	ImageManagement bool
+	// Assign: AssignUser (a shed with no user given to one). Without it the
+	// backend answers 501 FEATURE_UNSUPPORTED.
+	Assign bool
 	// AsyncLifecycle mirrors IsAsync, for callers that only report it.
 	AsyncLifecycle bool
 	// Isolation is how the isolated network profile is provided: one of the
@@ -271,6 +274,7 @@ func CapabilitiesOf(b Backend) Capabilities {
 		Snapshots:       true,
 		Reset:           true,
 		ImageManagement: true,
+		Assign:          true,
 		// A local VM runs on the host's own CPU.
 		GuestArch: runtime.GOARCH,
 	}
@@ -282,7 +286,7 @@ func CapabilitiesOf(b Backend) Capabilities {
 }
 
 // RemoteCapabilities is what the remote backend reports: no host mounts,
-// snapshots, reset or image management; an asynchronous
+// snapshots, reset, image management or assign; an asynchronous
 // lifecycle; isolation by network topology. No GuestArch: each shed's size
 // has its own, which its record carries.
 func RemoteCapabilities() Capabilities {

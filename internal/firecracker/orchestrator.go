@@ -23,6 +23,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/charliek/shed/internal/vmimage/clone"
 	"github.com/charliek/shed/internal/vmutil"
@@ -435,6 +436,11 @@ func (b *fcCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 		return nil, fmt.Errorf("failed to create VM: %w", err)
 	}
 
+	// The launch recheck, the gate set up and no VM process yet: a refusal
+	// unwinds the create, the gate's removal included.
+	if err := b.c.admitLaunch(meta, netrules.ActionCreate); err != nil {
+		return nil, err
+	}
 	// Phase/Status emitted by the orchestrator before calling this hook.
 	if err := vm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start VM: %w", err)
@@ -702,11 +708,26 @@ func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	if err != nil {
 		return nil, fmt.Errorf("failed to create VM: %w", err)
 	}
+	// The launch recheck, the gate set up and no VM process yet: a refusal
+	// unwinds the start, the gate's removal included.
+	if err := b.c.admitLaunch(meta, netrules.ActionStart); err != nil {
+		return nil, err
+	}
 	if err := vm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start VM: %w", err)
 	}
 	b.c.registerStopVMCleanups(cleanup, vm)
 	return fcVMHandle{vm: vm}, nil
+}
+
+// admitLaunch is the launch recheck (plan 047 §3.3.6, ruling B2): under the
+// shed's lifecycle lock, after its gate is set up and immediately before
+// its VM process starts, the shed is admitted again against a fresh
+// snapshot of the catalog the client was built with (netrules.Admit), so a
+// change of the organization's settings since the API admitted it is not
+// missed. A change after this point finds the shed running (L9).
+func (c *Client) admitLaunch(meta *Metadata, act netrules.Action) error {
+	return netrules.Admit(c.rules.Snapshot(), metadataToShed(meta), act)
 }
 
 // errStopVMNotRun is the rollback's "stop VM" result until that cleanup has

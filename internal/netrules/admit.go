@@ -1,6 +1,7 @@
 package netrules
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -65,7 +66,7 @@ func Bound(s *Snapshot, sh *config.Shed) bool {
 // received published rules is no row of the table (a good pull of such a
 // server always holds one): it is refused as settings unknown.
 func Settings(s *Snapshot, sh *config.Shed) (*People, error) {
-	if received := s.Received || s.Marker; !received || !Bound(s, sh) {
+	if !received(s) || !Bound(s, sh) {
 		return nil, nil
 	}
 	switch {
@@ -116,13 +117,50 @@ func Admit(s *Snapshot, sh *config.Shed, act Action) error {
 // user's shed, with none, included). The shed is bound when target is the
 // account service's by the server's config, the origin the assignment
 // records for it. Outside the settings is ErrNetworkOutsideSettingsSentinel.
+//
+// Before the table (ruling B4): on a server that has received published
+// rules, a running gated shed is not given to a person at all
+// (ErrShedNotStoppedSentinel, 409 SHED_NOT_STOPPED): its policy at the gate
+// is its old user's, and is not handed over live. Stopped, it is decided by
+// the table; a running shed in another mode is too.
 func AdmitAssign(s *Snapshot, sh *config.Shed, target string) error {
 	if sh == nil {
 		return nil
 	}
 	as := *sh
 	as.Owner, as.User, as.UserOrigin = "", target, s.UserOrigin(target)
+	if received(s) && Bound(s, &as) && sh.Status == config.StatusRunning &&
+		config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileGated {
+		return fmt.Errorf("%w: shed %s is running with network gated: stop it first, then assign it", config.ErrShedNotStoppedSentinel, sh.Name)
+	}
 	return admit(s, &as, actionAssign)
+}
+
+// Outside reports whether sh is outside the organization's settings in
+// force: it is bound, the settings are known, and its mode or its names do
+// not keep them (a start would be refused with
+// ErrNetworkOutsideSettingsSentinel). It is a record's
+// network_outside_settings. Settings that are not known now (not trusted,
+// the marker, the user not listed) say nothing either way: false.
+func Outside(s *Snapshot, sh *config.Shed) bool {
+	return errors.Is(admit(s, sh, ActionStart), config.ErrNetworkOutsideSettingsSentinel)
+}
+
+// AuditOff reports whether the operator's audit mode (network.gate.audit,
+// which admits every public host) is off for sh's gate policy whatever the
+// config says: on a server that has received published rules, a bound
+// shed's never has it (plan 047 §3.3.7, ruling A6). Having received them
+// outlasts a trust end (the marker) and a restart, so this does too. A
+// local admin's and a service client's sheds keep the operator's audit.
+func AuditOff(s *Snapshot, sh *config.Shed) bool {
+	return received(s) && Bound(s, sh)
+}
+
+// received reports whether the server has received published rules
+// (ruling B1.1): its kept copy holds a member of version 1, or the refusal
+// marker exists.
+func received(s *Snapshot) bool {
+	return s.Received || s.Marker
 }
 
 func admit(s *Snapshot, sh *config.Shed, act Action) error {

@@ -100,7 +100,7 @@ func TestBuildSetStatePerShedGate(t *testing.T) {
 func TestBuildSetStateGateCountsBytes(t *testing.T) {
 	snap := buildSnap()
 	sh := []StateShed{{Addr: mustAddr("172.30.0.5"), Shed: gatedShed("alpha", "staging")}}
-	base, err := buildSetState(snap.ResolveShed, 1, 1, sh, MaxMessageBytes)
+	base, err := buildSetState(snap.ResolveShed, nil, 1, 1, sh, MaxMessageBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestBuildSetStateGateCountsBytes(t *testing.T) {
 	}
 	sh[0].Gate = &ShedGate{CA: &gate.CAMaterial{Cert: "c", Key: gate.Secret(big)}}
 	var tooLarge *StateTooLargeError
-	if _, err := buildSetState(snap.ResolveShed, 1, 1, sh, len(base.Message)+1024); !errors.As(err, &tooLarge) {
+	if _, err := buildSetState(snap.ResolveShed, nil, 1, 1, sh, len(base.Message)+1024); !errors.As(err, &tooLarge) {
 		t.Fatalf("a CA past the limit: %v", err)
 	}
 }

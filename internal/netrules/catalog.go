@@ -237,7 +237,8 @@ func (s *Snapshot) Missing(sh *config.Shed) []string {
 // network_rules_organization resolve through the published layer alone
 // (ShedSets): a removed organization set gives nothing and never falls
 // back to an operator or built-in set of the same name. The sets are
-// deduplicated and bounded as config.ResolveRuleSets does. A shed that is
+// deduplicated and bounded as config.ResolveRuleSets does. The operator's
+// audit mode is in the policy unless AuditOff holds for the shed. A shed that is
 // not gated is config.ErrNotGated; a gated shed with no names resolves to an
 // empty allow list. On an error the shed must be given no policy, which
 // leaves it closed.
@@ -246,7 +247,7 @@ func (s *Snapshot) ResolveShed(sh *config.Shed) (policy.Policy, []string, error)
 		return policy.Policy{}, nil, config.ErrNotGated
 	}
 	sets, missing := s.ShedSets(sh)
-	pol, err := config.ResolveRuleSets(s.cfg.GateAudit(), sets)
+	pol, err := config.ResolveRuleSets(s.cfg.GateAudit() && !AuditOff(s, sh), sets)
 	if err != nil {
 		return policy.Policy{}, missing, fmt.Errorf("shed %s: %w", sh.Name, err)
 	}

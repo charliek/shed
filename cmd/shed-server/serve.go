@@ -439,7 +439,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 			defer func() { _ = l.Close() }()
 		}
 		auditLog, auditOpened = l, true
-		rb, err := newRemoteBackend(cfg, pluginBridge, session, auditLog)
+		rb, err := newRemoteBackend(cfg, pluginBridge, session, auditLog, rules)
 		if err != nil {
 			return err
 		}

@@ -217,3 +217,112 @@ func TestAdmitOutsideNamesEveryReason(t *testing.T) {
 		t.Errorf("Admit = %v, want both reasons", err)
 	}
 }
+
+// TestAdmitAssignRunningGated is ruling B4: on a server that has received
+// published rules (or holds the marker), a running gated shed is not given
+// to a person, before the decision table and whatever its settings; it is
+// as today on a server that has received none, given to a local admin, when
+// stopped, and in another mode (which the table decides).
+func TestAdmitAssignRunningGated(t *testing.T) {
+	cfg := admitConfig()
+	anyMode := &People{}
+	running := config.Shed{Name: "box", Status: config.StatusRunning, NetworkProfile: config.NetworkProfileGated, NetworkRulesOrganization: []string{"acme"}}
+	stopped := running
+	stopped.Status = config.StatusStopped
+	runningOpen := running
+	runningOpen.NetworkProfile, runningOpen.NetworkRulesOrganization = config.NetworkProfileOpen, nil
+	for _, tc := range []struct {
+		name   string
+		state  admitState
+		sh     config.Shed
+		target string
+		want   error
+	}{
+		{"received, to a person", admitState{received: true, trusted: true, listed: true, people: anyMode}, running, "alice", config.ErrShedNotStoppedSentinel},
+		{"the marker, to a person", admitState{marker: true, trusted: true, listed: true}, running, "alice", config.ErrShedNotStoppedSentinel},
+		{"received, not trusted, to a person", admitState{received: true}, running, "alice", config.ErrShedNotStoppedSentinel},
+		{"nothing received, to a person", admitState{trusted: true, listed: true}, running, "alice", nil},
+		{"received, to a local admin", admitState{received: true, trusted: true, listed: true, people: anyMode}, running, "root", nil},
+		{"received, stopped, to a person", admitState{received: true, trusted: true, listed: true, people: anyMode}, stopped, "alice", nil},
+		{"received, running open, to a person", admitState{received: true, trusted: true, listed: true, people: anyMode}, runningOpen, "alice", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := tc.sh
+			err := AdmitAssign(tc.state.snapshot(cfg), &sh, tc.target)
+			if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("AdmitAssign = %v, want %v", err, tc.want)
+			}
+			if tc.want != nil && !strings.Contains(err.Error(), "shed box is running with network gated: stop it first, then assign it") {
+				t.Errorf("message %q", err)
+			}
+		})
+	}
+}
+
+// TestOutside: a record's network_outside_settings is a bound shed outside
+// the settings known now; settings not known say nothing.
+func TestOutside(t *testing.T) {
+	cfg := admitConfig()
+	gatedOnly := &People{Modes: []string{config.NetworkProfileGated}}
+	open := &config.Shed{Name: "box", User: "alice", UserOrigin: delivery.OriginDirectory, NetworkProfile: config.NetworkProfileOpen}
+	local := &config.Shed{Name: "box", User: "root", UserOrigin: delivery.OriginLocal, NetworkProfile: config.NetworkProfileOpen}
+	for _, tc := range []struct {
+		name  string
+		state admitState
+		sh    *config.Shed
+		want  bool
+	}{
+		{"known, outside", admitState{received: true, trusted: true, listed: true, people: gatedOnly}, open, true},
+		{"known, a local admin's", admitState{received: true, trusted: true, listed: true, people: gatedOnly}, local, false},
+		{"not trusted", admitState{received: true, people: gatedOnly}, open, false},
+		{"the marker", admitState{received: true, marker: true, trusted: true, listed: true}, open, false},
+		{"nothing received", admitState{trusted: true, listed: true}, open, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Outside(tc.state.snapshot(cfg), tc.sh); got != tc.want {
+				t.Errorf("Outside = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAuditOffForBoundSheds is ruling A6: with the operator's audit on
+// (network.gate.audit), a bound shed's policy on a server that has received
+// published rules has no audit, whatever the trust (a trust end leaves the
+// marker); a local admin's shed and a service client's keep it, and so does
+// every shed on a server that has received nothing.
+func TestAuditOffForBoundSheds(t *testing.T) {
+	cfg := admitConfig()
+	cfg.Network = &config.NetworkConfig{Gate: &config.GateConfig{Audit: true}}
+	person := &config.Shed{Name: "p", User: "alice", UserOrigin: delivery.OriginDirectory, NetworkProfile: config.NetworkProfileGated}
+	local := &config.Shed{Name: "l", User: "root", UserOrigin: delivery.OriginLocal, NetworkProfile: config.NetworkProfileGated}
+	client := &config.Shed{Name: "c", Owner: "bot", NetworkProfile: config.NetworkProfileGated}
+	for _, tc := range []struct {
+		name  string
+		state admitState
+		sh    *config.Shed
+		audit bool
+	}{
+		{"received, a person's", admitState{received: true, trusted: true, listed: true, people: &People{}}, person, false},
+		{"received, not trusted, a person's", admitState{received: true}, person, false},
+		{"the marker, a person's", admitState{marker: true}, person, false},
+		{"received, a local admin's", admitState{received: true, trusted: true, listed: true, people: &People{}}, local, true},
+		{"received, a service client's", admitState{received: true, trusted: true, listed: true, people: &People{}}, client, true},
+		{"nothing received, a person's", admitState{trusted: true, listed: true}, person, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := tc.state.snapshot(cfg)
+			pol, _, err := snap.ResolveShed(tc.sh)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pol.Audit != tc.audit || AuditOff(snap, tc.sh) == tc.audit {
+				t.Errorf("audit %v (AuditOff %v), want %v", pol.Audit, AuditOff(snap, tc.sh), tc.audit)
+			}
+		})
+	}
+	// Standalone: the operator's audit, for everyone.
+	if pol, _, err := Static(cfg).Snapshot().ResolveShed(person); err != nil || !pol.Audit {
+		t.Errorf("standalone: audit %v, %v", pol.Audit, err)
+	}
+}

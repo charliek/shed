@@ -28,6 +28,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider"
 	"github.com/charliek/shed/internal/remote/provider/service"
@@ -105,6 +106,11 @@ type Options struct {
 	// Server is the whole server config; it supplies service clients'
 	// max_age and the settings provisioning reads. May be nil in tests.
 	Server *config.ServerConfig
+	// Rules is the rule-set catalog each submission that creates or starts
+	// a machine is admitted against (the launch recheck, plan 047 §3.3.6).
+	// nil: the config's alone (netrules.Static of Server), which admits
+	// everything.
+	Rules netrules.Catalog
 	// Provider is the cloud. Required.
 	Provider provider.Provider
 	// Links makes the connection to each guest's agent. Required.
@@ -332,6 +338,9 @@ func New(opts Options) (*Backend, error) {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.Rules == nil {
+		opts.Rules = netrules.Static(opts.Server)
 	}
 
 	fw, err := newFirewallState(opts.Config, opts.FirewallSources, opts.EchoClient)

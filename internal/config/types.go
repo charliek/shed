@@ -373,6 +373,11 @@ type Shed struct {
 	// (the access guard's report step, from the server's rule-set
 	// catalog), never stored; omitted when none is missing.
 	NetworkRulesMissing []string `json:"network_rules_missing,omitempty" yaml:"-"`
+	// NetworkOutsideSettings says a bound shed is outside the
+	// organization's settings in force, so a start would be refused (plan
+	// 047 §3.3.6, L9). Computed when a record is reported (the access
+	// guard's report step), never stored; omitted otherwise.
+	NetworkOutsideSettings bool `json:"network_outside_settings,omitempty" yaml:"-"`
 	// UserOrigin is where the shed's user came from when it was created
 	// ("local" or "directory", plan 040; "" for a record from before it
 	// that has not been stamped), as the backend stores it. Not on the API.
@@ -630,6 +635,18 @@ const (
 	// StatusReasonFirewall (stopped, error): the firewall check was failing
 	// when the server was about to ask the cloud for the VM, so it did not.
 	StatusReasonFirewall = "firewall"
+	// StatusReasonNetworkSettings (stopped): a start was refused at its
+	// launch, just before the server would have asked the account service
+	// for the machine, because the shed is outside the organization's
+	// network settings (plan 047, 409 NETWORK_OUTSIDE_SETTINGS). Set only
+	// on a start.
+	StatusReasonNetworkSettings = "network_settings"
+	// StatusReasonNetworkSettingsUnknown (stopped, error, starting): a
+	// create or start was refused at its launch because the organization's
+	// network settings are not known on this server now (503
+	// NETWORK_SETTINGS_UNKNOWN); a create kept for a later pass (starting)
+	// is sent once they are.
+	StatusReasonNetworkSettingsUnknown = "network_settings_unknown"
 )
 
 // Session represents a tmux session within a shed container.
