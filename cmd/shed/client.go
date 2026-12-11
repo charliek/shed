@@ -1284,7 +1284,11 @@ func (c *APIClient) reauthenticated(resp *http.Response, reqErr error, sentGen u
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
-	if _, rerr := c.tokens.Reject(sentGen); rerr != nil {
+	_, rerr := c.tokens.Reject(sentGen)
+	// Dropped whether or not the re-mint worked: a pooled connection carries
+	// the handshake identity the server just refused.
+	c.closeIdleConnections()
+	if rerr != nil {
 		if clienttoken.IsRefusal(rerr) {
 			// A refusal says exactly what is wrong and what fixes it; it is not
 			// a failure to re-authenticate, and it has ended the client.
@@ -1292,8 +1296,32 @@ func (c *APIClient) reauthenticated(resp *http.Response, reqErr error, sentGen u
 		}
 		return false, fmt.Errorf("re-authenticating after %s: %w", authFailureReason(status), rerr)
 	}
-	c.closeIdleConnections()
 	return true, nil
+}
+
+// rejectRetried records the server's refusal of the RETRY's certificate
+// (generation sentGen): it is rejected (clienttoken.Source.Reject, which
+// re-mints for the next request and, when that fails, keeps the refused one
+// from being presented again) and the idle connections are dropped. No third
+// send is made: the retry's outcome stands, unless the re-mint ended the
+// client (a refusal, returned with the response body closed).
+func (c *APIClient) rejectRetried(resp *http.Response, reqErr error, sentGen uint64) error {
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	if !clienttoken.IsAuthFailure(status, reqErr) || !c.tokens.Refreshable() {
+		return nil
+	}
+	_, rerr := c.tokens.Reject(sentGen)
+	c.closeIdleConnections()
+	if clienttoken.IsRefusal(rerr) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return rerr
+	}
+	return nil
 }
 
 // authFailureReason names what triggered a re-mint, for the error a failed
@@ -1343,10 +1371,13 @@ func (c *APIClient) sendWithReauth(send func(clienttoken.Credential) (*http.Resp
 		// The retry passes the same check as the first send (plan 047 U1): a
 		// renewal that returned a certificate already expired by this
 		// client's clock, or one rejected or refused since, is not sent.
-		if cred, _, err = c.tokens.Ready(); err != nil {
+		if cred, sentGen, err = c.tokens.Ready(); err != nil {
 			return nil, err
 		}
 		resp, err = send(cred)
+		if rerr := c.rejectRetried(resp, err, sentGen); rerr != nil {
+			return nil, rerr
+		}
 	}
 	if err != nil {
 		if refused := c.tokens.Err(); refused != nil && clienttoken.IsRefusal(err) {

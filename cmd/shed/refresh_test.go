@@ -142,8 +142,10 @@ func TestDoRequest401RetryAtMostOnce(t *testing.T) {
 	if err := c.doRequest("GET", "/x", nil, nil); err == nil {
 		t.Error("expected an error when the 401 persists after refresh")
 	}
-	if refreshes.Load() != 1 {
-		t.Errorf("refresh must run at most once, ran %d", refreshes.Load())
+	// One re-mint per refused certificate: the first for the initial send,
+	// the second rejecting the retry's (sendWithReauth), with no third send.
+	if refreshes.Load() != 2 {
+		t.Errorf("refresh must run once per refused certificate (2), ran %d", refreshes.Load())
 	}
 	if hits != 2 {
 		t.Errorf("want 2 requests (initial + one retry), got %d", hits)
@@ -396,8 +398,10 @@ func TestStreamingPaths401RefreshAndRetry(t *testing.T) {
 	})
 
 	// The bound the whole retry policy rests on: a persistent 401 must not
-	// re-mint forever.
-	t.Run("a persistent 401 re-mints exactly once", func(t *testing.T) {
+	// re-mint forever. Each refused certificate is rejected once (the retry's
+	// too, so the next request does not present it), and nothing is sent a
+	// third time.
+	t.Run("a persistent 401 re-mints once per refused certificate", func(t *testing.T) {
 		hits := 0
 		srv, pin := certServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			hits++
@@ -409,8 +413,8 @@ func TestStreamingPaths401RefreshAndRetry(t *testing.T) {
 		if _, err := c.CreateShedWithProgress(&config.CreateShedRequest{Name: "myshed"}, false, nil); err == nil {
 			t.Error("expected the persistent 401 to surface as an error")
 		}
-		if mints.Load() != 1 {
-			t.Errorf("mints = %d, want exactly 1", mints.Load())
+		if mints.Load() != 2 {
+			t.Errorf("mints = %d, want 2 (one per refused certificate)", mints.Load())
 		}
 		if hits != 2 {
 			t.Errorf("server hits = %d, want 2 (initial + one retry)", hits)
@@ -495,15 +499,16 @@ func TestDoRequestWithTimeoutReauth(t *testing.T) {
 			}
 		})
 
-		t.Run(name+"/persistent 401 mints once then errors", func(t *testing.T) {
+		t.Run(name+"/persistent 401 retries once then errors", func(t *testing.T) {
 			srv, pin, recs := newServer(t, func(_ int, w http.ResponseWriter) { w.WriteHeader(http.StatusUnauthorized) })
 			var mints atomic.Int32
 			c := newAPIClientWithSource(srv.URL, pin, countingSource(&mints), DefaultTimeout)
 			if err := call(c); err == nil {
 				t.Fatal("expected the 401 to surface")
 			}
-			if mints.Load() != 1 || len(*recs) != 2 {
-				t.Errorf("mints = %d, requests = %d, want 1 and 2", mints.Load(), len(*recs))
+			// One mint per refused certificate (the retry's is rejected too).
+			if mints.Load() != 2 || len(*recs) != 2 {
+				t.Errorf("mints = %d, requests = %d, want 2 and 2", mints.Load(), len(*recs))
 			}
 		})
 

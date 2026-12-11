@@ -161,9 +161,16 @@ stream read it with the CLI's value rule:
   a shared connection, or when a terminal runs a command the app built for it earlier.
 - **An entry has two usable modes, `auth_mode: mtls` and `auth_mode: open`.** An entry with no
   `auth_mode`, or any other value (including `token`, from a server in the removed token mode,
-  and an open entry written before v0.16), is refused with its name (`server entry "buildbox"
-  records no auth mode this client can use (no auth_mode): the server and client versions do not
-  match. Remove it and add it again …`), and nothing is dialled. A `control_token` or
+  and an open entry written before v0.16), is refused with its name, and nothing is dialled:
+
+  ```text
+  server entry "buildbox" records no auth mode this client can use (no auth_mode): the server and client versions do not match. Remove it and add it again: shed server remove buildbox, then shed server add HOST --name buildbox
+  or, for a server that runs auth.mode: mtls, shed server update buildbox --refetch
+  ```
+
+  Removing and adding costs the entry's flags: repeat its original port, TLS and identity file
+  flags, then set the default server again if it was the default (see the
+  [upgrade guide](../upgrades/v0.15-to-v0.16.md#clients-hold-two-entry-modes-mtls-and-open)). A `control_token` or
   `credentials_token` key is never read: the app ignores it. An `open` entry presents no
   credential and makes no attempt to obtain one.
 - **An entry the app cannot read exactly is never read as "no key".** The app reads a server

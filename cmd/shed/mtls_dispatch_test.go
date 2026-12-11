@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -531,5 +532,171 @@ func TestRetryNeverPresentsAnExpiredRenewal(t *testing.T) {
 				t.Errorf("the server saw %d request(s), want 1", got)
 			}
 		})
+	}
+}
+
+// TestRefusedRetryIsNotPresentedAgain: the retry's certificate, turned away
+// too, is rejected in its turn (neon PR 3 finding 3). The server refuses the
+// held certificate A (a 401), the re-mint returns B, and the retry with B is
+// refused as well: no third send is made, and the next request does not
+// present B. When the next renewal fails it sends nothing; when it returns C,
+// C is the one certificate it presents. Negative control (the same sequence
+// before the fix): the next request presented B again, the server saw one more
+// request, and B was refused once more.
+func TestRefusedRetryIsNotPresentedAgain(t *testing.T) {
+	for _, nextFails := range []bool{true, false} {
+		name := "the next renewal fails: nothing is sent"
+		if !nextFails {
+			name = "the next renewal returns C: only C is presented"
+		}
+		t.Run(name, func(t *testing.T) {
+			testClientConfig(t)
+			m := newMTLSServer(t)
+			a := m.credential(t, "cli-key", farFromExpiry)
+			b := m.credential(t, "cli-key", farFromExpiry)
+			cc := m.credential(t, "cli-key", farFromExpiry)
+			putServerEntry(t, "srv", mtlsEntry(t, m, "srv", a))
+			m.revoke(a.Bundle.CertSerial, b.Bundle.CertSerial)
+			mintErr := errors.New("sdk/bootstrap: ssh exited 255: ssh: connect to host 127.0.0.1 port 2222: operation timed out")
+			var mints atomic.Int32
+			bootstrapCredentialFn = func(string, int, string, string, string) (sdk.Credential, error) {
+				switch mints.Add(1) {
+				case 1:
+					return b, nil
+				default:
+					if nextFails {
+						return sdk.Credential{}, mintErr
+					}
+					return cc, nil
+				}
+			}
+
+			e := clientConfig.Servers["srv"]
+			c := NewAPIClientFromEntry(&e, DefaultTimeout)
+			if _, err := c.GetInfo(); err == nil {
+				t.Fatal("the first GetInfo succeeded with A and B both refused")
+			}
+			if got := m.requests.Load(); got != 2 {
+				t.Fatalf("the first GetInfo sent %d request(s), want 2 (A, then B once)", got)
+			}
+			if got := m.lastSerial.Load(); got != b.Bundle.CertSerial {
+				t.Fatalf("the retry presented %v, want B %s", got, b.Bundle.CertSerial)
+			}
+			_, second := c.GetInfo()
+			if nextFails {
+				if !errors.Is(second, mintErr) {
+					t.Errorf("the second GetInfo = %v, want the renewal's error", second)
+				}
+				if got := m.requests.Load(); got != 2 {
+					t.Errorf("the server saw %d request(s), want 2: B was presented again", got)
+				}
+				return
+			}
+			if second != nil {
+				t.Fatalf("the second GetInfo = %v, want C answered", second)
+			}
+			if got := m.requests.Load(); got != 3 {
+				t.Errorf("the server saw %d request(s), want 3: the second GetInfo presented B before C", got)
+			}
+			if got := m.lastSerial.Load(); got != cc.Bundle.CertSerial {
+				t.Errorf("the second GetInfo presented %v, want C %s", got, cc.Bundle.CertSerial)
+			}
+		})
+	}
+}
+
+// idleCloseCounter forwards to the client's transport and counts the calls to
+// CloseIdleConnections.
+type idleCloseCounter struct {
+	http.RoundTripper
+	n atomic.Int32
+}
+
+func (r *idleCloseCounter) CloseIdleConnections() {
+	r.n.Add(1)
+	if t, ok := r.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		t.CloseIdleConnections()
+	}
+}
+
+// TestFailedReMintStillDropsIdleConnections: a pooled connection carries the
+// handshake identity the server just refused, so it is dropped whether or not
+// the re-mint works (neon PR 3 finding 3). Rows: the re-mint fails, and the
+// re-mint succeeds. Negative control: before the fix, a failed re-mint
+// returned before the idle connections were closed.
+func TestFailedReMintStillDropsIdleConnections(t *testing.T) {
+	for _, mintFails := range []bool{true, false} {
+		name := "the re-mint fails"
+		if !mintFails {
+			name = "the re-mint succeeds"
+		}
+		t.Run(name, func(t *testing.T) {
+			testClientConfig(t)
+			m := newMTLSServer(t)
+			held := m.credential(t, "cli-key", farFromExpiry)
+			putServerEntry(t, "srv", mtlsEntry(t, m, "srv", held))
+			m.revoke(held.Bundle.CertSerial)
+			if mintFails {
+				stubBootstrapIdentity(sdk.Credential{}, errors.New("sdk/bootstrap: ssh exited 255: operation timed out"))
+			} else {
+				stubBootstrap(func() sdk.Credential { return m.credential(t, "cli-key", farFromExpiry) })
+			}
+
+			e := clientConfig.Servers["srv"]
+			c := NewAPIClientFromEntry(&e, DefaultTimeout)
+			counter := &idleCloseCounter{RoundTripper: c.transport}
+			c.transport = counter
+			_, err := c.GetInfo()
+			if mintFails == (err == nil) {
+				t.Fatalf("GetInfo = %v, mintFails %v", err, mintFails)
+			}
+			if got := counter.n.Load(); got != 1 {
+				t.Errorf("idle connections closed %d time(s), want 1", got)
+			}
+		})
+	}
+}
+
+// TestCLIAlertBeforePresentationRefusesNothing: through the CLI's request
+// path, a certificate-shaped TLS alert answering the ClientHello (before any
+// certificate was presented) is no refusal (neon PR 3 finding 3): nothing is
+// re-minted and the held certificate is not rejected. Negative control: before
+// the fix the alert was classified as a refusal and the held certificate
+// re-minted.
+func TestCLIAlertBeforePresentationRefusesNothing(t *testing.T) {
+	testClientConfig(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				_, _ = conn.Read(buf)                                             // the ClientHello
+				_, _ = conn.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 42}) // fatal bad_certificate
+			}()
+		}
+	}()
+	m := newMTLSServer(t) // its CA issues the certificate; its listener is not dialled
+	entry := mtlsEntry(t, m, "srv", m.credential(t, "cli-key", farFromExpiry))
+	entry.APIURL = "https://" + ln.Addr().String()
+	putServerEntry(t, "srv", entry)
+	calls, _ := stubBootstrapIdentity(sdk.Credential{}, errors.New("no mint expected"))
+
+	e := clientConfig.Servers["srv"]
+	c := NewAPIClientFromEntry(&e, DefaultTimeout)
+	_, err = c.GetInfo()
+	if err == nil || !strings.Contains(err.Error(), "bad certificate") {
+		t.Fatalf("GetInfo = %v, want the alert", err)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("%d re-mint(s), want 0: an alert before presentation was taken as a refusal", n)
 	}
 }

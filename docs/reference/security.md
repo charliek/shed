@@ -1403,7 +1403,7 @@ open:
 
 | Removed | Replacement |
 |---------|-------------|
-| `auth.mode: token` (bearer tokens minted over `_bootstrap`) | `auth.mode: mtls`. A client of v0.8.1 to v0.15 re-enrolls with a certificate on its next request; a v0.16 client refuses its old token entry until it is removed and added again. |
+| `auth.mode: token` (bearer tokens minted over `_bootstrap`) | `auth.mode: mtls`. A client of v0.8.1 to v0.15 re-enrolls with a certificate on its next request; a v0.16 client refuses its old token entry until `shed server update NAME --refetch`. |
 | `auth.mode: secure` (the older spelling of `token`) | `auth.mode: mtls`. |
 | `allow_insecure_exposure` (an open server off loopback), with any value | An open server is loopback only; use `auth.mode: mtls` to reach the server from other hosts. |
 

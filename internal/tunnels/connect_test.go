@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -758,6 +760,181 @@ func TestConnectRetryNeverPresentsAnExpiredRenewal(t *testing.T) {
 			}
 			if got := requests.Load() - afterProbe; got != 1 {
 				t.Errorf("the dial sent %d request(s), want 1 (the retry must not be sent)", got)
+			}
+		})
+	}
+}
+
+// TestRefusedRetryCertificateIsNotPresentedAgain: the retry's certificate,
+// turned away too, is rejected in its turn (neon PR 3 finding 3). The server
+// refuses A (held) and B (the re-mint's) with a 401; Probe and Dial make no
+// third attempt, and the next one does not present B: it sends nothing when
+// the next renewal fails, and presents only C when it returns C. Negative
+// control (before the fix): the next attempt presented B again.
+func TestRefusedRetryCertificateIsNotPresentedAgain(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"probe", "dial"} {
+		for _, nextFails := range []bool{true, false} {
+			name := path + ": the next renewal fails"
+			if !nextFails {
+				name = path + ": the next renewal returns C"
+			}
+			t.Run(name, func(t *testing.T) {
+				a, serialA := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+				b, serialB := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+				c, serialC := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+				var mu sync.Mutex
+				var seen []string
+				accepted := probeStatusHandler(t, http.StatusBadRequest)
+				srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					serial := ""
+					if len(r.TLS.PeerCertificates) > 0 {
+						serial = r.TLS.PeerCertificates[0].SerialNumber.Text(16)
+					}
+					mu.Lock()
+					seen = append(seen, serial)
+					mu.Unlock()
+					if serial == serialA || serial == serialB {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					if path == "probe" {
+						accepted(w, r)
+						return
+					}
+					w.WriteHeader(http.StatusBadRequest) // C reached the server: enough for this test
+				}))
+				srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+				srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+				srv.StartTLS()
+				defer srv.Close()
+				target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+
+				mintErr := errors.New("ssh exited 255: operation timed out")
+				var mints atomic.Int32
+				src := clienttoken.New(clienttoken.MTLSCredential(a, time.Now().Add(24*time.Hour)),
+					func() (clienttoken.Credential, error) {
+						if mints.Add(1) == 1 {
+							return clienttoken.MTLSCredential(b, time.Now().Add(24*time.Hour)), nil
+						}
+						if nextFails {
+							return clienttoken.Credential{}, mintErr
+						}
+						return clienttoken.MTLSCredential(c, time.Now().Add(24*time.Hour)), nil
+					})
+				client := NewConnectClient(target, src)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				attempt := func() error {
+					if path == "probe" {
+						return client.Probe(ctx, "myshed")
+					}
+					conn, err := client.Dial(ctx, "myshed", 8080)
+					if conn != nil {
+						conn.Close()
+					}
+					return err
+				}
+
+				if err := attempt(); err == nil {
+					t.Fatal("the first attempt succeeded with A and B both refused")
+				}
+				mu.Lock()
+				first := slices.Clone(seen)
+				mu.Unlock()
+				if want := []string{serialA, serialB}; !slices.Equal(first, want) {
+					t.Fatalf("the first attempt presented %v, want A then B %v", first, want)
+				}
+				second := attempt()
+				mu.Lock()
+				next := slices.Clone(seen[len(first):])
+				mu.Unlock()
+				if nextFails {
+					if !errors.Is(second, mintErr) {
+						t.Errorf("the next attempt = %v, want the renewal's error", second)
+					}
+					if len(next) != 0 {
+						t.Errorf("the next attempt presented %v, want nothing (B presented again)", next)
+					}
+					return
+				}
+				if want := []string{serialC}; !slices.Equal(next, want) {
+					t.Errorf("the next attempt presented %v, want only C %v (B presented again)", next, want)
+				}
+			})
+		}
+	}
+}
+
+// TestAlertBeforePresentationRefusesNothing: a certificate-shaped TLS alert
+// that arrives before the client certificate was presented (here, as the
+// answer to the ClientHello) refuses no certificate (neon PR 3 finding 3, the
+// sdk's unpresentedError rule): Probe and Dial fail with the alert, nothing is
+// re-minted, and the certificate held stays in use. Negative control: the same
+// alert's inner error is an auth failure, and before the fix it was
+// classified as one, which rejected the held certificate and re-minted.
+func TestAlertBeforePresentationRefusesNothing(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				_, _ = conn.Read(buf) // the ClientHello
+				// A fatal alert, bad_certificate (42), before any certificate
+				// was asked for.
+				_, _ = conn.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 42})
+			}()
+		}
+	}()
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	target := ConnectTarget{Addr: ln.Addr().String(), TLSPin: strings.Repeat("ab", 32)}
+	for _, path := range []string{"probe", "dial"} {
+		t.Run(path, func(t *testing.T) {
+			var mints atomic.Int32
+			src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)),
+				func() (clienttoken.Credential, error) {
+					mints.Add(1)
+					return clienttoken.Credential{}, errors.New("no mint expected")
+				})
+			client := NewConnectClient(target, src)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var got error
+			if path == "probe" {
+				got = client.Probe(ctx, "myshed")
+			} else {
+				conn, err := client.Dial(ctx, "myshed", 8080)
+				if conn != nil {
+					conn.Close()
+				}
+				got = err
+			}
+			if got == nil || !strings.Contains(got.Error(), "bad certificate") {
+				t.Fatalf("%s = %v, want the alert", path, got)
+			}
+			if n := mints.Load(); n != 0 {
+				t.Errorf("%d re-mint(s), want 0: an alert before presentation was taken as a refusal", n)
+			}
+			if _, _, err := src.Ready(); err != nil {
+				t.Errorf("the held certificate is no longer usable: %v", err)
 			}
 		})
 	}

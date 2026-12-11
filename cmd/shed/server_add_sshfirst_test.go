@@ -1057,6 +1057,71 @@ func TestServerUpdateRefetchIsSSHFirst(t *testing.T) {
 	}
 }
 
+// TestServerUpdateRefetchWritesTheServersMode (plan 047 §2): what --refetch
+// leaves in an entry's auth_mode is decided by what the server answers, not
+// by the entry. Against a server that issues an mtls bundle it enrols again and
+// writes auth_mode: mtls whatever the entry recorded: an open entry whose
+// server now runs mtls moves, and a refused entry (no auth_mode, or a 0.9.x
+// "token") is repaired, and works. Against a server that runs open it only
+// re-pins TLS over HTTPS and writes no mode: a refused entry stays refused
+// (the docs send it to remove and add). Negative control: an mtls entry stays
+// mtls.
+func TestServerUpdateRefetchWritesTheServersMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		open       bool // the server answers the bootstrap as an open server
+		want       string
+	}{
+		{"an open entry, an mtls server", config.AuthModeOpen, false, config.AuthModeMTLS},
+		{"no auth_mode, an mtls server", "", false, config.AuthModeMTLS},
+		{"a token entry, an mtls server", "token", false, config.AuthModeMTLS},
+		{"an mtls entry, an mtls server (control)", config.AuthModeMTLS, false, config.AuthModeMTLS},
+		{"no auth_mode, an open server", "", true, ""},
+		{"an open entry, an open server", config.AuthModeOpen, true, config.AuthModeOpen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testClientConfig(t)
+			withCleanAddFlags(t)
+			serverAddTrustTOFU = true
+			m := newMTLSServer(t)
+			cfgPath, _, _ := addedMTLSServer(t, m)
+			asAnotherProcess(t, cfgPath, func(c *config.ClientConfig) {
+				e := c.Servers["srv"]
+				e.AuthMode = tc.mode
+				c.Servers["srv"] = e
+			})
+			reloaded, err := config.LoadClientConfigFromPath(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientConfig = reloaded
+
+			serverUpdateRefetch = true
+			serverUpdateTrustTOFU = true
+			if tc.open {
+				stubBootstrapResult(sdk.Credential{}, errors.New("sdk/bootstrap: ssh exited 1: bootstrap requires auth.ssh.mode: enforce"))
+			} else {
+				stubBootstrapResult(mtlsCredentialFor(t, m), nil)
+			}
+			if err := runServerUpdate(nil, []string{"srv"}); err != nil {
+				t.Fatalf("refetch: %v", err)
+			}
+			for _, cfg := range loadedAndInMemory(t, cfgPath) {
+				if got := cfg.Servers["srv"].AuthMode; got != tc.want {
+					t.Errorf("auth_mode = %q, want %q", got, tc.want)
+				}
+			}
+			if tc.want != config.AuthModeMTLS {
+				return
+			}
+			e := clientConfig.Servers["srv"]
+			if _, err := NewAPIClientFromNamedEntry("srv", &e, DefaultTimeout).GetInfo(); err != nil {
+				t.Fatalf("the refetched entry does not work: %v", err)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // the add/refetch transaction: config.yaml and the credential store
 // ---------------------------------------------------------------------------

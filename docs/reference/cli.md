@@ -55,7 +55,7 @@ What the bootstrap returns decides the rest:
 | `auth.mode: open` | The server issues no credential, so the command falls back to the HTTP probe (`--port`, `--https-port`, `--secure`) to find the API endpoint, and writes the entry with `auth_mode: open` |
 | `auth.mode: token` (a server older than v0.10.0) | Refused: the server and client versions do not match. This client enrols client certificates only; upgrade the server (v0.10.0 or later, `auth.mode: mtls`) |
 
-A stored entry has two usable states, `auth_mode: mtls` and `auth_mode: open`. An entry with no `auth_mode`, or with any other value (every entry from a server in the removed token mode, and every open entry written before v0.16), is refused with a message that names it and says the server and client versions do not match; nothing is dialled. Remove it and add it again (`shed server remove NAME`, then `shed server add HOST --name NAME`), or, for a server that runs `auth.mode: mtls`, `shed server update NAME --refetch`. Nothing switches an entry's mode on its own. See the [v0.15 to v0.16 upgrade guide](../upgrades/v0.15-to-v0.16.md#clients-hold-two-entry-modes-mtls-and-open).
+A stored entry has two usable states, `auth_mode: mtls` and `auth_mode: open`. An entry with no `auth_mode`, or with any other value (every entry from a server in the removed token mode, and every open entry written before v0.16), is refused with a message that names it and says the server and client versions do not match; nothing is dialled. Remove it and add it again (`shed server remove NAME`, then `shed server add HOST --name NAME`), or, for a server that runs `auth.mode: mtls`, `shed server update NAME --refetch`. Nothing switches an entry's mode on its own: `--refetch` against an mtls server writes `mtls` whatever the entry recorded, and an entry for an open server is removed and added again. See the [v0.15 to v0.16 upgrade guide](../upgrades/v0.15-to-v0.16.md#clients-hold-two-entry-modes-mtls-and-open).
 
 Against an mtls server your SSH key must be one the server accepts (a user's key wherever the server takes its users from: `auth.users`, `auth.ssh.github_users` / `authorized_keys` on a server with no user list, or an account service); a key that is not is a hard error, not a downgrade. ssh cannot say why a server refused every key it offered, so the error names each cause you can act on:
 
@@ -172,10 +172,12 @@ it): run `shed ssh-config --uninstall`, then `shed ssh-config --install`, and
 the pinned host key, re-bootstraps, and takes the new TLS pin from the bundle —
 which is the only way to re-pin an `auth.mode: mtls` server, whose HTTPS
 listener will not complete a handshake with an unenrolled client. It re-enrolls
-the entry's certificate as a side effect. It never changes an entry's mode on
-its own: a server that moved from open to mtls is added again with
-`shed server remove` and `shed server add`. An `auth.mode: open` server (no
-bundle) still has its certificate read directly off its `api_url`.
+the entry's certificate as a side effect, and writes `auth_mode: mtls` whatever
+the entry recorded: an entry refused for its mode (no `auth_mode`, or `token`)
+is repaired, and an `open` entry whose server now runs mtls moves to it. An
+`auth.mode: open` server (no bundle) has its certificate read directly off
+the entry's https `api_url`, and no mode is written: an entry refused for its
+mode stays refused, and is removed and added again.
 
 An entry whose `api_url` is `https` with a port (for example one added with
 `--https-port`) keeps that endpoint across a `--refetch` while the server

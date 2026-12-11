@@ -72,6 +72,9 @@ func MTLSHandshake(ctx context.Context, raw net.Conn, cfg *tls.Config, serverNam
 	conn := tls.Client(raw, c)
 	if err := conn.HandshakeContext(hctx); err != nil {
 		_ = raw.Close()
+		if !presented.Load() {
+			return nil, &beforePresentationError{err: err}
+		}
 		return nil, err
 	}
 	if !presented.Load() {
@@ -79,6 +82,24 @@ func MTLSHandshake(ctx context.Context, raw net.Conn, cfg *tls.Config, serverNam
 		return nil, ErrClientCertificateNotPresented
 	}
 	return conn, nil
+}
+
+// beforePresentationError is a handshake that failed before the client
+// certificate was presented (MTLSHandshake): a TLS alert in it, sent by
+// whatever answered before the pin was checked, refuses no certificate. Its
+// text and chain are the handshake error's.
+type beforePresentationError struct{ err error }
+
+func (e *beforePresentationError) Error() string { return e.err.Error() }
+func (e *beforePresentationError) Unwrap() error { return e.err }
+
+// FailedBeforePresentation reports whether err is a handshake that failed
+// before the client certificate was presented (MTLSHandshake), so a TLS alert
+// in it is no refusal of the certificate (the sdk's certTransport holds the
+// same rule).
+func FailedBeforePresentation(err error) bool {
+	var e *beforePresentationError
+	return errors.As(err, &e)
 }
 
 // PinnedMTLSTransport is PinnedTransport for a client that must present a

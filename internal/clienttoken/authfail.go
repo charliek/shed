@@ -15,10 +15,22 @@ package clienttoken
 // It is re-exported rather than replaced so callers of this package keep asking
 // their credential's own package the question.
 
-import "github.com/charliek/shed/sdk/authfail"
+import (
+	"net/http"
+
+	"github.com/charliek/shed/internal/servertls"
+	"github.com/charliek/shed/sdk/authfail"
+)
 
 // IsAuthFailure reports whether a request outcome means the server refused our
 // credential and a re-mint is worth attempting: HTTP 401, or a peer TLS alert
 // naming a certificate problem. See sdk/authfail for the full contract and the
-// deliberate exclusion of alert 40.
-func IsAuthFailure(status int, err error) bool { return authfail.IsAuthFailure(status, err) }
+// deliberate exclusion of alert 40. An alert in a handshake that failed before
+// the certificate was presented (servertls.FailedBeforePresentation) refuses
+// nothing: the peer never saw the certificate.
+func IsAuthFailure(status int, err error) bool {
+	if servertls.FailedBeforePresentation(err) {
+		return status == http.StatusUnauthorized
+	}
+	return authfail.IsAuthFailure(status, err)
+}

@@ -96,12 +96,15 @@ func (c *ConnectClient) Dial(ctx context.Context, shedName string, port uint16) 
 		}
 		// The re-dial passes the same check as the first (capture): an
 		// expired or rejected certificate is not presented.
-		if cred, _, err = c.capture(); err != nil {
+		if cred, sentGen, err = c.capture(); err != nil {
 			return nil, err
 		}
 		conn, status, err = c.attemptDial(ctx, shedName, port, cred)
 		if clienttoken.IsRefusal(err) {
 			return nil, err
+		}
+		if rerr := c.rejectRetried(status, err, sentGen); rerr != nil {
+			return nil, rerr
 		}
 	}
 	if err != nil {
@@ -111,6 +114,23 @@ func (c *ConnectClient) Dial(ctx context.Context, shedName string, port uint16) 
 		return nil, fmt.Errorf("connect API returned HTTP %d (expected 101)", status)
 	}
 	return conn, nil
+}
+
+// rejectRetried records the server's refusal of the RETRY's certificate
+// (generation sentGen) after the one re-mint Dial and Probe allow: it is
+// rejected (clienttoken.Source.Reject, which re-mints for the next attempt
+// and, when that fails, keeps the refused one from being presented again). No
+// third attempt is made, and the retry's outcome stands, unless the re-mint
+// ended the source (a refusal, returned). Each attempt dials its own
+// connection, so there is no pool to drop.
+func (c *ConnectClient) rejectRetried(status int, err error, sentGen uint64) error {
+	if !clienttoken.IsAuthFailure(status, err) {
+		return nil
+	}
+	if _, rerr := c.source.Reject(sentGen); clienttoken.IsRefusal(rerr) {
+		return rerr
+	}
+	return nil
 }
 
 // capture reads the credential this attempt will transmit and the generation it
@@ -283,10 +303,13 @@ func (c *ConnectClient) Probe(ctx context.Context, shedName string) error {
 			return fmt.Errorf("connect probe: shed-server rejected the tunnel credential and the re-mint failed: %w", rerr)
 		}
 		// The retry passes the same check as the first probe (capture).
-		if cred, _, err = c.capture(); err != nil {
+		if cred, sentGen, err = c.capture(); err != nil {
 			return err
 		}
 		res = c.attemptProbe(ctx, shedName, cred)
+		if rerr := c.rejectRetried(res.status, res.reqErr, sentGen); rerr != nil {
+			return rerr
+		}
 	}
 	if res.reqErr != nil {
 		// An mtls server's refusal arrives as a TLS alert, not a status — name it
