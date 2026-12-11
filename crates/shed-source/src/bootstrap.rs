@@ -105,30 +105,20 @@ pub struct Params {
 /// `time.Time` collapses to (absent / Go-zero → `None`; malformed → a decode error,
 /// matching Go's `json.Unmarshal` into `time.Time` failing).
 ///
-/// The legacy bearer-token fields are still read here, privately, so a bundle that
-/// carries one is refused rather than silently dropped (plan 047 U4).
+/// The mode and any bearer token were judged before this is decoded
+/// ([`shed_core::bundle::read`]); its fields are matched without regard to case.
 #[derive(Deserialize)]
 struct WireBundle {
-    /// The credential shape: only `"mtls"` is usable. Absent stays `None`, so the
-    /// refusal can say so.
-    #[serde(default)]
-    auth_mode: Option<String>,
     #[serde(default)]
     http_port: u32,
     #[serde(default)]
     https_port: u32,
     #[serde(default)]
     tls_cert_fingerprint: String,
-    /// Legacy: absent, `null` or blank is no token; anything else is refused.
-    #[serde(default)]
-    token: Option<serde_json::Value>,
     #[serde(default)]
     client_cert: String,
     #[serde(default)]
     scope: String,
-    /// Legacy, as `token`.
-    #[serde(default)]
-    token_id: Option<serde_json::Value>,
     #[serde(default)]
     cert_serial: String,
     #[serde(default, deserialize_with = "de_expires_at")]
@@ -153,9 +143,6 @@ pub struct Bundle {
     /// (`0001-01-01T00:00:00Z`). A present-but-malformed value fails the decode.
     pub expires_at: Option<i64>,
 }
-
-/// The `auth_mode` literal for a client-certificate bundle (mirror `sdk.AuthModeMTLS`).
-const AUTH_MODE_MTLS: &str = "mtls";
 
 /// Outcome sentinels for a bootstrap exchange (mirror Go's `Err*` vars). Only
 /// [`BootstrapError::HostKeyMismatch`] is terminal — the rest are retryable so a
@@ -395,35 +382,26 @@ fn classify(exit: i32, host_key_changed: bool, stderr_text: &str) -> BootstrapEr
     BootstrapError::SshFailed(format!("ssh exited {exit}"))
 }
 
-/// Validate ssh stdout: a single JSON object, no trailing garbage, an `mtls` bundle with
-/// the certificate it requires, and (when the server echoes one) a matching scope.
-/// Mirrors Go `decodeBundle`, IN THE SAME ORDER. The raw stdout is NEVER included in an
+/// Validate ssh stdout: a single JSON object, no trailing garbage, no field named twice
+/// in any case, an `mtls` bundle with no bearer token beside it, the certificate it
+/// requires, and (when the server echoes one) a matching scope. Mirrors Go
+/// `decodeBundle`, IN THE SAME ORDER: the mode is judged from the raw object first
+/// ([`shed_core::bundle::read`]), so any other mode, and an `mtls` bundle with a token,
+/// is §2's refusal whatever else it carries. The raw stdout is NEVER included in an
 /// error — it carries the credential.
-///
-/// A bundle in any other mode (absent, `token`, `secure`, `open`, unknown) is refused
-/// with shed-core's version-mismatch text ([`shed_core::token::bundle_mode_refusal`]),
-/// and an `mtls` bundle that also carries a bearer token is refused (plan 047 U4).
 pub fn decode_bundle(out: &[u8], want_scope: &str) -> Result<Bundle, BootstrapError> {
-    // One JSON object: serde's derive would also build the struct from a positional
-    // array, which no server sends.
-    if out.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(BootstrapError::Decode(
-            "ssh produced no valid bootstrap bundle".into(),
-        ));
-    }
-    let mut de = serde_json::Deserializer::from_slice(out);
-    let b = WireBundle::deserialize(&mut de)
-        .map_err(|_| BootstrapError::Decode("ssh produced no valid bootstrap bundle".into()))?;
-    // Require EOF after the single object (trailing whitespace is fine) — Go reads the
-    // next token and insists the stream is exhausted.
-    de.end().map_err(|_| {
-        BootstrapError::Decode("unexpected trailing data after bootstrap bundle".into())
+    use shed_core::bundle::{read, Refusal, FIELD_TWICE};
+    let malformed = || BootstrapError::Decode("ssh produced no valid bootstrap bundle".into());
+    let fields = read(out).map_err(|r| match r {
+        Refusal::Malformed => malformed(),
+        Refusal::FieldTwice => BootstrapError::Decode(FIELD_TWICE.into()),
+        Refusal::Mode(text) => BootstrapError::Decode(text),
     })?;
-    if b.auth_mode.as_deref() != Some(AUTH_MODE_MTLS) {
-        return Err(BootstrapError::Decode(
-            shed_core::token::bundle_mode_refusal(b.auth_mode.as_deref()),
-        ));
-    }
+    let typed = WIRE_FIELDS
+        .iter()
+        .filter_map(|&n| fields.get(n).map(|v| (n.to_string(), v.clone())))
+        .collect();
+    let b = WireBundle::deserialize(serde_json::Value::Object(typed)).map_err(|_| malformed())?;
     validate_mtls_bundle(&b)?;
     if !b.scope.is_empty() && b.scope != want_scope {
         return Err(BootstrapError::Decode(format!(
@@ -441,6 +419,17 @@ pub fn decode_bundle(out: &[u8], want_scope: &str) -> Result<Bundle, BootstrapEr
         expires_at: b.expires_at,
     })
 }
+
+/// [`WireBundle`]'s fields by name, each read in any case.
+const WIRE_FIELDS: [&str; 7] = [
+    "http_port",
+    "https_port",
+    "tls_cert_fingerprint",
+    "client_cert",
+    "scope",
+    "cert_serial",
+    "expires_at",
+];
 
 /// What an mtls bundle must carry (mirror Go `validateMTLSBundle`): the certificate is
 /// the entire credential, and mtls exists only on the TLS listener, so an https port and
@@ -461,29 +450,7 @@ fn validate_mtls_bundle(b: &WireBundle) -> Result<(), BootstrapError> {
             "mtls bundle advertises HTTPS without a TLS fingerprint to pin".into(),
         ));
     }
-    // A bearer token alongside a certificate would be a server that does not know its own
-    // mode; the mtls middleware never reads the Authorization header, so carrying one
-    // could only mislead.
-    if carries_legacy(&b.token) || carries_legacy(&b.token_id) {
-        return Err(BootstrapError::Decode(
-            "mtls bundle unexpectedly carries a bearer token".into(),
-        ));
-    }
     Ok(())
-}
-
-/// Whether a legacy bearer field carries anything: absent or `null` (both `None`: serde
-/// reads a JSON `null` into an `Option` as `None`), or a string that is blank
-/// (whitespace or a byte-order mark only, as shed-core's decoder trims), carries
-/// nothing; any other string or any other JSON type does.
-fn carries_legacy(v: &Option<serde_json::Value>) -> bool {
-    match v {
-        None => false,
-        Some(serde_json::Value::String(s)) => !s
-            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-            .is_empty(),
-        Some(_) => true,
-    }
 }
 
 /// Resolve the ssh binary: `$PATH` search, falling back to the standard macOS path so a
@@ -1233,8 +1200,8 @@ mod tests {
     }
 
     /// Plan 047 U4: a bundle that carries a legacy bearer-token field ALONGSIDE the
-    /// certificate is a server that does not know its own mode — refused rather than
-    /// silently half-adopted, whether it is the token or its id.
+    /// certificate is a server that does not know its own mode — refused with Go's text
+    /// rather than silently half-adopted, whether it is the token or its id.
     #[test]
     fn decode_bundle_refuses_a_mixed_bundle() {
         for extra in [
@@ -1242,23 +1209,20 @@ mod tests {
             r#","token_id":"t1""#,
             r#","token":7"#,
             r#","token_id":{"id":"t1"}"#,
+            r#","token":"  ""#,
+            r#","token":"\ufeff""#,
         ] {
             match decode_bundle(mtls(extra).as_bytes(), "control") {
                 Err(BootstrapError::Decode(m)) => {
-                    assert_eq!(
-                        m, "mtls bundle unexpectedly carries a bearer token",
-                        "{extra}"
-                    )
+                    assert_eq!(m, shed_core::token::bundle_token_refusal(), "{extra}")
                 }
                 other => panic!("{extra}: want the mixed-bundle refusal, got {other:?}"),
             }
         }
-        // Blank, null and byte-order-mark-only token fields are not a token, as in
-        // shed-core's decoder.
+        // Empty and null token fields are not a token, as in Go (`rawSet`).
         for extra in [
-            r#","token":"  ","token_id":"""#,
+            r#","token":"","token_id":"""#,
             r#","token":null,"token_id":null"#,
-            r#","token":"\ufeff","token_id":" \ufeff ""#,
         ] {
             decode_bundle(mtls(extra).as_bytes(), "control")
                 .unwrap_or_else(|e| panic!("{extra}: {e:?}"));
@@ -1313,6 +1277,45 @@ mod tests {
             absent.contains("the server and client versions do not match"),
             "{absent}"
         );
+    }
+
+    /// Review neon PR3 2: the bundle is read as Go's `decodeBundle` reads it. A token
+    /// named in another case is a token; a field named twice, in any case, is malformed
+    /// and names nothing; the mode decides before the scope; a field in another case is
+    /// that field.
+    #[test]
+    fn decode_bundle_reads_a_bundle_as_go_does() {
+        let token = shed_core::token::bundle_token_refusal();
+        let twice = shed_core::bundle::FIELD_TWICE.to_string();
+        let tail = &mtls("")[1..];
+        let cases = [
+            (
+                format!(r#"{{"Token":"shed_control_abc",{tail}"#),
+                token.clone(),
+            ),
+            (format!(r#"{{"TOKEN_ID":"t1",{tail}"#), token),
+            (format!(r#"{{"auth_mode":"token",{tail}"#), twice.clone()),
+            (format!(r#"{{"Auth_Mode":"mtls",{tail}"#), twice),
+            (
+                format!(r#"{{"auth_mode":"token","scope":"credentials","client_cert":"{CERT}"}}"#),
+                shed_core::token::bundle_mode_refusal(Some("token")),
+            ),
+            (
+                r#"{"auth_mode":[1, 2],"https_port":8443}"#.into(),
+                shed_core::token::bundle_mode_refusal(Some("[1, 2]")),
+            ),
+        ];
+        for (out, want) in cases {
+            match decode_bundle(out.as_bytes(), "control") {
+                Err(BootstrapError::Decode(m)) => assert_eq!(m, want, "{out}"),
+                other => panic!("{out}: want {want:?}, got {other:?}"),
+            }
+        }
+        let upper = mtls("")
+            .replace("\"scope\"", "\"SCOPE\"")
+            .replace("\"https_port\"", "\"HTTPS_Port\"");
+        let b = decode_bundle(upper.as_bytes(), "control").unwrap();
+        assert_eq!((b.scope.as_str(), b.https_port), ("control", 8443));
     }
 
     #[test]

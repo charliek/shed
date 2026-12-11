@@ -349,10 +349,10 @@ struct Transports {
 struct Pools {
     /// Per certificate, most recently used last.
     by_cert: Vec<(Arc<CertifiedKey>, Arc<reqwest::Client>)>,
-    /// Certificates the server refused, most recent last (at most [`MAX_REFUSED`]):
-    /// never pooled again. Weak, so a refused key is not kept alive, while its
-    /// allocation, and so its address, is not reused.
-    refused: Vec<std::sync::Weak<CertifiedKey>>,
+    /// The SHA-256 of each refused leaf's DER, most recent last (at most
+    /// [`MAX_REFUSED`], as the Go SDK keeps): never pooled again, however the same
+    /// certificate comes back.
+    refused: Vec<[u8; 32]>,
 }
 
 /// How many per-certificate pools a client keeps: the current certificate's and the
@@ -360,8 +360,15 @@ struct Pools {
 /// `maxCertPools`).
 const MAX_CERT_POOLS: usize = 2;
 
-/// How many refused certificates a client remembers.
-const MAX_REFUSED: usize = 8;
+/// How many refused certificates a client remembers (Go SDK `maxRefusedLeaves`).
+const MAX_REFUSED: usize = 64;
+
+/// The SHA-256 of a certificate's leaf DER: what a refusal is remembered by.
+fn leaf_digest(certified: &CertifiedKey) -> [u8; 32] {
+    use sha2::Digest;
+    let leaf = certified.cert.first().map_or(&[][..], |c| c.as_ref());
+    sha2::Sha256::digest(leaf).into()
+}
 
 impl Transports {
     /// The pool presenting `certified`, built on first use; `None` for a certificate
@@ -376,8 +383,7 @@ impl Transports {
             by_cert: pools,
             refused,
         } = &mut *guard;
-        let weak = Arc::downgrade(certified);
-        if refused.iter().any(|r| r.ptr_eq(&weak)) {
+        if refused.contains(&leaf_digest(certified)) {
             return Ok(None);
         }
         if let Some(i) = pools.iter().position(|(k, _)| Arc::ptr_eq(k, certified)) {
@@ -409,9 +415,9 @@ impl Transports {
     fn purge(&self, certified: &Arc<CertifiedKey>) {
         let mut guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
         guard.by_cert.retain(|(k, _)| !Arc::ptr_eq(k, certified));
-        let weak = Arc::downgrade(certified);
-        if !guard.refused.iter().any(|r| r.ptr_eq(&weak)) {
-            guard.refused.push(weak);
+        let digest = leaf_digest(certified);
+        if !guard.refused.contains(&digest) {
+            guard.refused.push(digest);
             if guard.refused.len() > MAX_REFUSED {
                 guard.refused.remove(0);
             }
@@ -4301,6 +4307,137 @@ mod mtls_tests {
             }
             self.inner.mint_credential(server, req).await
         }
+    }
+
+    fn certified(issued: &IssuedCert) -> Arc<CertifiedKey> {
+        Arc::new(
+            crate::tls::certified_key_from_pem(&issued.cert_pem, &issued.key_pkcs8_der).unwrap(),
+        )
+    }
+
+    /// Review neon PR3 8: an auth alert sent before the client certificate was presented
+    /// (here, straight after the ClientHello) refuses nothing: no pool is purged, the
+    /// provider keeps its certificate and nothing is minted again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alert_before_the_certificate_was_presented_refuses_nothing() {
+        let (addr, task) = spawn_alert_server(49).await;
+        let minter = CaMinter::new(Arc::new(TestCa::new("shed-ca")));
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = Client::with_provider(
+            format!("https://localhost:{}", addr.port()),
+            "s".into(),
+            Some(format!("sha256:{}", "0".repeat(64))),
+            provider.clone(),
+        )
+        .unwrap();
+        let err = get(&c).await.unwrap_err();
+        task.abort();
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
+        assert!(
+            err.to_string().contains(crate::authfail::UNPRESENTED),
+            "{err}"
+        );
+        assert_eq!(minter.calls(), 1, "nothing minted again");
+        let held = provider.cert_resolver().current().expect("still held");
+        assert!(
+            c.transports.for_cert(&held).unwrap().is_some(),
+            "not refused"
+        );
+    }
+
+    /// Review neon PR3 4a: a leaf past its NotAfter is not presented, whenever the
+    /// handshake happens: the connection is closed with nothing sent (Go's
+    /// `GetClientCertificate`). The server here would take a connection with no
+    /// certificate, so only the client's refusal ends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_past_its_not_after_is_not_presented_at_the_handshake() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                allow_unauthenticated: true,
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let expired = certified(&ca.client_cert("SHA256:client-1", "control", expired_window()));
+        let http = crate::tls::presenting_client_builder(&srv.pin, expired)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = http
+            .get(format!("{}/api/info", srv.base_url()))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = crate::authfail::flatten(&err);
+        assert!(shown.contains("so none was presented"), "{shown}");
+        assert_eq!(srv.request_count(), 0, "nothing was sent");
+    }
+
+    /// Review neon PR3 4b: the connect and the TLS handshake are bounded at
+    /// [`crate::tls::CONNECT_TIMEOUT`], with no request timeout set: a server that takes
+    /// the TCP connection and stalls the handshake is given up on then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_handshake_is_given_up_at_the_connect_timeout() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                handshake_delay: Duration::from_secs(60),
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let held = certified(&ca.client_cert("SHA256:client-1", "control", valid_window()));
+        let http = crate::tls::presenting_client_builder(&srv.pin, held)
+            .unwrap()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(30),
+            http.get(format!("{}/api/info", srv.base_url())).send(),
+        )
+        .await
+        .expect("the handshake is bounded");
+        let took = started.elapsed();
+        assert!(sent.unwrap_err().is_timeout());
+        assert!(took >= crate::tls::CONNECT_TIMEOUT, "{took:?}");
+        assert!(
+            took < crate::tls::CONNECT_TIMEOUT + Duration::from_secs(5),
+            "{took:?}"
+        );
+        assert_eq!(srv.accept_count(), 1);
+    }
+
+    /// Review neon PR3 4c: a refusal is remembered by the leaf's SHA-256, so the same
+    /// certificate built again is still refused; the 64 most recent are kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_certificate_is_known_by_its_leaf_not_its_pointer() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = CaMinter::new(Arc::new(TestCa::new("shed-ca")));
+        let c = client_for(
+            &srv,
+            Arc::new(ControlTokenProvider::new("s".into(), minter)),
+        );
+        let issued = ca.client_cert("SHA256:client-1", "control", valid_window());
+        let (refused, again) = (certified(&issued), certified(&issued));
+        c.transports.purge(&refused);
+        assert!(
+            c.transports.for_cert(&again).unwrap().is_none(),
+            "the same leaf, another key object"
+        );
+        for i in 0..MAX_REFUSED {
+            let other = ca.client_cert(&format!("SHA256:other-{i}"), "control", valid_window());
+            c.transports.purge(&certified(&other));
+        }
+        assert_eq!(MAX_REFUSED, 64);
+        assert!(
+            c.transports.for_cert(&again).unwrap().is_some(),
+            "the oldest refusal is let go past 64"
+        );
     }
 
     /// No request follows a redirect (plan 037 A25, as the CLI's `RefuseRedirects`): a

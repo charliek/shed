@@ -168,6 +168,24 @@ tokio::task_local! {
 )]
 pub struct CertificateNotPresented;
 
+/// A connection that failed before the client certificate was presented on it (Go's
+/// `unpresentedError`): a TLS alert in it, sent by whatever answered before the
+/// certificate was asked for, refuses nothing ([`crate::authfail::UNPRESENTED`]).
+#[derive(Debug)]
+struct Unpresented(BoxError);
+
+impl std::fmt::Display for Unpresented {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::authfail::UNPRESENTED)
+    }
+}
+
+impl std::error::Error for Unpresented {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 /// A resolver for exactly ONE certificate, fixed for its life: a transport built
 /// with it ([`presenting_client_builder`]) can only ever present that certificate,
 /// so no connection of it carries another identity, and none of it can be emptied
@@ -177,10 +195,12 @@ pub struct CertificateNotPresented;
 /// actually sent: rustls asks a resolver only when the server sends a
 /// CertificateRequest, and sends the certificate only when the key can sign with
 /// one of the schemes the server offered, so the same check is made here before
-/// the record.
+/// the record. A leaf at or past its NotAfter (or with none readable) is not
+/// presented, whenever the handshake is (plan 047 U1, Go's `GetClientCertificate`).
 #[derive(Debug)]
 struct PresentingResolver {
     certified: Arc<CertifiedKey>,
+    not_after: Option<i64>,
 }
 
 impl ResolvesClientCert for PresentingResolver {
@@ -189,7 +209,12 @@ impl ResolvesClientCert for PresentingResolver {
         _root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        if self.certified.cert.is_empty() || self.certified.key.choose_scheme(sigschemes).is_none()
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        if self.certified.cert.is_empty()
+            || self.certified.key.choose_scheme(sigschemes).is_none()
+            || !self.not_after.is_some_and(|t| now < t)
         {
             return None;
         }
@@ -219,7 +244,8 @@ impl<S> tower_layer::Layer<S> for ProofLayer {
 /// Runs the inner connector (TCP and the TLS handshake) inside a fresh
 /// [`PRESENTED`] scope and hands the connection on only when the certificate was
 /// presented on it; otherwise the connection is dropped (closed) and the connect
-/// fails with [`CertificateNotPresented`], so hyper never writes a request on it.
+/// fails with [`CertificateNotPresented`], so hyper never writes a request on it. A
+/// connect that fails before the certificate was presented fails as [`Unpresented`].
 /// The scope is entered on every poll of the connecting future, wherever it is
 /// polled.
 #[derive(Clone, Debug)]
@@ -254,7 +280,12 @@ where
         let connecting = PRESENTED.sync_scope(presented.clone(), || inner.call(req));
         let connecting = PRESENTED.scope(presented.clone(), connecting);
         Box::pin(async move {
-            let conn = connecting.await.map_err(Into::into)?;
+            let conn = connecting
+                .await
+                .map_err(|e| match presented.load(Ordering::SeqCst) {
+                    true => e.into(),
+                    false => Box::new(Unpresented(e.into())) as BoxError,
+                })?;
             if presented.load(Ordering::SeqCst) {
                 Ok(conn)
             } else {
@@ -265,6 +296,11 @@ where
     }
 }
 
+/// The bound on a connection's TCP connect and TLS handshake together (Go's
+/// `TLSHandshakeTimeout`): reqwest applies its connect timeout around the whole
+/// connector, the TLS handshake and [`ProofLayer`] included.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A `reqwest` builder for a pinned https server that presents exactly `certified`
 /// (plan 047 U1, the Rust half of Go's `servertls.PinnedMTLSTransport`):
 ///
@@ -273,9 +309,11 @@ where
 ///     connection ([`CertificateNotPresented`] otherwise, with the connection closed);
 ///   * the certificate is fixed for the transport's life, so its pool never holds a
 ///     connection another certificate authenticated;
-///   * no session is resumed (a resumed handshake sends no certificate).
+///   * no session is resumed (a resumed handshake sends no certificate);
+///   * a leaf past its NotAfter is not presented, and the connect and handshake are
+///     bounded by [`CONNECT_TIMEOUT`].
 ///
-/// The caller adds its own options (redirects, timeouts) and builds.
+/// The caller adds its own options (redirects, request timeouts) and builds.
 pub fn presenting_client_builder(
     pin: &str,
     certified: Arc<CertifiedKey>,
@@ -285,12 +323,16 @@ pub fn presenting_client_builder(
             "no client certificate to present; nothing is sent without one".into(),
         ));
     }
-    let mut config =
-        pinned_builder(pin)?.with_client_cert_resolver(Arc::new(PresentingResolver { certified }));
+    let not_after = crate::certuser::cert_not_after(&certified.cert[0]);
+    let mut config = pinned_builder(pin)?.with_client_cert_resolver(Arc::new(PresentingResolver {
+        certified,
+        not_after,
+    }));
     config.resumption = rustls::client::Resumption::disabled();
     Ok(reqwest::Client::builder()
         .use_preconfigured_tls(config)
-        .connector_layer(ProofLayer))
+        .connector_layer(ProofLayer)
+        .connect_timeout(CONNECT_TIMEOUT))
 }
 
 /// Shared tail of both config constructors: the ring provider + the leaf-pin

@@ -105,7 +105,8 @@ impl AuthMode {
 }
 
 /// The refusal of a stored entry whose `auth_mode` this client cannot use (plan 047 §2),
-/// naming the entry. `raw` is the entry's `auth_mode` as read; empty is shown as
+/// naming the entry: Go's text (`internal/config/entrycert.go`), with the entry's name
+/// in its commands. `raw` is the entry's `auth_mode` as read; empty is shown as
 /// `(no auth_mode)`. The commands name the entry through [`shell_server_name`]; a name
 /// that cannot be pasted as one word gets the same advice in words.
 ///
@@ -119,16 +120,12 @@ pub fn entry_mode_refusal(name: &str, raw: &str) -> String {
     let shown = crate::token::display_server_name(name);
     let fix = match crate::token::shell_server_name(name) {
         Some(word) => format!(
-            "Note its ports, TLS and identity file first, then remove it and add it again \
-             with the same flags: shed server remove {word}, then shed server add HOST \
-             --name {word} with its original --port or --https-port, --ssh-port, \
-             --tls-fingerprint and --identity-file; or, for a server that runs auth.mode: \
-             mtls, shed server update {word} --refetch"
+            "Remove it and add it again: shed server remove {word}, then shed server add \
+             HOST --name {word}\nor, for a server that runs auth.mode: mtls, shed server \
+             update {word} --refetch"
         ),
-        None => "Note its ports, TLS and identity file first, then remove it and add it \
-                 again with shed server remove and shed server add, under the same name and \
-                 with its original --port or --https-port, --ssh-port, --tls-fingerprint and \
-                 --identity-file; or, for a server that runs auth.mode: mtls, run shed \
+        None => "Remove it and add it again with shed server remove and shed server add, \
+                 under the same name\nor, for a server that runs auth.mode: mtls, run shed \
                  server update for the entry with --refetch"
             .to_string(),
     };
@@ -1504,14 +1501,12 @@ servers:
         assert_eq!(AuthMode::Mtls.as_str(), "mtls");
         assert_eq!(AuthMode::Open.as_str(), "open");
 
+        // Go's text, byte for byte, with the name in place of NAME (review neon PR3 7).
         let fix = |n: &str| {
             format!(
-                "the server and client versions do not match. Note its ports, TLS and \
-                 identity file first, then remove it and add it again with the same flags: \
-                 shed server remove {n}, then shed server add HOST --name {n} with its \
-                 original --port or --https-port, --ssh-port, --tls-fingerprint and \
-                 --identity-file; or, for a server that runs auth.mode: mtls, shed server \
-                 update {n} --refetch"
+                "the server and client versions do not match. Remove it and add it again: \
+                 shed server remove {n}, then shed server add HOST --name {n}\nor, for a \
+                 server that runs auth.mode: mtls, shed server update {n} --refetch"
             )
         };
         assert_eq!(
@@ -1561,9 +1556,9 @@ servers:
         let quoted = entry_mode_refusal("my server", "token");
         assert!(
             quoted.contains(
-                "shed server remove 'my server', then shed server add HOST --name 'my server' \
-                 with its original --port or --https-port, --ssh-port, --tls-fingerprint and \
-                 --identity-file"
+                "shed server remove 'my server', then shed server add HOST --name 'my \
+                 server'\nor, for a server that runs auth.mode: mtls, shed server update 'my \
+                 server' --refetch"
             ),
             "{quoted}"
         );
@@ -1575,11 +1570,9 @@ servers:
         assert!(!words.contains("bad\nname"), "{words}");
         assert!(
             words.ends_with(
-                "Note its ports, TLS and identity file first, then remove it and add it \
-                 again with shed server remove and shed server add, under the same name and \
-                 with its original --port or --https-port, --ssh-port, --tls-fingerprint and \
-                 --identity-file; or, for a server that runs auth.mode: mtls, run shed \
-                 server update for the entry with --refetch"
+                "versions do not match. Remove it and add it again with shed server remove \
+                 and shed server add, under the same name\nor, for a server that runs \
+                 auth.mode: mtls, run shed server update for the entry with --refetch"
             ),
             "{words}"
         );

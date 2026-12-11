@@ -86,13 +86,26 @@ pub const BUNDLE_AUTH_MODE_MTLS: &str = "mtls";
 /// the bundle's value as it came; absent or empty is shown as `(no auth_mode)`, any
 /// other value quoted and escaped (it is the server's text).
 pub fn bundle_mode_refusal(auth_mode: Option<&str>) -> String {
-    let shown = match auth_mode.filter(|m| !m.is_empty()) {
-        None => "(no auth_mode)".to_string(),
-        Some(m) => format!("(auth_mode {m:?})"),
+    bundle_refusal(auth_mode, false)
+}
+
+/// The refusal of an `mtls` bundle that also carries a bearer token or a token id (Go
+/// `BundleModeError` with `CarriesToken`).
+pub fn bundle_token_refusal() -> String {
+    bundle_refusal(Some(BUNDLE_AUTH_MODE_MTLS), true)
+}
+
+fn bundle_refusal(auth_mode: Option<&str>, carries_token: bool) -> String {
+    let mut shown = match auth_mode.filter(|m| !m.is_empty()) {
+        None => "no auth_mode".to_string(),
+        Some(m) => format!("auth_mode {m:?}"),
     };
+    if carries_token {
+        shown.push_str(" with a bearer token");
+    }
     format!(
         "the server answered the bootstrap with a credential this client does not use \
-         {shown}: the server and client versions do not match; this client enrols client \
+         ({shown}): the server and client versions do not match; this client enrols client \
          certificates only (auth.mode: mtls, shed-server 0.10.0 or later)"
     )
 }
@@ -548,14 +561,20 @@ pub enum TokenBundleError {
     /// `SHED_TLS_PIN_MISSING`).
     #[error("control bundle omits a valid tls_cert_fingerprint (SHED_TLS_PIN_MISSING)")]
     PinMissing,
-    /// The bundle's `auth_mode` is not `mtls` ([`bundle_mode_refusal`]'s text): the
-    /// server and client versions do not match.
+    /// The bundle's `auth_mode` is not `mtls` ([`bundle_mode_refusal`]'s text), or an
+    /// `mtls` bundle carries a bearer token ([`bundle_token_refusal`]'s): the server and
+    /// client versions do not match.
     #[error("{0}")]
     VersionMismatch(String),
-    /// An mtls bundle that also carries a bearer token (`token` or `token_id`): a
-    /// server that does not know its own mode. Refused, never half-read.
-    #[error("control bundle carries a bearer token beside its certificate; refused")]
-    CarriesToken,
+}
+
+/// A bundle's top level, read as Go reads it before anything else ([`crate::bundle::read`]):
+/// a field named twice is malformed, like any other bundle that is not one object.
+fn bundle_object(stdout: &str) -> Result<crate::bundle::Fields, TokenBundleError> {
+    crate::bundle::read(stdout.as_bytes()).map_err(|r| match r {
+        crate::bundle::Refusal::Mode(text) => TokenBundleError::VersionMismatch(text),
+        _ => TokenBundleError::AuthExpired,
+    })
 }
 
 /// The full `_bootstrap control` bundle (certificate + TLS pin + https port), used by
@@ -583,10 +602,11 @@ static RE_TLS_FINGERPRINT: LazyLock<Regex> =
 /// Parse the full `_bootstrap control` bundle for the add-server flow. Rule-
 /// for-rule port of `token_bundle.dart:80-118` (`parseControlBundle`), for the one
 /// shape this client uses:
-///   * JSON / object / `scope == "control"` → [`TokenBundleError::AuthExpired`]
-///   * `auth_mode` other than `mtls` → [`TokenBundleError::VersionMismatch`]; a
-///     `token` or `token_id` beside the certificate →
-///     [`TokenBundleError::CarriesToken`]
+///   * one JSON object, no field named twice in any case → else
+///     [`TokenBundleError::AuthExpired`]
+///   * `auth_mode` other than `mtls`, or a `token` or `token_id` beside it →
+///     [`TokenBundleError::VersionMismatch`], before anything else is read
+///   * `scope == "control"` → [`TokenBundleError::AuthExpired`]
 ///   * a `client_cert` that is not a PEM certificate, or a missing / unparseable
 ///     `expires_at` → [`TokenBundleError::AuthExpired`]
 ///   * `tls_cert_fingerprint` REQUIRED: not a string, or malformed after
@@ -603,8 +623,7 @@ pub fn parse_control_bundle(
     stdout: &str,
     expected_pin: Option<&str>,
 ) -> Result<ControlBundle, TokenBundleError> {
-    let raw: Value = serde_json::from_str(stdout).map_err(|_| TokenBundleError::AuthExpired)?;
-    let obj = raw.as_object().ok_or(TokenBundleError::AuthExpired)?;
+    let obj = &bundle_object(stdout)?;
 
     if obj.get("scope").and_then(Value::as_str) != Some("control") {
         return Err(TokenBundleError::AuthExpired);
@@ -651,28 +670,11 @@ pub fn parse_control_bundle(
 
 /// The credential half of a bundle: `(client_cert, cert_serial)`.
 ///
-/// The private wire view (plan 047 U4): the legacy token fields are still looked at
-/// here, before the certificate-only value is built. The mode must be exactly `mtls`
-/// (anything else, absent included, is the version-mismatch refusal); a `token` or
-/// `token_id` beside the certificate is refused; and the `client_cert` must look like
-/// a PEM certificate — a bundle claiming mtls with no usable certificate is rejected
-/// rather than adopted as an empty credential that would fail every later handshake
-/// with no explanation.
-fn certificate_fields(
-    obj: &serde_json::Map<String, Value>,
-) -> Result<(String, String), TokenBundleError> {
-    let mode = obj.get("auth_mode").and_then(Value::as_str);
-    if mode != Some(BUNDLE_AUTH_MODE_MTLS) {
-        return Err(TokenBundleError::VersionMismatch(bundle_mode_refusal(mode)));
-    }
-    let carries = |key: &str| match obj.get(key) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !dart_trim(s).is_empty(),
-        Some(_) => true,
-    };
-    if carries("token") || carries("token_id") {
-        return Err(TokenBundleError::CarriesToken);
-    }
+/// The mode and any token were judged first ([`bundle_object`]). The `client_cert` must
+/// look like a PEM certificate — a bundle claiming mtls with no usable certificate is
+/// rejected rather than adopted as an empty credential that would fail every later
+/// handshake with no explanation.
+fn certificate_fields(obj: &crate::bundle::Fields) -> Result<(String, String), TokenBundleError> {
     let cert = obj
         .get("client_cert")
         .and_then(Value::as_str)
@@ -704,8 +706,7 @@ pub fn parse_credential_bundle(
     stdout: &str,
     expected_pin: Option<&str>,
 ) -> Result<MintedCertificate, TokenBundleError> {
-    let raw: Value = serde_json::from_str(stdout).map_err(|_| TokenBundleError::AuthExpired)?;
-    let obj = raw.as_object().ok_or(TokenBundleError::AuthExpired)?;
+    let obj = &bundle_object(stdout)?;
 
     if obj.get("scope").and_then(Value::as_str) != Some("control") {
         return Err(TokenBundleError::AuthExpired);
@@ -733,7 +734,7 @@ pub fn parse_credential_bundle(
 /// (`token_bundle.dart:54-57,107-110`): `expires_at` must be a string that
 /// parses as RFC3339; anything else — including a pre-epoch value — is
 /// [`TokenBundleError::AuthExpired`].
-fn require_expiry_unix(obj: &serde_json::Map<String, Value>) -> Result<u64, TokenBundleError> {
+fn require_expiry_unix(obj: &crate::bundle::Fields) -> Result<u64, TokenBundleError> {
     let raw = obj
         .get("expires_at")
         .and_then(Value::as_str)
@@ -2292,6 +2293,71 @@ mod bundle_tests {
         );
     }
 
+    /// Review neon PR3 2: both parsers read a bundle as Go's `decodeBundle` does. A token
+    /// named in another case is a token; a field named twice, in any case, is malformed;
+    /// the mode decides before the scope and the pin; a mode that is not a string is shown
+    /// as its JSON text.
+    #[test]
+    fn a_bundle_is_read_as_go_reads_it() {
+        let base = cbundle(None, json!(8443), "2026-06-27T19:09:50Z");
+        let tail = &base[1..];
+        let no_mode = with(&base, |m| {
+            m.remove("auth_mode");
+        });
+        let mode_is = |raw: &str| format!("{{\"auth_mode\":{raw},{}", &no_mode[1..]);
+        let token = TokenBundleError::VersionMismatch(bundle_token_refusal());
+        let mode = |m: &str| TokenBundleError::VersionMismatch(bundle_mode_refusal(Some(m)));
+        let cases = [
+            (
+                format!("{{\"Token\":\"shed_control_abc\",{tail}"),
+                token.clone(),
+            ),
+            (format!("{{\"TOKEN_ID\":\"tid\",{tail}"), token),
+            (
+                format!("{{\"auth_mode\":\"token\",{tail}"),
+                TokenBundleError::AuthExpired,
+            ),
+            (
+                format!("{{\"Auth_Mode\":\"mtls\",{tail}"),
+                TokenBundleError::AuthExpired,
+            ),
+            (
+                with(&base, |m| {
+                    m.insert("auth_mode".into(), json!("token"));
+                    m.insert("scope".into(), json!("credentials"));
+                }),
+                mode("token"),
+            ),
+            (mode_is("5"), mode("5")),
+            (mode_is("[1, 2]"), mode("[1, 2]")),
+            (
+                mode_is("[1111111111,2222222222,3333333333,4]"),
+                mode("[1111111111,2222222222,333333333..."),
+            ),
+        ];
+        let other_pin = pin('b');
+        for (src, want) in cases {
+            assert_eq!(
+                parse_credential_bundle(&src, Some(&other_pin)),
+                Err(want.clone()),
+                "mint path, {src}"
+            );
+            assert_eq!(
+                parse_control_bundle(&src, Some(&other_pin)),
+                Err(want),
+                "add path, {src}"
+            );
+        }
+        // A field in another case is that field.
+        let upper = format!(
+            "{{\"SCOPE\":\"control\",{}",
+            &with(&base, |m| {
+                m.remove("scope");
+            })[1..]
+        );
+        assert!(parse_control_bundle(&upper, None).is_ok());
+    }
+
     /// A token bundle as a pre-0.10 server sends it (a token, no `auth_mode`) is the
     /// version mismatch, not a credential.
     #[test]
@@ -2310,21 +2376,23 @@ mod bundle_tests {
     }
 
     /// U4: a bundle claiming mtls that ALSO carries a bearer token (`token` or
-    /// `token_id`) is refused in both parsers, never half-read. Blank or null token
-    /// fields are no token.
+    /// `token_id`) is refused in both parsers, never half-read, with Go's text. Empty or
+    /// null token fields are no token; a blank one is a token, as in Go.
     #[test]
     fn a_mixed_mtls_bundle_carrying_a_token_is_refused() {
+        let refused = TokenBundleError::VersionMismatch(bundle_token_refusal());
         for (key, value) in [
             ("token", json!("shed_control_abc")),
             ("token_id", json!("tid")),
             ("token", json!(5)),
+            ("token", json!("  ")),
         ] {
             let mint = with(&default_bundle(), |m| {
                 m.insert(key.into(), value.clone());
             });
             assert_eq!(
                 parse_credential_bundle(&mint, None),
-                Err(TokenBundleError::CarriesToken),
+                Err(refused.clone()),
                 "mint path, {key}={value}"
             );
             let add = with(&cbundle(None, json!(8443), "2026-06-27T19:09:50Z"), |m| {
@@ -2332,11 +2400,18 @@ mod bundle_tests {
             });
             assert_eq!(
                 parse_control_bundle(&add, None),
-                Err(TokenBundleError::CarriesToken),
+                Err(refused.clone()),
                 "add path, {key}={value}"
             );
         }
-        for value in [json!(""), json!("  "), Value::Null] {
+        assert_eq!(
+            bundle_token_refusal(),
+            "the server answered the bootstrap with a credential this client does not use \
+             (auth_mode \"mtls\" with a bearer token): the server and client versions do not \
+             match; this client enrols client certificates only (auth.mode: mtls, shed-server \
+             0.10.0 or later)"
+        );
+        for value in [json!(""), Value::Null] {
             let mint = with(&default_bundle(), |m| {
                 m.insert("token".into(), value.clone());
                 m.insert("token_id".into(), value.clone());
@@ -2439,19 +2514,19 @@ mod bundle_tests {
         );
     }
 
-    // BOM parity (codex C7 review): Dart's `String.trim()` strips U+FEFF,
-    // Rust's `str::trim` does not — [`dart_trim`] closes the gap. A BOM-only token
-    // beside a certificate is no token, in both parsers.
+    // A BOM-only token beside a certificate is a token in both parsers, as in Go
+    // (`rawSet`: only `null` and `""` are no token; review neon PR3 2).
     #[test]
-    fn bom_only_token_is_no_token_in_both_parsers() {
+    fn bom_only_token_is_a_token_in_both_parsers() {
+        let refused = TokenBundleError::VersionMismatch(bundle_token_refusal());
         let mint = with(&default_bundle(), |m| {
             m.insert("token".into(), json!("\u{FEFF}"));
         });
-        assert!(parse_credential_bundle(&mint, None).is_ok());
+        assert_eq!(parse_credential_bundle(&mint, None), Err(refused.clone()));
         let add = with(&cbundle(None, json!(8443), "2026-06-27T19:09:50Z"), |m| {
             m.insert("token".into(), json!("\u{FEFF}"));
         });
-        assert!(parse_control_bundle(&add, None).is_ok());
+        assert_eq!(parse_control_bundle(&add, None), Err(refused));
     }
 
     // The BOM half of the fingerprint normalization: a BOM-wrapped but

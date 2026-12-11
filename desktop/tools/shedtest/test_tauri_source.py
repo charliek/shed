@@ -669,11 +669,16 @@ def test_hosts_auth_surfaces_the_config_mode():
         assert hosts["mock"]["auth_mode"] == "mtls"
         assert set(hosts["mock"]) == {"name", "auth_mode", "learned"}, hosts
         assert all(h["learned"] is False for h in hosts.values())
-        refusal = 'server entry "legacy" records no auth mode this client can use'
+        refusal = (
+            'server entry "legacy" records no auth mode this client can use (no auth_mode): '
+            "the server and client versions do not match. Remove it and add it again: "
+            "shed server remove legacy, then shed server add HOST --name legacy\n"
+            "or, for a server that runs auth.mode: mtls, shed server update legacy --refetch"
+        )
         legacy = lambda: [e for e in client.sheds_host_errors() if e["server"] == "legacy"]
         client.wait_until(lambda: legacy(), timeout=15, what="the legacy entry's error row")
         row = legacy()[0]
-        assert refusal in row["summary"] or refusal in row["detail"], row
+        assert refusal in row["detail"], row
 
 
 # ---------------------------------------------------------------------------

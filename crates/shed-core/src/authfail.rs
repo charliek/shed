@@ -144,13 +144,22 @@ pub fn flatten(err: &(dyn Error + 'static)) -> String {
     out
 }
 
+/// The words of a connection that failed before the client certificate was presented on
+/// it ([`crate::tls::presenting_client_builder`]'s connector, Go's `unpresentedError`).
+/// An alert in such a connection refuses nothing: [`is_auth_shaped_message`] says no.
+pub const UNPRESENTED: &str = "the connection failed before the client certificate was presented";
+
 /// Does this (already flattened) transport-error message name a TLS alert that
 /// means our certificate was refused?
 ///
 /// Anchored on the `received fatal alert: ` prefix, which is what distinguishes
 /// an alert the PEER sent from a local failure that merely mentions certificates
-/// — a pin mismatch, say, which must never trigger a re-mint.
+/// — a pin mismatch, say, which must never trigger a re-mint. An alert on a
+/// connection that had not presented the certificate ([`UNPRESENTED`]) is none.
 pub fn is_auth_shaped_message(msg: &str) -> bool {
+    if msg.contains(UNPRESENTED) {
+        return false;
+    }
     let mut rest = msg;
     while let Some(i) = rest.find(ALERT_PREFIX) {
         let tail = &rest[i + ALERT_PREFIX.len()..];

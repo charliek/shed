@@ -14,7 +14,8 @@ shed-lane = { path = "../shed-lane" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: a bootstrap bundle's fields as they came (`bundle.rs`, Go `rawMode`).
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 rustls = { workspace = true }

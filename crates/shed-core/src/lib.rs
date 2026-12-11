@@ -4,6 +4,7 @@
 //! reproduce the defensive semantics documented there exactly.
 
 pub mod authfail;
+pub mod bundle;
 pub mod certuser;
 pub mod config;
 pub mod create;

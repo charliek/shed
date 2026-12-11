@@ -32,8 +32,8 @@ servers:
 ";
 
 /// Every entry the resolver refuses, each before any SSH round trip, in the gate order:
-/// the SSH endpoint, then the mode (plan 047 U3: the mode, not the transport, selects
-/// minting), then https, then the pin (plan 047 U1).
+/// the mode (plan 047 U3: the mode, not the transport, selects minting; `open` refused
+/// with it), then the SSH endpoint, then https, then the pin (plan 047 U1).
 const REFUSED: &str = "\
 servers:
   no-ssh:
@@ -45,6 +45,13 @@ servers:
     api_url: https://nomode.example.test:8443
     host: nomode.example.test
     ssh_port: 2222
+  no-mode-no-ssh:
+    api_url: https://nomodenossh.example.test:8443
+    host: nomodenossh.example.test
+  open-no-ssh:
+    api_url: https://opennossh.example.test:8443
+    host: opennossh.example.test
+    auth_mode: open
   token:
     api_url: https://token.example.test:8443
     host: token.example.test
@@ -138,8 +145,13 @@ async fn every_refused_entry_is_refused_before_any_mint() {
         err("token").await,
         shed_core::config::entry_mode_refusal("token", "token")
     );
-    // An open entry is never minted for, over https or not.
-    for name in ["open-http", "open-https"] {
+    // Review neon PR3 5: the mode is judged before the SSH endpoint.
+    assert_eq!(
+        err("no-mode-no-ssh").await,
+        shed_core::config::entry_mode_refusal("no-mode-no-ssh", "")
+    );
+    // An open entry is never minted for, over https or not, with or without SSH.
+    for name in ["open-http", "open-https", "open-no-ssh"] {
         assert_eq!(
             err(name).await,
             format!(

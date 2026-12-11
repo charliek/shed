@@ -102,10 +102,11 @@ impl ControlTokenProvider {
         }
     }
 
-    /// Look the server up by name in the shed CLI config. Minting requires an SSH
-    /// endpoint (to bootstrap over), an entry in `auth_mode: mtls` (plan 047 U3: the
-    /// mode, not the transport, selects minting) and an https server. Rejects **before
-    /// any mint**, in that order.
+    /// Look the server up by name in the shed CLI config. Minting requires an entry in
+    /// `auth_mode: mtls` (plan 047 U3: the mode, not the transport, selects minting; an
+    /// unusable mode and `open` are refused first, as Go does), an SSH endpoint (to
+    /// bootstrap over) and a pinned https server. Rejects **before any mint**, in that
+    /// order.
     fn resolve(&self, name: &str) -> Result<ServerTarget, String> {
         let targets = (self.resolve_servers)(&self.source_path)
             .map_err(|e| format!("reading server config: {e}"))?;
@@ -114,11 +115,6 @@ impl ControlTokenProvider {
         let shown = shed_core::token::display_server_name(name);
         for t in targets {
             if t.name == name {
-                if t.ssh_host.is_empty() || t.ssh_port == 0 {
-                    return Err(format!(
-                        "server {shown} has no ssh endpoint to mint a control credential over"
-                    ));
-                }
                 match t.mode()? {
                     AuthMode::Mtls => {}
                     AuthMode::Open => {
@@ -127,6 +123,11 @@ impl ControlTokenProvider {
                              none is minted"
                         ))
                     }
+                }
+                if t.ssh_host.is_empty() || t.ssh_port == 0 {
+                    return Err(format!(
+                        "server {shown} has no ssh endpoint to mint a control credential over"
+                    ));
                 }
                 if !t.is_https() {
                     return Err(format!(
