@@ -118,6 +118,12 @@ func (b *FirecrackerBackend) GateCredentialLines(sh *config.Shed) []config.ShedG
 	return b.client.GateCredentialLines(sh)
 }
 
+// CAReady is false for a running gated shed whose rules terminate a host
+// while no CA is held for it (backend.CAReporter).
+func (b *FirecrackerBackend) CAReady(sh *config.Shed) bool {
+	return b.client.GateCredentials().CAReady(sh)
+}
+
 // GateShedState is the gate's state for a running gated shed
 // (backend.GateReporter).
 func (b *FirecrackerBackend) GateShedState(sh *config.Shed) (state, reason string, ok bool) {

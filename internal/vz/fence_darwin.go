@@ -223,12 +223,19 @@ var (
 	_ backend.NetworkPrechecker = (*VZBackend)(nil)
 
 	_ backend.GateCredentialReporter = (*VZBackend)(nil)
+	_ backend.CAReporter             = (*VZBackend)(nil)
 )
 
 // GateCredentialLines are the shed's gate credentials
 // (backend.GateCredentialReporter).
 func (b *VZBackend) GateCredentialLines(sh *config.Shed) []config.ShedGateCredential {
 	return b.client.GateCredentialLines(sh)
+}
+
+// CAReady is false for a running gated shed whose rules terminate a host
+// while no CA is held for it (backend.CAReporter).
+func (b *VZBackend) CAReady(sh *config.Shed) bool {
+	return b.client.GateCredentials().CAReady(sh)
 }
 
 // GateShedState is a running gated shed's gate: its own helper's state

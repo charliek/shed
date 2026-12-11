@@ -1,0 +1,36 @@
+Default rule sets: github, staging
+Audit:             on (gated sheds reach every public host, and what their rules would refuse is recorded)
+
+SET         SOURCE                                   HOST                                  PORTS
+containers  built in                                 registry-1.docker.io                  80, 443
+                                                     auth.docker.io                        80, 443
+                                                     production.cloudfront.docker.com      80, 443
+                                                     production.cloudflare.docker.com      80, 443
+                                                     ghcr.io                               80, 443
+                                                     pkg-containers.githubusercontent.com  80, 443
+github      this server (replaces the built-in set)  github.com                            80, 443
+models      built in                                 api.anthropic.com                     80, 443
+                                                     platform.claude.com                   80, 443
+                                                     api.openai.com                        80, 443
+                                                     auth.openai.com                       80, 443
+                                                     api2.cursor.sh                        80, 443
+                                                     models.opencode.ai                    80, 443
+packages    built in                                 archive.ubuntu.com                    80, 443
+                                                     security.ubuntu.com                   80, 443
+                                                     ports.ubuntu.com                      80, 443
+                                                     download.docker.com                   80, 443
+                                                     cli.github.com                        80, 443
+                                                     registry.npmjs.org                    80, 443
+                                                     pypi.org                              80, 443
+                                                     files.pythonhosted.org                80, 443
+                                                     proxy.golang.org                      80, 443
+                                                     sum.golang.org                        80, 443
+                                                     index.crates.io                       80, 443
+                                                     static.crates.io                      80, 443
+                                                     nodejs.org                            80, 443
+                                                     dl.google.com                         80, 443
+                                                     static.rust-lang.org                  80, 443
+                                                     sh.rustup.rs                          80, 443
+                                                     mise-versions.jdx.dev                 80, 443
+staging     this server                              api.staging.example.test              80, 443
+                                                     db.staging.example.test               5432

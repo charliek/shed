@@ -59,6 +59,9 @@ var optionalInterfaces = map[string]string{
 	// GateCredentialReporter reads a shed's gate-credential lines for a
 	// record the caller already loaded through the guard: it loads no shed.
 	"GateCredentialReporter": optionalQuestion,
+	// CAReporter reads whether a running gated shed's CA is held, for a
+	// record the caller already loaded through the guard: it loads no shed.
+	"CAReporter": optionalQuestion,
 	// NetworkPrechecker asks whether a mode can be enforced now: it acts on
 	// no shed.
 	"NetworkPrechecker":      optionalQuestion,
@@ -86,6 +89,7 @@ var optionalTypes = map[string]reflect.Type{
 	"GateReporter":           reflect.TypeOf((*GateReporter)(nil)).Elem(),
 	"FenceReporter":          reflect.TypeOf((*FenceReporter)(nil)).Elem(),
 	"GateCredentialReporter": reflect.TypeOf((*GateCredentialReporter)(nil)).Elem(),
+	"CAReporter":             reflect.TypeOf((*CAReporter)(nil)).Elem(),
 	"NetworkPrechecker":      reflect.TypeOf((*NetworkPrechecker)(nil)).Elem(),
 	"CountingLister":         reflect.TypeOf((*CountingLister)(nil)).Elem(),
 	"CountingSnapshotLister": reflect.TypeOf((*CountingSnapshotLister)(nil)).Elem(),

@@ -320,6 +320,29 @@ func (m *Manager) terminates(sh *config.Shed, metas []gatecred.Meta) bool {
 	return ok && pol.TerminatesAny()
 }
 
+// CAReady reports whether sh has the CA its rules need: false only for a
+// running gated shed whose resolved rule sets terminate a host (a paths or
+// methods rule, policy.TerminatesAny) while the CA store holds no CA for its
+// incarnation (plan 047 §3.3.9). It reads the store's snapshot, never the
+// in-memory Installed flag, which is per boot and reads false for every
+// running shed after a server restart. It takes only the store's lock, so it
+// is safe beside the credential path's own locking. A shed that needs no CA,
+// or whose store cannot be read (nothing to say), is ready.
+func (m *Manager) CAReady(sh *config.Shed) bool {
+	if m == nil || sh == nil || !gated(sh) || sh.Status != config.StatusRunning {
+		return true
+	}
+	pol, ok := m.rulePolicy(sh)
+	if !ok || !pol.TerminatesAny() {
+		return true
+	}
+	st, err := m.store.Snapshot(Inc(sh))
+	if err != nil {
+		return true
+	}
+	return st.HasCA
+}
+
 // Terminates reports whether gated sh's policy terminates a host.
 func (m *Manager) Terminates(sh *config.Shed) bool {
 	if !gated(sh) {

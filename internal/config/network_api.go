@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"slices"
 	"time"
 )
@@ -32,15 +33,95 @@ type NetworkRuleSet struct {
 	ReplacesBuiltIn bool `json:"replaces_built_in,omitempty"`
 	// Allow is the set's entries, as the config lists them (never null).
 	Allow []NetworkRuleEntry `json:"allow"`
+	// Origin is who gave the set its name: "organization" (published by
+	// the account service), "operator" (network.rule_sets) or "built_in".
+	// Sent only by a server linked to an account service (auth.directory);
+	// omitted by every other.
+	Origin string `json:"origin,omitempty"`
+}
+
+// The origins of a rule set (NetworkRuleSet.Origin).
+const (
+	RuleOriginOrganization = "organization"
+	RuleOriginOperator     = "operator"
+	RuleOriginBuiltIn      = "built_in"
+)
+
+// NetworkPeople are the settings the organization publishes for the persons
+// its account service lists, as GET /api/network/rules reports them.
+type NetworkPeople struct {
+	// Modes are the network modes a person may choose (absent: any).
+	Modes []string `json:"modes,omitempty"`
+	// DefaultMode is the mode of a person who names none.
+	DefaultMode string `json:"default_mode,omitempty"`
+	// DefaultRuleSets are the rule sets of a person's gated shed that
+	// names none.
+	DefaultRuleSets []string `json:"default_rule_sets,omitempty"`
+	// PublishedRuleSetsOnly: a person may name only published rule sets.
+	PublishedRuleSetsOnly bool `json:"published_rule_sets_only,omitempty"`
 }
 
 // NetworkRulesResponse is GET /api/network/rules: the rule sets this server
 // offers, sorted by name, the sets a gated create gets when it names none,
 // and whether audit is on (network.gate.audit).
+//
+// A server linked to an account service (auth.directory) adds Linked,
+// People and Revision; every other server's answer is byte for byte what it
+// was before them.
 type NetworkRulesResponse struct {
 	RuleSets     []NetworkRuleSet `json:"rule_sets"`
 	DefaultRules []string         `json:"default_rules"`
 	Audit        bool             `json:"audit"`
+	// Linked is set by a server linked to an account service; it is not
+	// sent. It makes People appear (as null with nothing published) and
+	// Revision appear.
+	Linked bool `json:"-"`
+	// People are the settings in force for persons (null: nothing is
+	// published). Present only on a linked server.
+	People *NetworkPeople `json:"-"`
+	// Revision is the revision of the published rules in force (0: none).
+	// Present only on a linked server.
+	Revision uint64 `json:"-"`
+}
+
+// MarshalJSON adds People and Revision after the members every server
+// sends, only on a linked server.
+func (r NetworkRulesResponse) MarshalJSON() ([]byte, error) {
+	if !r.Linked {
+		type plain struct {
+			RuleSets     []NetworkRuleSet `json:"rule_sets"`
+			DefaultRules []string         `json:"default_rules"`
+			Audit        bool             `json:"audit"`
+		}
+		return json.Marshal(plain{r.RuleSets, r.DefaultRules, r.Audit})
+	}
+	return json.Marshal(struct {
+		RuleSets     []NetworkRuleSet `json:"rule_sets"`
+		DefaultRules []string         `json:"default_rules"`
+		Audit        bool             `json:"audit"`
+		People       *NetworkPeople   `json:"people"`
+		Revision     uint64           `json:"revision"`
+	}{r.RuleSets, r.DefaultRules, r.Audit, r.People, r.Revision})
+}
+
+// UnmarshalJSON reads the answer of either kind of server: Linked is true
+// when it carries a revision.
+func (r *NetworkRulesResponse) UnmarshalJSON(data []byte) error {
+	var in struct {
+		RuleSets     []NetworkRuleSet `json:"rule_sets"`
+		DefaultRules []string         `json:"default_rules"`
+		Audit        bool             `json:"audit"`
+		People       *NetworkPeople   `json:"people"`
+		Revision     *uint64          `json:"revision"`
+	}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	*r = NetworkRulesResponse{RuleSets: in.RuleSets, DefaultRules: in.DefaultRules, Audit: in.Audit, People: in.People}
+	if in.Revision != nil {
+		r.Linked, r.Revision = true, *in.Revision
+	}
+	return nil
 }
 
 // Gate states of a shed (ShedGateState.State).
@@ -146,6 +227,14 @@ type ShedNetworkResponse struct {
 	// one's name, hosts and state, never a value or a placeholder. Omitted
 	// for a shed with none.
 	GateCredentials []ShedGateCredential `json:"gate_credentials,omitempty"`
+	// OutsideSettings: the shed's mode or rule sets are outside the
+	// organization's settings for people (plan 047): it runs as launched,
+	// and recreating it is the way in. Linked servers only.
+	OutsideSettings bool `json:"outside_settings,omitempty"`
+	// CAMissing: the shed is running and gated, its rules terminate a
+	// host, and no CA is held for it: that host is refused until the
+	// shed's next start. Linked servers only.
+	CAMissing bool `json:"ca_missing,omitempty"`
 }
 
 // The states of a gate credential (ShedGateCredential.State).

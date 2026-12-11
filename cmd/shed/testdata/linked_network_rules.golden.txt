@@ -1,0 +1,11 @@
+Default rule sets: ops
+People (published rules, revision 4):
+  Modes:               gated, isolated
+  Default mode:        gated
+  Default rule sets:   acme
+  Rule sets:           published ones only
+
+SET     SOURCE                            ORIGIN        HOST               PORTS
+acme    published by the account service  organization  acme.example.test  80, 443
+github  built in                          built_in      github.com         80, 443
+ops     this server                       operator      ops.example.test   8443

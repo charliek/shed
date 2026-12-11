@@ -1,0 +1,13 @@
+Shed:       box (created 2026-11-14 09:00:00)
+Mode:       gated: only the hosts in its rule sets
+Fence:      closed (the shed has no network for now): the server's network rules are not applied and verified yet
+Rule sets:  github (this server (replaces the built-in set)), staging (this server)
+Missing:    old (the server no longer has them: they give the shed nothing)
+Audit:      on (hosts outside the rule sets are let through and recorded as would_deny)
+Reaches:    nothing for now: the fence has closed it
+Gate:       refused (the shed is closed): policy: bad entry
+
+SET      HOST                      PORTS
+github   github.com                80, 443
+staging  api.staging.example.test  80, 443
+         db.staging.example.test   5432

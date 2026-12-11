@@ -116,6 +116,23 @@ func GateCredentialReporterOf(b Backend) (GateCredentialReporter, bool) {
 	return r, ok
 }
 
+// CAReporter is implemented by a backend that keeps a CA for its gated
+// sheds (Firecracker and VZ, plan 045): the network route's "ca_missing".
+type CAReporter interface {
+	// CAReady is false for a running gated shed whose rules terminate a
+	// host while no CA is held for it (plan 047 §3.3.9); true otherwise.
+	CAReady(sh *config.Shed) bool
+}
+
+// CAReporterOf returns b's CAReporter, seeing through a Guard.
+func CAReporterOf(b Backend) (CAReporter, bool) {
+	if b == nil {
+		return nil, false
+	}
+	r, ok := unwrap(b).(CAReporter)
+	return r, ok
+}
+
 // NetworkPrechecker is implemented by a backend that can tell, before a
 // create starts, that the network mode it asks for cannot be enforced now
 // (Firecracker: its network rules held, or a gated shed on a server whose

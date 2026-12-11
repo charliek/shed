@@ -1,0 +1,11 @@
+Name:           g
+Status:         stopped
+Backend:        -
+Created:        2026-11-11 01:02:03
+Owner:          -
+Server Mounts:  -
+Network:        gated
+Rule Sets:      github, acme (organization), old (organization)
+Warning:        outside the organization's settings for people: recreate it
+Warning:        the server no longer has rule set(s) old: they give the shed nothing
+

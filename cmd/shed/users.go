@@ -340,11 +340,48 @@ func renderDirectoryStatus(w io.Writer, d config.DirectoryStatus, now time.Time)
 		copyLine += " (" + serverText(d.CopyError) + ")"
 	}
 	row("Kept copy:", copyLine)
+	if d.Rules != nil {
+		row("Rules:", rulesLine(*d.Rules))
+	}
 	tw.Flush()
 	if len(d.ExpiredLocalAdmins) > 0 {
 		fmt.Fprintf(w, "WARNING: every key of every local admin has expired (%s): no local admin can log in, and with the account service unreachable nobody can\n",
 			serverText(strings.Join(d.ExpiredLocalAdmins, ", ")))
 	}
+}
+
+// rulesLine is the rules' line of a directory server's status: the state of
+// the published rules, in one of seven forms (plan 047 §3.5). The marker
+// reasons are the runtime's (trust_ended, copy_not_written, marker_unusable;
+// any other is a refusal code).
+func rulesLine(r config.DirectoryRulesStatus) string {
+	const doNotLaunch = "people's sheds do not launch"
+	switch r.State {
+	case "in_force":
+		inForce := fmt.Sprintf("revision %d in force (accepted %d)", r.RevisionInForce, r.RevisionAccepted)
+		if r.RevisionInForce == 0 {
+			inForce = fmt.Sprintf("revision %d accepted, not yet in force", r.RevisionAccepted)
+		}
+		return fmt.Sprintf("%s, %s; this server states version %d", inForce, plural(r.Sets, "set"), r.StatedVersion)
+	case "not_trusted":
+		return "not trusted: " + doNotLaunch
+	case "refused":
+		if r.RevisionInForce != r.Revision {
+			return fmt.Sprintf("refused (%s); revision %d accepted, not yet in force", serverText(r.Refused), r.Revision)
+		}
+		return fmt.Sprintf("refused (%s); revision %d kept and enforced", serverText(r.Refused), r.Revision)
+	case "marker":
+		switch r.MarkerReason {
+		case "trust_ended":
+			return fmt.Sprintf("trust ended at revision %d: %s until a good pull", r.RevisionAccepted, doNotLaunch)
+		case "copy_not_written":
+			return fmt.Sprintf("revision %d accepted but its kept copy was not written: %s until a good pull", r.RevisionAccepted, doNotLaunch)
+		case "marker_unusable":
+			return "its refusal marker (rules-refused.json) cannot be read: " + doNotLaunch
+		}
+		return fmt.Sprintf("refused (%s), no rules kept: %s (rules-refused.json)", serverText(r.MarkerReason), doNotLaunch)
+	}
+	return "none published"
 }
 
 // trustLine is when the list held is trusted until and, while the server

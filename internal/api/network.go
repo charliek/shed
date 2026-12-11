@@ -20,6 +20,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate/gatelog"
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/servertls"
 )
 
@@ -149,6 +150,32 @@ func apiRuleSet(set config.RuleSet, replaced []string) config.NetworkRuleSet {
 	return out
 }
 
+// fenceReasonRulesNotApplied is the fence reason of a shed whose published
+// rules are not applied yet (plan 047); the network route passes it on
+// whether or not the fence's code list names it.
+const fenceReasonRulesNotApplied = "rules_not_applied"
+
+// linkedToAccountService reports whether this server takes users from an
+// account service (auth.directory): only then do the network routes carry
+// the members of plan 047 (rule origins, the people's settings, the
+// revision, outside_settings and ca_missing).
+func (s *Server) linkedToAccountService() bool {
+	return s.cfg != nil && s.cfg.DirectoryConfigured()
+}
+
+// apiOrigin is the origin name of o on the API.
+func apiOrigin(o netrules.Origin) string {
+	switch o {
+	case netrules.OriginOrganization:
+		return config.RuleOriginOrganization
+	case netrules.OriginOperator:
+		return config.RuleOriginOperator
+	case netrules.OriginBuiltIn:
+		return config.RuleOriginBuiltIn
+	}
+	return ""
+}
+
 func apiRuleEntries(entries []policy.Entry) []config.NetworkRuleEntry {
 	out := make([]config.NetworkRuleEntry, 0, len(entries))
 	for _, e := range entries {
@@ -162,6 +189,7 @@ func apiRuleEntries(entries []policy.Entry) []config.NetworkRuleEntry {
 func (s *Server) handleNetworkRules(w http.ResponseWriter, r *http.Request) {
 	snap := s.rules.Snapshot()
 	replaced := s.cfg.ReplacedBuiltinRuleSets()
+	linked := s.linkedToAccountService()
 	resp := config.NetworkRulesResponse{
 		RuleSets:     []config.NetworkRuleSet{},
 		DefaultRules: []string{},
@@ -169,7 +197,21 @@ func (s *Server) handleNetworkRules(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, name := range snap.Names() {
 		if set, _, ok := snap.Lookup(name); ok {
-			resp.RuleSets = append(resp.RuleSets, apiRuleSet(set, replaced))
+			rs := apiRuleSet(set, replaced)
+			if linked {
+				_, origin, _ := snap.Lookup(name)
+				rs.Origin = apiOrigin(origin)
+			}
+			resp.RuleSets = append(resp.RuleSets, rs)
+		}
+	}
+	if linked {
+		resp.Linked, resp.Revision = true, snap.Revision
+		if p := snap.People(); p != nil {
+			resp.People = &config.NetworkPeople{
+				Modes: slices.Clone(p.Modes), DefaultMode: p.DefaultMode,
+				DefaultRuleSets: slices.Clone(p.DefaultRuleSets), PublishedRuleSetsOnly: p.PublishedRuleSetsOnly,
+			}
 		}
 	}
 	if d := s.cfg.NetworkDefaultRules(); len(d) > 0 {
@@ -189,7 +231,7 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 		if state, reason, ok := fr.FenceShedState(sh); ok {
 			// Only a reason code is sent: anything else (a detail a
 			// backend should have kept to its log) is dropped.
-			if !slices.Contains(config.FenceReasons, reason) {
+			if !slices.Contains(config.FenceReasons, reason) && reason != fenceReasonRulesNotApplied {
 				reason = ""
 			}
 			resp.Fence = &config.ShedFenceState{State: state, Reason: reason}
@@ -197,6 +239,13 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 	}
 	if gc, ok := backend.GateCredentialReporterOf(s.backend); ok {
 		resp.GateCredentials = gc.GateCredentialLines(sh)
+	}
+	linked := s.linkedToAccountService()
+	if linked {
+		resp.OutsideSettings = sh.NetworkOutsideSettings
+		if cr, ok := backend.CAReporterOf(s.backend); ok {
+			resp.CAMissing = !cr.CAReady(sh)
+		}
 	}
 	if !config.ValidNetworkProfile(resp.Mode) {
 		resp.PolicyError = fmt.Sprintf("the stored network mode %q is not one this server knows; the shed is fenced as none (everything it sends is refused) until its record is repaired", resp.Mode)
@@ -209,10 +258,24 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 	replaced := s.cfg.ReplacedBuiltinRuleSets()
 	sets, missing := snap.ShedSets(sh)
 	for _, set := range sets {
-		resp.RuleSets = append(resp.RuleSets, apiRuleSet(set, replaced))
+		rs := apiRuleSet(set, replaced)
+		if linked {
+			// A name stored among the organization's resolves to its
+			// published set alone; every other is the operator's or a
+			// built-in one (ShedSets).
+			switch {
+			case slices.Contains(sh.NetworkRulesOrganization, set.Name):
+				rs.Origin = config.RuleOriginOrganization
+			case set.BuiltIn:
+				rs.Origin = config.RuleOriginBuiltIn
+			default:
+				rs.Origin = config.RuleOriginOperator
+			}
+		}
+		resp.RuleSets = append(resp.RuleSets, rs)
 	}
 	resp.MissingRuleSets = missing
-	resp.Audit = s.cfg.GateAudit()
+	resp.Audit = s.cfg.GateAudit() && !netrules.AuditOff(snap, sh)
 	if _, _, err := snap.ResolveShed(sh); err != nil {
 		resp.PolicyError = err.Error()
 	}
