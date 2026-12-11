@@ -24,6 +24,7 @@ import (
 	"github.com/charliek/shed/internal/gate/channel"
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // The fake world: a fake process table, and gates served in this process
@@ -212,7 +213,8 @@ func (w *fakeWorld) config() Config {
 		LogPath:    filepath.Join(w.base, "state", "gate.log"),
 		ProcRoot:   w.proc,
 		LookupUser: func(string) (uint32, uint32, error) { return uint32(os.Getuid()), uint32(os.Getgid()), nil },
-		BuildState: func(id, gen uint64, sheds []control.StateShed) (*control.BuiltState, error) {
+		Rules:      netrules.Static(&config.ServerConfig{Name: testServer}),
+		BuildState: func(_ *netrules.Snapshot, id, gen uint64, sheds []control.StateShed) (*control.BuiltState, error) {
 			return buildTestState(id, gen, sheds)
 		},
 		OnClosed: func(why string) {
@@ -942,7 +944,7 @@ func TestAGateThatCannotStartStaysClosedAndRetries(t *testing.T) {
 func TestAStateTooLargeFailsClosed(t *testing.T) {
 	w := newFakeWorld(t)
 	cfg := w.config()
-	tooLarge := func(id, gen uint64, sheds []control.StateShed) (*control.BuiltState, error) {
+	tooLarge := func(_ *netrules.Snapshot, id, gen uint64, sheds []control.StateShed) (*control.BuiltState, error) {
 		if len(sheds) > 1 {
 			return nil, &control.StateTooLargeError{Bytes: 99, Limit: 10, Sheds: len(sheds)}
 		}
@@ -1126,7 +1128,6 @@ func TestARefusedPolicyIsReportedAndLogged(t *testing.T) {
 func TestMissingRuleSetsAreLoggedAtPush(t *testing.T) {
 	w := newFakeWorld(t)
 	cfg := w.config()
-	cfg.ServerConfig = &config.ServerConfig{Name: testServer}
 	cfg.BuildState = nil // the real BuildSetState
 	s := w.newSup(cfg)
 	sh := shed("alpha")
@@ -1164,6 +1165,118 @@ func TestMissingRuleSetsAreLoggedAtPush(t *testing.T) {
 	}
 	if n := w.countLogged(warning); n != 2 {
 		t.Errorf("logged %d times over two incarnations, want 2: %v", n, w.logs)
+	}
+}
+
+// flipCatalog hands out snapshots of two configs in turn, so no two
+// snapshots in a row agree: staging allows one host in the first and
+// another in the second.
+type flipCatalog struct {
+	mu    sync.Mutex
+	calls int
+	cfgs  [2]*config.ServerConfig
+}
+
+func (c *flipCatalog) Snapshot() *netrules.Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cfg := c.cfgs[c.calls%2]
+	c.calls++
+	return netrules.Static(cfg).Snapshot()
+}
+
+func (c *flipCatalog) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+// A push reads the rule-set catalog once, and resolves every shed it sends,
+// in every attempt (a stale generation answered by sending again), from
+// that one snapshot (plan 047 §3.3.1): a catalog that changes between two
+// reads is never half sent.
+func TestOneSnapshotPerPush(t *testing.T) {
+	staging := func(host string) *config.ServerConfig {
+		return &config.ServerConfig{Name: testServer, Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+			"staging": {Allow: []config.RuleEntryConfig{{Host: host}}},
+		}}}
+	}
+	w := newFakeWorld(t)
+	cfg := w.config()
+	cfg.BuildState = nil // the real BuildSetState
+	cat := &flipCatalog{cfgs: [2]*config.ServerConfig{staging("one.example.test"), staging("two.example.test")}}
+	cfg.Rules = cat
+	s := w.newSup(cfg)
+	ctx := context.Background()
+	gated := func(name string) *config.Shed {
+		sh := shed(name)
+		sh.NetworkRules, sh.NetworkRulesServer = []string{"staging"}, []string{"staging"}
+		return sh
+	}
+	if err := s.Add(ctx, addrA, gated("alpha")); err != nil {
+		t.Fatal(err)
+	}
+	fg := w.current()
+	// hosts are the host each shed the gate holds is allowed.
+	hosts := func(t *testing.T) map[string]string {
+		t.Helper()
+		fg.be.mu.Lock()
+		defer fg.be.mu.Unlock()
+		out := map[string]string{}
+		for _, st := range fg.be.sheds {
+			pol, err := policy.Parse(st.Policy)
+			if err != nil || len(pol.Allow) != 1 {
+				t.Fatalf("%s: policy %s (%v)", st.Identity.Name, st.Policy, err)
+			}
+			out[st.Identity.Name] = pol.Allow[0].Host
+		}
+		return out
+	}
+
+	// The cases run in order: each adds a shed to the gate the one before
+	// left running.
+	held := 1
+	for _, tt := range []struct {
+		name  string
+		stale bool
+		addr  netip.Addr
+		shed  string
+	}{
+		{"a push", false, addrB, "bravo"},
+		{"a push sent again after a stale generation", true, netip.MustParseAddr("172.30.0.7"), "charlie"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var bumped uint64
+			if tt.stale {
+				// The gate holds a newer generation than the server knows
+				// of: the first send is refused, and the push sends again.
+				fg.be.mu.Lock()
+				fg.be.gen += 10
+				bumped = fg.be.gen
+				fg.be.mu.Unlock()
+			}
+			before := cat.count()
+			if err := s.Add(ctx, tt.addr, gated(tt.shed)); err != nil {
+				t.Fatal(err)
+			}
+			held++
+			if n := cat.count() - before; n != 1 {
+				t.Errorf("the catalog was read %d times", n)
+			}
+			if tt.stale && fg.be.Generation() <= bumped {
+				t.Fatalf("generation %d, not sent again past %d", fg.be.Generation(), bumped)
+			}
+			got := hosts(t)
+			if len(got) != held {
+				t.Fatalf("the gate holds %v, want %d sheds", got, held)
+			}
+			for name, host := range got {
+				if host != got["alpha"] {
+					t.Errorf("one push sent two snapshots: %v (%s)", got, name)
+					break
+				}
+			}
+		})
 	}
 }
 

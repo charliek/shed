@@ -13,7 +13,6 @@ import (
 	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
-	"github.com/charliek/shed/internal/netrules"
 )
 
 // A VZ shed's gate credentials and CA (plan 045 C2): the files beside its
@@ -109,7 +108,7 @@ func (h gcredHost) Close(ctx context.Context, sh *config.Shed) error {
 // fence its seams (called after initFence).
 func (c *Client) initGateCredentials() {
 	store := gatecred.NewStore(func(name string) string { return InstanceDir(c.cfg.InstanceDir, name) })
-	c.gcred = lifecycle.New(store, c.serverCfg, netrules.Static(c.serverCfg), gcredHost{c: c}, log.Printf)
+	c.gcred = lifecycle.New(store, c.serverCfg, c.rules, gcredHost{c: c}, log.Printf)
 	if c.fence == nil {
 		return
 	}

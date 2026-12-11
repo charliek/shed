@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -132,18 +133,43 @@ func TestNewClientCreation(t *testing.T) {
 		Mounts: make(map[string]config.MountConfig),
 	}
 
-	client, err := NewClient(cfg, serverCfg, nil)
-	if err != nil {
-		t.Fatalf("NewClient() error = %v", err)
-	}
-	if client == nil {
-		t.Fatal("NewClient() returned nil")
-	}
-	if client.cfg != cfg {
-		t.Error("client.cfg should reference the provided config")
-	}
-	if client.serverCfg != serverCfg {
-		t.Error("client.serverCfg should reference the provided server config")
+	// A catalog with an identity of its own, so the one the client keeps is
+	// seen to be this one.
+	rules := &struct{ netrules.Catalog }{netrules.Static(serverCfg)}
+	for _, tt := range []struct {
+		name    string
+		rules   netrules.Catalog
+		refused bool
+	}{
+		{"no rule-set catalog", nil, true},
+		{"a rule-set catalog", rules, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := NewClient(cfg, serverCfg, tt.rules, nil)
+			if tt.refused {
+				if err == nil {
+					t.Fatal("NewClient() with no rule-set catalog: no error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			if client == nil {
+				t.Fatal("NewClient() returned nil")
+			}
+			if client.cfg != cfg {
+				t.Error("client.cfg should reference the provided config")
+			}
+			if client.serverCfg != serverCfg {
+				t.Error("client.serverCfg should reference the provided server config")
+			}
+			// The sheds' policies are resolved through the catalog given:
+			// the client's, its network helpers' and its gate credentials'.
+			if client.rules != tt.rules || (client.fence != nil && client.fence.cfg.Rules != tt.rules) {
+				t.Error("the client does not resolve rule sets through the catalog it was given")
+			}
+		})
 	}
 }
 
@@ -513,6 +539,8 @@ func newResumeTestClient(t *testing.T, cfg *config.VZConfig, inspect func(contex
 		vms:         make(map[string]*VM),
 		credMgr:     vmutil.NewCredentialManager(nil, bridge, string(config.BackendVZ), vmutil.NewHealthTracker()),
 		procCmdline: inspect,
+		// No server config: its catalog is the built-in sets alone.
+		rules: netrules.Static(nil),
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	return c, bridge

@@ -339,7 +339,7 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 
 		NetworkRules: rules,
 		// Which of them were the server's own sets (as Firecracker).
-		NetworkRulesServer: b.c.serverCfg.ServerRuleSetNames(rules),
+		NetworkRulesServer: b.c.rules.Snapshot().OperatorNames(rules),
 		GuestMAC:           guestMAC,
 	}
 

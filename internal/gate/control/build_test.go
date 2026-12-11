@@ -12,15 +12,18 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/netrules"
 )
 
-func buildCfg() *config.ServerConfig {
-	return &config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+// buildSnap is a standalone server's catalog snapshot with one operator
+// set.
+func buildSnap() *netrules.Snapshot {
+	return netrules.Static(&config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
 		"staging": {Allow: []config.RuleEntryConfig{
 			{Host: "db.staging.example.test", Ports: []int{5432}},
 			{Host: "*.cdn.example.test"},
 		}},
-	}}}
+	}}}).Snapshot()
 }
 
 func gatedShed(name string, rules ...string) *config.Shed {
@@ -28,8 +31,8 @@ func gatedShed(name string, rules ...string) *config.Shed {
 }
 
 func TestBuildSetState(t *testing.T) {
-	cfg := buildCfg()
-	b, err := BuildSetState(cfg, 2, 7, []StateShed{
+	snap := buildSnap()
+	b, err := BuildSetState(snap, 2, 7, []StateShed{
 		{Addr: mustAddr("172.30.0.5"), Shed: gatedShed("alpha", "staging", "gone")},
 		{Addr: mustAddr("172.30.0.6"), Shed: gatedShed("bravo", "staging", "gone")},
 		{Addr: mustAddr("172.30.0.7"), Shed: &config.Shed{Name: "open", CreatedAt: t0}},
@@ -67,17 +70,100 @@ func TestBuildSetState(t *testing.T) {
 	}
 
 	// No sheds: an explicit clear.
-	b, err = BuildSetState(cfg, 3, 8, nil)
+	b, err = BuildSetState(snap, 3, 8, nil)
 	if err != nil || b.Params.Sheds == nil || len(b.Params.Sheds) != 0 {
 		t.Fatalf("empty state %+v %v", b, err)
 	}
 	golden(t, "set_state_empty_request", b.Message)
 
-	if _, err := BuildSetState(cfg, 4, 9, []StateShed{
+	if _, err := BuildSetState(snap, 4, 9, []StateShed{
 		{Addr: mustAddr("172.30.0.5"), Shed: gatedShed("alpha", "staging")},
 		{Addr: mustAddr("172.30.0.5"), Shed: gatedShed("bravo", "staging")},
 	}); err == nil {
 		t.Error("two sheds at one address accepted")
+	}
+}
+
+// Sheds share a resolution only when they name the same sets from the same
+// origins (plan 047 §3.3.7). A shed that recorded github as the operator's
+// own set, which the operator has since removed, gets nothing from it,
+// whichever shed is resolved first; a shed that took the built-in github
+// keeps it.
+func TestBuildSetStateKeyHasOrigins(t *testing.T) {
+	snap := buildSnap() // the operator has no github set: only the built-in one
+	builtIn := gatedShed("built-in", "github")
+	recorded := gatedShed("recorded", "github")
+	recorded.NetworkRulesServer = []string{"github"}
+	if resolutionKey(builtIn) == resolutionKey(recorded) {
+		t.Fatal("one key for a name from two origins")
+	}
+	addrs := [2]netip.Addr{mustAddr("172.30.0.5"), mustAddr("172.30.0.6")}
+	for _, tt := range []struct {
+		name  string
+		order [2]*config.Shed
+	}{
+		{"built-in resolved first", [2]*config.Shed{builtIn, recorded}},
+		{"recorded resolved first", [2]*config.Shed{recorded, builtIn}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := BuildSetState(snap, 1, 1, []StateShed{{Addr: addrs[0], Shed: tt.order[0]}, {Addr: addrs[1], Shed: tt.order[1]}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, sh := range tt.order {
+				pol, err := policy.Parse(b.Params.Sheds[addrs[i]].Policy)
+				if err != nil {
+					t.Fatalf("%s: %v", sh.Name, err)
+				}
+				if sh == recorded {
+					if len(pol.Allow) != 0 || !slices.Equal(b.Missing[addrs[i]], []string{"github"}) {
+						t.Errorf("%s: the removed operator set gave %v (missing %v)", sh.Name, pol.Allow, b.Missing[addrs[i]])
+					}
+					continue
+				}
+				if len(pol.Allow) == 0 || len(b.Missing[addrs[i]]) != 0 {
+					t.Errorf("%s: the built-in set gave nothing (missing %v)", sh.Name, b.Missing[addrs[i]])
+				}
+			}
+		})
+	}
+}
+
+// A stored name is never read as part of another list of names: a
+// malformed "github,staging" gives nothing, whichever of it and a shed that
+// names github and staging is resolved first, and the other keeps its sets.
+func TestBuildSetStateKeyIsWhole(t *testing.T) {
+	two := gatedShed("two", "github", "staging")
+	one := gatedShed("one", "github,staging")
+	addrs := [2]netip.Addr{mustAddr("172.30.0.5"), mustAddr("172.30.0.6")}
+	for _, tt := range []struct {
+		name  string
+		order [2]*config.Shed
+	}{
+		{"two names resolved first", [2]*config.Shed{two, one}},
+		{"malformed name resolved first", [2]*config.Shed{one, two}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := BuildSetState(buildSnap(), 1, 1, []StateShed{{Addr: addrs[0], Shed: tt.order[0]}, {Addr: addrs[1], Shed: tt.order[1]}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, sh := range tt.order {
+				pol, err := policy.Parse(b.Params.Sheds[addrs[i]].Policy)
+				if err != nil {
+					t.Fatalf("%s: %v", sh.Name, err)
+				}
+				if sh == one {
+					if len(pol.Allow) != 0 || !slices.Equal(b.Missing[addrs[i]], []string{"github,staging"}) {
+						t.Errorf("a malformed name was given %v (missing %v)", pol.Allow, b.Missing[addrs[i]])
+					}
+					continue
+				}
+				if len(pol.Allow) == 0 || len(b.Missing[addrs[i]]) != 0 {
+					t.Errorf("%s: its sets gave nothing (missing %v)", sh.Name, b.Missing[addrs[i]])
+				}
+			}
+		})
 	}
 }
 

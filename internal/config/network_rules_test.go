@@ -319,7 +319,7 @@ func TestBuiltinRuleSets(t *testing.T) {
 	if again, _ := none.NetworkRuleSet("github"); again.Allow[0].Host == "changed.example.test" {
 		t.Fatal("the built-in set was changed through a lookup")
 	}
-	if names := ruleSetNames(none.NetworkRuleSets()); !slices.Equal(names, BuiltinRuleSetNames()) {
+	if names := none.networkRuleSetNames(); !slices.Equal(names, BuiltinRuleSetNames()) {
 		t.Errorf("sets on a nil config %v", names)
 	}
 }
@@ -336,14 +336,25 @@ func TestOperatorSetReplacesBuiltin(t *testing.T) {
 	if got := cfg.ReplacedBuiltinRuleSets(); !slices.Equal(got, []string{"github"}) {
 		t.Errorf("replaced %v", got)
 	}
-	sets := cfg.NetworkRuleSets()
-	if got := ruleSetNames(sets); !slices.Equal(got, []string{"containers", "github", "models", "packages", "staging"}) {
-		t.Errorf("sets %v", got)
+	names := cfg.networkRuleSetNames()
+	if !slices.Equal(names, []string{"containers", "github", "models", "packages", "staging"}) {
+		t.Errorf("sets %v", names)
 	}
-	for _, s := range sets {
-		if s.BuiltIn != (s.Name != "github" && s.Name != "staging") {
-			t.Errorf("%s built in = %v", s.Name, s.BuiltIn)
-		}
+	for _, tt := range []struct {
+		name    string
+		builtIn bool
+	}{
+		{"containers", true},
+		{"github", false},
+		{"models", true},
+		{"packages", true},
+		{"staging", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if s, ok := cfg.NetworkRuleSet(tt.name); !ok || s.BuiltIn != tt.builtIn {
+				t.Errorf("%s: found %v, built in = %v", tt.name, ok, s.BuiltIn)
+			}
+		})
 	}
 }
 
@@ -634,43 +645,6 @@ func TestResolveNetworkRulesPathsAndMethods(t *testing.T) {
 	}
 }
 
-func TestResolveShedNetworkPolicy(t *testing.T) {
-	cfg := &ServerConfig{Network: &NetworkConfig{RuleSets: map[string]RuleSetConfig{
-		"staging": {Allow: []RuleEntryConfig{{Host: "db.staging.example.test", Ports: []int{5432}}}},
-	}}}
-	for _, mode := range []string{"", NetworkProfileOpen, NetworkProfileIsolated, NetworkProfileNone} {
-		if _, err := cfg.ResolveShedNetworkPolicy(&Shed{Name: "a", NetworkProfile: mode, NetworkRules: []string{"staging"}}); !errors.Is(err, ErrNotGated) {
-			t.Errorf("mode %q: %v", mode, err)
-		}
-	}
-	if _, err := cfg.ResolveShedNetworkPolicy(nil); !errors.Is(err, ErrNotGated) {
-		t.Errorf("nil shed: %v", err)
-	}
-	r, err := cfg.ResolveShedNetworkPolicy(&Shed{Name: "a", NetworkProfile: NetworkProfileGated, NetworkRules: []string{"staging", "removed"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(r.JSON) != `{"version":1,"mode":"gated","audit":false,"sets":["staging"],"allow":[{"host":"db.staging.example.test","ports":[5432]}]}` {
-		t.Errorf("policy %s", r.JSON)
-	}
-	if !slices.Equal(r.Missing, []string{"removed"}) {
-		t.Errorf("missing %v", r.Missing)
-	}
-	// What the server sends is what the gate accepts.
-	parsed, err := policy.Parse(r.JSON)
-	if err != nil {
-		t.Fatalf("the gate refuses the resolved policy: %v", err)
-	}
-	if !parsed.PortRule("db.staging.example.test", 5432) || parsed.NameAllowed("api.staging.example.test") {
-		t.Errorf("parsed %+v", parsed)
-	}
-	// A gated shed with no names reaches nothing.
-	r, err = cfg.ResolveShedNetworkPolicy(&Shed{Name: "a", NetworkProfile: NetworkProfileGated})
-	if err != nil || len(r.Policy.Allow) != 0 {
-		t.Errorf("no names: %+v %v", r, err)
-	}
-}
-
 func TestCheckNetworkRules(t *testing.T) {
 	cfg := &ServerConfig{}
 	if err := cfg.CheckNetworkRules(nil); err != nil {
@@ -729,61 +703,6 @@ func TestShedNetworkRulesRoundTrip(t *testing.T) {
 	}
 }
 
-// A name that was the server's own set when the shed was created never
-// falls back to the built-in of the same name once that set is removed.
-func TestRemovedOverrideFailsClosed(t *testing.T) {
-	override := &ServerConfig{Network: &NetworkConfig{RuleSets: map[string]RuleSetConfig{
-		"github":  {Allow: []RuleEntryConfig{}},
-		"staging": {Allow: []RuleEntryConfig{{Host: "api.staging.example.test"}}},
-	}}}
-	created := []string{"github", "packages", "staging"}
-	server := override.ServerRuleSetNames(created)
-	if !slices.Equal(server, []string{"github", "staging"}) {
-		t.Fatalf("server's own sets at create: %v", server)
-	}
-	if got := (&ServerConfig{}).ServerRuleSetNames(created); got != nil {
-		t.Errorf("no rule_sets: %v", got)
-	}
-	sh := &Shed{Name: "a", NetworkProfile: NetworkProfileGated, NetworkRules: created, NetworkRulesServer: server}
-
-	// While the override is there, it is what the shed gets.
-	r, err := override.ResolveShedNetworkPolicy(sh)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(r.Missing) != 0 || slices.ContainsFunc(r.Policy.Allow, func(e policy.Entry) bool { return e.Host == "github.com" }) {
-		t.Fatalf("with the override: missing %v allow %v", r.Missing, r.Policy.Allow)
-	}
-
-	// The override removed (and staging with it): both are missing, and
-	// the built-in github is not given.
-	removed := &ServerConfig{}
-	r, err = removed.ResolveShedNetworkPolicy(sh)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(r.Missing, []string{"github", "staging"}) || !slices.Equal(r.Policy.Sets, []string{"packages"}) {
-		t.Errorf("override removed: missing %v sets %v", r.Missing, r.Policy.Sets)
-	}
-	if slices.ContainsFunc(r.Policy.Allow, func(e policy.Entry) bool {
-		return slices.ContainsFunc(builtinRuleSets["github"], func(g policy.Entry) bool { return g.Host == e.Host })
-	}) {
-		t.Errorf("the built-in github came back: %v", r.Policy.Allow)
-	}
-
-	// A name that was built in at create follows the config: an override
-	// added later replaces it whole (plan 043 §3.2).
-	builtIn := &Shed{Name: "b", NetworkProfile: NetworkProfileGated, NetworkRules: []string{"github"}}
-	r, err = override.ResolveShedNetworkPolicy(builtIn)
-	if err != nil || len(r.Policy.Allow) != 0 || len(r.Missing) != 0 {
-		t.Errorf("later override: %+v %v", r, err)
-	}
-	r, err = removed.ResolveShedNetworkPolicy(builtIn)
-	if err != nil || len(r.Policy.Allow) == 0 {
-		t.Errorf("built-in: %+v %v", r, err)
-	}
-}
-
 // The gate's ports are compared with the server's own only where a gate can
 // run: Firecracker, or detect where it picks Firecracker.
 func TestGatePortsOnlyWhereAGateRuns(t *testing.T) {
@@ -818,36 +737,6 @@ func TestGatePortsOnlyWhereAGateRuns(t *testing.T) {
 				t.Error("a root gate user accepted")
 			}
 		})
-	}
-}
-
-// A gated shed's sets as the current config gives them: present ones in
-// name order with their entries, and the names that give it nothing.
-func TestShedNetworkRuleSets(t *testing.T) {
-	c := &ServerConfig{Network: &NetworkConfig{RuleSets: map[string]RuleSetConfig{
-		"staging": {Allow: []RuleEntryConfig{{Host: "api.staging.example.test"}}},
-	}}}
-	sh := &Shed{Name: "g", NetworkProfile: NetworkProfileGated, NetworkRules: []string{"staging", "old", "models", "github"}, NetworkRulesServer: []string{"github", "staging"}}
-	sets, missing := c.ShedNetworkRuleSets(sh)
-	var names []string
-	for _, s := range sets {
-		names = append(names, s.Name)
-	}
-	// github was the server's own set: only a built-in of the name is left,
-	// so it gives nothing (R7).
-	if !slices.Equal(names, []string{"models", "staging"}) || !slices.Equal(missing, []string{"github", "old"}) {
-		t.Errorf("sets %v missing %v", names, missing)
-	}
-	if !sets[0].BuiltIn || sets[1].BuiltIn || len(sets[1].Allow) != 1 {
-		t.Errorf("%+v", sets)
-	}
-	if got := c.MissingShedNetworkRules(sh); !slices.Equal(got, []string{"github", "old"}) {
-		t.Errorf("missing %v", got)
-	}
-	for _, other := range []*Shed{nil, {Name: "o", NetworkProfile: NetworkProfileOpen, NetworkRules: []string{"old"}}} {
-		if sets, missing := c.ShedNetworkRuleSets(other); sets != nil || missing != nil {
-			t.Errorf("%+v: %v %v", other, sets, missing)
-		}
 	}
 }
 

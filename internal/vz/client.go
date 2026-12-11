@@ -28,6 +28,7 @@ import (
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/retry"
 	"github.com/charliek/shed/internal/stallwatch"
@@ -45,6 +46,10 @@ var mountRetryBackoffs = []time.Duration{500 * time.Millisecond, 2 * time.Second
 type Client struct {
 	cfg       *config.VZConfig
 	serverCfg *config.ServerConfig
+	// rules is the rule-set catalog the sheds' policies are resolved from
+	// (the network helpers' states, gate credentials, the sets a create
+	// records).
+	rules netrules.Catalog
 
 	mu  sync.Mutex
 	vms map[string]*VM // name -> VM
@@ -101,8 +106,12 @@ type Client struct {
 // startup. nil leaves every delivery not applicable.
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
 
-// NewClient creates a new VZ client.
-func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, bridge *plugin.Bridge) (*Client, error) {
+// NewClient creates a new VZ client whose sheds' rule sets are resolved
+// through rules.
+func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, bridge *plugin.Bridge) (*Client, error) {
+	if rules == nil {
+		return nil, errors.New("vz client: no rule-set catalog")
+	}
 	if runtime.GOARCH != "arm64" {
 		return nil, fmt.Errorf("vz backend currently supports macOS Apple Silicon (arm64) only")
 	}
@@ -110,6 +119,7 @@ func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, bridge *plu
 	client := &Client{
 		cfg:       cfg,
 		serverCfg: serverCfg,
+		rules:     rules,
 		vms:       make(map[string]*VM),
 		credMgr:   vmutil.NewCredentialManager(serverCfg, bridge, string(config.BackendVZ), vmutil.NewHealthTracker()),
 

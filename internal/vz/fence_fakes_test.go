@@ -21,6 +21,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vznet/helper"
 )
 
@@ -521,6 +522,7 @@ func newFenceEnvAt(t *testing.T, root string, srv *config.ServerConfig, procs *f
 		Executable:  "/opt/shed/bin/shed-server",
 		Build:       "this-build",
 		Server:      srv,
+		Rules:       netrules.Static(srv),
 		StopTimeout: 50 * time.Millisecond,
 	})
 	f.inBuild = true

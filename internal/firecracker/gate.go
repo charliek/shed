@@ -228,17 +228,17 @@ func newGate(c *Client, gateway string, egress gateEgress) gateRunner {
 	gp := c.serverCfg.GatePorts()
 	paths := gatePaths(c.cfg)
 	s, err := supervisor.New(supervisor.Config{
-		ServerName:   c.serverCfg.Name,
-		ServerConfig: c.serverCfg,
-		Binary:       gateBinary(),
-		User:         c.serverCfg.GateUser(),
-		ListenIP:     ip,
-		Ports:        gate.Ports{HTTP: gp.HTTP, TLS: gp.TLS, TCP: gp.TCP, DNS: gp.DNS},
-		SocketPath:   paths.Socket,
-		RecordPath:   paths.Record,
-		AuditPath:    paths.Audit,
-		LogPath:      paths.Log,
-		ExtraArgs:    egress.args(),
+		ServerName: c.serverCfg.Name,
+		Rules:      c.rules,
+		Binary:     gateBinary(),
+		User:       c.serverCfg.GateUser(),
+		ListenIP:   ip,
+		Ports:      gate.Ports{HTTP: gp.HTTP, TLS: gp.TLS, TCP: gp.TCP, DNS: gp.DNS},
+		SocketPath: paths.Socket,
+		RecordPath: paths.Record,
+		AuditPath:  paths.Audit,
+		LogPath:    paths.Log,
+		ExtraArgs:  egress.args(),
 		// The fence holds the gate's traffic for the uid read at start: a
 		// gate under another uid would not be held, so none is started.
 		MayStart: egress.mayStart,

@@ -28,6 +28,7 @@ import (
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/gatepath"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider/service"
 	"github.com/charliek/shed/internal/servertls"
@@ -350,6 +351,10 @@ func runServe(cmd *cobra.Command, args []string) error {
 		dirRuntime = rt
 	}
 
+	// The rule-set catalog the backends resolve gated sheds' policies
+	// through: the config's rule sets and the built-in ones.
+	rules := netrules.Static(cfg)
+
 	// Initialize the configured backend. backendStateDir is captured
 	// per-backend: the backend's persistent state directory, which holds the
 	// audit log and the credential source bindings.
@@ -389,7 +394,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if fcCfg == nil {
 			fcCfg = config.DefaultFirecrackerConfig()
 		}
-		fcClient, err := firecracker.NewClient(fcCfg, cfg, pluginBridge)
+		fcClient, err := firecracker.NewClient(fcCfg, cfg, rules, pluginBridge)
 		if err != nil {
 			return fmt.Errorf("failed to create firecracker client: %w", err)
 		}
@@ -405,7 +410,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if vzCfg == nil {
 			return fmt.Errorf("vz backend enabled but vz config is missing")
 		}
-		vzClient, err := vz.NewClient(vzCfg, cfg, pluginBridge)
+		vzClient, err := vz.NewClient(vzCfg, cfg, rules, pluginBridge)
 		if err != nil {
 			return fmt.Errorf("failed to create vz client: %w", err)
 		}

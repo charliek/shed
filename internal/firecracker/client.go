@@ -23,6 +23,7 @@ import (
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
 	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/retry"
 	"github.com/charliek/shed/internal/stallwatch"
@@ -42,7 +43,10 @@ var mountRetryBackoffs = []time.Duration{500 * time.Millisecond, 2 * time.Second
 type Client struct {
 	cfg       *config.FirecrackerConfig
 	serverCfg *config.ServerConfig
-	netMgr    *NetworkManager
+	// rules is the rule-set catalog the sheds' policies are resolved from
+	// (the gate's pushes, gate credentials, the sets a create records).
+	rules  netrules.Catalog
+	netMgr *NetworkManager
 
 	mu        sync.Mutex
 	vms       map[string]*VM         // name -> VM
@@ -127,8 +131,12 @@ type Client struct {
 // startup. nil leaves every delivery not applicable.
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
 
-// NewClient creates a new Firecracker client.
-func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, bridge *plugin.Bridge) (*Client, error) {
+// NewClient creates a new Firecracker client whose sheds' rule sets are
+// resolved through rules.
+func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, bridge *plugin.Bridge) (*Client, error) {
+	if rules == nil {
+		return nil, errors.New("firecracker client: no rule-set catalog")
+	}
 	netMgr, err := NewNetworkManager(cfg.BridgeName, cfg.BridgeCIDR, cfg.TAPPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create network manager: %w", err)
@@ -137,6 +145,7 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 	client := &Client{
 		cfg:       cfg,
 		serverCfg: serverCfg,
+		rules:     rules,
 		netMgr:    netMgr,
 		vms:       make(map[string]*VM),
 		usedCIDs:  make(map[uint32]string),

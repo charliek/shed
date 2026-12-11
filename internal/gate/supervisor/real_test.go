@@ -21,6 +21,7 @@ import (
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/channel"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Real-process tests: a real shed-gate binary, built here twice with two
@@ -148,19 +149,19 @@ func newRealWorld(t *testing.T) *realWorld {
 
 func (w *realWorld) config(bin, build string) Config {
 	return Config{
-		ServerName:   w.server,
-		ServerConfig: &config.ServerConfig{Name: w.server},
-		Build:        build,
-		Binary:       bin,
-		User:         "gatetest-user",
-		ListenIP:     netip.MustParseAddr("127.0.0.1"),
-		Ports:        w.ports,
-		SocketPath:   filepath.Join(w.base, "run", "gate", "control.sock"),
-		RecordPath:   filepath.Join(w.base, "state", "gate.json"),
-		AuditPath:    filepath.Join(w.base, "state", "gate", "audit.jsonl"),
-		LogPath:      filepath.Join(w.base, "state", "gate.log"),
-		ExtraArgs:    []string{"--upstream", "127.0.0.1:9"},
-		LookupUser:   func(string) (uint32, uint32, error) { return uint32(os.Getuid()), uint32(os.Getgid()), nil },
+		ServerName: w.server,
+		Rules:      netrules.Static(&config.ServerConfig{Name: w.server}),
+		Build:      build,
+		Binary:     bin,
+		User:       "gatetest-user",
+		ListenIP:   netip.MustParseAddr("127.0.0.1"),
+		Ports:      w.ports,
+		SocketPath: filepath.Join(w.base, "run", "gate", "control.sock"),
+		RecordPath: filepath.Join(w.base, "state", "gate.json"),
+		AuditPath:  filepath.Join(w.base, "state", "gate", "audit.jsonl"),
+		LogPath:    filepath.Join(w.base, "state", "gate.log"),
+		ExtraArgs:  []string{"--upstream", "127.0.0.1:9"},
+		LookupUser: func(string) (uint32, uint32, error) { return uint32(os.Getuid()), uint32(os.Getgid()), nil },
 		Logf: func(format string, args ...any) {
 			select {
 			case w.logs <- fmt.Sprintf(format, args...):

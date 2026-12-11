@@ -12,6 +12,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 )
 
@@ -26,7 +27,7 @@ func errNonLinux() error {
 type Client struct{}
 
 // NewClient returns an error on non-linux platforms.
-func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, _ *plugin.Bridge) (*Client, error) {
+func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, _ netrules.Catalog, _ *plugin.Bridge) (*Client, error) {
 	return nil, errNonLinux()
 }
 

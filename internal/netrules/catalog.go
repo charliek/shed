@@ -109,6 +109,23 @@ func (s *Snapshot) Names() []string {
 	return config.NormalizeRuleNames(names)
 }
 
+// OperatorNames are the names among names that the operator has a set of
+// (network.rule_sets), sorted and each once (nil for none): what a gated
+// shed stores beside its names at create (Shed.NetworkRulesServer), so that
+// removing the operator's set never gives the shed a built-in set of the
+// same name. They are read from the config alone, as a stored name is
+// resolved (config.ShedRuleSet): a published set of the same name does not
+// hide the operator's here.
+func (s *Snapshot) OperatorNames(names []string) []string {
+	var out []string
+	for _, n := range config.NormalizeRuleNames(names) {
+		if set, ok := s.cfg.NetworkRuleSet(n); ok && !set.BuiltIn {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // HasUser reports whether the list the published layer came with names
 // user. A standalone server has no such list: false.
 func (s *Snapshot) HasUser(name string) bool {

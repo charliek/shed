@@ -33,6 +33,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vznet/helper"
 )
 
@@ -114,6 +115,9 @@ type fenceConfig struct {
 	Executable string
 	Build      string
 	Server     *config.ServerConfig
+	// Rules is the rule-set catalog a gated shed's policy is resolved from
+	// (one snapshot per state built).
+	Rules netrules.Catalog
 	// StopTimeout is how long a graceful stop waits for vfkit.
 	StopTimeout time.Duration
 }
@@ -1252,7 +1256,8 @@ func (f *fence) ctlSilent(rec *fenceRecord) error {
 // ---------------------------------------------------------------------------
 
 // buildState is the state for sh at gen: its mode, the rule sets resolved
-// from the current config as Firecracker resolves them (gated), the audit
+// from a snapshot of the rule-set catalog as Firecracker resolves them
+// (gated), the audit
 // switch, allow_cidrs (isolated only) and the resolvers. A gated policy that
 // cannot be resolved, or an unknown stored mode, gives none's state and says
 // why (policyErr): a shed is never given less than its mode refuses.
@@ -1271,23 +1276,30 @@ func (f *fence) buildStateGate(sh *config.Shed, gen uint64, ups []string) (helpe
 	case config.NetworkProfileIsolated:
 		return helper.ShedState{Generation: gen, Mode: helper.ModeIsolated, Identity: id, AllowCIDRs: srv.NetworkAllowCIDRs(), Upstreams: slices.Clone(ups)}, "", nil
 	case config.NetworkProfileGated:
-		r, err := srv.ResolveShedNetworkPolicy(sh)
+		if f.cfg.Rules == nil {
+			return none, "the server has no rule-set catalog", nil
+		}
+		pol, missing, err := f.cfg.Rules.Snapshot().ResolveShed(sh)
 		if err != nil {
 			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: %v", err), nil
 		}
-		if len(r.Missing) > 0 {
-			f.logf("Warning: vz-net: gated shed %s: rule sets %v are not in the config; they give it nothing", sh.Name, r.Missing)
+		raw, err := json.Marshal(pol)
+		if err != nil {
+			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: shed %s: encoding its policy: %v", sh.Name, err), nil
 		}
-		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: r.JSON, Audit: srv.GateAudit(), Upstreams: slices.Clone(ups)}
+		if len(missing) > 0 {
+			f.logf("Warning: vz-net: gated shed %s: rule sets %v are not in the config; they give it nothing", sh.Name, missing)
+		}
+		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: raw, Audit: srv.GateAudit(), Upstreams: slices.Clone(ups)}
 		var g *control.ShedGate
 		if f.gateAttach != nil {
 			if g = f.gateAttach(sh); g != nil {
 				// The shed's own gate credentials go into its policy (plan
 				// 045 P3), their values and its CA beside it.
 				if len(g.Credentials) > 0 {
-					pol := r.Policy
-					pol.Credentials = g.Credentials
-					raw, err := json.Marshal(pol)
+					withCreds := pol
+					withCreds.Credentials = g.Credentials
+					raw, err := json.Marshal(withCreds)
 					if err != nil {
 						return none, "its policy with its gate credentials does not encode", nil
 					}

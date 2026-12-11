@@ -53,6 +53,7 @@ import (
 	"github.com/charliek/shed/internal/gate/channel"
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/gatepath"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // InstanceEnv is the environment variable that carries the instance token
@@ -93,8 +94,9 @@ type Config struct {
 	// ServerName is the server's name: on the gate's command line, so a gate
 	// can be told to be this server's (R16).
 	ServerName string
-	// ServerConfig resolves the sheds' policies (control.BuildSetState).
-	ServerConfig *config.ServerConfig
+	// Rules is the rule-set catalog the sheds' policies are resolved from
+	// (control.BuildSetState): each push reads one snapshot of it.
+	Rules netrules.Catalog
 	// Build is the server's build (default channel.Build()); a gate of
 	// another build is replaced.
 	Build string
@@ -168,9 +170,9 @@ type Config struct {
 	MayStart func(uid uint32) error
 	// LookupUser resolves User (default os/user).
 	LookupUser func(name string) (uid, gid uint32, err error)
-	// BuildState builds a set_state (default control.BuildSetState with
-	// ServerConfig).
-	BuildState func(id, generation uint64, sheds []control.StateShed) (*control.BuiltState, error)
+	// BuildState builds a set_state from one snapshot of Rules (default
+	// control.BuildSetState).
+	BuildState func(snap *netrules.Snapshot, id, generation uint64, sheds []control.StateShed) (*control.BuiltState, error)
 	// Dial connects to the control socket (default channel.Dial).
 	Dial func(ctx context.Context, path string) (*channel.Conn, error)
 	// pin takes a handle on a process found in the process table (default:
@@ -279,6 +281,8 @@ func New(cfg Config) (*Supervisor, error) {
 		return nil, errors.New("gate supervisor: a path is missing")
 	case cfg.User == "":
 		return nil, errors.New("gate supervisor: no gate user")
+	case cfg.Rules == nil:
+		return nil, errors.New("gate supervisor: no rule-set catalog")
 	}
 	if cfg.Build == "" {
 		cfg.Build = channel.Build()
@@ -290,10 +294,7 @@ func New(cfg Config) (*Supervisor, error) {
 		cfg.LookupUser = lookupUser
 	}
 	if cfg.BuildState == nil {
-		sc := cfg.ServerConfig
-		cfg.BuildState = func(id, generation uint64, sheds []control.StateShed) (*control.BuiltState, error) {
-			return control.BuildSetState(sc, id, generation, sheds)
-		}
+		cfg.BuildState = control.BuildSetState
 	}
 	if cfg.Dial == nil {
 		cfg.Dial = channel.Dial
@@ -1170,7 +1171,7 @@ func (s *Supervisor) syncLocked(ctx context.Context) error {
 	}
 	if s.g == nil || s.g.failed || s.g.conn == nil || s.g.conn.Err() != nil {
 		// Check that the state can be sent before starting a gate for it.
-		if _, err := s.cfg.BuildState(0, s.gen+1, s.stateSheds()); err != nil {
+		if _, err := s.cfg.BuildState(s.cfg.Rules.Snapshot(), 0, s.gen+1, s.stateSheds()); err != nil {
 			return err
 		}
 		if err := s.ensureLocked(ctx); err != nil {
@@ -1197,15 +1198,18 @@ func (s *Supervisor) stateSheds() []control.StateShed {
 // pushLocked sends the whole state with a new generation and waits for the
 // acknowledgement. A stale generation (the gate applied a newer one, from an
 // earlier server) is answered once by reading the gate's generation and
-// sending again.
+// sending again. Every shed's policy, in each attempt, is resolved from one
+// snapshot of the rule-set catalog, taken here: a change to the catalog
+// while the push is under way is never half sent.
 func (s *Supervisor) pushLocked(ctx context.Context) error {
+	snap := s.cfg.Rules.Snapshot()
 	sheds := s.stateSheds()
 	for attempt := 0; ; attempt++ {
 		gen := s.gen + 1
 		var built *control.BuiltState
 		pctx, cancel := context.WithTimeout(ctx, s.cfg.AckTimeout)
 		res, err := s.g.conn.SetState(pctx, func(id uint64) ([]byte, *control.SetStateParams, error) {
-			b, err := s.cfg.BuildState(id, gen, sheds)
+			b, err := s.cfg.BuildState(snap, id, gen, sheds)
 			if err != nil {
 				return nil, nil, err
 			}

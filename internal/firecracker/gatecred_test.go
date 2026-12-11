@@ -19,6 +19,7 @@ import (
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // gcredClient is a client with a fake gate and a fence, whose server has a
@@ -31,6 +32,7 @@ func gcredClient(t *testing.T) (*Client, *fakeGate, *config.FirecrackerConfig) {
 		"apis":  {Allow: []config.RuleEntryConfig{{Host: "api.example.test"}}},
 		"paths": {Allow: []config.RuleEntryConfig{{Host: "docs.example.test", Paths: []string{"/v1/*"}}}},
 	}}}
+	c.rules = netrules.Static(c.serverCfg)
 	c.gcred = newGateCredentials(c)
 	g := &fakeGate{}
 	c.gate = g

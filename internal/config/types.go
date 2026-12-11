@@ -321,14 +321,14 @@ type Shed struct {
 	NetworkProfile string `json:"network_profile,omitempty" yaml:"network_profile,omitempty"`
 	// NetworkRules are the rule-set names a gated shed was created with,
 	// fixed at create (sorted, each once). The shed stores names, never the
-	// rules: its policy is resolved from the server's config when it starts.
+	// rules: its policy is resolved from the server's rule sets when it starts.
 	// Empty for every other mode.
 	NetworkRules []string `json:"network_rules,omitempty" yaml:"network_rules,omitempty"`
 	// NetworkRulesServer are the names among NetworkRules that were the
 	// server's own sets (network.rule_sets), not built-in ones, when the
 	// shed was created. Such a name resolves only to the server's own set:
 	// if that set is removed, the name gives nothing, never the built-in of
-	// the same name (ResolveShedNetworkPolicy). Kept by the backend in the
+	// the same name (ShedRuleSet). Kept by the backend in the
 	// shed's metadata (network_rules_server); not on the API record.
 	NetworkRulesServer []string `json:"-" yaml:"-"`
 	// NetworkRulesMissing are the names among NetworkRules that the server

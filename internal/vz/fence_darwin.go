@@ -38,6 +38,7 @@ func (c *Client) initFence() {
 		VsockPorts:  c.vsockPorts(),
 		Executable:  exe,
 		Server:      c.serverCfg,
+		Rules:       c.rules,
 		StopTimeout: c.cfg.StopTimeout.Duration(),
 	})
 	f.shedInfo = c.fenceShedInfo
