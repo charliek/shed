@@ -360,6 +360,8 @@ Fields like `ip_address`, `cpus`, `memory_mb`, `pid`, `rootfs_path`, `project_mo
 | `network_profile` | string | `open`, `isolated`, `gated` or `none` (a [network mode](network.md)), fixed at create. A shed created before network profiles existed reports `open`. See [Security › Network profiles](security.md#network-profiles). |
 | `network_rules` | array | The rule-set names a `gated` shed was created with, sorted; omitted for any other mode. Names, never entries: read the entries from [`GET /api/sheds/{name}/network`](#get-apishedsnamenetwork) |
 | `network_rules_missing` | array | The names among `network_rules` that the server no longer has: they give the shed nothing. Omitted when none |
+| `network_rules_organization` | array | The rule-set names the shed holds that the account service published, sorted. Only a server linked to an account service ([`auth.directory`](configuration.md#users-from-an-account-service)) sends it; omitted when none. `network_rules` holds the operator and built-in names, so the shed's sets are the union ([Network](network.md#where-a-sets-name-comes-from)) |
+| `network_outside_settings` | bool | `true` when the shed is outside the organization's [settings for people](network.md#what-a-person-is-held-to): it runs as launched, and recreating it is the way in. Computed on read; linked servers only, omitted otherwise |
 | `isolation` | string | The isolation in force for this shed: `none` (its profile is `open`), `firewall` (`isolated`, `gated` or `none`, held by firewall rules the server installs on its own host: Firecracker) or `topology` (`isolated`, held by the network giving the shed no route to another shed or to the server's private network: [remote](remote-backend.md)). It fails closed: an `isolated` shed on a backend that cannot hold isolation now reports `none` (a remote server whose `firewall` config admits more than the server), never the profile's name. It names the kind of isolation the server's configuration provides; it is not a live check that the network isolates the shed at this moment. A client that requires isolation reads this member, not `network_profile`, and treats a record without it (an older server) as not isolated. |
 | `arch` | string | The guest's CPU architecture, `amd64` or `arm64`. Firecracker and VZ: the host's. Remote: the architecture of the shed's size in the account service's catalog, stored at create. |
 | `cloud` | object | Remote only (advertised by `lease`): the shed's machine as the account service reported it. See [The `cloud` object](#the-cloud-object). Present on every remote record from its first, and never on another backend's. |
@@ -514,8 +516,10 @@ Without the `Accept: text/event-stream` header, the endpoint behaves synchronous
 | 400 | `INVALID_NETWORK_PROFILE` | `network` is not one of the four modes |
 | 400 | `INVALID_NETWORK_RULES` | `network_rules` came with a mode other than `gated`, names a set the server does not have, holds a malformed name, or resolves to more than 1,024 entries. A service client is told only about a malformed name; a well-formed one is compared with its own sets (`403 POLICY_VIOLATION`) |
 | 400 | `NETWORK_RULES_REQUIRED` | A `gated` create named no `network_rules` and the server has no `network.default_rules` (a service client's `policy.rules` counts) |
-| 403 | `FORBIDDEN` | A user who is not an admin asked for an admin-only field (`admin only: local_dir`, and the like), or `from_snapshot` names another user's snapshot as an admin |
+| 403 | `FORBIDDEN` | A user who is not an admin asked for an admin-only field (`admin only: local_dir`, and the like), or `from_snapshot` names another user's snapshot as an admin; on a server that has received published rules, a person who is no longer in the account service's list |
 | 403 | `POLICY_VIOLATION` | Service clients only: the request breaks the client's policy; the message names the client and the rule |
+| 403 | `NETWORK_MODE_NOT_ALLOWED` | A person's create gets a mode the organization's [settings for people](network.md#what-a-person-is-held-to) do not allow (`modes`). Linked servers that have received published rules |
+| 403 | `NETWORK_RULES_NOT_ALLOWED` | A person's create names a rule set the organization did not publish, while its settings say `published_rule_sets_only` |
 | 404 | `SNAPSHOT_NOT_FOUND` | `from_snapshot` names a snapshot that does not exist or that the caller may not see |
 | 409 | `SHED_ALREADY_EXISTS` | A shed with that name exists, whoever it belongs to |
 | 422 | `NETWORK_PROFILE_UNSUPPORTED` | A mode the backend does not enforce (`isolated`, `gated` or `none` on a VZ server built without the network helper, such as the `darwin/amd64` build; `gated` or `none` on a remote server). The message names the modes the backend does enforce |
@@ -524,8 +528,9 @@ Without the `Accept: text/event-stream` header, the endpoint behaves synchronous
 | 422, 503, 403, 409 | the [cloud codes](#cloud-error-codes) | Remote: the account service refused the create, or could not be asked |
 | 500 | `CLONE_FAILED` / `BACKEND_ERROR` | Backend or clone failure |
 | 503 | `NETWORK_ENFORCEMENT_UNAVAILABLE` | The server could not install or keep the firewall rules an `isolated`, `gated` or `none` shed needs (including while its start-up rebuild is held), or could not run the gate for a `gated` shed (no `shed-gate` binary or user, the gate not holding the server's state), so it refused to create it. The message gives the reason |
+| 503 | `NETWORK_SETTINGS_UNKNOWN` | The server has received published rules and does not know the settings in force now: its list of people is not trusted (never pulled, or its trust time ended), or the last pull's rules were refused and none are kept. A person's create waits for a good pull. Never an answer to a start that finds the shed's own settings known |
 
-The network refusals are checked in a fixed order, and the first is the answer: the mode's name (`400 INVALID_NETWORK_PROFILE`), then the rule sets (`400 INVALID_NETWORK_RULES`, then `400 NETWORK_RULES_REQUIRED`), then whether the backend enforces the mode (`422 NETWORK_PROFILE_UNSUPPORTED`), then, for a service client, its policy (`403 POLICY_VIOLATION`). `503 NETWORK_ENFORCEMENT_UNAVAILABLE` comes last, before any VM work: for a streamed create it is a plain JSON error, not an `error` event.
+On a linked server a person's create is checked against the organization's settings in [its own order](network.md#the-create-order), which replaces the order below. The network refusals are checked in a fixed order, and the first is the answer: the mode's name (`400 INVALID_NETWORK_PROFILE`), then the rule sets (`400 INVALID_NETWORK_RULES`, then `400 NETWORK_RULES_REQUIRED`), then whether the backend enforces the mode (`422 NETWORK_PROFILE_UNSUPPORTED`), then, for a service client, its policy (`403 POLICY_VIOLATION`). `503 NETWORK_ENFORCEMENT_UNAVAILABLE` comes last, before any VM work: for a streamed create it is a plain JSON error, not an `error` event.
 
 With SSE streaming, a refusal that happens before streaming starts
 (validation, policy, network profile) is the ordinary JSON error above; a
@@ -720,6 +725,10 @@ moved between users, and snapshots cannot be assigned.
 | 404 | `SHED_NOT_FOUND` | No such shed, or it was deleted and created again since it was looked up |
 | 409 | `SHED_ALREADY_ASSIGNED` | The shed has a user or a service client |
 | 409 | `SHED_HOST_RESOURCES` | The shed carries host directories or a server-mount selection that is not explicitly empty: assigning it would hand those to its new user. Recreate it without them (`--mounts none`). On Firecracker and VZ a shed stored before mount selection existed counts as carrying server mounts. |
+| 409 | `SHED_NOT_STOPPED` | A server that has received published rules does not assign a **running gated** shed to a person: its policy at the gate would change hands live. Stop it first (`shed <name> is running with network gated: stop it first, then assign it`) |
+| 409 | `NETWORK_OUTSIDE_SETTINGS` | The shed's mode or rule sets are outside the organization's settings for the person it would go to. Recreate it |
+| 403 | `FORBIDDEN` | (besides the admin check) the person is not in the account service's list, on a server that has received published rules |
+| 503 | `NETWORK_SETTINGS_UNKNOWN` | The server has received published rules and does not know the settings in force now |
 
 On Firecracker and VZ the new user is written to disk before the answer, and a
 running shed's credential requests go to the new user's machine from then on.
@@ -1019,6 +1028,24 @@ The rule sets this server offers. Any signed-in person. A service client may not
 | `rule_sets[].allow` | array | The entries, as configured: `host`, `ports` when given (absent means 80 and 443), and `paths` and `methods` when given ([see Network](network.md#paths-and-methods)). Never null |
 | `default_rules` | array | `network.default_rules`; empty when none |
 | `audit` | bool | `network.gate.audit` |
+| `rule_sets[].origin` | string | `organization` (published by the account service), `operator` (`network.rule_sets`) or `built_in`. **Linked servers only** |
+| `people` | object or null | **Linked servers only.** The settings in force for people: `modes`, `default_mode`, `default_rule_sets` and `published_rule_sets_only`, each omitted when the organization gave none. `null` when nothing is published |
+| `revision` | integer | **Linked servers only.** The revision of the published rules in force; `0` when none |
+
+A server linked to an account service adds `origin`, `people` and `revision`. Every other server's answer has none of them, never as `null` and never empty, and is the same bytes as before they existed. A linked server's:
+
+```json
+{
+  "rule_sets": [
+    {"name": "acme", "built_in": false, "origin": "organization", "allow": [{"host": "acme.example.test"}]},
+    {"name": "github", "built_in": true, "origin": "built_in", "allow": [{"host": "github.com"}]}
+  ],
+  "default_rules": [],
+  "audit": false,
+  "people": {"modes": ["gated", "isolated"], "default_mode": "gated", "default_rule_sets": ["acme"], "published_rule_sets_only": true},
+  "revision": 4
+}
+```
 
 ### GET /api/sheds/{name}/network
 
@@ -1051,7 +1078,10 @@ One shed's network status. The shed's user, an admin, or the service client that
 | `policy_error` | string | Present when the shed's sets cannot be turned into a policy (more than 1,024 entries): the gate is given none and the shed reaches nothing. Also present when the stored mode is not one the server knows: the shed is fenced as `none` until its record is repaired |
 | `gate` | object | For a running gated shed on a server that runs a gate: `state` is `loaded`, `refused` (with `reason`: the gate refused the shed's policy; the shed is closed) or `down` (the gate does not hold the server's state: it is not running, is restarting or did not acknowledge; the shed is closed) |
 | `gate_credentials` | array | The shed's [gate credentials](../guides/credentials-at-the-gate.md), omitted when it has none: `name`, `hosts`, `state` (`held`, `missing`, `placeholder_only`, `host_not_allowed` or `ca_not_installed`), `reason` (`source_offline` for a missing value) and `not_allowed`, the hosts of `hosts` its rule sets do not allow on 443. Never a value or a placeholder. A client shows an unknown `state` as it is |
-| `fence` | object | For a running shed that is not `open`, on a server that enforces network modes (Firecracker): the host rules' state. `state` is `open` (its rules are applied and verified and its TAP is up) or `closed` (the shed has no network for now), with `reason`, a code for this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for), `tap_down` (its TAP is down for now, for example a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name) or `fence_unverified` (the server's rules are not applied and verified). A client words the code and shows an unknown one as it is; the details are only in the server's log. A closed shed is never unguarded. A client reads an unknown `state` as closed. Added in v0.14; older servers omit it |
+| `fence` | object | For a running shed that is not `open`, on a server that enforces network modes (Firecracker): the host rules' state. `state` is `open` (its rules are applied and verified and its TAP is up) or `closed` (the shed has no network for now), with `reason`, a code for this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for), `tap_down` (its TAP is down for now, for example a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name), `fence_unverified` (the server's rules are not applied and verified) or `rules_not_applied` (the organization's published rules changed and are not applied to this shed yet; added in v0.16). A client words the code and shows an unknown one as it is; the details are only in the server's log. A closed shed is never unguarded. A client reads an unknown `state` as closed. Added in v0.14; older servers omit it |
+| `rule_sets[].origin` | string | **Linked servers only.** `organization`, `operator` or `built_in`: who gave the name its set. The shed's sets are the union of its three stored lists |
+| `outside_settings` | bool | **Linked servers only.** `true` when the shed is outside the organization's settings for people: it runs as launched; recreate it. Omitted otherwise |
+| `ca_missing` | bool | **Linked servers only.** `true` when the shed is running and gated, its rules now terminate a host, and no CA is held for it: that host is refused until the shed's next start. Omitted otherwise |
 
 ### GET /api/sheds/{name}/network/log
 
@@ -1818,6 +1848,11 @@ fingerprint.
 | `directory.copy`, `copy_error` | The kept copy: `none`, `kept`, `unused`, `not-written` or `stale-on-disk`, and why it is not kept |
 | `directory.skipped[]` | Entries the server does not answer for: `name` (the service's text), `reason` (a code: `duplicate-member`, `malformed`, `invalid-name`, `duplicate-name`, `duplicate-key`, `no-usable-key`, `local-admin-name`, `local-admin-key`, `service-client-name`) and `description` |
 | `directory.expired_local_admins` | Present when every key of every local admin has expired: their names |
+| `directory.rules` | The [published rules](network.md#rules-published-by-the-account-service) this server holds. Always present on a directory server |
+| `directory.rules.state` | `none` (nothing published is held), `in_force` (the trusted list holds rules), `not_trusted` (rules were received and the list is not trusted: people's sheds do not launch), `refused` (the last pull was refused for its `rules`; the rules kept are still enforced) or `marker` (the refusal marker exists: people's sheds do not launch) |
+| `directory.rules.revision`, `sets` | The revision of the rules of the trusted list (omitted when none) and how many rule sets they hold |
+| `directory.rules.revision_accepted`, `revision_in_force`, `stated_version` | The revision this server has accepted (its kept copy's, or the marker's after a trust end), the one every backend has acknowledged (`0`: none), and the rules version this server states on each pull |
+| `directory.rules.received`, `marker_reason`, `refused` | Whether the server has received published rules; the marker's reason (`rules_refused:<code>`, `trust_ended`, `copy_not_written`, or `marker_unusable` when it cannot be read; omitted with no marker); and the last refusal's code, `rules_refused:<code>` (omitted after an accepted pull) |
 
 **Errors:**
 

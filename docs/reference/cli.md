@@ -314,7 +314,7 @@ shed create <name> [flags]
 | `--add-dir` | | None | Mount an additional local host directory at `~/<basename>` as a reference sibling. Repeatable. Requires `--local-dir`. Admin only on a server with users. |
 | `--mounts` | | `all` | Which server mounts (the server config's `mounts:`) the shed gets: `all`, `none`, or a comma-separated list of mount names (`claude,gh`). Stored with the shed and applied on every start. `none` and a list need a server that advertises `mount_selection`; the CLI refuses them before creating anything otherwise. On a server with users, server mounts are for admins: for a user who is not an admin `all` gives none, and a named mount is refused. A `gated` shed gets no server mounts unless they are named: `all` (or the flag omitted) means none for an admin, also when the server's default mode is gated and `--network` is not given, and `--network gated --mounts all` is refused (name the mounts). |
 | `--network` | | Server default (`open`) | [Network mode](network.md): `open` (no restrictions), `isolated` (the internet only: no host, LAN, tailnet or other sheds), `gated` (only the hosts in its rule sets; Firecracker and VZ on Apple Silicon) or `none` (no network at all; Firecracker and VZ on Apple Silicon). Fixed for the shed's life. `isolated` needs a server that advertises `network_profiles` (Firecracker, VZ on Apple Silicon, or a [remote](remote-backend.md) server) and `gated` and `none` one that advertises `network_modes`; the CLI refuses them before creating anything otherwise. A backend that does not enforce the mode answers `422 NETWORK_PROFILE_UNSUPPORTED`. See [Network](network.md). |
-| `--rules` | | Server's `network.default_rules` | Rule sets a `gated` shed gets, comma-separated (`github,packages`); see `shed network rules` for the names. Goes only with `--network gated` (or a server whose default mode is `gated`), and needs a server that advertises `network_rules`; the CLI refuses it before creating anything otherwise. With no `--rules` and no server default, a gated create is refused (`NETWORK_RULES_REQUIRED`). Fixed for the shed's life |
+| `--rules` | | Server's `network.default_rules` (a person on a server with [published rules](network.md#rules-published-by-the-account-service): the organization's `default_rule_sets`; when it gives none and `published_rule_sets_only` is false, the server's `network.default_rules` apply, and with `published_rule_sets_only` true, none) | Rule sets a `gated` shed gets, comma-separated (`github,packages`); see `shed network rules` for the names. Goes only with `--network gated` (or a server whose default mode is `gated`), and needs a server that advertises `network_rules`; the CLI refuses it before creating anything otherwise. With no `--rules` and no server default, a gated create is refused (`NETWORK_RULES_REQUIRED`). Fixed for the shed's life |
 | `--no-provision` | | `false` | Skip the install hook (recorded as skipped, so `shed provision` does not run it later). [Credential delivery](delivery.md) still runs. |
 | `--sync-profile` | | `default` | Profile to sync after creation |
 | `--no-sync` | | `false` | Skip syncing default profile |
@@ -441,7 +441,7 @@ mcp-test      firecracker  stopped  -                               -           
 | `IMAGE` | Cloud sheds only, after `LEASE`: the image the machine was made from. |
 | `UPTIME` | For a running cloud shed, the time since its machine's last start, as the account service reports it. |
 
-With `-vv`, each shed is displayed as a grouped key-value detail view with network, resources, and runtime sections, plus `Owner:`, `User:` (when it has one), `Server Mounts:` and `Network:` lines. A gated shed also gets a `Rule Sets:` line (its sets), and a `Warning:` line when the server no longer has one of them (those names give the shed nothing; see [Network](network.md#a-rule-set-the-server-no-longer-has)). A cloud shed also gets a `Cloud:` block:
+With `-vv`, each shed is displayed as a grouped key-value detail view with network, resources, and runtime sections, plus `Owner:`, `User:` (when it has one), `Server Mounts:` and `Network:` lines. A gated shed also gets a `Rule Sets:` line (its sets; on a server linked to an account service the names it published are marked `(organization)`: `github, acme (organization)`), and a `Warning:` line when the server no longer has one of them (those names give the shed nothing; see [Network](network.md#a-rule-set-the-server-no-longer-has)). A shed outside the organization's settings for people (any mode) gets `Warning:        outside the organization's settings for people: recreate it` ([Network](network.md#what-a-person-is-held-to)). A cloud shed also gets a `Cloud:` block:
 
 ```text
 Cloud:
@@ -686,6 +686,7 @@ Last attempt:     2026-11-17T10:00:00Z, failed
 Last error:       directory: unavailable (HTTP 503) "UNAVAILABLE": "try later"
 Next attempt:     2026-11-17T10:15:00Z
 Kept copy:        kept
+Rules:            revision 7 in force (accepted 7), 3 sets; this server states version 1
 
 Users:
   USER   ADMIN  SOURCE
@@ -704,8 +705,22 @@ Skipped entries (1):
 | `Trusted until` | The end of the list's trust time; while it is trusted, about how long is left by this machine's clock (the server's state is what counts) |
 | `Last attempt`, `Last error`, `Next attempt` | The last pull, why it failed, and when the next is due (`due now` when none is scheduled) |
 | `Kept copy` | `kept`, `none`, `unused` (the copy found at start failed a check), `not-written` (the last good pull's copy could not be written; the old one was removed) or `stale-on-disk` (a copy that must not be used could not be removed), with why in brackets |
+| `Rules` | The [published rules](network.md#rules-published-by-the-account-service) this server holds, in one of the forms below |
 | `Users` | `SOURCE` is `local` for a local admin, `directory` for a list user, `config` on a server with `auth.users`. A name from the service is quoted |
 | `Skipped entries` | The list's entries the server does not answer for, each quoted with its reason |
+
+`Rules` is one of:
+
+| Line | Meaning |
+|------|---------|
+| `none published` | No rules are held, and the server has received none |
+| `revision 7 in force (accepted 7), 3 sets; this server states version 1` | The trusted list holds revision 7, and every backend has applied it. Before that, `revision 7 accepted, not yet in force` |
+| `not trusted: people's sheds do not launch` | Rules were received and the list is no longer trusted |
+| `refused (rules_refused:entry); revision 7 kept and enforced` | The last pull's `rules` was refused (the code after the colon is the contract's: `json`, `member`, `version`, `revision`, `set_name`, `set_count`, `entry_count`, `entry`, `mode`, `default_mode`, `default_rule_sets`) and the kept rules go on being enforced |
+| `refused (rules_refused:entry), no rules kept: people's sheds do not launch (rules-refused.json)` | A first document was refused: people's creates, starts and assigns are `503` until a good pull |
+| `trust ended at revision 7: people's sheds do not launch until a good pull` | The list's trust time ended while rules were held |
+| `revision 7 accepted but its kept copy was not written: people's sheds do not launch until a good pull` | The copy could not be written; a restart forgets the revision |
+| `its refusal marker (rules-refused.json) cannot be read: people's sheds do not launch` | The marker exists but cannot be read, so the server behaves as if it records a refusal |
 
 A warning line follows the table when every key of every local admin has
 expired. Text that came from the account service is quoted, and control
@@ -946,7 +961,25 @@ SET      SOURCE       HOST             PORTS
 widgets  this server  api.example.test  443; paths /v1/widgets/*, /v1/status; methods GET, POST
 ```
 
-`SOURCE` is `built in`, `this server`, or `this server (replaces the built-in set)`. With audit on, an `Audit:` line says so. `--json` prints the [`GET /api/network/rules`](api.md#get-apinetworkrules) document.
+`SOURCE` is `built in`, `this server`, or `this server (replaces the built-in set)`. With audit on, an `Audit:` line says so.
+
+On a server linked to an account service, `SOURCE` also has `published by the account service`, an `ORIGIN` column follows it (`organization`, `operator` or `built_in`), and when rules are published a `People` block precedes the table:
+
+```text
+Default rule sets: ops
+People (published rules, revision 4):
+  Modes:               gated, isolated
+  Default mode:        gated
+  Default rule sets:   acme
+  Rule sets:           published ones only
+
+SET     SOURCE                            ORIGIN        HOST               PORTS
+acme    published by the account service  organization  acme.example.test  80, 443
+github  built in                          built_in      github.com         80, 443
+ops     this server                       operator      ops.example.test   8443
+```
+
+`Modes` says `any the server enforces` when the organization named none, and a line is left out when its setting is absent. Any other server prints none of this: the output is as above. `--json` prints the [`GET /api/network/rules`](api.md#get-apinetworkrules) document.
 
 ### shed network show
 
@@ -972,7 +1005,21 @@ github   github.com                 80, 443
 ...
 ```
 
-`Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. `Credential:` has one line per gate credential: its name, its hosts and its state, never a value. The states are `held`, `missing` with a reason in parentheses (`source offline`, `the source answered, but the gate did not take the values`, `withheld from the gate: the shed's user could not be checked against the user list`, or `not asked for` after a start by a script key or a service client), `placeholder only (the shed is not gated: nothing swaps it)`, `host not allowed` (the shed's rule sets allow none of its hosts on 443) and `CA not installed`; where some hosts are allowed and others are not, the line ends with `host not allowed:` and the others. See [Credentials at the gate](../guides/credentials-at-the-gate.md#shed-network-show). A shed that is not gated shows its mode, while it runs the fence, and any gate credential (as `placeholder only`). `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
+`Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`, `rules_not_applied`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. `Credential:` has one line per gate credential: its name, its hosts and its state, never a value. The states are `held`, `missing` with a reason in parentheses (`source offline`, `the source answered, but the gate did not take the values`, `withheld from the gate: the shed's user could not be checked against the user list`, or `not asked for` after a start by a script key or a service client), `placeholder only (the shed is not gated: nothing swaps it)`, `host not allowed` (the shed's rule sets allow none of its hosts on 443) and `CA not installed`; where some hosts are allowed and others are not, the line ends with `host not allowed:` and the others. See [Credentials at the gate](../guides/credentials-at-the-gate.md#shed-network-show). A shed that is not gated shows its mode, while it runs the fence, and any gate credential (as `placeholder only`). `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
+
+On a server linked to an account service, each set in `Rule sets:` names who gave it (`acme (published by the account service)`, `ops (this server)`), and two lines can appear:
+
+```text
+Shed:       box (created 2026-11-14 09:00:00)
+Mode:       gated: only the hosts in its rule sets
+Settings:   outside the organization's settings for people (it runs as launched): recreate it
+Rule sets:  acme (published by the account service), ops (this server)
+Reaches:    only the hosts in its rule sets
+Gate:       loaded
+CA:         missing: a host its rules now terminate has no CA, so it is refused: restart the shed
+```
+
+`Settings:` says the shed is outside the organization's [settings for people](network.md#what-a-person-is-held-to); it keeps running as launched, and recreating it is the way in. `CA:` says a host the published rules now terminate has no CA in this running shed ([Network](network.md#a-change-reaches-running-sheds)). A closed fence whose reason is `rules_not_applied` reads `the organization's published rules are not applied to it yet`.
 
 ### shed network log
 

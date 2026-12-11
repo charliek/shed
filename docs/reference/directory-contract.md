@@ -52,6 +52,33 @@ reader ignores members it does not know. How shed applies the list (local
 admins, skipped entries, the trust time) is in [Security › Users from an
 account service](security.md#users-from-an-account-service).
 
+## Rules, version 1
+
+The directory answer's `rules` member lets an organization publish network
+rules for the people the service lists: named rule sets, and settings for
+people (the modes they may choose, their defaults, and whether they may name
+only published sets). The service resolves them for each server. **The text
+is in [`v1/CONTRACT.md`, "Rules, version 1"](https://github.com/charliek/shed/blob/main/tests/directory-contract/v1/CONTRACT.md)**,
+not here. What it covers:
+
+| Part | What it settles |
+|------|-----------------|
+| The request headers | `X-Shed-Rules-Version` (the version a server enforces), `X-Shed-Rules-Revision-Accepted` and `X-Shed-Rules-Revision-In-Force`, sent on every pull |
+| The member | `version`, `revision`, `rule_sets`, `people`; read strictly (an unknown, repeated or `null` member refuses it) |
+| Entries and limits | The host, ports, paths and methods an entry may name, and the bounds (64 sets, 256 entries each, 1,024 resolved defaults) |
+| The version-1 boundary | How a reader that states 1 treats a body with no `rules`, a version 0, a bad version or a higher one |
+| What the service sends | No document: version 0 to everyone. A document: version 1 to a server that states 1, and the people withheld from one that states 0. The empty document (after a clear): version 1 with nothing in it, or the legacy body for a server that states 0 |
+| A client and the rules | One kept copy with the users; the accepted revision; a client never goes back to a lower revision; settings are unknown after a refused first document; `503 RULES_SERVER_AHEAD` is a failed refresh |
+| The rules corpus | `v1/fixtures/rules/`: accepted and refused members with the refusal's code |
+
+A server states version 1 (shed 0.16 and later); a server that states 0 or
+sends no headers is answered as before, except that the people are withheld
+while rules are published
+([Upgrading](../upgrades/v0.15-to-v0.16.md#rules-from-the-account-service)). How
+shed enforces what it receives is in [Network › Rules published by the account
+service](network.md#rules-published-by-the-account-service), and the set-up in
+[Rules from the account service](../guides/rules-from-the-account-service.md).
+
 ## How shed holds itself to it
 
 The contract is checked by Go tests, not by a pytest suite:
@@ -118,6 +145,8 @@ operator controls is read from the control directory on each request:
 | `users.json` | The list as served: `[{"name", "admin", "keys": [{"key", "label", "expires"?}]}]`, `expires` an RFC 3339 instant. Missing, every lookup fails (never an empty list) |
 | `codes` | One `<server name> <code>` per line; each code is spent once, in memory |
 | `disabled` | One client id per line: those servers are refused (their sign-in, and the directory with `403 SERVER_DISABLED`). A code for a server name whose enrolment is not disabled is refused with `409 SERVER_NAME_IN_USE` |
+| `rules.json` | The organization's rules as `{"revision": N, "document": {"rule_sets", "people", "servers"?}}`, checked against the contract like a service would before it publishes. Missing (and no `rules-member.json`), nothing is published |
+| `rules-member.json` | The `rules` member to serve, byte for byte (for a test of a client's refusals). It wins over `rules.json` |
 | `outage` | Present: every lookup fails as in a storage outage (`/v1` answers `503 UNAVAILABLE`, the token endpoint `503 server_error`) |
 
 The directory and each file must not be writable by group or others, and
