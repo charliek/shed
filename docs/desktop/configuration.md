@@ -159,10 +159,13 @@ stream read it with the CLI's value rule:
   error instead of an `ssh` that quietly tries your other keys; it is not checked again for a
   connection a tunnel that is already open makes later, for the local commands that only close
   a shared connection, or when a terminal runs a command the app built for it earlier.
-- **A stored token is never used for the entry.** A `control_token` in `config.yaml` is not
-  sent (`entry "buildbox" cannot be used: it holds a control token …; the token was not sent.
-  Enrol it again: shed server update buildbox --refetch`), and neither is a
-  `credentials_token`.
+- **An entry has two usable modes, `auth_mode: mtls` and `auth_mode: open`.** An entry with no
+  `auth_mode`, or any other value (including `token`, from a server in the removed token mode,
+  and an open entry written before v0.16), is refused with its name (`server entry "buildbox"
+  records no auth mode this client can use (no auth_mode): the server and client versions do not
+  match. Remove it and add it again …`), and nothing is dialled. A `control_token` or
+  `credentials_token` key is never read: the app ignores it. An `open` entry presents no
+  credential and makes no attempt to obtain one.
 - **An entry the app cannot read exactly is never read as "no key".** The app reads a server
   entry only when each line in it is a plain `key: value` (a plain or quoted key and a plain or
   quoted value, on one line). An entry with any other line (an explicit `? key`, the fields as a

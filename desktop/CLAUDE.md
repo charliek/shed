@@ -165,9 +165,14 @@ the harness cells for the source rows and delivery live in `desktop/tools/shedte
 
 ## mTLS credentials
 
-The app can drive a `shed-server` running `auth.mode: mtls` (client
-certificates instead of bearer tokens — see the root `docs/reference/
-security.md#mtls-mode`) through the Rust core's credential provider.
+The app drives a `shed-server` in one of two modes, and a stored entry says which
+with `auth_mode`: `mtls` (a client certificate, through the Rust core's credential
+provider; see the root `docs/reference/security.md#mtls-mode`) or `open` (loopback
+only: no credential, no mint attempt, no SSH round trip for one). There is no
+bearer-token mode: an entry with no `auth_mode`, or any other value, is refused
+by name (the server and client versions do not match) and nothing is dialled.
+A bootstrap bundle is usable only when it is `mtls`. A request on an mtls entry is
+never sent without a usable, pinned-TLS certificate.
 
 The private key is generated inside the Rust core's credential provider; only
 the CSR goes to the minter (`shed_desktop_core::control_mint`: `shed-source`'s

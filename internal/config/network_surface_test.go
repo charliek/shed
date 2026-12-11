@@ -81,7 +81,7 @@ func TestValidateBindAddress(t *testing.T) {
 		{"mtls mode tailnet ip ok", ServerConfig{BindAddress: "100.64.0.1", Auth: mtlsAuth}, ""},
 		// A hand-built config naming the removed token mode is not enforced,
 		// so it gets the open-mode rule (validateAuth refuses the mode itself).
-		{"removed token mode 0.0.0.0 rejected", ServerConfig{BindAddress: "0.0.0.0", Auth: &AuthConfig{Mode: AuthModeToken}}, "mtls"},
+		{"removed token mode 0.0.0.0 rejected", ServerConfig{BindAddress: "0.0.0.0", Auth: &AuthConfig{Mode: "token"}}, "mtls"},
 		// Format validation runs before the mode gate, so a malformed bind is
 		// rejected in every mode (it would otherwise fail cryptically at net.Listen).
 		{"malformed ip rejected", ServerConfig{BindAddress: "127.0.0.l"}, "invalid bind_address"},
@@ -224,7 +224,7 @@ func TestValidateAuth(t *testing.T) {
 		{"valid github user ok", &AuthConfig{Mode: AuthModeMTLS, SSH: &SSHAuthConfig{Mode: SSHAuthEnforce, GitHubUsers: []string{"charliek"}}}, ""},
 		{"malformed github user rejected", &AuthConfig{Mode: AuthModeMTLS, SSH: &SSHAuthConfig{Mode: SSHAuthEnforce, GitHubUsers: []string{"bad user!"}}}, "github_users"},
 		{"invalid auth.mode rejected", &AuthConfig{Mode: "secur"}, "must be open or mtls"},
-		{"removed token auth.mode rejected", &AuthConfig{Mode: AuthModeToken}, "use auth.mode: mtls"},
+		{"removed token auth.mode rejected", &AuthConfig{Mode: "token"}, "use auth.mode: mtls"},
 		{"removed secure auth.mode rejected", &AuthConfig{Mode: "secure"}, "use auth.mode: mtls"},
 		{"open auth.mode ok", &AuthConfig{Mode: AuthModeOpen}, ""},
 		{"mtls + ssh enforce ok", &AuthConfig{Mode: AuthModeMTLS, SSH: &SSHAuthConfig{Mode: SSHAuthEnforce}}, ""},

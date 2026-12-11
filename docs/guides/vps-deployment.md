@@ -66,7 +66,9 @@ auth.mode: mtls requires at least one SSH key source (auth.users, or auth.ssh.gi
     `auth.mode: token` (and its older spelling `secure`) was removed in
     v0.10.0: a config that names it fails to load with a message naming
     `mtls`, rather than starting open. Switch it to `auth.mode: mtls`; every
-    client since v0.8.1 re-enrolls with a certificate on its next request.
+    client of v0.8.1 to v0.15 re-enrolls with a certificate on its next request;
+    a v0.16 client refuses its old token entry until you remove and add it
+    again ([upgrade guide](../upgrades/v0.15-to-v0.16.md#clients-hold-two-entry-modes-mtls-and-open)).
     Callers that used a bearer token directly (`curl`, scripts, CI) must
     present a client certificate, or become a [service
     client](orchestrated-sheds.md).

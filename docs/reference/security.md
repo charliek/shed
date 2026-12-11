@@ -1403,7 +1403,7 @@ open:
 
 | Removed | Replacement |
 |---------|-------------|
-| `auth.mode: token` (bearer tokens minted over `_bootstrap`) | `auth.mode: mtls`. Every client since v0.8.1 re-enrolls with a certificate on its next request. |
+| `auth.mode: token` (bearer tokens minted over `_bootstrap`) | `auth.mode: mtls`. A client of v0.8.1 to v0.15 re-enrolls with a certificate on its next request; a v0.16 client refuses its old token entry until it is removed and added again. |
 | `auth.mode: secure` (the older spelling of `token`) | `auth.mode: mtls`. |
 | `allow_insecure_exposure` (an open server off loopback), with any value | An open server is loopback only; use `auth.mode: mtls` to reach the server from other hosts. |
 
@@ -1411,8 +1411,8 @@ Also new in v0.10.0: an unknown or differently cased key anywhere under `auth`
 fails config load (before, `auth: {Mode: mtls}` was ignored and the server
 started open), and so does a top-level key that matches a known one only when
 case is ignored (`Auth:`, `Bind_Address:`). The server holds no bearer-token
-code: an `Authorization` header is never read. The clients still speak the
-token protocol to servers older than v0.10.0. The [v0.9.0 → v0.10.0 upgrade
+code: an `Authorization` header is never read. Clients no longer speak the
+token protocol (v0.16). The [v0.9.0 → v0.10.0 upgrade
 guide](../upgrades/v0.9.0-to-v0.10.0.md) takes a server of any mode across.
 
 ## Removed earlier

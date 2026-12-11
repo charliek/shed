@@ -36,7 +36,11 @@ shedctl (no internal deps)
   `fixtures/network/`; a log line that does not decode is dropped), `sse`,
   `create`, `tls`, `token`, `csr`, `certuser`, `authfail`, `identityfile`,
   `terminal`, `config` for `servers:` + `default_server` +
-  `known_hosts_path()`). Depends on `shed-lane` for `RcSession` and the text
+  `known_hosts_path()`). A stored entry has two modes, `auth_mode` `mtls` (a client
+  certificate) and `open` (no credential, never a mint); an absent or any other value is
+  a refusal that names the entry, and a bootstrap bundle is usable only when it is `mtls`.
+  There is no bearer-token mode in any crate. The type names `TokenMinter` and
+  `ControlTokenProvider` (and `token.rs`) are kept for what they now mint, a certificate. Depends on `shed-lane` for `RcSession` and the text
   helpers `OverviewShed` and credential-source display use. **No `roost-ipc`,
   no `machines:` config, no machine-insert editor.** Keeps `regex` (`token.rs`) and `libc`
   (`identityfile.rs`). Android-clean.
@@ -104,7 +108,7 @@ shedctl (no internal deps)
   signal so a retired task writes nothing), `tasks` (`SourceTasks`: one stream per server, reconciled with the
   list; `restart` reopens one server's stream at once, after "Answer from here") and
   `token_minter` (`SourceTokenMinter`: shed-core's `TokenMinter` over the control-token
-  provider, refusing every credential shape but one complete one).
+  provider, refusing every credential shape but a complete mtls one).
   Plan 040 adds three things. A `409 SOURCE_IS_SERVICE` on the stream is a **settled
   state** (the account service answers for that user): no backoff loop; the stream is
   re-checked through `GET /api/sources` every 300 s while the last document said

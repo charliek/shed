@@ -89,7 +89,8 @@ set and scope. Its bundle carries `client` (the client name) in place of
 [Service clients](#service-clients).
 
 The bearer-token mode (`auth.mode: token`) was removed in v0.10.0; a server
-never issues or reads a bearer token.
+never issues or reads a bearer token, and since v0.16 the CLI and the desktop
+app do not use one either.
 
 ## Ownership
 
@@ -227,8 +228,8 @@ valid certificate, since the listener runs `RequireAndVerifyClientCert`:**
 
 `auth_mode` is `open` or `mtls`. An mtls server serves no plain HTTP, so
 `http_port` is always omitted there. A server older
-than v0.10.0 may report `secure` (its token mode); current clients treat
-`secure` and `token` as the same value.
+than v0.10.0 may report `secure` (its token mode); current clients do not
+support it and refuse it as a version mismatch.
 
 `features` lists what this server supports beyond the base API, so a client can
 refuse to send a field an older server would silently ignore. Tokens are added,

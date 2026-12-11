@@ -37,8 +37,9 @@ Client settings are written per server into `~/.shed/config.yaml` by
     `allow_insecure_exposure` (an open server off loopback) were removed in
     v0.10.0. A config that names either fails to load with a message naming
     `mtls`, rather than starting open. Switch such a server to
-    `auth.mode: mtls` (Case 2 or 3): every client since v0.8.1 re-enrolls with
-    a certificate on its next request. A caller that used a bearer token
+    `auth.mode: mtls` (Case 2 or 3): a client of v0.8.1 to v0.15 re-enrolls with
+    a certificate on its next request, and a v0.16 client needs the entry
+    removed and added again. A caller that used a bearer token
     directly (`curl`, a script, CI) needs a client certificate, or can become a
     [service client](orchestrated-sheds.md).
 
