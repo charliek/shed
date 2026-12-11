@@ -83,20 +83,24 @@ from typing import Callable, Mapping, Optional, Sequence, Union
 import yaml
 
 from . import serverid as SID
+from .compute import parse_time
 
 VARIABLES = ("SHED_PUBRULES_CONTROL", "SHED_PUBRULES_ISSUER", "SHED_PUBRULES_SERVER_NAME")
 BACKENDS = ("fc", "vz")
 
 # The rules version a production build states (internal/netrules
-# StatedVersion): 0 until plan 047's last commit (S12, ruling A1), which
-# flips it with the enforcement and changes this with it.
-STATED_VERSION = 0
+# StatedVersion, cmd/shed-server's newDirectoryUsers): 1 since plan 047's
+# last commit (S12, ruling A1), which flipped it with the enforcement.
+STATED_VERSION = 1
 
 SERVICE_EXE = "shed-directory-ref"
 CONTROL_NAME = "control"
 OUT_NAME, ERR_NAME, PID_NAME = "service.out", "service.err", "service.pid"
 USERS_FILE, CODES_FILE = "users.json", "codes"
 RULES_FILE, MEMBER_FILE = "rules.json", "rules-member.json"
+# Its presence makes every lookup of the service fail (503 UNAVAILABLE), as
+# in a storage outage: the server's pulls fail until it is removed.
+OUTAGE_FILE = "outage"
 MAX_REVISION = 2 ** 53 - 1
 LOOPBACK = "127.0.0.1"
 
@@ -309,6 +313,12 @@ def write_command(path: str) -> str:
 
 def remove_command(path: str) -> str:
     return f"rm -f -- {shlex.quote(path)} && echo REMOVED"
+
+
+def exists_command(path: str) -> str:
+    """PRESENT when the path exists, ABSENT when it does not."""
+    q = shlex.quote(path)
+    return f"if [ -e {q} ]; then echo PRESENT; else echo ABSENT; fi"
 
 
 def size_command(path: str) -> str:
@@ -538,7 +548,7 @@ def itest_people(keys_dir: Optional[Path] = None) -> list[dict]:
 
 
 def auth_block(issuer: str, admin_key_texts: Sequence[str], keys_dir: Optional[Path] = None, *,
-               refresh: str = "1m", trust: str = "2m") -> dict:
+               refresh: str = "1m", trust: str = "5m") -> dict:
     """The server's `auth` block: mtls, the local admin `localadmin` (its
     itest key and each of admin_key_texts: the CLI entry's own, so the run's
     entry is a local admin) and the directory at the issuer over plain HTTP
@@ -584,6 +594,15 @@ class Service:
     def read(self, path: str) -> str:
         return self._run(f"cat -- {shlex.quote(path)}", f"reading {path}").stdout
 
+    def exists(self, name: str) -> bool:
+        """Whether one control file exists."""
+        out = self._run(exists_command(self.settings.file(name)), f"looking for {name}").stdout.split()
+        if out == ["PRESENT"]:
+            return True
+        if out == ["ABSENT"]:
+            return False
+        raise ServiceError(f"looking for {name}: {' '.join(out)[-200:]!r}")
+
     def prepare(self) -> None:
         self._run(prepare_command(self.settings), "making the service's directories", expect="READY")
 
@@ -610,9 +629,23 @@ class Service:
             self.write(MEMBER_FILE, raw)
 
     def clear(self) -> None:
-        """Nothing published: neither rules file."""
+        """Nothing published: neither rules file, and no outage (one a
+        killed run left would fail every lookup, enrolment's included)."""
         self.write_member(None)
         self.write_rules(None)
+        self.set_outage(False)
+
+    def outage(self) -> bool:
+        """Whether the service is in an outage (its outage file exists)."""
+        return self.exists(OUTAGE_FILE)
+
+    def set_outage(self, on: bool) -> None:
+        """Every lookup fails (503) while on: the server's pulls fail, and
+        its list's trust time runs out."""
+        if on:
+            self.write(OUTAGE_FILE, b"")
+        else:
+            self.remove(OUTAGE_FILE)
 
     def write_codes(self, codes: Mapping[str, str]) -> None:
         self.write(CODES_FILE, "".join(f"{n} {c}\n" for n, c in codes.items()).encode())
@@ -844,6 +877,8 @@ def people_problems(status: Mapping, people: Sequence[Mapping]) -> list[str]:
 
 
 RULES_LINE = "Rules:"
+# The status' rules member's statement of the build's own version.
+STATED_KEY = "stated_version"
 NONE_PUBLISHED = "none published"
 
 
@@ -867,11 +902,15 @@ def rules_shown_problems(status: Mapping, text: str) -> list[str]:
     """Why `shed users status` shows rules, where nothing was published
     (empty when it shows none): no rules member in the JSON (before plan
     047 S2) or one holding no revision, refusal or marker; and in the text
-    no `Rules:` line, or only one that says nothing is published."""
+    no `Rules:` line, or only one that says nothing is published. The
+    version the server states (`stated_version`) is its own, not rules it
+    holds, and is left out."""
     out = []
     d = status.get("directory") if isinstance(status.get("directory"), Mapping) else {}
     for where, v in (("status", status.get("rules")), ("directory", d.get("rules"))):
         if v is not None:
+            if isinstance(v, Mapping):
+                v = {k: x for k, x in v.items() if k != STATED_KEY}
             held = _nonzero(v)
             if held:
                 out.append(f"the status' {where} rules show {', '.join(held)}")
@@ -882,6 +921,571 @@ def rules_shown_problems(status: Mapping, text: str) -> list[str]:
         if NONE_PUBLISHED not in ln:
             out.append(f"`shed users status` shows rules: {ln!r}")
     return out
+
+
+# --- the published-rules cases (test_published_rules.py) ---------------------------------
+
+# The members the server refuses, served byte for byte (rules-member.json):
+# an entry with an empty host (rules_refused:entry), and the member of
+# nothing published (version 0), which a server that holds rules of version
+# 1 refuses as a lower revision.
+REFUSED_ENTRY_CODE = "rules_refused:entry"
+REFUSED_REVISION_CODE = "rules_refused:revision"
+VERSION_ZERO_MEMBER = b'{"version":0}\n'
+
+
+def refused_member(revision: int) -> bytes:
+    """A member of version 1 at revision the server refuses whole: its one
+    rule set's entry names no host (rules_refused:entry)."""
+    if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= MAX_REVISION:
+        raise ValueError(f"revision {revision!r} is not an integer from 1 to {MAX_REVISION}")
+    return (json.dumps({"version": 1, "revision": revision, "rule_sets": {"refused": {"allow": [{"host": ""}]}},
+                        "people": {}}) + "\n").encode()
+
+
+def member(revision: int, rule_sets: Mapping, people: Mapping) -> bytes:
+    """A member of version 1 as a server receives it (rules-member.json,
+    served byte for byte): for an older revision than the one accepted."""
+    if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= MAX_REVISION:
+        raise ValueError(f"revision {revision!r} is not an integer from 1 to {MAX_REVISION}")
+    if not isinstance(rule_sets, Mapping) or not isinstance(people, Mapping):
+        raise ValueError("rule_sets and people must both be objects")
+    return (json.dumps({"version": 1, "revision": revision, "rule_sets": dict(rule_sets), "people": dict(people)})
+            + "\n").encode()
+
+
+def allow(*hosts: str, paths: Sequence[str] = ()) -> dict:
+    """A rule set allowing each host (with paths: on those paths only, which
+    makes the gate terminate TLS to it)."""
+    if not hosts or not all(isinstance(h, str) and h for h in hosts):
+        raise ValueError(f"allow: hosts {hosts!r}")
+    entries = []
+    for h in hosts:
+        e: dict = {"host": h}
+        if paths:
+            e["paths"] = list(paths)
+        entries.append(e)
+    return {"allow": entries}
+
+
+def rules_status(status: Mapping) -> dict:
+    """The rules part of `shed --json users status` (the directory's
+    member, else the top-level one; {} when there is none)."""
+    d = status.get("directory") if isinstance(status.get("directory"), Mapping) else {}
+    for v in (d.get("rules"), status.get("rules")):
+        if isinstance(v, Mapping):
+            return dict(v)
+    return {}
+
+
+# The rules status's fields (config.DirectoryRulesStatus) and their wire
+# types: the first five are always present; marker_reason and refused are
+# absent when empty.
+RULES_FIELDS = {"state": str, "revision_accepted": int, "revision_in_force": int, "stated_version": int,
+                "received": bool}
+RULES_OPTIONAL = {"marker_reason": str, "refused": str}
+
+
+def rules_type_problems(rules: Mapping) -> list[str]:
+    """The rules status's fields that are missing or not of their wire type
+    (a bool is no integer here)."""
+    out = []
+    for k, t in list(RULES_FIELDS.items()) + list(RULES_OPTIONAL.items()):
+        if k not in rules:
+            if k in RULES_FIELDS:
+                out.append(f"{k} is missing")
+            continue
+        v = rules[k]
+        ok = isinstance(v, t) and not (t is int and isinstance(v, bool))
+        if not ok:
+            out.append(f"{k} is {v!r} ({type(v).__name__}), not {t.__name__}")
+    return out
+
+
+def rules_state_problem(rules: Mapping, *, state: Optional[str] = None, accepted: Optional[int] = None,
+                        in_force: Optional[int] = None, received: Optional[bool] = None,
+                        marker: Optional[str] = "", refused: Optional[str] = "",
+                        stated: int = STATED_VERSION) -> Optional[str]:
+    """Why the rules status is not what is expected (None when it is): its
+    fields of the wrong wire type first, then each keyword, checked when
+    given; marker and refused are checked by default to be absent ("" means
+    none; None skips the check)."""
+    bad = rules_type_problems(rules)
+    if bad:
+        return f"the server's rules status is malformed: {'; '.join(bad)}"
+    got = {
+        "state": rules["state"], "accepted": rules["revision_accepted"], "in_force": rules["revision_in_force"],
+        "received": rules["received"], "marker": rules.get("marker_reason", ""), "refused": rules.get("refused", ""),
+        "stated": rules["stated_version"],
+    }
+    want = {"state": state, "accepted": accepted, "in_force": in_force, "received": received, "marker": marker,
+            "refused": refused, "stated": stated}
+    bad = [f"{k} {got[k]!r}, not {v!r}" for k, v in want.items() if v is not None and got[k] != v]
+    return f"the server's rules: {'; '.join(bad)}" if bad else None
+
+
+def in_force_of(rules: Mapping) -> int:
+    """The rules status's revision in force, which must be an integer."""
+    v = rules.get("revision_in_force")
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError(f"revision_in_force is {v!r}, not an integer")
+    return v
+
+
+def api_refusal_problem(status: int, body: object, want_status: int, want_code: str) -> Optional[str]:
+    """Why an API answer is not the refusal want_status want_code (None
+    when it is)."""
+    code = ""
+    if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
+        code = str(body["error"].get("code") or "")
+    if status != want_status or code != want_code:
+        return f"HTTP {status} {code or '(no code)'}, not {want_status} {want_code}"
+    return None
+
+
+# The answer of a request whose certificate is refused before admission
+# (ruling B10): the handshake refuses it (no HTTP answer: 0) or the API
+# answers 401.
+REFUSED_BEFORE_ADMISSION = (0, 401)
+
+# The TLS alerts (OpenSSL's reason names) that are the server refusing the
+# client's certificate. With TLS 1.3 the alert arrives on the client's
+# first read or write after its side of the handshake. Anything else (a
+# connection refused or reset, a close with no alert, a client that could
+# not be built) proves nothing about admission.
+CERT_REFUSAL_ALERTS = frozenset({
+    "SSLV3_ALERT_BAD_CERTIFICATE", "SSLV3_ALERT_CERTIFICATE_UNKNOWN", "SSLV3_ALERT_CERTIFICATE_REVOKED",
+    "SSLV3_ALERT_CERTIFICATE_EXPIRED", "SSLV3_ALERT_HANDSHAKE_FAILURE", "TLSV1_ALERT_UNKNOWN_CA",
+    "TLSV1_ALERT_ACCESS_DENIED", "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+})
+
+
+def cert_refusal(exc: BaseException) -> bool:
+    """Whether exc is the server's TLS alert refusing the certificate."""
+    import ssl
+
+    return (isinstance(exc, ssl.SSLError) and not isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError))
+            and str(getattr(exc, "reason", "") or "") in CERT_REFUSAL_ALERTS)
+
+
+def refused_before_admission_problem(status: int) -> Optional[str]:
+    if status not in REFUSED_BEFORE_ADMISSION:
+        return f"HTTP {status}: the certificate was not refused before admission (want 401 or a refused handshake)"
+    return None
+
+
+def state_file_path(state_dir: str, private_root: str, *parts: str) -> str:
+    """A file of the server's state (`<state_dir>/<parts>`), refused unless
+    it lies under the private root."""
+    if not state_dir.startswith("/") or not private_root.startswith("/"):
+        raise ValueError(f"{'/'.join(parts)}: {state_dir!r} and {private_root!r} must be absolute paths")
+    path = os.path.join(os.path.normpath(state_dir), *parts)
+    if not _under(path, private_root) or os.path.normpath(private_root) in SHARED_ROOTS:
+        raise ValueError(f"{'/'.join(parts)}: {path} is not under the private root {private_root}")
+    return path
+
+
+def enrolment_path(state_dir: str, private_root: str) -> str:
+    """The server's enrolment with its account service
+    (`<state_dir>/directory/enrolment.json`), refused unless it lies under
+    the private root: the only file of the server's state a relink
+    removes, with the server stopped."""
+    return state_file_path(state_dir, private_root, "directory", "enrolment.json")
+
+
+# The users-upgrade marker (internal/backend/upgrade.go UsersUpgradeFile).
+# A start with no user list removes it, and the next start with one user
+# takes the one-time step again and gives that user every shed with no
+# user: V6 keeps it byte for byte across its start without a user list.
+UPGRADE_MARKER = "users-upgrade.json"
+
+
+def upgrade_marker_path(state_dir: str, private_root: str) -> str:
+    return state_file_path(state_dir, private_root, UPGRADE_MARKER)
+
+
+def done_marker_problem(text: str) -> Optional[str]:
+    """Why text is not a done users-upgrade marker (None when it is): a
+    marker that is missing, pending or unreadable is not kept across a
+    start without a user list (V6 refuses to run)."""
+    if not text.strip():
+        return "there is no users-upgrade marker (the next start with one user would give it every shed with no user)"
+    try:
+        doc = json.loads(text)
+    except ValueError as e:
+        return f"the users-upgrade marker is not JSON: {e}"
+    if not isinstance(doc, dict):
+        return "the users-upgrade marker is not an object"
+    if doc.get("pending") is not None:
+        return f"the users-upgrade step is pending for {doc['pending']!r}: not restarting without a user list"
+    if not isinstance(doc.get("completed_at"), str) or not doc["completed_at"]:
+        return "the users-upgrade marker records no completed step"
+    return None
+
+
+def without_directory(config_text: str, admin: str = "localadmin") -> str:
+    """The server's config with no account service and no user list (V6's
+    sheds with no user): auth.directory and auth.users go, and the local
+    admin's keys go to auth.ssh.authorized_keys, so the CLI entry is the
+    implicit user. Refused when the config has no account service, or the
+    admin no key."""
+    doc = yaml.safe_load(config_text) or {}
+    auth = doc.get("auth") if isinstance(doc, dict) else None
+    if not isinstance(auth, dict) or not isinstance(auth.get("directory"), dict):
+        raise ValueError("the config has no auth.directory")
+    users = auth.get("users") if isinstance(auth.get("users"), dict) else {}
+    entry = users.get(admin)
+    keys = [str(k.get("key")) for k in (entry or {}).get("keys") or [] if isinstance(k, Mapping) and k.get("key")]
+    if not keys:
+        raise ValueError(f"the user list has no {admin!r} with a key: the CLI entry would stop working")
+    ssh = dict(auth.get("ssh") or {})
+    ssh["authorized_keys"] = list(dict.fromkeys(list(ssh.get("authorized_keys") or []) + keys))
+    auth["ssh"] = ssh
+    auth.pop("directory", None)
+    auth.pop("users", None)
+    return yaml.safe_dump(doc, sort_keys=False)
+
+
+def with_gate_audit(config_text: str) -> str:
+    """The server's config with the operator's audit on
+    (network.gate.audit: true, V9). Refused when it is on already (the case
+    would prove nothing about turning it on)."""
+    doc = yaml.safe_load(config_text) or {}
+    if not isinstance(doc, dict):
+        raise ValueError("the config is not a mapping")
+    net = doc.setdefault("network", {}) or {}
+    if not isinstance(net, dict):
+        raise ValueError("network is not a mapping")
+    doc["network"] = net
+    g = net.setdefault("gate", {}) or {}
+    if not isinstance(g, dict):
+        raise ValueError("network.gate is not a mapping")
+    net["gate"] = g
+    if g.get("audit") is True:
+        raise ValueError("network.gate.audit is on already")
+    g["audit"] = True
+    return yaml.safe_dump(doc, sort_keys=False)
+
+
+GATE_SIGNALS = ("SIGSTOP", "SIGCONT")
+
+
+def gate_signal_command(rec: Mapping, gateway: str, sig: str) -> str:
+    """The host command freezing (SIGSTOP) or thawing (SIGCONT) the gate in
+    rec (its record, `gated.gate_record_problem` checked first) only while
+    the process at its pid is the one started at its start time, running
+    its binary with --server and --listen of this server: the pinned signal
+    of `gated.kill_gate_command`, for V11. Any other signal is refused."""
+    if sig not in GATE_SIGNALS:
+        raise ValueError(f"the gate is only frozen or thawed here, not sent {sig}")
+    return SID.signal_command(int(rec["pid"]), int(rec["start"]), sig, str(rec["binary"]),
+                              ["--server", str(rec["server"]), "--listen", gateway])
+
+
+def mac_ancestry(pid: int, ppids: Mapping[int, int], exe_of: Callable[[int], str]) -> list:
+    """pid and its ancestors on the Mac, as `serverid.parse_ancestors`
+    gives them on Linux (pid first, up to pid 1), so
+    `serverid.monitor_problems` refuses a helper with a sudo monitor among
+    its ancestors before V11 freezes it. A loop or a missing parent ends
+    the listing."""
+    out, seen, p = [], set(), pid
+    while p > 0 and p not in seen and len(out) < 64:
+        seen.add(p)
+        pp = int(ppids.get(p, 0))
+        out.append(SID.Ancestor(p, pp, "-", 0, exe_of(p) or "-"))
+        if pp <= 1:
+            break
+        p = pp
+    return out
+
+
+def trust_left(directory: Mapping, elapsed: float) -> float:
+    """Seconds of the list's trust left, from the server's own status (its
+    trust length: trusted_until less last_good_pull, both its clock, so no
+    clock skew enters) and the seconds elapsed on the runner's clock since
+    just before the pull that began it (an overestimate: the answer arrived
+    after). Raises ValueError when the status does not carry both."""
+    until, good = directory.get("trusted_until"), directory.get("last_good_pull")
+    if not isinstance(until, str) or not isinstance(good, str):
+        raise ValueError(f"the status has no trust window (trusted_until {until!r}, last_good_pull {good!r})")
+    return (parse_time(until) - parse_time(good)).total_seconds() - elapsed
+
+
+def trust_budget_problem(directory: Mapping, elapsed: float, need: float) -> Optional[str]:
+    """Why the list's trust would end within the next need seconds (None
+    when more is left): a phase that outlasts the trust would see the
+    server refuse for the trust's end, not for what the case set up."""
+    try:
+        left = trust_left(directory, elapsed)
+    except ValueError as e:
+        return str(e)
+    if left < need:
+        return (f"{left:.0f} s of the list's trust left, the phase needs {need:.0f} s as measured on this run; "
+                f"give the server a longer trust (python -m fixtures.pubrules auth-block --trust)")
+    return None
+
+
+def bracket(done_before: bool, done_after: bool) -> Optional[str]:
+    """The phase of a status read taken between two looks at an event (the
+    failed push handled): "held" when it had not happened by the look after
+    the read (the whole read came before it), "handled" when it had by the
+    look before, None when the read spans it (inconclusive: dropped)."""
+    if not done_after:
+        return "held"
+    if done_before:
+        return "handled"
+    return None
+
+
+def in_force_held_problem(samples: Sequence[tuple[str, int]], before: int, after: int) -> Optional[str]:
+    """V11: the in-force revision, sampled while a push could not be
+    acknowledged, is `before` at every sample taken before the failure was
+    handled ("held") and moves to `after` only from one taken after it
+    ("handled"); never anything else. Both phases must be sampled. samples
+    are (phase, revision) in order. None when it holds."""
+    phases = [ph for ph, _ in samples]
+    if "held" not in phases:
+        return "no sample was taken while the push was held"
+    if "handled" not in phases:
+        return "the failure was never seen handled"
+    seen_handled = False
+    for ph, rev in samples:
+        if ph not in ("held", "handled"):
+            return f"a sample of phase {ph!r}"
+        if ph == "held" and seen_handled:
+            return "a held sample after a handled one"
+        seen_handled = seen_handled or ph == "handled"
+        if ph == "held" and rev != before:
+            return f"the in-force revision was {rev} before the failed push was handled (want {before})"
+        if rev not in (before, after):
+            return f"the in-force revision was {rev}, neither {before} nor {after}"
+    if samples[-1][1] != after:
+        return f"the in-force revision ended at {samples[-1][1]}, not {after}"
+    return None
+
+
+# The gate supervisor's lines (internal/gate/supervisor): a gate that leaves
+# a push unacknowledged past its timeout is failed (the gated sheds are
+# closed), stopped, and replaced by a new gate, which takes the state. Once
+# the frozen gate is verifiably stopped (its line logged), the gated sheds
+# have no network, and the supervisor reports the current generation then
+# (stopLocked, reportDownLocked), before any new gate exists: from that
+# line the revision in force may move.
+GATE_CLOSED_RE = re.compile(r"ERROR: gate: .*; gated sheds are closed until the gate holds the server's state again")
+GATE_STOPPED_RE = re.compile(r"Gate: stopped \(pid (\d+)\)")
+GATE_STARTED_RE = re.compile(r"Gate: started \(pid (\d+),")
+GATE_RUNNING_AGAIN_RE = re.compile(r"Gate: running again \(pid (\d+)\)")
+
+
+@dataclass(frozen=True)
+class Replacement:
+    """Where in the server's log (offsets into the text read) the gate
+    frozen as `old` was failed and replaced: -1 for a line not there."""
+
+    closed: int = -1
+    stopped: int = -1
+    started: int = -1
+    new_pid: int = 0
+    running_again: int = -1
+
+    @property
+    def replaced(self) -> bool:
+        """A new gate was started."""
+        return self.started >= 0
+
+    @property
+    def old_stopped(self) -> bool:
+        """The frozen gate was stopped: from here the in-force revision may
+        move (its gated sheds have no network; the supervisor reports the
+        generation at the stop)."""
+        return self.stopped >= 0
+
+
+def gate_replacement(log: str, old_pid: int) -> Replacement:
+    """The replacement of the gate old_pid in the server's log text."""
+    closed = GATE_CLOSED_RE.search(log or "")
+    stopped = next((m for m in GATE_STOPPED_RE.finditer(log or "") if int(m.group(1)) == old_pid), None)
+    started = next((m for m in GATE_STARTED_RE.finditer(log or "") if int(m.group(1)) != old_pid), None)
+    again = None
+    if started is not None:
+        again = next((m for m in GATE_RUNNING_AGAIN_RE.finditer(log or "", started.start())
+                      if int(m.group(1)) == int(started.group(1))), None)
+    return Replacement(closed=closed.start() if closed else -1, stopped=stopped.start() if stopped else -1,
+                       started=started.start() if started else -1,
+                       new_pid=int(started.group(1)) if started else 0,
+                       running_again=again.start() if again else -1)
+
+
+def stop_phase(log_before: str, log_after: str, old_pid: int) -> tuple[Optional[str], Replacement]:
+    """V11 [fc]: the phase of an in-force read taken between two reads of
+    the server's log, against the frozen gate's stop line (the boundary:
+    from it the supervisor may report the revision in force, before any new
+    gate starts), and the replacement as the later log shows it. "held":
+    the read ended before the stop; "handled": it began after; None: it
+    spans the stop (dropped)."""
+    after = gate_replacement(log_after, old_pid)
+    return bracket(gate_replacement(log_before, old_pid).old_stopped, after.old_stopped), after
+
+
+def replacement_problem(r: Replacement) -> Optional[str]:
+    """Why the log does not show the frozen gate failed and replaced in
+    order: the gated sheds closed, then the old gate stopped, then a new gate
+    started and holding the state (None when it does)."""
+    if r.closed < 0:
+        return "the server never logged the gated sheds closed for the unacknowledged push"
+    if r.stopped < 0:
+        return "the server never logged the frozen gate stopped"
+    if r.started < 0:
+        return "the server never started a new gate"
+    if r.running_again < 0:
+        return f"the new gate (pid {r.new_pid}) was never logged holding the state"
+    if not r.closed < r.started:
+        return "a new gate was started before the gated sheds were closed"
+    if not r.closed < r.stopped:
+        return "the frozen gate was stopped before the gated sheds were closed"
+    if not r.stopped < r.started:
+        return "a new gate was started before the frozen gate was stopped"
+    return None
+
+
+def revoke_deadline_problem(revoked: float, lo: float, hi: float, within: float) -> Optional[str]:
+    """V2: the gate's revoked close at `revoked`, against the new revision's
+    move to in force, bounded by observations: after lo and by hi. Within
+    `within` of the earliest it could have moved passes; later than
+    `within` after the latest fails; between is inconclusive (fails too,
+    saying so)."""
+    if hi < lo:
+        return f"the in-force bounds are reversed ({lo:.3f} > {hi:.3f})"
+    if revoked <= lo + within:
+        return None
+    if revoked > hi + within:
+        return f"revoked at {revoked:.3f}, more than {within} s after the revision was in force (by {hi:.3f})"
+    return (f"inconclusive: revoked at {revoked:.3f}; the revision moved to in force between {lo:.3f} and {hi:.3f}, "
+            f"so it may be more than {within} s after (bound it closer)")
+
+
+def download_exit_problem(end_text: str, offset: float, unc: float, after: float, lo: float, hi: float,
+                          within: float) -> Optional[str]:
+    """V2: the original download's end, as its wrapper wrote it ("<exit>
+    <shed clock seconds>"), turned to the host's clock (offset: the shed's
+    clock minus the host's, unc its uncertainty): it ended with an error
+    (its connection closed, not the transfer done), after `after` (the
+    host's removal) and within `within` of the revision's move to in force
+    (bounded by lo and hi, as revoke_deadline_problem judges it)."""
+    f = (end_text or "").split()
+    if len(f) != 2:
+        return f"the original download has not ended (its end file holds {end_text!r})"
+    try:
+        code, t = int(f[0]), float(f[1]) - offset
+    except ValueError:
+        return f"the original download's end file is malformed: {end_text!r}"
+    if code == 0:
+        return "the original download finished its transfer: its connection was not closed"
+    if t + unc <= after:
+        return f"the original download ended at {t:.3f}, before the host was removed ({after:.3f})"
+    problem = revoke_deadline_problem(t - unc, lo, hi, within)
+    return f"the original download's end: {problem}" if problem else None
+
+
+def proc_state(stat: str) -> Optional[str]:
+    """A process's state letter from its /proc/<pid>/stat (None when the
+    text is not one)."""
+    try:
+        return stat[stat.rindex(")") + 2:].split()[0]
+    except (ValueError, IndexError):
+        return None
+
+
+def ps_stopped(stat: str) -> bool:
+    """Whether `ps -o stat=` shows a stopped process (T)."""
+    return (stat or "").strip().startswith("T")
+
+
+def unattributed_rows(rows: Sequence[tuple[float, float, object]], lines: Sequence[Mapping], host: str,
+                      protocol: str, reason: str, unc: float) -> list:
+    """The rows (start, finish on the host's clock, row) for which the gate
+    logged no deny of host for protocol and reason between start and
+    finish (widened by unc): a refusal the gate did not make proves
+    nothing about its policy."""
+    from .gated import line_time
+
+    times = sorted(t for t in (line_time(l) for l in lines
+                               if l.get("host") == host and l.get("verdict") == "deny"
+                               and l.get("protocol") == protocol and l.get("reason") == reason)
+                   if t is not None)
+    out = []
+    for s0, s1, row in rows:
+        if not any(s0 - unc <= t <= s1 + unc for t in times):
+            out.append(row)
+    return out
+
+
+# The host command listing the Firecracker VMMs of a shed: the processes
+# running firecracker with `--api-sock <dir>/<name>.sock` (vmprocs.go), by
+# their argv read from /proc; the name is an argument, so the command never
+# matches itself.
+VMM_SOURCE = r'''
+import os, sys
+name = sys.argv[1]
+for d in os.listdir("/proc"):
+    if not d.isdigit():
+        continue
+    try:
+        with open("/proc/%s/cmdline" % d, "rb") as f:
+            argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0")[:-1]]
+    except OSError:
+        continue
+    if not argv or os.path.basename(argv[0]) != "firecracker":
+        continue
+    for i in range(len(argv) - 1):
+        if argv[i] == "--api-sock" and os.path.basename(argv[i + 1]) == name + ".sock":
+            print("VMM %s" % d)
+'''
+
+
+def vmm_command(name: str) -> str:
+    import base64
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name or ""):
+        raise ValueError(f"shed name {name!r}")
+    code = "import base64;exec(base64.b64decode(%r))" % base64.b64encode(VMM_SOURCE.encode()).decode()
+    return "sudo -n " + " ".join(shlex.quote(p) for p in ["python3", "-c", code, name])
+
+
+def parse_vmms(out: str) -> list[int]:
+    return [int(l.split()[1]) for l in (out or "").splitlines() if re.fullmatch(r"VMM \d+", l.strip())]
+
+
+# The controls of plan 047 §5.3: fixture level, separate, and every case
+# counts only when they passed. K1 runs before every V-case; K2 after V12
+# (which needs a server that has received nothing), so V12 counts only once
+# K2 has passed too.
+CONTROLS = ("K1", "K2")
+PASSED = "passed"
+
+
+def controls_needed(order: Sequence[str], case: str) -> tuple[str, ...]:
+    """The controls that run before case in order (the module's case
+    names): those a case needs passed before it runs."""
+    pos = {c: i for i, c in enumerate(order)}
+    if case not in pos:
+        raise ValueError(f"{case} is not in the module's order")
+    marks = {"K1": "test_k1_", "K2": "test_k2_"}
+    out = []
+    for k in CONTROLS:
+        at = next((i for c, i in pos.items() if c.startswith(marks[k])), None)
+        if at is None:
+            raise ValueError(f"the module has no control {k}")
+        if at < pos[case]:
+            out.append(k)
+    return tuple(out)
+
+
+def control_problem(results: Mapping[str, str], needed: Sequence[str]) -> Optional[str]:
+    """Why a case does not count (None when every control it needs passed):
+    a control that failed, or did not run."""
+    bad = [f"{k} {results.get(k) or 'did not run'}" for k in needed if results.get(k) != PASSED]
+    return "control failed: " + "; ".join(bad) + " (this case does not count)" if bad else None
 
 
 # --- command line ----------------------------------------------------------------------
@@ -914,7 +1518,7 @@ def main(argv: Optional[Sequence[str]] = None, env: Mapping[str, str] = os.envir
     ab.add_argument("--admin-key-file", dest="admin_key_files", type=Path, action="append", default=[],
                     help="a public key the local admin also holds (the CLI entry's)")
     ab.add_argument("--refresh", default="1m")
-    ab.add_argument("--trust", default="2m")
+    ab.add_argument("--trust", default="5m", help="the list's trust: V12 and V13 refuse pulls around a restart within it")
     backend(sub.add_parser("enrol", help="verify the server and the service, then enrol the server"))
     rw = backend(sub.add_parser("rules-write", help="write or remove rules.json / rules-member.json"))
     g = rw.add_mutually_exclusive_group(required=True)

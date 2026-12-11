@@ -20,8 +20,8 @@ import (
 // The runtime's rules (plan 047, section 3.2.5): the accepted rules, the
 // comparison with the kept copy, the marker, and what the catalog and
 // status show of them. Each runs the runtime against the reference server
-// in-process, stating version 1 explicitly (production states 0 until the
-// enforcing build).
+// in-process, stating version 1 explicitly, as a production server does
+// (cmd/shed-server's newDirectoryUsers).
 
 // rulesMember is a member of version 1 at revision rev with one rule set,
 // "team", allowing host.
@@ -36,7 +36,7 @@ const refusedMember = `{"version":1,"revision":3,"rule_sets":{"s":{"allow":[{"ho
 // versionZero is the member of nothing published.
 const versionZeroMember = `{"version":0}`
 
-// stateOne has the runtime state version 1, as the enforcing build will.
+// stateOne has the runtime state version 1, as a production server does.
 func stateOne(rt *Runtime) { rt.stated = netrules.StatedVersion }
 
 // startRules is startRT stating version 1, then each of more.

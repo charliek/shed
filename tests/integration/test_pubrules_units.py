@@ -96,7 +96,9 @@ def test_the_module_skips_naming_the_unset_variables(tmp_path):
     r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "test_published_rules.py"],
                        cwd=Path(__file__).parent, env=env, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "2 skipped" in r.stdout, r.stdout
+    cases = len(re.findall(r"^def test_", (Path(__file__).parent / "test_published_rules.py").read_text(), re.M))
+    assert cases >= 17 and f"{cases * len(P.BACKENDS)} skipped" in r.stdout, r.stdout
+    assert "passed" not in r.stdout and "error" not in r.stdout.lower(), r.stdout
     assert "SHED_PUBRULES_CONTROL, SHED_PUBRULES_SERVER_NAME" in r.stdout, r.stdout
     assert "SHED_PUBRULES_ISSUER" not in r.stdout.split("short test summary")[-1], r.stdout
 
@@ -519,6 +521,13 @@ def test_the_rules_shown_judge():
     assert P.rules_shown_problems(_status(), "Users: from the account service\n") == []
     assert P.rules_shown_problems(_status(rules={"version": 0, "accepted": 0, "in_force": 0, "refused": ""}),
                                   "Users: ...\nRules: none published\n") == []
+    # Since S12 the status states version 1: the server's own statement, not
+    # rules held (the real member of a server that received nothing).
+    fresh = {"state": "none", "sets": 0, "revision_accepted": 0, "revision_in_force": 0, "stated_version": 1,
+             "received": False}
+    assert P.rules_shown_problems(_status(rules=fresh), "Rules: none published\n") == []
+    assert any("revision_accepted: 2" in p for p in
+               P.rules_shown_problems(_status(rules=dict(fresh, revision_accepted=2)), "Rules: none published\n"))
     for status, text, words in (
         (_status(), "Rules: revision 7 in force (accepted 7), 3 sets; this server states version 1\n", "shows rules"),
         (_status(), "Rules: refused (rules_refused:entry), no rules kept\n", "shows rules"),
@@ -661,3 +670,801 @@ def test_the_itest_people_need_their_keys(tmp_path):
     assert people == directory_users(keys)
     assert [p["name"] for p in people] == ["itest-admin", "itest-alice", "itest-bob"]
     assert json.loads(P.people_document(people)) == people
+
+
+# --- S12: the published-rules cases' helpers ------------------------------------------------
+
+
+def test_the_stated_version_is_the_builds():
+    """The build states version 1 since S12 (A1); the Go constant and the
+    suite's agree. Negative control: a source stating anything else is
+    read as that."""
+    src = (REPO / "internal" / "netrules" / "member.go").read_text()
+    m = re.search(r"^const StatedVersion = (\d+)$", src, re.M)
+    assert m and int(m.group(1)) == P.STATED_VERSION == 1
+    assert not re.search(r"^const StatedVersion = (\d+)$", src.replace("StatedVersion = 1", "StatedVersion = 0"),
+                         re.M).group(1) == "1"
+
+
+def test_the_refused_and_lower_members():
+    raw = P.refused_member(3)
+    doc = json.loads(raw)
+    assert doc["version"] == 1 and doc["revision"] == 3 and set(doc) == {"version", "revision", "rule_sets", "people"}
+    assert [e["host"] for s in doc["rule_sets"].values() for e in s["allow"]] == [""]
+    m = json.loads(P.member(4, {"team": P.allow("a.example.test")}, {"modes": ["gated"]}))
+    assert m == {"version": 1, "revision": 4, "rule_sets": {"team": {"allow": [{"host": "a.example.test"}]}},
+                 "people": {"modes": ["gated"]}}
+    assert json.loads(P.VERSION_ZERO_MEMBER) == {"version": 0}
+    for bad in (0, -1, True, 1.5, P.MAX_REVISION + 1):
+        with pytest.raises(ValueError):
+            P.refused_member(bad)
+        with pytest.raises(ValueError):
+            P.member(bad, {}, {})
+    with pytest.raises(ValueError):
+        P.member(1, [], {})
+
+
+def test_allow_builds_entries():
+    assert P.allow("a.example.test", "b.example.test") == {"allow": [{"host": "a.example.test"},
+                                                                       {"host": "b.example.test"}]}
+    assert P.allow("a.example.test", paths=["/"]) == {"allow": [{"host": "a.example.test", "paths": ["/"]}]}
+    for bad in ((), ("",), (None,)):
+        with pytest.raises(ValueError):
+            P.allow(*bad)
+
+
+def test_the_rules_status_judge():
+    rules = {"state": "in_force", "revision": 4, "revision_accepted": 4, "revision_in_force": 3,
+             "stated_version": 1, "received": True}
+    status = {"source": "directory", "directory": {"rules": rules}}
+    assert P.rules_status(status) == rules
+    assert P.rules_status({"directory": {}}) == {}
+    assert P.rules_state_problem(rules, state="in_force", accepted=4, in_force=3, received=True) is None
+    # Negative controls: each wrong expectation is named.
+    assert "in_force 3, not 4" in P.rules_state_problem(rules, in_force=4)
+    assert "state" in P.rules_state_problem(rules, state="marker")
+    assert "received" in P.rules_state_problem(rules, received=False)
+    assert "stated" in P.rules_state_problem(dict(rules, stated_version=0))
+    # A marker or a refusal is absent by default; None skips the check.
+    marked = dict(rules, marker_reason="trust_ended", refused="rules_refused:revision")
+    assert "marker" in P.rules_state_problem(marked)
+    assert P.rules_state_problem(marked, marker="trust_ended", refused=None) is None
+    assert P.rules_state_problem(marked, marker="trust_ended", refused="rules_refused:revision") is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("stated_version", True), ("revision_in_force", 3.0), ("revision_in_force", "3"), ("revision_accepted", None),
+    ("received", "true"), ("received", 1), ("state", 1), ("marker_reason", 0), ("refused", False),
+])
+def test_the_rules_status_judge_holds_wire_types(field, value):
+    """A field of the wrong JSON type never satisfies an expectation (true
+    is no 1, 3.5 no 3, "false" no False), and a field that must be there
+    and is not is named."""
+    rules = {"state": "in_force", "revision_accepted": 3, "revision_in_force": 3, "stated_version": 1,
+             "received": True}
+    assert P.rules_state_problem(rules, state="in_force", accepted=3, in_force=3, received=True) is None
+    bad = dict(rules, **{field: value})
+    problem = P.rules_state_problem(bad, state="in_force", accepted=3, in_force=3, received=True,
+                                    marker=None, refused=None)
+    assert problem and field in problem and "malformed" in problem
+    with pytest.raises(ValueError) if field == "revision_in_force" else _nothing():
+        P.in_force_of(bad)
+
+
+@pytest.mark.parametrize("field", ["state", "revision_accepted", "revision_in_force", "stated_version", "received"])
+def test_the_rules_status_judge_needs_every_field(field):
+    rules = {"state": "none", "revision_accepted": 0, "revision_in_force": 0, "stated_version": 1, "received": False}
+    assert P.rules_state_problem(rules) is None
+    del rules[field]
+    assert f"{field} is missing" in P.rules_state_problem(rules)
+
+
+class _nothing:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_the_api_refusal_judges():
+    body = {"error": {"code": "NETWORK_MODE_NOT_ALLOWED", "message": "x"}}
+    assert P.api_refusal_problem(403, body, 403, "NETWORK_MODE_NOT_ALLOWED") is None
+    assert P.api_refusal_problem(201, {"name": "x"}, 403, "NETWORK_MODE_NOT_ALLOWED")
+    assert P.api_refusal_problem(403, body, 403, "NETWORK_RULES_NOT_ALLOWED")
+    assert P.api_refusal_problem(409, body, 403, "NETWORK_MODE_NOT_ALLOWED")
+    assert P.api_refusal_problem(0, None, 503, "NETWORK_SETTINGS_UNKNOWN")
+    for ok in (0, 401):
+        assert P.refused_before_admission_problem(ok) is None
+    for bad in (200, 201, 403, 503):
+        assert P.refused_before_admission_problem(bad)
+
+
+def _ssl_error(cls, reason):
+    import ssl
+
+    e = cls(1, f"[SSL: {reason}] alert")
+    e.reason = reason
+    return e
+
+
+def test_only_a_certificate_alert_is_a_refusal_before_admission():
+    """Status 0 is the server's TLS alert refusing the certificate; a
+    reset, a refused connection, a close with no alert or an unrelated
+    TLS error proves nothing (V7 fails it as inconclusive)."""
+    import ssl
+
+    for reason in sorted(P.CERT_REFUSAL_ALERTS):
+        assert P.cert_refusal(_ssl_error(ssl.SSLError, reason)), reason
+    # Negative controls.
+    assert not P.cert_refusal(_ssl_error(ssl.SSLError, "WRONG_VERSION_NUMBER"))
+    assert not P.cert_refusal(_ssl_error(ssl.SSLEOFError, "SSLV3_ALERT_BAD_CERTIFICATE"))
+    assert not P.cert_refusal(_ssl_error(ssl.SSLZeroReturnError, "TLSV13_ALERT_CERTIFICATE_REQUIRED"))
+    for e in (ConnectionResetError(104, "reset"), ConnectionRefusedError(111, "refused"), OSError(2, "no file"),
+              TimeoutError()):
+        assert not P.cert_refusal(e), e
+
+
+def test_the_enrolment_path_stays_under_the_private_root():
+    assert P.enrolment_path("/srv/pr/state", "/srv/pr") == "/srv/pr/state/directory/enrolment.json"
+    for state, root in (("/etc/shed", "/srv/pr"), ("state", "/srv/pr"), ("/srv/pr/state", "pr"),
+                        ("/srv/pr/../other/state", "/srv/pr"), ("/tmp/state", "/tmp")):
+        with pytest.raises(ValueError):
+            P.enrolment_path(state, root)
+
+
+def _linked_config(admin_keys=("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAdmin localadmin",)) -> str:
+    return yaml.safe_dump({
+        "server": {"name": "third"},
+        "auth": {"mode": "mtls", "directory": {"url": ISSUER, "refresh": "1m", "trust": "2m"},
+                 "users": {"localadmin": {"admin": True, "keys": [{"key": k} for k in admin_keys]}},
+                 "ssh": {"authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other"]}},
+        "network": {"gate": {"audit": False}},
+    }, sort_keys=False)
+
+
+def test_the_config_without_the_account_service():
+    out = yaml.safe_load(P.without_directory(_linked_config()))
+    assert "directory" not in out["auth"] and "users" not in out["auth"]
+    assert out["auth"]["ssh"]["authorized_keys"] == ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other",
+                                                     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAdmin localadmin"]
+    assert out["auth"]["mode"] == "mtls" and out["server"] == {"name": "third"}
+    # Negative controls: no account service to remove, or no admin key.
+    with pytest.raises(ValueError):
+        P.without_directory(P.without_directory(_linked_config()))
+    with pytest.raises(ValueError):
+        P.without_directory(_linked_config(admin_keys=()))
+
+
+def test_the_config_with_the_gate_audit():
+    out = yaml.safe_load(P.with_gate_audit(_linked_config()))
+    assert out["network"]["gate"]["audit"] is True and out["auth"]["directory"]["url"] == ISSUER
+    assert yaml.safe_load(P.with_gate_audit(yaml.safe_dump({"server": {}})))["network"]["gate"]["audit"] is True
+    with pytest.raises(ValueError):
+        P.with_gate_audit(P.with_gate_audit(_linked_config()))
+
+
+def test_the_gate_is_only_frozen_or_thawed_pinned():
+    rec = {"pid": 4242, "start": 777, "binary": "/usr/libexec/shed-gate", "server": "third", "listen": "172.30.0.1"}
+    for sig in P.GATE_SIGNALS:
+        cmd = P.gate_signal_command(rec, "172.30.0.1", sig)
+        assert cmd == SID.signal_command(4242, 777, sig, "/usr/libexec/shed-gate",
+                                         ["--server", "third", "--listen", "172.30.0.1"])
+    for bad in ("SIGKILL", "SIGTERM", "STOP"):
+        with pytest.raises(ValueError):
+            P.gate_signal_command(rec, "172.30.0.1", bad)
+
+
+def test_the_mac_ancestry_feeds_the_monitor_check():
+    exes = {500: "/x/shed-server", 400: "/bin/zsh", 300: "/usr/bin/sudo", 1: "/sbin/launchd"}
+    chain = P.mac_ancestry(500, {500: 400, 400: 300, 300: 1}, exes.get)
+    assert [a.pid for a in chain] == [500, 400, 300]
+    # Negative control: a sudo ancestor is refused; without it nothing is.
+    assert SID.monitor_problems(chain, 500)
+    clean = P.mac_ancestry(500, {500: 400, 400: 1}, exes.get)
+    assert SID.monitor_problems(clean, 500) == []
+    # A loop or a missing parent ends the listing.
+    assert [a.pid for a in P.mac_ancestry(7, {7: 8, 8: 7}, lambda p: "/bin/x")] == [7, 8]
+    assert [a.pid for a in P.mac_ancestry(7, {}, lambda p: "/bin/x")] == [7]
+
+
+def test_the_in_force_hold_judge():
+    assert P.in_force_held_problem([("held", 5), ("held", 5), ("handled", 5), ("handled", 6)], 5, 6) is None
+    # Negative controls: advanced while held, never handled, never held,
+    # another value, ended short, held after handled.
+    assert "before the failed push" in P.in_force_held_problem([("held", 6), ("handled", 6)], 5, 6)
+    assert "never seen handled" in P.in_force_held_problem([("held", 5)], 5, 6)
+    assert "while the push was held" in P.in_force_held_problem([("handled", 6)], 5, 6)
+    assert "neither" in P.in_force_held_problem([("held", 5), ("handled", 7)], 5, 6)
+    assert "ended at 5" in P.in_force_held_problem([("held", 5), ("handled", 5)], 5, 6)
+    assert "after a handled" in P.in_force_held_problem([("held", 5), ("handled", 6), ("held", 5), ("handled", 6)], 5, 6)
+
+
+@pytest.mark.parametrize("before,after,phase", [
+    (False, False, "held"), (True, True, "handled"), (False, True, None),
+])
+def test_a_status_read_is_bracketed(before, after, phase):
+    """A read is held only when the event had not happened by the look
+    after it, handled only when it had by the look before; a read that
+    spans it is dropped (a helper ending during the read is no early
+    advance)."""
+    assert P.bracket(before, after) == phase
+
+
+SUPERVISOR_LOG = """\
+2026/12/11 10:00:00 Gate: started (pid 400, user shed-gate, build v0) on 172.30.0.1
+2026/12/11 10:00:05 directory: refreshed
+2026/12/11 10:00:15 ERROR: gate: the gate did not acknowledge the state within 10s; gated sheds are closed until the gate holds the server's state again
+2026/12/11 10:00:17 Gate: stopped (pid 400): the gate did not acknowledge the state within 10s
+2026/12/11 10:00:18 Gate: started (pid 512, user shed-gate, build v0) on 172.30.0.1
+2026/12/11 10:00:18 Gate: running again (pid 512) and holding the state of 2 gated shed(s)
+"""
+
+
+def test_the_gate_replacement_is_read_from_the_server_log():
+    """V11 [fc]: the frozen gate's failure and replacement, from the
+    supervisor's own lines (the old gate's own start line is not a
+    replacement)."""
+    r = P.gate_replacement(SUPERVISOR_LOG, 400)
+    assert r.replaced and r.new_pid == 512 and P.replacement_problem(r) is None
+    # The log up to the closure: not replaced yet.
+    upto = SUPERVISOR_LOG[:SUPERVISOR_LOG.index("2026/12/11 10:00:17")]
+    r = P.gate_replacement(upto, 400)
+    assert not r.replaced and "stopped" in P.replacement_problem(r)
+    # Negative controls: no closure, the new gate never holding the state,
+    # a new gate before the closure, nothing at all.
+    no_close = "\n".join(l for l in SUPERVISOR_LOG.splitlines() if "are closed" not in l)
+    assert "closed" in P.replacement_problem(P.gate_replacement(no_close, 400))
+    no_again = "\n".join(l for l in SUPERVISOR_LOG.splitlines() if "running again" not in l)
+    assert "holding the state" in P.replacement_problem(P.gate_replacement(no_again, 400))
+    lines = SUPERVISOR_LOG.splitlines()
+    early = "\n".join([lines[0], lines[4], lines[2], lines[3], lines[5]])
+    assert "before the gated sheds were closed" in P.replacement_problem(P.gate_replacement(early, 400))
+    assert not P.gate_replacement("", 400).replaced
+    # The stop comes before the new gate: closed before stopped.
+    late_stop = "\n".join([lines[0], lines[3], lines[2], lines[4], lines[5]])
+    assert "stopped before the gated sheds were closed" in P.replacement_problem(P.gate_replacement(late_stop, 400))
+
+
+def _log_upto(stamp: str) -> str:
+    """SUPERVISOR_LOG up to (not including) the line at stamp."""
+    return SUPERVISOR_LOG[:SUPERVISOR_LOG.index(stamp)]
+
+
+def test_v11_the_boundary_is_the_frozen_gates_stop():
+    """V11 [fc]: the supervisor reports the revision in force once it has
+    stopped the frozen gate (its gated sheds then have no network), before a
+    new gate starts. A read that ended before the stop line is held; one
+    that began after it is handled, even with no new gate yet."""
+    before_stop = _log_upto("2026/12/11 10:00:17")
+    stopped_only = _log_upto("2026/12/11 10:00:18")  # the stop, no new gate yet
+    assert "Gate: stopped (pid 400)" in stopped_only and "pid 512" not in stopped_only
+
+    assert P.stop_phase(before_stop, before_stop, 400)[0] == "held"
+    assert P.stop_phase(before_stop, stopped_only, 400)[0] is None  # spans the stop: dropped
+    phase, r = P.stop_phase(stopped_only, stopped_only, 400)
+    assert phase == "handled" and not r.replaced
+    assert P.stop_phase(SUPERVISOR_LOG, SUPERVISOR_LOG, 400)[0] == "handled"
+    # Another gate's stop is not the boundary.
+    assert P.stop_phase(stopped_only.replace("stopped (pid 400)", "stopped (pid 399)"),
+                        stopped_only.replace("stopped (pid 400)", "stopped (pid 399)"), 400)[0] == "held"
+
+    def judge(reads):
+        samples = []
+        for pre, got, post in reads:
+            phase, _ = P.stop_phase(pre, post, 400)
+            if phase:
+                samples.append((phase, got))
+        return P.in_force_held_problem(samples, 7, 8)
+
+    # A correct server: 7 until the stop; 8 once the gate is stopped and
+    # before the new gate starts (round 2's boundary failed this one).
+    assert judge([(before_stop, 7, before_stop), (before_stop, 8, stopped_only),
+                  (stopped_only, 8, stopped_only), (SUPERVISOR_LOG, 8, SUPERVISOR_LOG)]) is None
+    # Negative control: a server that advanced before the stop (at the push,
+    # or at the timeout before the kill) fails.
+    problem = judge([(before_stop, 7, before_stop), (before_stop, 8, before_stop),
+                     (stopped_only, 8, stopped_only), (SUPERVISOR_LOG, 8, SUPERVISOR_LOG)])
+    assert problem and "was 8 before the failed push was handled" in problem
+
+
+def test_the_revocation_deadline_is_bounded_by_the_move_to_in_force():
+    # In force between 100 and 101; within 5 s.
+    assert P.revoke_deadline_problem(104.5, 100, 101, 5) is None
+    assert P.revoke_deadline_problem(99.0, 100, 101, 5) is None
+    # Negative controls: past the latest, inconclusive between, reversed.
+    assert "more than 5" in P.revoke_deadline_problem(106.5, 100, 101, 5)
+    assert "inconclusive" in P.revoke_deadline_problem(105.5, 100, 101, 5)
+    assert "reversed" in P.revoke_deadline_problem(100, 101, 100, 5)
+
+
+def test_the_original_download_must_end_in_the_window():
+    # The shed's clock is the host's + 10 s, read to within 0.1 s.
+    assert P.download_exit_problem("56 112.0", 10, 0.1, 100, 101, 102, 5) is None
+    # Negative controls: not ended, malformed, finished, before the
+    # removal, after the window, inconclusive.
+    assert "has not ended" in P.download_exit_problem("", 10, 0.1, 100, 101, 102, 5)
+    assert "malformed" in P.download_exit_problem("x 1", 10, 0.1, 100, 101, 102, 5)
+    assert "finished its transfer" in P.download_exit_problem("0 112.0", 10, 0.1, 100, 101, 102, 5)
+    assert "before the host was removed" in P.download_exit_problem("56 109.0", 10, 0.1, 100, 101, 102, 5)
+    assert "more than 5" in P.download_exit_problem("56 120.0", 10, 0.1, 100, 101, 102, 5)
+    assert "inconclusive" in P.download_exit_problem("56 116.5", 10, 0.1, 100, 101, 102, 5)
+
+
+def _deny(ts: str, host: str = "u.example.test", proto: str = "tls", reason: str = "not_in_rules") -> dict:
+    return {"ts": ts, "host": host, "verdict": "deny", "protocol": proto, "reason": reason}
+
+
+def test_a_refused_run_needs_the_gates_deny_inside_it():
+    """V7: each refused loop run needs the gate's deny of the host for the
+    reason inside it (widened by the clock's uncertainty)."""
+    base = 1_800_000_000.0
+    from datetime import datetime, timezone
+
+    def ts(t):
+        return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    rows = [(base, base + 2, "r1"), (base + 10, base + 12, "r2")]
+    lines = [_deny(ts(base + 1)), _deny(ts(base + 11))]
+    assert P.unattributed_rows(rows, lines, "u.example.test", "tls", "not_in_rules", 0.1) == []
+    # Negative controls: another host, protocol, reason or verdict, or no
+    # line inside the run, leaves it unattributed.
+    for bad in (_deny(ts(base + 11), host="w.example.test"), _deny(ts(base + 11), proto="dns"),
+                _deny(ts(base + 11), reason="no_policy"), dict(_deny(ts(base + 11)), verdict="allow"),
+                _deny(ts(base + 20))):
+        got = P.unattributed_rows(rows, [lines[0], bad], "u.example.test", "tls", "not_in_rules", 0.1)
+        assert got == ["r2"], bad
+
+
+def test_the_vmm_command_lists_a_sheds_firecracker_only(tmp_path):
+    """V10 [fc]: the VMMs of a shed, by argv; the name is an argument, so
+    the command cannot match itself."""
+    cmd = P.vmm_command("itest-pr-main-abc123")
+    assert cmd.startswith("sudo -n python3 -c ") and cmd.endswith(" itest-pr-main-abc123")
+    assert "--api-sock" not in cmd
+    for bad in ("", "../x", "a b", "A", "x" * 64):
+        with pytest.raises(ValueError):
+            P.vmm_command(bad)
+    assert P.parse_vmms("VMM 12\nVMM 40\nnoise\nVMM x\n") == [12, 40]
+    assert P.parse_vmms("") == []
+
+
+def test_the_vmm_source_matches_by_argv(tmp_path, monkeypatch):
+    """The VMM source run over a fake /proc: a firecracker with the shed's
+    socket is listed; another shed's, another binary and a lookalike
+    socket name are not."""
+    procs = {
+        "10": ["/usr/bin/firecracker", "--api-sock", "/srv/s/itest-a.sock"],
+        "11": ["/usr/bin/firecracker", "--api-sock", "/srv/s/itest-b.sock"],
+        "12": ["/usr/bin/python3", "--api-sock", "/srv/s/itest-a.sock"],
+        "13": ["/usr/bin/firecracker", "--api-sock", "/srv/s/itest-a.sock.bak"],
+    }
+    root = tmp_path / "proc"
+    for pid, argv in procs.items():
+        (root / pid).mkdir(parents=True)
+        (root / pid / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    src = P.VMM_SOURCE.replace('"/proc"', repr(str(root))).replace('"/proc/%s/cmdline"', repr(str(root) + "/%s/cmdline"))
+    r = subprocess.run([sys.executable, "-c", src, "itest-a"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert P.parse_vmms(r.stdout) == [10]
+
+
+def test_the_controls_gate_the_cases():
+    import test_published_rules as T
+
+    assert P.controls_needed(T.ORDER, "test_v12_settings_unknown_marker") == ("K1",)
+    assert P.controls_needed(T.ORDER, "test_v1_published_set_allows_its_host_only") == ("K1", "K2")
+    assert P.controls_needed(T.ORDER, "test_k1_nothing_published_refuses_the_host") == ()
+    with pytest.raises(ValueError):
+        P.controls_needed(T.ORDER, "test_nope")
+    ok = {"K1": P.PASSED, "K2": P.PASSED}
+    assert P.control_problem(ok, ("K1", "K2")) is None
+    # Negative controls: a failed, an unfinished and a missing control.
+    assert "K2 failed: x" in P.control_problem({"K1": P.PASSED, "K2": "failed: x"}, ("K1", "K2"))
+    assert "K1 did not finish" in P.control_problem({"K1": "did not finish"}, ("K1",))
+    assert "K2 did not run" in P.control_problem({"K1": P.PASSED}, ("K1", "K2"))
+    assert P.control_problem({"K1": P.PASSED}, ("K1",)) is None
+
+
+def test_the_users_upgrade_marker_is_kept_only_when_done():
+    assert P.upgrade_marker_path("/srv/pr/state", "/srv/pr") == "/srv/pr/state/users-upgrade.json"
+    with pytest.raises(ValueError):
+        P.upgrade_marker_path("/var/lib/shed", "/srv/pr")
+    assert P.done_marker_problem('{\n  "version": 1,\n  "completed_at": "2026-12-01T00:00:00Z"\n}\n') is None
+    # Negative controls: none, pending, unreadable, nothing completed.
+    assert "no users-upgrade marker" in P.done_marker_problem("")
+    assert "pending" in P.done_marker_problem(
+        '{"version": 1, "pending": {"user": "localadmin", "admin": true, "started_at": "2026-12-01T00:00:00Z"}}')
+    assert "not JSON" in P.done_marker_problem("{")
+    assert "no completed step" in P.done_marker_problem('{"version": 1}')
+
+
+def test_process_states():
+    assert P.proc_state("12 (shed-gate) T 1 12 12 0 -1") == "T"
+    assert P.proc_state("12 (a) b) S 1") == "S"
+    assert P.proc_state("garbage") is None
+    assert P.ps_stopped("T ") and P.ps_stopped(" Ts")
+    assert not P.ps_stopped("S") and not P.ps_stopped("")
+
+
+def test_the_suites_fixture_bodies_are_reused_unchanged():
+    """The published-rules cases run the bypass suites' own fixture bodies
+    (fixtures/suiterun.py): each is a fixture there, with the parameters
+    suiterun passes."""
+    import test_network_gated as A
+    import test_network_gated_vz as B
+    from fixtures import suiterun as SR
+
+    for M in (A, B):
+        for name, want in SR.FIXTURES.items():
+            got = SR.params(getattr(M, name))
+            extra = ("open_shed",) if (M is B and name == "tripwire") else ()
+            assert got == want + extra, (M.__name__, name, got)
+    with pytest.raises(TypeError):
+        SR.body(len)
+
+
+def test_the_gate_refusal_probes_need_a_deny_line():
+    import test_published_rules as T
+
+    p = T.refused_by_gate("x", "unlisted", "UNL4")
+    assert p.expect == G.FAILS and p.deny == T.NOT_IN_RULES and p.control and p.gate == "{unlisted}"
+    assert p.resolve({"unlisted": "u.example.test", "UNL4": "127.0.0.1"}) == [
+        "https://u.example.test/", "--resolve", "u.example.test:443:127.0.0.1", "-k"]
+    assert T.reaches("x", "unlisted", "UNL4").expect == G.WORKS
+
+
+def test_the_outage_file(tmp_path):
+    s = _settings(tmp_path)
+    svc = P.Service(P.Host(None), s)
+    svc.prepare()
+    outage = Path(s.file(P.OUTAGE_FILE))
+    svc.set_outage(True)
+    assert outage.exists() and stat.S_IMODE(outage.stat().st_mode) == 0o600
+    svc.set_outage(False)
+    assert not outage.exists()
+    svc.set_outage(False)  # removing what is not there is no error
+    # The name is the reference service's own (refserver: "outage").
+    src = (REPO / "internal" / "directory" / "refserver" / "inputs.go").read_text()
+    assert f'"{P.OUTAGE_FILE}"' in src
+
+
+def test_the_published_module_orders_its_cases():
+    """The cases run in the order the module's world needs: the fresh link
+    (smoke), K1 before anything is published, V12 on a server that has
+    received nothing, the rest after; every case of §5.3 is there."""
+    import ast
+
+    tree = ast.parse((Path(__file__).parent / "test_published_rules.py").read_text())
+    names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    assert names[:4] == ["test_pubrules_smoke", "test_k1_nothing_published_refuses_the_host",
+                         "test_v12_settings_unknown_marker", "test_k2_removed_org_set_gives_nothing"], names
+    import test_published_rules as T
+
+    assert tuple(names) == T.ORDER, "the module's ORDER is not the order its cases are written in"
+    for case in ["k1", "k2"] + [f"v{i}" for i in range(1, 15)]:
+        assert any(n.startswith(f"test_{case}_") for n in names), f"no {case} case"
+
+
+class _Client:
+    def __init__(self, exc=None, answer=(200, {"ok": True})):
+        self.exc, self.answer = exc, answer
+
+    def request(self, method, path, body=None, timeout=60):
+        if self.exc is not None:
+            raise self.exc
+        return self.answer
+
+
+class _Who:
+    user = "alice"
+
+    def __init__(self, client=None, build_error=None):
+        self.client, self.build_error = client, build_error
+
+    def api(self):
+        if self.build_error is not None:
+            raise self.build_error
+        return self.client
+
+
+def _world():
+    import test_published_rules as T
+
+    return T.World(backend="fc", L=None, run=None)
+
+
+def test_the_world_api_counts_only_a_certificate_alert():
+    """World.api: status 0 only for the server's certificate alert; a
+    reset, a refused connection, a close with no alert or a client that
+    cannot be built fail the case as inconclusive (V7's refusals before
+    admission cannot pass on a dead port)."""
+    import ssl
+
+    w = _world()
+    assert w.api(_Who(_Client()), "GET", "/api/sheds") == (200, {"ok": True})
+    alert = _ssl_error(ssl.SSLError, "SSLV3_ALERT_BAD_CERTIFICATE")
+    assert w.api(_Who(_Client(alert)), "POST", "/api/sheds") == (0, None)
+    for exc in (ConnectionResetError(104, "reset"), ConnectionRefusedError(111, "refused"),
+                _ssl_error(ssl.SSLEOFError, "UNEXPECTED_EOF_WHILE_READING"), OSError(5, "io")):
+        with pytest.raises(pytest.fail.Exception, match="inconclusive"):
+            w.api(_Who(_Client(exc)), "POST", "/api/sheds")
+    with pytest.raises(pytest.fail.Exception, match="could not be built"):
+        w.api(_Who(build_error=OSError(2, "no such file: client.crt")), "POST", "/api/sheds")
+
+
+def test_the_world_tracks_a_shed_until_its_delete_is_seen(monkeypatch):
+    """World.delete keeps a shed tracked until the server no longer lists
+    it, and delete_all tries every shed whatever the others did."""
+    w = _world()
+    listed = {"a", "b", "c"}
+
+    class Server:
+        owners: dict = {}
+
+        def delete(self, name, ignore_missing=False):
+            if name == "a":
+                raise RuntimeError("the server refused")
+            if name != "c":  # c's delete "succeeds" but it stays listed
+                listed.discard(name)
+
+    w.run = SimpleNamespace(server=Server())
+    monkeypatch.setattr(type(w), "record", lambda self, name: {"name": name} if name in listed else None)
+    w.sheds = ["a", "b", "c"]
+    failed = w.delete_all()
+    assert w.sheds == ["a", "c"], w.sheds
+    assert len(failed) == 2 and failed[0].startswith("a: RuntimeError") and failed[1].startswith("c: ")
+    assert "still listed" in failed[1]
+
+
+def test_the_world_fails_a_probe_the_suite_would_skip(monkeypatch):
+    import test_network_gated as TNG
+
+    w = _world()
+
+    def skipping(*a, **k):
+        pytest.skip("pr-x: this host has no UNL4")
+
+    monkeypatch.setattr(TNG, "check", skipping)
+    probe = G.Probe("pr-x", "published", "http", ("https://{unlisted}/",), G.FAILS, "x")
+    # pytest.raises cannot hold a skip (it would skip this test): each
+    # outcome is caught by hand.
+    try:
+        w.check("shed", probe)
+    except pytest.fail.Exception as e:
+        assert "does not skip" in str(e)
+    except pytest.skip.Exception as e:
+        pytest.fail(f"the world let the suite's skip through: {e}")
+    else:
+        pytest.fail("the world passed a probe the suite skipped")
+
+
+# --- V6's users-upgrade marker across the copy's run ---------------------------------
+
+_MARKER = '{"version":1,"completed_at":"2026-12-11T10:00:00Z"}\n'
+_ROOT = "/srv/pr"
+_STATE = "/srv/pr/state"
+_MARKER_PATH = _STATE + "/users-upgrade.json"
+_OWN = "/srv/pr/server.yaml"
+
+
+def _marker_world(copy_running: bool = True, put_back_fails: str = ""):
+    """A World whose server and files are a record: a start of the copy
+    (no user list) removes the marker, as the server does; every start of
+    the server's own config records the marker it found."""
+    import dataclasses
+    import test_published_rules as T
+
+    files = {_MARKER_PATH: _MARKER}
+    starts: list[tuple[str, str]] = []  # (config, the marker at that start)
+
+    def start(config):
+        starts.append((config, files.get(_MARKER_PATH, "")))
+        if config != _OWN:
+            files.pop(_MARKER_PATH, None)
+
+    fake_m = SimpleNamespace(
+        restart_server=lambda run, config=None, while_stopped=None: (while_stopped and while_stopped(), start(config)),
+        restore_server=lambda run, *a: start(_OWN),
+        verified=lambda run: None,
+    )
+
+    @dataclasses.dataclass
+    class Exp:
+        directory_url: object = "https://accounts.example.test"
+
+    class W(T.World):
+        M = property(lambda self: fake_m)
+
+        def read_root_file(self, path):
+            return files.get(path, "")
+
+        def write_root_file(self, path, text):
+            if put_back_fails and path == _MARKER_PATH:
+                if put_back_fails == "raises":
+                    raise OSError("write refused")
+                return  # "silent": reported written, nothing there
+            files[path] = text
+
+        def remove_root_file(self, path):
+            files.pop(path, None)
+
+        def state_dir(self):
+            return _STATE
+
+        def wait_clis(self, timeout=120, people_=True):
+            pass
+
+        def edited_running(self, edited):
+            return copy_running
+
+    run = SimpleNamespace(target=SimpleNamespace(private_root=_ROOT),
+                          identity=SimpleNamespace(config=_OWN, pid=10, state_dir=_STATE), expect=Exp())
+    return W(backend="fc", L=None, run=run), files, starts
+
+
+@pytest.mark.parametrize("copy_running", [True, False], ids=["restart", "restore"])
+def test_v6_the_marker_is_back_before_any_start_when_interrupted(copy_running):
+    """V6: an interrupt inside the case (the copy running, its start having
+    removed the marker) puts the marker back before the server's own config
+    starts again, by either way back (a restart, or the restore when the
+    copy is not running)."""
+    w, files, starts = _marker_world(copy_running=copy_running)
+    with pytest.raises(KeyboardInterrupt):
+        with w.server_on("auth: {}\n", "v6", linked=False, keep_marker=True):
+            assert _MARKER_PATH not in files, "the copy's start removes the marker"
+            raise KeyboardInterrupt
+    own = [m for c, m in starts if c == _OWN]
+    assert own == [_MARKER], f"the server's own config started with the marker {own!r}"
+    assert files[_MARKER_PATH] == _MARKER
+    assert not [p for p in files if p.endswith(".json") and "pubrules-users-upgrade" in p], "the kept copy stays"
+
+
+@pytest.mark.parametrize("how,exc", [("raises", OSError), ("silent", AssertionError)])
+def test_v6_a_failed_put_back_starts_nothing(how, exc):
+    """Negative control: when the marker cannot be put back (the write
+    raises, or reports success with nothing there), the server's own config
+    is never started (it stays on the copy) and the kept copy of the marker
+    stays for a hand repair."""
+    w, files, starts = _marker_world(put_back_fails=how)
+    with pytest.raises(exc):
+        with w.server_on("auth: {}\n", "v6", linked=False, keep_marker=True):
+            pass
+    assert [c for c, _ in starts if c == _OWN] == [], starts
+    assert [p for p in files if "pubrules-users-upgrade" in p], "the kept copy of the marker was removed"
+
+
+# --- relink against a leftover outage --------------------------------------------------
+
+
+def test_clearing_the_service_ends_an_outage(tmp_path):
+    s = _settings(tmp_path)
+    svc = P.Service(P.Host(None), s)
+    svc.prepare()
+    assert svc.outage() is False
+    svc.set_outage(True)
+    assert svc.outage() is True and Path(s.file(P.OUTAGE_FILE)).exists()
+    svc.write_member(b'{"version":1}')
+    svc.clear()
+    assert svc.outage() is False
+    assert not Path(s.file(P.MEMBER_FILE)).exists() and not Path(s.file(P.RULES_FILE)).exists()
+    svc.clear()  # nothing left: still clean
+
+
+def _relink_world(tmp_path, svc, events):
+    import test_published_rules as T
+
+    class W(T.World):
+        def state_dir(self):
+            return "/srv/pr/state"
+
+        def remove_root_file(self, path):
+            events.append(("remove", path, svc.outage()))
+
+        def restart(self, config=None, while_stopped=None, people_=True):
+            events.append(("stopped",))
+            try:
+                while_stopped()
+            finally:
+                events.append(("started",))
+
+        def refresh(self, ok=True):
+            pass
+
+        def status(self):
+            return {}
+
+        def wait_rules(self, **kw):
+            pass
+
+    L = SimpleNamespace(service=svc, server=None, client_id="cid-old", settings=svc.settings)
+    return W(backend="fc", L=L, run=SimpleNamespace(target=SimpleNamespace(private_root="/srv/pr")))
+
+
+def test_relink_clears_a_leftover_outage_before_removing_the_enrolment(tmp_path, monkeypatch):
+    """A run killed in V7 or V12 leaves the service's outage file: relink
+    clears it before it removes the enrolment, so enrolment can succeed."""
+    import test_published_rules as T
+
+    s = _settings(tmp_path)
+    svc = P.Service(P.Host(None), s)
+    svc.prepare()
+    svc.set_outage(True)
+    events: list = []
+
+    def enrol(server, service):
+        events.append(("enrol", service.outage()))
+        return "cid-new"
+
+    monkeypatch.setattr(P, "enrol", enrol)
+    monkeypatch.setattr(P, "linked_problems", lambda *a: [])
+    w = _relink_world(tmp_path, svc, events)
+    T.relink(w)
+    assert events == [("stopped",), ("remove", "/srv/pr/state/directory/enrolment.json", False),
+                      ("enrol", False), ("started",)], events
+    assert w.L.client_id == "cid-new"
+
+
+def test_relink_keeps_the_enrolment_when_the_outage_stays(tmp_path, monkeypatch):
+    """Negative control: an outage that cannot be cleared fails the relink
+    before the enrolment is removed."""
+    import test_published_rules as T
+
+    s = _settings(tmp_path)
+    svc = P.Service(P.Host(None), s)
+    svc.prepare()
+    svc.set_outage(True)
+    monkeypatch.setattr(svc, "set_outage", lambda on: None)
+    events: list = []
+    monkeypatch.setattr(P, "enrol", lambda *a: events.append(("enrol",)) or "cid-new")
+    w = _relink_world(tmp_path, svc, events)
+    with pytest.raises(pytest.fail.Exception, match="could not be cleared"):
+        T.relink(w)
+    assert events == [("stopped",), ("started",)], events
+
+
+# --- V12: the trust left for its restart phase, and its verdict after K2 ---------------
+
+
+def test_v12_needs_the_trust_left_to_cover_its_restart_phase():
+    """The trust left is the server's own trust length less the runner's
+    elapsed time (no clock skew enters): 300 s of trust, 40 s gone."""
+    d = {"last_good_pull": "2026-12-11T10:00:00.123456789Z", "trusted_until": "2026-12-11T10:05:00.123456789Z"}
+    assert P.trust_left(d, 40) == pytest.approx(260)
+    assert P.trust_budget_problem(d, 40, 200) is None
+    # Negative controls: too little left; no trust window in the status.
+    problem = P.trust_budget_problem(d, 40, 261)
+    assert problem and "260 s of the list's trust left" in problem and "--trust" in problem
+    assert "no trust window" in P.trust_budget_problem({"trusted_until": d["trusted_until"]}, 0, 1)
+    # A server whose clock runs an hour ahead of the runner's: the same.
+    ahead = {"last_good_pull": "2026-12-11T11:00:00Z", "trusted_until": "2026-12-11T11:05:00Z"}
+    assert P.trust_left(ahead, 40) == pytest.approx(260)
+
+
+def test_v12_counts_only_once_k2_passed():
+    """V12's verdict case, after K2: it fails (the case, not its setup) when
+    K2 failed, did not finish or did not run, or V12 did not run to its
+    end; it passes only with both."""
+    import test_published_rules as T
+
+    assert T.ORDER.index(T.V12_VERDICT) == T.ORDER.index("test_k2_removed_org_set_gives_nothing") + 1
+    w = _world()
+    w.controls, w.v12_passed = {"K1": P.PASSED, "K2": P.PASSED}, True
+    T.test_v12_counts_once_k2_passed(w)
+    for controls, passed, want in (({"K1": P.PASSED, "K2": "failed: x"}, True, "K2 failed"),
+                                   ({"K1": P.PASSED, "K2": "did not finish"}, True, "K2 did not finish"),
+                                   ({"K1": P.PASSED}, True, "K2 did not run"),
+                                   ({"K1": P.PASSED, "K2": P.PASSED}, False, "V12 did not run to its end")):
+        w.controls, w.v12_passed = controls, passed
+        with pytest.raises(pytest.fail.Exception, match=want):
+            T.test_v12_counts_once_k2_passed(w)
+    # The controls gate passes it through, so a failed K2 fails it (not an
+    # error at its setup); V1 after K2 is still gated.
+    def asked(name):
+        raise AssertionError("the controls gate looked up the world")
+
+    T.counted.__wrapped__(SimpleNamespace(node=SimpleNamespace(originalname=T.V12_VERDICT), getfixturevalue=asked))
+    w.controls = {"K1": P.PASSED, "K2": "failed: x"}
+    with pytest.raises(pytest.fail.Exception, match="K2 failed"):
+        T.counted.__wrapped__(SimpleNamespace(node=SimpleNamespace(originalname="test_v1_published_set_allows_its_host_only"),
+                                              getfixturevalue=lambda name: w))

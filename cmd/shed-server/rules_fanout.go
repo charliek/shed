@@ -1,11 +1,38 @@
 package main
 
 import (
+	"fmt"
 	"sync"
 
 	"github.com/charliek/shed/internal/backend"
+	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/directory"
+	"github.com/charliek/shed/internal/netrules"
 )
+
+// serverRules is what serve wires the rules from: the one rule-set catalog
+// the API, the guard and every backend read (plan 047 §3.3.1), the fan-out
+// of a change of the rules to the backends, and the backend's slot in it.
+// On a server linked to an account service (dir, its runtime) the catalog
+// is the runtime's, carrying the published layer, which the server
+// enforces as it states (netrules.StatedVersion, newDirectoryUsers); on a
+// standalone server (dir nil) it is the config's alone
+// (netrules.Static), and nothing fans out. A linked Firecracker or VZ
+// server's backend must push a change to its running sheds (its slot's
+// attach refuses one that does not); the remote one acknowledges each
+// generation at once by design (§3.3.10).
+func serverRules(cfg *config.ServerConfig, dir *directory.Runtime) (netrules.Catalog, *rulesFanout, *rulesSlot) {
+	catalog := netrules.Static(cfg)
+	var rt rulesRuntime
+	if dir != nil {
+		catalog, rt = dir.Rules(cfg), dir
+	}
+	fan := newRulesFanout(rt)
+	if dir != nil && (cfg.DefaultBackend == config.BackendFirecracker || cfg.DefaultBackend == config.BackendVZ) {
+		fan.mustRepush = cfg.DefaultBackend
+	}
+	return catalog, fan, fan.slot()
+}
 
 // rulesRuntime is what the fan-out asks of the directory runtime (plan 047
 // §3.3.8, §3.3.11): a generation for each change, and the report that one
@@ -47,6 +74,9 @@ type rulesFanout struct {
 	// rt is the runtime (nil: a server with no account service, where
 	// nothing fans out and every report is dropped).
 	rt rulesRuntime
+	// mustRepush names the backend of a linked server whose backend must
+	// be a backend.RulesRepusher ("": any may acknowledge at once).
+	mustRepush string
 
 	mu    sync.Mutex
 	slots []*rulesSlot
@@ -88,12 +118,20 @@ func (f *rulesFanout) slot() *rulesSlot {
 
 // attach gives the slot its backend, once built: one that is not a
 // backend.RulesRepusher pushes nothing and acknowledges each generation at
-// once.
-func (s *rulesSlot) attach(be any) {
-	r, _ := be.(backend.RulesRepusher)
+// once. On a linked Firecracker or VZ server that is refused (fail
+// closed): the server would state a revision in force that its running
+// sheds do not hold, so serve does not start. Nothing is attached then.
+func (s *rulesSlot) attach(be any) error {
+	r, ok := be.(backend.RulesRepusher)
+	if !ok && s.f.mustRepush != "" {
+		return fmt.Errorf("the %s backend (%T) does not push a change of the organization's rules to its running sheds; "+
+			"a server linked to an account service would state rules in force that they do not hold, so it does not start",
+			s.f.mustRepush, be)
+	}
 	s.f.mu.Lock()
 	defer s.f.mu.Unlock()
 	s.repusher = r
+	return nil
 }
 
 // applied is the slot's backend.RulesApplied: its backend acknowledged

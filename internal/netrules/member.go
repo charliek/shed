@@ -22,10 +22,11 @@ import (
 	"github.com/charliek/shed/internal/gate/policy"
 )
 
-// StatedVersion is the rules version a server enforces once it enforces
-// every member of version 1: what it states in X-Shed-Rules-Version. Nothing
-// in production states it yet (plan 047 A1): a server states 0 until every
-// path that enforces the rules is wired.
+// StatedVersion is the rules version a server enforces: what a server
+// linked to an account service states in X-Shed-Rules-Version on every
+// pull (cmd/shed-server's newDirectoryUsers), now that create, start,
+// assign, the launch recheck and the re-push enforce every member of
+// version 1 (plan 047 A1).
 const StatedVersion = 1
 
 // Limits of a member of version 1.

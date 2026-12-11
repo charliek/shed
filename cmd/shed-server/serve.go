@@ -28,7 +28,6 @@ import (
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/gatepath"
-	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider/service"
 	"github.com/charliek/shed/internal/servertls"
@@ -351,18 +350,12 @@ func runServe(cmd *cobra.Command, args []string) error {
 		dirRuntime = rt
 	}
 
-	// The rule-set catalog the backends resolve gated sheds' policies
-	// through: the config's rule sets and the built-in ones.
-	rules := netrules.Static(cfg)
-	// The fan-out of a change of the rules from the account service to the
-	// backend (plan 047 §3.3.8; nothing on a server with none): the backend
-	// is built with its slot's report, and attached once built.
-	var fanRuntime rulesRuntime
-	if dirRuntime != nil {
-		fanRuntime = dirRuntime
-	}
-	rulesFan := newRulesFanout(fanRuntime)
-	rulesSlot := rulesFan.slot()
+	// The one rule-set catalog the API, the guard and the backend share
+	// (the runtime's on a server linked to an account service, the
+	// config's alone otherwise), and the fan-out of a change of the rules
+	// from the account service to the backend (plan 047 §3.3.8): the
+	// backend is built with its slot's report, and attached once built.
+	rules, rulesFan, rulesSlot := serverRules(cfg, dirRuntime)
 
 	// Initialize the configured backend. backendStateDir is captured
 	// per-backend: the backend's persistent state directory, which holds the
@@ -469,8 +462,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 	defer be.Close()
 	// A backend that pushes no rules (the remote one) acknowledges each
-	// generation at once.
-	rulesSlot.attach(be)
+	// generation at once; on a linked Firecracker or VZ server one that
+	// does not is refused, and the server does not start.
+	if err := rulesSlot.attach(be); err != nil {
+		return err
+	}
 
 	// The credential bus pin: the store of each user's credential source,
 	// in the backend's persistent state directory (beside the audit logs;

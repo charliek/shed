@@ -31,8 +31,10 @@ import (
 
 	"github.com/charliek/shed/internal/api"
 	"github.com/charliek/shed/internal/backend"
+	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/directory/refserver"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/servertls"
 	"github.com/charliek/shed/internal/sshd"
@@ -71,6 +73,24 @@ type e2eRecorder struct {
 	hold, held chan struct{}
 	// pulls counts the directory requests.
 	pulls int
+	// stated are the rules headers of each directory request, in order.
+	stated []rulesHeaders
+}
+
+// rulesHeaders are the rules headers of one directory request: the version
+// it states, and the accepted and in-force revisions ("" when absent).
+type rulesHeaders struct {
+	version, accepted, inForce string
+}
+
+// lastStated is the rules headers of the last directory request.
+func (r *e2eRecorder) lastStated() (rulesHeaders, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.stated) == 0 {
+		return rulesHeaders{}, false
+	}
+	return r.stated[len(r.stated)-1], true
 }
 
 // setHold makes the directory's answers wait until hold is closed (nil: no
@@ -93,6 +113,11 @@ func (r *e2eRecorder) wrap(next http.Handler) http.Handler {
 		if req.URL.Path == "/v1/directory" {
 			r.mu.Lock()
 			r.pulls++
+			r.stated = append(r.stated, rulesHeaders{
+				version:  req.Header.Get(directory.HeaderRulesVersion),
+				accepted: req.Header.Get(directory.HeaderRulesRevisionAccepted),
+				inForce:  req.Header.Get(directory.HeaderRulesRevisionInForce),
+			})
 			hold, held := r.hold, r.held
 			r.mu.Unlock()
 			if hold != nil {
@@ -167,6 +192,9 @@ type e2eServer struct {
 	ticks    chan time.Time
 	rt       *directory.Runtime
 	recorder *e2eRecorder
+	// rules is the one rule-set catalog the API, the guard and the backend
+	// read, as serve wires it (serverRules).
+	rules netrules.Catalog
 	// timers are the runtime's timers (directoryTimer): none fires unless the
 	// test fires it.
 	timers *e2eTimers
@@ -385,6 +413,21 @@ func closed(client *gossh.Client) bool {
 // enrolment through the command, serve's lookup, the SSH server and the API.
 func startE2EServer(t *testing.T, ops *e2eIdentity) (*e2eServer, string) {
 	t.Helper()
+	return startE2EServerWith(t, ops, nil)
+}
+
+// e2eBackend builds the backend of an end-to-end server, as serve builds
+// one: with the server's config, its rule-set catalog and its slot's
+// report in the fan-out of the rules (backend.RulesApplied).
+type e2eBackend func(cfg *config.ServerConfig, rules netrules.Catalog, applied backend.RulesApplied) backend.Backend
+
+// startE2EServerWith is startE2EServer with the backend build makes (nil:
+// one that only lists sheds), wired to the rules as serve wires its own.
+// Each of before runs once the server is enrolled and before its lookup is
+// built, so what it writes into the control directory is what the server's
+// first pull is answered.
+func startE2EServerWith(t *testing.T, ops *e2eIdentity, build e2eBackend, before ...func(*e2eServer)) (*e2eServer, string) {
+	t.Helper()
 	s := &e2eServer{t: t, control: t.TempDir(), offset: &atomic.Int64{}, ticks: make(chan time.Time), recorder: &e2eRecorder{}, timers: &e2eTimers{}}
 	now := func() time.Time { return time.Now().Add(time.Duration(s.offset.Load())) }
 
@@ -430,6 +473,10 @@ func startE2EServer(t *testing.T, ops *e2eIdentity) (*e2eServer, string) {
 		t.Fatalf("enrol: %v\n%s%s", err, out.String(), errOut.String())
 	}
 
+	for _, fn := range before {
+		fn(s)
+	}
+
 	// serve's lookup, on the test's clock and trust ticks; its schedule
 	// pulls at start and when asked (its timers fire only when the test
 	// fires them: s.timers).
@@ -453,12 +500,28 @@ func startE2EServer(t *testing.T, ops *e2eIdentity) (*e2eServer, string) {
 	}
 	s.sshAddr = sshLn.Addr().String()
 	sshLn.Close()
-	guard := backend.NewGuard(newListOnlyBackend())
+	// The rules as serve wires them: one catalog, the backend built with
+	// it and its slot's report, attached to the fan-out once built.
+	rules, rulesFan, rulesSlot := serverRules(cfg, s.rt)
+	s.rules = rules
+	var inner backend.Backend = newListOnlyBackend()
+	if build != nil {
+		inner = build(cfg, rules, rulesSlot.applied)
+	}
+	if err := rulesSlot.attach(inner); err != nil {
+		if build != nil {
+			t.Fatal(err)
+		}
+		// The list-only backend runs no shed and pushes nothing: on this
+		// linked server's backend it is refused and stays unattached
+		// (every generation is acknowledged at once), as before.
+	}
+	guard := backend.NewGuard(inner)
 	sshServer, err := sshd.NewServer(guard, filepath.Join(serverStateDir(cfg), "host_key"), s.sshAddr, nil, sshKeyAuth(lookup))
 	if err != nil {
 		t.Fatal(err)
 	}
-	onPublication(s.rt, sshServer, nil, nil)
+	onPublication(s.rt, sshServer, nil, rulesFan)
 	lookup.StartRefresh(ctx)
 
 	caCert, caKey := caCertPaths(serverStateDir(cfg))
@@ -487,6 +550,7 @@ func startE2EServer(t *testing.T, ops *e2eIdentity) (*e2eServer, string) {
 	apiServer.SetKeyRefresher(lookup)
 	apiServer.SetUserLookup(lookup)
 	apiServer.SetClientCAInfo(ca.Fingerprint(), ca.NotAfter())
+	apiServer.SetRules(rules)
 	apiTS.Config.Handler = apiServer.Router()
 	apiTS.TLS = buildHTTPSTLSConfig(cfg, cert, &ca, certificateAuthorized(lookup))
 	apiTS.StartTLS()

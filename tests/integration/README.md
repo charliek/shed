@@ -1610,11 +1610,90 @@ N, "document": {"rule_sets", "people", "servers"?}}`), `--member FILE` a raw
 member served byte for byte, `--clear` removes both (nothing published);
 `headers` prints the last pull's three values.
 
-Cases: `test_pubrules_smoke` (with nothing published, a pull states the
-build's rules version, `0` before plan 047's last commit, accepted `0` and
-in force `0`; `shed users status` shows the server linked and trusted, the
-itest people as the service's users, and no rules). The bypass cases and
-their controls come with the build that states version 1.
+The module first links the server afresh, since a server that has
+received published rules never states nothing again: the server is stopped
+the way its suite stops it (`[fc]` a pidfd SIGTERM to the verified pid,
+then `SHED_GATED_LAUNCHER`, which a configured `[fc]` run needs: without it
+the module fails before anything changes; `[vz]` the scratch server's
+verified stop and start), and while it is stopped the service's rules are
+removed and its enrolment (`<state_dir>/directory/enrolment.json`, removed
+under the private root only) is replaced by a new one under a new client
+id; then it is started again. Then the itest people are enrolled, and the
+gated suite's own fixture bodies (`fixtures/suiterun.py`; the bypass suites
+are not edited) make an open shed and tripwires on every host address,
+each proved to answer that open shed. A person's shed is entered as that
+person (an admin may view and manage it, never enter it); every shed made
+is deleted at the end, each delete tried whatever the others did and the
+failures reported. A probe variable the host lacks (`unlisted`, `web`,
+`download`, `URL_download`, `UNL4`, `EX4`, `ghapi`, `GHAPI4`) fails the
+run; it never skips a case. The list's trust (`auth-block --trust`, 5m by
+default) must outlast the cases that refuse pulls around a restart (V12,
+V13); 5m does, and V7 waits for its end (up to ten minutes). V12 checks
+before its restart that the trust left covers the phase as measured on the
+run (twice the slowest restart and its own refusals, plus a minute), and
+fails saying so when it does not (a good pull would remove the marker it
+set up, so it cannot start the trust afresh).
+
+The controls count for the run: a V-case fails ("control failed") unless
+K1, and K2 when it ran before, passed; V12 runs before K2 (it needs a
+server that has received nothing), so it counts only once K2 passes:
+its verdict is a case of its own after K2,
+`test_v12_counts_once_k2_passed`, which fails when K2 did not pass or V12
+did not run to its end (and the module's teardown errors too). The refusals K1, K2, V1, V3
+and V7 rely on are the gate's: its TLS deny line for the host
+(`not_in_rules`) is required, so a shed with no network cannot pass for one
+the policy refuses.
+
+Cases, in this order: `test_pubrules_smoke` (the fresh link: the pull
+states version 1, accepted 0 and in force 0; `shed users status` shows the
+link, the itest people and no rules); K1 (nothing published: the host V1
+allows is refused to a person's gated shed of the operator's `bypass`);
+V12 (the marker: a member the server refuses, 503
+`NETWORK_SETTINGS_UNKNOWN` on a person's create and start; the server is
+restarted with the service's `outage` file written while it is stopped, so
+only the marker read at start can refuse, and no pull succeeds; gone with a
+good document once the outage ends); K2 (a removed organisation set named
+as an operator set gives nothing); V12's verdict (fails unless K2 passed
+and V12 ran to its end); V1 (a published set allows its host and
+nothing else, every tripwire refused); V3 (no fallback to a built-in of
+the same name); V2 (a removed host's open connection closed as revoked and
+the original download ended, within 5 s of the revision's move to in
+force, bounded by status reads before and after it: an unbounded result
+fails as inconclusive; no restart); V4 (defaults); V5 (403
+`NETWORK_MODE_NOT_ALLOWED` and `NETWORK_RULES_NOT_ALLOWED`); V6 (409
+`NETWORK_OUTSIDE_SETTINGS` on the API start, the SSH wake, the record and
+the assign of a stopped open shed, 409 `SHED_NOT_STOPPED` for a running
+gated one; the sheds with no user are made on the server restarted on a
+copy of its config with no account service and no user list, whose start
+removes the users-upgrade marker (`<state_dir>/users-upgrade.json`): it
+must be a done marker, is kept byte for byte and put back while the server
+is stopped, before its own config starts again, and must hold the same
+bytes after); V7 (the service's `outage` file until trust ends: a loop in
+the shed shows the host refused, each run with the gate's deny line, with
+no restart; a person's create and start are refused before admission, the
+server's TLS alert or 401 only, and change nothing); V8 (a newly
+terminating set: `no_ca` and `ca_missing`, the right path only after the
+shed's restart); V9 (the operator's audit, on a copy of the config, never
+admits a removed host for a person); V10 (a revision published once the
+server shows a start launched, `[fc]` its VMM, `[vz]` its helpers, and
+before the start returns: the shed ends on the new policy); V11 (a failed
+push: `[fc]` the gate frozen by its verified record; the supervisor fails
+it past its acknowledgement timeout, closes the gated sheds, stops it and
+starts a new gate; the in-force revision holds at every status read that
+ended before the frozen gate's stop line (`Gate: stopped (pid N)`) in the
+server's log and may advance only after it, since a stopped gate leaves
+the gated sheds with no network and the supervisor reports the revision
+then; the log shows the closure before the stop and the stop before the
+new gate, which holds the state; `[vz]` the shed's stack child frozen and ended by
+the server; each read bracketed, a read spanning the event dropped, a held
+and a handled read both required; never a process with a `sudo` monitor
+among its ancestors); V13 (the kept copy against lower revisions, version 0
+and a rolled-back service answering `RULES_SERVER_AHEAD`, across a
+restart); V14 (the per-server replacement). The revision in force is read
+from `shed --json users status` (each field held to its wire type) and from
+the headers of the server's next pull as the service logged them. The
+`[vz]` cases that need a running shed to take a new revision (K2, V2, V3,
+V7, V8, V9, V10, V11) need the VZ re-push (plan 047 S7).
 
 ## Known-skipped tests
 

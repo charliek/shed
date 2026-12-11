@@ -136,8 +136,7 @@ type RuntimeOptions struct {
 	AllowPlainHTTP bool
 	// StatedRulesVersion is the rules version the runtime's pulls state and
 	// its pulls and its kept copy are read by (ClientConfig): 0, or
-	// netrules.StatedVersion once every path that enforces the rules is
-	// wired.
+	// netrules.StatedVersion, which a production server states.
 	StatedRulesVersion int
 	// RootCAs, when set, replace the system's roots for an https issuer:
 	// for tests.
