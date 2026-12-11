@@ -349,19 +349,17 @@ struct Transports {
 struct Pools {
     /// Per certificate, most recently used last.
     by_cert: Vec<(Arc<CertifiedKey>, Arc<reqwest::Client>)>,
-    /// The SHA-256 of each refused leaf's DER, most recent last (at most
-    /// [`MAX_REFUSED`], as the Go SDK keeps): never pooled again, however the same
-    /// certificate comes back.
-    refused: Vec<[u8; 32]>,
+    /// The SHA-256 of each refused leaf's DER, with the leaf's NotAfter: never pooled
+    /// again, however the same certificate comes back, until that NotAfter passes (one
+    /// with none readable is kept). No count is kept to: an unexpired refusal is never
+    /// forgotten.
+    refused: Vec<([u8; 32], Option<i64>)>,
 }
 
 /// How many per-certificate pools a client keeps: the current certificate's and the
 /// one before it, whose in-flight requests may still be finishing (Go's
 /// `maxCertPools`).
 const MAX_CERT_POOLS: usize = 2;
-
-/// How many refused certificates a client remembers (Go SDK `maxRefusedLeaves`).
-const MAX_REFUSED: usize = 64;
 
 /// The SHA-256 of a certificate's leaf DER: what a refusal is remembered by.
 fn leaf_digest(certified: &CertifiedKey) -> [u8; 32] {
@@ -383,7 +381,8 @@ impl Transports {
             by_cert: pools,
             refused,
         } = &mut *guard;
-        if refused.contains(&leaf_digest(certified)) {
+        let digest = leaf_digest(certified);
+        if refused.iter().any(|(d, _)| *d == digest) {
             return Ok(None);
         }
         if let Some(i) = pools.iter().position(|(k, _)| Arc::ptr_eq(k, certified)) {
@@ -409,18 +408,24 @@ impl Transports {
         Ok(Some(transport))
     }
 
-    /// Drop the pool of a certificate the server refused, and never build it again:
-    /// its idle connections all carry that identity. A request still holding the
-    /// transport finishes on it.
+    /// Drop the pool of a certificate the server refused, and never build it again
+    /// while it is unexpired: its idle connections all carry that identity. A request
+    /// still holding the transport finishes on it. Refusals whose leaf has expired are
+    /// let go here; no other is.
     fn purge(&self, certified: &Arc<CertifiedKey>) {
         let mut guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
         guard.by_cert.retain(|(k, _)| !Arc::ptr_eq(k, certified));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        guard.refused.retain(|(_, t)| !t.is_some_and(|t| t <= now));
         let digest = leaf_digest(certified);
-        if !guard.refused.contains(&digest) {
-            guard.refused.push(digest);
-            if guard.refused.len() > MAX_REFUSED {
-                guard.refused.remove(0);
-            }
+        if !guard.refused.iter().any(|(d, _)| *d == digest) {
+            let not_after = certified
+                .cert
+                .first()
+                .and_then(|c| crate::certuser::cert_not_after(c));
+            guard.refused.push((digest, not_after));
         }
     }
 
@@ -4345,6 +4350,89 @@ mod mtls_tests {
         );
     }
 
+    /// Review sol PR3 2b: rustls hands the certificate over at the CertificateRequest,
+    /// before it verifies the server. A certificate alert from a peer that reached the
+    /// CertificateRequest but never proved the pin refuses nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alert_after_the_certificate_request_before_the_pin_refuses_nothing() {
+        let ca = TestCa::new("shed-ca");
+        let (addr, task) = spawn_cert_request_alert_server(ca.server_cert().der, 49).await;
+        let minter = CaMinter::new(Arc::new(TestCa::new("shed-ca")));
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = Client::with_provider(
+            format!("https://localhost:{}", addr.port()),
+            "s".into(),
+            Some(format!("sha256:{}", "0".repeat(64))),
+            provider.clone(),
+        )
+        .unwrap();
+        let err = get(&c).await.unwrap_err();
+        task.abort();
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
+        assert_eq!(minter.calls(), 1, "nothing minted again");
+        let held = provider.cert_resolver().current().expect("still held");
+        assert!(
+            c.transports.for_cert(&held).unwrap().is_some(),
+            "not refused"
+        );
+    }
+
+    /// Review sol PR3 2b, the other side: TLS 1.2 refuses a certificate during the
+    /// connect, after the pin was verified and the certificate sent. That alert is the
+    /// pinned server's refusal, and reads as one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_after_the_pin_and_the_certificate_is_a_refusal() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_mtls_server(&ca, TlsVersion::V12, false).await;
+        let foreign = TestCa::new("other-ca");
+        let refused = certified(&foreign.client_cert("SHA256:foreign", "control", valid_window()));
+        let http = crate::tls::presenting_client_builder(&srv.pin, refused)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = http
+            .get(format!("{}/api/info", srv.base_url()))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = crate::authfail::flatten(&err);
+        assert!(shown.contains("UnknownCA"), "{shown}");
+        assert!(crate::authfail::is_auth_shaped_message(&shown), "{shown}");
+    }
+
+    /// Review sol PR3 2a: a leaf whose NotAfter falls within the handshake's bound is
+    /// not presented: rustls would send it only after the server's Finished.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_expiring_within_the_handshake_bound_is_not_presented() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                allow_unauthenticated: true,
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let now = std::time::SystemTime::now();
+        let window = (
+            now - Duration::from_secs(3600),
+            now + Duration::from_secs(5),
+        );
+        let soon = certified(&ca.client_cert("SHA256:client-1", "control", window));
+        let http = crate::tls::presenting_client_builder(&srv.pin, soon)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = http
+            .get(format!("{}/api/info", srv.base_url()))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = crate::authfail::flatten(&err);
+        assert!(shown.contains("so none was presented"), "{shown}");
+        assert_eq!(srv.request_count(), 0, "nothing was sent");
+    }
+
     /// Review neon PR3 4a: a leaf past its NotAfter is not presented, whenever the
     /// handshake happens: the connection is closed with nothing sent (Go's
     /// `GetClientCertificate`). The server here would take a connection with no
@@ -4412,7 +4500,7 @@ mod mtls_tests {
     }
 
     /// Review neon PR3 4c: a refusal is remembered by the leaf's SHA-256, so the same
-    /// certificate built again is still refused; the 64 most recent are kept.
+    /// certificate built again is still refused, until the leaf's NotAfter.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_certificate_is_known_by_its_leaf_not_its_pointer() {
         let ca = TestCa::new("shed-ca");
@@ -4429,14 +4517,21 @@ mod mtls_tests {
             c.transports.for_cert(&again).unwrap().is_none(),
             "the same leaf, another key object"
         );
-        for i in 0..MAX_REFUSED {
+        // Review sol PR3 3: however many others are refused after it, an unexpired
+        // refusal is kept; an expired one is let go at the next refusal.
+        let gone = certified(&ca.client_cert("SHA256:gone", "control", expired_window()));
+        c.transports.purge(&gone);
+        for i in 0..100 {
             let other = ca.client_cert(&format!("SHA256:other-{i}"), "control", valid_window());
             c.transports.purge(&certified(&other));
         }
-        assert_eq!(MAX_REFUSED, 64);
         assert!(
-            c.transports.for_cert(&again).unwrap().is_some(),
-            "the oldest refusal is let go past 64"
+            c.transports.for_cert(&again).unwrap().is_none(),
+            "still refused while unexpired"
+        );
+        assert!(
+            c.transports.for_cert(&gone).unwrap().is_some(),
+            "an expired refusal is let go"
         );
     }
 

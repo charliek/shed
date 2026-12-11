@@ -234,8 +234,8 @@ impl Minter for CredentialMinter {
 
         let keypair = ClientKeyPair::generate().map_err(|e| {
             MinterError::new(format!(
-                "generating a client key for \"{}\": {e}",
-                target.name
+                "generating a client key for {}: {e}",
+                display_server_name(&target.name)
             ))
         })?;
         let params = Params {
@@ -264,9 +264,12 @@ impl Minter for CredentialMinter {
             }),
             Err(e) => {
                 let terminal = e.is_host_key_mismatch();
-                // Go: fmt.Errorf("bootstrapping %s token for %q: %w", scope, name, err).
-                // Use an explicit quoted-name format (NOT {:?}) to byte-match Go's %q.
-                let msg = format!("bootstrapping {scope} token for \"{}\": {e}", target.name);
+                // Go: fmt.Errorf("bootstrapping %s token for %q: %w", scope, name, err),
+                // the name escaped (review sol PR3 4).
+                let msg = format!(
+                    "bootstrapping {scope} token for {}: {e}",
+                    shed_core::token::display_server_name(&target.name)
+                );
                 Err(if terminal {
                     MinterError::terminal(msg)
                 } else {
@@ -320,7 +323,10 @@ impl Minter for CredentialMinter {
             }),
             Err(e) => {
                 let terminal = e.is_host_key_mismatch();
-                let msg = format!("bootstrapping {scope} token for \"{}\": {e}", target.name);
+                let msg = format!(
+                    "bootstrapping {scope} token for {}: {e}",
+                    shed_core::token::display_server_name(&target.name)
+                );
                 Err(if terminal {
                     MinterError::terminal(msg)
                 } else {
@@ -1407,10 +1413,10 @@ impl CredentialSource {
             }
             Err(MintFailure::Minter(e)) if e.is_host_key_mismatch() => {
                 // Go: fmt.Errorf("refusing to broker %q: SSH host key pin mismatch
-                // (possible MITM): %w", name, err). Explicit quoted-name (not {:?}).
+                // (possible MITM): %w", name, err), the name escaped (review sol PR3).
                 let msg = format!(
-                    "refusing to broker \"{}\": SSH host key pin mismatch (possible MITM): {}",
-                    self.target.name,
+                    "refusing to broker {}: SSH host key pin mismatch (possible MITM): {}",
+                    display_server_name(&self.target.name),
                     e.message()
                 );
                 st.terminal_err = Some(msg.clone());
@@ -1693,6 +1699,8 @@ pub mod tests {
     /// A cloneable stand-in for BootstrapError (which isn't Clone) for the fake's script.
     enum BootstrapErrorKind {
         Mismatch,
+        /// What the decoder makes of a token bundle.
+        TokenBundle,
     }
     impl FakeRunner {
         fn ok(bundle: Bundle) -> Arc<Self> {
@@ -1721,8 +1729,41 @@ pub mod tests {
                 Err(BootstrapErrorKind::Mismatch) => {
                     Err(BootstrapError::HostKeyMismatch("changed".into()))
                 }
+                Err(BootstrapErrorKind::TokenBundle) => Err(crate::bootstrap::decode_bundle(
+                    br#"{"auth_mode":"token","token":"tok","scope":"control"}"#,
+                    &p.scope,
+                )
+                .unwrap_err()),
             }
         }
+    }
+
+    /// Review sol PR3 4: a bundle refusal names the entry escaped on both mint paths: a
+    /// name with ESC and a line break cannot reach a terminal or start a log line.
+    #[tokio::test]
+    async fn a_bundle_refusal_names_the_entry_escaped() {
+        let (_d, path) = write_known_hosts(&format!("[box.example.test]:2222 {ED25519_KEY}\n"));
+        let named = target("s\u{1b}[2J\n", "box.example.test", 2222);
+        let want = format!(
+            "bootstrapping control token for \"s\\u{{1b}}[2J\\n\": sdk/bootstrap: {}",
+            shed_core::token::bundle_mode_refusal(Some("token"))
+        );
+        let token_bundle = || {
+            Arc::new(FakeRunner {
+                result: std::sync::Mutex::new(vec![Err(BootstrapErrorKind::TokenBundle)]),
+                calls: AtomicUsize::new(0),
+                last_params: std::sync::Mutex::new(None),
+            })
+        };
+        let m = CredentialMinter::with_runner(&path, token_bundle());
+        let err = m.mint(&named, SCOPE_CONTROL).await.unwrap_err();
+        assert_eq!(err.message(), want);
+        let m = CredentialMinter::with_runner(&path, token_bundle());
+        let err = m
+            .mint_relayed(&named, SCOPE_CONTROL, "QUJD")
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), want);
     }
 
     /// A decoded certificate bundle carrying `cert` (the decoder refuses every other
@@ -2089,6 +2130,24 @@ pub mod tests {
         assert!(s.ready().await.is_err());
         assert!(s.ready().await.is_err()); // persists, no re-mint
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Review sol PR3 (fix D repeat): the host-key-mismatch refusal names the entry
+    /// escaped: a name with ESC and a line break reaches no terminal and starts no line.
+    #[tokio::test]
+    async fn a_pin_mismatch_names_the_entry_escaped() {
+        let fm = FakeMinter::new(vec![Err(true)]);
+        let s = new_credential_source_with_store(
+            fm.clone(),
+            target("s\u{1b}[2J\n", "", 0),
+            SCOPE_CREDENTIALS,
+            None,
+        );
+        assert_eq!(
+            s.ready().await.unwrap_err(),
+            "refusing to broker \"s\\u{1b}[2J\\n\": SSH host key pin mismatch \
+             (possible MITM): mismatch"
+        );
     }
 
     #[tokio::test]

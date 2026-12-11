@@ -76,6 +76,8 @@ impl ServerCertVerifier for LeafPinVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         if pin_matches(end_entity.as_ref(), &self.pin) {
+            // Inside a proof scope, the connection's pinned server is now known.
+            let _ = HANDSHAKE.try_with(|h| h.verified.store(true, Ordering::SeqCst));
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::General(format!(
@@ -150,12 +152,33 @@ pub fn pinned_client_config_with_client_auth(
     Ok(config)
 }
 
+/// What the connection being established in a [`ProofService`] call has done so far.
+/// rustls asks for the client certificate at the server's CertificateRequest, before it
+/// verifies the server and sends the certificate after its Finished, so the two are
+/// recorded apart.
+#[derive(Debug, Default)]
+struct Handshake {
+    /// The pinned-server verifier accepted the server's certificate.
+    verified: AtomicBool,
+    /// [`PresentingResolver::resolve`] handed the certificate over.
+    presented: AtomicBool,
+}
+
+impl Handshake {
+    /// Whether a certificate alert on this connection is the pinned server refusing
+    /// the certificate: only once the pin was verified and the certificate handed over.
+    /// A pinned server sends one only after it received the certificate.
+    fn may_refuse(&self) -> bool {
+        self.verified.load(Ordering::SeqCst) && self.presented.load(Ordering::SeqCst)
+    }
+}
+
 tokio::task_local! {
-    /// Whether the connection being established in the current
-    /// [`ProofService`] call presented its client certificate: set by
-    /// [`PresentingResolver::resolve`], read by the service once the connector
-    /// (TCP and the whole TLS handshake) has finished.
-    static PRESENTED: Arc<AtomicBool>;
+    /// The [`Handshake`] of the connection being established in the current
+    /// [`ProofService`] call: written by [`LeafPinVerifier`] and
+    /// [`PresentingResolver::resolve`], read by the service once the connector (TCP
+    /// and the whole TLS handshake) has finished.
+    static HANDSHAKE: Arc<Handshake>;
 }
 
 /// The error a connection ends with when the pinned server did not ask for the
@@ -168,9 +191,10 @@ tokio::task_local! {
 )]
 pub struct CertificateNotPresented;
 
-/// A connection that failed before the client certificate was presented on it (Go's
-/// `unpresentedError`): a TLS alert in it, sent by whatever answered before the
-/// certificate was asked for, refuses nothing ([`crate::authfail::UNPRESENTED`]).
+/// A connection that failed before the client certificate was presented on it to the
+/// pinned server (Go's `unpresentedError`): before the pin was verified or before the
+/// certificate was handed over. A TLS alert in it refuses nothing
+/// ([`crate::authfail::UNPRESENTED`]).
 #[derive(Debug)]
 struct Unpresented(BoxError);
 
@@ -195,8 +219,10 @@ impl std::error::Error for Unpresented {
 /// actually sent: rustls asks a resolver only when the server sends a
 /// CertificateRequest, and sends the certificate only when the key can sign with
 /// one of the schemes the server offered, so the same check is made here before
-/// the record. A leaf at or past its NotAfter (or with none readable) is not
-/// presented, whenever the handshake is (plan 047 U1, Go's `GetClientCertificate`).
+/// the record. A leaf within [`CONNECT_TIMEOUT`] of its NotAfter (or with none
+/// readable) is not presented, whenever the handshake is: rustls sends it only after
+/// the server's Finished, and the handshake is bounded by that much (plan 047 U1, Go's
+/// `GetClientCertificate`).
 #[derive(Debug)]
 struct PresentingResolver {
     certified: Arc<CertifiedKey>,
@@ -214,12 +240,14 @@ impl ResolvesClientCert for PresentingResolver {
             .map_or(0, |d| d.as_secs() as i64);
         if self.certified.cert.is_empty()
             || self.certified.key.choose_scheme(sigschemes).is_none()
-            || !self.not_after.is_some_and(|t| now < t)
+            || !self
+                .not_after
+                .is_some_and(|t| now + (CONNECT_TIMEOUT.as_secs() as i64) < t)
         {
             return None;
         }
         // Outside a proof scope nothing is recorded; such a connection is refused.
-        let _ = PRESENTED.try_with(|presented| presented.store(true, Ordering::SeqCst));
+        let _ = HANDSHAKE.try_with(|h| h.presented.store(true, Ordering::SeqCst));
         Some(self.certified.clone())
     }
 
@@ -242,10 +270,11 @@ impl<S> tower_layer::Layer<S> for ProofLayer {
 }
 
 /// Runs the inner connector (TCP and the TLS handshake) inside a fresh
-/// [`PRESENTED`] scope and hands the connection on only when the certificate was
+/// [`HANDSHAKE`] scope and hands the connection on only when the certificate was
 /// presented on it; otherwise the connection is dropped (closed) and the connect
 /// fails with [`CertificateNotPresented`], so hyper never writes a request on it. A
-/// connect that fails before the certificate was presented fails as [`Unpresented`].
+/// connect that fails before the certificate was presented to the pinned server fails
+/// as [`Unpresented`] ([`Handshake::may_refuse`]).
 /// The scope is entered on every poll of the connecting future, wherever it is
 /// polled.
 #[derive(Clone, Debug)]
@@ -275,18 +304,16 @@ where
     }
 
     fn call(&mut self, req: R) -> Self::Future {
-        let presented = Arc::new(AtomicBool::new(false));
+        let handshake = Arc::new(Handshake::default());
         let inner = &mut self.inner;
-        let connecting = PRESENTED.sync_scope(presented.clone(), || inner.call(req));
-        let connecting = PRESENTED.scope(presented.clone(), connecting);
+        let connecting = HANDSHAKE.sync_scope(handshake.clone(), || inner.call(req));
+        let connecting = HANDSHAKE.scope(handshake.clone(), connecting);
         Box::pin(async move {
-            let conn = connecting
-                .await
-                .map_err(|e| match presented.load(Ordering::SeqCst) {
-                    true => e.into(),
-                    false => Box::new(Unpresented(e.into())) as BoxError,
-                })?;
-            if presented.load(Ordering::SeqCst) {
+            let conn = connecting.await.map_err(|e| match handshake.may_refuse() {
+                true => e.into(),
+                false => Box::new(Unpresented(e.into())) as BoxError,
+            })?;
+            if handshake.presented.load(Ordering::SeqCst) {
                 Ok(conn)
             } else {
                 drop(conn);
@@ -310,8 +337,10 @@ pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 ///   * the certificate is fixed for the transport's life, so its pool never holds a
 ///     connection another certificate authenticated;
 ///   * no session is resumed (a resumed handshake sends no certificate);
-///   * a leaf past its NotAfter is not presented, and the connect and handshake are
-///     bounded by [`CONNECT_TIMEOUT`].
+///   * a leaf within [`CONNECT_TIMEOUT`] of its NotAfter is not presented, and the
+///     connect and handshake are bounded by it;
+///   * a certificate alert is a refusal only once the pin was verified and the
+///     certificate handed over ([`Unpresented`] otherwise).
 ///
 /// The caller adds its own options (redirects, request timeouts) and builds.
 pub fn presenting_client_builder(

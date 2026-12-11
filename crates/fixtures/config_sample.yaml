@@ -2,44 +2,45 @@
 # (config.rs), whose `parity_fixture_*` tests pin what it parses from this file.
 # Exercises: multiple servers (sorted by name), default_server, api_url + a
 # mixed-case pin (lowercased), an inline comment, an ignored field (added_at), and
-# an inline empty map `{}` (all-defaults).
+# an inline empty map `{}` (all-defaults). Every host is a reserved fixture
+# destination (`*.example.test` or 127.0.0.1); an entry with no `host` is named as one.
 #
 # The `secure` entry carries the mtls credential keys a real entry gets once its
 # server runs `auth.mode: mtls` (plan 001 D6), and the `user` the CLI records for
-# it. `mini2` is an `auth_mode: open` entry with no `user` (an absent user parses
+# it. `open` is an `auth_mode: open` entry with no `user` (an absent user parses
 # to ""). `legacy` is an entry from a token-mode server: no `auth_mode` and a
 # stale `control_token`, which the reader ignores; its mode is refused (plan 047).
 # The `u-*` entries pin how a `user` that is not a plain name reads.
 #
 # The `machines:` block (plan 009 §3.3) is the Rust-owned native-RC-host section:
-# a full entry (`localmac`), a defaults-only one (`mini2box` — host falls back to
-# the entry name, ssh_port to 22, every optional to absent), and an inline empty
-# map (`bare`).
-default_server: mini2
+# a full entry (`localmac`), a defaults-only one (`fallback.example.test` — host
+# falls back to the entry name, ssh_port to 22, every optional to absent), and an
+# inline empty map (`bare`). The reader ignores the section.
+default_server: open
 servers:
     legacy:
-        host: legacy
+        host: legacy.example.test
         http_port: 8080
         ssh_port: 2222
         control_token: shed_control_abc123
-    mini2:
-        host: mini2
+    open:
+        host: open.example.test
         http_port: 8080
         ssh_port: 2222
         auth_mode: open
         added_at: 2026-05-09T01:44:44.395385-05:00
     secure:
-        host: localhost
+        host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
-        api_url: https://localhost:8443
+        api_url: https://127.0.0.1:8443
         tls_cert_fingerprint: SHA256:AABBCC   # mixed case -> lowercased
         auth_mode: mtls
         client_cert_file: /Users/dev/.shed/creds/secure/client.crt
         client_key_file: /Users/dev/.shed/creds/secure/client.key
         client_cert_expires_at: 2026-07-26T12:00:00Z
         user: pat
-    minimal: {}
+    minimal.example.test: {}
     # `user` values that are not a plain name (plan 037 §3.2.2). A bare `user:` is no
     # user (""); a nested map is USER_NOT_A_STRING (fail closed, never ""); a list, a
     # flow list or a flow map is a line the reader does not accept, so the whole entry
@@ -48,44 +49,44 @@ servers:
     # is read as its text, as Go's reader (gopkg.in/yaml.v3 into a string) reads it:
     # the user name `true`, quoted or not.
     u-bare:
-        host: ub
+        host: ub.example.test
         user:
     u-blockmap:
-        host: um
+        host: um.example.test
         user:
             name: pat
     u-flowlist:
-        host: ufl
+        host: ufl.example.test
         user: [pat]
     u-flowmap:
-        host: uf
+        host: uf.example.test
         user: {}
     u-list:
-        host: ul
+        host: ul.example.test
         user:
             - pat
     u-listflat:
-        host: ulf
+        host: ulf.example.test
         user:
         - pat
         ssh_port: 2200
     u-number:
-        host: un
+        host: un.example.test
         user: 5
     u-true:
-        host: ut
+        host: ut.example.test
         user: true
     u-truequoted:
-        host: utq
+        host: utq.example.test
         user: "true"
 machines:
     localmac:
-        host: localhost
-        user: charliek
+        host: 127.0.0.1
+        user: dev
         ssh_port: 2022
         rc_bin: /opt/homebrew/bin/shed-machine-rc
         known_hosts: /Users/dev/.ssh/known_hosts
-    mini2box:
+    fallback.example.test:
         user: builder
         rc_bin:                      # present-but-empty -> absent (use the default)
     bare: {}

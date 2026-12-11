@@ -665,6 +665,62 @@ pub async fn spawn_alert_server(description: u8) -> (std::net::SocketAddr, JoinH
     (addr, task)
 }
 
+/// Accept TCP connections and answer each ClientHello with a TLS 1.2 flight that
+/// reaches CertificateRequest — ServerHello, Certificate (`cert_der`, never verified),
+/// ServerKeyExchange, CertificateRequest — and then, before ServerHelloDone, one FATAL
+/// alert of `description`. rustls resolves the client certificate at the
+/// CertificateRequest and verifies the server only at ServerHelloDone, so the alert
+/// arrives after the resolver ran and before the pin was verified: a peer that is not
+/// the pinned server.
+pub async fn spawn_cert_request_alert_server(
+    cert_der: Vec<u8>,
+    description: u8,
+) -> (std::net::SocketAddr, JoinHandle<()>) {
+    fn handshake(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![kind];
+        m.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        m.extend_from_slice(body);
+        m
+    }
+    let mut hello = vec![0x03, 0x03];
+    hello.extend_from_slice(&[0x01; 32]); // random: no downgrade sentinel
+    hello.push(0); // no session id
+    hello.extend_from_slice(&[0xc0, 0x2b, 0x00]); // ECDHE_ECDSA_AES_128_GCM_SHA256, null
+    hello.extend_from_slice(&[0x00, 0x00]); // no extensions
+    let mut chain = (cert_der.len() as u32 + 3).to_be_bytes()[1..].to_vec();
+    chain.extend_from_slice(&(cert_der.len() as u32).to_be_bytes()[1..]);
+    chain.extend_from_slice(&cert_der);
+    let mut kx = vec![0x03, 0x00, 0x1d, 32]; // named curve x25519, a 32-byte point
+    kx.extend_from_slice(&[0x09; 32]);
+    kx.extend_from_slice(&[0x04, 0x03, 0x00, 0x08]); // ecdsa_secp256r1_sha256, 8 bytes
+    kx.extend_from_slice(&[0x00; 8]);
+    let request = [0x01, 64, 0x00, 0x02, 0x04, 0x03, 0x00, 0x00]; // ecdsa_sign, no CAs
+    let mut flight = handshake(2, &hello);
+    flight.extend(handshake(11, &chain));
+    flight.extend(handshake(12, &kx));
+    flight.extend(handshake(13, &request));
+    let mut records = vec![0x16, 0x03, 0x03];
+    records.extend_from_slice(&(flight.len() as u16).to_be_bytes());
+    records.extend(flight);
+    records.extend_from_slice(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, description]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let records = records.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _: io::Result<usize> = sock.read(&mut buf).await;
+                let _ = sock.write_all(&records).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+        }
+    });
+    (addr, task)
+}
+
 /// `(not_before, not_after)` spanning now — a valid certificate.
 pub fn valid_window() -> (SystemTime, SystemTime) {
     (

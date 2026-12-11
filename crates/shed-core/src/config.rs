@@ -1331,15 +1331,15 @@ default_server: ghost
     #[test]
     fn parity_fixture_matches_expected() {
         let config = ShedConfig::parse(include_str!("../../fixtures/config_sample.yaml"));
-        assert_eq!(config.default_server.as_deref(), Some("mini2"));
-        // Sorted by name (byte-wise: '2' (0x32) < 'm' (0x6d), so mini2 < minimal).
+        assert_eq!(config.default_server.as_deref(), Some("open"));
+        // Sorted by name, byte-wise.
         let names: Vec<&str> = config.servers.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
             [
                 "legacy",
-                "mini2",
-                "minimal",
+                "minimal.example.test",
+                "open",
                 "secure",
                 "u-bare",
                 "u-blockmap",
@@ -1353,33 +1353,41 @@ default_server: ghost
             ]
         );
 
-        let mini2 = by_name(&config, "mini2");
-        assert_eq!(mini2.host, "mini2");
-        assert_eq!(mini2.http_port, 8080);
-        assert_eq!(mini2.ssh_port, 2222);
-        assert_eq!(mini2.auth_mode, "open");
-        assert_eq!(mini2.api_url, "");
-        assert_eq!(mini2.tls_cert_fingerprint, "");
-        assert_eq!(mini2.resolved_endpoint().base_url, "http://mini2:8080");
-        assert_eq!(mini2.resolved_endpoint().pin, "");
+        let open = by_name(&config, "open");
+        assert_eq!(open.host, "open.example.test");
+        assert_eq!(open.http_port, 8080);
+        assert_eq!(open.ssh_port, 2222);
+        assert_eq!(open.auth_mode, "open");
+        assert_eq!(open.api_url, "");
+        assert_eq!(open.tls_cert_fingerprint, "");
+        assert_eq!(
+            open.resolved_endpoint().base_url,
+            "http://open.example.test:8080"
+        );
+        assert_eq!(open.resolved_endpoint().pin, "");
+
+        assert_eq!(by_name(&config, "legacy").host, "legacy.example.test");
 
         let secure = by_name(&config, "secure");
-        assert_eq!(secure.host, "localhost");
-        assert_eq!(secure.api_url, "https://localhost:8443");
+        assert_eq!(secure.host, "127.0.0.1");
+        assert_eq!(secure.api_url, "https://127.0.0.1:8443");
         // Mixed-case pin lowercased.
         assert_eq!(secure.tls_cert_fingerprint, "sha256:aabbcc");
         assert_eq!(
             secure.resolved_endpoint().base_url,
-            "https://localhost:8443"
+            "https://127.0.0.1:8443"
         );
         assert_eq!(secure.resolved_endpoint().pin, "sha256:aabbcc");
 
         // `minimal: {}` → all defaults, host defaults to the server name, ssh_port 22.
-        let minimal = by_name(&config, "minimal");
-        assert_eq!(minimal.host, "minimal");
+        let minimal = by_name(&config, "minimal.example.test");
+        assert_eq!(minimal.host, "minimal.example.test");
         assert_eq!(minimal.http_port, 8080);
         assert_eq!(minimal.ssh_port, 22);
-        assert_eq!(minimal.resolved_endpoint().base_url, "http://minimal:8080");
+        assert_eq!(
+            minimal.resolved_endpoint().base_url,
+            "http://minimal.example.test:8080"
+        );
     }
 
     /// A config carrying a legacy `machines:` section still parses cleanly,
@@ -1410,8 +1418,8 @@ default_server: ghost
         assert_eq!(secure.client_cert_expires_at, "2026-07-26T12:00:00Z");
         // The user the CLI recorded; an entry without the key parses to "".
         assert_eq!(secure.user, "pat");
-        assert_eq!(by_name(&config, "mini2").user, "");
-        assert_eq!(by_name(&config, "minimal").user, "");
+        assert_eq!(by_name(&config, "open").user, "");
+        assert_eq!(by_name(&config, "minimal.example.test").user, "");
         // A `user` that is not a plain string fails closed: never "" (no user). A flow
         // collection or a list is a line the whitelist does not accept, so the whole entry
         // is refused (plan 037 A8); a nested block mapping is read, and is no string.
@@ -1434,7 +1442,7 @@ default_server: ghost
                 "{name}"
             );
         }
-        assert_eq!(by_name(&config, "u-blockmap").host, "um");
+        assert_eq!(by_name(&config, "u-blockmap").host, "um.example.test");
         // An unquoted `true` is read as its text, as Go's reader reads it (yaml.v3 into a
         // string field): it satisfies the user-name rule, so it is the user name `true`,
         // the same as the quoted value.
@@ -1448,8 +1456,7 @@ default_server: ghost
         assert_eq!((flat.host.as_str(), flat.ssh_port), ("", 0));
 
         // The open entry is used in open mode.
-        let mini2 = by_name(&config, "mini2");
-        assert_eq!(mini2.auth_mode(), Ok(AuthMode::Open));
+        assert_eq!(by_name(&config, "open").auth_mode(), Ok(AuthMode::Open));
 
         // An entry from a token-mode server: its stale `control_token` is not read, and
         // its absent mode is refused by name (plan 047 §2).
