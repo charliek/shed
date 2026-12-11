@@ -227,6 +227,15 @@ func directoryEnroll(ctx context.Context, s enrolStreams, name string, nameSet b
 	fmt.Fprintf(s.out, "Enrolled with the account service at %s as %s (organization %s, name %q).\n",
 		e.Issuer, redactCode(e.ClientID, code), redactCode(e.Organization, code), e.Name)
 	fmt.Fprintf(s.out, "Wrote %s (mode 0600): this server's key for the account service, which never leaves this host.\n", path)
+	// A new enrolment starts with no rules received: an earlier one's
+	// rules marker goes. One left behind that can be read names the earlier
+	// client id, and the server removes it at start; one that cannot is
+	// treated as a marker (people's sheds do not launch), so the operator
+	// is told to deal with it.
+	if err := d.Remove(directory.RulesRefusedFileName); err != nil {
+		fmt.Fprintf(s.out, "Could not remove %s, an earlier enrolment's rules marker (%v). Inspect it and remove it before starting the server: while it is there and cannot be read, people's sheds do not launch.\n",
+			d.Join(directory.RulesRefusedFileName), err)
+	}
 	fmt.Fprintln(s.out, runningServerNote())
 	return nil
 }

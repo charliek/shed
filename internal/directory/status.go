@@ -34,6 +34,12 @@ func usersStatus(st Status) config.UsersStatusResponse {
 		Copy:         string(st.Copy),
 		CopyError:    st.CopyError,
 		Skipped:      make([]config.SkippedEntry, 0, len(st.Skipped)),
+		Rules: &config.DirectoryRulesStatus{
+			State: string(st.Rules.State), Revision: st.Rules.Revision, Sets: st.Rules.Sets,
+			RevisionAccepted: st.Rules.RevisionAccepted, RevisionInForce: st.Rules.RevisionInForce,
+			StatedVersion: st.Rules.StatedVersion, Received: st.Rules.Received,
+			MarkerReason: st.Rules.MarkerReason, Refused: st.Rules.Refused,
+		},
 	}
 	for _, s := range st.Skipped {
 		d.Skipped = append(d.Skipped, config.SkippedEntry{Name: s.Name, Reason: string(s.Reason), Description: skipWords(s.Reason)})

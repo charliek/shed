@@ -15,7 +15,8 @@ import (
 
 // The state directory's names and limits (plan section 3.2 and 3.6). The
 // directory, <state dir>/directory, holds the server's authorization state:
-// its enrolment (its key) and its kept copy of the list.
+// its enrolment (its key), its kept copy of the list, and the rules
+// marker.
 const (
 	// StateDirName is the directory under the server's state directory.
 	StateDirName = "directory"
@@ -23,9 +24,14 @@ const (
 	EnrolmentFileName = "enrolment.json"
 	// CopyFileName holds the kept copy of the list.
 	CopyFileName = "users.json"
-	// MaxEnrolmentFileSize and MaxCopyFileSize bound what is read back.
-	MaxEnrolmentFileSize = 16 << 10
-	MaxCopyFileSize      = 12 << 20
+	// RulesRefusedFileName is the rules marker (marker.go): what the kept
+	// copy cannot record of the rules this server has received.
+	RulesRefusedFileName = "rules-refused.json"
+	// MaxEnrolmentFileSize, MaxCopyFileSize and MaxRulesRefusedFileSize
+	// bound what is read back.
+	MaxEnrolmentFileSize    = 16 << 10
+	MaxCopyFileSize         = 12 << 20
+	MaxRulesRefusedFileSize = 4 << 10
 
 	stateDirMode  fs.FileMode = 0o700
 	stateFileMode fs.FileMode = 0o600

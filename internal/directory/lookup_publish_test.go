@@ -253,6 +253,37 @@ func TestLookupLatchHoldsWhenTheClockMovesBack(t *testing.T) {
 	}
 }
 
+// TestLookupFlagsPublicationSharesTheLatch (S2 review): a publication of
+// the rules flags alone shares the latch of the snapshot it republishes. A
+// reader that loaded that snapshot before the publication and finds the
+// deadline passed after it latches the new snapshot too, so a clock moved
+// back does not let the list in again. A new list has a latch of its own.
+func TestLookupFlagsPublicationSharesTheLatch(t *testing.T) {
+	rootLine, _ := newTestKey(t)
+	c := &testClock{t: trustT0}
+	l := trustLookup(t, c, rootLine, nil)
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 1)
+	old := l.snap.Load()
+	if !l.setRulesFlags(rulesFlags{received: true, marker: true}) || l.snap.Load() == old {
+		t.Fatal("the flags were not published")
+	}
+	c.set(trustT0.Add(time.Hour))
+	if l.trusted(old) != nil {
+		t.Fatal("the earlier snapshot is trusted at the deadline")
+	}
+	c.set(trustT0.Add(time.Minute))
+	if l.trusted(l.snap.Load()) != nil {
+		t.Error("the flags' snapshot is trusted after the clock moved back: its latch is not the one the reader set")
+	}
+	if _, ok := resolves(l, fpOf(t, keyAda)); ok || !l.State().Expired {
+		t.Error("ada resolves after the clock moved back")
+	}
+	install(t, l, adaAndBob(t), c.now(), time.Hour, 2)
+	if who, ok := resolves(l, fpOf(t, keyAda)); !ok || who != "ada" {
+		t.Errorf("after a new list ada's key resolves to %q %v", who, ok)
+	}
+}
+
 // TestLookupTrustEndsBetweenTwoReaderCalls checks two reader calls of one
 // decision (as the SSH door makes: the key's check, then the connection's
 // identity) that straddle the deadline: the first answers for the list, the
@@ -363,7 +394,7 @@ func TestLookupStaleResultDiscarded(t *testing.T) {
 	c.set(trustT0.Add(2 * time.Hour))
 	end := trustEndOf(l.snap.Load())
 	install(t, l, onlyBob, c.now(), time.Hour, 6)
-	if _, ok := l.publish(end, noPull); ok {
+	if _, ok := l.publish(end, noPull, nil); ok {
 		t.Fatal("an end of the trust time made from a replaced state was published")
 	}
 	if who, ok := resolves(l, fpOf(t, keyBob)); !ok || who != "bob" {

@@ -946,6 +946,39 @@ type DirectoryStatus struct {
 	// or fingerprint), when every key of every local admin has expired: then
 	// no local admin can log in. Absent otherwise.
 	ExpiredLocalAdmins []string `json:"expired_local_admins,omitempty"`
+	// Rules is the state of the rules the account service publishes.
+	Rules *DirectoryRulesStatus `json:"rules,omitempty"`
+}
+
+// DirectoryRulesStatus is the state of the rules a directory server holds
+// from its account service.
+type DirectoryRulesStatus struct {
+	// State is none (nothing published held), in_force (the trusted list
+	// holds rules), not_trusted (rules received, the list not trusted:
+	// people's sheds do not launch), refused (the last pull was refused for
+	// its rules; the rules kept are enforced) or marker (the refusal marker
+	// exists: people's sheds do not launch).
+	State string `json:"state"`
+	// Revision is the revision of the rules of the trusted list (absent:
+	// none), and Sets how many rule sets they hold.
+	Revision uint64 `json:"revision,omitempty"`
+	Sets     int    `json:"sets"`
+	// RevisionAccepted is the revision this server has accepted (the kept
+	// copy's, or the marker's after a trust end), and RevisionInForce the
+	// one every backend has acknowledged; 0: none.
+	RevisionAccepted uint64 `json:"revision_accepted"`
+	RevisionInForce  uint64 `json:"revision_in_force"`
+	// StatedVersion is the rules version this server states on each pull.
+	StatedVersion int `json:"stated_version"`
+	// Received: this server has received published rules.
+	Received bool `json:"received"`
+	// MarkerReason is the marker's reason (rules_refused:<code>,
+	// trust_ended, or marker_unusable when it cannot be read); absent with
+	// no marker.
+	MarkerReason string `json:"marker_reason,omitempty"`
+	// Refused is the last refusal of a pull for its rules member
+	// (rules_refused:<code>); absent after an accepted pull.
+	Refused string `json:"refused,omitempty"`
 }
 
 // SkippedEntry is one entry of a directory's list that the server does not

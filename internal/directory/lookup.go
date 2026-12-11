@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/users"
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -88,6 +89,17 @@ type Publication struct {
 	// admin, or a listed user while the list is trusted. It answers from
 	// that state alone, never blocks, and may be called at any time.
 	Has func(name string) bool
+
+	// The rules' part of the fan-out identity (with Trusted): RulesDigest
+	// is the SHA-256 of the bytes of the trusted list's rules member of
+	// version 1 (zero: none held, or the list not trusted), and
+	// RulesRevision its revision. RulesReceived: the server has received
+	// published rules (its accepted rules are of version 1, or the refusal
+	// marker exists). RulesMarker: the refusal marker exists.
+	RulesDigest   [32]byte
+	RulesRevision uint64
+	RulesReceived bool
+	RulesMarker   bool
 }
 
 // State is the lookup's current state, as its readers see it now.
@@ -148,6 +160,9 @@ type Lookup struct {
 	pubMu sync.Mutex
 	// hook is the publication hook, guarded by pubMu.
 	hook func(Publication)
+	// flags are the rules flags the next publication carries unless it is
+	// given its own (publish), guarded by pubMu.
+	flags rulesFlags
 	// sigMu guards sig, closed by each publication once readers see the new
 	// state (and then replaced), so a waiter (published) learns of every
 	// publication made after it took the channel.
@@ -191,8 +206,12 @@ type snapshot struct {
 	fetchedAt, deadline time.Time
 	// expired is the latch: set by the first reader that finds the deadline
 	// passed (now >= deadline), and from then on the snapshot answers for
-	// the local admins only, whatever the clock says later.
-	expired atomic.Bool
+	// the local admins only, whatever the clock says later. It is the list's
+	// latch, not the snapshot's: every snapshot of the same list that only
+	// republishes its state (setRulesFlags) shares it, so a reader that
+	// latches one of them latches them all. A list installed by a pull has
+	// a fresh one (build).
+	expired *atomic.Bool
 	// ended marks a snapshot published as the end of the trust time,
 	// expired from the start: one made for it (trustEndOf), or a list whose
 	// trust time had already ended when it was installed (Install). No
@@ -206,6 +225,28 @@ type snapshot struct {
 	// 7's skips in List.Skipped's order (the answer's, as DecodeList makes
 	// it), then this server's own, sorted by name.
 	skipped []Skip
+	// rules is the list's rules member of version 1 (nil: none). It is the
+	// published layer only while the list is trusted (trusted).
+	rules *netrules.Member
+	// flags are the runtime's rules state the snapshot was published with.
+	flags rulesFlags
+}
+
+// rulesFlags are what the runtime knows of the rules beside the list: the
+// server has received published rules, and the refusal marker exists.
+// They are published with the list, so the catalog and the publication
+// hook read them from the same snapshot as the users and the layer.
+type rulesFlags struct {
+	received, marker bool
+}
+
+// rulesFlags are s's rules flags as its readers see them: a snapshot whose
+// list holds rules of version 1, trusted or not, has received published
+// rules whatever its flags say.
+func (s *snapshot) rulesFlags() rulesFlags {
+	f := s.flags
+	f.received = f.received || s.rules != nil
+	return f
 }
 
 // userSet is a set of users and the keys that are theirs.
@@ -340,7 +381,7 @@ func localAdmins(list map[string]config.UserConfig, clients map[string]bool) (*u
 // skipped, in that order of checks. These skips are reported sorted by name,
 // whatever order the list's users are in. gen is the caller's to set.
 func (l *Lookup) build(list *List) (*snapshot, error) {
-	s := &snapshot{local: l.admins}
+	s := &snapshot{local: l.admins, expired: new(atomic.Bool)}
 	if list == nil {
 		return s, nil
 	}
@@ -368,6 +409,7 @@ func (l *Lookup) build(list *List) (*snapshot, error) {
 	sort.Slice(own, func(i, j int) bool { return own[i].Name < own[j].Name })
 	s.skipped = append(s.skipped, own...)
 	s.listed = listed
+	s.rules = list.Rules
 	return s, nil
 }
 
@@ -568,13 +610,17 @@ type view struct {
 	// Admitted is how many of Users are the list's (0 when no list is in
 	// force: none held, or its trust time ended).
 	Admitted int
+	// Rules is the list's rules member while the list is in force (nil:
+	// none), and Flags the rules flags of the same snapshot.
+	Rules *netrules.Member
+	Flags rulesFlags
 }
 
 // view reads the lookup's view (see the type).
 func (l *Lookup) view() view {
 	s := l.load()
 	listed := l.trusted(s)
-	v := view{State: stateOf(s, listed)}
+	v := view{State: stateOf(s, listed), Flags: s.rulesFlags()}
 	v.Users = make([]StatusUser, 0, len(s.local.users))
 	for _, u := range s.local.users {
 		v.Users = append(v.Users, StatusUser{Name: u.Name, Admin: u.Admin, Source: UserLocal})
@@ -584,6 +630,7 @@ func (l *Lookup) view() view {
 			v.Users = append(v.Users, StatusUser{Name: u.Name, Admin: u.Admin, Source: UserDirectory})
 		}
 		v.Admitted = len(listed.users)
+		v.Rules = s.rules
 	}
 	sort.Slice(v.Users, func(i, j int) bool { return v.Users[i].Name < v.Users[j].Name })
 	return v
@@ -657,7 +704,10 @@ const noPull = 0
 // the publications. All network work is done before publish, which does
 // none. It reports whether next was published, and the snapshot it replaced
 // (nil when it was not published).
-func (l *Lookup) publish(next *snapshot, pullSeq uint64) (prev *snapshot, ok bool) {
+//
+// next carries flags when they are given (and they are the lookup's from
+// then on, once it is published), otherwise the lookup's.
+func (l *Lookup) publish(next *snapshot, pullSeq uint64, flags *rulesFlags) (prev *snapshot, ok bool) {
 	l.pubMu.Lock()
 	defer l.pubMu.Unlock()
 	cur := l.snap.Load()
@@ -672,6 +722,10 @@ func (l *Lookup) publish(next *snapshot, pullSeq uint64) (prev *snapshot, ok boo
 		}
 		next.seq = pullSeq
 	}
+	if flags != nil {
+		l.flags = *flags
+	}
+	next.flags = l.flags
 	next.from = nil
 	next.gen = cur.gen + 1
 	l.snap.Store(next)
@@ -709,7 +763,7 @@ func (l *Lookup) signalPublished() {
 // publication is what the hook is told of s, just published.
 func (l *Lookup) publication(s *snapshot) Publication {
 	local, listed := s.local, l.trusted(s)
-	return Publication{
+	p := Publication{
 		Gen:        s.gen,
 		TrustEnded: s.listed != nil && listed == nil,
 		Trusted:    listed != nil,
@@ -723,7 +777,52 @@ func (l *Lookup) publication(s *snapshot) Publication {
 			}
 			return false
 		},
+		RulesReceived: s.rulesFlags().received,
+		RulesMarker:   s.flags.marker,
 	}
+	if listed != nil && s.rules != nil {
+		p.RulesDigest, p.RulesRevision = s.rules.Digest, s.rules.Revision
+	}
+	return p
+}
+
+// setRulesFlags publishes the current state again with flags, when they are
+// not the ones it carries: the publication hook then sees a change of the
+// rules flags alone (a marker written or removed, rules received). It
+// reports whether it published.
+func (l *Lookup) setRulesFlags(flags rulesFlags) bool {
+	for {
+		cur := l.snap.Load()
+		if cur.flags == flags {
+			return false
+		}
+		// The latch is shared, not copied: a reader that latches cur after
+		// this point, while cur is still the current snapshot, latches next
+		// too, so the state stays ended whatever the clock says later.
+		next := &snapshot{
+			local: cur.local, listed: cur.listed, fetchedAt: cur.fetchedAt, deadline: cur.deadline,
+			expired: cur.expired, ended: cur.ended, skipped: cur.skipped, rules: cur.rules, from: cur,
+		}
+		if _, ok := l.publish(next, noPull, &flags); ok {
+			return true
+		}
+		// Another publication came first: publish over the new state.
+	}
+}
+
+// rulesLayer is the rules' part of the catalog, from one snapshot loaded
+// once, with one check of its trust time: the list's member and its users
+// while the list is trusted, and the flags.
+func (l *Lookup) rulesLayer() (member *netrules.Member, hasUser func(string) bool, trusted bool, flags rulesFlags) {
+	s := l.load()
+	listed := l.trusted(s)
+	if listed == nil {
+		return nil, nil, false, s.rulesFlags()
+	}
+	return s.rules, func(name string) bool {
+		_, ok := listed.users[name]
+		return ok
+	}, true, s.rulesFlags()
 }
 
 // SetPublicationHook sets the function every publication runs with the
@@ -734,7 +833,9 @@ func (l *Lookup) publication(s *snapshot) Publication {
 //
 // The hook's contract: no network and no other blocking work, and no call
 // into a Runtime over the lookup (a pull's publication runs under the
-// runtime's lock, which Status and Refresh's row take). On a directory
+// runtime's lock, which Status and Refresh's row take, and under the lock
+// on its kept copy) but NextRulesGeneration, which takes only a leaf lock
+// of its own. On a directory
 // server it does two things: close the sockets of the SSH connections of
 // users the new state no longer has (sshd's CloseConnectionsExcept, which
 // closes every such socket first and leaves its log lines to a goroutine of
@@ -767,6 +868,12 @@ func (l *Lookup) SetPublicationHook(fn func(Publication)) {
 // one end published (the trust ticker publishes no second one). Logged once,
 // loudly, unless the state it replaces had already ended.
 func (l *Lookup) Install(list *List, fetchedAt time.Time, trust time.Duration, seq uint64) (bool, error) {
+	return l.install(list, fetchedAt, trust, seq, nil)
+}
+
+// install is Install, the published state carrying flags when they are
+// given (the runtime's rules state for this list), otherwise the lookup's.
+func (l *Lookup) install(list *List, fetchedAt time.Time, trust time.Duration, seq uint64, flags *rulesFlags) (bool, error) {
 	switch {
 	case list == nil:
 		return false, errors.New("directory: no list to install")
@@ -792,7 +899,7 @@ func (l *Lookup) Install(list *List, fetchedAt time.Time, trust time.Duration, s
 		s.ended = true
 		s.expired.Store(true)
 	}
-	prev, ok := l.publish(s, seq)
+	prev, ok := l.publish(s, seq, flags)
 	if ok && s.ended && !prev.ended {
 		logTrustEnded(s)
 	}
@@ -840,7 +947,7 @@ func (l *Lookup) checkTrust() bool {
 	if s.listed == nil || s.ended || l.trusted(s) != nil {
 		return false
 	}
-	if _, ok := l.publish(trustEndOf(s), noPull); !ok {
+	if _, ok := l.publish(trustEndOf(s), noPull, nil); !ok {
 		return false
 	}
 	logTrustEnded(s)
@@ -864,7 +971,7 @@ func (l *Lookup) withdraw(seq uint64) bool {
 	if l.snap.Load().listed == nil {
 		return false
 	}
-	_, ok := l.publish(&snapshot{local: l.admins}, seq)
+	_, ok := l.publish(&snapshot{local: l.admins, expired: new(atomic.Bool)}, seq, nil)
 	return ok
 }
 
@@ -903,7 +1010,7 @@ type StatusUser struct {
 func trustEndOf(s *snapshot) *snapshot {
 	end := &snapshot{
 		local: s.local, listed: s.listed, fetchedAt: s.fetchedAt, deadline: s.deadline,
-		skipped: s.skipped, ended: true, from: s,
+		expired: new(atomic.Bool), skipped: s.skipped, rules: s.rules, ended: true, from: s,
 	}
 	end.expired.Store(true)
 	return end
