@@ -129,6 +129,66 @@ func TestBuildSetStateKeyHasOrigins(t *testing.T) {
 	}
 }
 
+// A name stored as the organization's (network_rules_organization) never
+// shares a resolution with the same name stored as the operator's or a
+// built-in one, nor with a shed that names nothing (plan 047 §3.3.4): with
+// no published layer it gives nothing and is missing, whichever shed is
+// resolved first; the sheds that stored the operator's staging keep it, and
+// the shed with no names misses nothing.
+func TestBuildSetStateKeyHasTheOrganization(t *testing.T) {
+	snap := buildSnap() // the operator's staging; no published layer
+	operator := gatedShed("operator", "staging")
+	operator.NetworkRulesServer = []string{"staging"}
+	unrecorded := gatedShed("unrecorded", "staging")
+	nothing := gatedShed("nothing")
+	org := gatedShed("org")
+	org.NetworkRulesOrganization = []string{"staging"}
+	for _, other := range []*config.Shed{operator, unrecorded, nothing} {
+		if resolutionKey(org) == resolutionKey(other) {
+			t.Fatalf("one key for the organization's staging and %s's names", other.Name)
+		}
+	}
+	addrs := [4]netip.Addr{mustAddr("172.30.0.5"), mustAddr("172.30.0.6"), mustAddr("172.30.0.7"), mustAddr("172.30.0.8")}
+	for _, tt := range []struct {
+		name  string
+		order [4]*config.Shed
+	}{
+		{"organization resolved first", [4]*config.Shed{org, nothing, operator, unrecorded}},
+		{"organization resolved last", [4]*config.Shed{nothing, operator, unrecorded, org}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var sheds []StateShed
+			for i, sh := range tt.order {
+				sheds = append(sheds, StateShed{Addr: addrs[i], Shed: sh})
+			}
+			b, err := BuildSetState(snap, 1, 1, sheds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, sh := range tt.order {
+				pol, err := policy.Parse(b.Params.Sheds[addrs[i]].Policy)
+				if err != nil {
+					t.Fatalf("%s: %v", sh.Name, err)
+				}
+				switch sh {
+				case org:
+					if len(pol.Allow) != 0 || !slices.Equal(b.Missing[addrs[i]], []string{"staging"}) {
+						t.Errorf("the organization's name gave %v (missing %v)", pol.Allow, b.Missing[addrs[i]])
+					}
+				case nothing:
+					if len(pol.Allow) != 0 || len(b.Missing[addrs[i]]) != 0 {
+						t.Errorf("a shed with no names gave %v (missing %v)", pol.Allow, b.Missing[addrs[i]])
+					}
+				default:
+					if len(pol.Allow) != 2 || len(b.Missing[addrs[i]]) != 0 {
+						t.Errorf("%s: the operator's staging gave %v (missing %v)", sh.Name, pol.Allow, b.Missing[addrs[i]])
+					}
+				}
+			}
+		})
+	}
+}
+
 // A stored name is never read as part of another list of names: a
 // malformed "github,staging" gives nothing, whichever of it and a shed that
 // names github and staging is resolved first, and the other keeps its sets.

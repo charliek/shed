@@ -253,6 +253,33 @@ func TestShedNetworkRoute(t *testing.T) {
 			t.Errorf("record's network_rules_missing %v", rec.NetworkRulesMissing)
 		}
 	})
+	t.Run("organization names with no published set give nothing and are reported missing", func(t *testing.T) {
+		be := newGateFakeBackend(t)
+		box := be.sheds["box"]
+		// Stored as the organization's only: the operator's staging and
+		// the built-in github of the same names are not theirs.
+		box.NetworkRules, box.NetworkRulesServer = nil, nil
+		box.NetworkRulesOrganization = []string{"github", "staging"}
+		box.UserOrigin = "directory"
+		be.setShed(box)
+		_, h := networkTestServer(t, be, false)
+		r := doAs(h, aliceFP, "GET", "/api/sheds/box", "")
+		var rec config.Shed
+		if err := json.Unmarshal(r.body, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(rec.NetworkRulesOrganization, []string{"github", "staging"}) || !slices.Equal(rec.NetworkRulesMissing, []string{"github", "staging"}) {
+			t.Errorf("record's organization names %v, missing %v", rec.NetworkRulesOrganization, rec.NetworkRulesMissing)
+		}
+		if strings.Contains(string(r.body), "origin") {
+			t.Errorf("the record carries the user's origin: %s", r.body)
+		}
+		var resp config.ShedNetworkResponse
+		_ = json.Unmarshal(doAs(h, aliceFP, "GET", "/api/sheds/box/network", "").body, &resp)
+		if len(resp.RuleSets) != 0 || !slices.Equal(resp.MissingRuleSets, []string{"github", "staging"}) {
+			t.Errorf("network view: sets %+v missing %v", resp.RuleSets, resp.MissingRuleSets)
+		}
+	})
 	t.Run("a gate that holds nothing, a stopped shed, an open shed", func(t *testing.T) {
 		be := newGateFakeBackend(t)
 		delete(be.states, "box")

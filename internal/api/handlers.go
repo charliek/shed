@@ -160,14 +160,15 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Owner, User, NoServerEnv and ResolvedMounts are server-set
-	// (json:"-" already keeps them off the wire); start from zero whatever
-	// the decoder did. The access guard stamps the owner and user from the
-	// caller's principal.
+	// Owner, User, NoServerEnv, ResolvedMounts and NetworkRulesOrganization
+	// are server-set (json:"-" already keeps them off the wire); start from
+	// zero whatever the decoder did. The access guard stamps the owner and
+	// user from the caller's principal.
 	req.Owner = ""
 	req.User = ""
 	req.NoServerEnv = false
 	req.ResolvedMounts = nil
+	req.NetworkRulesOrganization = nil
 	// The shed ID is server-minted, like Owner, and every backend stores
 	// it: a delivery request names the shed by it, and an answer for a shed
 	// whose id changed is dropped.

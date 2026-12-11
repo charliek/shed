@@ -990,8 +990,10 @@ func metadataToShed(meta *Metadata, ipAddress string) *config.Shed {
 		NetworkProfile: config.EffectiveNetworkProfile(meta.NetworkProfile),
 		Delivery:       config.NewShedDelivery(meta.Delivery, time.Now()),
 
-		NetworkRules:       slices.Clone(meta.NetworkRules),
-		NetworkRulesServer: slices.Clone(meta.NetworkRulesServer),
+		NetworkRules:             slices.Clone(meta.NetworkRules),
+		NetworkRulesServer:       slices.Clone(meta.NetworkRulesServer),
+		NetworkRulesOrganization: slices.Clone(meta.NetworkRulesOrganization),
+		UserOrigin:               meta.UserOrigin,
 	}
 }
 

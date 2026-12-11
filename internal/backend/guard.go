@@ -387,7 +387,7 @@ func (g *Guard) shownWith(ctx context.Context, caps Capabilities, shed *config.S
 	cp := *shed
 	cp.Isolation = IsolationOf(caps, cp.NetworkProfile)
 	cp.NetworkRulesMissing = nil
-	if fn := g.missingRules.Load(); fn != nil && len(cp.NetworkRules) > 0 {
+	if fn := g.missingRules.Load(); fn != nil && (len(cp.NetworkRules) > 0 || len(cp.NetworkRulesOrganization) > 0) {
 		cp.NetworkRulesMissing = (*fn)(&cp)
 	}
 	if cp.Arch == "" {

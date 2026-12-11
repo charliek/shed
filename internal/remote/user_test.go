@@ -2,6 +2,7 @@ package remote
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider"
 	"github.com/charliek/shed/internal/remote/provider/fake"
@@ -945,4 +947,34 @@ func TestCreateRefusesReservedName(t *testing.T) {
 		t.Errorf("an instance %q exists for the reserved name", ref)
 	}
 	e.createFor("gitx", "")
+}
+
+// A remote shed's record carries its user's origin from the record
+// (plan 047 §3.3.4), as GetShed and ListSheds report it, and never puts it
+// in the stored shed or on the API: the record keeps its own user_origin.
+func TestShedRecordCarriesTheUserOrigin(t *testing.T) {
+	e := newEnv(t)
+	e.createFor("box", "alice")
+	id := e.settledID("box")
+	for _, origin := range []string{delivery.OriginLocal, delivery.OriginDirectory, ""} {
+		e.b.update("box", id, func(r *state.Record) { r.UserOrigin = origin })
+		sh, err := e.b.GetShed(ctxT(t), "box")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sh.UserOrigin != origin {
+			t.Errorf("GetShed origin %q, want %q", sh.UserOrigin, origin)
+		}
+		list, err := e.b.ListSheds(ctxT(t))
+		if err != nil || len(list) != 1 || list[0].UserOrigin != origin {
+			t.Errorf("ListSheds %+v (%v), want origin %q", list, err, origin)
+		}
+		raw, _ := json.Marshal(sh)
+		if strings.Contains(string(raw), "origin") {
+			t.Errorf("API record %s", raw)
+		}
+		if stored := e.storedRecord("box"); stored.Shed.UserOrigin != "" || stored.UserOrigin != origin {
+			t.Errorf("stored shed origin %q, record origin %q; want none and %q", stored.Shed.UserOrigin, stored.UserOrigin, origin)
+		}
+	}
 }

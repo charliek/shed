@@ -210,20 +210,24 @@ func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), 
 
 // The origins a resolution key gives a stored name: one the shed recorded
 // as the operator's own set (network_rules_server), which never resolves to
-// a set of another origin, and one it did not, which resolves to the
-// operator's set or else the built-in one.
+// a set of another origin; one it did not, which resolves to the
+// operator's set or else the built-in one; and one it stored as the
+// organization's (network_rules_organization), which resolves to the
+// published set alone.
 const (
 	keyOperator          = "operator"
 	keyOperatorOrBuiltIn = "operator_or_built_in"
+	keyOrganization      = "organization"
 )
 
 // resolutionKey is what a shed's resolution reads of its record (the
 // snapshot is the same for every shed of one build): its mode and each of
-// its rule-set names with the origin it was stored with. Two sheds with a
-// name of one spelling from different origins never share a resolution.
-// Stored names are not checked on this path (a malformed one gives
-// nothing), so each is quoted whole (strconv.Quote, which keeps every byte
-// apart), never joined with a separator a name could hold.
+// its rule-set names with the origin it was stored with, from all three
+// stored lists. Two sheds with a name of one spelling from different
+// origins never share a resolution. Stored names are not checked on this
+// path (a malformed one gives nothing), so each is quoted whole
+// (strconv.Quote, which keeps every byte apart), never joined with a
+// separator a name could hold.
 func resolutionKey(sh *config.Shed) string {
 	var b strings.Builder
 	b.WriteString(strconv.Quote(sh.NetworkProfile))
@@ -233,6 +237,9 @@ func resolutionKey(sh *config.Shed) string {
 			origin = keyOperator
 		}
 		b.WriteString(" " + strconv.Quote(n) + ":" + origin)
+	}
+	for _, n := range config.NormalizeRuleNames(sh.NetworkRulesOrganization) {
+		b.WriteString(" " + strconv.Quote(n) + ":" + keyOrganization)
 	}
 	return b.String()
 }

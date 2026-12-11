@@ -392,6 +392,9 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		// Which of them are the server's own sets, so removing one never
 		// gives the shed a built-in set of the same name.
 		NetworkRulesServer: b.c.rules.Snapshot().OperatorNames(storedNetworkRules(net.profile, req.NetworkRules)),
+		// The names the API gave the organization's published sets: they
+		// resolve to those sets alone.
+		NetworkRulesOrganization: storedNetworkRules(net.profile, req.NetworkRulesOrganization),
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
 	}

@@ -142,6 +142,11 @@ type Metadata struct {
 	// (as Firecracker stores them; config.Shed.NetworkRulesServer).
 	NetworkRules       []string `json:"network_rules,omitempty"`
 	NetworkRulesServer []string `json:"network_rules_server,omitempty"`
+	// NetworkRulesOrganization are the names that were the organization's
+	// published sets, not in NetworkRules (as Firecracker stores them;
+	// config.Shed.NetworkRulesOrganization). Additive: the metadata version
+	// is unchanged, and a server older than plan 047 ignores the member.
+	NetworkRulesOrganization []string `json:"network_rules_organization,omitempty"`
 
 	// GuestMAC is a restricted shed's guest MAC (plan 044 P5), derived from
 	// its name and created_at when it is created and kept for its life.

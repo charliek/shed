@@ -703,6 +703,40 @@ func TestShedNetworkRulesRoundTrip(t *testing.T) {
 	}
 }
 
+// The organization's names are on the API record beside network_rules
+// (omitted when none), never in the YAML a record is stored as; the user's
+// origin is on neither (plan 047 §3.3.4). A create request never carries
+// organization names on the wire: the API server writes them.
+func TestShedOrganizationNamesAndOrigin(t *testing.T) {
+	in := Shed{Name: "a", NetworkProfile: NetworkProfileGated, NetworkRules: []string{"github"},
+		NetworkRulesOrganization: []string{"org", "staging"}, UserOrigin: "directory"}
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"network_rules":["github"],"network_rules_organization":["org","staging"]`) || strings.Contains(string(data), "origin") {
+		t.Errorf("record %s", data)
+	}
+	var out Shed
+	if err := json.Unmarshal(data, &out); err != nil || !slices.Equal(out.NetworkRulesOrganization, in.NetworkRulesOrganization) || out.UserOrigin != "" {
+		t.Errorf("round trip %v %q %v", out.NetworkRulesOrganization, out.UserOrigin, err)
+	}
+	if data, _ := json.Marshal(Shed{Name: "b", NetworkProfile: NetworkProfileGated, NetworkRules: []string{"github"}}); strings.Contains(string(data), "organization") {
+		t.Errorf("record with no organization names %s", data)
+	}
+	if y, _ := yaml.Marshal(in); strings.Contains(string(y), "organization") || strings.Contains(string(y), "origin") {
+		t.Errorf("stored %s", y)
+	}
+	var req CreateShedRequest
+	body := `{"name":"a","network":"gated","network_rules_organization":["staging"],"NetworkRulesOrganization":["staging"]}`
+	if err := json.Unmarshal([]byte(body), &req); err != nil || req.NetworkRulesOrganization != nil {
+		t.Errorf("create request from the wire: %v %v", req.NetworkRulesOrganization, err)
+	}
+	if data, _ := json.Marshal(CreateShedRequest{Name: "b", NetworkRulesOrganization: []string{"staging"}}); strings.Contains(string(data), "staging") {
+		t.Errorf("create request %s", data)
+	}
+}
+
 // The gate's ports are compared with the server's own only where a gate can
 // run: Firecracker, or detect where it picks Firecracker.
 func TestGatePortsOnlyWhereAGateRuns(t *testing.T) {

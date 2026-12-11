@@ -319,10 +319,11 @@ type Shed struct {
 	// "gated" or "none"), fixed at create. A shed created before network profiles existed
 	// reports "open".
 	NetworkProfile string `json:"network_profile,omitempty" yaml:"network_profile,omitempty"`
-	// NetworkRules are the rule-set names a gated shed was created with,
-	// fixed at create (sorted, each once). The shed stores names, never the
-	// rules: its policy is resolved from the server's rule sets when it starts.
-	// Empty for every other mode.
+	// NetworkRules are the rule-set names a gated shed was created with
+	// that were the operator's or built-in sets (the organization's are in
+	// NetworkRulesOrganization), fixed at create (sorted, each once). The
+	// shed stores names, never the rules: its policy is resolved from the
+	// server's rule sets when it starts. Empty for every other mode.
 	NetworkRules []string `json:"network_rules,omitempty" yaml:"network_rules,omitempty"`
 	// NetworkRulesServer are the names among NetworkRules that were the
 	// server's own sets (network.rule_sets), not built-in ones, when the
@@ -331,11 +332,27 @@ type Shed struct {
 	// the same name (ShedRuleSet). Kept by the backend in the
 	// shed's metadata (network_rules_server); not on the API record.
 	NetworkRulesServer []string `json:"-" yaml:"-"`
-	// NetworkRulesMissing are the names among NetworkRules that the server
-	// no longer has (plan 043 R7): they give the shed nothing. Computed
-	// when a record is reported (the access guard's report step, from the
-	// server's config), never stored; omitted when none is missing.
+	// NetworkRulesOrganization are the rule-set names a gated shed was
+	// created with that were the organization's (published by the account
+	// service), fixed at create (sorted, each once). They are never in
+	// NetworkRules: a name is stored in the list of the origin that gave it
+	// the set. Such a name resolves only to the organization's published
+	// set: once that set is removed, or the list is no longer trusted, the
+	// name gives nothing, never an operator or built-in set of the same
+	// name (plan 047 §3.3.4, plan 043 R7). Kept in the shed's metadata
+	// (network_rules_organization), which a server older than plan 047
+	// ignores: it sees fewer names, never another origin's set.
+	NetworkRulesOrganization []string `json:"network_rules_organization,omitempty" yaml:"-"`
+	// NetworkRulesMissing are the names among NetworkRules and
+	// NetworkRulesOrganization that the server no longer has (plan 043
+	// R7): they give the shed nothing. Computed when a record is reported
+	// (the access guard's report step, from the server's rule-set
+	// catalog), never stored; omitted when none is missing.
 	NetworkRulesMissing []string `json:"network_rules_missing,omitempty" yaml:"-"`
+	// UserOrigin is where the shed's user came from when it was created
+	// ("local" or "directory", plan 040; "" for a record from before it
+	// that has not been stamped), as the backend stores it. Not on the API.
+	UserOrigin string `json:"-" yaml:"-"`
 	// Isolation is the isolation in force for the shed: "none", "firewall"
 	// (a restricted mode, held by the server host's own firewall) or
 	// "topology" (the isolated profile, held by the network's topology). It
@@ -1443,6 +1460,12 @@ type CreateShedRequest struct {
 	// writes the effective list back here, sorted and each once; empty for
 	// every mode but gated.
 	NetworkRules []string `json:"network_rules,omitempty"`
+	// NetworkRulesOrganization are the names among the effective rule sets
+	// whose winning origin is the organization's (published by the account
+	// service). Like Owner it never comes from the wire (json:"-"): the API
+	// server writes it, and the backend stores it beside NetworkRules
+	// (Shed.NetworkRulesOrganization). Empty for every mode but gated.
+	NetworkRulesOrganization []string `json:"-"`
 
 	// Owner and ResolvedMounts are set by the API server after
 	// authorization (json:"-": no caller can set them on the wire). Owner is

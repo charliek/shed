@@ -628,6 +628,8 @@ func (b *Backend) shedOf(r *state.Record) *config.Shed {
 	shed := r.Shed
 	shed.Backend = config.BackendRemote
 	shed.Owner, shed.User = ownership(r)
+	// Where its user came from, as the record keeps it (not on the API).
+	shed.UserOrigin = r.UserOrigin
 	// A remote shed mounts nothing: its selection is explicitly empty, as on
 	// every backend's record a selection is reported (mount_selection). Set
 	// on the copy only; the stored record carries none.

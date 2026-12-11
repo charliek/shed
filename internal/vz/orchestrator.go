@@ -340,7 +340,9 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		NetworkRules: rules,
 		// Which of them were the server's own sets (as Firecracker).
 		NetworkRulesServer: b.c.rules.Snapshot().OperatorNames(rules),
-		GuestMAC:           guestMAC,
+		// The organization's names, apart (as Firecracker).
+		NetworkRulesOrganization: storedNetworkRules(network, req.NetworkRulesOrganization),
+		GuestMAC:                 guestMAC,
 	}
 
 	// Register BEFORE Save: Save's `os.MkdirAll` runs first, so a

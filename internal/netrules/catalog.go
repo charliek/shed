@@ -3,6 +3,7 @@ package netrules
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate/policy"
@@ -169,8 +170,14 @@ func (s *Snapshot) CheckNames(names []string) error {
 
 // ShedSets are a gated shed's rule sets as the snapshot gives them: each of
 // its names that gives it a set, in name order, with its entries, and the
-// names that give it nothing (missing; plan 043 R7), sorted. A shed that is
-// not gated has neither.
+// names that give it nothing (missing; plan 043 R7), sorted and each once.
+// Its network_rules resolve with network_rules_server through the config
+// alone (config.ShedRuleSet), exactly as on a server with no account
+// service; its network_rules_organization resolve through the published
+// layer alone (organizationSet), so a stored organization name never gives
+// an operator or built-in set, and gives nothing once the organization has
+// removed its set or the list is not trusted. A shed that is not gated has
+// neither.
 func (s *Snapshot) ShedSets(sh *config.Shed) (sets []config.RuleSet, missing []string) {
 	if sh == nil || config.EffectiveNetworkProfile(sh.NetworkProfile) != config.NetworkProfileGated {
 		return nil, nil
@@ -183,7 +190,36 @@ func (s *Snapshot) ShedSets(sh *config.Shed) (sets []config.RuleSet, missing []s
 		}
 		sets = append(sets, set)
 	}
-	return sets, missing
+	if len(sh.NetworkRulesOrganization) == 0 {
+		return sets, missing
+	}
+	for _, n := range config.NormalizeRuleNames(sh.NetworkRulesOrganization) {
+		set, ok := s.organizationSet(n)
+		if !ok {
+			missing = append(missing, n)
+			continue
+		}
+		sets = append(sets, set)
+	}
+	// One name order over both lists (a stable sort: a name stored in both,
+	// which no create writes, keeps its config set first).
+	slices.SortStableFunc(sets, func(a, b config.RuleSet) int { return strings.Compare(a.Name, b.Name) })
+	return sets, config.NormalizeRuleNames(missing)
+}
+
+// organizationSet is the set a shed's stored organization name n gives it:
+// the published set of that name, and nothing else. A malformed name, a name
+// the organization no longer publishes, and any name while no layer is in
+// force (none published, or the list not trusted) give nothing.
+func (s *Snapshot) organizationSet(n string) (config.RuleSet, bool) {
+	if s.published == nil || policy.ValidateSetName(n) != nil {
+		return config.RuleSet{}, false
+	}
+	set, ok := s.published.RuleSets[n]
+	if !ok {
+		return config.RuleSet{}, false
+	}
+	return publishedSet(n, set), true
 }
 
 // Missing are ShedSets' missing names alone: a shed record's
@@ -197,7 +233,10 @@ func (s *Snapshot) Missing(sh *config.Shed) []string {
 // policy, and returns the names that gave it nothing (missing). Its
 // network_rules resolve with network_rules_server through the config alone
 // (config.ShedRuleSet): a name the shed recorded as the server's own set
-// that the config now has only as a built-in gives nothing. The sets are
+// that the config now has only as a built-in gives nothing. Its
+// network_rules_organization resolve through the published layer alone
+// (ShedSets): a removed organization set gives nothing and never falls
+// back to an operator or built-in set of the same name. The sets are
 // deduplicated and bounded as config.ResolveRuleSets does. A shed that is
 // not gated is config.ErrNotGated; a gated shed with no names resolves to an
 // empty allow list. On an error the shed must be given no policy, which
