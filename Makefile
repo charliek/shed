@@ -1,4 +1,4 @@
-.PHONY: build build-cli build-server build-gate build-agent build-firstboot directory-ref provision-ref fake-upstream check-release-symbols build-tools build-fc-remote-server test test-integration test-integration-units test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
+.PHONY: build build-cli build-server build-gate build-agent build-firstboot directory-ref provision-ref fake-upstream check-release-symbols build-tools build-fc-remote-server test test-integration test-integration-units test-integration-published test-integration-directory test-integration-compute check-directory-itest-host test-integration-dev test-integration-dev-fc check-dev-settings check-no-dev-auth-mode check-dev-users check-dev-config check-dev-config-fc check-remote-dev-config dev-itest-users check-remote-dev-settings dev-server-up dev-server-down dev-server-status dev-server-logs dev-server-restart dev-server-up-fc dev-server-down-fc dev-server-status-fc dev-server-logs-fc dev-server-restart-fc dev-server-up-remote dev-server-down-remote dev-server-status-remote dev-server-logs-remote dev-server-restart-remote dev-compute-ref-up dev-compute-ref-grant dev-compute-ref-down test-integration-remote test-netns-remote release clean dev-server dev-cli check check-kernel-pin check-roost-pin check-tool-pins check-craze-pin check-gce-pins gce-image test-gce-image craze-binaries coverage lint-all docs docs-serve firecracker-rootfs download-firecracker vz-rootfs vz-rootfs-base vz-rootfs-all
 
 GOARCH ?= $(shell go env GOARCH)
 
@@ -119,7 +119,42 @@ test-integration-units:
 	  echo "Install: brew install uv  (or https://docs.astral.sh/uv/getting-started/installation/)"; \
 	  exit 1; \
 	}
-	cd tests/integration && uv sync && uv run pytest test_smoke_units.py test_fixture_units.py test_vz_fixture_units.py test_gatecred_units.py -v
+	cd tests/integration && uv sync && uv run pytest test_smoke_units.py test_fixture_units.py test_vz_fixture_units.py test_gatecred_units.py test_pubrules_units.py -v
+
+# Rules from the account service, live (plan 047 §5.3):
+# tests/integration/test_published_rules.py, [fc] on the bypass suite's own
+# Firecracker server (SHED_GATED_*, SHED_NETPOL_*) and [vz] on the Mac
+# scratch server (SHED_VZGATED_*), each linked to the in-tree reference
+# account service on its own host's loopback (SHED_PUBRULES_CONTROL,
+# SHED_PUBRULES_ISSUER, SHED_PUBRULES_SERVER_NAME). Those servers and the
+# service are the run's own, set up beforehand (tests/integration/README.md,
+# "Rules from the account service"; fixtures/pubrules.py); with their
+# variables unset every case skips, saying which. Every installed, dev and
+# remote server variable of the rest of the suite is set empty, so nothing
+# here reaches the owner's servers. Not in CI. Narrow it with PYTEST_ARGS,
+# e.g.
+#   make test-integration-published PYTEST_ARGS="-k fc"
+test-integration-published:
+	@command -v uv >/dev/null 2>&1 || { \
+	  echo "uv is required for integration tests."; \
+	  echo "Install: brew install uv  (or https://docs.astral.sh/uv/getting-started/installation/)"; \
+	  exit 1; \
+	}
+	cd tests/integration && uv sync && \
+	  SHED_VZ_SERVER= \
+	  SHED_VZ_DEV_SERVER= \
+	  SHED_VZ_LOG_PATH= \
+	  SHED_VZ_DEV_LOG_PATH= \
+	  SHED_FC_HOST= \
+	  SHED_FC_SERVER= \
+	  SHED_FC_DEV_SERVER= \
+	  SHED_FC_LOG_PATH= \
+	  SHED_FC_DEV_LOG_PATH= \
+	  SHED_REMOTE_SERVER= \
+	  SHED_ITEST_SOURCE= \
+	  SHED_ITEST_DIRECTORY_CONTROL= \
+	  SHED_ITEST_DIRECTORY_LOG= \
+	  uv run pytest -v -rA test_published_rules.py $(PYTEST_ARGS)
 
 # The integration suite's one self-managed module: a server whose users come
 # from an account service (auth.directory), end to end, on this host

@@ -16,7 +16,9 @@ process's working directory). Its environment's `HOME` is this process's
 and `vz.instance_dir` that lie under the private root, the state and socket
 directories equal to the ones given. Each port is listened on by that pid
 and no other. The CLI entry's API and SSH hosts are this machine's loopback
-names on those ports.
+names on those ports. When the run names an account service (the
+published-rules suite, `fixtures/pubrules.py`), the config's
+`auth.directory.url` is that service's issuer.
 
 **The helpers.** A restricted shed's holder and stack child are identified
 by the server's own launch record (`<state_dir>/vz-net/<key>.json`, read
@@ -132,6 +134,9 @@ class Expect:
     socket_dir: str
     log_path: str
     cli_entry: Mapping = field(default_factory=dict, compare=False, hash=False)
+    # The account service the server must be linked to (its config's
+    # `auth.directory.url`); None: not checked (a standalone run).
+    directory_url: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,8 @@ class ServerConfig:
     socket_dir: Optional[str]
     instance_dir: Optional[str]
     backend: Optional[str]
+    # `auth.directory.url` as written ("" when the config names none).
+    directory_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -178,9 +185,12 @@ def parse_config(text: str, home: str) -> ServerConfig:
     def port(v) -> Optional[int]:
         return int(v) if isinstance(v, int) else None
 
+    from fixtures.serverid import config_directory_url
+
     return ServerConfig(https_port=port(doc.get("https_port")), ssh_port=port(doc.get("ssh_port")),
                         state_dir=path(doc.get("state_dir")), socket_dir=path(vz.get("socket_dir")),
-                        instance_dir=path(vz.get("instance_dir")), backend=doc.get("default_backend"))
+                        instance_dir=path(vz.get("instance_dir")), backend=doc.get("default_backend"),
+                        directory_url=config_directory_url(doc))
 
 
 def config_problems(cfg: ServerConfig, expect: Expect) -> list[str]:
@@ -206,6 +216,12 @@ def config_problems(cfg: ServerConfig, expect: Expect) -> list[str]:
         # Resolved: a symlink inside the root to another store is refused.
         if not got or not under(os.path.realpath(got), real_root):
             out.append(f"{what} {got!r} is not under the private root {expect.private_root} (by its real path)")
+    if expect.directory_url is not None:
+        from fixtures.serverid import directory_url_problem
+
+        problem = directory_url_problem(cfg.directory_url, expect.directory_url, expect.config)
+        if problem:
+            out.append(problem)
     return out
 
 

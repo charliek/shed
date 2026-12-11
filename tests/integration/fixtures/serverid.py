@@ -18,7 +18,11 @@ as ONE process and checked against every setting the run was given:
   server's state;
 - the HTTPS and SSH ports are listened on by that pid and no other;
 - the CLI entry the run uses points at those ports, on this host, by both
-  its API URL and its SSH host.
+  its API URL and its SSH host;
+- when the run names an account service (the published-rules suite,
+  `fixtures/pubrules.py`), the config's `auth.directory.url` is that
+  service's issuer: a server linked to another service, or to none, is
+  refused before anything is written or stopped.
 
 A restart goes through the third server's launcher (`launcher_problem`): an
 executable under the private root, owned by root or the SSH user and
@@ -94,6 +98,10 @@ class Expect:
     # The third server's private root: its state, socket and instance
     # directories, its pid file and its launcher lie under it.
     private_root: Optional[str] = None
+    # The account service the server must be linked to (its config's
+    # `auth.directory.url`), as an origin; None: not checked (a standalone
+    # run).
+    directory_url: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +119,8 @@ class Identity:
     state_dir: str = ""
     socket_dir: str = ""
     instance_dir: str = ""
+    # The config's `auth.directory.url` ("" when it names none).
+    directory_url: str = ""
 
     def signal_args(self) -> list[str]:
         """The command-line pair signal_command requires of this server."""
@@ -324,6 +334,11 @@ def verify(fields: Mapping[str, str], expect: Expect) -> Identity:
                 problems.append(f"{expect.config} names no absolute {key} (a default is shared with other servers)")
             elif not under(str(d), expect.private_root):
                 problems.append(f"{expect.config}'s {key} {d} is not under the private root {expect.private_root}")
+    directory_url = config_directory_url(cfg)
+    if expect.directory_url is not None:
+        problem = directory_url_problem(directory_url, expect.directory_url, expect.config)
+        if problem:
+            problems.append(problem)
     if problems:
         raise ValueError("; ".join(problems))
     gate = ((cfg.get("network") or {}).get("gate") or {})
@@ -332,8 +347,28 @@ def verify(fields: Mapping[str, str], expect: Expect) -> Identity:
         name=name, gate_ports=gate_ports(cfg), gate_user=str(gate.get("user") or "shed-gate"),
         audit=bool(gate.get("audit")), host_addrs=tuple(sorted(addrs)),
         state_dir=str(dirs["state_dir"] or ""), socket_dir=str(dirs["firecracker.socket_dir"] or ""),
-        instance_dir=str(dirs["firecracker.instance_dir"] or ""),
+        instance_dir=str(dirs["firecracker.instance_dir"] or ""), directory_url=directory_url,
     )
+
+
+def config_directory_url(cfg: Mapping) -> str:
+    """A server config's `auth.directory.url` as written ("" when it names
+    none)."""
+    auth = cfg.get("auth") if isinstance(cfg, Mapping) else None
+    d = auth.get("directory") if isinstance(auth, Mapping) else None
+    url = d.get("url") if isinstance(d, Mapping) else None
+    return url if isinstance(url, str) else ""
+
+
+def directory_url_problem(got: str, want: str, config: str) -> Optional[str]:
+    """Why a config's `auth.directory.url` (got) does not name the account
+    service the run was given (want), or None. Compared exactly, a trailing
+    slash aside (the server's own config check takes an origin)."""
+    if not got:
+        return f"{config} names no account service (auth.directory), not {want}"
+    if got.rstrip("/") != want.rstrip("/"):
+        return f"{config} names the account service {got}, not {want}"
+    return None
 
 
 def resolve_locally(host: Optional[str]) -> frozenset:
