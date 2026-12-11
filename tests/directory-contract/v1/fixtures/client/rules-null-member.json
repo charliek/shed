@@ -1,0 +1,42 @@
+{
+  "name": "rules-null-member",
+  "description": "A rules member of version 1 whose people.default_mode is null, to a client that states 1: a null anywhere in a member of version 1 refuses it (json), and the answer is a failed refresh.",
+  "stated": 1,
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    },
+    "body": {
+      "contract": 1,
+      "organization": "example",
+      "version": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "generated_at": "2026-11-16T06:00:00Z",
+      "users": [
+        {
+          "name": "ada",
+          "admin": true,
+          "keys": [
+            {
+              "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy7bQtK7HKLg24Jda/ypO5MK6DYapUE7szlye2w4Phe",
+              "label": "laptop"
+            }
+          ]
+        }
+      ],
+      "rules": {
+        "version": 1,
+        "revision": 7,
+        "rule_sets": {},
+        "people": {
+          "default_mode": null
+        }
+      }
+    }
+  },
+  "expect": {
+    "result": "failed",
+    "retry_after_seconds": null
+  }
+}

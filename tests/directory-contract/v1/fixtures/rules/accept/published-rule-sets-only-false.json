@@ -1,0 +1,9 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 1,
+    "rule_sets": {"s": {"allow": [{"host": "s.example.test"}]}},
+    "people": {"published_rule_sets_only": false}
+  },
+  "stated": 1
+}

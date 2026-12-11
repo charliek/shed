@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/users"
 )
 
@@ -133,6 +134,11 @@ type RuntimeOptions struct {
 	Organization string
 	// AllowPlainHTTP is auth.directory.allow_plain_http.
 	AllowPlainHTTP bool
+	// StatedRulesVersion is the rules version the runtime's pulls state and
+	// its pulls and its kept copy are read by (ClientConfig): 0, or
+	// netrules.StatedVersion once every path that enforces the rules is
+	// wired.
+	StatedRulesVersion int
 	// RootCAs, when set, replace the system's roots for an https issuer:
 	// for tests.
 	RootCAs *x509.CertPool
@@ -175,6 +181,7 @@ type Runtime struct {
 	issuer         string
 	organization   string
 	allowPlainHTTP bool
+	stated         int
 	rootCAs        *x509.CertPool
 	refresh, trust time.Duration
 	pullTimeout    time.Duration
@@ -361,12 +368,16 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if opts.Organization != "" && !ValidOrganization(opts.Organization) {
 		return nil, fmt.Errorf("directory: organization %q is not one", opts.Organization)
 	}
+	if opts.StatedRulesVersion < 0 || opts.StatedRulesVersion > netrules.StatedVersion {
+		return nil, fmt.Errorf("directory: rules version %d is not one this server enforces (0 to %d)", opts.StatedRulesVersion, netrules.StatedVersion)
+	}
 	r := &Runtime{
 		Lookup:         opts.Lookup,
 		dir:            opts.StateDir,
 		issuer:         opts.Issuer,
 		organization:   opts.Organization,
 		allowPlainHTTP: opts.AllowPlainHTTP,
+		stated:         opts.StatedRulesVersion,
 		rootCAs:        opts.RootCAs,
 		refresh:        opts.Refresh,
 		trust:          opts.Trust,
@@ -468,7 +479,7 @@ func (r *Runtime) Load() {
 		r.copyUnused(fileError(d, CopyFileName, err))
 		return
 	}
-	c, err := parseCopy(data, e, es.organization, r.trust, r.now())
+	c, err := parseCopy(data, e, es.organization, r.stated, r.trust, r.now())
 	switch {
 	case errors.Is(err, errCopyPastTrust):
 		// The trust time of the copy's list has ended: it is never used
@@ -1164,11 +1175,12 @@ func (r *Runtime) clientFor(e *Enrolment) (*Client, error) {
 		return r.client, nil
 	}
 	c, err := NewClient(ClientConfig{
-		Enrolment:      e,
-		Organization:   r.organization,
-		AllowPlainHTTP: r.allowPlainHTTP,
-		RootCAs:        r.rootCAs,
-		Now:            r.clock,
+		Enrolment:          e,
+		Organization:       r.organization,
+		AllowPlainHTTP:     r.allowPlainHTTP,
+		RootCAs:            r.rootCAs,
+		Now:                r.clock,
+		StatedRulesVersion: r.stated,
 	})
 	if err != nil {
 		return nil, err

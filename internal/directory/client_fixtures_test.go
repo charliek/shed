@@ -19,7 +19,9 @@ import (
 type clientFixture struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
-	Response    struct {
+	// Stated is the rules version the client states; absent, 0.
+	Stated   *int `json:"stated"`
+	Response struct {
 		Status     int                        `json:"status"`
 		Headers    map[string]json.RawMessage `json:"headers"`
 		Body       json.RawMessage            `json:"body"`
@@ -41,8 +43,50 @@ type clientFixture struct {
 			Entry  int    `json:"entry"`
 			Reason string `json:"reason"`
 		} `json:"skipped"`
-		RetryAfterSeconds *int `json:"retry_after_seconds"`
+		// Rules are the rules the client holds from a good answer, in a
+		// fixture with stated and in no other.
+		Rules             json.RawMessage `json:"rules"`
+		RetryAfterSeconds *int            `json:"retry_after_seconds"`
 	} `json:"expect"`
+}
+
+// stated is the rules version the fixture's client states.
+func (c clientFixture) stated() int {
+	if c.Stated == nil {
+		return 0
+	}
+	return *c.Stated
+}
+
+// heldRules is what a client holds from l's rules member, as expect.rules
+// gives it: {"version", "revision", "sets", "people"} in normal form, all
+// zero for a member it ignored. Canonical JSON (keys sorted).
+func heldRules(t *testing.T, l *List) string {
+	t.Helper()
+	held := map[string]any{"version": 0, "revision": 0, "sets": map[string]any{}, "people": map[string]any{}}
+	if m := l.Rules; m != nil {
+		held = map[string]any{"version": m.Version, "revision": m.Revision, "sets": m.RuleSets, "people": m.People}
+	}
+	b, err := json.Marshal(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonicalJSON(t, b)
+}
+
+// canonicalJSON is raw re-encoded with its keys sorted and no whitespace,
+// its numbers as written.
+func canonicalJSON(t *testing.T, raw []byte) string {
+	t.Helper()
+	v, err := decodeAny(raw)
+	if err != nil {
+		t.Fatalf("not JSON: %v", err)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // skippedFixtures are client fixtures this client does not hold itself to,
@@ -104,6 +148,18 @@ func (c clientFixture) check(t *testing.T, how string, p *Pull, err error) {
 		got, want := describeList(p.List), c.expectedList()
 		if got != want {
 			t.Errorf("%s (%s):\n got %s\nwant %s", c.Name, how, got, want)
+		}
+		switch {
+		case c.Stated == nil && c.Expect.Rules != nil:
+			t.Fatalf("%s: expect.rules without stated", c.Name)
+		case c.Stated != nil && c.Expect.Rules == nil:
+			t.Fatalf("%s: stated without expect.rules", c.Name)
+		case c.Stated != nil:
+			if got, want := heldRules(t, p.List), canonicalJSON(t, c.Expect.Rules); got != want {
+				t.Errorf("%s (%s): rules held\n got %s\nwant %s", c.Name, how, got, want)
+			}
+		case p.List.Rules != nil:
+			t.Errorf("%s (%s): rules held by a client that states 0", c.Name, how)
 		}
 	case "failed":
 		if err == nil {
@@ -172,10 +228,10 @@ func (c clientFixture) expectedList() string {
 }
 
 // classifyServed classifies a canned directory answer through the same code
-// as a pull, without a network: the headers exactly as given (an HTTP server
-// and client would trim a value's surrounding whitespace before rule 2 saw
-// it).
-func classifyServed(s served, org string) (*Pull, error) {
+// as a pull by a client stating stated, without a network: the headers
+// exactly as given (an HTTP server and client would trim a value's
+// surrounding whitespace before rule 2 saw it).
+func classifyServed(s served, org string, stated int) (*Pull, error) {
 	resp := &http.Response{
 		StatusCode:    s.status,
 		Header:        s.header,
@@ -186,7 +242,7 @@ func classifyServed(s served, org string) (*Pull, error) {
 	if f != nil {
 		return nil, f
 	}
-	p, f := classifyDirectory(a, org)
+	p, f := classifyDirectory(a, org, stated)
 	if f != nil {
 		return nil, f
 	}
@@ -211,12 +267,12 @@ func TestClientFixtures(t *testing.T) {
 			}
 			s := c.served(t)
 
-			p, err := classifyServed(s, worldOrg)
+			p, err := classifyServed(s, worldOrg, c.stated())
 			c.check(t, "classified", p, err)
 
 			fs := newFakeService(t)
 			fs.directory = []served{s}
-			p, err = fs.client(t, worldOrg).Pull(context.Background())
+			p, err = fs.statedClient(t, worldOrg, c.stated()).Pull(context.Background())
 			c.check(t, "pulled", p, err)
 			if got := fs.count("GET /v1/directory"); got != 1 {
 				t.Errorf("the directory was asked %d times, want once", got)
@@ -236,7 +292,7 @@ func TestClientFixturesSeeOrganization(t *testing.T) {
 			continue
 		}
 		good++
-		if p, err := classifyServed(c.served(t), "another"); err == nil {
+		if p, err := classifyServed(c.served(t), "another", c.stated()); err == nil {
 			t.Errorf("%s: accepted under the organization another: %s", c.Name, describeList(p.List))
 		}
 	}

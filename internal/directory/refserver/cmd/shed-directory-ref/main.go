@@ -61,10 +61,17 @@ compute service's machines) is in memory; users, codes, disabled servers,
 the servers that may not ask for deliveries (no-deliveries), each person's
 delivery source (deliveries.json: the provision contract's hosted source,
 POST /v1/deliveries), the compute service's steps, faults and settings
-(compute.json: the compute contract, /v1/compute/*) and an outage are read
-from the control directory on each request. After the clock moves back, an assertion
+(compute.json: the compute contract, /v1/compute/*), the organization's
+network rules (rules.json, or a raw member in rules-member.json) and an
+outage are read from the control directory on each request. After the clock moves back, an assertion
 whose acceptance window ended before the latest time the server has seen is
 refused until the clock catches up.
+
+Write each control file whole (a temporary file renamed over it), mode
+0600. A directory pull reads the rules and the users under a shared flock
+on <dir>/.lock (made when missing): a writer that changes both together
+holds an exclusive flock on it across the whole change, for example
+flock <dir>/.lock sh -c '<write rules.json and users.json>'.
 
 `
 
@@ -86,7 +93,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	listen := fs.String("listen", "127.0.0.1:0", "the loopback address and port to listen on")
 	issuerFlag := fs.String("issuer", "", "the origin to serve as (default http://<the listening address>): http on a loopback address and port, for a test relay in front of the server")
-	control := fs.String("control", "", "the control directory (users.json, codes, disabled, no-deliveries, deliveries.json, compute.json, outage)")
+	control := fs.String("control", "", "the control directory (users.json, codes, disabled, no-deliveries, deliveries.json, compute.json, rules.json, rules-member.json, outage; .lock is the lock of writers that change several)")
 	org := fs.String("organization", "example", "the organization's slug")
 	keyFile := fs.String("signing-key", "", "a PKCS#8 PEM RSA key to sign access tokens with (default: a new key)")
 	keyID := fs.String("key-id", "", "the signing key's key id (with --signing-key)")

@@ -1,0 +1,10 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 1,
+    "rule_sets": {"s": {"allow": [{"host": "git.example.test", "paths": "/x"}]}},
+    "people": {}
+  },
+  "stated": 1,
+  "code": "entry"
+}

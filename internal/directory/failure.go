@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Step names the contract step a request belonged to.
@@ -66,6 +68,10 @@ const (
 	// neither the kept copy nor a skipped entry's log line. The failure's
 	// text never holds the token.
 	KindCredentialEchoed Kind = "credential-echoed"
+	// KindInternal: the client's own state cannot be stated (the rules
+	// revisions RulesRevisions answers break the headers' rules); nothing
+	// was sent.
+	KindInternal Kind = "internal"
 )
 
 // Failure is one failed request of the contract.
@@ -93,6 +99,11 @@ type Failure struct {
 	// set only when the 201 named it unambiguously (one client_id member)
 	// in a client id's form; otherwise it is "" and the failure is Lost.
 	ClientID string
+	// Rules is, for a directory answer refused for its rules member, the
+	// refusal's code (a failed pull named rules_refused:<code>); "" for
+	// every other failure. It is set from the refusal before any text is
+	// scrubbed, so it survives scrub.
+	Rules netrules.Code
 	// Err is the underlying error, if any.
 	Err error
 }

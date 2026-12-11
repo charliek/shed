@@ -1,0 +1,18 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 1,
+    "rule_sets": {
+      "s": {
+        "allow": [
+          {
+            "host": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddd.example.test"
+          }
+        ]
+      }
+    },
+    "people": {}
+  },
+  "stated": 1,
+  "code": "entry"
+}

@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // The conformance harness: every exchange of the contract, run against the
@@ -98,6 +100,18 @@ type worldInputs struct {
 	// person's source, and the servers that may not ask.
 	sources map[string]Delivery
 	denied  map[string]bool
+	// rules are the organization's stored rules (rules.publish,
+	// rules.clear); the world has never published.
+	rules Rules
+}
+
+func (w *worldInputs) Rules() (Rules, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fail {
+		return Rules{}, fmt.Errorf("lookups.fail")
+	}
+	return w.rules, nil
 }
 
 func (w *worldInputs) DeliveriesDenied(clientID string) (bool, error) {
@@ -291,14 +305,20 @@ type scenario struct {
 	// compute is a compute exchange (the compute contract's): its own
 	// set-up steps and placeholders are allowed. ctoken is the bound
 	// {{compute_token}}; ops the bound {{operation_N}}.
-	compute  bool
-	ctoken   string
-	ops      map[string]string
-	raws     [][]byte // each step's response body, for replay_of
-	sent     []byte   // the step's request body, for an answer's judgement
-	listGen  int
-	versions map[int]string
+	compute bool
+	ctoken  string
+	ops     map[string]string
+	raws    [][]byte // each step's response body, for replay_of
+	sent    []byte   // the step's request body, for an answer's judgement
+	// listKey is the content of the step's directory answer (the body
+	// without version and generated_at, as canonical JSON); versions is
+	// the {{version}} seen for each content: equal where the list did not
+	// change, different where it did.
+	listKey  string
+	versions map[string]string
 	jtiSeq   int
+	// servers are the world's server names.
+	servers map[string]bool
 }
 
 func (h *harness) newScenario(t *testing.T, ex *exchange) *scenario {
@@ -309,7 +329,7 @@ func (h *harness) newScenario(t *testing.T, ex *exchange) *scenario {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &scenario{t: t, h: h, name: ex.Name, clock: clock, versions: map[int]string{}}
+	s := &scenario{t: t, h: h, name: ex.Name, clock: clock, versions: map[string]string{}, servers: map[string]bool{}}
 	s.in = &worldInputs{users: w.Users, codes: map[string]Code{}, disabled: map[string]bool{},
 		sources: map[string]Delivery{}, denied: map[string]bool{}}
 	s.srv, err = New(Config{
@@ -333,6 +353,7 @@ func (h *harness) newScenario(t *testing.T, ex *exchange) *scenario {
 			s.in.disabled[sv.ClientID] = true
 		}
 		byName[sv.Name] = sv.ClientID
+		s.servers[sv.Name] = true
 	}
 	for _, c := range w.Codes {
 		code := Code{ServerName: c.ServerName, Cancelled: c.State == "cancelled"}
@@ -387,7 +408,6 @@ func (s *scenario) before(steps []map[string]json.RawMessage) {
 				i := s.userIndex(who)
 				s.in.users = append(s.in.users[:i:i], s.in.users[i+1:]...)
 				s.in.mu.Unlock()
-				s.listGen++
 			case "users.set_admin":
 				var args [2]json.RawMessage
 				mustDecode(s.t, raw, &args)
@@ -397,9 +417,6 @@ func (s *scenario) before(steps []map[string]json.RawMessage) {
 				mustDecode(s.t, args[1], &admin)
 				s.in.mu.Lock()
 				i := s.userIndex(who)
-				if s.in.users[i].Admin != admin {
-					s.listGen++
-				}
 				s.in.users[i].Admin = admin
 				s.in.mu.Unlock()
 			case "servers.disable":
@@ -430,6 +447,34 @@ func (s *scenario) before(steps []map[string]json.RawMessage) {
 			case "lookups.fail":
 				s.in.mu.Lock()
 				s.in.fail = true
+				s.in.mu.Unlock()
+			case "rules.publish":
+				r, err := decodeRules(raw)
+				if err != nil {
+					s.t.Fatalf("rules.publish: %v", err)
+				}
+				for name := range r.Document.Servers {
+					if !s.servers[name] {
+						s.t.Fatalf("rules.publish: servers names %q, not a server of the world", name)
+					}
+				}
+				s.in.mu.Lock()
+				s.in.rules = r
+				s.in.mu.Unlock()
+			case "rules.clear":
+				var clear bool
+				mustDecode(s.t, raw, &clear)
+				if !clear {
+					s.t.Fatal("rules.clear is only ever true")
+				}
+				s.in.mu.Lock()
+				rev := s.in.rules.Revision
+				s.in.mu.Unlock()
+				if rev >= netrules.MaxRevision {
+					s.t.Fatalf("a malformed exchange: rules.clear at the stored revision %d, which has no successor", rev)
+				}
+				s.in.mu.Lock()
+				s.in.rules = Rules{Revision: rev + 1, Document: RulesDocument{RuleSets: json.RawMessage(`{}`), People: json.RawMessage(`{}`)}}
 				s.in.mu.Unlock()
 			case "compute.allow", "compute.deny", "client.register", "policy.set", "quota.fill",
 				"cloud.fail", "cloud.settle", "guest.publish_key", "clock.advance", "person.optout",
@@ -830,8 +875,29 @@ func (s *scenario) step(i int, st *exStep) {
 		if err != nil {
 			t.Fatalf("%s: the body is not JSON: %v: %q", where, err, got)
 		}
+		s.listKey = ""
+		if obj, ok := act.(map[string]any); ok && st.Request.Path == pathDirectory && res.StatusCode == http.StatusOK {
+			s.listKey = contentKey(t, obj)
+		}
 		s.match(where+": body", want, act)
 	}
+}
+
+// contentKey is a directory answer's content: the body without version
+// and generated_at, as canonical JSON.
+func contentKey(t *testing.T, body map[string]any) string {
+	t.Helper()
+	rest := map[string]any{}
+	for k, v := range body {
+		if k != "version" && k != "generated_at" {
+			rest[k] = v
+		}
+	}
+	b, err := json.Marshal(rest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func decodeNumbers(raw []byte) (any, error) {
@@ -1002,15 +1068,18 @@ func (s *scenario) placeholder(where, name string, got any) {
 		if !versionRx.MatchString(str) {
 			t.Errorf("%s: %q is not 64 lowercase hex digits", where, str)
 		}
-		if prev, ok := s.versions[s.listGen]; ok && prev != str {
+		if s.listKey == "" {
+			t.Fatalf("%s: {{version}} outside a directory answer", where)
+		}
+		if prev, ok := s.versions[s.listKey]; ok && prev != str {
 			t.Errorf("%s: version %s, but the list has not changed since %s", where, str, prev)
 		}
-		for gen, v := range s.versions {
-			if gen != s.listGen && v == str {
-				t.Errorf("%s: version %s, the same as before the list changed", where, str)
+		for key, v := range s.versions {
+			if key != s.listKey && v == str {
+				t.Errorf("%s: version %s, the same as for another list", where, str)
 			}
 		}
-		s.versions[s.listGen] = str
+		s.versions[s.listKey] = str
 	case "access_token":
 		s.checkAccessToken(where, str, scopeDirectory)
 		s.token = str

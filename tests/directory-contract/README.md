@@ -13,7 +13,14 @@ v1/fixtures/test-keys/    throwaway client keys and the token-signing key (publi
 v1/fixtures/exchanges/    what an implementation of the service answers
 v1/fixtures/client/       answers a client must classify
 v1/fixtures/keys/         the key corpus: accept/, refuse/, sources/
+v1/fixtures/rules/        the rules corpus: accept/, refuse/
 ```
+
+`CONTRACT.md`'s section "Rules, version 1" is the `rules` member of the
+directory answer: the network rules an organization publishes, the three
+`X-Shed-Rules-*` request headers a server states them with, what the
+service sends each server, and the corpus both sides' readers are held
+to.
 
 ## Rules for this folder
 
@@ -38,9 +45,11 @@ These are Go tests, not a pytest suite:
   every corpus line through `config.ParseUserKey`, checks the two literal
   tokens, holds every exchange and client fixture to the closed harness
   language `CONTRACT.md` documents (an undocumented member, set-up step or
-  placeholder fails, so a misspelling never becomes a default), and checks
-  that this folder names no host or address outside `example.test` and
-  `127.0.0.1` (a JWT is checked by its decoded header and claims).
+  placeholder fails, so a misspelling never becomes a default), runs
+  every document of the rules corpus through shed's reader of the `rules`
+  member (accepted, or refused with its code), and checks that this folder
+  names no host or address outside `example.test` and `127.0.0.1` (a JWT
+  is checked by its decoded header and claims).
 - The key corpus's shed-side values (`canonical`, `fingerprint`,
   `algorithm`, `shed_also_refuses`) are recorded from shed's parser:
   `UPDATE_CONTRACT=1 go test ./internal/directory/ -run 'Corpus|Manifest'`
@@ -69,7 +78,9 @@ These are Go tests, not a pytest suite:
 
 A service implementation runs every exchange against its own code from a
 fresh copy of the world, with the set-up steps `CONTRACT.md` names as hooks
-of its test harness, comparing the status, the six headers and the body as
-canonical JSON with the placeholders. A client implementation classifies
-every client fixture, and serves the exchanges as a fake service, as
-`CONTRACT.md` says.
+of its test harness (the rules among them: `rules.publish` and
+`rules.clear`), comparing the status, the six headers and the body as
+canonical JSON with the placeholders, and holds its rules validator to the
+rules corpus. A client implementation classifies every client fixture,
+runs the rules corpus through its reader of the `rules` member, and serves
+the exchanges as a fake service, as `CONTRACT.md` says.

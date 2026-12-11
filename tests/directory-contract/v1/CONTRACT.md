@@ -28,7 +28,8 @@ as "rule N".
 ## Conventions
 
 - HTTPS, JSON, UTF-8 (rule 4). Unknown members are ignored by both sides,
-  except where a rule below refuses them.
+  except where this document refuses them (a version-1 `rules` member,
+  "Rules, version 1", is read strictly).
 - **Member names** are compared after JSON unescaping, wherever this
   document speaks of a member's name or of a member named twice:
   `"cont\u0072act"` names the member `contract`, so an object holding
@@ -280,7 +281,15 @@ should expect first logins to be refused until one pull completes.
 ```
 GET <issuer>/v1/directory
 Authorization: Bearer <access token>
+X-Shed-Rules-Version: 1
+X-Shed-Rules-Revision-Accepted: 7
+X-Shed-Rules-Revision-In-Force: 7
 ```
+
+The three `X-Shed-Rules-*` headers say which rules the client enforces
+and which revision it holds ("Rules, version 1", "The request headers").
+A request without them states version 0 and revisions 0, as every client
+did before that section.
 
 ```json
 {
@@ -297,9 +306,9 @@ Authorization: Bearer <access token>
 |---|---|
 | `contract` | `1` |
 | `organization` | the organization's slug (rule 5) |
-| `version` | 64 lowercase hex digits, opaque; it changes whenever the list's content changes (a key added, removed or expired, a user removed, an admin flag changed). A client may log it once rule 6 has accepted it. There is no `ETag`, no `If-None-Match` and no 304: every pull returns the whole list |
+| `version` | 64 lowercase hex digits, opaque; it changes whenever the list's content changes (a key added, removed or expired, a user removed, an admin flag changed, the `rules` member changed). A client may log it once rule 6 has accepted it. There is no `ETag`, no `If-None-Match` and no 304: every pull returns the whole list |
 | `generated_at` | when the service read the list |
-| `rules` | reserved: `{"version": 0}` in this version; a client reads and ignores it |
+| `rules` | the organization's network rules for this server, read by its `version`: `{"version": 0}` when nothing is published or the server states version 0, otherwise a member of version 1 ("Rules, version 1", "What the service sends"). A client that states version 0 ignores it |
 | `users` | every user, ordered by `name` (bytewise) |
 
 Every pull is one consistent snapshot: a change committed while it is read
@@ -315,6 +324,7 @@ appears whole or not at all.
 | 403 `SERVER_DISABLED` | the server was disabled while it still held a token. A failed refresh: keep the copy until the trust time ends ("Keeping the list"), log loudly |
 | 429 `RATE_LIMITED` | the server has made too many directory requests; `Retry-After` says when (rule 2) |
 | 503 `UNAVAILABLE` | the service cannot reach its storage. A failed refresh |
+| 503 `RULES_SERVER_AHEAD`, with no `Retry-After` | the client reported an accepted revision (`X-Shed-Rules-Revision-Accepted`) above the organization's stored rules revision, `0` when it has none: the service was rolled back or restored below what the client accepted ("Rules, version 1"). A failed refresh: the client keeps its copy and its rules ("Keeping the list") |
 
 The service checks, in order: the token (one `Authorization: Bearer`
 header; its own signature, header type and key id; the issuer; the
@@ -322,19 +332,24 @@ audience; `exp` and `nbf` with the leeway; `gty`; `sub` equal to
 `client_id`), its scope, its rate limit, then the server's own record, read
 on every request (gone: 401; disabled: 403), and read again as the first
 read of the list's snapshot, so a list never holds a change committed after
-the server was disabled. Every 401 carries the same body, whatever failed.
+the server was disabled, then, in that snapshot, the organization's rules:
+a client ahead of them is answered 503 `RULES_SERVER_AHEAD` before any
+user is read. Every 401 carries the same body, whatever failed.
 
-**A good pull replaces the kept list whole.** A user in the copy a client
-kept and absent from the new answer is gone: their keys stop opening new
-connections. That is how a removal or a lost key reaches a server. A
-refresh that fails never shortens or empties the copy a client keeps.
+**A good pull replaces the kept list whole**, its `rules` with it. A user
+in the copy a client kept and absent from the new answer is gone: their
+keys stop opening new connections. That is how a removal or a lost key
+reaches a server. A refresh that fails never shortens or empties the copy a
+client keeps, and never changes the rules it holds.
 
 ### Keeping the list
 
-A **good pull** is a 200 whose body rules 1 and 6 accept and whose
-`organization` the client accepts (rule 5), and that holds no access token
-the client presented in that pull (below). Anything else (any other status,
-a redirect, a timeout, a body the client refuses) is a **failed refresh**.
+A **good pull** is a 200 whose body rules 1 and 6 accept, whose
+`organization` the client accepts (rule 5) and whose `rules` member the
+client accepts ("Rules, version 1"; a client that states version 0
+accepts any), and that holds no access token the client presented in that
+pull (below). Anything else (any other status, a redirect, a timeout, a
+body the client refuses) is a **failed refresh**.
 
 **An answer never holds a client's credentials.** A service never puts a
 client's access token, or any credential a client presented, in an answer.
@@ -407,10 +422,13 @@ Each user is (rule 8):
 **Who is listed** is the service's own business. Who is listed, and
 whether as admin, may differ from one requesting server to another. A
 service never lists a user to a server when the user's access there
-depends on a restriction that server has not declared it enforces (in this
-version a server declares none: `rules` is reserved): it omits the user.
-It never lists a user with no key, nor a key that has expired; a user
-holds at most 20 keys.
+depends on a restriction that server has not declared it enforces: it
+omits the user. A server declares the `rules` version it enforces in
+`X-Shed-Rules-Version` ("Rules, version 1"); while its organization has
+rules stored that are not empty, a server that states a version below 1
+is sent no users at all ("What the service sends"). A service never
+lists a user with no key, nor a key that has expired; a user holds at most
+20 keys.
 Nothing else about a person is specified: a service with more to say says
 it in members a client ignores (rule 8).
 
@@ -507,11 +525,18 @@ a service never relies on that.
    user, never the list.
 
    **Members named twice** (their names compared after unescaping,
-   Conventions) are looked for in three places only: the answer's top
-   level (rule 6), each user object and each key object. A
-   member named twice inside a member a reader ignores (`rules`, or a
-   member a service adds to a user or a key), at any depth, is not looked
-   at: it neither refuses the answer nor skips the entry.
+   Conventions) are looked for in the answer's top level (rule 6), each
+   user object and each key object, and in `rules` as far as its
+   `version` says. `rules` is read by its `version` ("Rules, version 1",
+   "The version-1 boundary"): a reader that states version 0 ignores the
+   whole member; a reader that states 1 or more reads `version`, which
+   must be named once, ignores the rest of a member of version 0, and
+   reads a member of version 1 strictly, where a member named twice
+   anywhere in it refuses the answer. A member named twice inside a
+   member a reader ignores (a member a service adds to a user or a key,
+   the rest of a `rules` of version 0, or the whole of `rules` for a
+   reader that states version 0), at any depth, is not looked at: it
+   neither refuses the answer nor skips the entry.
 
    **A number too large for a reader to hold**, as the value of a member
    the reader reads in an entry (`admin`, say), is a value of the wrong
@@ -602,8 +627,9 @@ a service never relies on that.
     `{{message}}` (any non-empty string, in every `/v1` error's `message`),
     `{{description}}` (any non-empty string, in every OAuth
     `error_description`), `{{version}}` (64 lowercase hex digits; equal at
-    every step of a scenario where the list did not change, different where
-    it did). Placeholders are never widened to let an implementation pass.
+    the steps of a scenario whose answers have the same content, all but
+    `version` and `generated_at`, and different where the content
+    differs). Placeholders are never widened to let an implementation pass.
 13. **The client** uses the token endpoint its enrolment answer returned,
     sends the access token as an opaque bearer, and fetches no metadata or
     key set. *Service:* may serve RFC 8414 metadata and a JWKS; the
@@ -686,6 +712,277 @@ exactly `canonical` and fingerprints it as `fingerprint`; and, for every
 `refuse` entry, that it refuses `line` exactly when `shed_also_refuses` is
 true.
 
+## Rules, version 1
+
+An organization may publish **network rules** for the persons the service
+lists: named **rule sets**, each a list of the hosts a person's restricted
+environment may reach, and **people settings**, which network modes a
+person may choose on a server and what a person gets who chooses none. The
+service resolves them for each server and sends them in the directory
+answer's `rules` member. A client applies them to the users the list gives
+it, never to its own local admins, who are not in the list. What a mode or
+a rule set does inside a client is the client's own business; this section
+says what travels and how each side reads it.
+
+`rules.version` says what the member holds: `0`, nothing published (the
+member is `{"version": 0}`, exactly as before this section), or `1`, the
+member below. A later version is a later addition to this section, read
+only by a client that states it.
+
+### The request headers
+
+A client sends three headers on every `GET /v1/directory`:
+
+| Header | Value | Meaning |
+|---|---|---|
+| `X-Shed-Rules-Version` | 1 to 3 ASCII digits with no leading zero, or `0` (so `0` to `999`) | the **stated version**: the highest `rules.version` the client enforces, every member of it |
+| `X-Shed-Rules-Revision-Accepted` | 1 to 16 ASCII digits with no leading zero, or `0`; at most 2^53−1 (`9007199254740991`) | the **accepted revision**: the `revision` of the version-1 rules the client last accepted ("A client and the rules"); `0`: none |
+| `X-Shed-Rules-Revision-In-Force` | as `X-Shed-Rules-Revision-Accepted` | the **revision in force**: the `revision` of the rules the client has finished applying wherever it enforces them; `0`: none |
+
+A value is its digits and nothing else: no sign, decimal point, exponent
+or inner space. (The optional whitespace HTTP allows around a field value
+is not part of the value.)
+
+*Client:* sends all three, each once, on every pull. It states a version
+only when it enforces every member of that version; a client that enforces
+no rules states `0`. Its revision in force is never above its accepted
+revision: it is only ever the revision of rules it accepted. A request
+with none of the three states version 0 and revisions 0 (every client
+before this section).
+
+*Service:* reads a header that is given once and whose value has its
+grammar. A header absent, given more than once, or malformed (`01`, `+1`,
+`1.0`, `1000` as a stated version, a revision above 2^53−1) counts as
+`0`. It never echoes one in an answer. It keeps, for each server, the
+values of the server's latest pull, for its operators (when and how it
+writes them is its own); it need not check that the revision in force is
+at most the accepted one.
+
+### The member
+
+```json
+"rules": {
+  "version": 1,
+  "revision": 7,
+  "rule_sets": {
+    "team-git": {"allow": [
+      {"host": "git.example.test", "paths": ["/team/*"], "methods": ["GET", "POST"]},
+      {"host": "api.git.example.test", "ports": [443]}]},
+    "packages": {"allow": [{"host": "packages.example.test"}, {"host": "*.files.example.test"}]}
+  },
+  "people": {
+    "default_mode": "gated",
+    "default_rule_sets": ["team-git"],
+    "modes": ["gated", "none"],
+    "published_rule_sets_only": true
+  }
+}
+```
+
+| Member | Rule |
+|---|---|
+| `version` | `1` |
+| `revision` | required: an exact integer from 1 to 2^53−1. The organization's revision: it rises at every change of the organization's rules and never goes back ("What the service sends") |
+| `rule_sets` | required: an object, possibly empty (`{}`), of at most 64 members. Each member's name is a rule set's name, 1 to 40 characters of `a-z`, `0-9` and `-`, not starting with `-`; its value is exactly `{"allow": [<entry>, ...]}`, with 0 to 256 entries. `"allow": []` allows nothing |
+| entry | an object with exactly the members of "Entries" below: `host`, required; `ports`, `paths` and `methods`, optional |
+| `people` | required: an object, possibly empty (`{}`), every member optional: the settings for the persons the list gives this server |
+| `people.modes` | a non-empty array of distinct names from `open`, `isolated`, `gated` and `none`: the network modes a person may choose. Absent: any mode the client enforces |
+| `people.default_mode` | one of those four names: the mode of a person who names none. Required when `modes` is present, and then one of `modes`. Absent: the client's own default |
+| `people.default_rule_sets` | an array of distinct names of this member's `rule_sets`: the rule sets of a person who names none, in a mode that takes rule sets. Their resolved entries (below) number at most 1,024. An empty array is the same as absent: no rule sets from the organization |
+| `people.published_rule_sets_only` | a boolean, default `false`. `true`: a person may name only rule sets of this member, never one of the client's own |
+
+**Normal form.** Some members mean the same as their absence: an empty
+`default_rule_sets` and a `published_rule_sets_only` of `false` in a
+`people` object, and an empty `paths` or `methods` in an entry. The
+**normal form** of a `people` object or an entry is the object with those
+members left out, and nothing else changed (a repeated port stays, the
+order of every array stays). An empty `people` means `{}` in normal form.
+The normal form is used where this contract compares settings (the empty
+document, `expect.rules`, the documents of `rules.publish`); it never
+changes what a service sends or what a client receives, except that the
+empty document is always sent as `"rule_sets": {}` and `"people": {}`
+("What the service sends").
+
+**Read strictly.** Every object in a member of version 1 is read
+strictly: a member this section does not name is refused, so is a member
+named twice (names compared after unescaping, Conventions), and so is a
+`null` anywhere in it. Every number in it is an exact integer: one or more
+digits, with no sign, fraction or exponent (`443`; never `443.0`, `4.43e2`
+or `-1`; `0443` is not JSON at all). A number too large for a reader to
+hold is a value out of its member's range. So a member of version 1 nests
+at most six levels, counting the member itself as the first (the arrays in
+an entry are the sixth): seven levels of the body, under rule 6's sixteen.
+
+**Resolved entries.** The entries of several rule sets are counted once
+each. First, an entry with a non-empty `paths` or `methods` and no
+`ports` counts as having `ports` `[443]`; an entry with neither keeps no
+`ports` (it is not the same as one with `[80, 443]`). Then two entries are
+the same when their `host` is equal, their `ports` are equal as sets of
+numbers (an absent `ports` equal only to an absent one), and their `paths`
+and their `methods` are each equal as sets of strings (an empty or absent
+one equal to an empty or absent one). `default_rule_sets` resolves to the
+distinct entries of the sets it names.
+
+### Entries
+
+An entry allows one host:
+
+- `host`, required: a host name, or `*.` and a host name, which covers
+  every name that ends with `.` and that host name (never the name itself).
+  A host name is lower case, in its ASCII form (an internationalised name
+  in its `xn--` form), at most 253 characters, with no trailing dot; each
+  of its labels is 1 to 63 characters of `a-z`, `0-9` and `-`, and does
+  not start or end with `-`; its last label is not a number: one or more
+  digits `0-9`, or `0x` followed by zero or more of `0-9` and `a-f` (so
+  `0x` alone is a number; upper case is refused already), and so no
+  address literal is a host. `*` appears nowhere else.
+- `ports`, optional: a non-empty array of exact integers from 1 to 65535;
+  a port may be repeated. With a `*.` host, only 80 and 443. Absent: 80
+  and 443 (443 alone for an entry with `paths` or `methods`).
+- `paths`, optional: an array of at most 64 path patterns, none given
+  twice. A pattern is 1 to 256 characters and starts with `/`: an exact
+  absolute path (`/team`), or a prefix ending in `/*` (`/team/*`, which
+  covers `/team/` and every path below it, never `/team`). Its characters
+  are `A-Z`, `a-z`, `0-9`, ``-._~!$&'()+,=:@`` and `/`, and `*` only as
+  that final `/*`: no `%`, `?`, `#` or `;`. It holds no `.` or `..`
+  segment and no empty segment (`//`); a trailing `/` is allowed.
+- `methods`, optional: an array of at most 16 methods, none given twice.
+  A method is 1 to 32 characters of `A-Z`, `0-9` and
+  ``!#$%&'*+-.^_`|~`` (no lower-case letter), and never `CONNECT`, `TRACE`
+  or `TRACK`.
+- An entry with a non-empty `paths` or `methods` names a host without
+  `*.`, and its `ports`, if present, is exactly `[443]` (not `[443, 443]`). An empty `paths`
+  or `methods` is the same as absent.
+
+### The version-1 boundary
+
+A client that states version 0 ignores `rules` whole, whatever it holds
+(rule 7). A client that states 1 or more reads it so:
+
+| The body holds | A client that states 1 or more |
+|---|---|
+| no `rules` | nothing published: the answer is judged as before this section ("Keeping the list"), except as "A client and the rules" says |
+| `rules` an object whose `version` is named once and is exactly `0` | nothing published: the rest of the member is ignored, whatever it holds (members named twice included), except as "A client and the rules" says |
+| `rules` not an object | a failed refresh (`json`) |
+| `version` missing | a failed refresh (`version`) |
+| `version` named twice, or `null` | a failed refresh (`json`) |
+| `version` not an exact integer (`1.0`, `1e0`, `-1`, `-0`, `"1"`) | a failed refresh (`version`) |
+| `version` from 1 to the stated version | the member read strictly, as that version (here: version 1) |
+| `version` above the stated version | a failed refresh (`version`) |
+
+**A member the client cannot accept whole is a failed refresh.** The
+client never applies part of it: it keeps its copy, users and rules both,
+and says why with the code of the table below. One bad entry refuses the
+member, unlike one bad user (rule 7).
+
+| Code | The member is refused when |
+|---|---|
+| `json` | it is not an object; an object in it names a member twice; a `null` stands anywhere in it, whatever member or array holds it; `rule_sets`, a rule set or `people` is not an object; an `allow` is not an array, or an element of one is not an object; `published_rule_sets_only` is not a boolean |
+| `member` | an object in it (the member, a rule set, `people`, an entry) holds a member this section does not name, or lacks a required one (`revision`, `rule_sets`, `people`, a rule set's `allow`, an entry's `host`) |
+| `version` | `version` is missing, is not an exact integer, or is above the stated version |
+| `revision` | `revision` is not an exact integer from 1 to 2^53−1 |
+| `set_name` | a name in `rule_sets` is not a rule set's name |
+| `set_count` | `rule_sets` has more than 64 members |
+| `entry_count` | an `allow` holds more than 256 entries |
+| `entry` | an entry breaks a rule of "Entries", or one of its members has the wrong type (`host` not a string; `ports` not an array of exact integers; `paths` or `methods` not an array of strings) |
+| `mode` | `modes` is not a non-empty array of distinct names from the four |
+| `default_mode` | `default_mode` is not one of the four names, is missing while `modes` is present, or is not one of `modes` |
+| `default_rule_sets` | `default_rule_sets` is not an array of strings, names a set twice or a set this member's `rule_sets` lacks, or resolves to more than 1,024 entries |
+
+The boundary is read first: `rules` itself, then `version`, so its codes
+come before the others. Then `json` comes before every code after it in
+the table: `"default_mode": null`, `"revision": null`, `"ports": null`
+and `"ports": [null]` are each refused `json`. `default_mode` is judged
+against `modes` only when `modes` itself is good, so a bad `modes` is
+refused `mode` whatever `default_mode` holds (`"modes": []` beside
+`"default_mode": "gated"` is one fault, `mode`). A member with more than
+one other fault is refused with the code of one of them; which one is not
+specified (the corpus holds such a member only where the order above
+settles its code).
+
+### What the service sends
+
+Once an organization publishes, the service keeps its rules for good: one
+document and a revision that only rises. The document is **empty** when it
+has no rule sets, its `people` is empty (`{}` in normal form, "The
+member"), and every `servers` entry, if it has any, is empty in normal form
+too (a server's own settings that are empty impose nothing either),
+whichever operation stored it. Clearing the rules stores the empty
+document and raises the revision, and never returns the organization to
+"never published". The service resolves the document for each server: the
+member a server receives holds all of the organization's rule sets, and
+the people settings the organization gave that server by name, or else its
+default ones (a server's own settings replace the default `people` whole,
+never member by member).
+
+| The organization | A server that states 1 or more | A server that states 0 |
+|---|---|---|
+| has never published rules | `"rules": {"version": 0}` and its users, exactly as before this section | the same |
+| has a document that is not empty | `rules` of version 1 (`revision`, the rule sets, this server's people settings) and its users | **withheld**: `"rules": {"version": 0}` and `"users": []` |
+| has the empty document (after a clear, or one stored empty) | `rules` of version 1 with its revision, `"rule_sets": {}` and `"people": {}`, and its users | `"rules": {"version": 0}` and its users |
+
+- Once the organization has published, a server that states 1 or more is
+  never sent version 0, and no server is ever sent a version above the one
+  it stated.
+- A **withheld** answer is a good pull of an empty list: on that server
+  only the client's own local admins sign in, until it states version 1 or
+  more.
+- A member of version 1 the service sends is always one a client that
+  states 1 accepts: the service checks the organization's rules, every
+  server's own settings included, by this section's rules before it stores
+  them (the corpus holds both sides to the same rules).
+- **Ahead.** Before any of these, a server whose accepted revision is above
+  the organization's stored revision (`0` when it has never published) is
+  answered 503 `RULES_SERVER_AHEAD` (section 3): the service was rolled
+  back or restored below what the server accepted. The service chooses
+  each new revision above its stored one and above every accepted revision
+  a server it still serves has reported, so its next change of the rules
+  ends the 503.
+- The member counts toward the body's 8 MiB (rule 1).
+
+### A client and the rules
+
+- **One copy.** The member is part of the copy the client keeps: a good
+  pull replaces it with the users, a failed refresh keeps both, and it
+  shares the copy's trust time. When the trust time ends the client holds
+  no published rules in force, and admits only its local admins ("Keeping
+  the list").
+- **The accepted revision** is the `revision` of the last member of
+  version 1 the client accepted under its present enrolment. It is kept
+  across restarts and after the trust time ends, and reported in
+  `X-Shed-Rules-Revision-Accepted`; a new enrolment starts it at `0`.
+- **Never back.** A client that has accepted revision R may refuse, as a
+  failed refresh, an answer whose `rules` is version 0 or absent, or whose
+  `revision` is below R; shed does. A member with revision R again and
+  other content is accepted: its content is what changed, and the revision
+  only orders. A rolled-back service so cannot turn rules off.
+- **Unknown settings.** A client that refuses a member while it holds no
+  rules of version 1 does not fall back to "nothing published": until a
+  good pull it treats its persons' settings as unknown (for shed, a
+  person's environment does not start).
+- **Ahead.** A 503 `RULES_SERVER_AHEAD` is a failed refresh: the client
+  keeps its copy and its rules until its trust time ends.
+
+### The rules corpus
+
+`fixtures/rules/` holds the members both sides' readers decide, so that a
+service never publishes what a client refuses:
+
+- `accept/<name>.json`: `{"member", "stated"}`: a client that states
+  `stated` accepts `member`.
+- `refuse/<name>.json`: `{"member", "stated", "code"}`: a client that
+  states `stated` refuses `member`, with `code` (the table above).
+
+`member` is the value of a `rules` member as a body carries it, any JSON
+value; a reader takes its exact bytes from the file, never a re-encoding
+(a refuse document may name a member twice). `stated` is an integer from
+0 to 999. Each refuse document has exactly one fault, except those named
+`precedence-*`, whose code the order of the codes settles. For every code at
+least one document is refused with it and one accepted near it, and every
+limit is given at its edge (accepted) and one past it (refused). A client
+runs every document through the reader it applies to a body; a service
+holds the validator it applies before it publishes to the same documents.
+
 ## Limits
 
 | What | Limit |
@@ -698,7 +995,14 @@ true.
 | Assertion | 4096 bytes; `exp − iat` at most 60 seconds; 30 seconds of clock leeway |
 | Access token lifetime | 600 seconds |
 | Keys per user | 20 |
-| Directory body | 8 MiB (rule 1) |
+| Directory body | 8 MiB (rule 1), the `rules` member included |
+| Rules headers | stated version `0` to `999`; each revision `0` to 2^53−1 |
+| `rules.revision` | 1 to 2^53−1 |
+| Rule sets per `rules` member | 64; a name 1 to 40 characters |
+| Entries per rule set | 0 to 256 |
+| `default_rule_sets`, resolved | 1,024 distinct entries |
+| An entry | `host` 253 characters (`*.` aside); 64 paths of at most 256 characters; 16 methods of at most 32 characters |
+| `rules` member nesting | 6 levels, the member itself the first (7 of the body; rule 6's 16 bounds the body) |
 | Token and enrolment answers | 64 KiB (rule 1) |
 | Error body, as a client reads it | 4 KiB (rule 1) |
 | `Retry-After`, as a client honours it | one hour (rule 2) |
@@ -718,7 +1022,8 @@ lines, sorted by path), so a copy can be checked whole.
   clock at `2026-11-16T06:00:00Z`, the users as the directory serves them
   (`{name, admin, keys}`), two servers (one live, one disabled) and
   enrolment codes in each state. Codes appear in the clear because they are
-  test data.
+  test data. The organization has never published rules: they come only
+  from a `rules.publish` or `rules.clear` step.
 - `test-keys/`: throwaway keys, public by design: `server-ed25519` (the
   live server `srv-a`), `server-p256` (the disabled `srv-b`),
   `enrol-ed25519` (a key no server holds, for enrolments), each a PKCS#8 PEM
@@ -729,6 +1034,8 @@ lines, sorted by path), so a copy can be checked whole.
   (below).
 - `client/*.json`: answers a client must classify (below).
 - `keys/`: the key corpus (above).
+- `rules/`: the rules corpus ("Rules, version 1"): `accept/*.json` and
+  `refuse/*.json`.
 
 ### Scenario time
 
@@ -795,7 +1102,7 @@ that expects a refusal).
   without `directory:read`, or one valid in every claim but one.
 - `before` (optional, on the first step or any step in `then`) runs set-up
   steps against the world before that step's request. Each is named by
-  what it makes true, an object with one member, and these six are the
+  what it makes true, an object with one member, and these eight are the
   only ones:
   - `{"users.remove": "<name>"}`: the user is no longer listed;
   - `{"users.set_admin": ["<name>", true | false]}`: the user's admin flag
@@ -808,9 +1115,32 @@ that expects a refusal).
     used the named limit's whole allowance for the current window, and
     that window has exactly 60 seconds left, so the 429 carries
     `Retry-After: 60`: `enroll`, `token`, or `directory` (for the
-    scenario's server).
+    scenario's server);
+  - `{"rules.publish": {"document": <document>, "revision": <integer>}}`:
+    the organization's stored rules are `document`, at `revision` (an
+    integer from 1 to 2^53−1), whatever was stored before, a lower
+    revision included: a step makes a state true, it is not the service's
+    own way of publishing. `document` is the organization's rules as the
+    service keeps them, which never travel as such: an object with
+    `rule_sets` and `people`, each as in a version-1 member ("Rules,
+    version 1"), and optionally `servers`, an object whose members are
+    server names (as in the world) and whose values are `people` objects,
+    each replacing `people` whole for that server. Each server's member
+    resolved from it is one a client stating 1 accepts. Its `people`
+    objects and entries are written in normal form ("The member"), except
+    in `directory-rules-empty-document-unstated` and
+    `directory-rules-empty-document-stated`, whose `people` holds only
+    members the normal form leaves out;
+  - `{"rules.clear": true}`: the organization's rules are cleared: its
+    document is the empty one ("What the service sends"), its revision the
+    stored one plus 1 (1 when it has never published). A scenario never
+    clears an organization whose stored revision is 2^53−1, which has no
+    successor: there the step is invalid, and a harness refuses the
+    exchange as malformed.
 - `request.body` is a JSON value (sent as JSON), a string (sent as it is:
-  a form body), or `null` (no body). `request.headers` are sent as given.
+  a form body), or `null` (no body). `request.headers` are sent as given,
+  the three `X-Shed-Rules-*` headers among them where a step states them
+  (a request without them states version 0 and revisions 0).
 - `response.headers` lists exactly these six, each with its exact value
   (every value of a repeated header, joined with `, `), or `null` for
   "absent": `Content-Type`, `Cache-Control`, `Pragma`, `WWW-Authenticate`,
@@ -835,7 +1165,7 @@ normalized away; any other placeholder is an error.
 | `{{access_token}}` | the 200 body of `POST /oauth2/token`, member `access_token` | a compact JWS with header `alg` `RS256`, `typ` `at+jwt` and `kid` `test-signing-1`, whose signature verifies under `test-keys/token-signing-key.pem`'s public key; claims `iss` = the issuer, `sub` = `client_id` = the scenario's client id, `aud` an array holding `<issuer>/v1`, `gty` = `client_credentials`, `scp` = `["directory:read"]`, `nbf` = `iat`, `exp` − `iat` = 600, `iat` within one second of the scenario's clock, `jti` non-empty and not seen before in the run. Bound for later requests (`Authorization: Bearer {{access_token}}`) |
 | `{{message}}` | every `/v1` error body, member `error.message` | any non-empty string (rule 12) |
 | `{{description}}` | every OAuth error body that has an `error_description` | any non-empty string (rule 12) |
-| `{{version}}` | every directory 200 body, member `version` | 64 lowercase hex digits; equal at every step of a scenario where the list did not change, different where it did (rule 12) |
+| `{{version}}` | every directory 200 body, member `version` | 64 lowercase hex digits; equal at the steps of a scenario whose answers have the same content (all but `version` and `generated_at`), different where it differs (rule 12) |
 
 Everything else the service computes from its clock and the world
 (`generated_at`, `expires`, the JWKS of the committed signing key, every
@@ -878,7 +1208,44 @@ that fail one check each: `directory-token-not-yet-valid`,
 `directory-token-wrong-issuer`, `directory-token-wrong-type`,
 `directory-token-bad-signature` (every claim valid, the signature
 corrupted) and `directory-token-wrong-key-id` (signed correctly, naming a
-key id the service does not have)).
+key id the service does not have)); the rules ("Rules, version 1":
+`directory-rules-nothing-published` (a server that states 1, with nothing
+published: the body `directory-ok` shows), `directory-rules-published` (a
+document published, the server states 1: the member resolved for it, and
+its users), `directory-rules-withheld` (a document published, the server
+states 0, then sends no rules header: `"users": []` and
+`"rules": {"version": 0}` both times), `directory-rules-per-server` (a
+document whose `servers` names the scenario's server and another: the
+scenario's server gets its own people settings, whole),
+`directory-rules-cleared` (published, then cleared, the server states 1:
+version 1 with the raised revision, `"rule_sets": {}` and
+`"people": {}`), `directory-rules-cleared-unstated` (published, then
+cleared, the server states 0: `"rules": {"version": 0}` and its users),
+`directory-rules-empty-document-unstated` (a document stored by
+`rules.publish` with no rule sets and a `people` of only
+`"default_rule_sets": []` and `"published_rule_sets_only": false`, empty
+in normal form; the server states 0: the answer `rules.clear` gives,
+`"rules": {"version": 0}` and its users),
+`directory-rules-empty-document-stated` (the same document; the server
+states 1: version 1 with its revision, `"rule_sets": {}` and
+`"people": {}`, never the stored `people` as it is written),
+`directory-rules-withheld-by-servers` (a document with no rule sets and
+an empty `people`, whose `servers` gives another server settings that are
+not empty: the document is not empty, so the server, stating 0, is
+withheld; stating 1, it receives version 1 with the default, empty,
+`people`), `directory-rules-stated-999` (a document published, the server
+states 999: it states 1 or more, so it receives the member of version 1
+and its users, not withheld),
+`directory-rules-server-ahead` (an accepted revision above the stored
+one, first with nothing published, then with a lower revision published:
+503 `RULES_SERVER_AHEAD`; then the stored revision itself: the member),
+`directory-rules-revisions-recorded` (both revision headers sent, the
+revision in force below the accepted one and neither above the stored
+revision: the answer a request stating the same version without them
+gets; that the service records them is for its own tests) and
+`directory-rules-headers-malformed` (headers malformed or out of range
+count as `0`: a server whose stated version is malformed is withheld, one
+whose accepted revision is malformed is not ahead)).
 
 The two literal tokens are fixed strings (RS256 signatures are
 deterministic). `directory-invalid-token`'s is signed with
@@ -903,13 +1270,17 @@ client must classify it:
 {
   "name": "<file name without .json>",
   "description": "<what it shows>",
+  "stated": 1,
   "response": { "status": 200, "headers": { "Content-Type": "application/json" }, "body": { } },
-  "expect": { "result": "good", "users": [ ], "skipped": [ { "entry": 1, "reason": "<reason>" } ] }
+  "expect": { "result": "good", "users": [ ], "skipped": [ { "entry": 1, "reason": "<reason>" } ], "rules": { "version": 1, "revision": 7, "sets": { }, "people": { } } }
 }
 ```
 
 - The client classifying it accepts the organization `example` and
-  contract 1. Classification does not depend on the clock (rule 7).
+  contract 1, and has accepted no rules ("A client and the rules" does not
+  apply). Classification does not depend on the clock (rule 7).
+- `stated` (optional) is the version the client states ("Rules, version
+  1"), an integer from 0 to 999; absent, 0.
 - `response.headers` are sent as given: a header's value is a string, or
   an array of strings each sent as its own header line (a header given
   more than once). The body is one of: `response.body`, a JSON value (sent
@@ -930,11 +1301,35 @@ client must classify it:
   `duplicate-member`, `malformed`, `invalid-name`, `duplicate-name`,
   `duplicate-key` or `no-usable-key`. Entries are identified by index, not
   name, because a skipped entry may have no name or share one.
+- For `good`, in a fixture with `stated` and in no other: `expect.rules`
+  is the rules the client holds from the answer, compared whole as
+  canonical JSON: `{"version", "revision", "sets", "people"}`. For a member
+  of version 1, `version` and `revision` are the member's, `sets` is its
+  `rule_sets` and `people` its `people`, each as the body sent it in
+  normal form ("The member": every entry and `people` with the members
+  that mean the same as their absence left out). For a member the
+  client ignores (absent, version 0, or a client that states 0), it is
+  `{"version": 0, "revision": 0, "sets": {}, "people": {}}`.
 - For `failed`: `expect.retry_after_seconds` is the least time, by rule 2,
   the client waits before its next try (the next try may come later, on
   the client's own schedule: it is a minimum, not the next attempt's
   time), or `null` where it must treat `Retry-After` as absent.
 - No other member is part of this language, and a client's tests refuse a
   fixture that uses one.
+
+**The rules fixtures**, each with `stated` 1 ("Rules, version 1"; the
+corpus holds every refusal code): `rules-version-1` (a member of version
+1: good, its rules held), `rules-absent` (no `rules`: good, nothing
+held), `rules-version-0-extra-members` (`version` 0 beside other members,
+one of them named twice: good, nothing held), `rules-duplicate-member`
+(`version` named twice, each `0`: failed), `rules-version-not-integer`
+(`version` written `1.0`: failed), `rules-version-above-stated`
+(`version` 2: failed), `rules-unknown-member` (a member of version 1 with
+a member this contract does not name: failed), `rules-null-member` (a
+member of version 1 holding a `null`: failed) and `rules-entry-refused`
+(a member of version 1 with an entry the rules of "Entries" refuse:
+failed). `duplicate-inside-an-ignored-member` names a member twice only
+in places a reader ignores: none of them in `rules`, which it gives as
+`{"version": 0}`.
 
 An oversize body (rule 1) is generated by a client's tests, not stored.

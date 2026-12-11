@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -32,6 +33,10 @@ var (
 	// ErrOrganization is an answer naming another organization than the
 	// one the client accepts, or none.
 	ErrOrganization = errors.New("the answer names another organization")
+	// ErrRulesRefused is matched (errors.Is) by an answer refused for its
+	// rules member; errors.As with a *netrules.Refusal gives its code, and
+	// a Failure carries it in Rules.
+	ErrRulesRefused = netrules.ErrRefused
 )
 
 // SkipReason is why one entry of a list was skipped: the first of rule 7's
@@ -64,6 +69,10 @@ type List struct {
 	Users []User
 	// Skipped are the entries not admitted, by their index in the answer.
 	Skipped []Skipped
+	// Rules is the answer's rules member of version 1, with its bytes as
+	// received; nil when nothing is published (no rules, version 0) or the
+	// client states version 0, which ignores the member whole.
+	Rules *netrules.Member
 }
 
 // User is one user of a list.
@@ -115,10 +124,13 @@ type Skipped struct {
 
 // DecodeList decodes a 200 answer of GET /v1/directory. organization is the
 // organization the client accepts (rule 5: the configured one, or the one
-// its enrolment answer named) and must be set. Any failure of rule 6 or rule
-// 5 refuses the whole answer (a failed refresh); a bad entry only skips that
-// entry (rule 7). Size (rule 1) is the reader's to enforce.
-func DecodeList(body []byte, organization string) (*List, error) {
+// its enrolment answer named) and must be set; stated is the rules version
+// the client states (0: rules is ignored whole). Any failure of rule 6 or
+// rule 5, or a rules member the client cannot accept whole ("Rules, version
+// 1": a *netrules.Refusal, ErrRulesRefused), refuses the whole answer (a
+// failed refresh); a bad entry only skips that entry (rule 7). Size (rule
+// 1) is the reader's to enforce.
+func DecodeList(body []byte, organization string, stated int) (*List, error) {
 	if !ValidOrganization(organization) {
 		return nil, fmt.Errorf("the accepted organization %q is not one", organization)
 	}
@@ -152,8 +164,16 @@ func DecodeList(body []byte, organization string) (*List, error) {
 	if !ok {
 		return nil, errors.New("users is not an array")
 	}
+	// rules is read by its version, and only by a client that states one
+	// (no member is named twice at the top level).
+	var rules *netrules.Member
+	if r, present := top.one("rules"); present {
+		if rules, err = netrules.DecodeMember(r, stated); err != nil {
+			return nil, err
+		}
+	}
 
-	list := &List{Organization: orgName, Version: version, Users: []User{}, Skipped: []Skipped{}}
+	list := &List{Organization: orgName, Version: version, Users: []User{}, Skipped: []Skipped{}, Rules: rules}
 	entries := make([]*entry, len(raws))
 	names := map[string]int{}
 	fingerprints := map[string]int{}

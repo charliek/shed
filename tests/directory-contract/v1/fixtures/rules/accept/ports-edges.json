@@ -1,0 +1,9 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 1,
+    "rule_sets": {"s": {"allow": [{"host": "db.example.test", "ports": [1, 65535]}]}},
+    "people": {}
+  },
+  "stated": 1
+}

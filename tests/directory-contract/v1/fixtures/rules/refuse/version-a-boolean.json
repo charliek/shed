@@ -1,0 +1,10 @@
+{
+  "member": {
+    "version": true,
+    "revision": 1,
+    "rule_sets": {"s": {"allow": [{"host": "s.example.test"}]}},
+    "people": {}
+  },
+  "stated": 1,
+  "code": "version"
+}

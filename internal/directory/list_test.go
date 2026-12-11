@@ -90,7 +90,7 @@ func TestEachSkipReason(t *testing.T) {
 		{"options on the line", `{"name":"bob","admin":false,"keys":[{"key":"no-pty ` + keyBob + `","label":"l"}]}`, SkipNoUsableKey},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l, err := DecodeList(listBody(ada, tc.entry), worldOrg)
+			l, err := DecodeList(listBody(ada, tc.entry), worldOrg, 0)
 			if err != nil {
 				t.Fatalf("the whole answer refused: %v", err)
 			}
@@ -136,7 +136,7 @@ func testCertLine(t *testing.T) string {
 // one key, and the used key carries the line as sent.
 func TestKeyIdentityIsItsBlob(t *testing.T) {
 	variant := strings.Replace(keyBob, " ", " \t ", 1) + " bob@laptop.example.test"
-	l, err := DecodeList(listBody(`{"name":"bob","admin":false,"keys":[{"key":"`+strings.ReplaceAll(variant, "\t", `\t`)+`","label":"l","expires":"2027-01-01T00:00:00.5+01:00"}]}`), worldOrg)
+	l, err := DecodeList(listBody(`{"name":"bob","admin":false,"keys":[{"key":"`+strings.ReplaceAll(variant, "\t", `\t`)+`","label":"l","expires":"2027-01-01T00:00:00.5+01:00"}]}`), worldOrg, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestKeyIdentityIsItsBlob(t *testing.T) {
 func TestTopLevelRefusals(t *testing.T) {
 	ada := `{"name":"ada","admin":true,"keys":[{"key":"` + keyAda + `","label":"laptop"}]}`
 	good := string(listBody(ada))
-	if _, err := DecodeList([]byte(good), worldOrg); err != nil {
+	if _, err := DecodeList([]byte(good), worldOrg, 0); err != nil {
 		t.Fatalf("the control: %v", err)
 	}
 	for name, body := range map[string]string{
@@ -186,7 +186,7 @@ func TestTopLevelRefusals(t *testing.T) {
 		"invalid UTF-8 in a name": strings.Replace(good, `"ada"`, "\"ad\xff\"", 1),
 		"17 levels":               strings.Replace(good, `"contract":1`, `"x":`+strings.Repeat("[", 16)+strings.Repeat("]", 16)+`,"contract":1`, 1),
 	} {
-		if l, err := DecodeList([]byte(body), worldOrg); err == nil {
+		if l, err := DecodeList([]byte(body), worldOrg, 0); err == nil {
 			t.Errorf("%s: accepted: %s", name, describeList(l))
 		}
 	}
@@ -196,11 +196,11 @@ func TestTopLevelRefusals(t *testing.T) {
 		"16 levels":           strings.Replace(good, `"contract":1`, `"x":`+strings.Repeat("[", 15)+strings.Repeat("]", 15)+`,"contract":1`, 1),
 		"rules and more":      strings.Replace(good, `"contract":1`, `"rules":{"version":0},"generated_at":"2026-11-16T06:00:00Z","contract":1`, 1),
 	} {
-		if _, err := DecodeList([]byte(body), worldOrg); err != nil {
+		if _, err := DecodeList([]byte(body), worldOrg, 0); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, err := DecodeList([]byte(good), ""); err == nil {
+	if _, err := DecodeList([]byte(good), "", 0); err == nil {
 		t.Error("decoded with no organization to accept")
 	}
 }
@@ -250,7 +250,7 @@ func TestOrderIndependent(t *testing.T) {
 			continue
 		}
 		body := c.served(t).body
-		base, err := DecodeList(body, worldOrg)
+		base, err := DecodeList(body, worldOrg, c.stated())
 		if err != nil {
 			t.Fatalf("%s: %v", c.Name, err)
 		}
@@ -259,7 +259,7 @@ func TestOrderIndependent(t *testing.T) {
 		elems, _ := parseArray(u)
 		for range 5 {
 			perm := r.Perm(len(elems))
-			l, err := DecodeList(permuteUsers(t, body, perm), worldOrg)
+			l, err := DecodeList(permuteUsers(t, body, perm), worldOrg, c.stated())
 			if err != nil {
 				t.Fatalf("%s %v: %v", c.Name, perm, err)
 			}
@@ -359,7 +359,7 @@ func TestFingerprintsCarryEveryCountedKey(t *testing.T) {
 		`{"key":"ssh-ed25519 AAAA","label":"bad"},` +
 		`{"key":"` + keyBob + `","label":"used"},` +
 		`{"key":"` + keyCarol + `","label":"x","expires":"2027-01-01"}]}`
-	l, err := DecodeList(listBody(entry), worldOrg)
+	l, err := DecodeList(listBody(entry), worldOrg, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +391,7 @@ func TestNumbersAreNotConverted(t *testing.T) {
 	bob := `{"name":"bob","admin":1e400,"keys":[{"key":"` + keyBob + `","label":"l"}]}`
 	carol := `{"name":"carol","admin":false,"huge":-1e999999,"keys":[{"key":"` + keyCarol + `","label":"l","n":123456789012345678901234567890e400}]}`
 	body := strings.Replace(string(listBody(ada, bob, carol)), `"contract":1`, `"ignored":1e400,"contract":1`, 1)
-	l, err := DecodeList([]byte(body), worldOrg)
+	l, err := DecodeList([]byte(body), worldOrg, 0)
 	if err != nil {
 		t.Fatalf("the whole answer refused: %v", err)
 	}
@@ -434,7 +434,7 @@ func TestUnpairedSurrogateRefusesTheAnswer(t *testing.T) {
 		"in an ignored member":               strings.Replace(string(listBody(ada)), `"contract":1`, `"x":{"y":["`+esc("dbff")+`"]},"contract":1`, 1),
 		"in a member name":                   strings.Replace(string(listBody(ada)), `"contract":1`, `"`+esc("d800")+`":1,"contract":1`, 1),
 	} {
-		if l, err := DecodeList([]byte(body), worldOrg); err == nil {
+		if l, err := DecodeList([]byte(body), worldOrg, 0); err == nil {
 			t.Errorf("%s: accepted: %s", name, describeList(l))
 		}
 	}
@@ -446,7 +446,7 @@ func TestUnpairedSurrogateRefusesTheAnswer(t *testing.T) {
 		"a character above surrogates": string(listBody(ada, bob(esc("e000")))),
 		"an escaped quote then a pair": string(listBody(ada, bob(string(rune(92))+`"`+esc("d83d")+esc("de00")))),
 	} {
-		l, err := DecodeList([]byte(body), worldOrg)
+		l, err := DecodeList([]byte(body), worldOrg, 0)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
@@ -460,7 +460,7 @@ func TestUnpairedSurrogateRefusesTheAnswer(t *testing.T) {
 // TestSkippedName checks a skipped entry carries its name when it had one
 // as a string, for the log.
 func TestSkippedName(t *testing.T) {
-	l, err := DecodeList(listBody(`{"name":"Bob","admin":false,"keys":[]}`, `{"admin":false,"keys":[]}`), worldOrg)
+	l, err := DecodeList(listBody(`{"name":"Bob","admin":false,"keys":[]}`, `{"admin":false,"keys":[]}`), worldOrg, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

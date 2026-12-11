@@ -22,6 +22,7 @@ not restated on this page.
 | `v1/fixtures/exchanges/` | What an implementation of the service answers |
 | `v1/fixtures/client/` | Answers a client must classify |
 | `v1/fixtures/keys/` | The key corpus: keys accepted and refused, with the values shed's parser gives |
+| `v1/fixtures/rules/` | The rules corpus: `rules` members of the directory answer that a reader accepts (`accept/`) or refuses with a code (`refuse/`) |
 
 ## What version 1 covers
 
@@ -57,7 +58,9 @@ The contract is checked by Go tests, not by a pytest suite:
 
 - `go test ./internal/directory/` checks the manifest against the files, runs
   every key of the corpus through shed's key parser, checks the two literal
-  tokens, classifies every client fixture and recorded answer, and checks that
+  tokens, classifies every client fixture and recorded answer, runs every
+  document of the rules corpus through shed's reader of the `rules` member
+  (accepted, or refused with its code), and checks that
   the folder names no host but `*.example.test` and `127.0.0.1` and no address
   but `@example.test`.
 - `go test ./internal/directory/refserver/` holds the [reference

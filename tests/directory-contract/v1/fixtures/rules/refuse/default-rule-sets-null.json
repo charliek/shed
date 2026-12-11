@@ -1,0 +1,5 @@
+{
+  "member": {"version": 1, "revision": 1, "rule_sets": {"s": {"allow": []}}, "people": {"default_rule_sets": null}},
+  "stated": 1,
+  "code": "json"
+}

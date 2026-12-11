@@ -1,0 +1,22 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 7,
+    "rule_sets": {
+      "team-git": {
+        "allow": [
+          {"host": "git.example.test", "paths": ["/team/*"], "methods": ["GET", "POST"]},
+          {"host": "api.git.example.test", "ports": [443]}
+        ]
+      },
+      "packages": {"allow": [{"host": "packages.example.test"}, {"host": "*.files.example.test"}]}
+    },
+    "people": {
+      "default_mode": "gated",
+      "default_rule_sets": ["team-git"],
+      "modes": ["gated", "none"],
+      "published_rule_sets_only": true
+    }
+  },
+  "stated": 1
+}

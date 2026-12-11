@@ -143,7 +143,7 @@ func installWiringList(t *testing.T, rt *directory.Runtime, seq uint64, names ..
 		entries = append(entries, `{"name":`+strconv.Quote(n)+`,"admin":false,"keys":[{"key":`+strconv.Quote(line)+`,"label":"laptop"}]}`)
 	}
 	body := `{"contract":1,"organization":"example","version":"` + strings.Repeat("ab", 32) + `","users":[` + strings.Join(entries, ",") + `]}`
-	list, err := directory.DecodeList([]byte(body), "example")
+	list, err := directory.DecodeList([]byte(body), "example", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,9 @@
+{
+  "member": {
+    "version": 1,
+    "revision": 1,
+    "rule_sets": {"s": {"allow": [{"host": "*.files.example.test", "ports": [80], "paths": []}]}},
+    "people": {}
+  },
+  "stated": 1
+}

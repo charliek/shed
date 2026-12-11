@@ -1,0 +1,40 @@
+{
+  "name": "rules-version-above-stated",
+  "description": "A rules member of version 2, to a client that states 1: above the version the client states, so the answer is refused (version) and is a failed refresh.",
+  "stated": 1,
+  "response": {
+    "status": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    },
+    "body": {
+      "contract": 1,
+      "organization": "example",
+      "version": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "generated_at": "2026-11-16T06:00:00Z",
+      "users": [
+        {
+          "name": "ada",
+          "admin": true,
+          "keys": [
+            {
+              "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy7bQtK7HKLg24Jda/ypO5MK6DYapUE7szlye2w4Phe",
+              "label": "laptop"
+            }
+          ]
+        }
+      ],
+      "rules": {
+        "version": 2,
+        "revision": 7,
+        "rule_sets": {},
+        "people": {}
+      }
+    }
+  },
+  "expect": {
+    "result": "failed",
+    "retry_after_seconds": null
+  }
+}
