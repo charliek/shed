@@ -228,6 +228,46 @@ def test_each_mode_shows_its_one_line_meaning(r: Rig, shed: str, mode: str):
     _shot(r, f"b6-network-{mode}.png", shed)
 
 
+def _linked(r: Rig, rules: list[str]) -> None:
+    """The mock answers as a server linked to an account service, with one gated shed."""
+    r.mock.set_network_linked()
+    r.mock.set_sheds([dict(s) for s in MOCK_SHEDS] + [_shed("org-box", "gated", rules)])
+    r.c.sheds_refresh()
+
+
+def test_an_organisation_set_says_it_is_published_by_the_account_service(r: Rig):
+    _linked(r, ["corp", "models", "staging"])
+    d = r.open("org-box")
+    assert {s["name"]: s["origin"] for s in d["rule_sets"]} == {
+        "corp": "published by the account service", "models": "built in",
+        "staging": "defined on the server"}, d["rule_sets"]
+    assert d["warnings"] == [], d["warnings"]
+
+
+def test_outside_the_settings_and_a_missing_ca_are_warnings(r: Rig):
+    _linked(r, ["corp"])
+    with r.mock._lock:
+        r.mock.network_outside_settings.add("org-box")
+        r.mock.network_ca_missing.add("org-box")
+        r.mock.network_fence["org-box"] = {"state": "closed", "reason": "rules_not_applied"}
+    d = r.open("org-box")
+    assert [w["kind"] for w in d["warnings"]] == ["fence", "outside_settings", "ca_missing"], d["warnings"]
+    assert d["warnings"][0]["text"] == (
+        "This shed has no network for now: the account service's published rules are not "
+        "applied to this shed yet.")
+    assert d["warnings"][1]["text"] == (
+        "This shed is outside the organisation's settings now in force: recreate it.")
+
+
+def test_a_standalone_server_shows_none_of_the_linked_words(r: Rig):
+    # The flags are ignored by a mock that is not linked, as a standalone server never
+    # sends them; the sets keep their plain words.
+    with r.mock._lock:
+        r.mock.network_outside_settings.add("gated-box")
+    d = r.open("gated-box")
+    assert d["warnings"] == [] and "published" not in str(d["rule_sets"]), d
+
+
 def test_a_gated_shed_shows_built_in_and_server_sets_with_their_entries(r: Rig):
     d = r.open("gated-box")
     sets = {s["name"]: s for s in d["rule_sets"]}

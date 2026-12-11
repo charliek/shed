@@ -46,6 +46,14 @@ pub const FENCE_RULES_HELD: &str = "rules_held";
 pub const FENCE_TAP_DOWN: &str = "tap_down";
 pub const FENCE_TABLES_CLAIMED: &str = "tables_claimed";
 pub const FENCE_UNVERIFIED: &str = "fence_unverified";
+/// Plan 047: the published rules are not applied to this shed yet (a re-push failed).
+pub const FENCE_RULES_NOT_APPLIED: &str = "rules_not_applied";
+
+/// A rule set's origin on a server linked to an account service (plan 047): the
+/// organisation's published set, the server's own, or the binary's.
+pub const ORIGIN_ORGANIZATION: &str = "organization";
+pub const ORIGIN_OPERATOR: &str = "operator";
+pub const ORIGIN_BUILT_IN: &str = "built_in";
 
 /// The log route's refusal when too many reads run at once (`429`, with
 /// `Retry-After`): a client asks again later.
@@ -74,8 +82,43 @@ pub struct NetworkRuleSet {
     /// A set of the server's own that has a built-in set's name and replaces it whole.
     #[serde(default)]
     pub replaces_built_in: bool,
+    /// Where the set comes from ([`ORIGIN_ORGANIZATION`] and the rest), sent only by a
+    /// server linked to an account service; absent from any other, and from an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub allow: Vec<NetworkRuleEntry>,
+}
+
+/// The organisation's settings for its people, as `GET /api/network/rules` reports them
+/// on a linked server (plan 047): every member optional.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct PeopleSettings {
+    #[serde(default, deserialize_with = "null_default")]
+    pub modes: Vec<String>,
+    #[serde(default)]
+    pub default_mode: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub default_rule_sets: Vec<String>,
+    #[serde(default)]
+    pub published_rule_sets_only: bool,
+}
+
+/// `GET /api/network/rules`. The desktop does not read it today; its shape is pinned so
+/// a client that does can. `people` and `revision` come only from a linked server.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct NetworkRules {
+    #[serde(default)]
+    pub audit: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub default_rules: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub rule_sets: Vec<NetworkRuleSet>,
+    /// The settings in force for persons; `null` when nothing is published.
+    #[serde(default)]
+    pub people: Option<PeopleSettings>,
+    #[serde(default)]
+    pub revision: Option<u64>,
 }
 
 /// The gate's state for one running gated shed: [`GATE_LOADED`], [`GATE_REFUSED`] or
@@ -125,6 +168,14 @@ pub struct ShedNetwork {
     /// enforces network modes (absent from an older server).
     #[serde(default)]
     pub fence: Option<ShedFenceState>,
+    /// The shed was made outside the organisation's settings now in force (plan 047;
+    /// only a linked server sends it).
+    #[serde(default)]
+    pub outside_settings: bool,
+    /// A host in the shed's sets needs the gate to inspect traffic and the shed has no
+    /// certificate authority yet (plan 047; only a linked server sends it).
+    #[serde(default)]
+    pub ca_missing: bool,
 }
 
 /// One line of the gate's audit log for a shed (no request content).
@@ -216,6 +267,7 @@ mod tests {
             name: "staging".into(),
             built_in: false,
             replaces_built_in: false,
+            origin: None,
             allow: vec![
                 NetworkRuleEntry {
                     host: "api.staging.example.test".into(),
@@ -342,6 +394,56 @@ mod tests {
         assert!(empty.allow.is_empty() && !empty.built_in);
         let github = sets.iter().find(|s| s.name == "github").unwrap();
         assert_eq!(github.allow[1].ports, [22]);
+    }
+
+    #[test]
+    fn a_linked_servers_sets_carry_their_origin_and_a_standalone_one_has_none() {
+        let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated-linked.json")).unwrap();
+        assert_eq!(
+            s.rule_sets
+                .iter()
+                .map(|r| (r.name.as_str(), r.origin.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("corp", Some(ORIGIN_ORGANIZATION)),
+                ("models", Some(ORIGIN_BUILT_IN)),
+                ("staging", Some(ORIGIN_OPERATOR))
+            ]
+        );
+        assert!(!s.outside_settings && !s.ca_missing);
+        let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated.json")).unwrap();
+        assert!(s.rule_sets.iter().all(|r| r.origin.is_none()));
+        assert!(!s.outside_settings && !s.ca_missing);
+        // An unset origin is not written back.
+        assert!(!serde_json::to_string(&s).unwrap().contains("origin"));
+    }
+
+    #[test]
+    fn a_status_outside_the_settings_carries_its_flags_and_the_new_fence_reason() {
+        let s: ShedNetwork =
+            serde_json::from_str(fixture!("shed-gated-outside-settings.json")).unwrap();
+        assert!(s.outside_settings && s.ca_missing);
+        let f = s.fence.unwrap();
+        assert_eq!(f.reason.as_deref(), Some(FENCE_RULES_NOT_APPLIED));
+    }
+
+    #[test]
+    fn the_linked_rules_document_carries_people_and_a_revision() {
+        let r: NetworkRules = serde_json::from_str(fixture!("rules-linked.json")).unwrap();
+        assert_eq!(r.revision, Some(7));
+        let p = r.people.unwrap();
+        assert_eq!(p.modes, ["gated", "isolated"]);
+        assert_eq!(p.default_mode.as_deref(), Some("gated"));
+        assert_eq!(p.default_rule_sets, ["corp"]);
+        assert!(p.published_rule_sets_only);
+        assert_eq!(r.rule_sets[0].origin.as_deref(), Some(ORIGIN_ORGANIZATION));
+        // The standalone document has none of the new members, and an older client's
+        // shape (no people, no revision, a null people) still decodes.
+        let r: NetworkRules = serde_json::from_str(fixture!("rules.json")).unwrap();
+        assert!(r.people.is_none() && r.revision.is_none());
+        let r: NetworkRules =
+            serde_json::from_str(r#"{"rule_sets":[],"people":null,"revision":null}"#).unwrap();
+        assert!(r.people.is_none() && r.revision.is_none());
     }
 
     #[test]

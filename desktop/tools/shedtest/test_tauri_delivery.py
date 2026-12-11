@@ -348,6 +348,46 @@ def test_a_v3_request_sends_the_gate_and_a_v2_one_never_does(v3_mock):
     assert ("api-keys", "missing_input") in left_out, left_out
 
 
+def test_check_names_what_is_held_at_the_gate_on_v3_and_nothing_on_v2(settings):
+    """F10: on a v3 stream a Check lists each credential held at the gate by name and the
+    hosts its rule binds, with no value; on a v2 stream (an older server) the block is
+    absent, and the items holding a bound value are left out instead."""
+    # The Check helpers are the Credentials view's own (imported here, not at the top,
+    # because that module imports this one).
+    from test_tauri_provisioning import _run, _view
+    c = settings
+    _gate_settings(c)
+    cl = c.client
+    assert c.mock.delivery_streams()[-1]["version"] == 2
+    _view(cl)
+    # A v2 stream: no block, and the items holding a bound value are left out.
+    pv = _run(cl, backend="vz", repo="example/widgets")
+    assert pv["error"] is None and "delivery v2" in pv["version"], pv
+    assert pv["held"] == [] and "Held at the gate" not in pv["rendered"], pv
+    assert "api.example.test" not in pv["rendered"], pv["rendered"]
+    for s in SENTINELS:
+        assert s not in pv["rendered"], s
+    # The same Check on a v3 stream.
+    try:
+        opened = _reconnect(c, v3=True)
+        assert opened["version"] == 3, opened
+        cl.wait_until(lambda: _server(cl).get("version") == 3, timeout=15, what="a v3 stream")
+        pv = _run(cl, backend="vz", repo="example/widgets")
+        assert pv["error"] is None, pv
+        assert "delivery v3" in pv["version"], pv["version"]
+        held = {h.split(":")[0]: h for h in pv["held"]}
+        assert set(held) == {"github", "example-api-key"}, pv["held"]
+        assert held["example-api-key"] == "example-api-key: on api.example.test", held
+        assert "github.com" in held["github"] and "api.github.com" in held["github"], held
+        assert "Held at the gate, not delivered (2)" in pv["rendered"], pv["rendered"]
+        assert "api.example.test" in pv["rendered"]
+        shown = pv["rendered"] + json.dumps(cl.credentials_dump())
+        for s in SENTINELS:
+            assert s not in shown, s
+    finally:
+        _reconnect(c, v3=False)
+
+
 def test_a_v2_server_gets_no_gate_value(settings):
     """A server that echoes nothing (an older one) sends v2 requests: with the same
     settings the answer is v2 and holds no bound value in any item."""

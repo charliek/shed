@@ -1,0 +1,26 @@
+{
+  "ca_missing": true,
+  "created_at": "2026-11-14T09:00:00Z",
+  "fence": {
+    "reason": "rules_not_applied",
+    "state": "closed"
+  },
+  "gate": {
+    "state": "loaded"
+  },
+  "mode": "gated",
+  "name": "box",
+  "outside_settings": true,
+  "rule_sets": [
+    {
+      "allow": [
+        {
+          "host": "api.corp.example.test"
+        }
+      ],
+      "built_in": false,
+      "name": "corp",
+      "origin": "organization"
+    }
+  ]
+}
