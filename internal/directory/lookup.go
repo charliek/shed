@@ -160,6 +160,10 @@ type Lookup struct {
 	pubMu sync.Mutex
 	// hook is the publication hook, guarded by pubMu.
 	hook func(Publication)
+	// unheard: the current state was published while no hook was set (the
+	// kept copy Load publishes at start), so no hook has been told of it;
+	// guarded by pubMu. ReplayPublication tells it once.
+	unheard bool
 	// flags are the rules flags the next publication carries unless it is
 	// given its own (publish), guarded by pubMu.
 	flags rulesFlags
@@ -730,6 +734,7 @@ func (l *Lookup) publish(next *snapshot, pullSeq uint64, flags *rulesFlags) (pre
 	next.gen = cur.gen + 1
 	l.snap.Store(next)
 	l.signalPublished()
+	l.unheard = l.hook == nil
 	if l.hook != nil {
 		l.hook(l.publication(next))
 	}
@@ -850,6 +855,26 @@ func (l *Lookup) SetPublicationHook(fn func(Publication)) {
 	l.pubMu.Lock()
 	defer l.pubMu.Unlock()
 	l.hook = fn
+}
+
+// ReplayPublication tells fn of the current state, as the publication hook
+// would have been told of it, when that state was published while no hook
+// was set (the kept copy, or the rules flags, Load publishes at start,
+// before serve sets the hook), and no later publication has been made: it
+// reports whether it did. It does so once: a second call tells nothing
+// until another publication is made with no hook set. It runs fn under the
+// lock that orders publications, as a hook runs, so fn keeps the hook's
+// contract (SetPublicationHook) and is told of no state older than one a
+// hook was told of.
+func (l *Lookup) ReplayPublication(fn func(Publication)) bool {
+	l.pubMu.Lock()
+	defer l.pubMu.Unlock()
+	if !l.unheard {
+		return false
+	}
+	l.unheard = false
+	fn(l.publication(l.snap.Load()))
+	return true
 }
 
 // Install publishes list, a good pull's decoded answer (DecodeList), as the

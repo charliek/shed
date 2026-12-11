@@ -25,6 +25,7 @@ import (
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/netrules"
+	"github.com/charliek/shed/internal/sshd"
 	"github.com/charliek/shed/internal/users"
 )
 
@@ -614,6 +615,151 @@ func TestRulesInForceEndToEnd(t *testing.T) {
 		if !t.Run(st.name, st.run) {
 			t.FailNow()
 		}
+	}
+}
+
+// restarted is the directory part of a server restarted over the state
+// directory of an e2eServer: its runtime, its catalog and its backend.
+type restarted struct {
+	rt    *directory.Runtime
+	rules netrules.Catalog
+	be    *wiredBackend
+}
+
+// restart stops s's runtime and starts the server's directory part again
+// over the same state directory and the same service, as a restarted serve
+// does: newUserLookup (whose Load publishes the kept copy), serverRules,
+// the wired backend holding the sheds of be (they outlive a restart), with
+// hold set as given, attached to the fan-out, the publication hook
+// (onPublication) on an SSH server built as serve builds it, then the
+// pulls (StartRefresh: the first runs at once).
+func (s *e2eServer) restart(t *testing.T, be *wiredBackend, hold bool) *restarted {
+	t.Helper()
+	s.stop()
+	// Wait for a pull already writing the kept copy: the fence, then the
+	// copy lock (a later good() discards its answer).
+	if err := s.rt.CheckTrustAtStop(context.Background()); err != nil {
+		t.Logf("the old runtime at stop: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	lookup, err := newUserLookup(ctx, s.cfg, serverStateDir(s.cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &restarted{rt: lookup.(*directory.Runtime)}
+	rules, fan, slot := serverRules(s.cfg, r.rt)
+	r.rules = rules
+	r.be = newWiredBackend(s.cfg, rules, slot.applied)
+	r.be.hold = hold
+	sheds, err := be.ListSheds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sh := range sheds {
+		r.be.put(sh)
+	}
+	if err := slot.attach(r.be); err != nil {
+		t.Fatal(err)
+	}
+	sshServer, err := sshd.NewServer(backend.NewGuard(r.be), filepath.Join(serverStateDir(s.cfg), "host_key"), "127.0.0.1:0", nil, sshKeyAuth(lookup))
+	if err != nil {
+		t.Fatal(err)
+	}
+	onPublication(r.rt, sshServer, nil, fan)
+	lookup.StartRefresh(ctx)
+	return r
+}
+
+// TestRulesInForceAfterARestartWithRefusedPulls (live case V13): a server
+// that holds revision 7 in force restarts, and every pull after the
+// restart is refused (the service answers rules of version 0, below the
+// accepted revision). The kept copy's rules, which the server enforces
+// from its start, start a generation at once: the restarted backend is
+// asked to push them, the revision in force stays 0 until it acknowledges
+// (never stated before the push), and is 7 once it did, with no good pull;
+// the refused pulls then state 7 in force. A good pull of the same rules
+// afterwards starts no second generation.
+func TestRulesInForceAfterARestartWithRefusedPulls(t *testing.T) {
+	for _, tt := range []struct{ name string }{
+		{"a kept revision reaches in force after a restart, with no good pull"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := startWiring(t, false)
+			s := w.s
+			if p := w.be.nextPush(t); p.gen != 1 || p.rev != 7 {
+				t.Fatalf("the first push was built from generation %d, revision %d, want 1 and 7", p.gen, p.rev)
+			}
+			waitInForce(t, s.rt, 7)
+			if code, ecode := s.apiJSON(w.ada, http.MethodPost, "/api/sheds", map[string]any{"name": "box"}); code != http.StatusCreated {
+				t.Fatalf("create: HTTP %d %s", code, ecode)
+			}
+			if code, ecode := s.apiJSON(w.ada, http.MethodPost, "/api/sheds/box/start", nil); code != http.StatusOK {
+				t.Fatalf("start: HTTP %d %s", code, ecode)
+			}
+
+			// The restart, with every pull refused from then on; the backend
+			// holds its acknowledgement.
+			s.writeControl("rules-member.json", `{"version":0}`)
+			r := s.restart(t, w.be, true)
+			if !r.be.called("RulesChanged 1") {
+				t.Fatalf("the restarted backend was not asked to push the kept rules: %v", r.be.calls)
+			}
+			refused := func(t *testing.T) directory.RulesStatus {
+				t.Helper()
+				deadline := time.Now().Add(10 * time.Second)
+				for {
+					st := r.rt.Status().Rules
+					if st.Refused == "rules_refused:revision" {
+						return st
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("the pull after the restart was not refused: status %+v", st)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			if st := refused(t); st.RevisionAccepted != 7 || st.RevisionInForce != 0 {
+				t.Fatalf("after the restart, before the backend acknowledged: status %+v, want accepted 7, in force 0", st)
+			}
+			if h, _ := s.recorder.lastStated(); h.accepted != "7" || h.inForce != "0" {
+				t.Fatalf("the refused pull before the acknowledgement stated %+v, want 7 and 0", h)
+			}
+
+			// The acknowledgement: the push carries the kept rules to the running
+			// gated shed, and revision 7 is in force with no good pull.
+			r.be.release()
+			p := r.be.nextPush(t)
+			if p.gen != 1 || p.rev != 7 {
+				t.Fatalf("the push after the restart was built from generation %d, revision %d, want 1 and 7", p.gen, p.rev)
+			}
+			if got := hostsFor(t, p.state, "box"); !slices.Equal(got, []string{wiringHost}) {
+				t.Fatalf("after the restart the gate's state allows box %v, want [%s]", got, wiringHost)
+			}
+			waitInForce(t, r.rt, 7)
+			if rep, err := r.rt.Refresh(context.Background()); err != nil || rep.Directory.Error == "" {
+				t.Fatalf("a pull of rules of version 0 was not refused: %+v, %v", rep.Directory, err)
+			}
+			if h, _ := s.recorder.lastStated(); h.accepted != "7" || h.inForce != "7" {
+				t.Fatalf("a refused pull after the acknowledgement stated %+v, want 7 and 7", h)
+			}
+			if st := r.rt.Status().Rules; st.Refused != "rules_refused:revision" || st.RevisionAccepted != 7 || st.RevisionInForce != 7 {
+				t.Fatalf("after the acknowledgement: status %+v", st)
+			}
+
+			// The same rules from a good pull: the same identity, no second
+			// generation.
+			s.writeControl("rules-member.json", wiringMember(7, wiringHost))
+			if rep, err := r.rt.Refresh(context.Background()); err != nil || rep.Directory.Error != "" {
+				t.Fatalf("the good pull: %+v, %v", rep.Directory, err)
+			}
+			if st := r.rt.Status().Rules; st.Refused != "" || st.RevisionInForce != 7 {
+				t.Fatalf("after the good pull: status %+v", st)
+			}
+			if r.be.called("RulesChanged 2") || r.rules.Snapshot().Gen != 1 {
+				t.Fatalf("the good pull of the same rules started another generation: %v, generation %d", r.be.calls, r.rules.Snapshot().Gen)
+			}
+		})
 	}
 }
 

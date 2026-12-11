@@ -1466,13 +1466,23 @@ func attachAuditLog(l *audit.Log, apiServer *api.Server, sshServer *sshd.Server)
 // the gate (never clears), and a trusted one pushes again those withheld.
 // A change of its rules (fan; nil: none) starts a generation and asks the
 // backend to push its running gated sheds' state again (plan 047 §3.3.8).
-// Nothing here blocks.
+// The state published before the hook was set (the kept copy, or the rules
+// flags, that the runtime's Load published at start) is told to the
+// fan-out once, so the rules the server enforces from it start a
+// generation and come in force once the backend acknowledged them, even
+// when every pull after a restart is refused and publishes nothing (plan
+// 047 §3.3.8: the restarted backend's first acknowledged push reports the
+// current generation). It is told under the publication lock, as a hook
+// is, and only when no hook was told of the current state: a publication
+// the hook heard first leaves nothing to replay, so no second generation
+// starts for one state. Nothing here blocks.
 func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager, fan *rulesFanout) {
 	rt.SetPublicationHook(func(p directory.Publication) {
 		s.CloseConnectionsExcept(p.Has)
 		gc.ListPublished()
 		fan.published(p)
 	})
+	rt.ReplayPublication(fan.published)
 }
 
 // newUserLookup builds the user lookup both front doors ask. With

@@ -212,6 +212,41 @@ func TestLookupClockJumpedPastTheDeadline(t *testing.T) {
 	}
 }
 
+// TestLookupReplayPublication checks ReplayPublication: nothing before any
+// publication; a state published while no hook was set is told once, as
+// the hook would have been told of it (the kept copy published at start,
+// before serve sets the hook); and nothing once the hook heard the current
+// state, so one state never starts two fan-out generations.
+func TestLookupReplayPublication(t *testing.T) {
+	rootLine, _ := newTestKey(t)
+	c := &testClock{t: trustT0}
+	l := trustLookup(t, c, rootLine, nil)
+	var told []Publication
+	replay := func() bool { return l.ReplayPublication(func(p Publication) { told = append(told, p) }) }
+	if replay() || len(told) != 0 {
+		t.Fatalf("a replay before any publication told %d", len(told))
+	}
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 1)
+	if !replay() || len(told) != 1 {
+		t.Fatalf("a state published with no hook set was told %d times, want once", len(told))
+	}
+	if p := told[0]; p.Gen != 2 || !p.Trusted || !p.Has("ada") {
+		t.Errorf("the replay told gen %d trusted %v ada %v; want gen 2, trusted, ada", p.Gen, p.Trusted, p.Has("ada"))
+	}
+	if replay() || len(told) != 1 {
+		t.Fatalf("a second replay told again (%d)", len(told))
+	}
+	// Published again with no hook, then once more with one: the hook
+	// heard the current state, so there is nothing to replay.
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 2)
+	var hooked int
+	l.SetPublicationHook(func(Publication) { hooked++ })
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 3)
+	if hooked != 1 || replay() || len(told) != 1 {
+		t.Fatalf("after a publication the hook heard: hook %d, replays %d; want 1 and none", hooked, len(told)-1)
+	}
+}
+
 // TestLookupLatchHoldsWhenTheClockMovesBack checks a list whose deadline a
 // reader found passed stays expired when the clock moves back before the
 // deadline, the trust check still publishes the end, and only a newly

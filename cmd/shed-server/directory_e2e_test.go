@@ -198,6 +198,10 @@ type e2eServer struct {
 	// timers are the runtime's timers (directoryTimer): none fires unless the
 	// test fires it.
 	timers *e2eTimers
+	// cfg is the server's config, and stop ends its runtime's pulls (for a
+	// restart).
+	cfg  *config.ServerConfig
+	stop context.CancelFunc
 }
 
 // e2eTimers are the runtime's timers in the end-to-end tests: each is kept,
@@ -487,6 +491,7 @@ func startE2EServerWith(t *testing.T, ops *e2eIdentity, build e2eBackend, before
 	t.Cleanup(func() { directoryNow, directoryTrustTicks, directoryTimer = prevNow, prevTicks, prevTimer })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	s.cfg, s.stop = cfg, cancel
 	lookup, err := newUserLookup(ctx, cfg, serverStateDir(cfg))
 	if err != nil {
 		t.Fatal(err)
