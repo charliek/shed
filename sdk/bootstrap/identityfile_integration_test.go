@@ -38,7 +38,7 @@ func writePrivateKey(t *testing.T, path string, priv ed25519.PrivateKey) {
 // identity file, and nothing the agent holds (there is none here).
 func TestRunOffersTheIdentityFile(t *testing.T) {
 	requireSSH(t)
-	bundleJSON, err := json.Marshal(sdk.Bundle{HTTPSPort: 8443, TLSCertFingerprint: "sha256:abc", Token: "shed_control_xyz", Scope: "control"})
+	bundleJSON, err := json.Marshal(sdk.Bundle{AuthMode: sdk.AuthModeMTLS, HTTPSPort: 8443, TLSCertFingerprint: "sha256:abc", ClientCert: "x", Scope: "control"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +87,8 @@ func TestRunOffersTheIdentityFile(t *testing.T) {
 	run := func(identity string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, err := bootstrap.Run(ctx, bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh,
-			Scope: "control", ClientKind: "test", IdentityFile: identity})
+		_, err := bootstrap.RunWithCSR(ctx, bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh,
+			Scope: "control", ClientKind: "test", IdentityFile: identity, CSRBase64: "QUJD"})
 		return err
 	}
 	if err := run(admittedPath); err != nil {

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -226,41 +225,6 @@ func TestRespondNon204Status(t *testing.T) {
 	}
 }
 
-func TestWithTokenSetsBearerHeader(t *testing.T) {
-	// A credential broker authenticates to the credential bus with its scoped bearer
-	// token. WithToken must attach it as `Authorization: Bearer <token>` on
-	// outbound requests; without it, no Authorization header is sent (so the
-	// default-off / tailnet path stays unauthenticated).
-	const token = "shed_credentials_abcdef0123456789"
-	tests := []struct {
-		name     string
-		opts     []HostClientOption
-		wantAuth string
-	}{
-		{"token attached as bearer", []HostClientOption{WithToken(token)}, "Bearer " + token},
-		{"no token, no header", nil, ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var gotAuth string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotAuth = r.Header.Get("Authorization")
-				w.WriteHeader(http.StatusNoContent)
-			}))
-			defer srv.Close()
-
-			opts := append([]HostClientOption{WithServerURL(srv.URL)}, tt.opts...)
-			client := NewHostClient(opts...)
-			if err := client.Respond(context.Background(), "ns", NewResponse("req-1", "ns", nil)); err != nil {
-				t.Fatalf("Respond: %v", err)
-			}
-			if gotAuth != tt.wantAuth {
-				t.Errorf("Authorization = %q, want %q", gotAuth, tt.wantAuth)
-			}
-		})
-	}
-}
-
 func TestNewHostClientDefaults(t *testing.T) {
 	client := NewHostClient()
 
@@ -365,167 +329,8 @@ func TestNewHostClientOptionOverrides(t *testing.T) {
 	}
 }
 
-// fakeTokenProvider returns tokens in sequence; Invalidate advances to the next
-// (simulating a re-mint) and counts how many times it was called.
-type fakeTokenProvider struct {
-	mu          sync.Mutex
-	tokens      []string
-	idx         int
-	invalidated int
-}
-
-func (f *fakeTokenProvider) Token() (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.tokens[f.idx], nil
-}
-
-func (f *fakeTokenProvider) Invalidate() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.invalidated++
-	if f.idx < len(f.tokens)-1 {
-		f.idx++
-	}
-}
-
-func quietHostClient(url string, tp TokenProvider) *HostClient {
-	return NewHostClient(
-		WithServerURL(url),
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		WithTokenProvider(tp),
-	)
-}
-
-func TestRespondRefreshesOn401(t *testing.T) {
-	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		if r.Header.Get("Authorization") == "Bearer fresh" {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer srv.Close()
-
-	tp := &fakeTokenProvider{tokens: []string{"stale", "fresh"}}
-	client := quietHostClient(srv.URL, tp)
-
-	if err := client.Respond(context.Background(), "ns", NewEnvelope("ns", MessageTypeResponse, nil)); err != nil {
-		t.Fatalf("Respond: %v", err)
-	}
-	if tp.invalidated != 1 {
-		t.Errorf("Invalidate called %d times, want 1", tp.invalidated)
-	}
-	if got := atomic.LoadInt32(&hits); got != 2 {
-		t.Errorf("server hits = %d, want 2 (401 then 204)", got)
-	}
-}
-
 // roundTripFunc adapts a closure into an http.RoundTripper so a test can
-// script transport-level outcomes (a TLS alert has no *http.Response at all,
-// which no httptest server can express).
+// script transport-level outcomes.
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-// TestRespondTLSAuthFailureThen401RemintsOnce pins the one-re-mint/two-sends
-// bound across BOTH classifier legs: a first send that dies with a TLS
-// certificate alert (re-mint, retry), whose retry then 401s. The 401 must
-// surface as the error — a second re-mint and third send would present the
-// same freshly-minted-and-refused identity again.
-func TestRespondTLSAuthFailureThen401RemintsOnce(t *testing.T) {
-	var sends int32
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch atomic.AddInt32(&sends, 1) {
-		case 1:
-			// The shape authfail's fallback path classifies: a peer TLS alert
-			// naming a certificate problem, surviving only as text.
-			return nil, fmt.Errorf("remote error: tls: certificate required")
-		default:
-			return &http.Response{
-				StatusCode: http.StatusUnauthorized,
-				Body:       io.NopCloser(strings.NewReader("")),
-				Header:     make(http.Header),
-				Request:    r,
-			}, nil
-		}
-	})
-
-	tp := &fakeTokenProvider{tokens: []string{"a", "b", "c"}}
-	client := NewHostClient(
-		WithServerURL("https://irrelevant.invalid"),
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		WithTokenProvider(tp),
-		WithHTTPClient(&http.Client{Transport: transport}),
-	)
-
-	err := client.Respond(context.Background(), "ns", NewEnvelope("ns", MessageTypeResponse, nil))
-	if err == nil {
-		t.Error("expected the retry's 401 to surface as an error")
-	}
-	if tp.invalidated != 1 {
-		t.Errorf("Invalidate called %d times, want exactly 1 (one re-mint total)", tp.invalidated)
-	}
-	if got := atomic.LoadInt32(&sends); got != 2 {
-		t.Errorf("sends = %d, want 2 (TLS failure + one retry, never a third)", got)
-	}
-}
-
-// TestRespondTLSAuthFailureRecovers is the happy half: the TLS-classified
-// failure re-mints once and the retry succeeds.
-func TestRespondTLSAuthFailureRecovers(t *testing.T) {
-	var sends int32
-	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if atomic.AddInt32(&sends, 1) == 1 {
-			return nil, fmt.Errorf("remote error: tls: certificate required")
-		}
-		return &http.Response{
-			StatusCode: http.StatusNoContent,
-			Body:       io.NopCloser(strings.NewReader("")),
-			Header:     make(http.Header),
-			Request:    r,
-		}, nil
-	})
-
-	tp := &fakeTokenProvider{tokens: []string{"stale", "fresh"}}
-	client := NewHostClient(
-		WithServerURL("https://irrelevant.invalid"),
-		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
-		WithTokenProvider(tp),
-		WithHTTPClient(&http.Client{Transport: transport}),
-	)
-
-	if err := client.Respond(context.Background(), "ns", NewEnvelope("ns", MessageTypeResponse, nil)); err != nil {
-		t.Fatalf("Respond after re-mint: %v", err)
-	}
-	if tp.invalidated != 1 {
-		t.Errorf("Invalidate called %d times, want 1", tp.invalidated)
-	}
-	if got := atomic.LoadInt32(&sends); got != 2 {
-		t.Errorf("sends = %d, want 2", got)
-	}
-}
-
-func TestRespondRetriesAtMostOnceOn401(t *testing.T) {
-	var hits int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		w.WriteHeader(http.StatusUnauthorized) // always 401
-	}))
-	defer srv.Close()
-
-	tp := &fakeTokenProvider{tokens: []string{"a", "b", "c"}}
-	client := quietHostClient(srv.URL, tp)
-
-	if err := client.Respond(context.Background(), "ns", NewEnvelope("ns", MessageTypeResponse, nil)); err == nil {
-		t.Error("expected an error when the 401 persists")
-	}
-	if tp.invalidated != 1 {
-		t.Errorf("Invalidate called %d times, want exactly 1 (at-most-once retry)", tp.invalidated)
-	}
-	if got := atomic.LoadInt32(&hits); got != 2 {
-		t.Errorf("server hits = %d, want 2 (initial + one retry)", got)
-	}
-}

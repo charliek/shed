@@ -1,10 +1,10 @@
-// Package authfail classifies "the server refused our credential" — the trigger
-// for a reactive re-mint.
+// Package authfail classifies "the server refused our client certificate" —
+// the trigger for a reactive renewal.
 //
-// In token mode that signal is simple and has always been an HTTP 401. In mtls
-// mode it usually is NOT an HTTP status at all, because the rejection happens
-// during (or immediately after) the TLS handshake, before any HTTP response
-// exists:
+// That signal is an HTTP 401 only when the server re-validates the certificate
+// per request (one that expired, or whose user is gone, since the handshake).
+// Usually it is NOT an HTTP status at all, because the rejection happens during
+// (or immediately after) the TLS handshake, before any HTTP response exists:
 //
 //   - TLS 1.2: the server rejects the client certificate inside the handshake,
 //     so the client's Handshake/Dial fails outright.
@@ -13,17 +13,9 @@
 //     as an error on the FIRST read or write of the connection, i.e. out of
 //     http.Client.Do with no *http.Response at all.
 //
-// Both shapes have to trigger the same re-enrollment the 401 does, which is why
-// this is one classifier over (status, err) rather than a status check with a
-// TLS check bolted on somewhere else.
-//
-// It is deliberately applied REGARDLESS of the mode the client thinks it is in.
-// A client whose stored entry says "token" talking to a server that has since
-// been flipped to mtls will see a TLS alert, not a 401; a client whose entry
-// says "mtls" talking to a server flipped back to token will see a 401 for its
-// (now meaningless) certificate. Keying the trigger on the observed failure
-// rather than the recorded mode is what makes the flip recoverable in both
-// directions without operator action.
+// Both shapes have to trigger the same renewal, which is why this is one
+// classifier over (status, err) rather than a status check with a TLS check
+// bolted on somewhere else.
 package authfail
 
 import (
@@ -94,7 +86,7 @@ var altAuthAlertPhrases = []string{
 // harmless.
 //
 // It returns true for:
-//   - HTTP 401 Unauthorized (token mode, and mtls per-request re-validation of
+//   - HTTP 401 Unauthorized (the per-request re-validation of
 //     an expired or de-authorized certificate);
 //   - a TLS alert from the peer naming a certificate problem (mtls handshake
 //     rejection, in either TLS version's timing).

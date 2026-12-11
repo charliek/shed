@@ -116,13 +116,21 @@ func TestSaveTimeRefusalIsNeverAWarning(t *testing.T) {
 // it puts the bootstrap seam back.
 func fakeBootstrapSSH(t *testing.T, bundle sdk.Bundle) (runs func() int) {
 	t.Helper()
-	dir := t.TempDir()
 	body, err := json.Marshal(bundle)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return fakeBootstrapSSHAnswer(t, string(body))
+}
+
+// fakeBootstrapSSHAnswer is fakeBootstrapSSH with the answer written as it
+// is: raw bundle JSON, which may carry what sdk.Bundle no longer has (a 0.9.x
+// server's token and token_id), so the SDK's own decoding is what refuses it.
+func fakeBootstrapSSHAnswer(t *testing.T, body string) (runs func() int) {
+	t.Helper()
+	dir := t.TempDir()
 	bundlePath, runsPath := filepath.Join(dir, "bundle.json"), filepath.Join(dir, "runs")
-	if err := os.WriteFile(bundlePath, body, 0o600); err != nil {
+	if err := os.WriteFile(bundlePath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\necho run >> " + shellQuoteArg(runsPath) + "\ncat " + shellQuoteArg(bundlePath) + "\n"

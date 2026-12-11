@@ -3,6 +3,7 @@ package servertls
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -26,10 +27,17 @@ var ErrClientCertificateNotPresented = errors.New("the pinned server did not ask
 var errPlainHTTPForMTLS = errors.New("a client certificate is presented only over pinned TLS; " +
 	"a plain-http request on this connection was refused and nothing was sent")
 
+// mtlsHandshakeTimeout bounds MTLSHandshake: the transports that use it dial
+// with a DialTLSContext of their own, which http.Transport's
+// TLSHandshakeTimeout does not cover, and a peer that accepts TCP and stalls
+// TLS must not hold a request for ever. A variable so tests can shorten it.
+var mtlsHandshakeTimeout = 10 * time.Second
+
 // MTLSHandshake runs the client half of a TLS handshake on raw with cfg (a
-// PinnedClientConfig), and returns the connection only when a client
-// certificate took part in it: the server asked for one (GetClientCertificate
-// ran on THIS handshake) and a non-empty certificate was given. Otherwise raw
+// PinnedClientConfig), within mtlsHandshakeTimeout, and returns the connection
+// only when a client certificate took part in it: the server asked for one
+// (GetClientCertificate ran on THIS handshake) and a certificate whose leaf had
+// not expired was given (an expired one is not given). Otherwise raw
 // is closed and the error is ErrClientCertificateNotPresented, or the
 // handshake's own error.
 //
@@ -50,13 +58,19 @@ func MTLSHandshake(ctx context.Context, raw net.Conn, cfg *tls.Config, serverNam
 			return &tls.Certificate{}, nil
 		}
 		cert, err := inner(cri)
-		if err == nil && cert != nil && len(cert.Certificate) > 0 {
-			presented.Store(true)
+		if err != nil || cert == nil || len(cert.Certificate) == 0 {
+			return cert, err
 		}
-		return cert, err
+		if !unexpired(cert, mtlsNow()) {
+			return &tls.Certificate{}, nil // never present an expired leaf
+		}
+		presented.Store(true)
+		return cert, nil
 	}
+	hctx, cancel := context.WithTimeout(ctx, mtlsHandshakeTimeout)
+	defer cancel()
 	conn := tls.Client(raw, c)
-	if err := conn.HandshakeContext(ctx); err != nil {
+	if err := conn.HandshakeContext(hctx); err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
@@ -85,6 +99,23 @@ func PinnedMTLSTransport(fingerprint string, certs ClientCertSource) http.RoundT
 		return nil
 	}
 	return &mtlsTransport{fingerprint: fingerprint, certs: certs}
+}
+
+// mtlsNow is the clock MTLSHandshake checks a certificate's expiry against.
+// A variable so tests can move it.
+var mtlsNow = time.Now
+
+// unexpired reports whether cert's leaf reads and has not expired at now.
+func unexpired(cert *tls.Certificate, now time.Time) bool {
+	leaf := cert.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return false
+		}
+		leaf = parsed
+	}
+	return now.Before(leaf.NotAfter)
 }
 
 // maxCertPools bounds the certificates mtlsTransport keeps a pool for: the
@@ -149,8 +180,10 @@ func (m *mtlsTransport) poolFor(cert *tls.Certificate) *http.Transport {
 	return t
 }
 
-// newPool is the transport for one certificate: every connection presents
-// cert, and is used only when it took part in the handshake (MTLSHandshake).
+// newPool is the transport for one certificate: every connection is offered
+// cert (MTLSHandshake presents it only while its leaf is unexpired), and a
+// connection is used only when the certificate took part in the handshake.
+// (The sdk's certTransport holds the same rules.)
 func (m *mtlsTransport) newPool(cert *tls.Certificate) *http.Transport {
 	cfg := PinnedClientConfig(m.fingerprint, func(context.Context) *tls.Certificate { return cert })
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}

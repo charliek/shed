@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // countedTLSServer is a pinned TLS server with the given client-certificate
@@ -253,4 +255,169 @@ func TestPinnedMTLSTransportKeysItsPoolOnTheCertificate(t *testing.T) {
 			t.Errorf("connections opened = %d, want 0", got)
 		}
 	})
+}
+
+// TestPinnedMTLSTransportDoesNotPresentAnExpiredCertificate (sol 2): a
+// certificate whose leaf has expired by the time the handshake asks for it is
+// not presented, though the source still returns it: the handshake shows the
+// server nothing and the connection is closed before a request
+// (ErrClientCertificateNotPresented), under TLS 1.3 and 1.2. Negative control:
+// with the clock before its expiry, it is presented.
+func TestPinnedMTLSTransportDoesNotPresentAnExpiredCertificate(t *testing.T) {
+	cert := testClientCert(t)
+	holding := func(context.Context) *tls.Certificate { return cert }
+	for _, v := range []struct {
+		name string
+		max  uint16
+	}{{"TLS 1.3", tls.VersionTLS13}, {"TLS 1.2", tls.VersionTLS12}} {
+		for _, expired := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, expired at the handshake %v", v.name, expired), func(t *testing.T) {
+				if expired {
+					old := mtlsNow
+					mtlsNow = func() time.Time { return time.Now().AddDate(200, 0, 0) }
+					t.Cleanup(func() { mtlsNow = old })
+				}
+				s := newCountedTLSServer(t, tls.RequestClientCert, v.max)
+				client := &http.Client{Transport: PinnedMTLSTransport(s.pin, holding)}
+				resp, err := client.Get(s.srv.URL + "/api/info")
+				if !expired {
+					if err != nil {
+						t.Fatalf("GET: %v", err)
+					}
+					resp.Body.Close()
+					if s.withCerts.Load() != 1 {
+						t.Errorf("requests with a certificate = %d, want 1", s.withCerts.Load())
+					}
+					return
+				}
+				if !errors.Is(err, ErrClientCertificateNotPresented) {
+					t.Fatalf("err = %v, want ErrClientCertificateNotPresented", err)
+				}
+				if got := s.requests.Load(); got != 0 {
+					t.Errorf("the server saw %d request(s), want 0", got)
+				}
+			})
+		}
+	}
+}
+
+// TestMTLSHandshakeHasADeadline (sol 3): a peer that accepts TCP and never
+// answers TLS does not hold the handshake for ever, with a caller context
+// that carries no deadline, on the transport and on MTLSHandshake used
+// directly (the Connect tunnel's dial). Negative control: a caller deadline
+// shorter than the handshake's is honoured first.
+func TestMTLSHandshakeHasADeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { <-stop; _ = conn.Close() }()
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close(); close(stop) })
+	old := mtlsHandshakeTimeout
+	mtlsHandshakeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { mtlsHandshakeTimeout = old })
+	cert := testClientCert(t)
+	holding := func(context.Context) *tls.Certificate { return cert }
+
+	within := func(t *testing.T, limit time.Duration, f func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- f() }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("err = %v, want a deadline", err)
+			}
+			if d := time.Since(start); d > limit {
+				t.Errorf("took %v, want under %v", d, limit)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("still blocked after 10s on a peer that stalls TLS")
+		}
+	}
+	t.Run("the transport", func(t *testing.T) {
+		client := &http.Client{Transport: PinnedMTLSTransport("sha256:00", holding)}
+		within(t, 5*time.Second, func() error {
+			_, err := client.Get("https://" + ln.Addr().String() + "/api/info")
+			return err
+		})
+	})
+	t.Run("MTLSHandshake", func(t *testing.T) {
+		within(t, 5*time.Second, func() error {
+			raw, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return err
+			}
+			_, err = MTLSHandshake(context.Background(), raw, PinnedClientConfig("sha256:00", holding), "127.0.0.1")
+			return err
+		})
+	})
+	t.Run("a shorter caller deadline (control)", func(t *testing.T) {
+		mtlsHandshakeTimeout = 10 * time.Second
+		t.Cleanup(func() { mtlsHandshakeTimeout = 300 * time.Millisecond })
+		within(t, 250*time.Millisecond, func() error {
+			raw, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, err = MTLSHandshake(ctx, raw, PinnedClientConfig("sha256:00", holding), "127.0.0.1")
+			return err
+		})
+	})
+}
+
+// TestPinnedMTLSTransportSpeaksHTTP1 (neon r2 6): the CLI's transport speaks
+// HTTP/1.1 even to a server that offers HTTP/2, so dropping idle connections
+// after a refusal (APIClient.closeIdleConnections) also closes the one that
+// carried the 401 once its body is done: HTTP/2 does not close a connection
+// busy with a stream, nor remember to later. Negative control: the open path's
+// transport with HTTP/2 forced does speak it to the same server.
+func TestPinnedMTLSTransportSpeaksHTTP1(t *testing.T) {
+	var proto atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto.Store(int32(r.ProtoMajor))
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	pin := Fingerprint(srv.Certificate().Raw)
+	cert := testClientCert(t)
+
+	for _, tc := range []struct {
+		name string
+		rt   http.RoundTripper
+		want int32
+	}{
+		{"the certificate transport", PinnedMTLSTransport(pin, func(context.Context) *tls.Certificate { return cert }), 1},
+		{"HTTP/2 forced on the open path (control)", func() http.RoundTripper {
+			tr := PinnedTransport(pin, nil).(*http.Transport)
+			tr.ForceAttemptHTTP2 = true
+			return tr
+		}(), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := (&http.Client{Transport: tc.rt}).Get(srv.URL)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			resp.Body.Close()
+			if got := proto.Load(); got != tc.want {
+				t.Errorf("the server saw HTTP/%d, want HTTP/%d", got, tc.want)
+			}
+		})
+	}
 }

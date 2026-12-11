@@ -19,7 +19,6 @@ func secretCredential() Credential {
 			HTTPSPort:          8443,
 			TLSCertFingerprint: "sha256:abc",
 			ClientCert:         "-----BEGIN CERTIFICATE-----\nLEAKED-CERT\n-----END CERTIFICATE-----\n",
-			Token:              "shed_control_LEAKED-TOKEN",
 			Scope:              "control",
 			CertSerial:         "1a2b",
 			ExpiresAt:          time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC),
@@ -29,7 +28,7 @@ func secretCredential() Credential {
 }
 
 // secrets are the substrings that must never appear in any rendering.
-var secrets = []string{"LEAKED-TOKEN", "LEAKED-KEY", "LEAKED-CERT"}
+var secrets = []string{"LEAKED-KEY", "LEAKED-CERT"}
 
 func assertNoSecrets(t *testing.T, channel, rendered string) {
 	t.Helper()
@@ -119,24 +118,6 @@ func TestCredentialKeyPEMIsNotASerializableField(t *testing.T) {
 	}
 }
 
-// TestTokenCredentialRedactsToo: the mtls case above carries a certificate, but
-// a token credential's bearer is just as sensitive and travels the same paths.
-func TestTokenCredentialRedactsToo(t *testing.T) {
-	c := Credential{Bundle: Bundle{
-		AuthMode: AuthModeToken, HTTPPort: 8080, Token: "shed_control_LEAKED-TOKEN",
-		Scope: "control", TokenID: "t1", ExpiresAt: time.Now(),
-	}}
-	data, err := json.Marshal(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertNoSecrets(t, "json.Marshal (token mode)", string(data))
-	assertNoSecrets(t, "%#v (token mode)", fmt.Sprintf("%#v", c))
-	if !strings.Contains(string(data), "t1") {
-		t.Errorf("the redacted JSON dropped the token id: %s", data)
-	}
-}
-
 // TestBundleStillMarshalsForTheWire is the counterweight: Bundle is the wire
 // type in BOTH directions, so it must keep encoding its credential verbatim. A
 // redacting marshaler there would break the exchange it describes — which is
@@ -148,14 +129,14 @@ func TestBundleStillMarshalsForTheWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "LEAKED-TOKEN") {
-		t.Errorf("Bundle stopped marshaling its token; the bootstrap wire form is broken: %s", data)
+	if !strings.Contains(string(data), "LEAKED-CERT") {
+		t.Errorf("Bundle stopped marshaling its certificate; the bootstrap wire form is broken: %s", data)
 	}
 	var round Bundle
 	if err := json.Unmarshal(data, &round); err != nil {
 		t.Fatal(err)
 	}
-	if round.Token != b.Token || round.ClientCert != b.ClientCert {
+	if round != b {
 		t.Error("Bundle no longer round-trips through JSON")
 	}
 	// But it must not leak through the fmt verbs.

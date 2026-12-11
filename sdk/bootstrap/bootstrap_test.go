@@ -170,16 +170,18 @@ func TestCapWriterMarkerDetection(t *testing.T) {
 	})
 }
 
+// TestDecodeBundle: the framing rules, and that no error quotes stdout, which
+// carries the credential. Negative control: the valid bundle decodes.
 func TestDecodeBundle(t *testing.T) {
-	const token = "shed_control_supersecret"
-	valid := `{"https_port":8443,"tls_cert_fingerprint":"sha256:abc","token":"` + token + `","scope":"control","token_id":"t1"}`
+	const secret = "SUPERSECRET-CERT-BODY"
+	valid := `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:abc","client_cert":"` + secret + `","scope":"control"}`
 
 	t.Run("valid", func(t *testing.T) {
 		b, err := decodeBundle([]byte(valid), "control")
 		if err != nil {
 			t.Fatalf("decodeBundle: %v", err)
 		}
-		if b.Token != token || b.Scope != "control" || b.HTTPSPort != 8443 {
+		if b.ClientCert != secret || b.Scope != "control" || b.HTTPSPort != 8443 {
 			t.Errorf("bundle = %+v", b)
 		}
 	})
@@ -189,9 +191,10 @@ func TestDecodeBundle(t *testing.T) {
 	}{
 		{"empty", "", "control"},
 		{"not json", "not json", "control"},
-		{"empty token", `{"scope":"control"}`, "control"},
-		{"no usable port", `{"token":"x","scope":"control"}`, "control"},
-		{"https without fingerprint", `{"token":"x","https_port":8443,"scope":"control"}`, "control"},
+		{"no auth_mode", `{"client_cert":"` + secret + `","scope":"control"}`, "control"},
+		{"a token beside the certificate", `{"auth_mode":"mtls","token":"` + secret + `","client_cert":"x","https_port":8443,"tls_cert_fingerprint":"sha256:abc"}`, "control"},
+		{"no port", `{"auth_mode":"mtls","client_cert":"` + secret + `","scope":"control"}`, "control"},
+		{"https without fingerprint", `{"auth_mode":"mtls","client_cert":"` + secret + `","https_port":8443,"scope":"control"}`, "control"},
 		{"trailing garbage", valid + ` extra`, "control"},
 		{"scope mismatch", valid, "credentials"},
 	}
@@ -201,9 +204,8 @@ func TestDecodeBundle(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error for %q", tc.in)
 			}
-			// The token must NEVER appear in an error (stdout carries the secret).
-			if strings.Contains(err.Error(), token) {
-				t.Errorf("error leaked the token: %v", err)
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error leaked the bundle's contents: %v", err)
 			}
 		})
 	}

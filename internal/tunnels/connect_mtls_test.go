@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -275,5 +276,52 @@ func TestPlainTunnelNeverPresentsACertificate(t *testing.T) {
 	cred := clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour))
 	if got := client.clientCertificate(clienttoken.WithPinned(context.Background(), cred)); got != nil {
 		t.Error("a client certificate was offered on an unpinned (plaintext) target")
+	}
+}
+
+// TestConnectDialDoesNotPresentAnExpiredCertificate (neon r2 5): the tunnel's
+// own dial goes through servertls.MTLSHandshake, which does not present a
+// certificate whose leaf has expired by the time the handshake asks for it,
+// though the source still holds it: the handshake shows the server nothing,
+// the connection is closed (ErrClientCertificateNotPresented) and no request
+// reaches the Connect route. The certificate is live when the dial starts and
+// expires during the handshake (the server waits past it after the
+// ClientHello). Negative control: without the wait, it is presented.
+func TestConnectDialDoesNotPresentAnExpiredCertificate(t *testing.T) {
+	for _, expires := range []bool{true, false} {
+		t.Run(fmt.Sprintf("expires during the handshake %v", expires), func(t *testing.T) {
+			var notAfter atomic.Value
+			notAfter.Store(time.Time{})
+			srv, ca, pin, lastSerial := mtlsConnectServerHook(t, upgradeEchoHandler(t), func() {
+				if expires {
+					time.Sleep(time.Until(notAfter.Load().(time.Time)) + 100*time.Millisecond)
+				}
+			})
+			cert, serial := issueTunnelCert(t, ca, "tunnel-key", 2*time.Second)
+			notAfter.Store(cert.Leaf.NotAfter)
+			if time.Until(cert.Leaf.NotAfter) <= 0 {
+				t.Fatal("the certificate expired before the dial; the test shows nothing")
+			}
+			src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)
+			client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, src)
+
+			conn, err := client.Dial(context.Background(), "myshed", 8080)
+			if !expires {
+				if err != nil {
+					t.Fatalf("Dial: %v", err)
+				}
+				defer conn.Close()
+				if got := lastSerial.Load().(string); got != serial {
+					t.Errorf("server saw serial %q, want %s", got, serial)
+				}
+				return
+			}
+			if !errors.Is(err, servertls.ErrClientCertificateNotPresented) {
+				t.Fatalf("Dial = %v, want ErrClientCertificateNotPresented", err)
+			}
+			if got := lastSerial.Load().(string); got != "" {
+				t.Errorf("the Connect route saw serial %q, want no request", got)
+			}
+		})
 	}
 }

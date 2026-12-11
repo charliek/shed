@@ -19,8 +19,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/charliek/shed/sdk/authfail"
 )
 
 const (
@@ -294,6 +292,17 @@ func encodeMachineName(name string) string {
 // HostClient connects to shed-server's plugin API to receive and respond to messages.
 // Used by host-side extension binaries.
 //
+// It authenticates in one of two ways, chosen by its options:
+//
+//   - with WithClientCertificates (and WithTLSPin, over an https server URL),
+//     every request presents a client certificate, for a server that runs
+//     auth.mode: mtls. A request is sent only when the provider holds a
+//     certificate that has not expired, and only on a connection in which the
+//     pinned server asked for it and got it; otherwise it fails locally and
+//     nothing is sent (ErrNoClientCertificate,
+//     ErrClientCertificateNotPresented);
+//   - without it, nothing is presented: a server that runs auth.mode: open.
+//
 // A server with credential sources (shed-server 0.10.0 and newer) needs to
 // know which machine is subscribing and answering: give the client one with
 // WithMachine. Without it the client sends no machine headers, and such a
@@ -303,22 +312,12 @@ type HostClient struct {
 	serverURL  string
 	httpClient *http.Client
 	logger     *slog.Logger
-	token      string
-	// tokenProvider, when set, supplies a refreshing bearer token and takes
-	// precedence over the static token. It is consulted per request (subscribe
-	// reconnect + respond) so a re-minted token is picked up without rebuilding
-	// the client; Invalidate is called after a 401.
-	tokenProvider TokenProvider
-	tlsPin        string // "sha256:<hex>" pin applied in NewHostClient, or ""
+	tlsPin     string // "sha256:<hex>" pin applied in NewHostClient, or ""
 	// clientCerts, when set, supplies the client certificate for an mtls-mode
-	// server. It is installed as tls.Config.GetClientCertificate, so it is
-	// consulted per handshake — a rotated certificate is picked up without
-	// rebuilding the client or its transport.
+	// server; certs is the transport that presents it (nil when the client
+	// could not be built to present one, in which case every request fails).
 	clientCerts ClientCertProvider
-	// certAuth records that clientCerts was actually WIRED into the transport
-	// (which needs a pin — see applyTLSPin). A provider that was configured but
-	// never installed leaves the token path exactly as it was.
-	certAuth bool
+	certs       *certTransport
 
 	// The machine this client answers from (WithMachine): sent in
 	// HeaderMachineID and HeaderMachineName when machineSet, unless
@@ -332,27 +331,31 @@ type HostClient struct {
 	states map[string]SubStatus
 }
 
-// TokenProvider supplies the bearer token for the bus client and refreshes it as
-// needed. Implementations must be safe for concurrent use: the subscribe and
-// respond paths call Token from different goroutines.
-type TokenProvider interface {
-	// Token returns the current bearer token, re-minting if it has expired. An
-	// error means no token is currently available; the client sends unauthenticated.
-	Token() (string, error)
-	// Invalidate marks the current token stale so the next Token re-mints. The
-	// client calls it after a 401 — the server rejected the cached token.
-	Invalidate()
-}
-
 // ClientCertProvider supplies the client certificate presented to an mtls-mode
-// shed-server. Implementations must be safe for concurrent use: it is called
-// from the TLS stack on every handshake, on whichever goroutine is dialing.
+// shed-server. Implementations must be safe for concurrent use: it is asked on
+// every request, from whichever goroutine is sending.
 //
-// Returning nil means "no certificate": the provider is installed
-// unconditionally alongside the pin, so a token-mode client simply has nothing
-// to present and a later mode flip needs no new transport.
+// Returning nil, or a certificate whose leaf has expired, means "nothing to
+// present": the request fails locally with ErrNoClientCertificate and nothing
+// is sent. A certificate the server has refused is never presented again
+// (ErrClientCertificateRefused). Return the same certificate (the same leaf) until it changes:
+// connections are kept per certificate.
+//
+// A provider that also implements ClientCertInvalidator is told when the
+// server refuses the certificate it presented.
 type ClientCertProvider interface {
 	ClientCertificate() *tls.Certificate
+}
+
+// ClientCertInvalidator is the optional half of a ClientCertProvider: Invalidate
+// is called when the server refused the certificate presented (an HTTP 401, or
+// a TLS alert naming a certificate problem), so the provider can renew it. A
+// Respond is then sent once more with whatever certificate the provider holds.
+// The refused certificate itself is never presented again, whether or not the
+// provider implements this: a request made while the provider still holds it
+// fails locally with ErrClientCertificateRefused.
+type ClientCertInvalidator interface {
+	Invalidate()
 }
 
 // ClientCertFunc adapts a plain function to ClientCertProvider.
@@ -391,30 +394,6 @@ func WithLogger(logger *slog.Logger) HostClientOption {
 	}
 }
 
-// WithTokenProvider sets a refreshing token source, used in preference to a
-// static WithToken. A credential broker passes one backed by its SSH credential
-// minter so the bus token is re-minted near expiry / on a 401 without rebuilding
-// the client.
-//
-// A wired WithClientCertificates outranks it: no Authorization header is sent
-// while the certificate is the credential.
-func WithTokenProvider(tp TokenProvider) HostClientOption {
-	return func(c *HostClient) {
-		c.tokenProvider = tp
-	}
-}
-
-// WithToken sets the bearer token sent on requests (a credential broker's
-// credentials-scoped token). Sent when non-empty.
-//
-// A wired WithClientCertificates outranks it: no Authorization header is sent
-// while the certificate is the credential.
-func WithToken(token string) HostClientOption {
-	return func(c *HostClient) {
-		c.token = token
-	}
-}
-
 // WithTLSPin pins shed-server's self-signed TLS certificate by the SHA-256
 // fingerprint of its DER ("sha256:<hex>") — the trust model the HTTPS listener
 // expects (no CA). Pass it alongside an https WithServerURL.
@@ -435,22 +414,15 @@ func WithTLSPin(fingerprint string) HostClientOption {
 	}
 }
 
-// WithClientCertificates installs a client-certificate provider for an
-// mtls-mode shed-server, consulted per TLS handshake. Pass it alongside
-// WithTLSPin: mtls is only ever served over the pinned HTTPS listener, and the
-// provider is only wired when a pin is set.
+// WithClientCertificates makes the client certificate-backed: every request
+// presents the certificate p holds, for an mtls-mode shed-server. It needs
+// WithTLSPin and an https WithServerURL (mtls is served only over the pinned
+// HTTPS listener), and a WithHTTPClient whose transport, if set, is an
+// *http.Transport: otherwise every request fails and nothing is sent. The
+// certificate-backed transport does not use a proxy.
 //
-// It TAKES PRECEDENCE over WithToken/WithTokenProvider whenever it actually has
-// a certificate: for those requests no Authorization header is sent at all,
-// mirroring the in-tree CLI's mode gating. An mtls-mode server never reads the
-// header, so a client that sent both would be shipping a live bearer token to
-// an endpoint that ignores it — a credential on the wire with no upside.
-//
-// While the provider holds NOTHING the token options apply normally. That is
-// what makes one client work against a server in either mode, and keep working
-// across a flip: the provider and the token source are two faces of the same
-// credential, only one of which is populated at a time, and the transport is
-// never rebuilt when which one changes.
+// p is asked on every request (see ClientCertProvider), so a renewed
+// certificate is picked up without rebuilding the client.
 func WithClientCertificates(p ClientCertProvider) HostClientOption {
 	return func(c *HostClient) {
 		c.clientCerts = p
@@ -485,21 +457,29 @@ func (c *HostClient) setMachine(req *http.Request) {
 	}
 }
 
-// applyTLSPin installs cert pinning on the resolved HTTP client's transport.
-// Called once after all options so it composes with WithHTTPClient regardless
-// of option order.
+// applyTLSPin installs cert pinning, and the client certificate when one is
+// configured, on the resolved HTTP client's transport. Called once after all
+// options so it composes with WithHTTPClient regardless of option order.
 func (c *HostClient) applyTLSPin() {
+	https := strings.HasPrefix(strings.ToLower(c.serverURL), "https://")
+	failClosed := func(err error) {
+		c.httpClient = &http.Client{Timeout: c.httpClient.Timeout, Transport: errorRoundTripper{err}}
+	}
+	if c.clientCerts != nil && (c.tlsPin == "" || !https) {
+		// A certificate is presented only over pinned https: without both,
+		// nothing is sent rather than a request without the certificate.
+		failClosed(fmt.Errorf("WithClientCertificates needs WithTLSPin and an https server URL (serverURL %q); "+
+			"refusing to send without a client certificate", c.serverURL))
+		return
+	}
 	if c.tlsPin == "" {
 		return
 	}
 	// A pin only protects an https endpoint; with an http serverURL the TLS
 	// config is never exercised and traffic would go plaintext. Fail closed.
-	if !strings.HasPrefix(strings.ToLower(c.serverURL), "https://") {
-		c.httpClient = &http.Client{
-			Timeout: c.httpClient.Timeout,
-			Transport: errorRoundTripper{fmt.Errorf(
-				"WithTLSPin set but serverURL %q is not https; refusing to send unpinned plaintext", c.serverURL)},
-		}
+	if !https {
+		failClosed(fmt.Errorf(
+			"WithTLSPin set but serverURL %q is not https; refusing to send unpinned plaintext", c.serverURL))
 		return
 	}
 	var base *http.Transport
@@ -515,12 +495,17 @@ func (c *HostClient) applyTLSPin() {
 			base = &http.Transport{}
 		}
 	default:
+		if c.clientCerts != nil {
+			failClosed(errors.New("WithClientCertificates needs an *http.Transport: the custom HTTP client's " +
+				"RoundTripper owns its own TLS, so the certificate could not be presented; refusing to send"))
+			return
+		}
 		c.logger.Warn("WithTLSPin ignored: custom HTTP client uses a non-*http.Transport RoundTripper that owns its own TLS")
 		return
 	}
 	// Overlay the pin onto the caller's existing TLS settings rather than
-	// replacing them wholesale, so client certs / ServerName / NextProtos /
-	// a stricter MinVersion survive.
+	// replacing them wholesale, so ServerName / NextProtos / a stricter
+	// MinVersion survive.
 	tlsCfg := base.TLSClientConfig.Clone()
 	if tlsCfg == nil {
 		tlsCfg = &tls.Config{}
@@ -530,32 +515,18 @@ func (c *HostClient) applyTLSPin() {
 	}
 	tlsCfg.InsecureSkipVerify = true
 	tlsCfg.VerifyPeerCertificate = pinVerifier(c.tlsPin)
-	// Install the client-certificate callback UNCONDITIONALLY when a provider is
-	// configured, even if it currently has nothing to present. The callback is
-	// what makes rotation — and a token↔mtls mode flip — invisible to the
-	// transport: the TLS stack asks per handshake, so the credential can change
-	// underneath a live *http.Transport without rebuilding it. See
-	// internal/servertls.PinnedClientConfig, the in-tree twin of this.
+	var rt http.RoundTripper = base
 	if c.clientCerts != nil {
-		provider := c.clientCerts
-		// From here on the certificate IS the credential: setAuth stops sending a
-		// bearer token, so the two never travel together.
-		c.certAuth = true
-		tlsCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			if cert := provider.ClientCertificate(); cert != nil {
-				return cert, nil
-			}
-			// An EMPTY certificate, not an error: the handshake must proceed and
-			// let the server decide. Returning an error aborts the connection
-			// client-side, which would turn "this server wants a cert I don't
-			// have yet" into an opaque dial failure instead of the server's own
-			// certificate_required alert that the re-enrollment path keys on.
-			return &tls.Certificate{}, nil
-		}
+		// Each pool presents the provider's certificate and nothing else
+		// (certTransport.newPool sets GetClientCertificate, which wins over
+		// any Certificates the caller's TLS settings carry).
+		c.certs = &certTransport{base: base, tlsCfg: tlsCfg, provider: c.clientCerts, now: time.Now}
+		rt = c.certs
+	} else {
+		base.TLSClientConfig = tlsCfg
 	}
-	base.TLSClientConfig = tlsCfg
 	c.httpClient = &http.Client{
-		Transport:     base,
+		Transport:     rt,
 		Timeout:       c.httpClient.Timeout,
 		CheckRedirect: c.httpClient.CheckRedirect,
 		Jar:           c.httpClient.Jar,
@@ -585,7 +556,7 @@ func effectivePort(u *url.URL) string {
 // hops redirects into the request: only to the configured server's own
 // origin (scheme, host name and effective port), so never from https to
 // http, and at most maxRedirects times. Every request carries this machine's
-// identity headers and the bearer credential, and may present a client
+// identity headers, and may present a client
 // certificate: none of them may reach another origin. A nil configured URL
 // (one that did not parse) follows nothing. (The Rust delivery stream client,
 // crates/shed-source/src/delivery.rs, follows no redirect at all.)
@@ -626,88 +597,31 @@ func (c *HostClient) restrictRedirects() {
 	c.httpClient = &hc
 }
 
-// invalidateOnAuthFailure asks the credential provider to re-mint when the
-// server refused what we presented, and reports whether it did.
+// reauthenticateOnAuthFailure handles a refusal of the certificate this
+// client presented, and reports whether the provider was asked to renew it.
 //
-// The two shapes of refusal — an HTTP 401 and a peer TLS alert naming a
-// certificate problem — are classified together (sdk/authfail) because they are
-// the same event seen from the two modes, and because a client cannot know in
-// advance which mode the server is in. A caller uses the bool to decide whether
-// a single retry is worth attempting; false means "nothing changed, retrying
-// would just repeat the failure".
-func (c *HostClient) invalidateOnAuthFailure(status int, err error) bool {
-	if c.tokenProvider == nil || !authfail.IsAuthFailure(status, err) {
+// A refusal is an HTTP 401, a peer TLS alert naming a certificate problem
+// after the certificate was presented (certificateRefused: with mtls the
+// rejection usually happens in or just after the handshake, before any HTTP
+// response exists), or the local ErrClientCertificateRefused of a provider
+// still holding a certificate refused earlier. The certificate transport has
+// recorded the refusal (the leaf is never presented again, its connections are
+// dropped); here a provider that implements ClientCertInvalidator is told, so
+// one that was refused twice, or whose renewal failed, is asked again on the
+// next call rather than never. A caller uses the bool to decide whether a
+// single retry is worth attempting; false means "nothing changed, retrying
+// would just repeat the failure". A client that presents no certificate has
+// nothing to renew.
+func (c *HostClient) reauthenticateOnAuthFailure(status int, err error) bool {
+	if c.certs == nil || !(certificateRefused(status, err) || errors.Is(err, ErrClientCertificateRefused)) {
 		return false
 	}
-	c.tokenProvider.Invalidate()
+	inv, ok := c.clientCerts.(ClientCertInvalidator)
+	if !ok {
+		return false
+	}
+	inv.Invalidate()
 	return true
-}
-
-// presentingCertificate reports whether the wired client-certificate provider
-// currently HAS a certificate to present.
-//
-// It is a per-request question, not a per-client one, and that is the whole
-// point. The provider is installed unconditionally alongside the pin so that a
-// server flipping between token and mtls needs no new transport — which means
-// "a provider is wired" says nothing about which mode we are actually in.
-// Only "the provider is holding a certificate right now" does.
-func (c *HostClient) presentingCertificate() bool {
-	return c.certAuth && c.clientCerts != nil && c.clientCerts.ClientCertificate() != nil
-}
-
-// setAuth adds the bearer token header. With a tokenProvider it uses the current
-// (possibly just-refreshed) token; otherwise the static token. Both no-op when
-// empty (an open-mode, un-gated server).
-//
-// It adds NOTHING while a certificate is actually being presented: the
-// credential travels in the handshake, an mtls-mode server never reads this
-// header, and sending a bearer token alongside a certificate would put a second
-// live credential on the wire for no benefit.
-//
-// The gate is on the certificate being HELD, not on the provider being wired.
-// An adaptive client wires the provider always and lets the server decide the
-// mode (see WithClientCertificates); gating on the wiring would mean a
-// token-mode server never receives the token that authenticates the request,
-// which is not "mutually exclusive credentials" but simply a broken client.
-//
-// The provider's Token() runs BEFORE the certificate gate, not behind it:
-// Token is where the freshness machinery lives (proactive renewal, and the
-// forced re-mint after a server rejection whose replacement mint failed), and
-// it is mode-agnostic — in mtls state it returns "" with the machinery run.
-// Gating it on "not presenting a certificate" would mean a cert-holding
-// client never renews on the request path and never surfaces WHY its
-// rejected certificate cannot be replaced. The gate is also re-read after
-// Token() rather than before it, because Token() itself can change the
-// answer — a token→mtls flip mints a certificate right here.
-func (c *HostClient) setAuth(req *http.Request) {
-	tok := c.token
-	if c.tokenProvider != nil {
-		t, err := c.tokenProvider.Token()
-		if err != nil {
-			// The provider returns the SURVIVING credential alongside the
-			// error (a failed re-mint keeps the prior credential presentable
-			// — the server might still accept it), so the log line names what
-			// actually goes on the wire.
-			switch {
-			case c.presentingCertificate():
-				c.logger.Warn("credential refresh failed; presenting the existing certificate", "error", err)
-			case t != "":
-				c.logger.Warn("credential refresh failed; presenting the existing token", "error", err)
-			default:
-				c.logger.Warn("token provider returned no token; sending unauthenticated", "error", err)
-			}
-		}
-		tok = t
-	}
-	// Add NOTHING while a certificate is actually being presented: the
-	// credential travels in the handshake, and a bearer token alongside it
-	// would put a second live credential on the wire for no benefit.
-	if c.presentingCertificate() {
-		return
-	}
-	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
 }
 
 // NewHostClient creates a new HostClient with the given options.
@@ -855,16 +769,15 @@ func (c *HostClient) streamMessages(ctx context.Context, namespace string, ch ch
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	c.setMachine(req)
-	c.setAuth(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// A rejected CLIENT CERTIFICATE arrives here, not as a status: the server
 		// refuses it in (TLS 1.2) or just after (TLS 1.3) the handshake, so there
-		// is no response to read a 401 off. Invalidating on that error is what
-		// makes the backoff-reconnect re-enroll instead of replaying the
-		// credential the server just refused, forever.
-		c.invalidateOnAuthFailure(0, err)
+		// is no response to read a 401 off. Reauthenticating on that error is
+		// what makes the backoff-reconnect renew instead of replaying the
+		// certificate the server just refused, forever.
+		c.reauthenticateOnAuthFailure(0, err)
 		return fmt.Errorf("connecting: %w", err)
 	}
 	defer resp.Body.Close()
@@ -872,18 +785,20 @@ func (c *HostClient) streamMessages(ctx context.Context, namespace string, ch ch
 	if resp.StatusCode != http.StatusOK {
 		body, complete := readErrorBody(resp.Body, cancelReq)
 		// A credential-source refusal is retried on the backoff (a 409
-		// SOURCE_DUPLICATE_STREAM included); none is a reason to re-mint.
+		// SOURCE_DUPLICATE_STREAM included); none is a reason to renew the certificate.
 		if se := sourceRefusal(resp, body, complete); se != nil {
 			return se
 		}
 		if resp.StatusCode == http.StatusConflict {
 			return fmt.Errorf("%w: %s", errSubscribeConflict, strings.TrimSpace(string(body)))
 		}
-		// Credential rejected — re-mint so the backoff-reconnect authenticates
-		// fresh. In token mode that is the classic expired-token 401; in mtls it
-		// is the per-request re-validation of a certificate that has expired or
-		// whose identity has been de-allowlisted since the handshake.
-		c.invalidateOnAuthFailure(resp.StatusCode, nil)
+		// Certificate rejected (the per-request re-validation of one that has
+		// expired or whose identity is no longer allowed since the handshake):
+		// closing the body closes the connection that carried the 401, the
+		// refused certificate is never presented again, and the
+		// backoff-reconnect presents a renewed one.
+		_ = resp.Body.Close()
+		c.reauthenticateOnAuthFailure(resp.StatusCode, nil)
 		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -959,29 +874,35 @@ func (c *HostClient) Respond(ctx context.Context, namespace string, env *Envelop
 		}
 		req.Header.Set("Content-Type", "application/json")
 		c.setMachine(req)
-		c.setAuth(req)
 		return c.httpClient.Do(req)
 	}
 
 	resp, err := send()
-	// A credential can be refused mid-session — a token that expired, or a
-	// certificate that expired / was revoked / lost its allowlist entry. Re-mint
-	// once via the provider and retry a single time (mirrors the CLI client).
-	// The certificate case has no response at all to carry a 401, so the
-	// transport error is classified too. The bound is one re-mint / two sends
-	// TOTAL: a TLS-level re-mint whose retry then 401s must surface that 401,
-	// not spend a second re-mint on a third send — the fresh credential was
-	// just refused, and a second mint would present the same identity again.
-	reminted := false
-	if err != nil && c.invalidateOnAuthFailure(0, err) {
-		reminted = true
+	// A certificate can be refused mid-session: one that expired, was revoked
+	// or lost its user. Ask the provider to renew it once and send a single
+	// time more. A TLS-level refusal has no response at all to carry a 401, so
+	// the transport error is classified too. The bound is one renewal / two
+	// sends TOTAL: a TLS-level renewal whose retry then 401s must surface that
+	// 401, not spend a second renewal on a third send — the fresh certificate
+	// was just refused, and a second would present the same identity again.
+	// The retry presents what the provider then holds, and is refused locally
+	// when that is nothing usable or the certificate just refused.
+	renewed := false
+	if err != nil && c.reauthenticateOnAuthFailure(0, err) {
+		renewed = true
 		resp, err = send()
 	}
 	if err != nil {
 		return fmt.Errorf("sending response: %w", err)
 	}
-	if resp.StatusCode == http.StatusUnauthorized && !reminted && c.invalidateOnAuthFailure(resp.StatusCode, nil) {
+	if resp.StatusCode == http.StatusUnauthorized && !renewed && c.certs != nil {
+		// Closing the body closes the connection that carried the 401; the
+		// transport has recorded the refusal. A final 401 (the retry's) is
+		// closed the same way, by the deferred close below.
 		_ = resp.Body.Close()
+		if !c.reauthenticateOnAuthFailure(resp.StatusCode, nil) {
+			return fmt.Errorf("unexpected status %d: the server refused the client certificate", resp.StatusCode)
+		}
 		resp, err = send()
 		if err != nil {
 			return fmt.Errorf("sending response: %w", err)

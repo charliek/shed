@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -590,20 +591,18 @@ func TestReauthRefusesATokenBundle(t *testing.T) {
 	stored := clientConfig.Servers["srv"]
 	before := snapshotFiles(t, cfgPath, stored.ClientCertFile, stored.ClientKeyFile)
 
-	mints := stubBootstrap(func() sdk.Credential {
-		return sdk.Credential{Bundle: sdk.Bundle{
-			AuthMode: "token", HTTPSPort: 443, TLSCertFingerprint: m.pin,
-			Token: "shed_ctl_fresh", Scope: "control", ExpiresAt: time.Now().Add(24 * time.Hour),
-		}}
-	})
+	// Through the SDK's own decoding (a 0.9.x server's token bundle).
+	runs := fakeBootstrapSSHAnswer(t, fmt.Sprintf(`{"auth_mode":"token","https_port":443,"tls_cert_fingerprint":%q,`+
+		`"token":"shed_ctl_fresh","scope":"control","expires_at":%q}`,
+		m.pin, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)))
 
 	e := clientConfig.Servers["srv"]
 	_, err := NewAPIClientFromEntry(&e, DefaultTimeout).GetInfo()
 	if err == nil || !strings.Contains(err.Error(), `a credential this client does not use (auth_mode "token")`) {
 		t.Fatalf("GetInfo = %v, want the bundle-mode refusal", err)
 	}
-	if got := mints.Load(); got != 1 {
-		t.Errorf("mints = %d, want 1", got)
+	if got := runs(); got != 1 {
+		t.Errorf("ssh ran %d time(s), want 1", got)
 	}
 	if got := m.requests.Load(); got != 1 {
 		t.Errorf("server saw %d requests, want 1 (the refused one; no retry)", got)

@@ -1282,8 +1282,10 @@ func TestServerUpdateRefetchIsATransaction(t *testing.T) {
 		serverUpdateRefetch = true
 		serverUpdateTrustTOFU = true
 		_, port := hostPort(t, m.srv.URL)
-		stubBootstrapResult(sdk.Credential{Bundle: sdk.Bundle{AuthMode: "token", Token: "shed_ctl_flip",
-			HTTPSPort: port, TLSCertFingerprint: m.pin, Scope: "control", ExpiresAt: time.Now().Add(time.Hour)}}, nil)
+		// Through the SDK's own decoding (a 0.9.x server's token bundle).
+		fakeBootstrapSSHAnswer(t, fmt.Sprintf(`{"auth_mode":"token","token":"shed_ctl_flip","https_port":%d,`+
+			`"tls_cert_fingerprint":%q,"scope":"control","expires_at":%q}`,
+			port, m.pin, time.Now().Add(time.Hour).UTC().Format(time.RFC3339)))
 
 		err := runServerUpdate(nil, []string{"srv"})
 		if err == nil || !strings.Contains(err.Error(), `a credential this client does not use (auth_mode "token")`) {

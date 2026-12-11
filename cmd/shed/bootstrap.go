@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/sdk"
@@ -39,8 +38,9 @@ var bootstrapCredentialFn = bootstrapServerCredential
 //
 // A bundle in any mode but mtls (absent, a 0.9.x server's token, anything
 // else), or an mtls bundle that also carries a bearer token or token id, is
-// refused here as a version mismatch (*bundleModeError), before any caller
-// reads it: this client enrols client certificates only.
+// refused by the SDK's decoding as a version mismatch
+// (*sdkbootstrap.BundleModeError), before any caller reads it, and comes back
+// as it is: this client enrols client certificates only.
 func bootstrapEntryCredential(entry, host string, sshPort int, identityFile string) (res sdk.Credential, entryKey string, err error) {
 	if entryKey, err = config.IdentityFileKey(entry, identityFile); err != nil {
 		return sdk.Credential{}, "", err
@@ -60,39 +60,15 @@ func bootstrapEntryCredential(entry, host string, sshPort int, identityFile stri
 	if err != nil {
 		return sdk.Credential{}, "", err
 	}
-	if res.Bundle.AuthMode != sdk.AuthModeMTLS {
-		return sdk.Credential{}, "", &bundleModeError{mode: res.Bundle.AuthMode}
-	}
-	if res.Bundle.Token != "" || res.Bundle.TokenID != "" {
-		return sdk.Credential{}, "", &bundleModeError{mode: res.Bundle.AuthMode, carriesToken: true}
-	}
 	return res, entryKey, nil
 }
 
-// bundleModeError refuses a bootstrap bundle whose auth_mode is not mtls, or
-// that carries a bearer token or token id beside it: the server and this
-// client are versions apart (a server older than 0.10.0 issues a bearer token,
-// which this client does not use). Nothing from the bundle is read, written or
-// presented. Callers return it as it is, by type, before any classification
-// of the bootstrap's outcome.
-type bundleModeError struct {
-	mode         string
-	carriesToken bool // an mtls bundle that also carried a token or token_id
-}
-
-func (e *bundleModeError) Error() string {
-	shown := config.AuthModeShown(e.mode)
-	if e.carriesToken {
-		shown += " with a bearer token"
-	}
-	return fmt.Sprintf("the server answered the bootstrap with a credential this client does not use (%s): "+
-		"the server and client versions do not match; this client enrols client certificates only "+
-		"(auth.mode: mtls, shed-server 0.10.0 or later)", shown)
-}
-
-// asBundleModeError reports whether err is a *bundleModeError.
+// asBundleModeError reports whether err is the SDK's refusal of a bundle this
+// client does not use (*sdkbootstrap.BundleModeError). Callers return it as it
+// is, by type, before any classification of the bootstrap's outcome: its text
+// shows the mode the server sent.
 func asBundleModeError(err error) bool {
-	var bm *bundleModeError
+	var bm *sdkbootstrap.BundleModeError
 	return errors.As(err, &bm)
 }
 
@@ -117,9 +93,8 @@ func bootstrapParams(host string, sshPort int, identityFile, scope, clientKind s
 // timeout, and error classification so the CLI and the desktop app's broker
 // reach a server identically.
 //
-// RunCredential (not Run) is used unconditionally: it submits a CSR, which an
-// mtls-mode server signs. A server that answers in another mode is refused by
-// bootstrapEntryCredential.
+// RunCredential submits a CSR, which an mtls-mode server signs. A bundle in
+// another mode is refused by the SDK (*sdkbootstrap.BundleModeError).
 func bootstrapServerCredential(host string, sshPort int, identityFile, scope, clientKind string) (sdk.Credential, error) {
 	return sdkbootstrap.RunCredential(context.Background(), bootstrapParams(host, sshPort, identityFile, scope, clientKind))
 }
