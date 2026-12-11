@@ -27,7 +27,7 @@ func errNonLinux() error {
 type Client struct{}
 
 // NewClient returns an error on non-linux platforms.
-func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, _ netrules.Catalog, _ *plugin.Bridge) (*Client, error) {
+func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, _ netrules.Catalog, _ backend.RulesApplied, _ *plugin.Bridge) (*Client, error) {
 	return nil, errNonLinux()
 }
 

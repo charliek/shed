@@ -35,6 +35,10 @@ type gateRunner interface {
 	Open() bool
 	ShedState(addr netip.Addr, sh *config.Shed) (state, reason string)
 	Hold(ctx context.Context) (release func(), err error)
+	// Repush pushes the running gated sheds' state again from a new
+	// snapshot of the catalog (plan 047 §3.3.8), and reports the
+	// generation it holds (Config.Applied).
+	Repush(ctx context.Context)
 	// SetExtraArgs gives the gate other resolvers: a running gate started
 	// with others is replaced.
 	SetExtraArgs(args []string)
@@ -251,7 +255,10 @@ func newGate(c *Client, gateway string, egress gateEgress) gateRunner {
 		Attach:   c.gcred.Attach,
 		OnHeld:   c.gcred.Held,
 		OnPushed: c.gcred.Pushed,
-		Env:      gateTestEnv(c.serverCfg),
+		// The generation of the rules each acknowledged state was built
+		// from (plan 047 B5).
+		Applied: c.reportRules,
+		Env:     gateTestEnv(c.serverCfg),
 	})
 	if err != nil {
 		log.Printf("Warning: gate: %v; gated sheds cannot run", err)

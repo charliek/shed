@@ -66,6 +66,9 @@ var optionalInterfaces = map[string]string{
 	"CountingSnapshotLister": optionalServer,
 	"SnapshotStamper":        optionalServer,
 	"OriginStamper":          optionalServer,
+	// RulesRepusher is called by the server's publication hook on the raw
+	// backend: it acts on no named shed.
+	"RulesRepusher": optionalServer,
 }
 
 // optionalTypes maps each classified interface to its type, for the method
@@ -88,6 +91,7 @@ var optionalTypes = map[string]reflect.Type{
 	"CountingSnapshotLister": reflect.TypeOf((*CountingSnapshotLister)(nil)).Elem(),
 	"SnapshotStamper":        reflect.TypeOf((*SnapshotStamper)(nil)).Elem(),
 	"OriginStamper":          reflect.TypeOf((*OriginStamper)(nil)).Elem(),
+	"RulesRepusher":          reflect.TypeOf((*RulesRepusher)(nil)).Elem(),
 }
 
 // declaredInterfaces returns the exported interface types declared in this

@@ -354,6 +354,15 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// The rule-set catalog the backends resolve gated sheds' policies
 	// through: the config's rule sets and the built-in ones.
 	rules := netrules.Static(cfg)
+	// The fan-out of a change of the rules from the account service to the
+	// backend (plan 047 §3.3.8; nothing on a server with none): the backend
+	// is built with its slot's report, and attached once built.
+	var fanRuntime rulesRuntime
+	if dirRuntime != nil {
+		fanRuntime = dirRuntime
+	}
+	rulesFan := newRulesFanout(fanRuntime)
+	rulesSlot := rulesFan.slot()
 
 	// Initialize the configured backend. backendStateDir is captured
 	// per-backend: the backend's persistent state directory, which holds the
@@ -394,7 +403,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if fcCfg == nil {
 			fcCfg = config.DefaultFirecrackerConfig()
 		}
-		fcClient, err := firecracker.NewClient(fcCfg, cfg, rules, pluginBridge)
+		fcClient, err := firecracker.NewClient(fcCfg, cfg, rules, rulesSlot.applied, pluginBridge)
 		if err != nil {
 			return fmt.Errorf("failed to create firecracker client: %w", err)
 		}
@@ -459,6 +468,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("unsupported backend type: %s", cfg.DefaultBackend)
 	}
 	defer be.Close()
+	// A backend that pushes no rules (the remote one) acknowledges each
+	// generation at once.
+	rulesSlot.attach(be)
 
 	// The credential bus pin: the store of each user's credential source,
 	// in the backend's persistent state directory (beside the audit logs;
@@ -651,7 +663,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// credentials withheld while the list was not trusted (the sheds
 		// adopted above included); then the pulls and the trust watch start,
 		// until shutdown.
-		onPublication(dirUsers, sshServer, gateCreds)
+		onPublication(dirUsers, sshServer, gateCreds, rulesFan)
 		userLookup.StartRefresh(refreshCtx)
 	}
 
@@ -1456,10 +1468,14 @@ func attachAuditLog(l *audit.Log, apiServer *api.Server, sshServer *sshd.Server)
 // users (gc; nil: none, plan 045 P13): a trusted list without a shed's
 // user clears its gate credentials, one not trusted withholds them from
 // the gate (never clears), and a trusted one pushes again those withheld.
-func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager) {
+// A change of its rules (fan; nil: none) starts a generation and asks the
+// backend to push its running gated sheds' state again (plan 047 §3.3.8).
+// Nothing here blocks.
+func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager, fan *rulesFanout) {
 	rt.SetPublicationHook(func(p directory.Publication) {
 		s.CloseConnectionsExcept(p.Has)
 		gc.ListPublished()
+		fan.published(p)
 	})
 }
 

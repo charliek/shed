@@ -211,7 +211,7 @@ func TestTrustedPublicationPushesWithheldAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	onPublication(rt, sshServer, m)
+	onPublication(rt, sshServer, m, nil)
 
 	// The adoption's push, with no trusted list.
 	if err := host.Push(context.Background(), sh); err != nil {

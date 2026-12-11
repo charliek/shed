@@ -24,13 +24,21 @@
 // retried in the background. Every process is signalled only through a
 // handle taken when it was identified (a pidfd, or the child's os.Process),
 // never by a pid read again later.
+//
+// A change of the rules from the account service is pushed by Repush (plan
+// 047 §3.3.8). Every push reports the fan-out generation of the catalog
+// snapshot it was built from once the gate acknowledges it (Applied), and
+// when the whole state is too large the sheds that name organization rule
+// sets are left out (closed) rather than failing the gate for every shed.
 package supervisor
 
 import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -150,6 +158,16 @@ type Config struct {
 	// call back into it (Open is safe).
 	OnClosed func(reason string)
 	OnOpen   func()
+	// Applied is told the fan-out generation of the rules (plan 047
+	// §3.3.8, netrules.Snapshot.Gen) the gate now holds: after an
+	// acknowledged push, the generation of the snapshot it was built from;
+	// after a re-push skipped because the gate already holds that state,
+	// the snapshot's; and once the gate is verifiably not running (every
+	// gated shed then has no network), the catalog's current one. A gate
+	// whose stop is not verified reports nothing. nil: none told. Called
+	// with the supervisor's lock held: it must not block or call back into
+	// the supervisor.
+	Applied func(gen uint64)
 	// Logf logs (default: nothing).
 	Logf func(format string, args ...any)
 
@@ -183,6 +201,8 @@ type Config struct {
 	child func(p *os.Process, exited <-chan struct{}) process
 	// procAfterRead runs after each read of a process's file (tests).
 	procAfterRead func(pid int, file string)
+	// repushQueued runs in Repush before it takes the lock (tests).
+	repushQueued func()
 	// spawn starts the gate (default: exec, spawnGate).
 	spawn func(ctx context.Context, s *Supervisor, uid, gid uint32, token string) (*spawned, error)
 }
@@ -211,6 +231,12 @@ type Supervisor struct {
 	// results are the gate's answers per shed of the last acknowledged
 	// state.
 	results map[netip.Addr]gate.ShedResult
+	// excluded are the gated sheds the last acknowledged state left out
+	// (closed) because, with the organization's rule sets they name, the
+	// whole state is too large to send (plan 047 §3.3.8): by address, the
+	// incarnation left out. Every push tries the whole state first, and
+	// keeps them out only while it does not fit.
+	excluded map[netip.Addr]string
 	// logged keeps the warnings already logged (missing rule sets, refused
 	// policies), by shed incarnation, so a push repeats none.
 	logged map[string]bool
@@ -258,6 +284,10 @@ type running struct {
 	exited  <-chan struct{}
 	adopted bool
 	failed  bool
+	// acked is the digest of the sheds' states (stateDigest) this gate
+	// last acknowledged (nil: none yet): a re-push that builds the same is
+	// not sent.
+	acked *[32]byte
 }
 
 // spawned is a gate the supervisor started, before it connected to it: its
@@ -383,6 +413,9 @@ func (s *Supervisor) ShedState(addr netip.Addr, sh *config.Shed) (state, reason 
 	if !s.open.Load() || s.dirty {
 		return StateDown, "the gate does not hold this server's current state"
 	}
+	if inc, ok := s.excluded[addr]; ok && inc == s.incarnationLocked(addr) {
+		return StateDown, ReasonOrganizationTooLarge
+	}
 	r, ok := s.results[addr]
 	if !ok {
 		return StateDown, "the gate has no state for this shed"
@@ -413,7 +446,7 @@ func (s *Supervisor) Hold(ctx context.Context) (release func(), err error) {
 	s.pending++
 	healthy := s.g != nil && !s.g.failed && s.g.conn != nil && s.g.conn.Err() == nil
 	if !healthy || s.dirty || !s.open.Load() {
-		if err := s.syncLocked(ctx); err != nil {
+		if err := s.syncLocked(ctx, true); err != nil {
 			s.pending--
 			s.failLocked(err.Error())
 			return nil, unavailableErr(err)
@@ -1000,6 +1033,10 @@ func (s *Supervisor) resolveLocked() error {
 	s.clearMarkLocked()
 	if s.g == nil {
 		_ = removeRecord(s.cfg.RecordPath)
+		// Verifiably no gate of this server runs now: a generation fanned
+		// out while one was unresolved (which Repush did not report) is
+		// reported here, even with no gated shed left to push.
+		s.reportDownLocked()
 	}
 	return nil
 }
@@ -1023,7 +1060,7 @@ func (s *Supervisor) Replace(ctx context.Context, sheds map[netip.Addr]*config.S
 		s.desired = map[netip.Addr]*config.Shed{}
 	}
 	s.dirty = true
-	if err := s.syncLocked(ctx); err != nil {
+	if err := s.syncLocked(ctx, true); err != nil {
 		s.failLocked(err.Error())
 		return err
 	}
@@ -1050,7 +1087,9 @@ func (s *Supervisor) Add(ctx context.Context, addr netip.Addr, sh *config.Shed) 
 	prev, had := s.desired[addr]
 	s.desired[addr] = sh
 	s.dirty = true
-	err := s.syncLocked(ctx)
+	// An Add makes no new exclusion: a shed whose state does not fit is
+	// refused below (the exclusions already in force are kept).
+	err := s.syncLocked(ctx, false)
 	if err == nil {
 		return nil
 	}
@@ -1133,7 +1172,7 @@ func (s *Supervisor) Remove(ctx context.Context, addr netip.Addr) error {
 	if !mayHold && !s.dirty {
 		return nil
 	}
-	err := s.syncLocked(ctx)
+	err := s.syncLocked(ctx, true)
 	if err == nil {
 		return nil
 	}
@@ -1149,7 +1188,9 @@ func (s *Supervisor) Remove(ctx context.Context, addr netip.Addr) error {
 
 // syncLocked makes the gate hold desired: with no shed it stops the gate;
 // otherwise it starts one if none runs and pushes the whole state.
-func (s *Supervisor) syncLocked(ctx context.Context) error {
+// mayExclude lets the push leave out the sheds that name organization rule
+// sets when the whole state is too large (buildLocked).
+func (s *Supervisor) syncLocked(ctx context.Context, mayExclude bool) error {
 	// A caller's cancel (a client gone, the server stopping) never reaches
 	// the gate (plan 043 Q2, plan 045): a call cut off halfway leaves what
 	// the gate holds unknown, and the gate would be stopped as a failed one,
@@ -1171,14 +1212,14 @@ func (s *Supervisor) syncLocked(ctx context.Context) error {
 	}
 	if s.g == nil || s.g.failed || s.g.conn == nil || s.g.conn.Err() != nil {
 		// Check that the state can be sent before starting a gate for it.
-		if _, err := s.cfg.BuildState(s.cfg.Rules.Snapshot(), 0, s.gen+1, s.stateSheds()); err != nil {
+		if _, _, err := s.buildLocked(s.cfg.Rules.Snapshot(), 0, s.gen+1, s.stateSheds(), mayExclude); err != nil {
 			return err
 		}
 		if err := s.ensureLocked(ctx); err != nil {
 			return err
 		}
 	}
-	return s.pushLocked(ctx)
+	return s.pushLocked(ctx, mayExclude)
 }
 
 // stateSheds lists desired for BuildSetState.
@@ -1200,20 +1241,26 @@ func (s *Supervisor) stateSheds() []control.StateShed {
 // earlier server) is answered once by reading the gate's generation and
 // sending again. Every shed's policy, in each attempt, is resolved from one
 // snapshot of the rule-set catalog, taken here: a change to the catalog
-// while the push is under way is never half sent.
-func (s *Supervisor) pushLocked(ctx context.Context) error {
-	snap := s.cfg.Rules.Snapshot()
-	sheds := s.stateSheds()
+// while the push is under way is never half sent. The acknowledgement
+// reports that snapshot's generation (Config.Applied).
+func (s *Supervisor) pushLocked(ctx context.Context, mayExclude bool) error {
+	return s.pushStateLocked(ctx, s.cfg.Rules.Snapshot(), s.stateSheds(), mayExclude)
+}
+
+// pushStateLocked is pushLocked for the snapshot snap and the sheds sheds
+// (stateSheds) its caller has already taken.
+func (s *Supervisor) pushStateLocked(ctx context.Context, snap *netrules.Snapshot, sheds []control.StateShed, mayExclude bool) error {
 	for attempt := 0; ; attempt++ {
 		gen := s.gen + 1
 		var built *control.BuiltState
+		var excluded map[netip.Addr]bool
 		pctx, cancel := context.WithTimeout(ctx, s.cfg.AckTimeout)
 		res, err := s.g.conn.SetState(pctx, func(id uint64) ([]byte, *control.SetStateParams, error) {
-			b, err := s.cfg.BuildState(snap, id, gen, sheds)
+			b, out, err := s.buildLocked(snap, id, gen, sheds, mayExclude)
 			if err != nil {
 				return nil, nil, err
 			}
-			built = b
+			built, excluded = b, out
 			s.gen = gen
 			// Sent from here on: until it is answered the gate may hold
 			// any of these.
@@ -1245,10 +1292,167 @@ func (s *Supervisor) pushLocked(ctx context.Context) error {
 			}
 			return err
 		}
-		s.acknowledged(built, res)
+		s.acknowledged(built, res, excluded, snap.Gen)
 		s.reportPushedLocked(sheds, built, res)
 		s.reportHeldLocked(ctx, built)
 		return nil
+	}
+}
+
+// ReasonOrganizationTooLarge is ShedState's reason for a gated shed left
+// out of the gate's state (closed) because, with the organization's rule
+// sets it names, the whole state is too large to send.
+const ReasonOrganizationTooLarge = "the organization's rule sets do not fit in the gate's state"
+
+// buildLocked builds the state for sheds from snap (Config.BuildState),
+// and returns the addresses it left out with it (nil: none). When the
+// whole state is too large to send, it is built again without the sheds
+// that name organization rule sets (plan 047 §3.3.8): they are closed and
+// the rest is sent. With mayExclude unset (an Add) only the incarnations
+// already left out (excluded: every push keeps them out until the whole
+// state fits again) are left out again: an Add makes no new exclusion, so a
+// shed it adds that does not fit is refused. A state still too large
+// without them is too large: the error is returned, as for any push.
+func (s *Supervisor) buildLocked(snap *netrules.Snapshot, id, gen uint64, sheds []control.StateShed, mayExclude bool) (*control.BuiltState, map[netip.Addr]bool, error) {
+	b, err := s.cfg.BuildState(snap, id, gen, sheds)
+	var tooLarge *control.StateTooLargeError
+	if err == nil || !errors.As(err, &tooLarge) {
+		return b, nil, err
+	}
+	out := map[netip.Addr]bool{}
+	rest := make([]control.StateShed, 0, len(sheds))
+	for _, st := range sheds {
+		if st.Shed != nil && len(st.Shed.NetworkRulesOrganization) > 0 && (mayExclude || s.wasExcludedLocked(st.Addr, st.Shed)) {
+			out[st.Addr] = true
+			continue
+		}
+		rest = append(rest, st)
+	}
+	if len(out) == 0 {
+		return nil, nil, err
+	}
+	b, rerr := s.cfg.BuildState(snap, id, gen, rest)
+	if rerr != nil {
+		return nil, nil, rerr
+	}
+	return b, out, nil
+}
+
+// wasExcludedLocked reports whether the state the gate holds left out the
+// incarnation sh of the shed at addr.
+func (s *Supervisor) wasExcludedLocked(addr netip.Addr, sh *config.Shed) bool {
+	inc, ok := s.excluded[addr]
+	return ok && inc == incarnation(sh)
+}
+
+// stateDigest is a digest of the sheds' states a set_state carries
+// (everything but its id and generation): two pushes with the same digest
+// would leave the gate holding the same. ok is false when a state does not
+// encode (never the case for a state that was sent).
+func stateDigest(sheds map[netip.Addr]gate.ShedState) (sum [32]byte, ok bool) {
+	addrs := slices.SortedFunc(maps.Keys(sheds), netip.Addr.Compare)
+	h := sha256.New()
+	for _, a := range addrs {
+		raw, err := json.Marshal(sheds[a])
+		if err != nil {
+			return sum, false
+		}
+		fmt.Fprintf(h, "%s %d\n", a, len(raw))
+		h.Write(raw)
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, true
+}
+
+// reportLocked tells Config.Applied that generation gen is held (0, a
+// catalog with no fan-out, is never told).
+func (s *Supervisor) reportLocked(gen uint64) {
+	if gen != 0 && s.cfg.Applied != nil {
+		s.cfg.Applied(gen)
+	}
+}
+
+// reportDownLocked reports the catalog's current generation when no gate
+// of this server runs, verifiably (none it runs, and none unresolved):
+// every gated shed then has no network, whatever the rules.
+func (s *Supervisor) reportDownLocked() {
+	if s.g != nil || s.unresolvedLocked() || s.cfg.Applied == nil {
+		return
+	}
+	s.reportLocked(s.cfg.Rules.Snapshot().Gen)
+}
+
+// Repush pushes the running gated sheds' state again, built from a new
+// snapshot of the rule-set catalog: the fan-out of a change of the rules
+// from the account service (plan 047 §3.3.8), which the Firecracker
+// backend's RulesChanged runs in its own goroutine. It never adds or
+// removes a shed: the sheds are the ones Add, Remove and Replace gave,
+// read under the supervisor's lock with each one's record (its
+// incarnation) as they gave it, so it cannot undo a removal or push a
+// shed's earlier incarnation, whenever it runs. It takes no lock but the
+// supervisor's.
+//
+// A state equal to the one the gate last acknowledged is not sent, and the
+// snapshot's generation is reported. When the whole state is too large,
+// the sheds that name organization rule sets are left out (closed) and the
+// rest is pushed; a gate that does not acknowledge, or a state still too
+// large without them, is failed (failLocked), as any push is. A gate that
+// is not running and healthy is left to the restarter, whose push reports
+// the generation it is built from; one verifiably stopped reports the
+// current generation now. Nothing is done once the server is stopping.
+func (s *Supervisor) Repush(ctx context.Context) {
+	if s.closing.Load() {
+		return
+	}
+	if s.cfg.repushQueued != nil {
+		s.cfg.repushQueued()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stoppingLocked() {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	healthy := s.g != nil && !s.g.failed && s.g.conn != nil && s.g.conn.Err() == nil
+	switch {
+	case s.unresolvedLocked():
+		// An earlier gate may hold any state: nothing is reported until
+		// the restarter has resolved it (resolveLocked reports when no gate
+		// runs) and pushed.
+		return
+	case !healthy:
+		s.reportDownLocked()
+		return
+	case len(s.desired) == 0 && s.pending == 0:
+		// No gated shed runs, and nothing is pushed. A gate known to hold
+		// no shed's policy has nothing to change; one that may hold some
+		// (an adopted gate before its first state) reports when it is
+		// given one or stopped.
+		if !s.holdsAll && len(s.holds) == 0 {
+			s.reportLocked(s.cfg.Rules.Snapshot().Gen)
+		}
+		return
+	}
+	snap := s.cfg.Rules.Snapshot()
+	sheds := s.stateSheds()
+	if s.g.acked != nil && !s.dirty && !s.holdsAll && s.open.Load() {
+		b, excluded, err := s.buildLocked(snap, 0, s.gen+1, sheds, true)
+		if err == nil {
+			if sum, ok := stateDigest(b.Params.Sheds); ok && sum == *s.g.acked {
+				// The gate holds this state already: what each shed's
+				// state carries (its gate credentials) is held as it was
+				// acknowledged.
+				s.setExcludedLocked(excluded)
+				s.reportPushedLocked(sheds, b, &control.SetStateResult{Sheds: s.results})
+				s.reportLocked(snap.Gen)
+				return
+			}
+		}
+		// A build that fails fails again in the push below, which handles
+		// it as any push does.
+	}
+	if err := s.pushStateLocked(ctx, snap, sheds, true); err != nil {
+		s.failLocked(err.Error())
 	}
 }
 
@@ -1313,8 +1517,10 @@ func (s *Supervisor) reportHeldLocked(ctx context.Context, b *control.BuiltState
 	}
 }
 
-// acknowledged records an acknowledged state and opens the gated sheds.
-func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateResult) {
+// acknowledged records an acknowledged state, built from a snapshot of
+// generation rulesGen with the sheds at excluded left out, opens the gated
+// sheds and reports the generation.
+func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateResult, excluded map[netip.Addr]bool, rulesGen uint64) {
 	s.holds = map[netip.Addr]bool{}
 	for addr := range b.Params.Sheds {
 		s.holds[addr] = true
@@ -1322,6 +1528,11 @@ func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateRe
 	s.holdsAll = false
 	s.results = maps.Clone(res.Sheds)
 	s.dirty = false
+	s.g.acked = nil
+	if sum, ok := stateDigest(b.Params.Sheds); ok {
+		s.g.acked = &sum
+	}
+	s.setExcludedLocked(excluded)
 	// Each is logged once per shed incarnation (its name and creation time,
 	// R7): a push, a restart of the gate or a stop and start of the shed
 	// repeats none; a shed deleted and created again under the same name
@@ -1355,6 +1566,25 @@ func (s *Supervisor) acknowledged(b *control.BuiltState, res *control.SetStateRe
 	}
 	s.open.Store(true)
 	s.cfg.OnOpen()
+	s.reportLocked(rulesGen)
+}
+
+// setExcludedLocked records the sheds the state the gate holds left out
+// (buildLocked), each logged once per incarnation.
+func (s *Supervisor) setExcludedLocked(excluded map[netip.Addr]bool) {
+	s.excluded = nil
+	for addr := range excluded {
+		if s.excluded == nil {
+			s.excluded = map[netip.Addr]string{}
+		}
+		inc := s.incarnationLocked(addr)
+		s.excluded[addr] = inc
+		key := "excluded\x00" + addr.String() + "\x00" + inc
+		if !s.logged[key] {
+			s.logged[key] = true
+			s.logf("ERROR: network: gated shed %s is closed: %s (the whole state is over the gate's message limit with them); it stays closed until the state fits again", s.nameLocked(addr), ReasonOrganizationTooLarge)
+		}
+	}
 }
 
 // nameLocked is the name of the desired shed at addr ("" when none is).
@@ -1368,7 +1598,12 @@ func (s *Supervisor) nameLocked(addr netip.Addr) string {
 // incarnationLocked identifies the desired shed at addr across its stops
 // and starts: its name and creation time.
 func (s *Supervisor) incarnationLocked(addr netip.Addr) string {
-	sh := s.desired[addr]
+	return incarnation(s.desired[addr])
+}
+
+// incarnation identifies sh across its stops and starts: its name and
+// creation time ("" for none).
+func incarnation(sh *config.Shed) string {
 	if sh == nil {
 		return ""
 	}
@@ -1395,6 +1630,10 @@ func (s *Supervisor) failLocked(reason string) {
 		if err := s.stopLocked(reason); err != nil {
 			s.logf("ERROR: gate: %v", err)
 		}
+	} else {
+		// None runs (one could not be started): the gated sheds have no
+		// network.
+		s.reportDownLocked()
 	}
 	if !s.upSince.IsZero() && time.Since(s.upSince) >= stableAfter {
 		s.attempts = 0
@@ -1426,12 +1665,16 @@ func (s *Supervisor) stopLocked(reason string) error {
 	s.holds = map[netip.Addr]bool{}
 	s.holdsAll = false
 	s.results = nil
+	s.excluded = nil
 	s.open.Store(false)
 	if !s.unresolvedLocked() {
 		if err := removeRecord(s.cfg.RecordPath); err != nil {
 			s.logf("Warning: gate: remove the record: %v", err)
 		}
 	}
+	// Verifiably gone: no gated shed has a network until a gate holds a
+	// state again.
+	s.reportDownLocked()
 	return nil
 }
 
@@ -1496,7 +1739,7 @@ func (s *Supervisor) restarter() {
 		default:
 			// Bounded by its steps' own limits (syncLocked takes no
 			// deadline from its caller).
-			err := s.syncLocked(context.Background())
+			err := s.syncLocked(context.Background(), true)
 			if err != nil {
 				s.failLocked(err.Error())
 			} else {

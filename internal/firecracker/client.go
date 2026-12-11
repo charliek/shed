@@ -109,6 +109,11 @@ type Client struct {
 	// gcred is its sheds' gate credentials and CAs (plan 045; nil in a
 	// zero-value Client: none).
 	gcred *lifecycle.Manager
+	// rulesApplied reports the fan-out generations of the rules this
+	// backend acknowledged (plan 047 §3.3.8; nil: none told), and repush
+	// runs the re-pushes the publication hook asks for (RulesChanged).
+	rulesApplied backend.RulesApplied
+	repush       rulesRepush
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
 	// procRoot is where the network policy reads this server's VM processes
@@ -132,8 +137,9 @@ type Client struct {
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
 
 // NewClient creates a new Firecracker client whose sheds' rule sets are
-// resolved through rules.
-func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, bridge *plugin.Bridge) (*Client, error) {
+// resolved through rules, and that reports to applied each fan-out
+// generation of the rules its gate acknowledged (nil: none told).
+func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, applied backend.RulesApplied, bridge *plugin.Bridge) (*Client, error) {
 	if rules == nil {
 		return nil, errors.New("firecracker client: no rule-set catalog")
 	}
@@ -162,6 +168,8 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, ru
 	}
 	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway(), egress)
 	client.gcred = newGateCredentials(client)
+	// Before the gate supervisor is built: it reports to it.
+	client.rulesApplied = applied
 	client.gate = newGate(client, netMgr.Gateway(), egress)
 
 	// Load existing instances to populate CID and IP maps
@@ -402,6 +410,17 @@ func (c *Client) Close() error {
 	closeP9ServerSet(servers)
 
 	c.credMgr.Close()
+	// No re-push starts from here on. One under way is not waited for: a
+	// re-push stuck in a slow set_state (bounded by the gate's
+	// acknowledgement timeout) can outlast the gate supervisor's Close,
+	// which waits CloseWait at most for the supervisor's lock. That is
+	// harmless: the gate keeps whatever state it then holds, as it does
+	// across every stop (plan 043 Q2), and the next server adopts it and
+	// pushes its own. The re-push's report comes only from an acknowledged
+	// state (or a gate verifiably stopped), so it is true whenever it lands;
+	// it only moves the revision in force this process keeps in memory, and
+	// the process's exit ends the re-push.
+	c.closeRepush()
 	// The gate-credential work ends first: nothing is asked or applied
 	// after it, and a fail-closed push or close under way (an owner
 	// change) runs to its end before the gate is left to the next server.
