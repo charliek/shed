@@ -151,6 +151,7 @@ func TestServerAddPrintsUser(t *testing.T) {
 		// The entry's endpoint is built from the HTTP port the server
 		// reports (infoHandler: 8080).
 		want := "✓ Added server test-server (http://127.0.0.1:8080)\n" +
+			"  No credential (auth.mode: open)\n" +
 			"  Set as default server\n"
 		if !strings.HasSuffix(out, want) {
 			t.Errorf("add output:\n%s\nwant it to end with:\n%s", out, want)
@@ -309,7 +310,7 @@ func TestServerListShowsUser(t *testing.T) {
 		namedImplicit := mtlsEntry(t, m, "named-implicit", m.credentialFor(t, "cli-key", "", farFromExpiry))
 		namedImplicit.User = testUser
 		putServerEntry(t, "named-implicit", namedImplicit)
-		putServerEntry(t, "plain", config.ServerEntry{Host: "127.0.0.1", HTTPPort: freeClosedPort(t), SSHPort: 2222})
+		putServerEntry(t, "plain", config.ServerEntry{Host: "127.0.0.1", HTTPPort: freeClosedPort(t), SSHPort: 2222, AuthMode: config.AuthModeOpen})
 		// A stored certificate for pat beside a row that records no user.
 		unrecorded := mtlsEntry(t, m, "unrecorded", m.credential(t, "cli-key", farFromExpiry))
 		unrecorded.User = ""
@@ -379,7 +380,8 @@ func TestServerListNeverShowsAnInvalidUser(t *testing.T) {
 		}
 		// Not mtls, and hand-edited to the text's own label.
 		putServerEntry(t, "plain-implicit", config.ServerEntry{
-			Host: "127.0.0.1", HTTPPort: freeClosedPort(t), SSHPort: 2222, User: serverUserImplicit})
+			Host: "127.0.0.1", HTTPPort: freeClosedPort(t), SSHPort: 2222, User: serverUserImplicit,
+			AuthMode: config.AuthModeOpen})
 		// Hand-edited to the text's own label beside the implicit user's
 		// certificate, which every entry may present: online, and still `-`
 		// (the recorded value is never the label), while the JSON says what
@@ -466,7 +468,7 @@ func TestServerListShowsTheUserARefreshRecorded(t *testing.T) {
 			name: "no auth mode yet",
 			entry: func(t *testing.T, m *mtlsServer) config.ServerEntry {
 				return config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: m.srv.URL,
-					TLSCertFingerprint: m.pin}
+					TLSCertFingerprint: m.pin, AuthMode: config.AuthModeMTLS}
 			},
 			issue: "",
 			want:  listWant{"(implicit)", "online", "", true},
@@ -679,7 +681,7 @@ func TestServerUserWritesNothing(t *testing.T) {
 		putServerEntry(t, "bare", config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: m.srv.URL,
 			TLSCertFingerprint: m.pin, AuthMode: config.AuthModeMTLS,
 			ClientCertFile: certPath, ClientKeyFile: keyPath, User: testUser})
-		putServerEntry(t, "plain", config.ServerEntry{Host: "127.0.0.1", HTTPPort: freeClosedPort(t), SSHPort: 2222})
+		putServerEntry(t, "plain", config.ServerEntry{Host: "127.0.0.1", HTTPPort: freeClosedPort(t), SSHPort: 2222, AuthMode: config.AuthModeOpen})
 		removeLocks(t)
 		if _, err := os.Stat(config.GetCredsDir()); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("test setup: the store exists (%v)", err)

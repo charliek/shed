@@ -391,10 +391,10 @@ func TestRoostAliasForNaming(t *testing.T) {
 		mine := shedServer(t, "web")
 		other := shedServer(t, "api")
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: mine.URL, SSHPort: 2222},
-			"mini4": {Host: "mini4", APIURL: other.URL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: mine.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
+			"bravo": {Host: "bravo.example.test", APIURL: other.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
-		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "mini3"); got != "shed-web" {
+		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "alpha"); got != "shed-web" {
 			t.Errorf("aliasFor = %q, want %q", got, "shed-web")
 		}
 	})
@@ -404,14 +404,14 @@ func TestRoostAliasForNaming(t *testing.T) {
 		mine := shedServer(t, "web")
 		other := shedServer(t, "web")
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: mine.URL, SSHPort: 2222},
-			"mini4": {Host: "mini4", APIURL: other.URL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: mine.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
+			"bravo": {Host: "bravo.example.test", APIURL: other.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
-		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "mini3"); got != "shed-mini3-web" {
-			t.Errorf("aliasFor = %q, want %q", got, "shed-mini3-web")
+		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "alpha"); got != "shed-alpha-web" {
+			t.Errorf("aliasFor = %q, want %q", got, "shed-alpha-web")
 		}
-		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "mini4"); got != "shed-mini4-web" {
-			t.Errorf("aliasFor from the other side = %q, want %q", got, "shed-mini4-web")
+		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "bravo"); got != "shed-bravo-web" {
+			t.Errorf("aliasFor from the other side = %q, want %q", got, "shed-bravo-web")
 		}
 	})
 
@@ -435,12 +435,12 @@ func TestRoostAliasForNaming(t *testing.T) {
 		t.Cleanup(func() { close(block) })
 		mine := shedServer(t, "web")
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: mine.URL, SSHPort: 2222},
-			"hung":  {Host: "hung", APIURL: hung.URL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: mine.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
+			"hung":  {Host: "hung.example.test", APIURL: hung.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
 
 		start := time.Now()
-		got := newAliasAttach(t).aliasFor(context.Background(), "web", "mini3")
+		got := newAliasAttach(t).aliasFor(context.Background(), "web", "alpha")
 		elapsed := time.Since(start)
 
 		if got != "shed-web" {
@@ -458,10 +458,10 @@ func TestRoostAliasForNaming(t *testing.T) {
 		deadURL := dead.URL
 		dead.Close() // nothing is listening there any more
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: mine.URL, SSHPort: 2222},
-			"gone":  {Host: "gone", APIURL: deadURL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: mine.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
+			"gone":  {Host: "gone.example.test", APIURL: deadURL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
-		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "mini3"); got != "shed-web" {
+		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "alpha"); got != "shed-web" {
 			t.Errorf("aliasFor = %q, want %q (a server that answers nothing makes nothing ambiguous)", got, "shed-web")
 		}
 	})
@@ -492,10 +492,10 @@ func TestShedNameIsAmbiguousDoesNotRaceOnTheConfig(t *testing.T) {
 	dead := shedServer(t, "web")
 	deadURL := dead.URL
 	dead.Close()
-	servers := map[string]config.ServerEntry{"mini3": {Host: "mini3", APIURL: deadURL, SSHPort: 2222}}
+	servers := map[string]config.ServerEntry{"alpha": {Host: "alpha.example.test", APIURL: deadURL, SSHPort: 2222, AuthMode: config.AuthModeOpen}}
 	for i := range 4 {
 		servers[fmt.Sprintf("other%d", i)] = config.ServerEntry{
-			Host: fmt.Sprintf("other%d", i), APIURL: deadURL, SSHPort: 2222,
+			Host: fmt.Sprintf("other%d.example.test", i), APIURL: deadURL, SSHPort: 2222, AuthMode: config.AuthModeOpen,
 		}
 	}
 	clientConfig = &config.ClientConfig{Servers: servers}
@@ -514,7 +514,7 @@ func TestShedNameIsAmbiguousDoesNotRaceOnTheConfig(t *testing.T) {
 			// also takes.
 			configMu.Lock()
 			clientConfig.Servers[fmt.Sprintf("churn%d", i%4)] = config.ServerEntry{
-				Host: "churn", APIURL: deadURL, SSHPort: 2222,
+				Host: "churn.example.test", APIURL: deadURL, SSHPort: 2222, AuthMode: config.AuthModeOpen,
 			}
 			configMu.Unlock()
 		}
@@ -522,7 +522,7 @@ func TestShedNameIsAmbiguousDoesNotRaceOnTheConfig(t *testing.T) {
 	t.Cleanup(func() { close(stop); <-done })
 
 	for range 10 {
-		shedNameIsAmbiguous("web", "mini3")
+		shedNameIsAmbiguous("web", "alpha")
 	}
 }
 
@@ -530,7 +530,7 @@ func TestShedNameIsAmbiguousDoesNotRaceOnTheConfig(t *testing.T) {
 // found: the ambiguity probe answers over a network under a two-second budget,
 // so its answer is not the same twice, and an alias derived from it afresh on
 // every attach flips. The run that timed out minted `shed-web`; the next run,
-// with a fast answer, would mint `shed-mini3-web` — two `Host` entries and two
+// with a fast answer, would mint `shed-alpha-web` — two `Host` entries and two
 // saved roost hosts for one shed.
 //
 // The fix is STABILITY, not a more reliable probe: an alias this shed already
@@ -539,15 +539,15 @@ func TestShedNameIsAmbiguousDoesNotRaceOnTheConfig(t *testing.T) {
 // both that the existing alias is kept and (through noProbeServer) that no
 // probe was made at all.
 func TestRoostAliasIsStableAcrossRuns(t *testing.T) {
-	// ambiguousConfig makes "web" ambiguous across mini3 and mini4, so any
+	// ambiguousConfig makes "web" ambiguous across alpha and bravo, so any
 	// case that reached the probe would come back qualified.
 	ambiguousConfig := func(t *testing.T) {
 		t.Helper()
 		mine := noProbeServer(t)
 		other := noProbeServer(t)
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: mine.URL, SSHPort: 2222},
-			"mini4": {Host: "mini4", APIURL: other.URL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: mine.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
+			"bravo": {Host: "bravo.example.test", APIURL: other.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
 	}
 
@@ -556,9 +556,9 @@ func TestRoostAliasIsStableAcrossRuns(t *testing.T) {
 		ambiguousConfig(t)
 		a := newAliasAttach(t)
 		// What attach #1 wrote after its probe timed out.
-		writeTestFile(t, a.sshConfigPath, "Host shed-web\n  HostName mini3\n  User web\n", 0o600)
+		writeTestFile(t, a.sshConfigPath, "Host shed-web\n  HostName alpha.example.test\n  User web\n", 0o600)
 
-		if got := a.aliasFor(context.Background(), "web", "mini3"); got != "shed-web" {
+		if got := a.aliasFor(context.Background(), "web", "alpha"); got != "shed-web" {
 			t.Errorf("aliasFor = %q, want the alias this shed already has (%q)", got, "shed-web")
 		}
 	})
@@ -568,13 +568,13 @@ func TestRoostAliasIsStableAcrossRuns(t *testing.T) {
 		// Only one server, so the probe would say "unambiguous" and mint the
 		// short form — undoing the qualified alias an earlier run wrote.
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: noProbeServer(t).URL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: noProbeServer(t).URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
 		a := newAliasAttach(t)
-		writeTestFile(t, a.sshConfigPath, "Host shed-mini3-web\n  HostName mini3\n  User web\n", 0o600)
+		writeTestFile(t, a.sshConfigPath, "Host shed-alpha-web\n  HostName alpha.example.test\n  User web\n", 0o600)
 
-		if got := a.aliasFor(context.Background(), "web", "mini3"); got != "shed-mini3-web" {
-			t.Errorf("aliasFor = %q, want %q", got, "shed-mini3-web")
+		if got := a.aliasFor(context.Background(), "web", "alpha"); got != "shed-alpha-web" {
+			t.Errorf("aliasFor = %q, want %q", got, "shed-alpha-web")
 		}
 	})
 
@@ -583,13 +583,13 @@ func TestRoostAliasIsStableAcrossRuns(t *testing.T) {
 		ambiguousConfig(t)
 		a := newAliasAttach(t)
 		// A machine that already has the duplication this fix prevents. The
-		// qualified one can only ever have meant mini3's web; the short one
-		// may belong to mini4's.
+		// qualified one can only ever have meant alpha's web; the short one
+		// may belong to bravo's.
 		writeTestFile(t, a.sshConfigPath,
-			"Host shed-web\n  HostName mini4\n\nHost shed-mini3-web\n  HostName mini3\n", 0o600)
+			"Host shed-web\n  HostName bravo.example.test\n\nHost shed-alpha-web\n  HostName alpha.example.test\n", 0o600)
 
-		if got := a.aliasFor(context.Background(), "web", "mini3"); got != "shed-mini3-web" {
-			t.Errorf("aliasFor = %q, want the unambiguous %q", got, "shed-mini3-web")
+		if got := a.aliasFor(context.Background(), "web", "alpha"); got != "shed-alpha-web" {
+			t.Errorf("aliasFor = %q, want the unambiguous %q", got, "shed-alpha-web")
 		}
 	})
 
@@ -605,7 +605,7 @@ func TestRoostAliasIsStableAcrossRuns(t *testing.T) {
 			sshConfigPath: filepath.Join(t.TempDir(), "config"), // never written
 		}
 
-		if got := a.aliasFor(context.Background(), "web", "mini3"); got != "shed-web" {
+		if got := a.aliasFor(context.Background(), "web", "alpha"); got != "shed-web" {
 			t.Errorf("aliasFor = %q, want the alias roost already has saved (%q)", got, "shed-web")
 		}
 	})
@@ -615,13 +615,13 @@ func TestRoostAliasIsStableAcrossRuns(t *testing.T) {
 		mine := shedServer(t, "web")
 		other := shedServer(t, "web")
 		clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-			"mini3": {Host: "mini3", APIURL: mine.URL, SSHPort: 2222},
-			"mini4": {Host: "mini4", APIURL: other.URL, SSHPort: 2222},
+			"alpha": {Host: "alpha.example.test", APIURL: mine.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
+			"bravo": {Host: "bravo.example.test", APIURL: other.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		}}
 		// Empty ssh config, no roostctl: the probe is the only thing left to
 		// answer, and it must still be asked.
-		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "mini3"); got != "shed-mini3-web" {
-			t.Errorf("aliasFor = %q, want the probe's answer %q", got, "shed-mini3-web")
+		if got := newAliasAttach(t).aliasFor(context.Background(), "web", "alpha"); got != "shed-alpha-web" {
+			t.Errorf("aliasFor = %q, want the probe's answer %q", got, "shed-alpha-web")
 		}
 	})
 }

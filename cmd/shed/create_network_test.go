@@ -48,7 +48,7 @@ func runCreateNetwork(t *testing.T, f *fakeCreateServer, network string) error {
 		}
 	})
 	clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-		"fake": {Host: "127.0.0.1", APIURL: f.URL},
+		"fake": {Host: "127.0.0.1", APIURL: f.URL, AuthMode: config.AuthModeOpen},
 	}}
 	serverFlag = "fake"
 	if err := createCmd.Flags().Set("network", network); err != nil {

@@ -75,7 +75,7 @@ func TestComputeRefusalWords(t *testing.T) {
 				_, _ = w.Write(body)
 			}))
 			defer srv.Close()
-			_, err := newAPIClient(srv.URL, "", "", DefaultTimeout).ExtendShed("widgets", config.ExtendShedRequest{Hours: 6})
+			_, err := newAPIClient(srv.URL, "", DefaultTimeout).ExtendShed("widgets", config.ExtendShedRequest{Hours: 6})
 			var se *apiStatusError
 			if !errors.As(err, &se) || se.Status != tc.status || se.Code != tc.code || !strings.HasPrefix(err.Error(), tc.words) {
 				t.Fatalf("JSON answer: %v, want it to start %q", err, tc.words)
@@ -349,7 +349,7 @@ func TestExtendRetriesWithOneID(t *testing.T) {
 		_, _ = w.Write([]byte(`{"name":"widgets","status":"running"}`))
 	}))
 	defer srv.Close()
-	c := newAPIClient(srv.URL, "", "", DefaultTimeout)
+	c := newAPIClient(srv.URL, "", DefaultTimeout)
 	rid := newRequestID()
 	shed, err := extendWithRetry(c, "widgets", 6, rid, time.Millisecond)
 	if err != nil || shed == nil || shed.Name != "widgets" {
@@ -370,7 +370,7 @@ func TestExtendRetriesWithOneID(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"code":"LEASE_AT_CAP","message":"m"}}`))
 	}))
 	defer refuse.Close()
-	if _, err := extendWithRetry(newAPIClient(refuse.URL, "", "", DefaultTimeout), "widgets", 6, rid, time.Millisecond); err == nil || len(ids) != 1 {
+	if _, err := extendWithRetry(newAPIClient(refuse.URL, "", DefaultTimeout), "widgets", 6, rid, time.Millisecond); err == nil || len(ids) != 1 {
 		t.Fatalf("a refusal: %v after %d sends", err, len(ids))
 	}
 }

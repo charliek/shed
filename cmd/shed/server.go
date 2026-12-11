@@ -33,12 +33,13 @@ var serverAddCmd = &cobra.Command{
 	Long: `Add a new shed server by hostname or IP address.
 
 First contact is over SSH. The command captures and pins the server's SSH host
-key (~/.shed/known_hosts), then mints a credential over the reserved _bootstrap
-SSH channel — a control token in auth.mode: token, a client certificate in
-auth.mode: mtls — and verifies the resulting endpoint before saving the entry.
+key (~/.shed/known_hosts), then enrols a client certificate over the reserved
+_bootstrap SSH channel (auth.mode: mtls) and verifies the resulting endpoint
+before saving the entry with auth_mode: mtls.
 
 An auth.mode: open server, which issues no credential, is added over HTTP
-(--port, or --https-port/--secure for TLS). So is a server whose SSH port cannot
+(--port, or --https-port/--secure for TLS) with auth_mode: open: the entry
+presents nothing. So is a server whose SSH port cannot
 be reached at all — but only if it reports auth.mode: open, since a server that
 issues credentials over SSH cannot be added without reaching it.
 
@@ -309,7 +310,7 @@ func confirmTLSCert(fingerprint, expected string, trustOnFirstUse, interactive, 
 
 // defaultAddHTTPSPort is the TLS port `shed server add` falls back to — and the
 // port `--secure` bootstraps against — when no --https-port is given. It mirrors
-// the server's token-mode default; kept as a var so tests can point the
+// the server's https_port default; kept as a var so tests can point the
 // fallback at a test server.
 var defaultAddHTTPSPort = 8443
 
@@ -338,7 +339,7 @@ func bootstrapTLSClient(host string, httpsPort int) (client *APIClient, apiURL, 
 	if verboseLevel > 0 {
 		fmt.Printf("Connecting to %s (TLS, pinned)...\n", apiURL)
 	}
-	return newAPIClient(apiURL, "", fp, DefaultTimeout), apiURL, fp, nil
+	return newAPIClient(apiURL, fp, DefaultTimeout), apiURL, fp, nil
 }
 
 // selectAddTransport chooses how `shed server add` reaches the server over HTTP
@@ -352,8 +353,8 @@ func bootstrapTLSClient(host string, httpsPort int) (client *APIClient, apiURL, 
 //
 //   - --https-port N  → pinned TLS on N.
 //   - --secure        → pinned TLS on the default secure port.
-//   - (default)       → try plain HTTP; if it is refused (a TLS-only
-//     token-mode server serves no plain-HTTP listener), auto-retry pinned TLS
+//   - (default)       → try plain HTTP; if it is refused (a server
+//     behind TLS serves no plain-HTTP listener), auto-retry pinned TLS
 //     on the default secure port before giving up.
 func selectAddTransport(host string) (client *APIClient, apiURL, fingerprint string, info *config.ServerInfo, err error) {
 	switch {
@@ -375,7 +376,7 @@ func selectAddTransport(host string) (client *APIClient, apiURL, fingerprint str
 		if !isUnreachableErr(perr) {
 			return nil, "", "", nil, fmt.Errorf("failed to get server info over plain HTTP: %w", perr)
 		}
-		// Plain HTTP is unreachable — likely a TLS-only token-mode server.
+		// Plain HTTP is unreachable — likely a TLS-only server.
 		// Auto-retry pinned TLS on the default secure port before surfacing an error.
 		if !jsonFlag {
 			fmt.Fprintf(os.Stderr, "Plain HTTP on %s:%d is unreachable; trying secure TLS on :%d...\n", host, serverAddPort, defaultAddHTTPSPort)
@@ -496,8 +497,8 @@ const (
 	// serverUserImplicit: the entry records no user and its stored
 	// certificate is the implicit user's (a server with no user list).
 	serverUserImplicit = "(implicit)"
-	// serverUserNone: no user to show — not an mtls entry (plain HTTP, or a
-	// control token), no certificate on file, one that cannot be read or that
+	// serverUserNone: no user to show — not an mtls entry (an open entry, or
+	// one this client refuses), no certificate on file, one that cannot be read or that
 	// the CLI refuses, a recorded user that is not a valid user name, or a
 	// row that could not be read again.
 	serverUserNone = "-"
@@ -784,7 +785,7 @@ func runServerUpdate(cmd *cobra.Command, args []string) error {
 
 	// Write only the pin, onto whatever the entry currently is — not the whole
 	// `entry` snapshot read above. A credential refresh in another process may
-	// have rewritten this row's token or certificate paths since; re-pinning
+	// have rewritten this row's certificate paths since; re-pinning
 	// must not roll those back.
 	//
 	// The row must still be there, and still be the same server, in the config

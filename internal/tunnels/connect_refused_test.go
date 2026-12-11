@@ -2,11 +2,13 @@ package tunnels
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -77,6 +79,14 @@ func TestRefusalBeforeTheAttemptCheckStopsTheAttempt(t *testing.T) {
 		{"refused after capture, before the first attempt", 1, 0},
 		{"refused after this call's re-mint, before its retry", 2, 1},
 	}
+	// The server asks for no certificate; the two only have to be presentable.
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert0, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	cert1, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
 	for _, w := range windows {
 		for _, cl := range calls {
 			t.Run(w.name+"/"+cl.name, func(t *testing.T) {
@@ -88,6 +98,8 @@ func TestRefusalBeforeTheAttemptCheckStopsTheAttempt(t *testing.T) {
 				}))
 				srv.Listener = acceptCounting{Listener: srv.Listener, n: &accepted}
 				srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+				// It asks for a client certificate, as a shed-server does.
+				srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
 				srv.StartTLS()
 				t.Cleanup(srv.Close)
 				target := ConnectTarget{Addr: srv.Listener.Addr().String(), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
@@ -96,10 +108,10 @@ func TestRefusalBeforeTheAttemptCheckStopsTheAttempt(t *testing.T) {
 				// the retry (this call's own re-mint); every other re-mint is
 				// another call's, refused.
 				var mints atomic.Int32
-				src := clienttoken.New(clienttoken.TokenCredential("tok-0", time.Now().Add(24*time.Hour)),
+				src := clienttoken.New(clienttoken.MTLSCredential(cert0, time.Now().Add(24*time.Hour)),
 					func() (clienttoken.Credential, error) {
 						if mints.Add(1) == 1 && w.refuseOn == 2 {
-							return clienttoken.TokenCredential("tok-1", time.Now().Add(24*time.Hour)), nil
+							return clienttoken.MTLSCredential(cert1, time.Now().Add(24*time.Hour)), nil
 						}
 						return clienttoken.Credential{}, refusal{}
 					})

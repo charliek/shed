@@ -106,7 +106,9 @@ func TestAttachPlainTmuxArgvGolden(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(config.SessionsResponse{})
 				}))
 				t.Cleanup(srv.Close)
-				entry = &config.ServerEntry{Host: "mini3", APIURL: srv.URL, SSHPort: 2222}
+				open := *entry // the same host and port, so the golden argv holds
+				open.APIURL, open.AuthMode = srv.URL, config.AuthModeOpen
+				entry = &open
 				// listShedSessions (--new's existing-session check) resolves through
 				// NewAPIClientFromNamedEntry, which verifies "myserver" against the
 				// live clientConfig before it will use the name — wire up a matching

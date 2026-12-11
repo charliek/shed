@@ -380,6 +380,7 @@ func TestCredentialLessEntryRecordsItsFirstUser(t *testing.T) {
 	m := newMTLSServer(t)
 	putServerEntry(t, "srv", config.ServerEntry{
 		Host: "127.0.0.1", SSHPort: 2222, APIURL: m.srv.URL, TLSCertFingerprint: m.pin,
+		AuthMode: config.AuthModeMTLS,
 	})
 	stubBootstrap(func() sdk.Credential { return m.credential(t, "cli-key", farFromExpiry) })
 
@@ -462,7 +463,7 @@ func TestStoredCertificateRefusalSendsNothing(t *testing.T) {
 				t.Errorf("Status = %q, want refused", status)
 			}
 
-			target, err := connectTargetFromEntry(&e, "")
+			target, err := connectTargetFromEntry("srv", &e)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -566,6 +567,7 @@ func TestMintOnlyRefreshIsHeld(t *testing.T) {
 		entry := config.ServerEntry{
 			Host: "127.0.0.1", SSHPort: 2222,
 			APIURL: "https://localhost:18443", TLSCertFingerprint: m.pin, User: entryUser,
+			AuthMode: config.AuthModeMTLS,
 		}
 		putServerEntry(t, "dev-mtls", entry)
 		client := newAPIClientWithSource(entry.BaseURL(), entry.TLSCertFingerprint,
@@ -654,7 +656,7 @@ func TestMintOnlyRefreshIsHeld(t *testing.T) {
 		next := m.credential(t, "cli-key", farFromExpiry)
 		stubBootstrap(func() sdk.Credential { return next })
 		endpoint := config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222,
-			APIURL: "https://localhost:18443", TLSCertFingerprint: m.pin}
+			APIURL: "https://localhost:18443", TLSCertFingerprint: m.pin, AuthMode: config.AuthModeMTLS}
 		src := clienttoken.New(clienttoken.Credential{Mode: clienttoken.ModeMTLS},
 			controlCredentialRefresh(endpoint, "", "127.0.0.1"))
 		if err := refresh(src); err != nil {
@@ -938,7 +940,7 @@ func TestServerListShowsRefused(t *testing.T) {
 func TestTwoFirstEnrolmentsCannotBothWin(t *testing.T) {
 	cfgPath := testClientConfig(t)
 	m := newMTLSCredentialIssuer(t)
-	entry := config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: "https://localhost:18443", TLSCertFingerprint: m.pin}
+	entry := config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: "https://localhost:18443", TLSCertFingerprint: m.pin, AuthMode: config.AuthModeMTLS}
 	putServerEntry(t, "srv", entry)
 
 	patCred := m.credential(t, "cli-key", farFromExpiry)

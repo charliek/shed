@@ -145,7 +145,7 @@ func confirmCmdEnv(t *testing.T) (deletes *atomic.Int32) {
 	})
 	clientConfig = &config.ClientConfig{
 		DefaultServer: "fake",
-		Servers:       map[string]config.ServerEntry{"fake": {Host: "fake", APIURL: srv.URL, SSHPort: 2222}},
+		Servers:       map[string]config.ServerEntry{"fake": {Host: "fake.example.test", APIURL: srv.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen}},
 	}
 	serverFlag, jsonFlag = "fake", false
 	deleteForce, imageDeleteForce = false, false

@@ -83,19 +83,18 @@ const (
 	// authenticated with a key the entry does not use. Nothing is adopted or
 	// written (plan 037 P-a).
 	RefusedIssuedOtherKey
-	// RefusedIssuedTokenForKey: the entry has an identity_file, and the server
-	// issued a control token (a shed-server older than 0.10.0), which does not
-	// say which SSH key it was issued for. It is not used: the entry's API
-	// identity must be shown to be its key.
-	RefusedIssuedTokenForKey
-	// RefusedStoredTokenForKey: the entry has an identity_file and holds a
-	// stored control token (written before the identity_file was set). A
-	// token names no SSH key, so it is never presented for such an entry, and
-	// nothing is dialled with it; the entry must be enrolled again with its
-	// key. (RefusedIssuedTokenForKey is the newly issued case, whose remedy is
-	// to upgrade the server; this one's is the refetch, which says that
-	// itself when the server still issues tokens.)
-	RefusedStoredTokenForKey
+	// RefusedAuthModeUnknown: the entry records no auth mode this client can
+	// use (AuthMode: absent, a 0.9.x "token", or anything other than mtls and
+	// open). Nothing is dialled for it, and its old token fields are not read:
+	// the server and client versions do not match, and the entry is removed and
+	// added again (or, for an mtls server, refetched).
+	RefusedAuthModeUnknown
+	// RefusedMTLSUnpinned: the entry records auth_mode mtls but its control
+	// plane is not HTTPS with a pinned certificate
+	// (ServerEntry.PinnedHTTPS), so its certificate is never presented and
+	// nothing is sent without it. A refetch writes the endpoint and pin the
+	// server reports.
+	RefusedMTLSUnpinned
 )
 
 // EntryRefusedError refuses the use of a server entry, or a certificate issued
@@ -119,6 +118,9 @@ type EntryRefusedError struct {
 	IdentityFile string
 	EntryKey     string
 	IssuedKey    string
+	// AuthMode is the auth_mode the entry records, for RefusedAuthModeUnknown
+	// ("" when it records none).
+	AuthMode string
 }
 
 // EntryRefusal marks the error as a clienttoken.Refusal.
@@ -214,14 +216,19 @@ func (e *EntryRefusedError) Error() string {
 			"or Host *), and the server accepted one of those. Keep no other IdentityFile for %s in ~/.ssh/config, "+
 			"or make sure the server accepts the entry's own key, then retry.",
 			e.IssuedKey, e.Entry, e.IdentityFile, e.EntryKey, sdkbootstrap.SafeText(e.Host), sdkbootstrap.SafeText(e.Host))
-	case RefusedIssuedTokenForKey:
-		return fmt.Sprintf("the server issued a control token (it runs a shed-server older than 0.10.0), which does not "+
-			"say which SSH key it was issued for, and entry %q uses only its identity_file %q; nothing was saved. "+
-			"Upgrade the server to 0.10.0, then retry.", e.Entry, e.IdentityFile)
-	case RefusedStoredTokenForKey:
-		return fmt.Sprintf("entry %q cannot be used: it holds a control token, which does not say which SSH key it "+
-			"was issued for, and the entry uses only its identity_file %q; no request was sent. "+
-			"Enrol it again: %s", e.Entry, e.IdentityFile, suggestUpdate(e.Entry, updateRefetch))
+	case RefusedAuthModeUnknown:
+		// The name is the config's, shown inside quotes (plan 047 §2): a `\`
+		// or `"` in it is escaped first, then SafeText escapes each control
+		// character, once; other printable text is shown as it is.
+		return fmt.Sprintf("server entry \"%s\" records no auth mode this client can use (%s): "+
+			"the server and client versions do not match. "+
+			"Remove it and add it again: shed server remove NAME, then shed server add HOST --name NAME\n"+
+			"or, for a server that runs auth.mode: mtls, shed server update NAME --refetch",
+			quotedNameText(e.Entry), AuthModeShown(e.AuthMode))
+	case RefusedMTLSUnpinned:
+		return fmt.Sprintf("entry %q records auth_mode mtls but has no pinned https api_url, and a client certificate "+
+			"is presented only over pinned TLS; no request was sent. Enrol it again: %s",
+			e.Entry, suggestUpdate(e.Entry, updateRefetch))
 	default:
 		return fmt.Sprintf("entry %q cannot be used", e.Entry)
 	}
@@ -316,12 +323,23 @@ func suggestUpdate(entry string, form updateForm) string {
 		"(its name cannot be pasted safely as one word, so no command line is shown)", entry, form.args())
 }
 
-// StoredTokenRefusal is the refusal of an entry, named name, that has an
-// identity_file and a stored control token (RefusedStoredTokenForKey): every
-// reader that would present the stored token returns it instead, before any
-// client is built or anything is dialled.
-func StoredTokenRefusal(name string, e *ServerEntry) *EntryRefusedError {
-	return &EntryRefusedError{Entry: name, Kind: RefusedStoredTokenForKey, IdentityFile: e.IdentityFile}
+// AuthModeShown is how a refusal names an auth_mode value read from a
+// config entry or a bootstrap bundle: `auth_mode "<value>"` (quoted, so no
+// control character reaches the terminal), or `no auth_mode` when it is
+// absent.
+func AuthModeShown(mode string) string {
+	if mode == "" {
+		return "no auth_mode"
+	}
+	return fmt.Sprintf("auth_mode %q", mode)
+}
+
+// quotedNameText is name as it is shown between double quotes in a message:
+// `\` and `"` are escaped, then SafeText escapes each control character (its
+// own `\` is not escaped again, so a control byte is shown escaped exactly
+// once, and a name that holds the text `\x1b` is shown as `\\x1b`).
+func quotedNameText(name string) string {
+	return sdkbootstrap.SafeText(strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(name))
 }
 
 // AsEntryRefused returns err's *EntryRefusedError, if it is or wraps one.

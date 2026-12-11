@@ -10,7 +10,7 @@ package clienttoken
 // classifier with one alert allowlist is the point: a second copy would drift
 // the moment a Go release re-words an alert, and the drift would be silent
 // (the copy degrades to "401 only", which still compiles and still passes every
-// token-mode test).
+// status-only test).
 //
 // It is re-exported rather than replaced so callers of this package keep asking
 // their credential's own package the question.

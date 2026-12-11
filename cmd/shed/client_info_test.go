@@ -11,21 +11,18 @@ import (
 	"github.com/charliek/shed/internal/config"
 )
 
-// TestGetInfoNormalizesWireAuthMode pins the client half of the /api/info
-// wire-compat contract: both released pre-rename servers and current
-// token-mode servers report the legacy "secure" spelling on the wire
-// (config.LegacyWireAuthMode), and GetInfo must normalize it to the canonical
-// "token" before any consumer compares it against the AuthMode* constants —
-// the HTTP-fallback guard in `shed server add` otherwise treats a
-// credentialed server as open and writes an entry with no credential.
-func TestGetInfoNormalizesWireAuthMode(t *testing.T) {
+// TestGetInfoPassesTheWireAuthModeThrough (plan 047 U5): GetInfo reports
+// /api/info's auth_mode exactly as the server sent it, normalizing nothing. A
+// 0.9.x server's "secure" stays "secure", so the HTTP fallback in `shed
+// server add` refuses it by name instead of reading it as a mode it knows.
+func TestGetInfoPassesTheWireAuthModeThrough(t *testing.T) {
 	tests := []struct {
 		name string
 		wire string
 		want string
 	}{
-		{"legacy secure normalizes to token", "secure", config.AuthModeToken},
-		{"canonical token passes through", config.AuthModeToken, config.AuthModeToken},
+		{"a 0.9.x server's secure stays secure", "secure", "secure"},
+		{"token stays token", "token", "token"},
 		{"open passes through", config.AuthModeOpen, config.AuthModeOpen},
 		{"mtls passes through", config.AuthModeMTLS, config.AuthModeMTLS},
 		{"absent stays empty", "", ""},

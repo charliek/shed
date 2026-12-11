@@ -28,14 +28,18 @@ servers:
         added_at: 2026-01-02T03:04:05Z
         user: pat
         identity_file: /home/pat/.ssh/clé_travail
+    open:
+        host: open.example.test
+        http_port: 8080
+        ssh_port: 2222
+        added_at: 2026-01-02T03:04:05Z
+        auth_mode: open
+        identity_file: /home/pat/.ssh/id_open
     prod:
         host: prod.example.test
         http_port: 8080
         ssh_port: 2222
         added_at: 2026-01-02T03:04:05Z
-        control_token: shed_control_0123#abc
-        credentials_token: shed_credentials_4567
-        control_token_expires_at: 2026-01-03T03:04:05Z
         api_url: https://prod.example.test:8443
         tls_cert_fingerprint: sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0
         auth_mode: mtls

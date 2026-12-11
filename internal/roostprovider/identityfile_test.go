@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -290,64 +289,10 @@ func TestInventoryHoldsTheStoredCertificateToTheIdentityFile(t *testing.T) {
 	}
 }
 
-// TestInventoryNeverPresentsAStoredTokenForAnIdentityEntry (plan 037 P-a): a
-// control token names no SSH key, so an entry with an identity_file that
-// holds one (static or refreshable, written before the identity_file was set)
-// presents nothing: the token never reaches the server (a recording server
-// sees no request), and the entry is refused with the message naming the
-// refetch. Without an identity_file the same entry presents its token as
-// before (the negative control: the recording server sees it).
-func TestInventoryNeverPresentsAStoredTokenForAnIdentityEntry(t *testing.T) {
-	key := filepath.Join(t.TempDir(), "id_work")
-	writeTestKey(t, key)
-	for _, tc := range []struct {
-		name    string
-		expires time.Time
-	}{
-		{"a static token", time.Time{}},
-		{"a refreshable token", time.Now().Add(time.Hour)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var seen atomic.Int32
-			var gotToken atomic.Value
-			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				seen.Add(1)
-				gotToken.Store(r.Header.Get("Authorization"))
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"sheds":[{"name":"a","status":"running"}]}`))
-			}))
-			defer ts.Close()
-			entry := openEntry(ts)
-			entry.ControlToken = "stored-token-T"
-			entry.ControlTokenExpiresAt = tc.expires
-			entry.IdentityFile = key
-
-			out := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0)
-			r, refused := config.AsEntryRefused(out.Refused["srv"])
-			if !refused || r.Kind != config.RefusedStoredTokenForKey || r.Entry != "srv" {
-				t.Fatalf("refused = %#v, want srv refused for its stored token", out.Refused)
-			}
-			if !strings.Contains(r.Error(), "shed server update srv --refetch") {
-				t.Errorf("message %q does not name the refetch", r.Error())
-			}
-			if n := seen.Load(); n != 0 || len(out.Sheds) != 0 {
-				t.Fatalf("the server saw %d request(s) with the token; want none", n)
-			}
-
-			entry.IdentityFile = ""
-			out = Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0)
-			if seen.Load() != 1 || gotToken.Load() != "Bearer stored-token-T" || len(out.Sheds) != 1 {
-				t.Fatalf("without an identity file the token was not presented (seen %d, %v): the test proves nothing",
-					seen.Load(), gotToken.Load())
-			}
-		})
-	}
-}
-
 // TestInventoryReportsAnUnusableKeyWithNoStoredCredential (the third review's
 // P3): an entry with nothing stored to present (an mtls entry with no
-// certificate files, a secure entry with no token) whose identity file cannot
-// be used is the entry's identity-file refusal, named for the entry, not a
+// certificate files) whose identity file cannot be used is the entry's
+// identity-file refusal, named for the entry, not a
 // silent skip; nothing reaches its server. The negative control is the same
 // entry with a usable key, which is skipped with no refusal (it needs an
 // enrolment this package never makes).
@@ -359,18 +304,13 @@ func TestInventoryReportsAnUnusableKeyWithNoStoredCredential(t *testing.T) {
 		mode string
 	}{
 		{"an mtls entry with no certificate files", config.AuthModeMTLS},
-		{"a secure entry with no token", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var seen atomic.Int32
 			ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { seen.Add(1) }))
 			defer ts.Close()
 			entry := config.ServerEntry{Host: "127.0.0.1", APIURL: "https://127.0.0.1:1", SSHPort: 2222,
-				AuthMode: tc.mode, IdentityFile: filepath.Join(t.TempDir(), "removed")}
-			if tc.mode == "" {
-				entry.APIURL = ts.URL
-				entry.TLSCertFingerprint = "sha256:00" // a secure entry: it needs a credential
-			}
+				TLSCertFingerprint: "sha256:00", AuthMode: tc.mode, IdentityFile: filepath.Join(t.TempDir(), "removed")}
 
 			out := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0)
 			var ie *config.IdentityFileError

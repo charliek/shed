@@ -177,7 +177,7 @@ func sourcesRig(t *testing.T, machines ...config.SourceMachine) *fakeSourcesServ
 	}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
-	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL})
+	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL, AuthMode: config.AuthModeOpen})
 	if err := clientConfig.Update(func(c *config.ClientConfig) { c.DefaultServer = "srv" }); err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ func TestAssignWithoutServerSendsOnlyWhereTheShedIsSeen(t *testing.T) {
 	}))
 	defer srv.Close()
 	testClientConfig(t)
-	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL})
+	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL, AuthMode: config.AuthModeOpen})
 	if err := clientConfig.Update(func(c *config.ClientConfig) { c.DefaultServer = "srv" }); err != nil {
 		t.Fatal(err)
 	}
@@ -1063,7 +1063,7 @@ func TestSourceUnbindRememberedOnly(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(config.SourceUnbindResponse{User: "alice", Unbound: true, ForgottenMachines: 2})
 	}))
 	t.Cleanup(srv.Close)
-	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL})
+	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL, AuthMode: config.AuthModeOpen})
 	if err := clientConfig.Update(func(c *config.ClientConfig) { c.DefaultServer = "srv" }); err != nil {
 		t.Fatal(err)
 	}

@@ -159,7 +159,7 @@ func newSessionsRig(t *testing.T, tabs []roostprovider.Tab, sessions []config.Se
 	clientConfig = &config.ClientConfig{
 		DefaultServer: testSessionsServer,
 		Servers: map[string]config.ServerEntry{
-			testSessionsServer: {Host: "mini3", APIURL: rig.api.URL, SSHPort: 2222},
+			testSessionsServer: {Host: "shed.example.test", APIURL: rig.api.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen},
 		},
 		Sheds: map[string]config.ShedCache{},
 	}

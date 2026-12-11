@@ -49,6 +49,7 @@ import (
 
 	"github.com/charliek/shed/internal/clienttoken"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/servertls"
 	"github.com/charliek/shed/sdk"
 	sdkbootstrap "github.com/charliek/shed/sdk/bootstrap"
 )
@@ -344,7 +345,7 @@ func ensureHostKeyPinned(host string, sshPort int, expectedFingerprint string, t
 type addBootstrapOutcome int
 
 const (
-	// bootstrapIssued: a bundle came back (token or client certificate).
+	// bootstrapIssued: a bundle came back (a client certificate).
 	bootstrapIssued addBootstrapOutcome = iota
 	// bootstrapOpenServer: the server issues no credentials because it runs
 	// auth.mode: open. The only outcome that falls back to the HTTP probe on the
@@ -481,7 +482,7 @@ func containsAny(s string, subs []string) bool {
 // The invariant it protects: at every instant, the config on disk names
 // credential material that EXISTS and matches the auth mode recorded beside it.
 // Breaking it strands the user — an entry that says mtls and points at a file
-// that was deleted (or that was replaced by a token-mode server's nothing) fails
+// that was deleted (or that was replaced by an open entry's nothing) fails
 // on their next command, after the command that caused it reported an error
 // about something else entirely.
 //
@@ -495,11 +496,11 @@ func containsAny(s string, subs []string) bool {
 //     name the endpoint and still record the user the command started from,
 //     so a concurrent --allow-user-change is never overwritten;
 //  3. if decide refuses, release and return the refusal, with nothing written;
-//  4. commit the staged files with the lock-held commit (or, in token/open
-//     mode, nothing yet);
+//  4. commit the staged files with the lock-held commit (or, for an open
+//     entry, nothing yet);
 //  5. save the row, re-checking the same condition under the config lock; a
 //     failed save puts the previous files back;
-//  6. in token/open mode, remove the credential files the saved row no longer
+//  6. for an open entry, remove the credential files the saved row no longer
 //     names; release.
 //
 // Holding the one lock across all of it is what keeps another enrolment of
@@ -520,8 +521,8 @@ func containsAny(s string, subs []string) bool {
 // whose previous files cannot be put back is an error, never a warning.
 type credentialTxn struct {
 	name string
-	// staged is the newly issued pair, written but not yet adopted. nil in
-	// token/open mode, where there is no material to write — only, possibly, some
+	// staged is the newly issued pair, written but not yet adopted. nil for an
+	// open entry, where there is no material to write — only, possibly, some
 	// to remove.
 	staged *config.StagedClientCredentials
 	// decide is the condition this transaction is decided against (step 2). nil
@@ -541,10 +542,6 @@ type credentialTxn struct {
 // anything of value has been disturbed.
 func stageCredentials(entry *config.ServerEntry, name string, res sdk.Credential, decide func(*config.ClientConfig) error) (*credentialTxn, error) {
 	txn := &credentialTxn{name: name, decide: decide}
-	if res.Mode() != sdk.AuthModeMTLS {
-		entry.ClientCertFile, entry.ClientKeyFile = "", ""
-		return txn, nil
-	}
 	staged, err := stageCredentialsFn(name, []byte(res.Bundle.ClientCert), res.KeyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("could not store the issued client certificate: %w", err)
@@ -586,7 +583,7 @@ func (t *credentialTxn) commitAround(save func() error) error {
 	}
 
 	if t.staged == nil {
-		// Token/open mode: there is nothing to write, only, possibly, a
+		// An open entry: there is nothing to write, only, possibly, a
 		// directory to remove. The removal runs AFTER the save — it is
 		// destructive whenever there is anything to destroy, and ordering it
 		// last costs nothing when there is not.
@@ -693,7 +690,7 @@ func andKeyHolds(decide func(*config.ClientConfig) error, keyHolds func() error)
 // change; or the file's *config.IdentityFileError when its key cannot be
 // learned now). No identity file, or no certificate, reads no file.
 func issuedKeyHolds(name, host, identityFile, entryKey string, res sdk.Credential) error {
-	if identityFile == "" || res.Mode() != sdk.AuthModeMTLS {
+	if identityFile == "" {
 		return nil
 	}
 	now, err := config.IdentityFileKey(name, identityFile)
@@ -793,14 +790,19 @@ func runServerAdd(cmd *cobra.Command, args []string) error {
 // --identity-file ("" for none): the bootstrap offers only that key, and the
 // entry stores it.
 func addAfterHostKey(host string, sshPort int, identityFile string, pin pinnedHostKey) error {
-	// The bootstrap always submits a CSR, so a token-mode server answers with a
-	// token and an mtls-mode server answers with a signed certificate — the client
-	// never has to know which in advance (see sdk/bootstrap.RunCredential).
+	// The bootstrap submits a CSR, and an mtls-mode server answers with a signed
+	// certificate; a bundle in any other mode is refused as a version mismatch
+	// (bootstrapEntryCredential), and an open server refuses the bootstrap.
 	res, entryKey, err := bootstrapEntryCredential(serverAddName, host, sshPort, identityFile)
 	if _, bad := asIdentityFileError(err); bad {
 		// The key cannot be used (found by type, whichever layer found it):
 		// never classified as a bootstrap outcome, so no words inside a path
 		// can turn it into an unreachable or open server and a fallback.
+		return err
+	}
+	if asBundleModeError(err) {
+		// A bundle this client does not use (by type): its text, which shows
+		// the mode the server sent, is never classified either.
 		return err
 	}
 	switch classifyAddBootstrap(err) {
@@ -860,15 +862,12 @@ func addFromBundle(host string, sshPort int, identityFile, entryKey string, res 
 	// A certificate that names no user (a server older than 0.10.0), or whose
 	// user cannot be read, is refused here, before anything is checked or
 	// written. With an identity file the certificate must also have been made
-	// for that key (entryKey), and a control token, which names no key, is
-	// refused (plan 037 P-a).
+	// for that key (entryKey; plan 037 P-a).
 	if err := checkIssuedForEntry(serverAddName, host, identityFile, entryKey, res); err != nil {
 		return err
 	}
-	if res.Mode() == sdk.AuthModeMTLS {
-		user, _, _ := config.IssuedCertificateUser(serverAddName, []byte(res.Bundle.ClientCert))
-		entry.User = user // "" for the implicit user
-	}
+	user, _, _ := config.IssuedCertificateUser(serverAddName, []byte(res.Bundle.ClientCert))
+	entry.User = user // "" for the implicit user
 	cred, err := stampBundle(&entry, host, res, serverAddHTTPSPort)
 	if err != nil {
 		return err
@@ -920,13 +919,12 @@ func addedServerName(info *config.ServerInfo, host string) string {
 }
 
 // stampBundle copies everything a bootstrap bundle says about a server onto an
-// entry — endpoint, TLS pin, auth mode, credential — and returns the credential
-// in the form a client presents.
+// entry — endpoint, TLS pin, auth mode (mtls, the only mode a bundle the client
+// accepts carries: bootstrapEntryCredential), credential — and returns the
+// credential in the form a client presents.
 //
-// It touches no files: the mtls certificate is assembled in memory so the entry
-// can be VERIFIED before anything is written to the credential store. Each mode
-// clears the other's fields, which is what makes this reusable for
-// `--refetch` on an entry whose server has since flipped modes.
+// It touches no files: the certificate is assembled in memory so the entry can
+// be VERIFIED before anything is written to the credential store.
 //
 // httpsPortOverride is an explicitly-passed --https-port: the port the operator
 // says they reach this server's TLS listener on, which wins over the port the
@@ -948,28 +946,33 @@ func stampBundle(entry *config.ServerEntry, host string, res sdk.Credential, htt
 	entry.APIURL = apiURLFromBundle(host, b, httpsPortOverride)
 	entry.HTTPPort = b.HTTPPort
 	entry.TLSCertFingerprint = b.TLSCertFingerprint
-	entry.AuthMode = b.Mode()
-
-	if res.Mode() == sdk.AuthModeMTLS {
-		cert, err := tls.X509KeyPair([]byte(b.ClientCert), res.KeyPEM)
-		if err != nil {
-			return clienttoken.Credential{}, fmt.Errorf("assemble the issued client certificate: %w", err)
-		}
-		entry.ControlToken, entry.ControlTokenExpiresAt = "", time.Time{}
-		entry.ClientCertExpiresAt = b.ExpiresAt
-		return clienttoken.MTLSCredential(&cert, b.ExpiresAt), nil
+	entry.AuthMode = config.AuthModeMTLS
+	// A certificate is presented only over pinned https (plan 047 U1): a
+	// bundle that names no https port, or no pin, is refused here, before the
+	// certificate is presented anywhere and before anything is saved.
+	if !entry.PinnedHTTPS() {
+		return clienttoken.Credential{}, errBundleNotPinnedHTTPS
 	}
-	entry.ControlToken = b.Token
-	entry.ControlTokenExpiresAt = b.ExpiresAt
-	entry.ClientCertFile, entry.ClientKeyFile = "", ""
-	entry.ClientCertExpiresAt = time.Time{}
-	return clienttoken.TokenCredential(b.Token, b.ExpiresAt), nil
+
+	cert, err := tls.X509KeyPair([]byte(b.ClientCert), res.KeyPEM)
+	if err != nil {
+		return clienttoken.Credential{}, fmt.Errorf("assemble the issued client certificate: %w", err)
+	}
+	entry.ClientCertExpiresAt = b.ExpiresAt
+	return clienttoken.MTLSCredential(&cert, b.ExpiresAt), nil
 }
 
-// apiURLFromBundle builds the control-plane URL from the ports the server
-// reported. HTTPS wins when both are present — it is the pinned endpoint, and
-// in token/mtls mode it is the only one served. httpsPortOverride > 0 replaces
-// the reported HTTPS port (see stampBundle).
+// errBundleNotPinnedHTTPS refuses a bootstrap bundle that names no https port
+// or no TLS pin: an mtls entry is reached over pinned https only, so the
+// certificate it carries is never presented, and nothing is saved.
+var errBundleNotPinnedHTTPS = errors.New("the server's bootstrap bundle names no pinned https endpoint " +
+	"(an https_port and a TLS pin), and a client certificate is presented only over pinned TLS; nothing was saved")
+
+// apiURLFromBundle builds the control-plane URL from the https port the server
+// reported (the pinned endpoint: an mtls server serves nothing else), or ""
+// when it reports none. A reported http_port is never used: a certificate is
+// never presented over plain http. httpsPortOverride > 0 replaces the
+// reported HTTPS port (see stampBundle).
 func apiURLFromBundle(host string, b sdk.Bundle, httpsPortOverride int) string {
 	httpsPort := b.HTTPSPort
 	if httpsPortOverride > 0 {
@@ -977,9 +980,6 @@ func apiURLFromBundle(host string, b sdk.Bundle, httpsPortOverride int) string {
 	}
 	if httpsPort > 0 {
 		return "https://" + net.JoinHostPort(host, strconv.Itoa(httpsPort))
-	}
-	if b.HTTPPort > 0 {
-		return "http://" + net.JoinHostPort(host, strconv.Itoa(b.HTTPPort))
 	}
 	return ""
 }
@@ -1043,6 +1043,11 @@ func endpointUnreached(err error) bool {
 	if errors.As(err, &status) {
 		return false
 	}
+	if errors.Is(err, servertls.ErrClientCertificateNotPresented) {
+		// The pinned server completed the handshake and did not ask for the
+		// certificate: an answer from the endpoint, not a moved port.
+		return false
+	}
 	return !clienttoken.IsAuthFailure(0, err)
 }
 
@@ -1068,15 +1073,22 @@ func addOverHTTP(host string, sshPort int, identityFile string) error {
 	if err != nil {
 		return err
 	}
-	// The guard that makes this fallback safe: a server that reports a
-	// credentialed mode issues its credential over SSH and nowhere else, so
-	// writing an entry for it here would produce a config that cannot
-	// authenticate — a failure the user would meet on their next command instead
-	// of this one.
-	if mode := info.AuthMode; mode == config.AuthModeToken || mode == config.AuthModeMTLS {
+	// The guard that makes this fallback safe: an entry is written here only for
+	// a server that says it is open. An mtls server issues its credential over
+	// SSH and nowhere else, so writing an entry for it here would produce a
+	// config that cannot authenticate — a failure the user would meet on their
+	// next command instead of this one. Any other answer (none, a 0.9.x
+	// server's "secure") is a server this client does not support.
+	switch info.AuthMode {
+	case config.AuthModeOpen:
+	case config.AuthModeMTLS:
 		return fmt.Errorf("%s reports auth.mode: %s, so its client credential is issued over SSH — "+
 			"adding it over HTTP would write an entry with no credential. "+
-			"Make its SSH port reachable (--ssh-port, default %d) and retry", host, mode, defaultAddSSHPort)
+			"Make its SSH port reachable (--ssh-port, default %d) and retry",
+			sdkbootstrap.SafeText(host), info.AuthMode, defaultAddSSHPort)
+	default:
+		return fmt.Errorf("%s reports auth.mode %q, which this client does not support: "+
+			"the server and client versions do not match", sdkbootstrap.SafeText(host), info.AuthMode)
 	}
 	warnSSHPortMismatch(info, sshPort)
 
@@ -1094,8 +1106,9 @@ func addOverHTTP(host string, sshPort int, identityFile string) error {
 		// An open server issues no credential, but console, exec, attach and
 		// sync still reach its sheds over ssh, with this key.
 		IdentityFile: identityFile,
-		// AuthMode stays empty: an open server issues no credential, and
-		// "absent means token" only matters once one exists.
+		// Recorded, never inferred from the transport: an open entry presents
+		// nothing and never mints, TLS or not.
+		AuthMode: config.AuthModeOpen,
 	}
 	// An open server has no credential to store, but a same-named predecessor may
 	// have left one behind; the empty transaction clears it in the right order.
@@ -1213,8 +1226,8 @@ func reportAddedServer(name string, entry config.ServerEntry) error {
 		// Who the entry is: the user it is held to, or (implicit) for a
 		// server with no user list. Check it is the user you expect.
 		fmt.Printf("  User: %s\n", user.label())
-	case entry.ControlToken != "":
-		fmt.Println("  Bootstrapped a control token over SSH (token mode)")
+	case entry.IsOpen():
+		fmt.Println("  No credential (auth.mode: open)")
 	}
 	if entry.IdentityFile != "" {
 		printIdentityFileLine(entry.IdentityFile)
@@ -1279,6 +1292,9 @@ func refetchAfterHostKey(name string, entry *config.ServerEntry, identityFile st
 	if _, bad := asIdentityFileError(err); bad {
 		return err // the key cannot be used (by type, from any layer): never a bootstrap outcome
 	}
+	if asBundleModeError(err) {
+		return err // a bundle this client does not use (by type): never a bootstrap outcome
+	}
 	switch classifyAddBootstrap(err) {
 	case bootstrapIssued:
 	case bootstrapOpenServer:
@@ -1302,20 +1318,18 @@ func refetchAfterHostKey(name string, entry *config.ServerEntry, identityFile st
 	// again, under the lock, against the row on disk (refetchDecide).
 	// An implicit certificate (a server with no user list) neither sets nor
 	// clears the user. With an identity file the certificate must have been
-	// made for that key, and a token is refused (checkIssuedForEntry).
+	// made for that key (checkIssuedForEntry).
 	if err := checkIssuedForEntry(name, entry.Host, identityFile, entryKey, res); err != nil {
 		return err
 	}
 	newUser := entry.User
-	if res.Mode() == sdk.AuthModeMTLS {
-		user, implicit, _ := config.IssuedCertificateUser(name, []byte(res.Bundle.ClientCert))
-		if !serverUpdateAllowUserChange && !config.HeldUserAccepts(entry.User, user, implicit) {
-			return &config.EntryRefusedError{Entry: name, Kind: config.RefusedIssuedUserChange,
-				CertUser: user, EntryUser: entry.User}
-		}
-		if !implicit {
-			newUser = user
-		}
+	user, implicit, _ := config.IssuedCertificateUser(name, []byte(res.Bundle.ClientCert))
+	if !serverUpdateAllowUserChange && !config.HeldUserAccepts(entry.User, user, implicit) {
+		return &config.EntryRefusedError{Entry: name, Kind: config.RefusedIssuedUserChange,
+			CertUser: user, EntryUser: entry.User}
+	}
+	if !implicit {
+		newUser = user
 	}
 	// A refusal that is already knowable costs no network round trip: the row
 	// on disk is checked now, under the locks, as well as at the commit (where
@@ -1461,9 +1475,8 @@ type refetchResult struct {
 // endpoint the entry already sent its credential to, and only over TLS pinned
 // to the fingerprint the server reported over the authenticated SSH channel.
 // A listener at that endpoint that is not this server cannot complete the
-// handshake: the pin is checked before the client presents its certificate,
-// and a bearer token is sent only after the handshake. The second attempt is
-// the endpoint a refetch has always used.
+// handshake: the pin is checked before the client presents its certificate.
+// The second attempt is the endpoint a refetch has always used.
 //
 // keyHolds is the refetch's identity-file check (issuedKeyHolds), run again
 // before the second presentation, since the first may have waited on the
@@ -1666,16 +1679,9 @@ func asIdentityFileError(err error) (*config.IdentityFileError, bool) {
 // bootstrap issued, before anything is checked over the network or written:
 // a certificate must name a user (config.IssuedCertificateUser) and, for an
 // entry with an identity file, must have been made for that key (entryKey,
-// config.IssuedCertificateKey); and such an entry never takes a control
-// token, which names no key (plan 037 P-a). name, host and identityFile name
+// config.IssuedCertificateKey; plan 037 P-a). name, host and identityFile name
 // things in the refusal.
 func checkIssuedForEntry(name, host, identityFile, entryKey string, res sdk.Credential) error {
-	if res.Mode() != sdk.AuthModeMTLS {
-		if identityFile != "" {
-			return &config.EntryRefusedError{Entry: name, Kind: config.RefusedIssuedTokenForKey, IdentityFile: identityFile}
-		}
-		return nil
-	}
 	if _, _, refusal := config.IssuedCertificateUser(name, []byte(res.Bundle.ClientCert)); refusal != nil {
 		return refusal
 	}

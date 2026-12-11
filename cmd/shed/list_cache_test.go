@@ -162,9 +162,9 @@ func TestRunListPrunesShedCache(t *testing.T) {
 			srvB := listServer(t, true)
 			srvC := listServer(t, false)
 			if err := clientConfig.Update(func(c *config.ClientConfig) {
-				c.Servers["a"] = config.ServerEntry{APIURL: srvA.URL}
-				c.Servers["b"] = config.ServerEntry{APIURL: srvB.URL}
-				c.Servers["c"] = config.ServerEntry{APIURL: srvC.URL}
+				c.Servers["a"] = config.ServerEntry{APIURL: srvA.URL, AuthMode: config.AuthModeOpen}
+				c.Servers["b"] = config.ServerEntry{APIURL: srvB.URL, AuthMode: config.AuthModeOpen}
+				c.Servers["c"] = config.ServerEntry{APIURL: srvC.URL, AuthMode: config.AuthModeOpen}
 				c.DefaultServer = "a"
 				for k, v := range seed {
 					c.Sheds[k] = v

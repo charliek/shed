@@ -85,15 +85,6 @@ type ServerEntry struct {
 	HTTPPort int       `yaml:"http_port,omitempty"`
 	SSHPort  int       `yaml:"ssh_port"`
 	AddedAt  time.Time `yaml:"added_at"`
-	// ControlToken is the bearer token sent on control-plane HTTP requests
-	// (CLI, desktop). CredentialsToken is sent by a credential broker for the
-	// credential bus. Both optional; empty when the server isn't token-gated.
-	ControlToken     string `yaml:"control_token,omitempty"`
-	CredentialsToken string `yaml:"credentials_token,omitempty"`
-	// ControlTokenExpiresAt is when ControlToken (bootstrap-minted, short-TTL)
-	// expires, so the CLI can transparently re-mint before/after expiry. Zero
-	// for a legacy static token or an open server.
-	ControlTokenExpiresAt time.Time `yaml:"control_token_expires_at,omitempty"`
 	// APIURL, when set, overrides the scheme+host+port for the control plane
 	// (e.g. https://host:8443). Empty = plain http://Host:HTTPPort (legacy).
 	APIURL string `yaml:"api_url,omitempty"`
@@ -101,17 +92,15 @@ type ServerEntry struct {
 	// "sha256:<hex>", captured at `shed server add`. When set, the client
 	// verifies the presented cert against it (no CA needed).
 	TLSCertFingerprint string `yaml:"tls_cert_fingerprint,omitempty"`
-	// AuthMode records the credential shape the server issued at the last
-	// bootstrap: AuthModeToken (a bearer token) or AuthModeMTLS (a client
-	// certificate).
-	//
-	// ABSENT MEANS TOKEN. Every entry written before client-certificate support
-	// existed has no auth_mode key, and those are all token/open servers — so an
-	// empty value must never be read as "unknown, go find out". It is a CACHE of
-	// what the server last said, not a setting: a bootstrap that comes back in
-	// the other mode rewrites it (see the mode-flip path in cmd/shed/client.go),
-	// which is what lets an operator switch a server's auth.mode without every
-	// client needing to be re-added.
+	// AuthMode is how this client authenticates to the server, and it has
+	// exactly two usable values (Mode): AuthModeMTLS, a client certificate
+	// enrolled over SSH, and AuthModeOpen, nothing at all. `shed server add`
+	// writes it: mtls from an mtls bootstrap bundle, open when the server's
+	// /api/info says open. An entry with no auth_mode, or any other value (a
+	// 0.9.x token entry, an open entry written before 0.16.0), is refused and
+	// nothing is dialled for it: it is removed and added again. Nothing
+	// rewrites it on its own; a server that changes mode needs `shed server
+	// update --refetch` (mtls) or a remove and add (open).
 	AuthMode string `yaml:"auth_mode,omitempty"`
 	// ClientCertFile / ClientKeyFile locate this entry's client certificate and
 	// its private key under the creds dir (see ServerCredsDir). Paths rather
@@ -121,9 +110,9 @@ type ServerEntry struct {
 	ClientCertFile string `yaml:"client_cert_file,omitempty"`
 	ClientKeyFile  string `yaml:"client_key_file,omitempty"`
 	// ClientCertExpiresAt is when ClientCertFile's certificate expires, so the
-	// client can re-enroll before a request races expiry — the mtls counterpart
-	// of ControlTokenExpiresAt. Cached here so the proactive check costs no file
-	// read; the certificate itself remains the authority.
+	// client can re-enroll before a request races expiry. Cached here so the
+	// proactive check costs no file read; the certificate itself remains the
+	// authority.
 	ClientCertExpiresAt time.Time `yaml:"client_cert_expires_at,omitempty"`
 	// User is the named user this entry is held to: the user the server's
 	// client certificates for it name. It is set from an issued certificate at
@@ -134,12 +123,9 @@ type ServerEntry struct {
 	// certificate that names another user, or none, is refused
 	// (LoadEntryCertificate), and a newly issued certificate for another user
 	// is refused unless the change is asked for (--allow-user-change). Empty
-	// for an entry that was never enrolled for a named user (a plain-HTTP
-	// entry, a control-token entry, or one whose server has no user list). An
-	// entry whose server goes back to issuing control tokens (a shed-server
-	// older than 0.10.0) keeps it: only --allow-user-change changes it and
-	// only `shed server remove` drops it, so a certificate issued once the
-	// server is upgraded again must name the same user.
+	// for an entry that was never enrolled for a named user (an open entry,
+	// or one whose server has no user list). Only --allow-user-change changes
+	// it and only `shed server remove` drops it.
 	User string `yaml:"user,omitempty"`
 	// IdentityFile is the absolute path of the SSH key this entry uses
 	// (identityfile.go states the three properties it gives): a certificate
@@ -154,52 +140,67 @@ type ServerEntry struct {
 	IdentityFile string `yaml:"identity_file,omitempty"`
 }
 
-// IsMTLS reports whether this entry last bootstrapped a client certificate.
-func (e *ServerEntry) IsMTLS() bool { return e.AuthMode == AuthModeMTLS }
-
-// UsesTLS reports whether this entry's control plane is HTTPS — which, for a
-// shed-server, means the server enforces auth (token or mtls). Open mode serves
-// plain HTTP and has no HTTPS listener at all, so this is the one durable
-// signal in a stored entry that separates "this server wants a credential" from
-// "this server wants nothing".
-//
-// Either marker alone is enough: `shed server add` writes both an https api_url
-// and a tls_cert_fingerprint for a secure server, but an entry is user-editable
-// and a half-filled one still points at a listener that will demand a
-// credential.
-func (e *ServerEntry) UsesTLS() bool {
-	return e.TLSCertFingerprint != "" ||
-		strings.HasPrefix(strings.ToLower(e.APIURL), "https://")
+// Mode returns the entry's auth mode, AuthModeMTLS or AuthModeOpen (the
+// recorded value is compared case-insensitively), or the entry's refusal
+// (RefusedAuthModeUnknown) for any other value, absent included. The refusal
+// names no entry: the caller sets Entry. Every reader of an entry decides
+// with it before it builds a client or dials anything.
+func (e *ServerEntry) Mode() (string, *EntryRefusedError) {
+	switch asciiLower(e.AuthMode) {
+	case AuthModeMTLS:
+		return AuthModeMTLS, nil
+	case AuthModeOpen:
+		return AuthModeOpen, nil
+	}
+	return "", &EntryRefusedError{Kind: RefusedAuthModeUnknown, AuthMode: e.AuthMode}
 }
 
-// NeedsEnrollment reports whether this entry holds NO credential it could
-// present to a server that demands one, and has enough information (host + ssh
-// port) to obtain one over the SSH `_bootstrap` channel.
-//
-// It exists because "no credential recorded" is ambiguous in a stored entry and
-// the two readings need opposite handling:
-//
-//   - an OPEN server legitimately has no credential, and must never pay an SSH
-//     round-trip to discover that. It is plain HTTP, so UsesTLS is false.
-//   - a SECURE server's entry that lost its credential fields must enroll. That
-//     is a routine condition during an upgrade, not a corner case: a pre-mtls
-//     client that loads and re-saves config.yaml silently drops every key its
-//     ServerEntry struct does not know (auth_mode, client_cert_file,
-//     client_key_file, client_cert_expires_at), leaving exactly this shape —
-//     an https entry with nothing to present. Without enrollment such an entry
-//     fails forever, because the client has no credential to be rejected and so
-//     never reaches its reactive re-mint.
-//
-// A legacy static token (a control_token with no expiry) is NOT this case: it
-// has something to present and is deliberately never re-minted.
-func (e *ServerEntry) NeedsEnrollment() bool {
-	if !e.UsesTLS() || e.Host == "" || e.SSHPort == 0 {
-		return false
+// asciiLower lowercases the ASCII letters of s and leaves every other byte as
+// it is. The mode match is ASCII-only, as the Rust core's is: Unicode case
+// folding (strings.EqualFold) would also read lookalikes such as "mtl\u017f"
+// (a long s) as "mtls".
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
 	}
-	if e.IsMTLS() {
-		return e.ClientCertFile == "" || e.ClientKeyFile == ""
+	return string(b)
+}
+
+// IsMTLS reports whether this entry authenticates with a client certificate
+// (Mode is AuthModeMTLS).
+func (e *ServerEntry) IsMTLS() bool {
+	mode, _ := e.Mode()
+	return mode == AuthModeMTLS
+}
+
+// IsOpen reports whether this entry presents no credential (Mode is
+// AuthModeOpen).
+func (e *ServerEntry) IsOpen() bool {
+	mode, _ := e.Mode()
+	return mode == AuthModeOpen
+}
+
+// PinnedHTTPS reports whether the entry's control plane is HTTPS with a pinned
+// TLS certificate: the only transport an mtls entry's certificate is ever
+// presented over.
+func (e *ServerEntry) PinnedHTTPS() bool {
+	return strings.TrimSpace(e.TLSCertFingerprint) != "" &&
+		strings.HasPrefix(strings.ToLower(e.BaseURL()), "https://")
+}
+
+// MTLSTransportRefusal is the refusal of an mtls entry that has no pinned
+// HTTPS control plane (PinnedHTTPS), or nil: its certificate is never
+// presented to a server whose identity is not pinned, and nothing is sent
+// without it (plan 047 U1). The refusal names no entry: the caller sets
+// Entry.
+func (e *ServerEntry) MTLSTransportRefusal() *EntryRefusedError {
+	if !e.IsMTLS() || e.PinnedHTTPS() {
+		return nil
 	}
-	return e.ControlToken == ""
+	return &EntryRefusedError{Kind: RefusedMTLSUnpinned}
 }
 
 // BaseURL returns the control-plane base URL for the entry: APIURL when set

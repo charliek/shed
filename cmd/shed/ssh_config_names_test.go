@@ -170,7 +170,7 @@ func TestSSHConfigWarningEscapesTheEntryName(t *testing.T) {
 	testClientConfig(t)
 	stubBootstrapIdentity(sdk.Credential{}, errors.New("test: the bootstrap must not run"))
 	// Nothing listens on port 1: the server cannot be reached.
-	putServerEntry(t, "srv\x1b[2J", config.ServerEntry{Host: "127.0.0.1", APIURL: "http://127.0.0.1:1"})
+	putServerEntry(t, "srv\x1b[2J", config.ServerEntry{Host: "127.0.0.1", APIURL: "http://127.0.0.1:1", AuthMode: config.AuthModeOpen})
 
 	origVerbose := verboseLevel
 	t.Cleanup(func() { verboseLevel = origVerbose })

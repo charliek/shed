@@ -2,6 +2,7 @@ package clienttoken
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"strconv"
 	"sync"
@@ -13,8 +14,12 @@ import (
 // certFor returns a distinguishable stand-in certificate. The Source never
 // inspects a certificate's contents — it hands the pointer to the TLS stack —
 // so a marker in Certificate[0] is enough to prove WHICH one is current.
+// certFor is a stand-in certificate named by marker. Its leaf is valid for a
+// year (stillValid reads the leaf), so it is presented while held; a test of
+// expiry builds a real leaf (leafCert).
 func certFor(marker string) *tls.Certificate {
-	return &tls.Certificate{Certificate: [][]byte{[]byte(marker)}}
+	return &tls.Certificate{Certificate: [][]byte{[]byte(marker)},
+		Leaf: &x509.Certificate{NotAfter: time.Now().Add(365 * 24 * time.Hour)}}
 }
 
 func certMarker(c *tls.Certificate) string {
@@ -24,38 +29,22 @@ func certMarker(c *tls.Certificate) string {
 	return string(c.Certificate[0])
 }
 
-// TestCredentialAccessorsAreModeGated is the invariant the whole two-state
-// design rests on: a credential exposes ONLY the material its mode names.
-// A leaked bearer token in mtls state would be a live secret sent to an
-// endpoint that ignores it; a certificate offered in token state would be
-// presented to a listener that never asked.
+// TestCredentialAccessorsAreModeGated: a credential exposes its certificate
+// only under the mtls mode; a certificate recorded under no mode is never
+// offered to a listener.
 func TestCredentialAccessorsAreModeGated(t *testing.T) {
 	cert := certFor("c1")
 	tests := []struct {
-		name      string
-		cred      Credential
-		wantToken string
-		wantCert  string
+		name     string
+		cred     Credential
+		wantCert string
 	}{
-		{"token credential exposes its token", TokenCredential("tok", time.Now()), "tok", ""},
-		{"mtls credential exposes its certificate", MTLSCredential(cert, time.Now()), "", "c1"},
-		{"zero credential (open server) exposes nothing", Credential{}, "", ""},
-		{
-			"a token smuggled into an mtls credential is not exposed",
-			Credential{Mode: ModeMTLS, Token: "leak", Cert: cert},
-			"", "c1",
-		},
-		{
-			"a certificate smuggled into a token credential is not exposed",
-			Credential{Mode: ModeToken, Token: "tok", Cert: cert},
-			"tok", "",
-		},
+		{"mtls credential exposes its certificate", MTLSCredential(cert, time.Now()), "c1"},
+		{"zero credential (open server) exposes nothing", Credential{}, ""},
+		{"a certificate recorded under no mode is not exposed", Credential{Cert: cert}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.cred.BearerToken(); got != tt.wantToken {
-				t.Errorf("BearerToken = %q, want %q", got, tt.wantToken)
-			}
 			if got := certMarker(tt.cred.ClientCertificate()); got != tt.wantCert {
 				t.Errorf("ClientCertificate = %q, want %q", got, tt.wantCert)
 			}
@@ -63,8 +52,8 @@ func TestCredentialAccessorsAreModeGated(t *testing.T) {
 	}
 }
 
-// TestSourceMTLSStateRotation: an mtls Source re-mints like a token one, and
-// ClientCertificate reflects the new certificate immediately afterwards.
+// TestSourceMTLSStateRotation: an mtls Source re-mints, and ClientCertificate
+// reflects the new certificate immediately afterwards.
 func TestSourceMTLSStateRotation(t *testing.T) {
 	var mints int32
 	s := New(MTLSCredential(certFor("old"), time.Now().Add(time.Hour)),
@@ -75,9 +64,6 @@ func TestSourceMTLSStateRotation(t *testing.T) {
 
 	if got := certMarker(s.ClientCertificate()); got != "old" {
 		t.Fatalf("initial certificate = %q, want old", got)
-	}
-	if s.Token() != "" {
-		t.Error("an mtls Source must never yield a bearer token")
 	}
 
 	s.EnsureFresh() // within the 2h window ⇒ proactive re-mint
@@ -92,51 +78,8 @@ func TestSourceMTLSStateRotation(t *testing.T) {
 	}
 }
 
-// TestSourceModeFlip drives the migration in BOTH directions through the only
-// mechanism that performs it: a refresh whose returned Credential names a
-// different mode. Nothing about the Source is reconfigured — the server's answer
-// alone moves it.
-func TestSourceModeFlip(t *testing.T) {
-	t.Run("token to mtls", func(t *testing.T) {
-		s := New(TokenCredential("tok", time.Now().Add(time.Hour)), func() (Credential, error) {
-			return MTLSCredential(certFor("issued"), time.Now().Add(24*time.Hour)), nil
-		})
-		if _, err := s.Refresh(gen(s)); err != nil {
-			t.Fatal(err)
-		}
-		if s.Mode() != ModeMTLS {
-			t.Errorf("mode = %q, want mtls", s.Mode())
-		}
-		if s.Token() != "" {
-			t.Errorf("the stale bearer token survived the flip to mtls: %q", s.Token())
-		}
-		if got := certMarker(s.ClientCertificate()); got != "issued" {
-			t.Errorf("certificate = %q, want issued", got)
-		}
-	})
-
-	t.Run("mtls to token", func(t *testing.T) {
-		s := New(MTLSCredential(certFor("old"), time.Now().Add(time.Hour)),
-			func() (Credential, error) {
-				return TokenCredential("tok", time.Now().Add(24*time.Hour)), nil
-			})
-		if _, err := s.Refresh(gen(s)); err != nil {
-			t.Fatal(err)
-		}
-		if s.Mode() != ModeToken {
-			t.Errorf("mode = %q, want token", s.Mode())
-		}
-		if s.ClientCertificate() != nil {
-			t.Error("the stale certificate survived the flip back to token mode")
-		}
-		if s.Token() != "tok" {
-			t.Errorf("token = %q, want tok", s.Token())
-		}
-	})
-}
-
 // TestMTLSRefreshConcurrentCoalesces is the singleflight guarantee in mtls
-// state. It matters more here than for tokens: every mint is an SSH exchange
+// state. It matters: every mint is an SSH exchange
 // that generates a keypair and signs a CSR, and N port-tunnels rejecting at
 // once must not become N enrollments (each of which would supersede the last,
 // leaving most of them wasted).
@@ -180,13 +123,12 @@ func TestMTLSRefreshConcurrentCoalesces(t *testing.T) {
 	}
 }
 
-// TestGenerationSurvivesModeFlip: the generation counter is what makes the
-// stale-caller check work across a mode change, where the old
-// compare-the-token-string identity could not (there is no token to compare
-// once the credential is a certificate, and vice versa).
-func TestGenerationSurvivesModeFlip(t *testing.T) {
+// TestGenerationSurvivesEnrolment: the generation counter is what makes the
+// stale-caller check work across the first enrolment, from holding nothing to
+// holding a certificate (there is nothing to compare before it).
+func TestGenerationSurvivesEnrolment(t *testing.T) {
 	var mints int32
-	s := New(TokenCredential("tok", time.Now().Add(time.Hour)), func() (Credential, error) {
+	s := New(Credential{Mode: ModeMTLS}, func() (Credential, error) {
 		atomic.AddInt32(&mints, 1)
 		return MTLSCredential(certFor("issued"), time.Now().Add(24*time.Hour)), nil
 	})
@@ -196,7 +138,7 @@ func TestGenerationSurvivesModeFlip(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A second request that also failed at generation 0 (it was in flight during
-	// the flip) must observe the new credential, not mint a second one.
+	// the enrolment) must observe the new credential, not mint a second one.
 	cred, err := s.Refresh(gen0)
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +147,7 @@ func TestGenerationSurvivesModeFlip(t *testing.T) {
 		t.Errorf("stale-generation caller got %v, want the issued certificate", cred)
 	}
 	if m := atomic.LoadInt32(&mints); m != 1 {
-		t.Errorf("mints = %d, want 1 (the stale caller must not re-mint across a flip)", m)
+		t.Errorf("mints = %d, want 1 (the stale caller must not re-mint)", m)
 	}
 }
 

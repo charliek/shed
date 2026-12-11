@@ -2,10 +2,14 @@ package tunnels
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,13 +22,13 @@ import (
 )
 
 // upgradeEchoHandler answers the Connect upgrade with 101, then echoes bytes
-// over the hijacked connection. If wantToken is non-empty it requires it.
-func upgradeEchoHandler(t *testing.T, wantToken string) http.HandlerFunc {
+// over the hijacked connection. A request that carries an Authorization
+// header fails the test: a client presents a certificate or nothing (plan 047).
+func upgradeEchoHandler(t *testing.T) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
-		if wantToken != "" && r.Header.Get("Authorization") != "Bearer "+wantToken {
-			http.Error(w, "missing/invalid token", http.StatusUnauthorized)
-			return
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			t.Errorf("the tunnel sent Authorization %q; a client sends no Authorization header", auth)
 		}
 		if r.Header.Get("Upgrade") != "shed-tcp" {
 			http.Error(w, "not an upgrade", http.StatusBadRequest)
@@ -65,24 +69,40 @@ func roundTrip(t *testing.T, conn io.ReadWriter) {
 	}
 }
 
-func TestConnectClientDialTLSPinned(t *testing.T) {
-	const token = "shed_control_test"
-	srv := httptest.NewTLSServer(upgradeEchoHandler(t, token))
+// TestConnectClientDialTLSPinnedOpen: an open entry behind pinned TLS dials
+// with no source and presents no certificate (plan 047 U3: the mode, not the
+// transport, decides), even to a server that asks for one.
+func TestConnectClientDialTLSPinnedOpen(t *testing.T) {
+	var sawCert atomic.Bool
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			sawCert.Store(true)
+		}
+		upgradeEchoHandler(t)(w, r)
+	}))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.StartTLS()
 	defer srv.Close()
 
 	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin, Token: token}, nil)
-
-	conn, err := client.Dial(context.Background(), "myshed", 8080)
-	if err != nil {
-		t.Fatalf("Dial over pinned TLS: %v", err)
+	for name, src := range map[string]*clienttoken.Source{"no source": nil, "an open source": clienttoken.None()} {
+		t.Run(name, func(t *testing.T) {
+			client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, src)
+			conn, err := client.Dial(context.Background(), "myshed", 8080)
+			if err != nil {
+				t.Fatalf("Dial over pinned TLS: %v", err)
+			}
+			defer conn.Close()
+			roundTrip(t, conn)
+			if sawCert.Load() {
+				t.Error("an open tunnel presented a client certificate")
+			}
+		})
 	}
-	defer conn.Close()
-	roundTrip(t, conn)
 }
 
 func TestConnectClientDialWrongPin(t *testing.T) {
-	srv := httptest.NewTLSServer(upgradeEchoHandler(t, ""))
+	srv := httptest.NewTLSServer(upgradeEchoHandler(t))
 	defer srv.Close()
 
 	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: "sha256:" + strings.Repeat("00", 32)}, nil)
@@ -91,22 +111,20 @@ func TestConnectClientDialWrongPin(t *testing.T) {
 	}
 }
 
-func TestConnectClientDialMissingToken(t *testing.T) {
-	const token = "shed_control_test"
-	srv := httptest.NewTLSServer(upgradeEchoHandler(t, token))
-	defer srv.Close()
+// TestConnectClientDialMissingCertificate: an mtls server refuses a tunnel
+// that presents no certificate (the handshake fails, there is no 101).
+func TestConnectClientDialMissingCertificate(t *testing.T) {
+	srv, _, pin, _ := mtlsConnectServer(t, upgradeEchoHandler(t))
 
-	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	// Pinned but no token → the server rejects the upgrade (not 101).
 	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, nil)
 	if _, err := client.Dial(context.Background(), "myshed", 8080); err == nil {
-		t.Error("a missing token must be rejected by the connect route")
+		t.Error("a missing certificate must be rejected by the connect route")
 	}
 }
 
 func TestConnectClientDialPlain(t *testing.T) {
-	// No pin, no token: the legacy plain-TCP path, byte-identical.
-	srv := httptest.NewServer(upgradeEchoHandler(t, ""))
+	// No pin, no source: an open server over plain TCP.
+	srv := httptest.NewServer(upgradeEchoHandler(t))
 	defer srv.Close()
 
 	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv)}, nil)
@@ -118,19 +136,35 @@ func TestConnectClientDialPlain(t *testing.T) {
 	roundTrip(t, conn)
 }
 
-// TestConnectClientDialRefreshesOn401 proves a tunnel with a refreshing source
-// survives token expiry: the first upgrade (stale token) 401s, the client
-// re-mints once and re-dials, and the second upgrade (fresh token) reaches 101.
-func TestConnectClientDialRefreshesOn401(t *testing.T) {
-	const newTok = "shed_control_new"
-	var mints int32
-	srv := httptest.NewTLSServer(upgradeEchoHandler(t, newTok)) // only "Bearer new" upgrades
-	defer srv.Close()
+// upgradeOnlyFor answers 401 to a request whose certificate is not the one
+// with serial *want, and upgrades (echoing) one that is: the shed server's
+// per-request check of the peer certificate.
+func upgradeOnlyFor(t *testing.T, want *atomic.Value) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if len(r.TLS.PeerCertificates) == 0 || r.TLS.PeerCertificates[0].SerialNumber.Text(16) != want.Load().(string) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		upgradeEchoHandler(t)(w, r)
+	}
+}
 
-	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	src := clienttoken.New(clienttoken.TokenCredential("shed_control_old", time.Now().Add(24*time.Hour)), func() (clienttoken.Credential, error) {
+// TestConnectClientDialRefreshesOn401 proves a tunnel with a refreshing source
+// survives a certificate the server stops accepting on a completed handshake:
+// the first upgrade (stale certificate) 401s, the client re-mints once and
+// re-dials, and the second upgrade (fresh certificate) reaches 101.
+func TestConnectClientDialRefreshesOn401(t *testing.T) {
+	var want atomic.Value
+	want.Store("")
+	srv, ca, pin, _ := mtlsConnectServer(t, upgradeOnlyFor(t, &want))
+	stale, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	fresh, freshSerial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	want.Store(freshSerial)
+
+	var mints int32
+	src := clienttoken.New(clienttoken.MTLSCredential(stale, time.Now().Add(24*time.Hour)), func() (clienttoken.Credential, error) {
 		atomic.AddInt32(&mints, 1)
-		return clienttoken.TokenCredential(newTok, time.Now().Add(24*time.Hour)), nil
+		return clienttoken.MTLSCredential(fresh, time.Now().Add(24*time.Hour)), nil
 	})
 	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, src)
 
@@ -147,17 +181,20 @@ func TestConnectClientDialRefreshesOn401(t *testing.T) {
 
 // TestConnectClientConcurrentDialsCoalesceRefresh drives the real tunnel-layer
 // concurrency: N port tunnels share one ConnectClient/source, all 401 with the
-// stale token at once, and must coalesce to a single re-mint. Run with -race.
+// stale certificate at once, and must coalesce to a single re-mint. Run with
+// -race.
 func TestConnectClientConcurrentDialsCoalesceRefresh(t *testing.T) {
-	const newTok = "shed_control_new"
-	var mints int32
-	srv := httptest.NewTLSServer(upgradeEchoHandler(t, newTok))
-	defer srv.Close()
+	var want atomic.Value
+	want.Store("")
+	srv, ca, pin, _ := mtlsConnectServer(t, upgradeOnlyFor(t, &want))
+	stale, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	fresh, freshSerial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	want.Store(freshSerial)
 
-	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	src := clienttoken.New(clienttoken.TokenCredential("shed_control_old", time.Now().Add(24*time.Hour)), func() (clienttoken.Credential, error) {
+	var mints int32
+	src := clienttoken.New(clienttoken.MTLSCredential(stale, time.Now().Add(24*time.Hour)), func() (clienttoken.Credential, error) {
 		atomic.AddInt32(&mints, 1)
-		return clienttoken.TokenCredential(newTok, time.Now().Add(24*time.Hour)), nil
+		return clienttoken.MTLSCredential(fresh, time.Now().Add(24*time.Hour)), nil
 	})
 	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, src)
 
@@ -182,58 +219,168 @@ func TestConnectClientConcurrentDialsCoalesceRefresh(t *testing.T) {
 	}
 }
 
-// TestConnectClientPlainNeverSendsToken: the unpinned/plain path must not put a
-// bearer token on the wire even when a token-bearing source is (mis)configured.
-func TestConnectClientPlainNeverSendsToken(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth := r.Header.Get("Authorization"); auth != "" {
-			t.Errorf("plain path sent Authorization %q; a token must never travel over plaintext", auth)
+// TestConnectClientSendsNoAuthorization: no path of the tunnel (Dial and
+// Probe; plain, pinned open and pinned mtls) puts an Authorization header on
+// the wire (plan 047: a client presents a certificate or nothing).
+func TestConnectClientSendsNoAuthorization(t *testing.T) {
+	record := func(seen *atomic.Value, next http.Handler) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if a := r.Header.Get("Authorization"); a != "" {
+				seen.Store(a)
+			}
+			next.ServeHTTP(w, r)
 		}
-		http.Error(w, "no upgrade", http.StatusOK) // any non-101; we only care about the header
-	}))
-	defer srv.Close()
+	}
+	probeOrUpgrade := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") == "" {
+			probeStatusHandler(t, http.StatusBadRequest)(w, r)
+			return
+		}
+		upgradeEchoHandler(t)(w, r)
+	}
 
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv)}, clienttoken.Static("must-not-be-sent"))
-	_, _ = client.Dial(context.Background(), "myshed", 8080) // fails (non-101); that's fine
+	var seen atomic.Value
+	seen.Store("")
+	plain := httptest.NewServer(record(&seen, http.HandlerFunc(probeOrUpgrade)))
+	defer plain.Close()
+	pinnedOpen := httptest.NewTLSServer(record(&seen, http.HandlerFunc(probeOrUpgrade)))
+	defer pinnedOpen.Close()
+	mtls, ca, mtlsPin, _ := mtlsConnectServer(t, record(&seen, http.HandlerFunc(probeOrUpgrade)))
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+
+	clients := map[string]*ConnectClient{
+		"plain, open":  NewConnectClient(ConnectTarget{Addr: addrOf(plain)}, clienttoken.None()),
+		"pinned, open": NewConnectClient(ConnectTarget{Addr: addrOf(pinnedOpen), TLSPin: servertls.Fingerprint(pinnedOpen.Certificate().Raw)}, nil),
+		"pinned, mtls": NewConnectClient(ConnectTarget{Addr: addrOf(mtls), TLSPin: mtlsPin},
+			clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)),
+	}
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := client.Probe(ctx, "myshed"); err != nil {
+				t.Fatalf("Probe: %v", err)
+			}
+			conn, err := client.Dial(ctx, "myshed", 8080)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			roundTrip(t, conn)
+			_ = conn.Close()
+			if a := seen.Load().(string); a != "" {
+				t.Errorf("the server saw Authorization %q", a)
+			}
+		})
+	}
 }
 
-// TestConnectClientPlainNeverSendsTokenOnRetry: even the 401 re-mint+re-dial path
-// must not put a bearer on the wire for an unpinned target (a refreshable source
-// exercises the retry, unlike the Static source above).
-func TestConnectClientPlainNeverSendsTokenOnRetry(t *testing.T) {
-	var sawAuth int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
-			atomic.StoreInt32(&sawAuth, 1)
-		}
-		http.Error(w, "unauthorized", http.StatusUnauthorized) // always 401 → drives refresh + retry
-	}))
+// TestCertificateSourceOnAnUnpinnedTargetNeverDials (plan 047 U1): a tunnel
+// whose source must present a certificate is never dialled over a target with
+// no TLS pin, by Dial or by Probe: the certificate is presented only over
+// pinned TLS, and an mtls tunnel never sends a request without one. The
+// server accepts no connection and nothing is minted. The negative control is
+// an open source on the same target, which reaches the server.
+func TestCertificateSourceOnAnUnpinnedTargetNeverDials(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+
+	var accepted atomic.Int32
+	srv := httptest.NewUnstartedServer(probeStatusHandler(t, http.StatusBadRequest))
+	srv.Listener = acceptCounting{Listener: srv.Listener, n: &accepted}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.Start()
 	defer srv.Close()
 
-	src := clienttoken.New(clienttoken.TokenCredential("old", time.Now().Add(24*time.Hour)), func() (clienttoken.Credential, error) {
-		return clienttoken.TokenCredential("new", time.Now().Add(24*time.Hour)), nil
+	// The held certificate is near its expiry, so a Ready run before the pin
+	// check would mint: "nothing is minted" below is not vacuous.
+	var mints atomic.Int32
+	src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(time.Minute)), func() (clienttoken.Credential, error) {
+		mints.Add(1)
+		return clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil
 	})
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv)}, src) // plain + refreshable
-	_, _ = client.Dial(context.Background(), "myshed", 8080)          // fails after retry; that's fine
-	if atomic.LoadInt32(&sawAuth) == 1 {
-		t.Error("plain path sent a bearer token on the 401 retry; a token must never travel over plaintext")
+	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv)}, src)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Probe(ctx, "myshed"); !errors.Is(err, errCertificateUnpinned) {
+		t.Errorf("Probe = %v, want errCertificateUnpinned", err)
+	}
+	if _, err := client.Dial(ctx, "myshed", 8080); !errors.Is(err, errCertificateUnpinned) {
+		t.Errorf("Dial = %v, want errCertificateUnpinned", err)
+	}
+	if n := accepted.Load(); n != 0 || mints.Load() != 0 {
+		t.Fatalf("the server accepted %d connection(s), %d mint(s); want none", n, mints.Load())
+	}
+
+	if err := NewConnectClient(ConnectTarget{Addr: addrOf(srv)}, clienttoken.None()).Probe(ctx, "myshed"); err != nil || accepted.Load() != 1 {
+		t.Fatalf("the negative control (an open source) = %v, %d connection(s): the test proves nothing", err, accepted.Load())
+	}
+}
+
+// TestCertificateSourceWithFailedMintNeverDials (U1): a certificate source
+// holding nothing, whose mint fails, on a pinned target: Probe and Dial
+// return the mint's error and the server accepts no connection (a request
+// without a certificate). The negative control is a source that holds a
+// certificate, which reaches the server.
+func TestCertificateSourceWithFailedMintNeverDials(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted atomic.Int32
+	srv := httptest.NewUnstartedServer(probeStatusHandler(t, http.StatusBadRequest))
+	srv.Listener = acceptCounting{Listener: srv.Listener, n: &accepted}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+	target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+
+	mintErr := errors.New("ssh exited 255: Connection refused")
+	var mints atomic.Int32
+	src := clienttoken.New(clienttoken.Credential{Mode: clienttoken.ModeMTLS}, func() (clienttoken.Credential, error) {
+		mints.Add(1)
+		return clienttoken.Credential{}, mintErr
+	})
+	client := NewConnectClient(target, src)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Probe(ctx, "myshed"); !errors.Is(err, mintErr) {
+		t.Errorf("Probe = %v, want the mint's error", err)
+	}
+	if _, err := client.Dial(ctx, "myshed", 8080); !errors.Is(err, mintErr) {
+		t.Errorf("Dial = %v, want the mint's error", err)
+	}
+	if mints.Load() == 0 {
+		t.Fatal("no mint ran: the test proves nothing")
+	}
+	if n := accepted.Load(); n != 0 {
+		t.Fatalf("the server accepted %d connection(s), want 0", n)
+	}
+
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	held := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)
+	_ = NewConnectClient(target, held).Probe(ctx, "myshed")
+	if accepted.Load() == 0 {
+		t.Fatal("the negative control (a held certificate) reached nothing: the test proves nothing")
 	}
 }
 
 // probeStatusHandler asserts the probe targets the exact connect/0 route and
-// returns status. If wantToken is set, a missing/mismatched bearer yields 401
-// (mirroring the real auth middleware); otherwise status is returned. A 400 is
-// written as the shed INVALID_PORT error envelope, mirroring handleConnect, so
-// the probe's error-code check treats it as "authenticated".
-func probeStatusHandler(t *testing.T, wantToken string, status int) http.HandlerFunc {
+// returns status, with no Authorization header. A 400 is written as the shed
+// INVALID_PORT error envelope, mirroring handleConnect, so the probe's
+// error-code check treats it as "authenticated".
+func probeStatusHandler(t *testing.T, status int) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/api/sheds/myshed/connect/0" {
 			t.Errorf("probe hit %s %s, want GET /api/sheds/myshed/connect/0", r.Method, r.URL.Path)
 		}
-		if wantToken != "" && r.Header.Get("Authorization") != "Bearer "+wantToken {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			t.Errorf("the probe sent Authorization %q; a client sends no Authorization header", auth)
 		}
 		if status == http.StatusBadRequest {
 			w.Header().Set("Content-Type", "application/json")
@@ -246,31 +393,36 @@ func probeStatusHandler(t *testing.T, wantToken string, status int) http.Handler
 }
 
 func TestConnectProbeStatusHandling(t *testing.T) {
-	const token = "shed_control_test"
 	tests := []struct {
 		name    string
 		status  int
-		wantErr bool
+		wantErr string
 	}{
-		{"400 INVALID_PORT means authenticated", http.StatusBadRequest, false},
-		{"401 token missing/invalid", http.StatusUnauthorized, true},
-		{"403 scope not accepted / old server", http.StatusForbidden, true},
-		{"unexpected 500", http.StatusInternalServerError, true},
+		{"400 INVALID_PORT means authenticated", http.StatusBadRequest, ""},
+		{"401 credential missing/invalid", http.StatusUnauthorized, "rejected the tunnel credential (401)"},
+		{"403 not accepted / old server", http.StatusForbidden, "not accepted on the Connect route (403)"},
+		{"unexpected 500", http.StatusInternalServerError, "500"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewTLSServer(probeStatusHandler(t, "", tt.status))
+			srv := httptest.NewTLSServer(probeStatusHandler(t, tt.status))
 			defer srv.Close()
 			pin := servertls.Fingerprint(srv.Certificate().Raw)
-			client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin, Token: token}, nil)
+			client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, nil)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			err := client.Probe(ctx, "myshed")
-			if tt.wantErr && err == nil {
-				t.Errorf("status %d: want error, got nil", tt.status)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("status %d: want nil, got %v", tt.status, err)
+				}
+				return
 			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("status %d: want nil, got %v", tt.status, err)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("status %d: err = %v, want one containing %q", tt.status, err, tt.wantErr)
+			}
+			if err != nil && strings.Contains(strings.ToLower(err.Error()), "token") {
+				t.Errorf("status %d: the message still speaks of a token: %v", tt.status, err)
 			}
 		})
 	}
@@ -285,7 +437,7 @@ func TestConnectProbeGeneric400(t *testing.T) {
 	}))
 	defer srv.Close()
 	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin, Token: "t"}, nil)
+	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := client.Probe(ctx, "myshed"); err == nil {
@@ -293,27 +445,27 @@ func TestConnectProbeGeneric400(t *testing.T) {
 	}
 }
 
-// TestConnectProbeToken proves the probe sends the target token on the connect/0
-// route: with the right token the server 400s (pass); without it, 401s (fail).
-func TestConnectProbeToken(t *testing.T) {
-	const token = "shed_control_test"
-	srv := httptest.NewTLSServer(probeStatusHandler(t, token, http.StatusBadRequest))
-	defer srv.Close()
-	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+// TestConnectProbeCertificate proves the probe presents the source's
+// certificate on the connect/0 route: with it the server 400s (pass); without
+// one the mtls handshake fails.
+func TestConnectProbeCertificate(t *testing.T) {
+	srv, ca, pin, _ := mtlsConnectServer(t, probeStatusHandler(t, http.StatusBadRequest))
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin, Token: token}, nil).Probe(ctx, "myshed"); err != nil {
-		t.Errorf("probe with valid token: %v", err)
+	src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)
+	if err := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, src).Probe(ctx, "myshed"); err != nil {
+		t.Errorf("probe with a certificate: %v", err)
 	}
 	if err := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, nil).Probe(ctx, "myshed"); err == nil {
-		t.Error("probe without a token must fail (401)")
+		t.Error("probe without a certificate must fail")
 	}
 }
 
-// TestConnectProbePlain: open mode (no pin, no token) — connect/0 400s → pass.
+// TestConnectProbePlain: open mode (no pin, no source) — connect/0 400s → pass.
 func TestConnectProbePlain(t *testing.T) {
-	srv := httptest.NewServer(probeStatusHandler(t, "", http.StatusBadRequest))
+	srv := httptest.NewServer(probeStatusHandler(t, http.StatusBadRequest))
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -324,15 +476,14 @@ func TestConnectProbePlain(t *testing.T) {
 
 // TestConnectProbeFollowsNoRedirect: a pinned endpoint that answers the probe
 // with a 302 to a plain-http listener. The probe fails on the 302, and the
-// plain listener sees no request, so the token never travels in the clear.
-// Negative control: a probe client that follows redirects reaches the plain
-// listener, which answers as the Connect route does (the probe passes), with
-// the token.
+// plain listener sees no request. Negative control: a probe client that
+// follows redirects reaches the plain listener, which answers as the Connect
+// route does (the probe passes).
 func TestConnectProbeFollowsNoRedirect(t *testing.T) {
 	var plainSeen atomic.Int32
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		plainSeen.Add(1)
-		probeStatusHandler(t, "", http.StatusBadRequest)(w, r)
+		probeStatusHandler(t, http.StatusBadRequest)(w, r)
 	}))
 	defer plain.Close()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -340,7 +491,7 @@ func TestConnectProbeFollowsNoRedirect(t *testing.T) {
 	}))
 	defer srv.Close()
 	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin, Token: "shed_control_test"}, nil)
+	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	err := client.Probe(ctx, "myshed")
@@ -353,9 +504,9 @@ func TestConnectProbeFollowsNoRedirect(t *testing.T) {
 }
 
 func TestConnectProbeWrongPin(t *testing.T) {
-	srv := httptest.NewTLSServer(probeStatusHandler(t, "", http.StatusBadRequest))
+	srv := httptest.NewTLSServer(probeStatusHandler(t, http.StatusBadRequest))
 	defer srv.Close()
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: "sha256:" + strings.Repeat("00", 32), Token: "t"}, nil)
+	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: "sha256:" + strings.Repeat("00", 32)}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := client.Probe(ctx, "myshed"); err == nil {
@@ -364,7 +515,7 @@ func TestConnectProbeWrongPin(t *testing.T) {
 }
 
 func TestConnectProbeUnreachable(t *testing.T) {
-	srv := httptest.NewServer(probeStatusHandler(t, "", http.StatusBadRequest))
+	srv := httptest.NewServer(probeStatusHandler(t, http.StatusBadRequest))
 	addr := addrOf(srv)
 	srv.Close() // nothing listening now
 	client := NewConnectClient(ConnectTarget{Addr: addr}, nil)
@@ -384,10 +535,230 @@ func TestConnectProbeContextDeadline(t *testing.T) {
 	defer close(block) // LIFO: runs before srv.Close() so the handler returns and Close() doesn't hang
 
 	pin := servertls.Fingerprint(srv.Certificate().Raw)
-	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin, Token: "t"}, nil)
+	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	if err := client.Probe(ctx, "myshed"); err == nil {
 		t.Error("probe must fail when the server stalls past the context deadline")
+	}
+}
+
+// TestCertificateSourceSendsNothingToATargetThatDoesNotAsk: holding a
+// certificate is not presenting it (sol 2). A pinned target that does not ask
+// for a client certificate completes the handshake and gets no request: the
+// probe and the tunnel's upgrade request both fail locally with
+// servertls.ErrClientCertificateNotPresented. Negative control: an open
+// entry's source is not held to it, and its probe reaches the target.
+func TestCertificateSourceSendsNothingToATargetThatDoesNotAsk(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+
+	var requests atomic.Int32
+	probe := probeStatusHandler(t, http.StatusBadRequest)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		probe(w, r)
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS() // its TLS config asks for no client certificate
+	defer srv.Close()
+	target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+
+	src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)
+	client := NewConnectClient(target, src)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Probe(ctx, "myshed"); !errors.Is(err, servertls.ErrClientCertificateNotPresented) {
+		t.Errorf("Probe = %v, want ErrClientCertificateNotPresented", err)
+	}
+	if _, err := client.Dial(ctx, "myshed", 8080); !errors.Is(err, servertls.ErrClientCertificateNotPresented) {
+		t.Errorf("Dial = %v, want ErrClientCertificateNotPresented", err)
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("the target saw %d request(s), want 0", n)
+	}
+
+	if err := NewConnectClient(target, clienttoken.None()).Probe(ctx, "myshed"); err != nil {
+		t.Fatalf("the open probe (control): %v", err)
+	}
+	if requests.Load() == 0 {
+		t.Fatal("the negative control (an open source) reached nothing: the test proves nothing")
+	}
+}
+
+// TestRejectedCertificateWithFailedMintIsNotPresentedAgain: the Connect
+// client's rejection path records a Reject (sol 3, neon 3). The server turns
+// the certificate away (a 401 to the probe), the reactive renewal fails, and
+// the next probe and dial fail in Ready with no request sent. Negative
+// control: the same failing renewal against a server that accepts the
+// certificate (the probe's 400, "authenticated") sends both probes.
+func TestRejectedCertificateWithFailedMintIsNotPresentedAgain(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	for _, tc := range []struct {
+		name     string
+		status   int
+		rejected bool
+	}{
+		{"a rejected certificate", http.StatusUnauthorized, true},
+		{"an accepted certificate (control)", http.StatusBadRequest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			answer := probeStatusHandler(t, tc.status)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				answer(w, r)
+			}))
+			srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+			srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+			srv.StartTLS()
+			defer srv.Close()
+			target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+
+			mintErr := errors.New("ssh exited 255: operation timed out")
+			src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)),
+				func() (clienttoken.Credential, error) { return clienttoken.Credential{}, mintErr })
+			client := NewConnectClient(target, src)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			first := client.Probe(ctx, "myshed")
+			afterFirst := requests.Load()
+			second := client.Probe(ctx, "myshed")
+			if !tc.rejected {
+				if first != nil || second != nil {
+					t.Fatalf("Probe = %v, %v; want both authenticated", first, second)
+				}
+				if requests.Load() == afterFirst {
+					t.Fatal("the second probe reached nothing: the test proves nothing")
+				}
+				return
+			}
+			if first == nil {
+				t.Fatal("the first probe succeeded with a rejected certificate")
+			}
+			_, dialErr := client.Dial(ctx, "myshed", 8080)
+			if !errors.Is(second, mintErr) || !errors.Is(dialErr, mintErr) {
+				t.Errorf("after the rejection: Probe = %v, Dial = %v; want the renewal's error", second, dialErr)
+			}
+			if n := requests.Load() - afterFirst; n != 0 {
+				t.Errorf("%d request(s) after the rejection, want 0 (the rejected certificate presented again)", n)
+			}
+		})
+	}
+
+	// The same through the tunnel's own dial: the upgrade request is turned
+	// away (a 401), the renewal fails, and the next dial sends nothing.
+	t.Run("a rejected certificate, through the dial", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.StartTLS()
+		defer srv.Close()
+		target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+		mintErr := errors.New("ssh exited 255: operation timed out")
+		client := NewConnectClient(target, clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)),
+			func() (clienttoken.Credential, error) { return clienttoken.Credential{}, mintErr }))
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := client.Dial(ctx, "myshed", 8080); err == nil {
+			t.Fatal("the first dial succeeded with a rejected certificate")
+		}
+		afterFirst := requests.Load()
+		if _, err := client.Dial(ctx, "myshed", 8080); !errors.Is(err, mintErr) {
+			t.Errorf("the second Dial = %v, want the renewal's error", err)
+		}
+		if n := requests.Load() - afterFirst; n != 0 {
+			t.Errorf("%d request(s) after the rejection, want 0 (the rejected certificate presented again)", n)
+		}
+	})
+}
+
+// TestConnectRetryNeverPresentsAnExpiredRenewal: the probe's and the dial's
+// retries after a rejection pass the same check as the first attempt (sol r2
+// finding 1). The server answers the certificate held with a 401; the renewal
+// returns a certificate already expired by this client's clock; no retry is
+// sent. Negative control: a renewal that returns a valid certificate is
+// retried and answered.
+func TestConnectRetryNeverPresentsAnExpiredRenewal(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expired := range []bool{true, false} {
+		name := "the renewal returns an expired leaf"
+		if !expired {
+			name = "the renewal returns a valid leaf (control)"
+		}
+		t.Run(name, func(t *testing.T) {
+			held, heldSerial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+			ttl := 24 * time.Hour
+			if expired {
+				ttl = time.Nanosecond
+			}
+			renewed, _ := issueTunnelCert(t, ca, "tunnel-key", ttl)
+
+			var requests atomic.Int32
+			answer := probeStatusHandler(t, http.StatusBadRequest)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].SerialNumber.Text(16) == heldSerial {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				answer(w, r)
+			}))
+			srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert} // it reads no dates: the client must
+			srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+			srv.StartTLS()
+			defer srv.Close()
+			target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+			newClient := func() *ConnectClient {
+				return NewConnectClient(target, clienttoken.New(clienttoken.MTLSCredential(held, time.Now().Add(24*time.Hour)),
+					func() (clienttoken.Credential, error) {
+						return clienttoken.MTLSCredential(renewed, time.Now().Add(24*time.Hour)), nil
+					}))
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			probeErr := newClient().Probe(ctx, "myshed")
+			afterProbe := requests.Load()
+			if !expired {
+				if probeErr != nil {
+					t.Fatalf("Probe = %v, want the retry answered", probeErr)
+				}
+				if afterProbe != 2 {
+					t.Errorf("the server saw %d probe(s), want 2", afterProbe)
+				}
+				return
+			}
+			if !errors.Is(probeErr, clienttoken.ErrCertificateExpired) {
+				t.Errorf("Probe = %v, want ErrCertificateExpired", probeErr)
+			}
+			if afterProbe != 1 {
+				t.Errorf("the server saw %d probe(s), want 1 (the retry must not be sent)", afterProbe)
+			}
+			if _, err := newClient().Dial(ctx, "myshed", 8080); !errors.Is(err, clienttoken.ErrCertificateExpired) {
+				t.Errorf("Dial = %v, want ErrCertificateExpired", err)
+			}
+			if got := requests.Load() - afterProbe; got != 1 {
+				t.Errorf("the dial sent %d request(s), want 1 (the retry must not be sent)", got)
+			}
+		})
 	}
 }

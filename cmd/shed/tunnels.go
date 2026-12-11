@@ -22,16 +22,23 @@ import (
 
 // connectTargetFromEntry resolves how `shed forward` dials the Connect API for a
 // server entry. When the entry pins a TLS cert on an https api_url, the tunnel
-// dials that host:port over pinned TLS and sends token as the bearer credential
-// (the Connect route accepts a control or credentials token when auth is
-// enforced; the CLI passes its live control token). Otherwise it is the legacy
-// plain-TCP dial to host:http_port, byte-identical, and token is unused.
+// dials that host:port over pinned TLS (presenting the client certificate of
+// an mtls entry, nothing for an open one); otherwise it is the plain-TCP dial
+// to host:http_port of an open server.
 //
-// token is supplied by the caller rather than read from entry so tunnel dials
-// use the client's freshest in-memory control token — which may have been
-// re-minted since the entry was loaded without that refresh being persisted
-// back to config. Callers that only inspect the target without dialing pass "".
-func connectTargetFromEntry(entry *config.ServerEntry, token string) (tunnels.ConnectTarget, error) {
+// The entry's mode decides first (config.ServerEntry.Mode): an entry whose
+// mode is not one this client uses is refused, and so is an mtls entry whose
+// control plane is not pinned HTTPS, whose certificate is never sent
+// elsewhere (plan 047 U1). Neither dials anything.
+func connectTargetFromEntry(name string, entry *config.ServerEntry) (tunnels.ConnectTarget, error) {
+	if _, refused := entry.Mode(); refused != nil {
+		refused.Entry = name
+		return tunnels.ConnectTarget{}, refused
+	}
+	if r := entry.MTLSTransportRefusal(); r != nil {
+		r.Entry = name
+		return tunnels.ConnectTarget{}, r
+	}
 	if entry.APIURL != "" {
 		u, err := url.Parse(entry.APIURL)
 		if err != nil {
@@ -48,7 +55,6 @@ func connectTargetFromEntry(entry *config.ServerEntry, token string) (tunnels.Co
 			return tunnels.ConnectTarget{
 				Addr:   u.Host,
 				TLSPin: entry.TLSCertFingerprint,
-				Token:  token,
 			}, nil
 		}
 	}
@@ -291,21 +297,18 @@ func runTunnelsStart(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Resolve how to reach the Connect API: pinned TLS + control token when the
-	// entry has an https api_url, else the legacy plain-TCP dial. Done here
+	// Resolve how to reach the Connect API: pinned TLS when the entry has an
+	// https api_url, else the plain-TCP dial of an open server. Done here
 	// (before the daemon fork) so a misconfigured target fails in the user's
-	// terminal; the detached worker re-resolves it from config itself, keeping
-	// the token off its command line. Pass the client's live token —
-	// ensureRunningShed above may have re-minted it in-memory (proactively near
-	// expiry, or reactively on a 401) even when persisting it back to config was
-	// skipped or failed, so the entry's stored copy can be stale.
-	target, err := connectTargetFromEntry(entry, client.currentToken())
+	// terminal; the detached worker re-resolves it from config itself.
+	target, err := connectTargetFromEntry(serverName, entry)
 	if err != nil {
 		return err
 	}
-	// A self-refreshing token source so a long-lived tunnel survives the control
-	// token's TTL. Built here for foreground and (re-)built by the detached worker
-	// when it re-runs; the parent -d process starts no tunnels itself.
+	// A self-refreshing certificate source so a long-lived tunnel survives the
+	// certificate's TTL (none for an open entry). Built here for foreground and
+	// (re-)built by the detached worker when it re-runs; the parent -d process
+	// starts no tunnels itself.
 	tokenSrc := tunnelCredentialSource(client, serverName, entry, target)
 
 	switch {
@@ -321,13 +324,15 @@ func runTunnelsStart(cmd *cobra.Command, args []string) error {
 	}
 }
 
-// tunnelCredentialSource returns a self-refreshing credential source for a secure
-// tunnel, seeded from the credential the client just obtained (post
-// ensureRunningShed) — a bearer token or a client certificate, whichever the
-// server issued. It re-mints over SSH but NEVER persists to config: a background
-// daemon may run for days, and writing its stale in-memory config back would
-// clobber unrelated foreground edits (e.g. a `shed server add`). Returns nil for
-// the plain/legacy path (no credential, no refresh).
+// tunnelCredentialSource returns a self-refreshing certificate source for an
+// mtls entry's tunnel, seeded from the certificate the client just obtained
+// (post ensureRunningShed). It re-mints over SSH but NEVER persists to config:
+// a background daemon may run for days, and writing its stale in-memory config
+// back would clobber unrelated foreground edits (e.g. a `shed server add`).
+//
+// The entry's MODE, not its transport, decides whether there is one (plan 047
+// U3): an open entry gets nil (no credential, no refresh, no SSH round trip),
+// even when its target is pinned TLS.
 //
 // A refused client (its entry may not be used) yields a refused source, so the
 // Connect probe and every dial fail with the refusal before connecting. The
@@ -344,8 +349,13 @@ func tunnelCredentialSource(client *APIClient, serverName string, entry *config.
 	if err := client.CredentialSource().Err(); err != nil {
 		return clienttoken.Refused(err)
 	}
-	if target.TLSPin == "" {
+	if client.CredentialSource().IsOpen() || !entry.IsMTLS() {
 		return nil
+	}
+	if target.TLSPin == "" {
+		// connectTargetFromEntry refuses this shape; never a certificate
+		// source on an unpinned target.
+		return clienttoken.Refused(&config.EntryRefusedError{Entry: serverName, Kind: config.RefusedMTLSUnpinned})
 	}
 	// The credential first, then the user: a closure adopts its user before
 	// its source installs the credential, so a user read after the
@@ -526,8 +536,8 @@ func runTunnelsConfig(cmd *cobra.Command, args []string) error {
 
 	// Show the address the tunnel would actually dial (the https api_url
 	// endpoint when the entry is TLS-pinned, else host:http_port). This is a
-	// preview that never dials, so no token is needed.
-	target, err := connectTargetFromEntry(entry, "")
+	// preview that never dials.
+	target, err := connectTargetFromEntry(serverName, entry)
 	if err != nil {
 		return err
 	}

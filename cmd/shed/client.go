@@ -36,15 +36,15 @@ type APIClient struct {
 	httpClient    *http.Client
 	transport     http.RoundTripper // the refusal gate over the pinned (or default) transport; shared by every client below
 	createTimeout time.Duration
-	// tokens holds the client's credential — a bearer token or a client
-	// certificate — and transparently re-mints it (proactively near expiry,
-	// reactively on an auth-shaped failure). Static for open servers,
-	// plain-HTTP clients, and legacy fixed tokens. Never nil.
+	// tokens holds the client's credential — a client certificate for an mtls
+	// entry, nothing for an open one (clienttoken.None) — and transparently
+	// re-mints a certificate (proactively near expiry, reactively on an
+	// auth-shaped failure). Never nil.
 	//
 	// The transport above is built ONCE from this source and never rebuilt: the
 	// certificate is fetched per handshake via GetClientCertificate, so a
-	// rotation — or a token↔mtls mode flip — changes what is presented without
-	// touching the transport or its connection pool.
+	// rotation changes what is presented without touching the transport or its
+	// connection pool.
 	tokens *clienttoken.Source
 	// held is the user this client's refresh closure is held to (nil for a
 	// client with no refresh). It changes when the closure adopts its first
@@ -63,29 +63,21 @@ func (c *APIClient) heldUserName(fallback string) string {
 }
 
 // pinCredential stamps cred onto req as the ONE credential this attempt will
-// transmit, through both channels a request can carry one:
+// transmit: the request context, which the TLS stack hands back to the
+// transport's GetClientCertificate during the handshake (see
+// clienttoken.WithPinned). No Authorization header is ever sent.
 //
-//   - the Authorization header, in token state (in mtls state it adds nothing —
-//     the credential travels in the handshake and the server's mtls middleware
-//     never reads the header);
-//   - the request context, which the TLS stack hands back to the transport's
-//     GetClientCertificate during the handshake (see clienttoken.WithPinned).
-//
-// Taking BOTH from one captured value is what makes the generation a caller
-// records the generation it actually sends. Reading the live Source separately
-// in each place leaves a window in which a concurrent re-mint lands between
-// them, and the reactive retry then re-sends the credential the server just
-// rejected — Refresh treats the recorded generation as already superseded and
-// skips the mint that would have fixed it.
+// Taking it from one captured value is what makes the generation a caller
+// records the generation it actually sends. Reading the live Source at the
+// handshake instead leaves a window in which a concurrent re-mint lands, and
+// the reactive retry then re-sends the credential the server just rejected —
+// Refresh treats the recorded generation as already superseded and skips the
+// mint that would have fixed it.
 //
 // It returns the request to use: attaching a context produces a shallow copy,
 // so the caller MUST send the returned one.
 func pinCredential(req *http.Request, cred clienttoken.Credential) *http.Request {
-	req = req.WithContext(clienttoken.WithPinned(req.Context(), cred))
-	if tok := cred.BearerToken(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	return req
+	return req.WithContext(clienttoken.WithPinned(req.Context(), cred))
 }
 
 // closeIdleConnections drops pooled keep-alive connections on the pinned
@@ -96,7 +88,6 @@ func pinCredential(req *http.Request, cred clienttoken.Credential) *http.Request
 // reusing it would replay the credential the server just rejected, so the retry
 // would fail exactly as the original request did. Forcing a fresh handshake is
 // what makes "re-mint, then retry once" actually retry with the new credential.
-// (In token state the header is per-request, so this is merely harmless.)
 func (c *APIClient) closeIdleConnections() {
 	if t, ok := c.transport.(interface{ CloseIdleConnections() }); ok {
 		t.CloseIdleConnections()
@@ -144,16 +135,6 @@ func (g *refusalGate) CloseIdleConnections() {
 	}
 }
 
-// currentToken returns the client's current in-memory bearer (control) token,
-// or "" in mtls state. It may have been re-minted since construction —
-// proactively near expiry or reactively on an auth failure — even when
-// persisting the refresh back to config was skipped (ambiguous alias) or
-// failed. The tunnel path reads it so a forwarded connection dials with the
-// freshest token rather than the possibly-stale one in the config entry.
-func (c *APIClient) currentToken() string {
-	return c.tokens.Token()
-}
-
 // CredentialSource returns the client's credential source, so a long-lived
 // consumer (the tunnel daemon) can seed its own Source from the
 // freshly-refreshed credential this client obtained during setup.
@@ -181,13 +162,14 @@ func (c *APIClient) newHTTPClient(timeout time.Duration) *http.Client {
 // be bracketed or the result is not a parseable URL, and this constructor is on
 // the open-mode add path where the host comes straight from the command line.
 func NewAPIClient(host string, port int, createTimeout time.Duration) *APIClient {
-	return newAPIClient("http://"+net.JoinHostPort(host, strconv.Itoa(port)), "", "", createTimeout)
+	return newAPIClient("http://"+net.JoinHostPort(host, strconv.Itoa(port)), "", createTimeout)
 }
 
-// newAPIClient is the shared constructor for a client with a STATIC credential:
-// an explicit base URL, an optional bearer token, and an optional TLS pin.
-func newAPIClient(baseURL, token, tlsFingerprint string, createTimeout time.Duration) *APIClient {
-	return newAPIClientWithSource(baseURL, tlsFingerprint, clienttoken.Static(token), createTimeout)
+// newAPIClient is the shared constructor for a client that presents NO
+// credential (an open server, or the add path's probe before an entry
+// exists): an explicit base URL and an optional TLS pin.
+func newAPIClient(baseURL, tlsFingerprint string, createTimeout time.Duration) *APIClient {
+	return newAPIClientWithSource(baseURL, tlsFingerprint, clienttoken.None(), createTimeout)
 }
 
 // newAPIClientWithSource is the real constructor: it builds the pinned
@@ -200,12 +182,25 @@ func newAPIClient(baseURL, token, tlsFingerprint string, createTimeout time.Dura
 // a source can become refused at any time (a refresh refused mid-command), and
 // a path that bypasses sendWithReauth must still never dial for it.
 //
+// A source that must present a client certificate (any source but an open
+// entry's) is used over pinned https only (plan 047 U1): on any other base
+// URL the client is refused (unpinnedCertificateError), whoever built it, and
+// nothing is dialled. Its transport is servertls.PinnedMTLSTransport, which
+// writes a request only on a connection in which the certificate took part.
+//
 // Order matters here. The source is created BEFORE the transport and never
 // swapped afterwards, so the GetClientCertificate closure has a stable target
 // and no request can observe a half-installed credential.
 func newAPIClientWithSource(baseURL, tlsFingerprint string, src *clienttoken.Source, createTimeout time.Duration) *APIClient {
+	if !src.IsOpen() && src.Err() == nil && (!isHTTPSURL(baseURL) || strings.TrimSpace(tlsFingerprint) == "") {
+		src = clienttoken.Refused(&unpinnedCertificateError{baseURL: baseURL})
+	}
 	next := http.DefaultTransport
-	if pinned := servertls.PinnedTransport(tlsFingerprint, src.CertificateFor); pinned != nil {
+	pinned := servertls.PinnedTransport(tlsFingerprint, src.CertificateFor)
+	if !src.IsOpen() {
+		pinned = servertls.PinnedMTLSTransport(tlsFingerprint, src.CertificateFor)
+	}
+	if pinned != nil {
 		next = pinned
 	}
 	transport := &refusalGate{src: src, next: next}
@@ -218,6 +213,20 @@ func newAPIClientWithSource(baseURL, tlsFingerprint string, src *clienttoken.Sou
 	c.httpClient = c.newHTTPClient(DefaultTimeout)
 	return c
 }
+
+// unpinnedCertificateError refuses a client that must present a client
+// certificate on a base URL that is not pinned https: a certificate is
+// presented only over pinned TLS, and nothing is sent without it. It is a
+// refusal (clienttoken.Refusal): the client never dials.
+type unpinnedCertificateError struct{ baseURL string }
+
+func (e *unpinnedCertificateError) Error() string {
+	return fmt.Sprintf("the endpoint %s is not pinned https, and a client certificate is presented only over "+
+		"pinned TLS; no request was sent", sdkbootstrap.SafeText(e.baseURL))
+}
+
+// EntryRefusal marks the error as a clienttoken.Refusal.
+func (e *unpinnedCertificateError) EntryRefusal() {}
 
 // NewAPIClientFromEntry creates an API client from an entry whose config name is
 // not available to the caller. It preserves the historical single-match
@@ -265,11 +274,16 @@ func NewAPIClientFromNamedEntry(name string, entry *config.ServerEntry, createTi
 // entry's name as the user knows it, for the messages that name it (it may be
 // set when persistName is not: a name that no longer verifies).
 //
-// An entry whose stored certificate is refused (config.LoadEntryCertificate)
-// gets a REFUSED client: its credential source is terminal, every request
-// returns the refusal before anything is dialled, and nothing runs ssh. The
-// ways back (`shed server update <name> --refetch`, `shed server remove`)
-// build no client from the entry.
+// The entry's mode decides the client (config.ServerEntry.Mode): an open
+// entry presents nothing and never mints; an mtls entry presents its client
+// certificate over pinned TLS and re-mints it; any other mode is refused.
+//
+// An entry that is refused — its mode is not one this client uses, an mtls
+// entry with no pinned https api_url, or its stored certificate is refused
+// (config.LoadEntryCertificate) — gets a REFUSED client: its credential source
+// is terminal, every request returns the refusal before anything is dialled,
+// and nothing runs ssh. The ways back (`shed server update <name> --refetch`,
+// `shed server remove`) build no client from the entry.
 //
 // THE USER IS READ FROM THE ROW ON DISK, here, the one point every client is
 // built through: a caller's copy of the entry can be older than the row (a
@@ -281,14 +295,14 @@ func newAPIClientFromEntry(entry *config.ServerEntry, persistName, displayName, 
 	current := *entry
 	current.User = recordedUser(persistName, entry)
 	entry = &current
-	initial, refreshable, refusal := entryCredential(entry, persistName, displayName)
+	initial, open, refusal := entryCredential(entry, persistName, displayName)
 	if refusal != nil {
 		return newAPIClientWithSource(entry.BaseURL(), entry.TLSCertFingerprint, clienttoken.Refused(refusal), createTimeout)
 	}
-	if !refreshable {
-		// Static/legacy token or open server — no refresh wiring, exactly as
-		// before client certificates existed.
-		return newAPIClient(entry.BaseURL(), entry.ControlToken, entry.TLSCertFingerprint, createTimeout)
+	if open {
+		// An open entry: nothing to present, nothing to mint, no SSH round
+		// trip, whatever its transport.
+		return newAPIClient(entry.BaseURL(), entry.TLSCertFingerprint, createTimeout)
 	}
 	held := &heldUser{name: entry.User}
 	refresh := controlCredentialRefreshHeld(*entry, persistName, persistName, displayName, held)
@@ -300,7 +314,8 @@ func newAPIClientFromEntry(entry *config.ServerEntry, persistName, displayName, 
 	c.held = held
 	// Proactively re-mint a near-expiry credential so a request never races
 	// expiry. A mint failure here is non-fatal (EnsureFresh keeps the stale
-	// credential); the reactive retry surfaces any error on the next request.
+	// credential); the next request's Ready mints again and, when it cannot
+	// and no valid certificate is held, returns that error and sends nothing.
 	// A refusal from this mint ends the client unless it holds a certificate
 	// still valid for the entry's user, which it keeps using without minting
 	// again (clienttoken.Source.EnsureFreshErr).
@@ -342,81 +357,71 @@ func observableMintOnlyRefresh(host, reason string, refresh func() (clienttoken.
 	}
 }
 
-// entryCredential reads a server entry's stored credential into the Source's
-// shape and reports whether it is one the client should re-mint.
+// entryCredential decides an entry by its mode (config.ServerEntry.Mode) and,
+// for an mtls entry, reads its stored certificate into the Source's shape.
 //
-// The mtls branch is checked first and gated on the recorded auth_mode, so an
-// entry that still has stale certificate files from before a flip back to token
-// mode does not present them. A certificate that fails to load is NOT an error:
-// it degrades to "refreshable with no usable credential", which EnsureFresh
-// mints for before the first request goes out. Failing hard would leave the user
-// with an unusable entry and no way back short of deleting files by hand.
+// open is true for an open entry: it holds nothing, presents nothing and is
+// never minted for. An mtls entry is refreshable: its certificate is re-minted
+// over SSH. refusal is set, and the caller builds a refused client that sends
+// nothing, for:
 //
-// The same reasoning covers an entry with NO credential recorded at all. That is
-// not necessarily an open server — it is also what a secure server's entry looks
-// like after a pre-mtls client loaded and re-saved config.yaml, silently
-// dropping every key its ServerEntry struct predates (auth_mode,
-// client_cert_file, client_key_file, client_cert_expires_at). Both binaries
-// being present is normal during an upgrade, so this shape is expected, and
-// ServerEntry.NeedsEnrollment is what tells the two apart: an https entry with
-// nothing to present enrolls, a plain-HTTP (open) one stays static and pays no
-// SSH round-trip. Read as "open" the secure case fails forever — the client
-// holds no credential to be rejected, so the reactive re-mint has nothing to
-// fire on, and every invocation dies at the same TLS `certificate required`.
+//   - an entry whose mode is absent or not one this client uses
+//     (config.RefusedAuthModeUnknown: a 0.9.x token entry, an open entry
+//     written before 0.16.0). Its old token fields are not read;
+//   - an mtls entry whose control plane is not pinned HTTPS
+//     (config.RefusedMTLSUnpinned);
+//   - a stored certificate whose user the entry may not use
+//     (config.LoadEntryCertificate): it names no user, or a user the entry
+//     does not record;
+//   - an identity_file that cannot be used when the stored pair is checked
+//     against it (its typed *config.IdentityFileError; when the entry holds no
+//     certificate, the enrolment Ready runs before the first request meets the
+//     same refusal and ends the client).
 //
-// The one stored state that is NOT recoverable is a certificate whose user the
-// entry may not use (config.LoadEntryCertificate): it names no user, or a user
-// the entry does not record. That returns refusal, and the caller builds a
-// refused client that sends nothing. So does an identity_file that cannot be
-// used when the stored pair is checked against it (its typed
-// *config.IdentityFileError; when the entry holds no certificate, the
-// enrolment EnsureFresh runs before the first request meets the same refusal
-// and ends the client), and a stored control token on an entry with an
-// identity_file
-// (config.RefusedStoredTokenForKey: a token names no key, so it is never
-// presented for such an entry). A stored certificate made for another SSH key
-// than the entry's identity_file is the recoverable case: it is not presented
-// and the entry enrols again with its identity file.
-func entryCredential(entry *config.ServerEntry, name, displayName string) (cred clienttoken.Credential, refreshable bool, refusal error) {
-	if entry.IsMTLS() {
-		cert, err := loadClientCert(entry, name)
-		if r, ok := config.AsEntryRefused(err); ok {
-			r.Entry = displayName
-			return clienttoken.Credential{}, false, r
-		}
-		if ie, ok := config.NameIdentityFileError(displayName, err); ok {
-			// The entry's identity_file cannot be used now, so neither its
-			// stored certificate (whose key cannot be checked) nor an enrolment
-			// (which would fail the same way) may be: fail closed, nothing is
-			// presented and nothing is dialled.
-			return clienttoken.Credential{}, false, ie
-		}
-		if err != nil && verboseLevel > 0 {
-			fmt.Fprintf(os.Stderr, "warning: could not load client certificate for %s (re-enrolling): %v\n", entry.Host, err)
-		}
-		if cert != nil {
-			return clienttoken.MTLSCredential(cert, entry.ClientCertExpiresAt), true, nil
-		}
-		// No usable certificate — refreshable, holding nothing. EnsureFresh
-		// enrolls on that (Credential.Usable), so no fake expiry is needed.
-		// An identity_file that cannot be used fails that enrolment with its
-		// *config.IdentityFileError, a refusal, which ends the source before
-		// any request: nothing is sent without a certificate first.
-		return clienttoken.Credential{Mode: clienttoken.ModeMTLS}, true, nil
+// A certificate that fails to load otherwise is NOT an error: it degrades to
+// "refreshable with no usable credential", which the first request mints for
+// before it is sent (clienttoken.Source.Ready). Failing hard would leave the
+// user with an unusable entry and no way back short of deleting files by
+// hand. A stored certificate made for another SSH key than the entry's
+// identity_file is that recoverable case too: it is not presented and the
+// entry enrols again with its identity file.
+func entryCredential(entry *config.ServerEntry, name, displayName string) (cred clienttoken.Credential, open bool, refusal error) {
+	mode, refused := entry.Mode()
+	if refused != nil {
+		refused.Entry = displayName
+		return clienttoken.Credential{}, false, refused
 	}
-	if entry.IdentityFile != "" && entry.ControlToken != "" {
-		// A control token names no SSH key, so an entry held to its identity
-		// file never presents one, stored or newly issued (plan 037 P-a): the
-		// entry is refused and nothing is dialled with the token.
-		return clienttoken.Credential{}, false, config.StoredTokenRefusal(displayName, entry)
+	if mode == config.AuthModeOpen {
+		return clienttoken.Credential{}, true, nil
 	}
-	if entry.ControlTokenExpiresAt.IsZero() {
-		// Either an open server / legacy static token (static, as always), or a
-		// secure entry stripped of its credential (enroll — holding nothing, so
-		// EnsureFresh mints before the first request).
-		return clienttoken.Credential{}, entry.NeedsEnrollment(), nil
+	if r := entry.MTLSTransportRefusal(); r != nil {
+		r.Entry = displayName
+		return clienttoken.Credential{}, false, r
 	}
-	return clienttoken.TokenCredential(entry.ControlToken, entry.ControlTokenExpiresAt), true, nil
+	cert, err := loadClientCert(entry, name)
+	if r, ok := config.AsEntryRefused(err); ok {
+		r.Entry = displayName
+		return clienttoken.Credential{}, false, r
+	}
+	if ie, ok := config.NameIdentityFileError(displayName, err); ok {
+		// The entry's identity_file cannot be used now, so neither its
+		// stored certificate (whose key cannot be checked) nor an enrolment
+		// (which would fail the same way) may be: fail closed, nothing is
+		// presented and nothing is dialled.
+		return clienttoken.Credential{}, false, ie
+	}
+	if err != nil && verboseLevel > 0 {
+		fmt.Fprintf(os.Stderr, "warning: could not load client certificate for %s (re-enrolling): %v\n", entry.Host, err)
+	}
+	if cert != nil {
+		return clienttoken.MTLSCredential(cert, entry.ClientCertExpiresAt), false, nil
+	}
+	// No usable certificate — refreshable, holding nothing. Ready enrols on
+	// that before the first request, and sends nothing when it cannot. An
+	// identity_file that cannot be used fails that enrolment with its
+	// *config.IdentityFileError, a refusal, which ends the source before any
+	// request.
+	return clienttoken.Credential{Mode: clienttoken.ModeMTLS}, false, nil
 }
 
 // loadClientCert reads the entry's client certificate + key off disk, under the
@@ -439,10 +444,9 @@ func loadClientCert(entry *config.ServerEntry, name string) (*tls.Certificate, e
 // mint-only, so a long-lived daemon never rewrites the user's config from its
 // own stale in-memory copy).
 //
-// The bootstrap always submits a CSR, so the server answers in whatever mode it
-// is actually in. Whichever comes back is adopted here AND written to the
-// stored entry — that write is the mode-flip migration, and it runs in both
-// directions.
+// The bootstrap submits a CSR, and only a client certificate is adopted: a
+// bundle in any other mode is refused before this runs
+// (bootstrapEntryCredential), and nothing is written.
 //
 // endpoint is the entry this client was built from, carried through so the
 // persist can re-verify — under the config lock, against the config as it is at
@@ -496,22 +500,7 @@ func controlCredentialRefreshHeld(endpoint config.ServerEntry, persistName, rowN
 		if err != nil {
 			return clienttoken.Credential{}, err
 		}
-		if res.Mode() == sdk.AuthModeMTLS {
-			return adoptMTLSCredential(res, nil, entryKey, persistName, rowName, displayName, endpoint, held)
-		}
-		if endpoint.IdentityFile != "" {
-			// A control token says nothing of the key it was issued for, so an
-			// entry held to its identity file never uses one (plan 037 P-a).
-			// Nothing is written or adopted.
-			return clienttoken.Credential{}, &config.EntryRefusedError{Entry: displayName,
-				Kind: config.RefusedIssuedTokenForKey, IdentityFile: endpoint.IdentityFile}
-		}
-		if persistName != "" {
-			// Best-effort: a Save failure never wastes the mint or fails the
-			// request (the next process just re-mints).
-			persistTokenCredential(persistName, endpoint, res.Bundle.Token, res.Bundle.ExpiresAt)
-		}
-		return clienttoken.TokenCredential(res.Bundle.Token, res.Bundle.ExpiresAt), nil
+		return adoptMTLSCredential(res, nil, entryKey, persistName, rowName, displayName, endpoint, held)
 	}
 }
 
@@ -735,95 +724,19 @@ func (l *listingCache) apply(c *config.ClientConfig, at time.Time) {
 	}
 }
 
-// persistTokenCredential writes a freshly re-minted control token back to the
-// named config entry and saves. It is best-effort: name == "" (no unambiguous
-// config entry) is a no-op, and a Save failure is warned-but-not-fatal — the
-// token is already valid in memory, so the command proceeds and the next
-// process re-mints rather than the request failing. The write goes through
-// saveServerEntry, which holds configMu against the `--all` fan-out.
-//
-// It also completes the mtls→token half of a mode flip: an entry that used to
-// hold a certificate has its cert fields cleared and its files deleted, so a
-// server switched back to token mode leaves no private key sitting on disk.
-//
-// The deletion is ORDERED AFTER a successful save, and is skipped when the save
-// fails. Deleting first (or unconditionally) trades one failure for a worse
-// one: the save is best-effort and a full disk or a permission problem leaves
-// config.yaml still naming those files, so removing them would strand the entry
-// pointing at credentials that no longer exist. Keeping them costs an orphaned
-// key only in the case where the config still refers to it — and the next
-// successful save cleans it up.
-//
-// LOCK ORDERING — the server's credential lock is taken FIRST and held across
-// BOTH the config update and the deletion, then the config file lock is taken
-// underneath it (inside saveServerEntry). Holding it across the pair is what
-// closes the token↔mtls transition race: a concurrent mtls persist cannot slip
-// its own config update between this save and this deletion and end up naming
-// files this call is about to remove (see persistMTLSCredential, which takes
-// the same lock in the same order). No path anywhere takes a credential lock
-// while holding the config lock, so the two can never deadlock.
-//
-// It is taken unconditionally, before anything is read, rather than only when a
-// certificate turns out to need deleting: which snapshot holds one is precisely
-// what a concurrent flip can change under us, so deciding first and locking
-// second would re-open the window. The cost is an empty lock file under
-// ~/.shed/creds for token-only servers, which is inert.
-func persistTokenCredential(name string, endpoint config.ServerEntry, token string, expiresAt time.Time) {
-	if name == "" {
-		return
-	}
-	unlockCreds, err := config.LockServerCredentials(name)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not lock the credential store for %q: %v\n", name, err)
-		return
-	}
-	defer unlockCreds()
-
-	// True if ANY view of this entry held a certificate: the entry this client
-	// was built from (which is what the deletion is cleaning up after, and the
-	// only view available when the save fails before it can read the file),
-	// plus whichever snapshot saveServerEntry's mutation sees.
-	hadCert := endpoint.AuthMode == config.AuthModeMTLS
-	saveErr := saveServerEntry(name, "refreshed token", endpoint, func(e *config.ServerEntry) {
-		if e.AuthMode == config.AuthModeMTLS {
-			hadCert = true
-		}
-		e.AuthMode = config.AuthModeToken
-		e.ControlToken = token
-		e.ControlTokenExpiresAt = expiresAt
-		e.ClientCertFile, e.ClientKeyFile = "", ""
-		e.ClientCertExpiresAt = time.Time{}
-		// e.User is kept: the held user survives the flip (ServerEntry.User).
-	})
-	if !hadCert {
-		return
-	}
-	if saveErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: keeping the stale client certificate for %q on disk: "+
-			"the config entry still points at it because the save above failed\n", name)
-		return
-	}
-	// The config is now saved WITHOUT the paths, so a removal failure can only
-	// leave an orphan file — never a config pointing at a deleted one. Remove
-	// takes no lock of its own, which is exactly why it is safe to call while
-	// holding this one.
-	if err := config.RemoveServerCredentials(name); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not remove stale client certificate for %q: %v\n", name, err)
-	}
-}
-
 // persistMTLSCredential writes a freshly issued client certificate + key to the
-// creds dir and points the named config entry at them, completing the
-// token→mtls half of a mode flip (the stale bearer token is cleared — it is
-// dead weight the mtls middleware would never read, and a secret with no
-// remaining purpose).
+// creds dir and points the named config entry at them. It never writes the
+// entry's auth_mode: the row must still record mtls when it is checked under
+// the lock (decideAgainstRow), so an entry another process changed meanwhile
+// is refused, never rewritten.
 //
 // It is ONE TRANSACTION under the server's credential lock (plan 037 §3.1),
 // with the config lock nested inside it (the documented order):
 //
 //  1. take the credential lock;
 //  2. read the row on disk, under the config lock, and decide: it must still
-//     name this endpoint, it must still record the user the calling closure
+//     name this endpoint and record auth_mode mtls, it must still record the
+//     user the calling closure
 //     holds (held), and only then is the issued certificate judged: issued
 //     (a certificate that names no user, or whose user cannot be read) is
 //     refused, and the row's `user` must accept the certificate (empty, the
@@ -890,8 +803,8 @@ func persistTokenCredential(name string, endpoint config.ServerEntry, token stri
 // failed. A refusal from the save's re-check is returned as it is, never
 // turned into a warning. Only a failure to WRITE a renewal for the user the
 // row already records (the snapshot read, the file write, or the config file
-// write) is a warning, the persistTokenCredential contract: the credential is
-// usable in memory and the next process re-enrolls.
+// write) is a warning: the credential is usable in memory and the next
+// process re-enrolls.
 func persistMTLSCredential(name string, endpoint config.ServerEntry, res sdk.Credential, entryKey, user string, implicit bool,
 	issued *config.EntryRefusedError, held string) (recorded string, err error) {
 	unlockCreds, err := config.LockServerCredentials(name)
@@ -950,12 +863,9 @@ func persistMTLSCredential(name string, endpoint config.ServerEntry, res sdk.Cre
 		if !ok {
 			return // in-memory only; see saveServerEntry
 		}
-		stored.AuthMode = config.AuthModeMTLS
 		stored.ClientCertFile = certPath
 		stored.ClientKeyFile = keyPath
 		stored.ClientCertExpiresAt = res.Bundle.ExpiresAt
-		stored.ControlToken = ""
-		stored.ControlTokenExpiresAt = time.Time{}
 		if !implicit && stored.User == "" {
 			stored.User = user
 		}
@@ -997,8 +907,10 @@ func entryUnreadable(name string, cause error) error {
 // config lock): the persisting refresh (twice: before writing and at the
 // save) and the named mint-only refresh (at every mint).
 //
-// The row must still name this endpoint (else RefusedEntryUnreadable), still
-// hold the identity the enrolment was made with (enrolledIdentityHolds: the
+// The row must still name this endpoint and record auth_mode mtls (else
+// RefusedEntryUnreadable: another process removed it, repointed it, or added
+// it again in another mode), still hold the identity the enrolment was made
+// with (enrolledIdentityHolds: the
 // same identity_file, and the same key learned from it now as entryKey, the
 // key learned before the bootstrap; else RefusedEntryUnreadable, or the
 // file's *config.IdentityFileError) and still record the user the caller
@@ -1015,6 +927,10 @@ func decideAgainstRow(c *config.ClientConfig, name string, endpoint config.Serve
 		return "", false, entryUnreadable(name, err)
 	}
 	stored := c.Servers[name]
+	if !stored.IsMTLS() {
+		return "", false, entryUnreadable(name, fmt.Errorf("it no longer records auth_mode %s (%s)",
+			config.AuthModeMTLS, config.AuthModeShown(stored.AuthMode)))
+	}
 	if err := enrolledIdentityHolds(name, stored, endpoint, entryKey); err != nil {
 		return "", false, err
 	}
@@ -1200,8 +1116,7 @@ func (p storedPair) restoreHeld(name string) error {
 // processes, mutation applied to a fresh on-disk snapshot and then to the
 // in-memory one. Every credential persist goes through here, so the locking
 // discipline lives in exactly one place. what names the credential for the
-// warning a failed save prints; the failure is never fatal (see
-// persistTokenCredential).
+// warning a failed save prints; the failure is never fatal.
 //
 // endpoint is what the credential was minted against, and the entry is
 // RE-VERIFIED against it inside the lock — the same test verifiedServerName
@@ -1261,9 +1176,9 @@ func checkStillNames(c *config.ClientConfig, name string, endpoint config.Server
 // endpoint). It is the compatibility fallback for NewAPIClientFromEntry;
 // callers that possess the authoritative alias use NewAPIClientFromNamedEntry.
 //
-// ControlToken is deliberately NOT part of the key: the refresh path rewrites
-// it, so matching on it would make an entry stop matching its own config row
-// after the first re-mint.
+// The credential fields are deliberately NOT part of the key: the refresh path
+// rewrites them, so matching on them would make an entry stop matching its own
+// config row after the first re-mint.
 func serverNameForEntry(e *config.ServerEntry) string {
 	name, _ := matchingServerName(e)
 	return name
@@ -1341,9 +1256,7 @@ func (c *APIClient) sendRequest(method, path string, body interface{}, cred clie
 // TLS-level rejection that never produced a response at all (see
 // clienttoken.IsAuthFailure). The second case is what an mtls server's refusal
 // looks like — under TLS 1.3 the server's certificate_required/expired alert
-// surfaces as an error out of http.Client.Do — and it is classified regardless
-// of the mode this client believes it is in, so a server flipped between token
-// and mtls recovers on its own.
+// surfaces as an error out of http.Client.Do.
 //
 // sentGen is the credential generation the caller actually TRANSMITTED (see
 // pinCredential), so a concurrent refresh isn't double-minted and a rejection
@@ -1351,39 +1264,41 @@ func (c *APIClient) sendRequest(method, path string, body interface{}, cred clie
 // connections, because a keep-alive conn still carries the handshake identity
 // that was just rejected.
 //
-// It returns the credential the retry must use — the freshly minted one, or the
-// current one when a concurrent caller already replaced the rejected
-// generation. A static credential (not Refreshable) or a non-auth outcome
-// returns retry=false. Only a failed re-mint returns an error. Callers reach it
-// through sendWithReauth, which owns the retry-once policy.
-func (c *APIClient) reauthenticated(resp *http.Response, reqErr error, sentGen uint64) (fresh clienttoken.Credential, retry bool, err error) {
+// The re-mint is a Reject (clienttoken.Source.Reject): the server turned the
+// certificate away, so when the re-mint fails the rejected certificate is not
+// presented again, and the next request fails in Ready with nothing dialled.
+//
+// It reports whether the request is to be retried; the retry takes its
+// credential from Ready, like the first send. A source that cannot mint (not
+// Refreshable) or a non-auth outcome returns retry=false. Only a failed
+// re-mint returns an error. Callers reach it through sendWithReauth, which
+// owns the retry-once policy.
+func (c *APIClient) reauthenticated(resp *http.Response, reqErr error, sentGen uint64) (retry bool, err error) {
 	status := 0
 	if resp != nil {
 		status = resp.StatusCode
 	}
 	if !clienttoken.IsAuthFailure(status, reqErr) || !c.tokens.Refreshable() {
-		return clienttoken.Credential{}, false, nil
+		return false, nil
 	}
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
-	fresh, rerr := c.tokens.Refresh(sentGen)
-	if rerr != nil {
+	if _, rerr := c.tokens.Reject(sentGen); rerr != nil {
 		if clienttoken.IsRefusal(rerr) {
 			// A refusal says exactly what is wrong and what fixes it; it is not
 			// a failure to re-authenticate, and it has ended the client.
-			return clienttoken.Credential{}, false, rerr
+			return false, rerr
 		}
-		return clienttoken.Credential{}, false, fmt.Errorf("re-authenticating after %s: %w", authFailureReason(status), rerr)
+		return false, fmt.Errorf("re-authenticating after %s: %w", authFailureReason(status), rerr)
 	}
 	c.closeIdleConnections()
-	return fresh, true, nil
+	return true, nil
 }
 
 // authFailureReason names what triggered a re-mint, for the error a failed
-// re-mint produces. It keeps the long-standing "after 401" wording for the
-// token path rather than churning an existing message, and names the TLS case
-// distinctly — the two look nothing alike to a user reading the failure.
+// re-mint produces: a 401, or the TLS case — the two look nothing alike to a
+// user reading the failure.
 func authFailureReason(status int) string {
 	if status == http.StatusUnauthorized {
 		return "401"
@@ -1397,8 +1312,7 @@ func authFailureReason(status int) string {
 //
 // The credential and its generation are captured ONCE, atomically, before the
 // first send, and the captured credential is handed to send — which pins it to
-// the request so both the Authorization header and the TLS handshake use that
-// exact value. That is what makes sentGen provably the generation transmitted,
+// the request so the TLS handshake uses that exact value. That is what makes sentGen provably the generation transmitted,
 // and it is load-bearing rather than tidy: if the request could transmit a
 // generation newer than the one recorded, Refresh would see the recorded one as
 // already superseded, skip the re-mint, and the single retry would re-send the
@@ -1411,19 +1325,28 @@ func authFailureReason(status int) string {
 //
 // A REFUSED client (its entry may not be used, plan 037 §3.1) returns the
 // refusal, unwrapped, before send runs: no request path makes a connection for
-// it. Every request path of APIClient reaches the server through here.
+// it. Nor does an mtls client without a certificate to present (plan 047 U1):
+// clienttoken.Source.Ready mints one first, and when that fails (and no valid
+// certificate is held) the mint's error is returned and nothing is sent.
+// Every request path of APIClient reaches the server through here.
 func (c *APIClient) sendWithReauth(send func(clienttoken.Credential) (*http.Response, error), wrapErr func(error) error) (*http.Response, error) {
-	if err := c.tokens.Err(); err != nil {
+	cred, sentGen, err := c.tokens.Ready()
+	if err != nil {
 		return nil, err
 	}
-	cred, sentGen := c.tokens.Current()
 	resp, err := send(cred)
-	fresh, retry, rerr := c.reauthenticated(resp, err, sentGen)
+	retry, rerr := c.reauthenticated(resp, err, sentGen)
 	if rerr != nil {
 		return nil, rerr
 	}
 	if retry {
-		resp, err = send(fresh)
+		// The retry passes the same check as the first send (plan 047 U1): a
+		// renewal that returned a certificate already expired by this
+		// client's clock, or one rejected or refused since, is not sent.
+		if cred, _, err = c.tokens.Ready(); err != nil {
+			return nil, err
+		}
+		resp, err = send(cred)
 	}
 	if err != nil {
 		if refused := c.tokens.Err(); refused != nil && clienttoken.IsRefusal(err) {
@@ -1442,8 +1365,8 @@ func connectFailure(err error) error {
 
 // doRequest performs an HTTP request with JSON body and response handling. It
 // handles connection errors, status validation, and JSON decoding, and
-// transparently re-mints + retries once on an auth-shaped failure (an expired
-// bootstrap token, or a rejected/expired client certificate).
+// transparently re-mints + retries once on an auth-shaped failure (a
+// rejected/expired client certificate).
 func (c *APIClient) doRequest(method, path string, body, result interface{}, expectedStatus ...int) error {
 	resp, err := c.sendWithReauth(
 		func(cred clienttoken.Credential) (*http.Response, error) {
@@ -1566,10 +1489,9 @@ func (c *APIClient) GetInfo() (*config.ServerInfo, error) {
 	if err := c.doRequest(http.MethodGet, "/api/info", nil, &info); err != nil {
 		return nil, err
 	}
-	// Both released servers and current token-mode servers report the legacy
-	// "secure" spelling on this wire (config.LegacyWireAuthMode); normalize
-	// here so every consumer compares against the canonical constants.
-	info.AuthMode = config.NormalizeAuthMode(info.AuthMode)
+	// auth_mode is passed through as the server sent it: this client uses
+	// "open" and "mtls", and every other value (absent, a 0.9.x server's
+	// "secure") is a version mismatch to whoever reads it (addOverHTTP).
 	return &info, nil
 }
 
@@ -1867,7 +1789,7 @@ func (c *APIClient) DeleteShedWithProgress(name string, onProgress func(backend.
 	// bypasses doRequest, so replicate its send + reactive re-auth here.
 	// Rebuilding per send is fine — a DELETE has no body. (An earlier version of
 	// this comment claimed create was covered by its GetInfo pre-flight: it is
-	// not. /api/info is bootstrap-EXEMPT in token mode, so it answers 200 with a
+	// not. /api/info is bootstrap-EXEMPT, so it can answer 200 with a
 	// stale credential and can never trigger a re-mint. Create wires its own
 	// send through sendWithReauth for exactly that reason.)
 	client := c.newHTTPClient(0)

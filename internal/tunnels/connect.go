@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,53 +20,30 @@ import (
 
 // ConnectTarget describes how to reach a shed-server's Connect API. Addr is the
 // host:port to dial. When TLSPin is set, the connection is wrapped in TLS
-// verified against that pinned cert fingerprint; when Token is set, it is sent
-// as the bearer token on the upgrade request (the Connect route accepts a
-// control or credentials token). An empty TLSPin and Token reproduce the legacy
-// plain-TCP, unauthenticated dial byte-for-byte.
+// verified against that pinned cert fingerprint; an empty TLSPin is the
+// plain-TCP dial of an open server. No Authorization header is ever sent: the
+// credential, when there is one, is the client certificate the handshake
+// presents.
 type ConnectTarget struct {
 	Addr   string // host:port to dial
 	TLSPin string // "sha256:<hex>"; empty = plain TCP
-	Token  string // bearer token (control or credentials); empty = no Authorization header
 }
 
 // ConnectClient dials shed VMs via the shed-server Connect API.
 type ConnectClient struct {
 	target ConnectTarget
-	// source, when non-nil, supplies the credential — a bearer token or a client
-	// certificate — and transparently re-mints it (proactively before expiry,
-	// reactively on an auth failure) so a long-lived tunnel survives the
-	// credential TTL. nil ⇒ the static target.Token (legacy/plain path).
+	// source, when non-nil, supplies the client certificate and transparently
+	// re-mints it (proactively before expiry, reactively on an auth failure)
+	// so a long-lived tunnel survives the credential TTL. nil (or an open
+	// entry's clienttoken.None) presents nothing: an open server.
 	source *clienttoken.Source
 }
 
 // NewConnectClient creates a Connect API client for the given target. A non-nil
-// source makes the client self-refreshing; nil uses the static target.Token
-// (and no token at all for the plain/legacy path).
+// source that is not an open entry's must present a client certificate, over
+// pinned TLS only: no attempt is dialled without one (plan 047 U1).
 func NewConnectClient(target ConnectTarget, source *clienttoken.Source) *ConnectClient {
 	return &ConnectClient{target: target, source: source}
-}
-
-// authToken returns the bearer token to send for one attempt: the bearer half
-// of the credential that attempt CAPTURED, else the static target.Token. It
-// returns "" in mtls state (Credential.BearerToken is mode-gated) — the
-// credential is in the handshake there, and the server does not read the header.
-//
-// It never returns a token for an unpinned (plain-TCP) target either — a bearer
-// token must only travel over the pinned-TLS connection, never plaintext — so a
-// misconfigured source can't leak one over the legacy path.
-//
-// It takes the captured credential rather than re-reading the Source, so the
-// header and the handshake below carry the SAME generation — the one the
-// caller recorded and will hand back to Refresh. See clienttoken.WithPinned.
-func (c *ConnectClient) authToken(cred clienttoken.Credential) string {
-	if c.target.TLSPin == "" {
-		return ""
-	}
-	if c.source != nil {
-		return cred.BearerToken()
-	}
-	return c.target.Token
 }
 
 // clientCertificate returns the client certificate to present at the TLS
@@ -77,9 +55,9 @@ func (c *ConnectClient) authToken(cred clienttoken.Credential) string {
 // it, so the certificate presented is the one that attempt recorded rather than
 // whatever the Source holds by the time the handshake runs.
 //
-// Like authToken it is inert on an unpinned target: mtls is only ever served on
-// the pinned TLS listener, and a certificate must not be offered to a peer whose
-// identity has not been verified.
+// It is inert on an unpinned target: mtls is only ever served on the pinned TLS
+// listener, and a certificate must not be offered to a peer whose identity has
+// not been verified.
 func (c *ConnectClient) clientCertificate(ctx context.Context) *tls.Certificate {
 	if c.target.TLSPin == "" || c.source == nil {
 		return nil
@@ -109,14 +87,19 @@ func (c *ConnectClient) Dial(ctx context.Context, shedName string, port uint16) 
 	// A credential can expire mid-tunnel: re-mint once and re-dial from scratch
 	// (the raw upgrade connection can't be reused for a retry).
 	if clienttoken.IsAuthFailure(status, err) && c.source != nil && c.source.Refreshable() {
-		fresh, rerr := c.source.Refresh(sentGen)
+		_, rerr := c.source.Reject(sentGen)
 		if clienttoken.IsRefusal(rerr) {
 			return nil, rerr // the entry may not be used: no re-dial, and the message stands alone
 		}
 		if rerr != nil {
 			return nil, fmt.Errorf("connect API rejected the tunnel credential and the re-mint failed: %w", rerr)
 		}
-		conn, status, err = c.attemptDial(ctx, shedName, port, fresh)
+		// The re-dial passes the same check as the first (capture): an
+		// expired or rejected certificate is not presented.
+		if cred, _, err = c.capture(); err != nil {
+			return nil, err
+		}
+		conn, status, err = c.attemptDial(ctx, shedName, port, cred)
 		if clienttoken.IsRefusal(err) {
 			return nil, err
 		}
@@ -131,36 +114,45 @@ func (c *ConnectClient) Dial(ctx context.Context, shedName string, port uint16) 
 }
 
 // capture reads the credential this attempt will transmit and the generation it
-// belongs to, in ONE atomic read, after a proactive freshness check. Both the
-// bearer header and the TLS certificate are then derived from that single
-// value, so the generation reported to Refresh after a rejection is provably
-// the generation that was sent — see clienttoken.WithPinned for why re-reading
-// the Source at each use site instead is a race.
+// belongs to, in ONE atomic read, after a proactive freshness check
+// (clienttoken.Source.Ready). The TLS certificate is then derived from that
+// single value, so the generation reported to Refresh after a rejection is
+// provably the generation that was sent — see clienttoken.WithPinned for why
+// re-reading the Source at the handshake instead is a race.
 //
-// A client with no source (the legacy static/plain path) captures the zero
-// credential; authToken falls back to target.Token and no certificate is ever
-// offered.
+// A client with no source, or an open entry's, captures the zero credential,
+// and no certificate is ever offered.
 //
-// A REFUSED source (the entry may not be used, see clienttoken.Refusal)
-// returns its refusal, checked before and after the proactive refresh. That is
-// not the last check: a source shared by several calls (a tunnel daemon's
-// connections) can be refused by another call after this one captured, so
-// every attempt checks again immediately before it dials (refusedNow, whose
-// contract is per attempt: one that already passed that check may complete).
+// A source that must present a certificate is used over pinned TLS only
+// (refused on an unpinned target before anything is minted or dialled), and
+// returns the mint's error, dialling nothing, when it has no certificate to
+// present (plan 047 U1). A REFUSED source (the entry may not be used, see
+// clienttoken.Refusal) returns its refusal. That is not the last check: a
+// source shared by several calls (a tunnel daemon's connections) can be
+// refused by another call after this one captured, so every attempt checks
+// again immediately before it dials (refusedNow, whose contract is per
+// attempt: one that already passed that check may complete).
 func (c *ConnectClient) capture() (clienttoken.Credential, uint64, error) {
 	if c.source == nil {
 		return clienttoken.Credential{}, 0, nil
 	}
-	if err := c.source.Err(); err != nil {
+	// The pin is checked first: a certificate source on an unpinned target
+	// is refused before Ready can run an enrolment over SSH.
+	if !c.source.IsOpen() && c.target.TLSPin == "" {
+		return clienttoken.Credential{}, 0, errCertificateUnpinned
+	}
+	cred, gen, err := c.source.Ready()
+	if err != nil {
 		return clienttoken.Credential{}, 0, err
 	}
-	c.source.EnsureFresh() // proactive: re-mint if within the expiry window
-	if err := c.source.Err(); err != nil {
-		return clienttoken.Credential{}, 0, err
-	}
-	cred, gen := c.source.Current()
 	return cred, gen, nil
 }
+
+// errCertificateUnpinned refuses a certificate-backed attempt on a target with
+// no TLS pin: a client certificate is presented only to a server whose
+// identity is pinned, and nothing is sent without it.
+var errCertificateUnpinned = errors.New("connect: a client certificate is presented only over pinned TLS, " +
+	"and this target has no TLS pin; nothing was dialled")
 
 // beforeAttempt, when set, runs at the start of every dial or probe attempt,
 // before its refusal check: the window in which another call sharing the
@@ -189,8 +181,7 @@ func (c *ConnectClient) refusedNow() error {
 }
 
 // attemptDial performs a single dial + Connect upgrade with cred as its pinned
-// credential — the bearer header and the handshake certificate both come from
-// it. On a 101 it returns the established connection and status 101; on any
+// credential — the handshake certificate comes from it. On a 101 it returns the established connection and status 101; on any
 // other HTTP status it closes the connection and returns (nil, status, nil); a
 // transport/handshake/cancellation error returns (nil, 0, err).
 func (c *ConnectClient) attemptDial(ctx context.Context, shedName string, port uint16, cred clienttoken.Credential) (net.Conn, int, error) {
@@ -204,7 +195,6 @@ func (c *ConnectClient) attemptDial(ctx context.Context, shedName string, port u
 	if err != nil {
 		return nil, 0, err
 	}
-	token := c.authToken(cred)
 
 	// The upgrade write + http.ReadResponse below don't honor ctx on their own,
 	// so a server that accepts the connection but never sends 101 would block
@@ -216,11 +206,7 @@ func (c *ConnectClient) attemptDial(ctx context.Context, shedName string, port u
 	// Send the HTTP upgrade request (over TLS when c.dial wrapped the conn).
 	path := fmt.Sprintf("/api/sheds/%s/connect/%d", shedName, port)
 	var req strings.Builder
-	fmt.Fprintf(&req, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: shed-tcp\r\n", path, c.target.Addr)
-	if token != "" {
-		fmt.Fprintf(&req, "Authorization: Bearer %s\r\n", token)
-	}
-	req.WriteString("\r\n")
+	fmt.Fprintf(&req, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: shed-tcp\r\n\r\n", path, c.target.Addr)
 	if _, err := conn.Write([]byte(req.String())); err != nil {
 		conn.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -268,9 +254,9 @@ func (c *ConnectClient) attemptDial(ctx context.Context, shedName string, port u
 //
 //   - 400 → authenticated and the Connect route is reachable (regardless of
 //     whether any guest port is listening yet)
-//   - 401 → the token is missing/invalid/expired
-//   - 403 → the token's scope isn't accepted on the Connect route (e.g. an
-//     older shed-server that still gates Connect on the credentials scope)
+//   - 401 → the credential is missing/invalid/expired
+//   - 403 → the credential is not accepted on the Connect route (e.g. an
+//     older shed-server)
 //   - anything else / a transport or TLS-pin error → also a failure
 //
 // The caller bounds the probe with ctx's deadline (there is no internal
@@ -279,7 +265,7 @@ func (c *ConnectClient) attemptDial(ctx context.Context, shedName string, port u
 // Like Dial, the probe recovers REACTIVELY from an auth-shaped failure: it
 // re-mints once and probes again. Without that it was the one credential path
 // with only a proactive refresh, so a certificate the server had already
-// stopped accepting — de-authorized, revoked, or rejected after a mode flip —
+// stopped accepting — de-authorized or revoked —
 // failed startup with a "re-run the command" message describing work the client
 // was perfectly able to do itself.
 func (c *ConnectClient) Probe(ctx context.Context, shedName string) error {
@@ -289,14 +275,18 @@ func (c *ConnectClient) Probe(ctx context.Context, shedName string) error {
 	}
 	res := c.attemptProbe(ctx, shedName, cred)
 	if clienttoken.IsAuthFailure(res.status, res.reqErr) && c.source != nil && c.source.Refreshable() {
-		fresh, rerr := c.source.Refresh(sentGen)
+		_, rerr := c.source.Reject(sentGen)
 		if clienttoken.IsRefusal(rerr) {
 			return rerr
 		}
 		if rerr != nil {
 			return fmt.Errorf("connect probe: shed-server rejected the tunnel credential and the re-mint failed: %w", rerr)
 		}
-		res = c.attemptProbe(ctx, shedName, fresh)
+		// The retry passes the same check as the first probe (capture).
+		if cred, _, err = c.capture(); err != nil {
+			return err
+		}
+		res = c.attemptProbe(ctx, shedName, cred)
 	}
 	if res.reqErr != nil {
 		// An mtls server's refusal arrives as a TLS alert, not a status — name it
@@ -345,17 +335,17 @@ func (c *ConnectClient) attemptProbe(ctx context.Context, shedName string, cred 
 	// nil ⇒ DefaultTransport (plain HTTP). The client-cert source is always
 	// passed, so the probe authenticates identically to a real dial.
 	transport := servertls.PinnedTransport(c.target.TLSPin, c.clientCertificate)
+	if c.mustPresent() {
+		transport = servertls.PinnedMTLSTransport(c.target.TLSPin, c.clientCertificate)
+	}
 	reqURL := fmt.Sprintf("%s://%s/api/sheds/%s/connect/0", scheme, c.target.Addr, url.PathEscape(shedName))
 	req, err := http.NewRequestWithContext(clienttoken.WithPinned(ctx, cred), http.MethodGet, reqURL, nil)
 	if err != nil {
 		return probeResult{verdict: fmt.Errorf("build connect probe request: %w", err)}
 	}
-	if tok := c.authToken(cred); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
 
 	// No redirect is followed (servertls.RefuseRedirects): a 3xx is an
-	// unexpected status below, and the token never reaches its Location.
+	// unexpected status below.
 	client := &http.Client{Transport: transport, CheckRedirect: servertls.RefuseRedirects}
 	if transport != nil {
 		// One-shot probe: close our own pinned transport's idle keep-alive conn so
@@ -383,10 +373,10 @@ func (c *ConnectClient) attemptProbe(ctx context.Context, shedName string, cred 
 			"connect probe: unexpected 400 from %s — not the shed Connect API (INVALID_PORT); check the endpoint", c.target.Addr)}
 	case http.StatusUnauthorized:
 		return probeResult{status: resp.StatusCode, verdict: fmt.Errorf(
-			"connect probe: shed-server rejected the tunnel token (401); it may be missing or expired")}
+			"connect probe: shed-server rejected the tunnel credential (401); it may be missing or expired")}
 	case http.StatusForbidden:
 		return probeResult{status: resp.StatusCode, verdict: fmt.Errorf(
-			"connect probe: tunnel token scope not accepted on the Connect route (403); the shed-server may be too old to accept a control token — upgrade it")}
+			"connect probe: the tunnel credential is not accepted on the Connect route (403); the shed-server may be too old — upgrade it")}
 	default:
 		return probeResult{status: resp.StatusCode, verdict: fmt.Errorf(
 			"connect probe: unexpected HTTP %d from the Connect route", resp.StatusCode)}
@@ -407,10 +397,30 @@ func (c *ConnectClient) dial(ctx context.Context) (net.Conn, error) {
 	if c.target.TLSPin == "" {
 		return conn, nil // plain TCP — unchanged
 	}
-	tlsConn := tls.Client(conn, servertls.PinnedClientConfig(c.target.TLSPin, c.clientCertificate))
+	cfg := servertls.PinnedClientConfig(c.target.TLSPin, c.clientCertificate)
+	if c.mustPresent() {
+		// The upgrade request is written only on a connection in which the
+		// certificate took part (plan 047 U1).
+		host, _, herr := net.SplitHostPort(c.target.Addr)
+		if herr != nil {
+			host = c.target.Addr
+		}
+		tlsConn, err := servertls.MTLSHandshake(ctx, conn, cfg, host)
+		if err != nil {
+			return nil, fmt.Errorf("tls handshake with %s: %w", c.target.Addr, err)
+		}
+		return tlsConn, nil
+	}
+	tlsConn := tls.Client(conn, cfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("tls handshake with %s: %w", c.target.Addr, err)
 	}
 	return tlsConn, nil
+}
+
+// mustPresent reports whether this client's attempts must present a client
+// certificate: it has a source, and not an open entry's.
+func (c *ConnectClient) mustPresent() bool {
+	return c.source != nil && !c.source.IsOpen()
 }

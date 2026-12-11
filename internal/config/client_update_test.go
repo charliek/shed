@@ -125,7 +125,7 @@ func TestConcurrentSaveToPathDoesNotCollideOnATempFile(t *testing.T) {
 	largeServers := map[string]ServerEntry{}
 	for i := range 200 {
 		largeServers[string(rune('A'+i%26))+string(rune('a'+i/26))] = ServerEntry{
-			Host: "a-considerably-longer-hostname.example.invalid", SSHPort: 2222, ControlToken: "tok",
+			Host: "a-considerably-longer-hostname.example.test", SSHPort: 2222, ClientCertFile: "/home/pat/.shed/creds/x/client.crt",
 		}
 	}
 
@@ -233,7 +233,7 @@ func TestUpdateSurvivesAStaleWholeSnapshotWriter(t *testing.T) {
 		// A credential persist commits in between.
 		if err := seed.Update(func(c *ClientConfig) {
 			e := c.Servers["srv"]
-			e.ControlToken = "freshly-minted"
+			e.ClientCertFile = "freshly-minted"
 			c.Servers["srv"] = e
 		}); err != nil {
 			t.Fatal(err)
@@ -246,8 +246,8 @@ func TestUpdateSurvivesAStaleWholeSnapshotWriter(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if got := reloadFrom(t, seed).Servers["srv"].ControlToken; got != "" {
-			t.Fatalf("control token = %q; this branch is meant to REPRODUCE the loss", got)
+		if got := reloadFrom(t, seed).Servers["srv"].ClientCertFile; got != "" {
+			t.Fatalf("client_cert_file = %q; this branch is meant to REPRODUCE the loss", got)
 		}
 	})
 
@@ -268,7 +268,7 @@ func TestUpdateSurvivesAStaleWholeSnapshotWriter(t *testing.T) {
 
 		if err := seed.Update(func(c *ClientConfig) {
 			e := c.Servers["srv"]
-			e.ControlToken = "freshly-minted"
+			e.ClientCertFile = "freshly-minted"
 			c.Servers["srv"] = e
 		}); err != nil {
 			t.Fatal(err)
@@ -281,8 +281,8 @@ func TestUpdateSurvivesAStaleWholeSnapshotWriter(t *testing.T) {
 		}
 
 		loaded := reloadFrom(t, seed)
-		if got := loaded.Servers["srv"].ControlToken; got != "freshly-minted" {
-			t.Errorf("control token = %q, want freshly-minted (the stale writer erased it)", got)
+		if got := loaded.Servers["srv"].ClientCertFile; got != "freshly-minted" {
+			t.Errorf("client_cert_file = %q, want freshly-minted (the stale writer erased it)", got)
 		}
 		if got := loaded.Sheds["myshed"].Server; got != "srv" {
 			t.Errorf("shed cache = %q, want srv (the credential persist erased it)", got)
@@ -307,15 +307,15 @@ func TestUpdateWritesOnlyItsOwnMutation(t *testing.T) {
 
 	if err := cfg.Update(func(c *ClientConfig) {
 		e := c.Servers["srv"]
-		e.ControlToken = "tok"
+		e.ClientCertFile = "tok"
 		c.Servers["srv"] = e
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	loaded := reloadFrom(t, cfg)
-	if got := loaded.Servers["srv"].ControlToken; got != "tok" {
-		t.Errorf("control token = %q, want tok", got)
+	if got := loaded.Servers["srv"].ClientCertFile; got != "tok" {
+		t.Errorf("client_cert_file = %q, want tok", got)
 	}
 	if _, ok := loaded.Sheds["never-asked-for"]; ok {
 		t.Error("an unrelated in-memory cache entry rode along into the file")

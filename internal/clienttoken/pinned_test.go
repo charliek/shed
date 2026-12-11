@@ -9,14 +9,14 @@ import (
 // TestPinnedCredentialRoundTrip: the pin is the per-request identity the whole
 // capture-vs-transmit fix rests on, so its basic contract gets its own test.
 func TestPinnedCredentialRoundTrip(t *testing.T) {
-	cred := TokenCredential("pinned", time.Now().Add(time.Hour))
+	cred := MTLSCredential(certFor("pinned"), time.Now().Add(time.Hour))
 
 	got, ok := PinnedCredential(WithPinned(context.Background(), cred))
 	if !ok {
 		t.Fatal("a pinned context reported no credential")
 	}
-	if got.Token != "pinned" {
-		t.Errorf("pinned token = %q, want pinned", got.Token)
+	if m := certMarker(got.Cert); m != "pinned" {
+		t.Errorf("pinned certificate = %q, want pinned", m)
 	}
 
 	// An unpinned context must report false rather than a zero credential that a
@@ -61,19 +61,19 @@ func TestCertificateForPrefersThePinOverTheLiveSource(t *testing.T) {
 	}
 }
 
-// TestCertificateForPinnedTokenCredentialPresentsNothing: a pinned credential in
-// TOKEN state must present no certificate, even while the live source has since
-// flipped to mtls. The mode gate travels with the pin.
-func TestCertificateForPinnedTokenCredentialPresentsNothing(t *testing.T) {
-	s := New(TokenCredential("t", time.Now().Add(time.Hour)), func() (Credential, error) {
-		return MTLSCredential(certFor("flipped"), time.Now().Add(time.Hour)), nil
+// TestCertificateForPinnedEmptyCredentialPresentsNothing: a pinned credential
+// that holds no certificate (an mtls entry before its enrolment) must present
+// none, even while the live source has since minted one. The pin wins.
+func TestCertificateForPinnedEmptyCredentialPresentsNothing(t *testing.T) {
+	s := New(Credential{Mode: ModeMTLS}, func() (Credential, error) {
+		return MTLSCredential(certFor("minted"), time.Now().Add(time.Hour)), nil
 	})
 	ctx := WithPinned(context.Background(), mustCurrent(s))
 	if _, err := s.Refresh(0); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.CertificateFor(ctx); got != nil {
-		t.Errorf("a pinned token credential presented a certificate: %v", got)
+		t.Errorf("a pinned empty credential presented a certificate: %v", got)
 	}
 }
 

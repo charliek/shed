@@ -28,7 +28,7 @@ func TestDeleteShedWithProgress(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newAPIClient(srv.URL, "", "", DefaultTimeout)
+		c := newAPIClient(srv.URL, "", DefaultTimeout)
 		var msgs []string
 		if err := c.DeleteShedWithProgress("myshed", func(e backend.ProgressEvent) {
 			msgs = append(msgs, e.Message)
@@ -47,7 +47,7 @@ func TestDeleteShedWithProgress(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newAPIClient(srv.URL, "", "", DefaultTimeout)
+		c := newAPIClient(srv.URL, "", DefaultTimeout)
 		called := false
 		if err := c.DeleteShedWithProgress("myshed", func(backend.ProgressEvent) { called = true }); err != nil {
 			t.Fatalf("expected 204 to be treated as success, got: %v", err)
@@ -65,7 +65,7 @@ func TestDeleteShedWithProgress(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newAPIClient(srv.URL, "", "", DefaultTimeout)
+		c := newAPIClient(srv.URL, "", DefaultTimeout)
 		if err := c.DeleteShedWithProgress("ghost", func(backend.ProgressEvent) {}); err == nil {
 			t.Fatal("expected an error from a terminal SSE error event")
 		}
@@ -79,7 +79,7 @@ func TestDeleteShedWithProgress(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := newAPIClient(srv.URL, "", "", DefaultTimeout)
+		c := newAPIClient(srv.URL, "", DefaultTimeout)
 		if err := c.DeleteShedWithProgress("myshed", func(backend.ProgressEvent) {}); err != nil {
 			t.Fatalf("expected non-SSE 200 to be treated as success, got: %v", err)
 		}

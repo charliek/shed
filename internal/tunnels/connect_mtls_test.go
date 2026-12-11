@@ -9,12 +9,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -68,6 +70,26 @@ func mtlsConnectServer(t *testing.T, handler http.Handler) (srv *httptest.Server
 // per-request credential pin exists to close.
 func mtlsConnectServerHook(t *testing.T, handler http.Handler, onClientHello func()) (srv *httptest.Server, ca servertls.CA, pin string, lastSerial *atomic.Value) {
 	t.Helper()
+	srv, ca, pin, lastSerial, _ = mtlsConnectServerWith(t, handler, onClientHello)
+	return srv, ca, pin, lastSerial
+}
+
+// tlsDenyList is the server's TLS verifier's refusal of certificates by serial:
+// a certificate that is locally valid (its CA, its dates) is turned away in
+// the handshake, as a revoked or de-authorized one would be. rejected counts
+// the handshakes it turned away.
+type tlsDenyList struct {
+	denied   sync.Map // serial (hex) -> true
+	rejected atomic.Int32
+}
+
+func (d *tlsDenyList) deny(serial string) { d.denied.Store(serial, true) }
+
+// mtlsConnectServerWith is mtlsConnectServerHook, also returning the server's
+// TLS deny list.
+func mtlsConnectServerWith(t *testing.T, handler http.Handler, onClientHello func()) (srv *httptest.Server, ca servertls.CA, pin string, lastSerial *atomic.Value, deny *tlsDenyList) {
+	t.Helper()
+	deny = &tlsDenyList{}
 	dir := t.TempDir()
 	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
 	if err != nil {
@@ -87,6 +109,20 @@ func mtlsConnectServerHook(t *testing.T, handler http.Handler, onClientHello fun
 		MinVersion: tls.VersionTLS12,
 		ClientCAs:  ca.Pool(),
 		ClientAuth: tls.RequireAndVerifyClientCert,
+		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+			if len(raw) == 0 {
+				return nil
+			}
+			leaf, err := x509.ParseCertificate(raw[0])
+			if err != nil {
+				return err
+			}
+			if _, denied := deny.denied.Load(leaf.SerialNumber.Text(16)); denied {
+				deny.rejected.Add(1)
+				return errors.New("test: certificate denied")
+			}
+			return nil
+		},
 	}
 	if onClientHello != nil {
 		srv.TLS.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
@@ -97,18 +133,18 @@ func mtlsConnectServerHook(t *testing.T, handler http.Handler, onClientHello fun
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
-	return srv, ca, servertls.Fingerprint(srv.Certificate().Raw), lastSerial
+	return srv, ca, servertls.Fingerprint(srv.Certificate().Raw), lastSerial, deny
 }
 
 // TestConnectDialPresentsClientCertificate: the tunnel's raw TLS dial (which
 // bypasses http.Transport entirely) must authenticate by certificate, and must
-// send no bearer token while doing so.
+// send no Authorization header while doing so.
 func TestConnectDialPresentsClientCertificate(t *testing.T) {
 	var sawAuth atomic.Value
 	sawAuth.Store("")
 	srv, ca, pin, lastSerial := mtlsConnectServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawAuth.Store(r.Header.Get("Authorization"))
-		upgradeEchoHandler(t, "")(w, r)
+		upgradeEchoHandler(t)(w, r)
 	}))
 
 	cert, serial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
@@ -133,18 +169,20 @@ func TestConnectDialPresentsClientCertificate(t *testing.T) {
 // TestConnectDialReMintsOnCertificateRejection: a tunnel outlives its
 // certificate. The rejection arrives as a TLS error with no HTTP status at all,
 // so the retry cannot be keyed on a 401 — this is the tunnel-side twin of the
-// control plane's reactive path.
+// control plane's reactive path. The certificate held is valid by its own
+// dates (so nothing proactive fires before the dial) and the server's TLS
+// verifier turns it away; the rejected handshake is asserted, so the
+// recovery is what the test sees (sol r2 finding 4).
 func TestConnectDialReMintsOnCertificateRejection(t *testing.T) {
-	srv, ca, pin, lastSerial := mtlsConnectServer(t, upgradeEchoHandler(t, ""))
+	srv, ca, pin, lastSerial, deny := mtlsConnectServerWith(t, upgradeEchoHandler(t), nil)
 
-	expired, _ := issueTunnelCert(t, ca, "tunnel-key", time.Nanosecond)
+	rejected, rejectedSerial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
 	fresh, freshSerial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	deny.deny(rejectedSerial)
 
 	var mints int32
 	src := clienttoken.New(
-		// A far-future recorded expiry, so nothing proactive fires and the TLS
-		// rejection is the only thing that can drive the re-mint.
-		clienttoken.MTLSCredential(expired, time.Now().Add(24*time.Hour)),
+		clienttoken.MTLSCredential(rejected, time.Now().Add(24*time.Hour)),
 		func() (clienttoken.Credential, error) {
 			atomic.AddInt32(&mints, 1)
 			return clienttoken.MTLSCredential(fresh, time.Now().Add(24*time.Hour)), nil
@@ -161,6 +199,9 @@ func TestConnectDialReMintsOnCertificateRejection(t *testing.T) {
 	if got := atomic.LoadInt32(&mints); got != 1 {
 		t.Errorf("mints = %d, want exactly 1", got)
 	}
+	if got := deny.rejected.Load(); got != 1 {
+		t.Errorf("the server turned away %d handshake(s), want 1 (the rejected attempt)", got)
+	}
 	if got := lastSerial.Load().(string); got != freshSerial {
 		t.Errorf("the re-dial presented serial %s, want the re-minted %s", got, freshSerial)
 	}
@@ -171,7 +212,7 @@ func TestConnectDialReMintsOnCertificateRejection(t *testing.T) {
 // authenticate identically — otherwise a healthy mtls tunnel would fail at
 // startup with a misleading error.
 func TestConnectProbePresentsClientCertificate(t *testing.T) {
-	srv, ca, pin, lastSerial := mtlsConnectServer(t, probeStatusHandler(t, "", http.StatusBadRequest))
+	srv, ca, pin, lastSerial := mtlsConnectServer(t, probeStatusHandler(t, http.StatusBadRequest))
 
 	cert, serial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
 	src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)
@@ -189,28 +230,35 @@ func TestConnectProbePresentsClientCertificate(t *testing.T) {
 
 // TestConnectProbeReportsCertificateRejectionClearly: when the probe cannot
 // authenticate, the operator must be told it is a credential problem, not sent
-// hunting for a network fault by a generic transport error.
+// hunting for a network fault by a generic transport error. The certificate
+// is valid by its own dates and the server's TLS verifier turns it away, so
+// the probe is sent and rejected (an expired leaf would fail in Ready first).
 func TestConnectProbeReportsCertificateRejectionClearly(t *testing.T) {
-	srv, ca, pin, _ := mtlsConnectServer(t, probeStatusHandler(t, "", http.StatusBadRequest))
+	srv, ca, pin, _, deny := mtlsConnectServerWith(t, probeStatusHandler(t, http.StatusBadRequest), nil)
 
-	expired, _ := issueTunnelCert(t, ca, "tunnel-key", time.Nanosecond)
-	src := clienttoken.New(clienttoken.MTLSCredential(expired, time.Now().Add(24*time.Hour)), nil)
+	rejected, rejectedSerial := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	deny.deny(rejectedSerial)
+	src := clienttoken.New(clienttoken.MTLSCredential(rejected, time.Now().Add(24*time.Hour)), nil)
 	client := NewConnectClient(ConnectTarget{Addr: addrOf(srv), TLSPin: pin}, src)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := client.Probe(ctx, "myshed")
 	if err == nil {
-		t.Fatal("Probe should fail with an expired client certificate")
+		t.Fatal("Probe should fail with a rejected client certificate")
 	}
-	if !strings.Contains(err.Error(), "client certificate") {
+	if !strings.Contains(err.Error(), "rejected the tunnel client certificate") {
 		t.Errorf("probe error should name the credential problem, got: %v", err)
+	}
+	if got := deny.rejected.Load(); got != 1 {
+		t.Errorf("the server turned away %d handshake(s), want 1", got)
 	}
 }
 
-// TestPlainTunnelNeverPresentsACertificate: the legacy plain-TCP path has no
-// verified peer, so a client certificate must never be offered on it — the same
-// rule the bearer token already follows.
+// TestPlainTunnelNeverPresentsACertificate: the plain-TCP path has no verified
+// peer, so a client certificate must never be offered on it: a source that
+// must present one is refused before any dial (plan 047 U1), and the
+// handshake hook offers nothing on an unpinned target even when handed one.
 func TestPlainTunnelNeverPresentsACertificate(t *testing.T) {
 	dir := t.TempDir()
 	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
@@ -221,14 +269,11 @@ func TestPlainTunnelNeverPresentsACertificate(t *testing.T) {
 	src := clienttoken.New(clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour)), nil)
 
 	client := NewConnectClient(ConnectTarget{Addr: "127.0.0.1:1"}, src) // no TLSPin ⇒ plain
-	cred, _, err := client.capture()
-	if err != nil {
-		t.Fatal(err)
+	if _, _, err := client.capture(); !errors.Is(err, errCertificateUnpinned) {
+		t.Fatalf("capture on a plain target = %v, want errCertificateUnpinned", err)
 	}
+	cred := clienttoken.MTLSCredential(cert, time.Now().Add(24*time.Hour))
 	if got := client.clientCertificate(clienttoken.WithPinned(context.Background(), cred)); got != nil {
 		t.Error("a client certificate was offered on an unpinned (plaintext) target")
-	}
-	if got := client.authToken(cred); got != "" {
-		t.Errorf("authToken on a plain target = %q, want empty", got)
 	}
 }

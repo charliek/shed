@@ -408,20 +408,45 @@ func TestEntryRefusedMessages(t *testing.T) {
 	}
 }
 
-// TestStoredTokenRefusalEscapesTheEntryName: an entry name edited by hand into
-// config.yaml can hold an escape sequence; the stored-token refusal shows it
-// escaped, and suggests no command line a person would paste with it.
-func TestStoredTokenRefusalEscapesTheEntryName(t *testing.T) {
-	name := "srv\x1b[31m"
-	msg := StoredTokenRefusal(name, &ServerEntry{IdentityFile: "/home/pat/.ssh/id_work"}).Error()
-	if strings.ContainsRune(msg, '\x1b') {
-		t.Errorf("the refusal carries a raw ESC: %q", msg)
+// TestAuthModeRefusalText pins the stored-entry refusal of plan 047 (an entry
+// whose auth_mode is absent or not one this client uses): the exact text, an
+// absent mode shown as such, and a hand-edited name or value shown escaped.
+// Its commands hold only the placeholders NAME and HOST, never the entry's
+// name, so nothing read from config.yaml is ever put in a command line.
+func TestAuthModeRefusalText(t *testing.T) {
+	const tail = ": the server and client versions do not match. " +
+		"Remove it and add it again: shed server remove NAME, then shed server add HOST --name NAME\n" +
+		"or, for a server that runs auth.mode: mtls, shed server update NAME --refetch"
+	tests := []struct {
+		name, entry, mode, want string
+	}{
+		{"no auth_mode", "srv", "", `server entry "srv" records no auth mode this client can use (no auth_mode)` + tail},
+		{"token", "srv", "token", `server entry "srv" records no auth mode this client can use (auth_mode "token")` + tail},
+		{"control characters escaped", "srv\x1b[31m", "tok\x1b[2Jen",
+			`server entry "srv\x1b[31m" records no auth mode this client can use (auth_mode "tok\x1b[2Jen")` + tail},
+		// Not %q: printable text other than `\` and `"` is shown as the
+		// config has it.
+		{"printable text as it is, a backslash escaped", `dev\box é`, "secure",
+			`server entry "dev\\box é" records no auth mode this client can use (auth_mode "secure")` + tail},
+		{"a double quote escaped", `a"b`, "token",
+			`server entry "a\"b" records no auth mode this client can use (auth_mode "token")` + tail},
+		// The text \x1b in a name is not a control byte, and is not shown as one.
+		{"escaped text is not shown as a control byte", `srv\x1b` + "\x1b", "",
+			`server entry "srv\\x1b\x1b" records no auth mode this client can use (no auth_mode)` + tail},
 	}
-	if strings.Contains(msg, "shed server update srv") {
-		t.Errorf("the refusal suggests a command line with a name that cannot be pasted: %q", msg)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := (&EntryRefusedError{Entry: tt.entry, Kind: RefusedAuthModeUnknown, AuthMode: tt.mode}).Error()
+			if got != tt.want {
+				t.Errorf("message:\n got %q\nwant %q", got, tt.want)
+			}
+			if strings.ContainsRune(got, '\x1b') {
+				t.Errorf("the refusal carries a raw ESC: %q", got)
+			}
+		})
 	}
-	if !strings.Contains(msg, `run shed server update for the entry "srv\x1b[31m" with --refetch`) {
-		t.Errorf("the advice does not name the entry escaped: %q", msg)
+	if r := (&EntryRefusedError{Kind: RefusedAuthModeUnknown}); r.InvalidatesHeld() || !clienttoken.IsRefusal(r) {
+		t.Error("the auth-mode refusal must be a refusal that withdraws nothing held (nothing is ever held for it)")
 	}
 }
 
@@ -582,8 +607,8 @@ func TestRefusalsNeverPrintAHostileEntryName(t *testing.T) {
 		{"mint-only unrecorded", func(n string) *EntryRefusedError {
 			return &EntryRefusedError{Entry: n, Kind: RefusedMintOnlyUnrecorded, CertUser: "pat"}
 		}, []updateForm{updateRefetch}},
-		{"stored token for key", func(n string) *EntryRefusedError {
-			return StoredTokenRefusal(n, &ServerEntry{IdentityFile: "/home/pat/.ssh/id_work"})
+		{"mtls unpinned", func(n string) *EntryRefusedError {
+			return &EntryRefusedError{Entry: n, Kind: RefusedMTLSUnpinned}
 		}, []updateForm{updateRefetch}},
 	}
 	formArgv := map[updateForm][]string{

@@ -28,7 +28,6 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/charliek/shed/internal/config"
-	"github.com/charliek/shed/internal/servertls"
 	"github.com/charliek/shed/sdk"
 	sdkbootstrap "github.com/charliek/shed/sdk/bootstrap"
 )
@@ -115,36 +114,6 @@ func knownHostsLines(t *testing.T) []string {
 		t.Fatalf("stat known_hosts: %v", err)
 	}
 	return readKnownHostsLines()
-}
-
-// tokenServer stands up a TLS listener that answers /api/info only for the
-// given bearer token — a token-mode shed-server, from the CLI's point of view.
-func tokenServer(t *testing.T, name, token string) (*httptest.Server, string, int, string) {
-	t.Helper()
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, fmt.Sprintf(`{"name":%q,"ssh_port":2222,"auth_mode":"token"}`, name))
-	}))
-	t.Cleanup(srv.Close)
-	host, port := hostPort(t, srv.URL)
-	return srv, host, port, servertls.Fingerprint(srv.Certificate().Raw)
-}
-
-// tokenBundle is what a token-mode server's bootstrap returns for the endpoint
-// tokenServer created.
-func tokenBundle(token, pin string, httpsPort int, expires time.Time) sdk.Credential {
-	return sdk.Credential{Bundle: sdk.Bundle{
-		AuthMode:           sdk.AuthModeToken,
-		HTTPSPort:          httpsPort,
-		TLSCertFingerprint: pin,
-		Token:              token,
-		Scope:              "control",
-		ExpiresAt:          expires,
-	}}
 }
 
 // mtlsCredentialFor issues a credential from the in-process mtls fixture and
@@ -649,14 +618,67 @@ func TestServerAddOpenModeFallsBackToHTTP(t *testing.T) {
 	if entry.APIURL != "" || entry.TLSCertFingerprint != "" {
 		t.Errorf("plain-HTTP entry must carry no api_url/pin: %+v", entry)
 	}
-	if entry.ControlToken != "" || entry.AuthMode != "" {
-		t.Errorf("an open server issues no credential: %+v", entry)
+	// Plan 047: the mode is recorded, never inferred from the transport.
+	if entry.AuthMode != config.AuthModeOpen || entry.ClientCertFile != "" || entry.User != "" {
+		t.Errorf("an open server issues no credential, and the entry records auth_mode open: %+v", entry)
+	}
+	if c := NewAPIClientFromNamedEntry("test-server", &entry, DefaultTimeout); !c.CredentialSource().IsOpen() {
+		t.Errorf("the added entry does not build an open client: %v", c.CredentialSource().Err())
 	}
 	if entry.SSHPort != defaultAddSSHPort {
 		t.Errorf("ssh_port = %d, want the pinned %d", entry.SSHPort, defaultAddSSHPort)
 	}
 	if lines := knownHostsLines(t); len(lines) != 1 {
 		t.Errorf("the host key must still be pinned over SSH: %v", lines)
+	}
+}
+
+// TestServerAddHTTPFallbackRefusesAnUnknownMode (plan 047): the HTTP fallback
+// writes an entry only for a server whose /api/info says open. One that
+// reports no auth_mode (a server older than this client knows) or one this
+// client does not use (a 0.9.x server's "secure" or "token") is refused,
+// naming the mode and the version mismatch, and nothing is written. The
+// negative control is the open answer, which the same add takes.
+func TestServerAddHTTPFallbackRefusesAnUnknownMode(t *testing.T) {
+	for _, mode := range []string{"", "token", "secure", config.AuthModeOpen} {
+		t.Run("auth_mode "+strconv.Quote(mode), func(t *testing.T) {
+			cfgPath := testClientConfig(t)
+			withCleanAddFlags(t)
+			serverAddTrustTOFU = true
+			hostKey, _ := testHostKey(t)
+			stubHostKeyScan(t, hostKey, nil)
+			stubBootstrapResult(sdk.Credential{}, errors.New("sdk/bootstrap: ssh exited 1: bootstrap requires auth.ssh.mode: enforce"))
+
+			plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				body := `{"name":"test-server","http_port":8080,"ssh_port":2222`
+				if mode != "" {
+					body += `,"auth_mode":"` + mode + `"`
+				}
+				_, _ = io.WriteString(w, body+`}`)
+			}))
+			defer plain.Close()
+			host, port := hostPort(t, plain.URL)
+			serverAddPort = port
+
+			err := runServerAdd(nil, []string{host})
+			if mode == config.AuthModeOpen {
+				if err != nil || clientConfig.Servers["test-server"].AuthMode != config.AuthModeOpen {
+					t.Fatalf("the negative control (open) = %v, %+v", err, clientConfig.Servers)
+				}
+				return
+			}
+			want := fmt.Sprintf("reports auth.mode %q, which this client does not support: the server and client versions do not match", mode)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("add = %v, want %q", err, want)
+			}
+			if len(clientConfig.Servers) != 0 {
+				t.Errorf("an entry was written: %+v", clientConfig.Servers)
+			}
+			if raw, rerr := os.ReadFile(cfgPath); rerr == nil && strings.Contains(string(raw), "test-server") {
+				t.Errorf("config.yaml names the refused server:\n%s", raw)
+			}
+		})
 	}
 }
 
@@ -706,8 +728,6 @@ func TestServerAddMTLSEndToEnd(t *testing.T) {
 		t.Errorf("tls pin = %q, want %q", entry.TLSCertFingerprint, m.pin)
 	case entry.SSHPort != defaultAddSSHPort:
 		t.Errorf("ssh_port = %d, want %d", entry.SSHPort, defaultAddSSHPort)
-	case entry.ControlToken != "" || !entry.ControlTokenExpiresAt.IsZero():
-		t.Errorf("an mtls entry must carry no bearer token: %+v", entry)
 	case !entry.ClientCertExpiresAt.Equal(cred.Bundle.ExpiresAt):
 		t.Errorf("client_cert_expires_at = %v, want %v", entry.ClientCertExpiresAt, cred.Bundle.ExpiresAt)
 	}
@@ -748,48 +768,6 @@ func TestServerAddMTLSEndToEnd(t *testing.T) {
 	}
 	if _, err := NewAPIClientFromEntry(&saved, DefaultTimeout).GetInfo(); err != nil {
 		t.Errorf("the saved mtls entry does not work: %v", err)
-	}
-}
-
-// TestServerAddTokenEntryShape is the regression guard: a token-mode add must
-// still produce exactly the entry it produced before first contact moved to SSH.
-func TestServerAddTokenEntryShape(t *testing.T) {
-	testClientConfig(t)
-	withCleanAddFlags(t)
-	serverAddTrustTOFU = true
-
-	_, host, port, pin := tokenServer(t, "tok", "shed_ctl_fresh")
-	expires := time.Now().Add(24 * time.Hour).Round(time.Second)
-	hostKey, _ := testHostKey(t)
-	stubHostKeyScan(t, hostKey, nil)
-	stubBootstrapResult(tokenBundle("shed_ctl_fresh", pin, port, expires), nil)
-
-	if err := runServerAdd(nil, []string{host}); err != nil {
-		t.Fatalf("token add: %v", err)
-	}
-	entry, ok := clientConfig.Servers["tok"]
-	if !ok {
-		t.Fatalf("no entry written: %+v", clientConfig.Servers)
-	}
-	wantURL := "https://" + net.JoinHostPort(host, strconv.Itoa(port))
-	switch {
-	case entry.AuthMode != config.AuthModeToken:
-		t.Errorf("auth_mode = %q, want token", entry.AuthMode)
-	case entry.APIURL != wantURL:
-		t.Errorf("api_url = %q, want %q", entry.APIURL, wantURL)
-	case entry.TLSCertFingerprint != pin:
-		t.Errorf("tls pin = %q, want %q", entry.TLSCertFingerprint, pin)
-	case entry.ControlToken != "shed_ctl_fresh":
-		t.Errorf("control_token = %q, want the minted one", entry.ControlToken)
-	case !entry.ControlTokenExpiresAt.Equal(expires):
-		t.Errorf("control_token_expires_at = %v, want %v", entry.ControlTokenExpiresAt, expires)
-	case entry.ClientCertFile != "" || entry.ClientKeyFile != "":
-		t.Errorf("a token entry must reference no certificate: %+v", entry)
-	case entry.SSHPort != defaultAddSSHPort:
-		t.Errorf("ssh_port = %d, want %d", entry.SSHPort, defaultAddSSHPort)
-	}
-	if clientConfig.DefaultServer != "tok" {
-		t.Errorf("default_server = %q, want the first-added server", clientConfig.DefaultServer)
 	}
 }
 
@@ -930,7 +908,7 @@ func TestIPv6HostHandling(t *testing.T) {
 	})
 
 	t.Run("BaseURL brackets the literal for a plain-http entry", func(t *testing.T) {
-		entry := config.ServerEntry{Host: "::1", HTTPPort: 8080}
+		entry := config.ServerEntry{Host: "::1", HTTPPort: 8080, AuthMode: config.AuthModeOpen}
 		got := entry.BaseURL()
 		if got != "http://[::1]:8080" {
 			t.Errorf("BaseURL = %q, want http://[::1]:8080", got)
@@ -1290,10 +1268,10 @@ func TestServerUpdateRefetchIsATransaction(t *testing.T) {
 		assertUnchangedMTLSState(t, cfgPath, cert, entry)
 	})
 
-	// The mtls→token flip is where the old ordering was worst: it deleted the
-	// certificate the config still pointed at, so a failed save stranded the entry
-	// on a file that no longer existed.
-	t.Run("a config-save failure on a mode flip keeps the previous credential", func(t *testing.T) {
+	// Plan 047: a bootstrap that answers with a bearer token (the server was
+	// switched back to a 0.9.x one) is refused before anything is staged:
+	// the working entry, its mode and its certificate stay as they were.
+	t.Run("a token bundle keeps the previous credential", func(t *testing.T) {
 		testClientConfig(t)
 		withCleanAddFlags(t)
 		serverAddTrustTOFU = true
@@ -1301,25 +1279,15 @@ func TestServerUpdateRefetchIsATransaction(t *testing.T) {
 		m := newMTLSServer(t)
 		cfgPath, cert, entry := addedMTLSServer(t, m)
 
-		// The server has switched to token mode: a bearer token, on the port its
-		// bundle reports. Its mtls listener is gone, so the entry's own endpoint
-		// cannot be reached and the refetch moves to the reported one. (An mtls
-		// listener still refusing the token client there would be an answer,
-		// and the refetch would stop at it: TestRefetchAnAnswerIsNotAMovedPort.)
-		m.srv.Close()
-		_, tokHost, tokPort, tokPin := tokenServer(t, "srv", "shed_ctl_flip")
-		saved := clientConfig.Servers["srv"]
-		saved.Host = tokHost
-		clientConfig.Servers["srv"] = saved
-
 		serverUpdateRefetch = true
 		serverUpdateTrustTOFU = true
-		stubBootstrapResult(tokenBundle("shed_ctl_flip", tokPin, tokPort, time.Now().Add(time.Hour)), nil)
-		breakConfigSave(t)
+		_, port := hostPort(t, m.srv.URL)
+		stubBootstrapResult(sdk.Credential{Bundle: sdk.Bundle{AuthMode: "token", Token: "shed_ctl_flip",
+			HTTPSPort: port, TLSCertFingerprint: m.pin, Scope: "control", ExpiresAt: time.Now().Add(time.Hour)}}, nil)
 
 		err := runServerUpdate(nil, []string{"srv"})
-		if err == nil || !strings.Contains(err.Error(), "failed to save config") {
-			t.Fatalf("err = %v, want the config save to fail", err)
+		if err == nil || !strings.Contains(err.Error(), `a credential this client does not use (auth_mode "token")`) {
+			t.Fatalf("err = %v, want the bundle-mode refusal", err)
 		}
 		assertUnchangedMTLSState(t, cfgPath, cert, entry)
 	})
@@ -1390,13 +1358,13 @@ func TestServerAddWithUnscannableHostKey(t *testing.T) {
 		testClientConfig(t)
 		withCleanAddFlags(t)
 
-		// A reachable HTTP listener that reports token mode: the fallback finds it
+		// A reachable HTTP listener that reports mtls mode: the fallback finds it
 		// and must refuse, because its credential only comes over SSH.
-		tokenInfo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, `{"name":"tok","http_port":8080,"ssh_port":2222,"auth_mode":"token"}`)
+		mtlsInfo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"name":"srv","http_port":8080,"ssh_port":2222,"auth_mode":"mtls"}`)
 		}))
-		defer tokenInfo.Close()
-		host, port := hostPort(t, tokenInfo.URL)
+		defer mtlsInfo.Close()
+		host, port := hostPort(t, mtlsInfo.URL)
 		serverAddPort = port
 
 		stubHostKeyScan(t, "", dialFailed)
@@ -1404,11 +1372,11 @@ func TestServerAddWithUnscannableHostKey(t *testing.T) {
 			errors.New("sdk/bootstrap: ssh exited 255: ssh: connect to host x port 2222: Connection refused"))
 
 		err := runServerAdd(nil, []string{host})
-		if err == nil || !strings.Contains(err.Error(), "auth.mode: token") {
+		if err == nil || !strings.Contains(err.Error(), "auth.mode: mtls") {
 			t.Fatalf("err = %v, want a refusal naming the server's auth mode", err)
 		}
 		if len(clientConfig.Servers) != 0 {
-			t.Errorf("a credential-less entry was written for a token server: %+v", clientConfig.Servers)
+			t.Errorf("a credential-less entry was written for an mtls server: %+v", clientConfig.Servers)
 		}
 	})
 
@@ -1446,18 +1414,21 @@ func TestServerAddHTTPSPortOverridesBundlePort(t *testing.T) {
 	withCleanAddFlags(t)
 	serverAddTrustTOFU = true
 
-	_, host, port, pin := tokenServer(t, "tok", "shed_ctl_mapped")
-	expires := time.Now().Add(time.Hour).Round(time.Second)
+	m := newMTLSServer(t)
+	host, port := hostPort(t, m.srv.URL)
+	pin := m.pin
 	hostKey, _ := testHostKey(t)
 	stubHostKeyScan(t, hostKey, nil)
 	// The bundle advertises a port nothing listens on; --https-port names the real one.
-	stubBootstrapResult(tokenBundle("shed_ctl_mapped", pin, freeClosedPort(t), expires), nil)
+	cred := m.credential(t, "cli-key", farFromExpiry)
+	cred.Bundle.HTTPSPort = freeClosedPort(t)
+	stubBootstrapResult(cred, nil)
 	serverAddHTTPSPort = port
 
 	if err := runServerAdd(nil, []string{host}); err != nil {
 		t.Fatalf("add with --https-port: %v", err)
 	}
-	entry := clientConfig.Servers["tok"]
+	entry := clientConfig.Servers["srv"]
 	if want := "https://" + net.JoinHostPort(host, strconv.Itoa(port)); entry.APIURL != want {
 		t.Errorf("api_url = %q, want the --https-port endpoint %q", entry.APIURL, want)
 	}
