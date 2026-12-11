@@ -25,7 +25,7 @@ var errNonDarwin = fmt.Errorf("%w: vz backend is only supported on macOS", confi
 type Client struct{}
 
 // NewClient returns an error on non-darwin platforms.
-func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, _ netrules.Catalog, _ *plugin.Bridge) (*Client, error) {
+func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, _ netrules.Catalog, _ backend.RulesApplied, _ *plugin.Bridge) (*Client, error) {
 	return nil, errNonDarwin
 }
 

@@ -150,11 +150,6 @@ func apiRuleSet(set config.RuleSet, replaced []string) config.NetworkRuleSet {
 	return out
 }
 
-// fenceReasonRulesNotApplied is the fence reason of a shed whose published
-// rules are not applied yet (plan 047); the network route passes it on
-// whether or not the fence's code list names it.
-const fenceReasonRulesNotApplied = "rules_not_applied"
-
 // linkedToAccountService reports whether this server takes users from an
 // account service (auth.directory): only then do the network routes carry
 // the members of plan 047 (rule origins, the people's settings, the
@@ -231,7 +226,7 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 		if state, reason, ok := fr.FenceShedState(sh); ok {
 			// Only a reason code is sent: anything else (a detail a
 			// backend should have kept to its log) is dropped.
-			if !slices.Contains(config.FenceReasons, reason) && reason != fenceReasonRulesNotApplied {
+			if !slices.Contains(config.FenceReasons, reason) {
 				reason = ""
 			}
 			resp.Fence = &config.ShedFenceState{State: state, Reason: reason}

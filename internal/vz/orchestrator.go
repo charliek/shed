@@ -425,7 +425,7 @@ func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *b
 		if err := vm.Start(ctx); err != nil {
 			return nil, fmt.Errorf("failed to start VM: %w", err)
 		}
-		c.restrictedStarted(meta)
+		c.restrictedStarted(ctx, meta)
 		return vzVMHandle{vm: vm}, nil
 	}
 	if err := c.admitLaunch(meta, act); err != nil {

@@ -145,7 +145,7 @@ func TestNewClientCreation(t *testing.T) {
 		{"a rule-set catalog", rules, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			client, err := NewClient(cfg, serverCfg, tt.rules, nil)
+			client, err := NewClient(cfg, serverCfg, tt.rules, nil, nil)
 			if tt.refused {
 				if err == nil {
 					t.Fatal("NewClient() with no rule-set catalog: no error")

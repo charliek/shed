@@ -49,6 +49,41 @@ func (darwinProcs) StartTime(pid int) (uint64, error) {
 	return uint64(tv.Sec)*1_000_000 + uint64(tv.Usec), nil
 }
 
+// SystemProcTable is this platform's process table.
+func SystemProcTable() ProcTable { return darwinProcs{} }
+
+func (darwinProcs) Children(ppid int) ([]int, error) {
+	all, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, fmt.Errorf("sysctl kern.proc.all: %w", err)
+	}
+	var out []int
+	for i := range all {
+		k := &all[i]
+		if int(k.Eproc.Ppid) == ppid && k.Proc.P_stat != sZomb {
+			out = append(out, int(k.Proc.P_pid))
+		}
+	}
+	return out, nil
+}
+
+func (darwinProcs) Parent(pid int) (int, error) {
+	if pid <= 0 {
+		return 0, ErrNoProcess
+	}
+	k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		if kerr := unix.Kill(pid, 0); errors.Is(kerr, unix.ESRCH) {
+			return 0, ErrNoProcess
+		}
+		return 0, fmt.Errorf("sysctl kern.proc.pid.%d: %w", pid, err)
+	}
+	if int(k.Proc.P_pid) != pid || k.Proc.P_stat == sZomb {
+		return 0, ErrNoProcess
+	}
+	return int(k.Eproc.Ppid), nil
+}
+
 func (darwinProcs) Args(pid int) ([]string, error) {
 	buf, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil {

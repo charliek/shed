@@ -419,7 +419,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if vzCfg == nil {
 			return fmt.Errorf("vz backend enabled but vz config is missing")
 		}
-		vzClient, err := vz.NewClient(vzCfg, cfg, rules, pluginBridge)
+		vzClient, err := vz.NewClient(vzCfg, cfg, rules, rulesSlot.applied, pluginBridge)
 		if err != nil {
 			return fmt.Errorf("failed to create vz client: %w", err)
 		}

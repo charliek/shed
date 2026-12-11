@@ -45,8 +45,26 @@ func (c *Client) initFence() {
 	f.markStopped = c.fenceMarkStopped
 	f.lock = c.acquireCreateLock
 	f.tryLock = c.shedLocks.TryAcquire
+	f.rulesApplied = c.rulesApplied
 	c.fence = f
 }
+
+// RulesChanged is backend.RulesRepusher (plan 047 §3.3.8): every running
+// gated shed's helper is given its state again from a new snapshot of the
+// catalog, in the fence's own goroutine. It never blocks. On a build with
+// no network helper no gated shed runs, so generation gen holds at once.
+func (c *Client) RulesChanged(gen uint64) {
+	if c.fence == nil {
+		if c.rulesApplied != nil {
+			c.rulesApplied(gen)
+		}
+		return
+	}
+	c.fence.rulesChanged(gen)
+}
+
+// RulesChanged is backend.RulesRepusher (the client's).
+func (b *VZBackend) RulesChanged(gen uint64) { b.client.RulesChanged(gen) }
 
 // vsockPorts are the VMs' vsock ports (their host sockets are named for the
 // shed in socket_dir).
@@ -154,10 +172,14 @@ func (c *Client) prepareRestrictedVM(ctx context.Context, meta *Metadata, vm *VM
 }
 
 // restrictedStarted tells the fence a restricted shed's VM is up: the watch
-// follows its helper from now.
-func (c *Client) restrictedStarted(meta *Metadata) {
+// follows its helper from now. A gated shed whose state was built from
+// another snapshot of the catalog than the current one (the rules changed
+// while it started) is pushed its state again (plan 047 §3.3.8), under the
+// lock the caller holds; that work outlives the request's context.
+func (c *Client) restrictedStarted(ctx context.Context, meta *Metadata) {
 	if restrictedMode(meta.NetworkProfile) {
 		c.fence.started(meta.Name, meta.CreatedAt)
+		c.fence.startedRules(context.WithoutCancel(ctx), fenceShedOf(meta))
 	}
 }
 
@@ -224,6 +246,7 @@ var (
 
 	_ backend.GateCredentialReporter = (*VZBackend)(nil)
 	_ backend.CAReporter             = (*VZBackend)(nil)
+	_ backend.RulesRepusher          = (*VZBackend)(nil)
 )
 
 // GateCredentialLines are the shed's gate credentials

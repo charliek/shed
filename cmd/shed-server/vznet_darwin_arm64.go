@@ -31,7 +31,7 @@ var vzNetHolderCmd = &cobra.Command{
 	Hidden:             true,
 	DisableFlagParsing: true,
 	Run: func(_ *cobra.Command, args []string) {
-		os.Exit(helper.HolderMain(args, helper.HolderMainOptions{ChildArgs: []string{"vz-net", "stack"}}))
+		os.Exit(helper.HolderMain(args, helper.HolderMainOptions{ChildArgs: helper.StackChildArgs()}))
 	},
 }
 

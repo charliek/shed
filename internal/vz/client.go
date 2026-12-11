@@ -50,6 +50,9 @@ type Client struct {
 	// (the network helpers' states, gate credentials, the sets a create
 	// records).
 	rules netrules.Catalog
+	// rulesApplied reports the fan-out generations of the rules this
+	// backend acknowledged (plan 047 §3.3.8; nil: none told).
+	rulesApplied backend.RulesApplied
 
 	mu  sync.Mutex
 	vms map[string]*VM // name -> VM
@@ -107,8 +110,9 @@ type Client struct {
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
 
 // NewClient creates a new VZ client whose sheds' rule sets are resolved
-// through rules.
-func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, bridge *plugin.Bridge) (*Client, error) {
+// through rules; applied is told each generation of the rules it
+// acknowledged (nil: no one).
+func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, applied backend.RulesApplied, bridge *plugin.Bridge) (*Client, error) {
 	if rules == nil {
 		return nil, errors.New("vz client: no rule-set catalog")
 	}
@@ -122,6 +126,8 @@ func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, rules netru
 		rules:     rules,
 		vms:       make(map[string]*VM),
 		credMgr:   vmutil.NewCredentialManager(serverCfg, bridge, string(config.BackendVZ), vmutil.NewHealthTracker()),
+
+		rulesApplied: applied,
 
 		procCmdline: readProcCmdline,
 	}
@@ -293,6 +299,11 @@ func (c *Client) acquireCreateLock(name string) func() {
 // Close closes the client and releases resources.
 func (c *Client) Close() error {
 	c.credMgr.Close()
+	// No re-push of the rules starts after this, and one waiting to retry
+	// ends.
+	if c.fence != nil {
+		c.fence.closeRules()
+	}
 	// The gate-credential work ends first: nothing is asked or applied
 	// after it, and a fail-closed push or close under way (an owner
 	// change) runs to its end before the gate is left to the next server.

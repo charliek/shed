@@ -172,6 +172,10 @@ const (
 	// FenceReasonFenceUnverified: the server's rules are not applied and
 	// verified; the guarded TAPs are down until they are.
 	FenceReasonFenceUnverified = "fence_unverified"
+	// FenceReasonRulesNotApplied: the rules from the account service could
+	// not be applied to the shed (plan 047 §3.3.8): it has no network
+	// until a later push of them succeeds or the shed restarts.
+	FenceReasonRulesNotApplied = "rules_not_applied"
 )
 
 // StatusReasonNetworkUnverified is the fixed status_reason of a shed whose
@@ -183,7 +187,7 @@ const (
 const StatusReasonNetworkUnverified = "network enforcement unverified"
 
 // FenceReasons are the fence's reason codes.
-var FenceReasons = []string{FenceReasonRulesHeld, FenceReasonTAPDown, FenceReasonTablesClaimed, FenceReasonFenceUnverified}
+var FenceReasons = []string{FenceReasonRulesHeld, FenceReasonTAPDown, FenceReasonTablesClaimed, FenceReasonFenceUnverified, FenceReasonRulesNotApplied}
 
 // ShedFenceState is the fence's state for one running guarded shed (the
 // host side, beside the gate's): an additive field, which older clients
