@@ -187,7 +187,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				rec := httptest.NewRecorder()
-				if s.networkRulesRequestOK(rec, Caller{}, tt.mode, tt.rules) {
+				if s.networkRulesRequestOK(rec, Caller{}, s.rules.Snapshot(), tt.mode, tt.rules) {
 					t.Fatal("accepted")
 				}
 				code, ec, msg := errOf(t, rec)
@@ -201,7 +201,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 		s := newServer(t, ciTestPolicy())
 		rec := httptest.NewRecorder()
 		req := &config.CreateShedRequest{Name: "a", NetworkRules: []string{"staging", "github", "staging"}}
-		got, ok := s.resolveNetworkRules(rec, admin, req, config.NetworkProfileGated)
+		got, ok := s.resolveNetworkRules(rec, admin, s.rules.Snapshot(), req, config.NetworkProfileGated)
 		if !ok || !slices.Equal(got, []string{"github", "staging"}) {
 			t.Fatalf("%v %v %s", got, ok, rec.Body)
 		}
@@ -216,7 +216,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 			t.Fatalf("refused: %s", rule)
 		}
 		rec := httptest.NewRecorder()
-		got, ok := s.resolveNetworkRules(rec, c, req, config.NetworkProfileGated)
+		got, ok := s.resolveNetworkRules(rec, c, s.rules.Snapshot(), req, config.NetworkProfileGated)
 		if !ok || !slices.Equal(got, []string{"github", "staging"}) {
 			t.Fatalf("%v %v %s", got, ok, rec.Body)
 		}
@@ -230,7 +230,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 			req := &config.CreateShedRequest{Name: "ci-bot-a", NetworkRules: names}
 			// The names are well formed, so they pass the 400 check, and
 			// the policy refuses them (a 403).
-			if !s.networkRulesRequestOK(httptest.NewRecorder(), c, config.NetworkProfileGated, names) {
+			if !s.networkRulesRequestOK(httptest.NewRecorder(), c, s.rules.Snapshot(), config.NetworkProfileGated, names) {
 				t.Fatalf("%v refused as a request", names)
 			}
 			rule := s.clientCreateRefusal(c, req)

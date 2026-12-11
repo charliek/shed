@@ -9,6 +9,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // clientCreateRefusal applies a service client's create policy to req and
@@ -187,8 +188,9 @@ func (s *Server) networkModeSupported(w http.ResponseWriter, mode string) bool {
 // client may not read them: its names are checked for form alone here, and
 // against its own sets by its policy (403), so its answer is the same
 // whether the server has a set of the name or not. No names is always fine
-// here (resolveNetworkRules decides whether a gated shed needs some).
-func (s *Server) networkRulesRequestOK(w http.ResponseWriter, c Caller, mode string, names []string) bool {
+// here (resolveNetworkRules decides whether a gated shed needs some). snap is
+// the request's one snapshot of the rule-set catalog.
+func (s *Server) networkRulesRequestOK(w http.ResponseWriter, c Caller, snap *netrules.Snapshot, mode string, names []string) bool {
 	if len(names) == 0 {
 		return true
 	}
@@ -197,7 +199,7 @@ func (s *Server) networkRulesRequestOK(w http.ResponseWriter, c Caller, mode str
 			fmt.Sprintf("network_rules: allowed only with network %s (this shed's network is %s)", config.NetworkProfileGated, mode))
 		return false
 	}
-	check := s.cfg.CheckNetworkRules
+	check := snap.CheckNames
 	if c.IsClient() {
 		check = config.CheckRuleNameSyntax
 	}
@@ -211,8 +213,8 @@ func (s *Server) networkRulesRequestOK(w http.ResponseWriter, c Caller, mode str
 // writeNetworkRulesRequired writes 400 NETWORK_RULES_REQUIRED (plan 043
 // R8): a gated create left with no rule sets. A caller who may read the
 // server's rule sets is told which there are; a service client is not.
-func writeNetworkRulesRequired(w http.ResponseWriter, c Caller, cfg *config.ServerConfig) {
-	msg := fmt.Sprintf("network %s needs rule sets: name them (this server offers %s), or set network.default_rules", config.NetworkProfileGated, config.JoinChoices(ruleSetNames(cfg)))
+func writeNetworkRulesRequired(w http.ResponseWriter, c Caller, snap *netrules.Snapshot) {
+	msg := fmt.Sprintf("network %s needs rule sets: name them (this server offers %s), or set network.default_rules", config.NetworkProfileGated, config.JoinChoices(snap.Names()))
 	if c.IsClient() {
 		msg = fmt.Sprintf("network %s needs rule sets: the client's policy names none and the server has no network.default_rules", config.NetworkProfileGated)
 	}
@@ -227,7 +229,7 @@ func writeNetworkRulesRequired(w http.ResponseWriter, c Caller, cfg *config.Serv
 // network.default_rules. A gated create left with no names is 400
 // NETWORK_RULES_REQUIRED (plan 043 R8). The names are sorted, each once.
 // ok=false means a refusal was written.
-func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, req *config.CreateShedRequest, mode string) ([]string, bool) {
+func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, snap *netrules.Snapshot, req *config.CreateShedRequest, mode string) ([]string, bool) {
 	if mode != config.NetworkProfileGated {
 		return nil, true
 	}
@@ -241,20 +243,10 @@ func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, req *confi
 		names = s.cfg.NetworkDefaultRules()
 	}
 	if len(names) == 0 {
-		writeNetworkRulesRequired(w, c, s.cfg)
+		writeNetworkRulesRequired(w, c, snap)
 		return nil, false
 	}
 	return names, true
-}
-
-// ruleSetNames are the names of the rule sets the server offers.
-func ruleSetNames(cfg *config.ServerConfig) []string {
-	sets := cfg.NetworkRuleSets()
-	out := make([]string, 0, len(sets))
-	for _, rs := range sets {
-		out = append(out, rs.Name)
-	}
-	return out
 }
 
 // resolveMountSelection turns a create request's mounts field into the

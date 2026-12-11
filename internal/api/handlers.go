@@ -208,6 +208,10 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The request's one snapshot of the rule-set catalog: every rule-set
+	// check below reads it.
+	rulesSnap := s.rules.Snapshot()
+
 	// A service client's create policy runs before any validation that
 	// touches the host (local_dir existence would otherwise be an oracle for
 	// the server's filesystem), and before the SSE branch, so a refusal is
@@ -229,11 +233,11 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 		if mode == "" {
 			mode = caller.Client.Policy.NetworkProfile()
 		}
-		if !s.networkRulesRequestOK(w, caller, mode, req.NetworkRules) {
+		if !s.networkRulesRequestOK(w, caller, rulesSnap, mode, req.NetworkRules) {
 			return
 		}
 		if mode == config.NetworkProfileGated && len(req.NetworkRules) == 0 && len(s.cfg.ClientNetworkRules(caller.Client.Policy)) == 0 {
-			writeNetworkRulesRequired(w, caller, s.cfg)
+			writeNetworkRulesRequired(w, caller, rulesSnap)
 			return
 		}
 		if req.Network != "" && !s.networkModeSupported(w, req.Network) {
@@ -339,10 +343,10 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	// whether the backend enforces the mode (422). The rule sets a gated
 	// shed gets are resolved and written back like the mode (none for any
 	// other mode).
-	if !s.networkRulesRequestOK(w, caller, network, req.NetworkRules) {
+	if !s.networkRulesRequestOK(w, caller, rulesSnap, network, req.NetworkRules) {
 		return
 	}
-	rules, ok := s.resolveNetworkRules(w, caller, &req, network)
+	rules, ok := s.resolveNetworkRules(w, caller, rulesSnap, &req, network)
 	if !ok || !s.networkModeSupported(w, network) {
 		return
 	}

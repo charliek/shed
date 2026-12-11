@@ -160,14 +160,17 @@ func apiRuleEntries(entries []policy.Entry) []config.NetworkRuleEntry {
 
 // handleNetworkRules serves GET /api/network/rules.
 func (s *Server) handleNetworkRules(w http.ResponseWriter, r *http.Request) {
+	snap := s.rules.Snapshot()
 	replaced := s.cfg.ReplacedBuiltinRuleSets()
 	resp := config.NetworkRulesResponse{
 		RuleSets:     []config.NetworkRuleSet{},
 		DefaultRules: []string{},
 		Audit:        s.cfg.GateAudit(),
 	}
-	for _, set := range s.cfg.NetworkRuleSets() {
-		resp.RuleSets = append(resp.RuleSets, apiRuleSet(set, replaced))
+	for _, name := range snap.Names() {
+		if set, _, ok := snap.Lookup(name); ok {
+			resp.RuleSets = append(resp.RuleSets, apiRuleSet(set, replaced))
+		}
 	}
 	if d := s.cfg.NetworkDefaultRules(); len(d) > 0 {
 		resp.DefaultRules = d
@@ -202,14 +205,15 @@ func (s *Server) shedNetwork(sh *config.Shed) config.ShedNetworkResponse {
 	if resp.Mode != config.NetworkProfileGated {
 		return resp
 	}
+	snap := s.rules.Snapshot()
 	replaced := s.cfg.ReplacedBuiltinRuleSets()
-	sets, missing := s.cfg.ShedNetworkRuleSets(sh)
+	sets, missing := snap.ShedSets(sh)
 	for _, set := range sets {
 		resp.RuleSets = append(resp.RuleSets, apiRuleSet(set, replaced))
 	}
 	resp.MissingRuleSets = missing
 	resp.Audit = s.cfg.GateAudit()
-	if _, _, err := s.cfg.ResolveShedNetworkRules(sh); err != nil {
+	if _, _, err := snap.ResolveShed(sh); err != nil {
 		resp.PolicyError = err.Error()
 	}
 	if gr, ok := backend.GateReporterOf(s.backend); ok {

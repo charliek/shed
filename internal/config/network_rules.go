@@ -718,15 +718,29 @@ func (c *ServerConfig) ResolveNetworkRules(names []string) (pol policy.Policy, m
 // must be one of the server's own sets (network.rule_sets): one that is not
 // any more is missing, even when a built-in set has its name.
 func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol policy.Policy, missing []string, err error) {
-	pol = policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: c.GateAudit(), Allow: []policy.Entry{}}
-	seen := map[string]bool{}
+	var sets []RuleSet
 	for _, n := range NormalizeRuleNames(names) {
-		set, ok := c.shedRuleSet(n, serverOnly)
+		set, ok := c.ShedRuleSet(n, serverOnly)
 		if !ok {
 			missing = append(missing, n)
 			continue
 		}
-		pol.Sets = append(pol.Sets, n)
+		sets = append(sets, set)
+	}
+	pol, err = ResolveRuleSets(c.GateAudit(), sets)
+	return pol, missing, err
+}
+
+// ResolveRuleSets resolves rule sets, in name order and each once, into the
+// gate's policy (version 1, mode gated, audit as given): ResolveNetworkRules'
+// output for sets already looked up (the catalog of internal/netrules looks
+// them up in more than this config). More than MaxResolvedRuleEntries
+// entries is ErrTooManyRuleEntries.
+func ResolveRuleSets(audit bool, sets []RuleSet) (policy.Policy, error) {
+	pol := policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: audit, Allow: []policy.Entry{}}
+	seen := map[string]bool{}
+	for _, set := range sets {
+		pol.Sets = append(pol.Sets, set.Name)
 		for _, e := range set.Allow {
 			e.Ports = normalizePorts(e.Ports)
 			e.Paths = normalizeStrings(e.Paths)
@@ -740,7 +754,7 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		}
 	}
 	if len(pol.Allow) > MaxResolvedRuleEntries {
-		return policy.Policy{}, missing, fmt.Errorf("%w (%d)", ErrTooManyRuleEntries, len(pol.Allow))
+		return policy.Policy{}, fmt.Errorf("%w (%d)", ErrTooManyRuleEntries, len(pol.Allow))
 	}
 	slices.SortFunc(pol.Allow, func(a, b policy.Entry) int {
 		if c := strings.Compare(a.Host, b.Host); c != 0 {
@@ -755,16 +769,16 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		return slices.Compare(a.Methods, b.Methods)
 	})
 	if err := pol.Validate(); err != nil {
-		return policy.Policy{}, missing, err
+		return policy.Policy{}, err
 	}
-	return pol, missing, nil
+	return pol, nil
 }
 
-// shedRuleSet is the set a shed's rule-set name n gives it: the effective
+// ShedRuleSet is the set a shed's rule-set name n gives it: the effective
 // set of that name, unless n is malformed, or the shed recorded it as the
 // server's own set (serverOnly) and the server now has only a built-in of
 // that name. ok is false when the name gives nothing (plan 043 R7).
-func (c *ServerConfig) shedRuleSet(n string, serverOnly []string) (RuleSet, bool) {
+func (c *ServerConfig) ShedRuleSet(n string, serverOnly []string) (RuleSet, bool) {
 	if policy.ValidateSetName(n) != nil {
 		return RuleSet{}, false
 	}
@@ -787,7 +801,7 @@ func (c *ServerConfig) ShedNetworkRuleSets(sh *Shed) (sets []RuleSet, missing []
 		return nil, nil
 	}
 	for _, n := range NormalizeRuleNames(sh.NetworkRules) {
-		set, ok := c.shedRuleSet(n, sh.NetworkRulesServer)
+		set, ok := c.ShedRuleSet(n, sh.NetworkRulesServer)
 		if !ok {
 			missing = append(missing, n)
 			continue

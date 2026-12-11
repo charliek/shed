@@ -22,6 +22,7 @@ import (
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Host is what the manager needs of a backend.
@@ -60,6 +61,9 @@ type Current struct {
 type Manager struct {
 	store *gatecred.Store
 	cfg   *config.ServerConfig
+	// rules is the rule-set catalog a shed's policy is resolved from (one
+	// snapshot per resolution).
+	rules netrules.Catalog
 	host  Host
 	logf  func(format string, args ...any)
 
@@ -154,13 +158,14 @@ const closeTimeout = 30 * time.Second
 // helper), which outlives the server, keeps the state it holds.
 const closeDrainTimeout = 15 * time.Second
 
-// New returns a manager whose sheds' files are under store.
-func New(store *gatecred.Store, cfg *config.ServerConfig, host Host, logf func(string, ...any)) *Manager {
+// New returns a manager whose sheds' files are under store, resolving their
+// rule sets through rules.
+func New(store *gatecred.Store, cfg *config.ServerConfig, rules netrules.Catalog, host Host, logf func(string, ...any)) *Manager {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{store: store, cfg: cfg, host: host, logf: logf, req: gatecred.NopRequester{},
+	return &Manager{store: store, cfg: cfg, rules: rules, host: host, logf: logf, req: gatecred.NopRequester{},
 		retry: RetryDelays, closeRetry: CloseRetryDelays, withholdRetry: WithholdRetryDelay, drain: closeDrainTimeout,
 		done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		closeBusy: map[string]bool{}, closeAgain: map[string]*config.Shed{},
@@ -295,9 +300,10 @@ func gated(sh *config.Shed) bool {
 	return sh != nil && config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileGated
 }
 
-// rules is sh's policy from its rule sets alone (ok false: none resolves).
-func (m *Manager) rules(sh *config.Shed) (policy.Policy, bool) {
-	pol, _, err := m.cfg.ResolveShedNetworkRules(sh)
+// rulePolicy is sh's policy from its rule sets alone (ok false: none
+// resolves).
+func (m *Manager) rulePolicy(sh *config.Shed) (policy.Policy, bool) {
+	pol, _, err := m.rules.Snapshot().ResolveShed(sh)
 	return pol, err == nil
 }
 
@@ -310,7 +316,7 @@ func (m *Manager) terminates(sh *config.Shed, metas []gatecred.Meta) bool {
 	if len(metas) > 0 {
 		return true
 	}
-	pol, ok := m.rules(sh)
+	pol, ok := m.rulePolicy(sh)
 	return ok && pol.TerminatesAny()
 }
 
@@ -1373,7 +1379,7 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 		withheld = isGated && st.Withheld
 	}
 	if isGated {
-		pol, resolved = m.rules(sh)
+		pol, resolved = m.rulePolicy(sh)
 	}
 	out := make([]config.ShedGateCredential, 0, len(st.Credentials))
 	for _, c := range st.Credentials {

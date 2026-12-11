@@ -17,6 +17,7 @@ import (
 	"github.com/charliek/shed/internal/delivery/deliverytest"
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Plan 045 P12, C6 fix 2: not_asked means only that no request for the
@@ -35,7 +36,7 @@ func TestProvisionAskingClearsNotAsked(t *testing.T) {
 	// them, read through a lifecycle manager over store.
 	lines := func(store *gatecred.Store) []string {
 		t.Helper()
-		m := lifecycle.New(store, cfg, nil, nil)
+		m := lifecycle.New(store, cfg, netrules.Static(cfg), nil, nil)
 		m.SetOrigin(func(string) string { return delivery.OriginLocal })
 		var out []string
 		for _, l := range m.Lines(g.f.shed) {
@@ -390,7 +391,8 @@ func (h *recoveryHost) Close(context.Context, *config.Shed) error { return nil }
 // returns how many requests it sent for them.
 func (g *gateFixture) recover(t *testing.T) int {
 	t.Helper()
-	m := lifecycle.New(gatecred.NewStore(func(string) string { return g.dir }), &config.ServerConfig{}, &recoveryHost{g: g}, nil)
+	cfg := &config.ServerConfig{}
+	m := lifecycle.New(gatecred.NewStore(func(string) string { return g.dir }), cfg, netrules.Static(cfg), &recoveryHost{g: g}, nil)
 	m.SetOrigin(func(string) string { return delivery.OriginLocal })
 	req := &recoveryRequester{}
 	m.SetRequester(req)

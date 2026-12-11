@@ -17,6 +17,7 @@ import (
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/sshd"
 )
 
@@ -62,7 +63,7 @@ func TestWireGateCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.ServerConfig{}
-	m := lifecycle.New(store, cfg, nopGateHost{}, nil)
+	m := lifecycle.New(store, cfg, netrules.Static(cfg), nopGateHost{}, nil)
 	if g := m.Attach(sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 		t.Fatalf("before the wiring the push carries %+v", g)
 	}
@@ -103,7 +104,7 @@ func TestWireGateCredentialsWithholdsUntilTheListIsTrusted(t *testing.T) {
 	}
 	// The owner check that finds a removal clears under the shed's lock,
 	// on its current record (branch re-review G2): the host has it.
-	m := lifecycle.New(store, cfg, oneShedHost{sh: sh}, nil)
+	m := lifecycle.New(store, cfg, netrules.Static(cfg), oneShedHost{sh: sh}, nil)
 	defer m.Close()
 	wireGateCredentials(m, cfg.UserOrigin, rt)
 	onDisk := func() int {
@@ -202,7 +203,7 @@ func TestTrustedPublicationPushesWithheldAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := &pushHost{sh: sh}
-	m := lifecycle.New(store, cfg, host, nil)
+	m := lifecycle.New(store, cfg, netrules.Static(cfg), host, nil)
 	host.m = m
 	defer m.Close()
 	wireGateCredentials(m, cfg.UserOrigin, rt)

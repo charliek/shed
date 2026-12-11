@@ -109,8 +109,8 @@ func Guarded(b Backend) *Guard {
 
 // SetNetworkRulesMissing sets how the report step finds the rule-set names
 // a shed record names that the server no longer has (its
-// network_rules_missing, plan 043 R7): the server's config answers it
-// (config.ServerConfig.MissingShedNetworkRules). nil computes none.
+// network_rules_missing, plan 043 R7): the rule-set catalog answers it
+// (netrules.Snapshot.Missing, one snapshot per shed). nil computes none.
 func (g *Guard) SetNetworkRulesMissing(fn func(*config.Shed) []string) {
 	if fn == nil {
 		g.missingRules.Store(nil)

@@ -13,6 +13,7 @@ import (
 	"github.com/charliek/shed/internal/gate/gatetest"
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // A Firecracker shed's gate credentials and CA (plan 045 C2): the files
@@ -88,7 +89,7 @@ func (h gcredHost) Close(ctx context.Context, sh *config.Shed) error {
 // newGateCredentials is the client's lifecycle manager.
 func newGateCredentials(c *Client) *lifecycle.Manager {
 	store := gatecred.NewStore(func(name string) string { return InstanceDir(c.cfg.InstanceDir, name) })
-	return lifecycle.New(store, c.serverCfg, gcredHost{c: c}, log.Printf)
+	return lifecycle.New(store, c.serverCfg, netrules.Static(c.serverCfg), gcredHost{c: c}, log.Printf)
 }
 
 // GateCredentials is the server's gate-credential lifecycle (shed-server

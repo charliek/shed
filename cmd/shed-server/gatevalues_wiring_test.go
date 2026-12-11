@@ -15,6 +15,7 @@ import (
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // runningHost is a backend whose one shed is running, gated, and the
@@ -54,7 +55,7 @@ func TestWireGateValues(t *testing.T) {
 		}}); err != nil {
 			t.Fatal(err)
 		}
-		m := lifecycle.New(store, cfg, runningHost{sh: sh}, nil)
+		m := lifecycle.New(store, cfg, netrules.Static(cfg), runningHost{sh: sh}, nil)
 		t.Cleanup(m.Close)
 		m.SetOrigin(func(string) string { return delivery.OriginLocal })
 		return m
@@ -161,7 +162,7 @@ func TestWireBackend(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	m := lifecycle.New(store, cfg, runningHost{sh: sh}, nil)
+	m := lifecycle.New(store, cfg, netrules.Static(cfg), runningHost{sh: sh}, nil)
 	defer m.Close()
 	src := deliverytest.NewSource()
 	svc := delivery.NewService(src, 5*time.Second)
@@ -238,7 +239,7 @@ func TestRefreshBurstLoadsEveryShed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m := lifecycle.New(store, cfg, manyHost{sheds: sheds}, nil)
+	m := lifecycle.New(store, cfg, netrules.Static(cfg), manyHost{sheds: sheds}, nil)
 	defer m.Close()
 	m.SetOrigin(func(string) string { return delivery.OriginLocal })
 	src := deliverytest.NewSource()
