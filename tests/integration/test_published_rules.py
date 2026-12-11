@@ -532,10 +532,16 @@ class World:
         return G.log_lines(self.M.gate_log(self.run, name, since=since))
 
     def wait_deny(self, name: str, host: str, reason: str, since: float, timeout: float = 30) -> list[dict]:
+        return self.wait_verdict(name, host, "deny", since, reason=reason, timeout=timeout)
+
+    def wait_verdict(self, name: str, host: str, verdict: str, since: float, reason: Optional[str] = None,
+                     protocols: Optional[Sequence[str]] = None, timeout: float = 30) -> list[dict]:
+        """The decision lines of name's gate log since `since` for host with
+        that verdict (and reason, and protocol), waited for up to timeout."""
         deadline = time.monotonic() + timeout
         while True:
-            got = [l for l in self.log_lines(name, since) if l.get("host") == host
-                   and l.get("verdict") == "deny" and l.get("reason") == reason]
+            got = [l for l in G.lines_for(self.log_lines(name, since), host, verdict=verdict, protocols=protocols)
+                   if reason is None or l.get("reason") == reason]
             if got or time.monotonic() > deadline:
                 return got
             time.sleep(1)
@@ -647,7 +653,10 @@ class World:
     def server_on(self, text: str, label: str, linked: bool = True, keep_marker: bool = False) -> Iterator[str]:
         """The server restarted on a copy of its config (text, a new file
         under the private root), and back on its own config afterwards
-        (whether or not the copy came up), the copy removed. linked=False:
+        (whether or not the copy came up), the copy removed only once the
+        server running is verified as the one on its own config (a way back
+        that fails keeps it: a server still on the copy is verified and
+        stopped by it). linked=False:
         the copy names no account service, so the identity checks of that
         phase do not ask for the link; they ask for it again once the
         server is back.
@@ -712,10 +721,20 @@ class World:
                     self.M.restore_server(self.run, original, edited, old_pid)
                 else:
                     self.M.restore_server(self.run)
+            except BaseException:
+                print(f"server_on({label}): the way back did not finish; the edited config {edited} is kept "
+                      f"(a server still on it is verified and stopped by it)")
+                raise
             finally:
                 self.run.expect = dataclasses.replace(self.run.expect, directory_url=issuer)
-                self.remove_root_file(edited)
-            self.M.verified(self.run)
+            # The edited config goes only once the server running is verified
+            # as the one on the original config: before that, a server still
+            # on the copy needs it to be verified and stopped.
+            back = self.M.verified(self.run)
+            if os.path.normpath(back.config) != os.path.normpath(original):
+                pytest.fail(f"server_on({label}): the server verified now runs {back.config}, not {original}; the "
+                            f"edited config {edited} is kept")
+            self.remove_root_file(edited)
             self.wait_clis()
             if keep_marker:
                 now = self.read_root_file(marker_path)
@@ -777,7 +796,7 @@ def relink(w: World) -> None:
             pytest.fail("the service's outage could not be cleared; the enrolment is kept")
         w.remove_root_file(path)
         try:
-            got.append(P.enrol(L.server, L.service))
+            got.append(P.enrol(L.server, L.service, replacing=L.client_id))
         except P.ServiceError as e:
             pytest.fail(f"enrolling the stopped server again: {e}")
 
@@ -1082,25 +1101,69 @@ def _progress(w: World, name: str, path: str, rc_path: str, what: str) -> None:
     assert b > a, f"{what} does not move ({a} -> {b} bytes): {w.M.read_file(w.run, name, rc_path).strip()!r}"
 
 
+def _guest_download(w: World, name: str) -> list:
+    """The download's connections in the shed's own socket table that are
+    still established (by its local port range, G.DROP_LOCAL_PORTS)."""
+    r = w.run.server.exec(name, ["bash", "-c", G.HOST_FLOWS_COMMAND], timeout=30)
+    assert r.returncode == 0, f"ss in {name}: rc {r.returncode}, {r.stderr.strip()[-300:]!r}"
+    return P.established_in(G.parse_flows(r.stdout), G.DROP_LOCAL_PORTS)
+
+
 def test_v2_removed_host_closes_open_connection(world):
     """V2: a slow download admitted by the organisation's set; the host is
     removed from the set and the server refreshed, no restart: the gate
     closes the connection as revoked within REVOKE_WITHIN of the new
     revision's move to in force (bounded by reads of the status before and
-    after it; an unbounded result fails as inconclusive), the original
-    download itself ends with an error inside that window, and the host is
-    allowed no more."""
+    after it; an unbounded result fails as inconclusive), the cut is seen
+    where the connection reaches the shed, the original download ends with
+    an error, and the host is allowed no more.
+
+    The rule for the download's own end (the V2 ruling, both backends): it
+    is not held to the window. What the gate had already handed to the shed
+    before the revoke (megabytes at a 100K read rate) sits in the shed's
+    receive buffer, and curl drains it before it sees the close; the gated
+    suites record the same of their dropped set. So the window is held at
+    the gate's revoke line, and the cut is read where bytes would still
+    move toward the shed:
+    - [fc] on the host: the gate's socket to the shed (the download's local
+      ports, G.DROP_LOCAL_PORTS) carries no more bytes right after the
+      revoke and again 5 s later (test_network_gated.py's evidence);
+    - [vz] in the shed: the helper has no host socket to the shed (its TCP
+      is a gVisor endpoint, internal/vznet/guestconn.go), so there is no
+      queue on the host to read. The revoke kills the pair, which resets
+      the guest's side (gate pair.kill, guestConn.Reset: the endpoint's
+      Abort, an RST) before the revoked close line is written; a socket
+      that has taken the RST accepts nothing more. So the download's socket
+      in the shed must leave ESTABLISHED (within 15 s) and stay out of it
+      5 s later (test_network_gated_vz.py's dropped-set evidence).
+    Then the download must end with an error, after the host's removal
+    (its end judged as an interval: pubrules.download_exit_problem), within
+    300 s."""
     w = world
     unlisted, dl = w.run.hosts["unlisted"], w.run.hosts["download"]
     w.apply({TEAM: P.allow(unlisted, dl)})
     name = w.main()
     pid_before = w.run.identity.pid
     end_file = "/var/tmp/v2.end"
-    w.M.start_detached(w.run, name, f"rm -f {end_file}; curl -sS -o /var/tmp/v2.bin --limit-rate 100K "
+    # The download leaves the shed from its own port range, so its
+    # connection can be told apart: at the gate's socket on the Firecracker
+    # host, and in the shed's socket table (both as the gated suites'
+    # dropped set).
+    ports = f"--local-port {G.DROP_LOCAL_PORTS[0]}-{G.DROP_LOCAL_PORTS[1]} "
+    w.M.start_detached(w.run, name, f"rm -f {end_file}; curl -sS -o /var/tmp/v2.bin {ports}--limit-rate 100K "
                                     f"{w.run.variables['URL_download']} 2>/var/tmp/v2.err; "
                                     f"echo $? $(date +%s.%N) > {end_file}")
     time.sleep(3)
     _progress(w, name, "/var/tmp/v2.bin", end_file, "the download")
+    shed_ip = None
+    if w.fc:
+        shed_ip = (w.record(name) or {}).get("ip_address")
+        assert shed_ip, f"{name} has no address in its record"
+        assert [f for f in w.M.gate_flows(w.run, shed_ip, G.DROP_LOCAL_PORTS) if f.state == "ESTAB" and f.carrying()], \
+            f"the download's connection is not seen at the gate before the change ({shed_ip}, ports {G.DROP_LOCAL_PORTS})"
+    else:
+        assert _guest_download(w, name), \
+            f"the download's connection is not established in {name} before the change (ports {G.DROP_LOCAL_PORTS})"
     offset, unc = w.M.shed_clock(w.run, name)
     after = w.now()
     rev = w.publish({TEAM: P.allow(unlisted)})
@@ -1117,8 +1180,28 @@ def test_v2_removed_host_closes_open_connection(world):
     assert problem is None, problem
     problem = P.revoke_deadline_problem(G.line_time(line), lo, hi, G.REVOKE_WITHIN)
     assert problem is None, problem
-    ended = _wait_shed_file(w, name, end_file, 30)
-    problem = P.download_exit_problem(ended, offset, unc, after, lo, hi, G.REVOKE_WITHIN)
+    # The cut, where bytes would still move toward the shed (the docstring's
+    # rule): [fc] the gate's socket to the shed carries none; [vz] the
+    # shed's own socket was reset. Read right after the revoke, then 5 s
+    # later.
+    for when, wait in (("after the revoke", 5 if w.fc else 15), ("5 s later", 5)):
+        deadline = time.monotonic() + wait
+        while True:
+            if w.fc:
+                left = [f for f in w.M.gate_flows(w.run, shed_ip, G.DROP_LOCAL_PORTS) if f.carrying()]
+            else:
+                left = _guest_download(w, name)
+            if not left or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5 if w.fc else 1)
+        where = "at the gate" if w.fc else f"in {name} (the helper did not reset it)"
+        assert not left, f"the revoked download is still open {where} {when}: {left}"
+        if when == "after the revoke":
+            time.sleep(5)
+    ended = _wait_shed_file(w, name, end_file, 300)
+    problem = P.download_exit_problem(ended, offset, unc, after, lo, hi, float("inf"))
+    print(f"V2 [{w.backend}]: revoked at the gate {G.line_time(line):.3f} (in force between {lo:.3f} and {hi:.3f}); "
+          f"the download's curl ended {ended!r}")
     assert problem is None, f"{problem}: {w.M.read_file(w.run, name, '/var/tmp/v2.err').strip()[-300:]!r}"
     w.check(name, refused("v2-dl", "download"))
     assert w.M.verified(w.run).pid == pid_before, "the server was restarted"
@@ -1333,7 +1416,15 @@ def test_v9_operator_audit_does_not_admit_a_person(world):
     with w.server_on(P.with_gate_audit(w.config_text()), "audit"):
         op = new_name("v9op")
         w.create(None, op, "gated", (G.ALT_RULES,))
-        w.check(op, works("v9-op-unlisted", "unlisted"))
+        # Under the operator's audit the gate lets a host outside the set
+        # through and logs it as would_deny (no allow line): that line, and
+        # no deny, is the evidence that the audit admitted it.
+        since = w.now()
+        w.check(op, works("v9-op-unlisted", "unlisted"), gate_evidence=False)
+        admitted = w.wait_verdict(op, unlisted, "would_deny", since, protocols=("tls",))
+        assert admitted, f"{op} reached {unlisted}, but its gate logged no would_deny tls line for it (the audit's admission)"
+        denied = G.lines_for(w.log_lines(op, since), unlisted, verdict="deny")
+        assert not denied, f"the audit admitted {unlisted} to {op}, but its gate also logged deny lines: {denied[:2]}"
         w.apply({TEAM: P.allow(unlisted, w.run.hosts["web"])})
         name = w.main()
         w.check(name, works("v9-web", "web"))
@@ -1360,9 +1451,17 @@ def _launched(w: World, name: str) -> bool:
 def test_v10_start_racing_a_revision(world):
     """V10: a revision published and refreshed while a start is under way,
     once the server shows the start launched (so its launch read the old
-    revision) and before the start returns: the started shed ends on the
-    new policy. A start that returns before the publication shows no race
-    and fails."""
+    revision) and before the start ends on the server: the started shed
+    ends on the new policy. The overlap is read from the server's own log
+    (pubrules.start_overlap_problem): the line the server writes inside
+    StartShed, before it returns ('start: shed <name> is running'), must
+    come after the publication and after the request line of the refresh
+    that accepted the revision. When it does not (the start was done on
+    the server first, whatever the CLI's return showed), or the build writes
+    no such line, no race was shown and the run fails as inconclusive. (The
+    request log is the server's standard output and the in-start line its
+    error: the log file must hold both on one descriptor, as both suites'
+    launchers do.)"""
     w = world
     unlisted = w.run.hosts["unlisted"]
     w.apply({TEAM: P.allow(unlisted)})
@@ -1390,15 +1489,18 @@ def test_v10_start_racing_a_revision(world):
             time.sleep(0.2)
         if "end" in result:
             pytest.fail("the start returned before the publication: no race was shown (the start is too fast here)")
+        published = w.log_offset()
         rev = w.publish({TEAM: P.allow(w.run.hosts["web"])})
         w.refresh()
-        refreshed = time.monotonic()
     finally:
         t.join(CREATE_TIMEOUT + 30)
     assert not t.is_alive(), "alice's start did not return"
     assert result.get("rc") == 0, f"alice's start: {result}"
-    if result["end"] <= refreshed:
-        pytest.fail("the start finished before the refresh: no race was shown (the start is too fast here)")
+    # The in-start line was written before the start answered; a refresh
+    # line not written yet would come after it, which shows no race either.
+    problem = P.start_overlap_problem(w.log_since(published), name)
+    if problem is not None:
+        pytest.fail(problem)
     w.wait_rules(accepted=rev, in_force=rev)
     w.M.install_scripts(w.run, name)
     w.check(name, works("v10-web", "web"))

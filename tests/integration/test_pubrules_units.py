@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -393,6 +394,15 @@ def test_enrol_writes_a_code_runs_the_servers_command_and_removes_the_code(tmp_p
     Path(s.out).write_text(f"listening on {ISSUER}\n")
     with pytest.raises(P.ServiceError, match="did not print the enrolment"):
         P.enrol(server, svc)
+    # Enrolled again under the same name: the old client id is disabled
+    # first, every id already disabled kept.
+    exe.write_text(FAKE_ENROL)
+    old_id = "srv_" + "ab" * 16
+    Path(s.file(P.DISABLED_FILE)).write_text(old_id + "\n")
+    assert P.enrol(server, svc, replacing=CID) == CID
+    assert Path(s.file(P.DISABLED_FILE)).read_text() == f"{old_id}\n{CID}\n"
+    with pytest.raises(ValueError, match="not a client id"):
+        svc.disable("cid-old")
 
 
 # --- the server's link: serverid, serverid_mac, gated, vzgated --------------------------
@@ -607,6 +617,32 @@ def test_placement_compares_resolved_paths(tmp_path):
     assert P.placement_problems(inside, [str(state)], private_root=str(scratch), resolve=resolve) == []
     with pytest.raises(ValueError):
         P.resolve_command(["relative/path"])
+
+
+def test_the_fc_resolver_reads_the_servers_root_owned_directories_as_root(monkeypatch):
+    """The Firecracker server's state directory is root's, 0700: the SSH
+    user cannot `cd` into it, so on [fc] the paths are resolved as root
+    (`sudo -n sh -c`); without sudo the command is run as it is."""
+    seen = []
+
+    def run(self, command, **kw):
+        seen.append(command)
+        return subprocess.CompletedProcess([], 0, "/a\n", "")
+
+    monkeypatch.setattr(P.Host, "run", run)
+    assert P.Host("h").resolver(sudo=True)(["/a"]) == ["/a"]
+    assert P.Host("h").resolver()(["/a"]) == ["/a"]
+    assert seen[0] == "sudo -n sh -c " + shlex.quote(P.resolve_command(["/a"]))
+    assert seen[1] == P.resolve_command(["/a"])
+
+
+def test_the_control_commands_run_on_bsd_chmod(tmp_path):
+    """macOS's chmod takes the mode as its first operand, so `chmod 700 --
+    path` names a file "--" there and fails ([vz]): the commands give chmod
+    no `--` after the mode (every path is absolute)."""
+    s = _settings(tmp_path)
+    for cmd in (P.prepare_command(s), P.write_command(s.file(P.USERS_FILE))):
+        assert not re.search(r"chmod [0-7]+ --", cmd), cmd
 
 
 def test_a_control_file_is_never_written_into_a_directory(tmp_path):
@@ -1248,25 +1284,33 @@ _MARKER_PATH = _STATE + "/users-upgrade.json"
 _OWN = "/srv/pr/server.yaml"
 
 
-def _marker_world(copy_running: bool = True, put_back_fails: str = ""):
+def _marker_world(copy_running: bool = True, put_back_fails: str = "", way_back: str = ""):
     """A World whose server and files are a record: a start of the copy
     (no user list) removes the marker, as the server does; every start of
-    the server's own config records the marker it found."""
+    the server's own config records the marker it found. way_back:
+    "raises" (the start of the server's own config fails, the copy still
+    running) or "stays" (the way back returns, the copy still running)."""
     import dataclasses
     import test_published_rules as T
 
     files = {_MARKER_PATH: _MARKER}
     starts: list[tuple[str, str]] = []  # (config, the marker at that start)
+    running = {"config": _OWN}
 
     def start(config):
+        if config == _OWN and way_back == "raises":
+            raise RuntimeError("the start of the server's own config failed")
+        if config == _OWN and way_back == "stays":
+            return
         starts.append((config, files.get(_MARKER_PATH, "")))
+        running["config"] = config
         if config != _OWN:
             files.pop(_MARKER_PATH, None)
 
     fake_m = SimpleNamespace(
         restart_server=lambda run, config=None, while_stopped=None: (while_stopped and while_stopped(), start(config)),
         restore_server=lambda run, *a: start(_OWN),
-        verified=lambda run: None,
+        verified=lambda run: SimpleNamespace(config=running["config"], pid=11),
     )
 
     @dataclasses.dataclass
@@ -1392,8 +1436,8 @@ def test_relink_clears_a_leftover_outage_before_removing_the_enrolment(tmp_path,
     svc.set_outage(True)
     events: list = []
 
-    def enrol(server, service):
-        events.append(("enrol", service.outage()))
+    def enrol(server, service, replacing=None):
+        events.append(("enrol", service.outage(), replacing))
         return "cid-new"
 
     monkeypatch.setattr(P, "enrol", enrol)
@@ -1401,7 +1445,7 @@ def test_relink_clears_a_leftover_outage_before_removing_the_enrolment(tmp_path,
     w = _relink_world(tmp_path, svc, events)
     T.relink(w)
     assert events == [("stopped",), ("remove", "/srv/pr/state/directory/enrolment.json", False),
-                      ("enrol", False), ("started",)], events
+                      ("enrol", False, "cid-old"), ("started",)], events
     assert w.L.client_id == "cid-new"
 
 
@@ -1416,7 +1460,7 @@ def test_relink_keeps_the_enrolment_when_the_outage_stays(tmp_path, monkeypatch)
     svc.set_outage(True)
     monkeypatch.setattr(svc, "set_outage", lambda on: None)
     events: list = []
-    monkeypatch.setattr(P, "enrol", lambda *a: events.append(("enrol",)) or "cid-new")
+    monkeypatch.setattr(P, "enrol", lambda *a, **k: events.append(("enrol",)) or "cid-new")
     w = _relink_world(tmp_path, svc, events)
     with pytest.raises(pytest.fail.Exception, match="could not be cleared"):
         T.relink(w)
@@ -1468,3 +1512,245 @@ def test_v12_counts_only_once_k2_passed():
     with pytest.raises(pytest.fail.Exception, match="K2 failed"):
         T.counted.__wrapped__(SimpleNamespace(node=SimpleNamespace(originalname="test_v1_published_set_allows_its_host_only"),
                                               getfixturevalue=lambda name: w))
+
+
+# --- S12's suite fixes: the whole-branch review's five findings -----------------------
+
+
+def test_placement_resolves_the_control_directory_itself(tmp_path):
+    """The control directory is resolved as well as its parent: a link
+    named `control` that leads into a server directory or out of the
+    scratch root is refused, though its parent passes; an ordinary one (or
+    one not made yet) passes."""
+    resolve = P.Host(None).resolver()
+    state = tmp_path / "srv" / "state"
+    state.mkdir(parents=True)
+    svc = tmp_path / "svc" / "pubrules"
+    svc.mkdir(parents=True)
+    s = P.settings_from_env(_env(SHED_PUBRULES_CONTROL=str(svc / "control")))
+    # Not made yet, then an ordinary directory: placed with its parent.
+    assert P.placement_problems(s, [str(state)], resolve=resolve) == []
+    (svc / "control").mkdir()
+    assert P.placement_problems(s, [str(state)], resolve=resolve) == []
+    # A link into the server's state directory.
+    (svc / "control").rmdir()
+    (svc / "control").symlink_to(state)
+    got = P.placement_problems(s, [str(state)], resolve=resolve)
+    assert got == [f"the control directory {s.control} resolves to {state}, not {svc}/control: a link carries it "
+                   f"out of the service's directory",
+                   f"the control directory {s.control} ({state}) overlaps the server's directory {state}"], got
+    # A link out of the scratch root (the Mac), into nothing of the server's.
+    scratch = tmp_path / "scratch"
+    inside = scratch / "pubrules"
+    inside.mkdir(parents=True)
+    away = tmp_path / "away"
+    away.mkdir()
+    (inside / "control").symlink_to(away)
+    m = P.settings_from_env(_env(SHED_PUBRULES_CONTROL=str(inside / "control")))
+    got = P.placement_problems(m, [str(state)], private_root=str(scratch), resolve=resolve)
+    assert len(got) == 2 and "a link carries it out" in got[0], got
+    assert got[1] == f"the control directory {m.control} ({away}) is not under the scratch root {scratch}", got
+    # A link to another directory inside the service's own: still refused
+    # (what the service is started with must be the directory placed).
+    (inside / "control").unlink()
+    (inside / "other").mkdir()
+    (inside / "control").symlink_to(inside / "other")
+    got = P.placement_problems(m, [str(state)], private_root=str(scratch), resolve=resolve)
+    assert got == [f"the control directory {m.control} resolves to {inside}/other, not {inside}/control: a link "
+                   f"carries it out of the service's directory"], got
+
+
+def test_the_download_end_is_judged_as_an_interval():
+    """V2: the end, t +- unc, passes only on its latest possible moment and
+    fails only on its earliest; an interval across the deadline or the
+    removal is inconclusive."""
+    # The review's example: in force between 100 and 102, the end 106 +- 2
+    # (the shed's clock is the host's, offset 0), within 5: the end may be
+    # 108, more than 5 s after 102 and after 100 both.
+    got = P.download_exit_problem("56 106.0", 0, 2, 90, 100, 102, 5)
+    assert got and "inconclusive" in got, got
+    # Across the deadline of the earliest move (105): inconclusive, though
+    # the earliest possible end (104.7) is inside it.
+    got = P.download_exit_problem("56 105.2", 0, 0.5, 90, 100, 100, 5)
+    assert got and "inconclusive" in got, got
+    # Wholly inside: passes. Wholly past the latest move's deadline: fails.
+    assert P.download_exit_problem("56 104.4", 0, 0.5, 90, 100, 100, 5) is None
+    got = P.download_exit_problem("56 105.6", 0, 0.5, 90, 100, 100, 5)
+    assert got and "more than 5 s" in got and "inconclusive" not in got, got
+    # Across the removal: inconclusive; wholly before it: fails.
+    got = P.download_exit_problem("56 90.2", 0, 0.5, 90, 100, 100, float("inf"))
+    assert got and "inconclusive" in got and "across the host's removal" in got, got
+    got = P.download_exit_problem("56 89.4", 0, 0.5, 90, 100, 100, float("inf"))
+    assert got and "before the host was removed" in got, got
+    # With no window ([fc] and [vz] since the ruling), an end wholly after
+    # the removal passes however late.
+    assert P.download_exit_problem("56 500.0", 0, 0.5, 90, 100, 100, float("inf")) is None
+    assert "reversed" in P.download_exit_problem("56 104.0", 0, 0.5, 90, 101, 100, 5)
+    assert "not a duration" in P.download_exit_problem("56 104.0", 0, -1, 90, 100, 100, 5)
+
+
+GOOD_LISTENER = {"pid": 77, "exe": "/opt/bin/shed-directory-ref",
+                 "argv": ["/opt/bin/shed-directory-ref", "--control", "", "--listen", "127.0.0.1:47400"]}
+
+
+def _cli_world(tmp_path, monkeypatch, *, placement_error=None, listeners=(), live_pid=None):
+    """main()'s start and people against a fake server: what was called,
+    in order, and the service's directory (made only by a write)."""
+    s = _settings(tmp_path)
+    env = _env(SHED_PUBRULES_CONTROL=s.control)
+    calls: list = []
+    ours = {**GOOD_LISTENER, "argv": [GOOD_LISTENER["exe"], "--control", s.control, "--listen", s.listen]}
+    have = [ours if x == "ours" else x for x in listeners]
+
+    def verify_server(backend, settings, env_=None, linked=True):
+        calls.append(("verify_server", backend, linked))
+        if placement_error:
+            raise ValueError(placement_error)
+        return P.Server(backend=backend, target=None, expect=None, identity=None, host=P.Host(None), entry="e")
+
+    monkeypatch.setattr(P, "verify_server", verify_server)
+    monkeypatch.setattr(P.Service, "listeners", lambda self, mac: calls.append(("listeners",)) or list(have))
+    monkeypatch.setattr(P.Service, "start", lambda self, binary, timeout=20: calls.append(("start",)) or ISSUER)
+    monkeypatch.setattr(P, "itest_people", lambda keys_dir=None: [{"name": "itest-alice", "keys": []}])
+    if live_pid is not None:
+        Path(s.root).mkdir(parents=True)
+        Path(s.pidfile).write_text(f"{live_pid}\n")
+    return s, env, calls
+
+
+@pytest.mark.parametrize("cmd", ["start", "people"])
+def test_start_and_people_write_nothing_before_placement(tmp_path, monkeypatch, capsys, cmd):
+    s, env, calls = _cli_world(tmp_path, monkeypatch, placement_error="the service's directory overlaps x")
+    args = [cmd, "--backend", "fc"] + (["--binary", "/opt/bin/shed-directory-ref"] if cmd == "start" else [])
+    assert P.main(args, env) == 1
+    assert "overlaps x" in capsys.readouterr().err
+    assert calls == [("verify_server", "fc", False)], calls
+    assert not Path(s.root).exists(), "a directory was made before the placement was checked"
+
+
+@pytest.mark.parametrize("listeners,live,words", [
+    (["ours"], False, "already runs (pid 77)"),
+    ([{"pid": 9, "exe": "/usr/bin/nc", "argv": ["/usr/bin/nc"]}], False, "already held by [9]"),
+    ([], True, "names a live process"),
+])
+def test_start_writes_nothing_while_something_runs(tmp_path, monkeypatch, capsys, listeners, live, words):
+    other = subprocess.Popen(["sleep", "30"]) if live else None
+    try:
+        s, env, calls = _cli_world(tmp_path, monkeypatch, listeners=listeners,
+                                   live_pid=other.pid if other else None)
+        assert P.main(["start", "--backend", "fc", "--binary", "/opt/bin/shed-directory-ref"], env) == 1
+        assert words in capsys.readouterr().err
+    finally:
+        if other:
+            other.kill()
+            other.wait()
+    assert ("start",) not in calls and not Path(s.control).exists(), calls
+    assert not Path(s.file(P.USERS_FILE)).exists()
+
+
+def test_start_on_a_free_port_writes_the_people_then_starts(tmp_path, monkeypatch):
+    s, env, calls = _cli_world(tmp_path, monkeypatch)
+    assert P.main(["start", "--backend", "fc", "--binary", "/opt/bin/shed-directory-ref"], env) == 0
+    assert calls == [("verify_server", "fc", False), ("listeners",), ("start",)], calls
+    assert json.loads(Path(s.file(P.USERS_FILE)).read_text())
+
+
+def test_people_writes_only_into_the_verified_service(tmp_path, monkeypatch, capsys):
+    s, env, calls = _cli_world(tmp_path, monkeypatch, listeners=[])
+    Path(s.control).mkdir(parents=True)
+    assert P.main(["people", "--backend", "fc"], env) == 1
+    assert "cannot be verified, so nothing is written" in capsys.readouterr().err
+    assert not Path(s.file(P.USERS_FILE)).exists()
+    s, env, calls = _cli_world(tmp_path / "b", monkeypatch, listeners=["ours"])
+    Path(s.control).mkdir(parents=True)
+    assert P.main(["people", "--backend", "fc"], env) == 0
+    assert calls == [("verify_server", "fc", False), ("listeners",)], calls
+    assert json.loads(Path(s.file(P.USERS_FILE)).read_text())
+
+
+def _edited(files):
+    return [p for p in files if p.endswith(".yaml") and "pubrules-v6" in p]
+
+
+def test_the_edited_config_goes_once_the_server_is_back():
+    w, files, starts = _marker_world()
+    with w.server_on("auth: {}\n", "v6", linked=False):
+        assert len(_edited(files)) == 1
+    assert _edited(files) == [] and starts[-1][0] == _OWN
+
+
+@pytest.mark.parametrize("way_back,exc", [("raises", RuntimeError), ("stays", pytest.fail.Exception)])
+def test_the_edited_config_is_kept_until_the_way_back_is_verified(way_back, exc):
+    """Negative control: a way back that fails before the server's own
+    config runs (it raises, or the server verified is still the copy) keeps
+    the edited config, which a server still on it needs to be verified and
+    stopped."""
+    w, files, starts = _marker_world(way_back=way_back)
+    with pytest.raises(exc):
+        with w.server_on("auth: {}\n", "v6", linked=False):
+            pass
+    assert len(_edited(files)) == 1, files
+    assert w.run.expect.directory_url == "https://accounts.example.test"
+
+
+def _access(path: str, status: int = 200, name: str = "q-1") -> str:
+    return (f'2026/12/11 10:00:00 [host/{name}] "POST https://127.0.0.1:18443{path} HTTP/1.1" from '
+            f"127.0.0.1:5555 - {status} 161B in 8.6ms\n")
+
+
+def _in_start(name: str) -> str:
+    return f"2026/12/11 10:00:01 start: shed {name} is running\n"
+
+
+def test_v10_needs_the_publication_inside_the_servers_start():
+    """The refresh's request line (the revision accepted) must come before
+    the line written inside StartShed; the start's own request line,
+    written only after StartShed returned, proves nothing."""
+    refresh = _access("/api/users/refresh")
+    start_req = _access("/api/sheds/pr-v10/start")
+    assert P.start_overlap_problem("noise\n" + refresh + _in_start("pr-other") + _in_start("pr-v10") + start_req,
+                                   "pr-v10") is None
+    # The review's case: StartShed returned (its in-start line written)
+    # before the refresh, though its request line landed after the
+    # refresh's: no overlap.
+    got = P.start_overlap_problem(_in_start("pr-v10") + refresh + start_req, "pr-v10")
+    assert got and "inconclusive" in got and "before a refresh" in got, got
+    # No in-start line after the publication (done before it, or a build
+    # that writes none): inconclusive, whatever the request lines show.
+    got = P.start_overlap_problem(refresh + _in_start("pr-other") + start_req, "pr-v10")
+    assert got and "inconclusive" in got and "wrote no in-start line" in got, got
+    # A refresh that failed accepted nothing.
+    got = P.start_overlap_problem(_access("/api/users/refresh", 503) + _in_start("pr-v10"), "pr-v10")
+    assert got and "before a refresh" in got, got
+    # A name that only starts with the shed's is not the shed.
+    got = P.start_overlap_problem(refresh + _in_start("pr-v10x"), "pr-v10")
+    assert got and "wrote no in-start line" in got, got
+
+
+def test_v10_reads_the_overlap_from_the_servers_log():
+    """The case waits for the start's request line and fails on what the
+    judge says, rather than on the CLI's return."""
+    src = (Path(__file__).parent / "test_published_rules.py").read_text()
+    body = src[src.index("def test_v10_start_racing_a_revision"):src.index("def _gate_thaw")]
+    assert "P.start_overlap_problem(w.log_since(published), name)" in body
+    assert "logged no end" not in body, "the case still waits on the start's request line"
+    assert "published = w.log_offset()" in body.split("w.publish(")[0]
+    assert 'result["end"] <= refreshed' not in body
+
+
+def test_v2_vz_reads_the_cut_in_the_sheds_socket_table():
+    flows = G.parse_flows("ESTAB 3145728 0 10.0.2.15:45007 192.0.2.7:443\n"
+                          "CLOSE-WAIT 0 0 10.0.2.15:45008 192.0.2.7:443\n"
+                          "ESTAB 0 0 10.0.2.15:22 10.0.2.2:50000\n"
+                          "ESTAB 0 0 10.0.2.15:46001 192.0.2.8:443\n")
+    got = P.established_in(flows, G.DROP_LOCAL_PORTS)
+    assert [(f.local_port, f.state) for f in got] == [(45007, "ESTAB")], got
+    assert P.established_in(flows[1:], G.DROP_LOCAL_PORTS) == []
+    src = (Path(__file__).parent / "test_published_rules.py").read_text()
+    body = src[src.index("def test_v2_removed_host_closes_open_connection"):src.index("def _wait_shed_file")]
+    # Both backends name the port range and judge the end with no window.
+    ports = [l for l in body.splitlines() if l.strip().startswith("ports = ")]
+    assert len(ports) == 1 and "if w.fc" not in ports[0], ports
+    assert re.findall(r"P\.download_exit_problem\([^)]*\)\)?", body) == [
+        'P.download_exit_problem(ended, offset, unc, after, lo, hi, float("inf"))'], body
+    assert "_guest_download(w, name)" in body

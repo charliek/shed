@@ -57,8 +57,13 @@ the three above exported; `--backend fc` runs over SSH on `SHED_GATED_HOST`,
     uv run python -m fixtures.pubrules enrol --backend fc
     make test-integration-published
 
-`stop` stops the service (its pid file's process, only when it is this
-service with this control directory); `people` rewrites `users.json`;
+`start` and `people` verify the server (without the link) and the
+placement of the service's directory and control directory, resolved on
+the host, before anything is written; then `start` refuses a port already
+listened on or a live pid file, and `people` writes only into the verified
+running service. `stop` stops the service (its pid file's process, only
+when it is this service with this control directory); `people` rewrites
+`users.json`;
 `rules-write` writes `rules.json` (`--rules FILE`: `{"revision": N,
 "document": {...}}`) or `rules-member.json` (`--member FILE`, served byte for
 byte, for the refusal cases), or removes them (`--clear`, `--clear-member`);
@@ -97,6 +102,10 @@ SERVICE_EXE = "shed-directory-ref"
 CONTROL_NAME = "control"
 OUT_NAME, ERR_NAME, PID_NAME = "service.out", "service.err", "service.pid"
 USERS_FILE, CODES_FILE = "users.json", "codes"
+# One client id per line: servers the operator disabled. A live server holds
+# its name, so a server enrolled again under the same name needs its old
+# enrolment disabled first (the contract's 409 SERVER_NAME_IN_USE).
+DISABLED_FILE = "disabled"
 RULES_FILE, MEMBER_FILE = "rules.json", "rules-member.json"
 # Its presence makes every lookup of the service fail (503 UNAVAILABLE), as
 # in a storage outage: the server's pulls fail until it is removed.
@@ -209,30 +218,42 @@ Resolver = Callable[[Sequence[str]], list[str]]
 
 def placement_problems(s: Settings, server_dirs: Sequence[str], private_root: Optional[str] = None,
                        resolve: Optional[Resolver] = None) -> list[str]:
-    """Where the service's directory may not lie: in or over any of the
-    server's directories; with private_root (the Mac scratch root), outside
-    it. With resolve (`Host.resolver()`, on the host where the paths are),
-    every path is compared resolved, so a link cannot carry the service's
-    directory into the server's or out of the scratch root."""
+    """Where the service's directory and its control directory may not
+    lie: in or over any of the server's directories; with private_root (the
+    Mac scratch root), outside it. With resolve (`Host.resolver()`, on the
+    host where the paths are), every path is compared resolved, so a link
+    cannot carry either into the server's directories or out of the scratch
+    root. The control directory must resolve to `control` inside the
+    service's resolved directory: a link there (to anywhere else) is
+    refused, so the path the service is started with and checked by
+    (`service_problem`) is the directory placed here."""
     dirs = [os.path.normpath(d) for d in server_dirs if d]
-    paths = [s.root] + ([private_root] if private_root is not None else []) + dirs
+    paths = [s.root, s.control] + ([private_root] if private_root is not None else []) + dirs
     real = resolve(paths) if resolve is not None else [os.path.normpath(x) for x in paths]
     if len(real) != len(paths):
         raise ValueError(f"resolving {paths}: got {real}")
-    root = real[0]
-    named = s.root if root == s.root else f"{s.root} ({root})"
-    out = []
-    if private_root is not None:
-        scratch = real[1]
-        if not _under(root, scratch):
-            out.append(f"the service's directory {named} is not under the scratch root {private_root}")
-        real = real[2:]
-    else:
-        real = real[1:]
-    for d, r in zip(dirs, real):
-        if root == r or _under(root, r) or _under(r, root):
-            out.append(f"the service's directory {named} overlaps the server's directory {d}"
-                       + ("" if r == d else f" ({r})"))
+    root, control = real[0], real[1]
+    scratch = real[2] if private_root is not None else None
+    real = real[3:] if private_root is not None else real[2:]
+
+    def where(what: str, named: str, at: str) -> list[str]:
+        shown = named if at == named else f"{named} ({at})"
+        out = []
+        if scratch is not None and not _under(at, scratch):
+            out.append(f"{what} {shown} is not under the scratch root {private_root}")
+        for d, r in zip(dirs, real):
+            if at == r or _under(at, r) or _under(r, at):
+                out.append(f"{what} {shown} overlaps the server's directory {d}" + ("" if r == d else f" ({r})"))
+        return out
+
+    out = where("the service's directory", s.root, root)
+    want = os.path.join(root, CONTROL_NAME)
+    if control != want:
+        # Inside the service's directory the control directory is placed
+        # with it; anywhere else it is placed on its own, and refused.
+        out.append(f"the control directory {s.control} resolves to {control}, not {want}: a link carries it "
+                   f"out of the service's directory")
+        out += where("the control directory", s.control, control)
     return out
 
 
@@ -278,10 +299,15 @@ class Host:
         return subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode("utf-8", "replace"),
                                            r.stderr.decode("utf-8", "replace"))
 
-    def resolver(self) -> Resolver:
-        """Resolve paths on this host (`resolve_command`)."""
+    def resolver(self, sudo: bool = False) -> Resolver:
+        """Resolve paths on this host (`resolve_command`). sudo: as root
+        (`sudo -n sh -c`), for a server whose directories are root's and
+        closed to the SSH user (the Firecracker server's state is 0700)."""
         def resolve(paths: Sequence[str]) -> list[str]:
-            r = self.run(resolve_command(paths), timeout=30)
+            command = resolve_command(paths)
+            if sudo:
+                command = "sudo -n sh -c " + shlex.quote(command)
+            r = self.run(command, timeout=30)
             lines = r.stdout.splitlines()
             if r.returncode != 0 or len(lines) != len(paths):
                 raise ValueError(f"resolving {list(paths)} on the host: exit {r.returncode}: "
@@ -293,7 +319,7 @@ class Host:
 def prepare_command(s: Settings) -> str:
     """Make the service's directory and its control directory, 0700."""
     q = shlex.quote
-    return f"set -eu; umask 077; mkdir -p -- {q(s.root)} {q(s.control)}; chmod 700 -- {q(s.root)} {q(s.control)}; echo READY"
+    return f"set -eu; umask 077; mkdir -p -- {q(s.root)} {q(s.control)}; chmod 700 {q(s.root)} {q(s.control)}; echo READY"
 
 
 def write_command(path: str) -> str:
@@ -306,7 +332,7 @@ def write_command(path: str) -> str:
     q = shlex.quote
     return (f"set -eu; umask 077; t={q(tmp)}; "
             f"(set -C; cat > \"$t\") || {{ rm -f -- \"$t\"; exit 1; }}; "
-            f"chmod 600 -- \"$t\"; "
+            f"chmod 600 \"$t\"; "
             f"if [ -d {q(path)} ]; then rm -f -- \"$t\"; echo ISDIR; exit 3; fi; "
             f"mv -f -- \"$t\" {q(path)}; echo WROTE")
 
@@ -351,6 +377,33 @@ def start_command(binary: str, s: Settings) -> str:
         f">> {q(s.out)} 2>> {q(s.err)} < /dev/null & "
         f"echo $! > {q(s.pidfile)}; echo \"STARTED $!\""
     )
+
+
+def running_command(s: Settings) -> str:
+    """RUNNING <pid> when the pid file names a live process, NONE when it
+    names none (or there is no pid file). Writes nothing."""
+    q = shlex.quote
+    return (f"p=$(cat -- {q(s.pidfile)} 2>/dev/null | tr -cd 0-9 || true); "
+            "if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then echo \"RUNNING $p\"; else echo NONE; fi")
+
+
+def start_problem(listeners: Sequence[Mapping], running: Optional[int], s: Settings) -> Optional[str]:
+    """Why the service cannot be started here (None: it can), judged before
+    anything is written: nothing may listen on the issuer's port (this
+    suite's service already running is refused too: its users.json is not
+    replaced under it; `people` rewrites that), and the pid file must name
+    no live process."""
+    if listeners:
+        if service_problem(listeners, s) is None:
+            pid = listeners[0].get("pid")
+            return (f"the reference service already runs (pid {pid}) on port {s.port}: nothing is written "
+                    f"(`people` rewrites its users.json; `stop` it to start it again)")
+        pids = sorted(int(p.get("pid", 0)) for p in listeners)
+        return f"port {s.port} is already held by {pids}, not a service this suite started: nothing is written"
+    if running is not None:
+        return (f"the pid file {s.pidfile} names a live process ({running}) though nothing listens on port "
+                f"{s.port}: nothing is written (`stop` it first)")
+    return None
 
 
 def stop_command(s: Settings, timeout_s: int = 15) -> str:
@@ -647,6 +700,15 @@ class Service:
         else:
             self.remove(OUTAGE_FILE)
 
+    def disable(self, client_id: str) -> None:
+        """Add client_id to the disabled servers (the file rewritten whole,
+        every id already there kept)."""
+        if not CLIENT_ID_RE.fullmatch(client_id or ""):
+            raise ValueError(f"disable: {client_id!r} is not a client id")
+        have = self.read(self.settings.file(DISABLED_FILE)).split() if self.exists(DISABLED_FILE) else []
+        ids = list(dict.fromkeys(have + [client_id]))
+        self.write(DISABLED_FILE, "".join(f"{i}\n" for i in ids).encode())
+
     def write_codes(self, codes: Mapping[str, str]) -> None:
         self.write(CODES_FILE, "".join(f"{n} {c}\n" for n, c in codes.items()).encode())
 
@@ -668,6 +730,15 @@ class Service:
         if issuer != self.settings.issuer:
             raise ServiceError(f"the reference service serves as {issuer}, not {self.settings.issuer}")
         return issuer
+
+    def running(self) -> Optional[int]:
+        """The live process the pid file names (None: none)."""
+        out = self._run(running_command(self.settings), "reading the service's pid file").stdout.split()
+        if out == ["NONE"]:
+            return None
+        if len(out) == 2 and out[0] == "RUNNING" and out[1].isdigit():
+            return int(out[1])
+        raise ServiceError(f"reading the service's pid file: {' '.join(out)[-200:]!r}")
 
     def stop(self) -> str:
         r = self.host.run(stop_command(self.settings), timeout=60)
@@ -768,23 +839,26 @@ def unavailable(backend: str, env: Mapping[str, str] = os.environ, platform: str
     return None
 
 
-def verify_server(backend: str, s: Settings, env: Mapping[str, str] = os.environ) -> Server:
+def verify_server(backend: str, s: Settings, env: Mapping[str, str] = os.environ, linked: bool = True) -> Server:
     """The server under test, verified as its suite verifies it and linked
-    to s.issuer (ValueError naming what does not hold): nothing is written
-    or run on its host before this."""
+    to s.issuer (ValueError naming what does not hold), and the service's
+    directories placed apart from it (placement_problems, resolved on its
+    host): nothing is written or run on its host before this. linked=False
+    (`start`, `people`: the server may not be linked yet) asks for no link."""
     from . import gated as G
     from . import vzgated as VG
 
+    issuer = s.issuer if linked else None
     if backend == "fc":
         t = G.target_from_env(env)
         entry = SID.cli_entry(t.server)
         if entry is None:
             raise ValueError(f"~/.shed/config.yaml has no entry {t.server!r}")
-        expect = G.server_expect(t, entry, s.issuer)
+        expect = G.server_expect(t, entry, issuer)
         host = Host(t.host)
         ident = SID.fetch(host.run, t.pid_source, expect)
         dirs = [ident.state_dir, ident.socket_dir, ident.instance_dir]
-        problems = placement_problems(s, dirs, resolve=host.resolver())
+        problems = placement_problems(s, dirs, resolve=host.resolver(sudo=True))
     elif backend == "vz":
         from . import serverid_mac as SM
 
@@ -793,7 +867,7 @@ def verify_server(backend: str, s: Settings, env: Mapping[str, str] = os.environ
         if bad:
             raise ValueError(f"not reading the CLI's config or running shed: {bad}")
         entry = SID.cli_entry(t.server) or {}
-        expect = VG.server_expect(t, entry, s.issuer)
+        expect = VG.server_expect(t, entry, issuer)
         ident = SM.verify(expect)
         host = Host(None)
         dirs = [t.state_dir, t.socket_dir, ident.instance_dir]
@@ -815,13 +889,17 @@ def verify_service(server: Server, s: Settings) -> Service:
     return svc
 
 
-def enrol(server: Server, svc: Service) -> str:
+def enrol(server: Server, svc: Service, replacing: Optional[str] = None) -> str:
     """Enrol the verified server with the verified service under the
     settings' name: a one-time code written to `codes`, the server's own
     enrol command with the code on standard input, the code removed again.
+    replacing: the server's current client id, disabled at the service
+    first (a live server holds its name: 409 SERVER_NAME_IN_USE).
     Returns the client id, which the service must have printed for this
     name."""
     name = svc.settings.server_name
+    if replacing is not None:
+        svc.disable(replacing)
     code = secrets.token_urlsafe(24)
     svc.write_codes({name: code})
     try:
@@ -1371,7 +1449,14 @@ def download_exit_problem(end_text: str, offset: float, unc: float, after: float
     clock minus the host's, unc its uncertainty): it ended with an error
     (its connection closed, not the transfer done), after `after` (the
     host's removal) and within `within` of the revision's move to in force
-    (bounded by lo and hi, as revoke_deadline_problem judges it)."""
+    (bounded by lo and hi, as revoke_deadline_problem judges a point).
+
+    The end is an interval, t - unc to t + unc, judged whole: it passes
+    only when its latest possible moment passes (after the removal, and
+    within the window of the earliest move to in force); it fails only
+    when its earliest possible moment fails (before the removal, or past
+    the window of the latest move); an interval across either boundary is
+    inconclusive, and fails saying so."""
     f = (end_text or "").split()
     if len(f) != 2:
         return f"the original download has not ended (its end file holds {end_text!r})"
@@ -1381,10 +1466,32 @@ def download_exit_problem(end_text: str, offset: float, unc: float, after: float
         return f"the original download's end file is malformed: {end_text!r}"
     if code == 0:
         return "the original download finished its transfer: its connection was not closed"
-    if t + unc <= after:
+    if not unc >= 0:
+        return f"the shed clock's uncertainty {unc!r} is not a duration"
+    if hi < lo:
+        return f"the in-force bounds are reversed ({lo:.3f} > {hi:.3f})"
+    early, late = t - unc, t + unc
+    span = f"between {early:.3f} and {late:.3f}"
+    if late <= after:
         return f"the original download ended at {t:.3f}, before the host was removed ({after:.3f})"
-    problem = revoke_deadline_problem(t - unc, lo, hi, within)
-    return f"the original download's end: {problem}" if problem else None
+    if early <= after:
+        return (f"inconclusive: the original download ended {span}, across the host's removal at {after:.3f} "
+                f"(bound the shed's clock closer)")
+    if late <= lo + within:
+        return None
+    if early > hi + within:
+        return (f"the original download's end: ended {span}, more than {within} s after the revision was in force "
+                f"(by {hi:.3f})")
+    return (f"the original download's end: inconclusive: it ended {span}; the revision moved to in force between "
+            f"{lo:.3f} and {hi:.3f}, so it may be more than {within} s after (bound it closer)")
+
+
+def established_in(flows: Sequence, ports: tuple[int, int]) -> list:
+    """V2 [vz]: the flows (gated.parse_flows of the shed's own `ss -tanH`)
+    whose local port is in ports and that are still established: the
+    download's connection before the helper resets it."""
+    lo, hi = ports
+    return [f for f in flows if lo <= f.local_port <= hi and f.state == "ESTAB"]
 
 
 def proc_state(stat: str) -> Optional[str]:
@@ -1441,6 +1548,66 @@ for d in os.listdir("/proc"):
         if argv[i] == "--api-sock" and os.path.basename(argv[i + 1]) == name + ".sock":
             print("VMM %s" % d)
 '''
+
+
+# The server's request log (chi's middleware.Logger, internal/api/server.go),
+# one line per request, written once its handler has returned:
+# `"POST https://host:port/api/sheds/x/start HTTP/1.1" from addr - 200 512B in 3.2s`.
+ACCESS_RE = re.compile(r'"(?P<method>[A-Z]+) (?P<url>\S+) HTTP/[0-9.]+" from \S+ - (?P<status>\d{3}) ')
+
+
+@dataclass(frozen=True)
+class Access:
+    at: int         # offset of the line in the text read
+    method: str
+    path: str
+    status: int
+
+
+def access_lines(log: str) -> list[Access]:
+    """The request lines of the server's log text, in order."""
+    from urllib.parse import urlsplit
+
+    out = []
+    for m in ACCESS_RE.finditer(log or ""):
+        out.append(Access(m.start(), m.group("method"), urlsplit(m.group("url")).path, int(m.group("status"))))
+    return out
+
+
+# The line the server writes inside StartShed, before it returns, once the
+# shed runs. Neither backend writes one yet (S12 review: the request log is
+# written only after the handler returns, so it cannot bound StartShed's
+# return); this is the line proposed for internal/backend/orchestrator
+# StartShed, which both backends' starts go through, just before it
+# returns: `log.Printf("start: shed %s is running", req.Name)`. Until a
+# build writes it, V10 fails as inconclusive.
+IN_START_RE = re.compile(r"start: shed (?P<name>\S+) is running\s*$", re.M)
+
+
+def start_overlap_problem(log: str, name: str) -> Optional[str]:
+    """V10: whether the publication overlapped the server's own start of
+    name. log is the server's log from just before the revision was
+    published. It must hold the start's in-start line (IN_START_RE,
+    written inside StartShed before it returns), so the start was still
+    under way on the server after the publication began, and before that
+    line the request line of a refresh that answered 200 (written once
+    that refresh's pull had accepted the revision and its handler had
+    returned), so the server held the new revision before the start
+    returned. The lines are compared by their order in one file (the
+    server's standard output and error, which both suites' launchers send
+    to it on one descriptor), not by clocks. Anything else shows no race
+    and is inconclusive (None: overlap shown)."""
+    text = log or ""
+    started = next((m for m in IN_START_RE.finditer(text) if m.group("name") == name), None)
+    if started is None:
+        return (f"inconclusive: the server wrote no in-start line for {name} after the publication "
+                f"('start: shed {name} is running'): its start ended on the server before the revision was "
+                f"published, or this build writes no such line (no race was shown)")
+    if not any(a.method == "POST" and a.path == "/api/users/refresh" and a.status == 200 and a.at < started.start()
+               for a in access_lines(text)):
+        return (f"inconclusive: {name}'s start was done on the server before a refresh had accepted the revision "
+                f"(no race was shown on the server)")
+    return None
 
 
 def vmm_command(name: str) -> str:
@@ -1537,16 +1704,25 @@ def main(argv: Optional[Sequence[str]] = None, env: Mapping[str, str] = os.envir
                              f"# server's config in place of its auth block (its local admin is 'localadmin').\n")
             yaml.safe_dump({"auth": auth}, sys.stdout, sort_keys=False)
             return 0
-        if a.cmd in ("start", "stop", "people"):
-            svc = Service(_backend_host(a.backend, env), s)
-            if a.cmd == "stop":
-                print(svc.stop())
-                return 0
-            svc.prepare()
-            svc.write_people(itest_people())
+        if a.cmd == "stop":
+            print(Service(_backend_host(a.backend, env), s).stop())
+            return 0
+        if a.cmd in ("start", "people"):
+            # Placement and the service on the port are checked before
+            # anything is written, the directories included.
+            server = verify_server(a.backend, s, env, linked=False)
             if a.cmd == "people":
+                svc = verify_service(server, s)
+                svc.write_people(itest_people())
                 print(f"wrote {s.file(USERS_FILE)}")
                 return 0
+            svc = Service(server.host, s)
+            problem = start_problem(svc.listeners(mac=server.mac), svc.running(), s)
+            if problem:
+                raise ServiceError(problem)
+            people = itest_people()
+            svc.prepare()
+            svc.write_people(people)
             print(f"listening on {svc.start(a.binary)}")
             return 0
         server = verify_server(a.backend, s, env)

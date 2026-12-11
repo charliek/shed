@@ -1603,9 +1603,14 @@ uv run python -m fixtures.pubrules enrol --backend fc     # a one-time code; the
 make -C ../.. test-integration-published
 ```
 
-`stop` stops the service (only the process its pid file names, and only
-when that is this service on this control directory); `people` rewrites
-`users.json`; `rules-write --rules FILE` writes `rules.json` (`{"revision":
+`start` and `people` first verify the server (without the link, which
+comes later) and the placement of the service's directory and its control
+directory, each resolved on the host (a control directory that is a link
+out of the service's directory is refused), and then the port: `start`
+writes nothing while anything listens on it or the pid file names a live
+process, and `people` only into the verified running service. `stop` stops
+the service (only the process its pid file names, and only when that is
+this service on this control directory); `people` rewrites `users.json`; `rules-write --rules FILE` writes `rules.json` (`{"revision":
 N, "document": {"rule_sets", "people", "servers"?}}`), `--member FILE` a raw
 member served byte for byte, `--clear` removes both (nothing published);
 `headers` prints the last pull's three values.
@@ -1656,10 +1661,17 @@ good document once the outage ends); K2 (a removed organisation set named
 as an operator set gives nothing); V12's verdict (fails unless K2 passed
 and V12 ran to its end); V1 (a published set allows its host and
 nothing else, every tripwire refused); V3 (no fallback to a built-in of
-the same name); V2 (a removed host's open connection closed as revoked and
-the original download ended, within 5 s of the revision's move to in
-force, bounded by status reads before and after it: an unbounded result
-fails as inconclusive; no restart); V4 (defaults); V5 (403
+the same name); V2 (a removed host's open connection closed as revoked
+within 5 s of the revision's move to in force, bounded by status reads
+before and after it: an unbounded result fails as inconclusive; no
+restart. The download's own end is not held to that window, since curl
+first drains what the shed had already received: the cut is read where
+bytes would still move toward the shed, `[fc]` the gate's socket to the
+shed carries none right after the revoke and 5 s later, `[vz]` the
+download's socket in the shed leaves ESTABLISHED, reset by the helper's
+stack, and stays out of it 5 s later; the download then ends with an
+error after the removal, its end read as an interval that must lie wholly
+after it, within 300 s); V4 (defaults); V5 (403
 `NETWORK_MODE_NOT_ALLOWED` and `NETWORK_RULES_NOT_ALLOWED`); V6 (409
 `NETWORK_OUTSIDE_SETTINGS` on the API start, the SSH wake, the record and
 the assign of a stopped open shed, 409 `SHED_NOT_STOPPED` for a running
@@ -1676,7 +1688,11 @@ terminating set: `no_ca` and `ca_missing`, the right path only after the
 shed's restart); V9 (the operator's audit, on a copy of the config, never
 admits a removed host for a person); V10 (a revision published once the
 server shows a start launched, `[fc]` its VMM, `[vz]` its helpers, and
-before the start returns: the shed ends on the new policy); V11 (a failed
+before the start ends on the server: the line the server writes inside
+StartShed before it returns (`start: shed <name> is running`) must follow
+the publication and the request line of the refresh that accepted it,
+else the run fails as inconclusive, as it does on a build that writes no
+such line; the shed ends on the new policy); V11 (a failed
 push: `[fc]` the gate frozen by its verified record; the supervisor fails
 it past its acknowledgement timeout, closes the gated sheds, stops it and
 starts a new gate; the in-force revision holds at every status read that
