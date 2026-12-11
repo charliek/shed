@@ -187,26 +187,29 @@ def test_run_preflight_captures_startup_failure(vz_server_dev):
 #   SHED_OPEN_HOST        the open server's host (default `localhost`)
 #
 # The CLI runs with a HOME of its own; ssh reaches the open server through
-# the caller's agent (SSH_AUTH_SOCK), which must hold a key it accepts.
+# the caller's agent (SSH_AUTH_SOCK), which must hold a key it accepts. Setup:
+# tests/integration/README.md, "An open server's CLI entry".
 
 OPEN_CLI_REQUIRED = ("SHED_OPEN_HTTP_PORT", "SHED_OPEN_SSH_PORT", "SHED_OPEN_SHED", "SHED_V015_MTLS_SERVER")
 
 
 def open_cli_settings(environ) -> tuple[dict | None, str]:
     """The open-server case's settings from `environ`, or None and why it
-    skips: a variable unset, a port that is not a positive number, or no
-    ssh agent."""
+    skips: every variable unset (the agent's SSH_AUTH_SOCK among them), named
+    together, or a port that is not a positive number."""
     missing = [k for k in OPEN_CLI_REQUIRED if not environ.get(k, "").strip()]
+    if not environ.get("SSH_AUTH_SOCK"):
+        missing.append("SSH_AUTH_SOCK")
     if missing:
-        return None, f"set {', '.join(missing)} to run the open-server CLI case"
+        return None, (f"the open-server CLI case needs {', '.join(missing)} (unset): an open shed-server on "
+                      "loopback with a running shed, a v0.15-written mtls entry, and an ssh agent; see "
+                      "tests/integration/README.md, \"An open server's CLI entry\"")
     ports = {}
     for key in ("SHED_OPEN_HTTP_PORT", "SHED_OPEN_SSH_PORT"):
         value = environ[key].strip()
         if not value.isdigit() or int(value) <= 0:
             return None, f"{key}={value!r} is not a port"
         ports[key] = int(value)
-    if not environ.get("SSH_AUTH_SOCK"):
-        return None, "the open-server CLI case reaches the server's SSH through an agent: SSH_AUTH_SOCK is unset"
     return {
         "host": environ.get("SHED_OPEN_HOST", "").strip() or "localhost",
         "http_port": ports["SHED_OPEN_HTTP_PORT"],
@@ -232,8 +235,9 @@ def test_saved_mtls_entry_identity_and_creds_dir():
 
 
 def test_open_cli_settings_skip_reasons():
-    """Hermetic: the open-server case skips, naming what is missing, unless
-    every variable is set, both ports are numbers and an agent is there."""
+    """Hermetic: the open-server case skips, naming every variable that is
+    missing, unless all are set, both ports are numbers and an agent is
+    there."""
     full = {
         "SHED_OPEN_HTTP_PORT": "18080", "SHED_OPEN_SSH_PORT": "12222",
         "SHED_OPEN_SHED": "dev", "SHED_V015_MTLS_SERVER": "old", "SSH_AUTH_SOCK": "/tmp/agent",
@@ -249,6 +253,11 @@ def test_open_cli_settings_skip_reasons():
     assert got is None and "SHED_OPEN_SSH_PORT" in why
     got, why = open_cli_settings({k: v for k, v in full.items() if k != "SSH_AUTH_SOCK"})
     assert got is None and "SSH_AUTH_SOCK" in why
+    got, why = open_cli_settings({})
+    assert got is None and all(k in why for k in (*OPEN_CLI_REQUIRED, "SSH_AUTH_SOCK")), why
+    got, why = open_cli_settings({"SHED_OPEN_HTTP_PORT": "18080", "SSH_AUTH_SOCK": "/tmp/agent"})
+    assert got is None and all(k in why for k in OPEN_CLI_REQUIRED[1:]), why
+    assert "SHED_OPEN_HTTP_PORT" not in why and "SSH_AUTH_SOCK" not in why, why
 
 
 # The fields of an entry a certificate renewal never changes: the saved v0.15

@@ -790,7 +790,7 @@ func TestARefusedCertificateGetsNoPool(t *testing.T) {
 	if err := respond(c); err != nil {
 		t.Fatalf("Respond: %v", err)
 	}
-	c.certs.refuse(keyOf(refused))
+	c.certs.refuse(keyOf(refused), time.Now().Add(time.Hour))
 	if _, err := c.certs.poolFor(keyOf(refused), refused); !errors.Is(err, ErrClientCertificateRefused) {
 		t.Fatalf("poolFor(refused) = %v, want ErrClientCertificateRefused", err)
 	}
@@ -1246,4 +1246,42 @@ func TestCertTransportRefusesPlainHTTP(t *testing.T) {
 		t.Fatalf("RoundTrip(https) = %v (control)", err)
 	}
 	_ = resp.Body.Close()
+}
+
+// TestARefusedCertificateIsRememberedUntilItExpires (sol PR 3 finding 3): a
+// refused leaf is never presented again while it is valid, however many other
+// certificates are refused after it; it is pruned only once its own NotAfter
+// has passed (when usableLeaf refuses it anyway). Negative control: an entry
+// whose leaf has expired is pruned at the next refusal.
+func TestARefusedCertificateIsRememberedUntilItExpires(t *testing.T) {
+	m := newMTLSTestServer(t, tls.RequestClientCert, nil, answer(http.StatusNoContent))
+	a := liveCert(t, "a")
+	c := certClient(m, ClientCertFunc(func() *tls.Certificate { return a }))
+	now := time.Now()
+	c.certs.now = func() time.Time { return now }
+	c.certs.refuse(keyOf(a), now.Add(time.Hour))
+	for i := 0; i < 200; i++ {
+		other := liveCert(t, fmt.Sprintf("other-%d", i))
+		c.certs.refuse(keyOf(other), now.Add(time.Hour))
+	}
+	if _, err := c.certs.poolFor(keyOf(a), a); !errors.Is(err, ErrClientCertificateRefused) {
+		t.Fatalf("poolFor(A) after 200 other refusals = %v, want ErrClientCertificateRefused", err)
+	}
+	if err := respond(c); !errors.Is(err, ErrClientCertificateRefused) {
+		t.Errorf("Respond with A = %v, want ErrClientCertificateRefused", err)
+	}
+	if got := m.shown(); got != "" {
+		t.Errorf("the server was shown %q, want nothing", got)
+	}
+	if n := len(c.certs.refused); n != 201 {
+		t.Errorf("%d refused leaves remembered, want 201 (none of them expired)", n)
+	}
+
+	// Past every leaf's NotAfter, the next refusal prunes them all.
+	now = now.Add(2 * time.Hour)
+	late := liveCert(t, "late")
+	c.certs.refuse(keyOf(late), now.Add(time.Hour))
+	if n := len(c.certs.refused); n != 1 {
+		t.Errorf("%d refused leaves remembered after they expired, want 1 (the new one)", n)
+	}
 }

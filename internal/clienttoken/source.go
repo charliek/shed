@@ -115,6 +115,18 @@ func SetClockForTest(now func() time.Time) (restore func()) {
 	return func() { timeNow = orig }
 }
 
+// SetBeforeSharedMintForTest sets the hook that runs as a caller is about to
+// start or join the shared mint (a renewal, including one another caller is
+// already running), and returns the function that puts the previous one back.
+// It is a test seam for packages that drive a Source through a client (a test
+// that must know a request is waiting on a running renewal); nothing outside a
+// test calls it.
+func SetBeforeSharedMintForTest(fn func()) (restore func()) {
+	orig := beforeSharedMint
+	beforeSharedMint = fn
+	return func() { beforeSharedMint = orig }
+}
+
 // afterEnsureFresh, when set, runs in Ready between its freshness check and
 // its snapshot of the held credential: the window in which another caller's
 // rejection can land. Test-only; nil in production.
@@ -236,11 +248,12 @@ type Source struct {
 	refresh func() (Credential, error)
 	sf      singleflight.Group
 	// credRejected records that the server REFUSED the credential of the
-	// current generation while the replacement mint failed (Reject). While
-	// set, EnsureFreshErr stops treating the credential as fresh: every call
-	// re-attempts the mint and surfaces the mint error instead of vouching
-	// for something the server already turned away. Cleared when a mint
-	// advances the generation. Only meaningful for the generation it was set
+	// current generation (Reject). It is set before the replacement mint
+	// runs, so no request takes the refused credential while the mint is in
+	// flight. While set, EnsureFreshErr stops treating the credential as
+	// fresh (a caller joins the running mint, or starts one) and Ready never
+	// returns it. Cleared only when a mint advances the generation: a failed
+	// mint leaves it set. Only meaningful for the generation it was set
 	// against — both writes hold mu and check gen.
 	credRejected bool
 	// refused, when set, is the terminal state: the entry must not be used.
@@ -492,9 +505,10 @@ func (s *Source) EnsureFreshErr() error {
 		return nil
 	}
 	// A rejected credential is disqualified from the fast path even when its
-	// local expiry looks fine: the server refused it and the replacement mint
-	// failed (Reject), so vouching for it here would hand the caller the very
-	// credential the server just turned away — and swallow the reason why.
+	// local expiry looks fine: the server refused it (Reject; its replacement
+	// mint is running or failed), so vouching for it here would hand the
+	// caller the very credential the server just turned away — and swallow
+	// the reason why. The caller joins the running mint, or starts one.
 	// The fast path needs a certificate whose leaf is valid now: a cached
 	// expiry that is zero or wrong never vouches for an expired leaf.
 	if stillValid(cred, now) && !needsRefresh(cred.ExpiresAt, now) && !rejected {
@@ -581,8 +595,8 @@ func (s *Source) Ready() (Credential, uint64, error) {
 			return Credential{}, 0, refused
 		case rejected && mintErr == nil && attempt == 0:
 			// Rejected after the freshness check passed (another caller's
-			// Reject whose renewal failed): checked again, which renews
-			// under the rejection's rules.
+			// Reject, whose renewal may still be running): checked again,
+			// which joins or runs the renewal under the rejection's rules.
 			continue
 		case rejected && mintErr == nil:
 			return Credential{}, 0, ErrCertificateRejected
@@ -741,22 +755,20 @@ func (s *Source) recordRefusalLocked(err error, reactive bool) {
 // belonging to prevGen (a 401, or a TLS alert naming the certificate). The
 // difference is what a FAILED mint leaves behind. Refresh keeps quiet — a
 // proactive refresh failing says nothing about the credential it would have
-// replaced, which the server may still be accepting happily. Reject remembers
-// the rejection: the credential itself stays in place to be presented (a
-// rejection can be transient — a mid-rotation allowlist refresh — and
-// presenting something the server might still accept beats presenting
-// nothing), but EnsureFreshErr stops vouching for it, so every subsequent
-// request re-attempts the mint and surfaces the mint error instead of
-// silently re-sending what the server already refused. Recovery is the next
-// mint that succeeds — it advances the generation and clears the mark.
+// replaced, which the server may still be accepting happily. Reject marks
+// the credential rejected (credRejected) under the lock BEFORE the mint runs,
+// when prevGen is still the current generation, so a request that starts
+// while the mint is in flight never presents it: its Ready joins the mint and
+// returns its outcome (the new credential, or the mint's error with nothing
+// sent). A failed mint leaves the mark in place, so every later request
+// re-attempts the mint and surfaces its error instead of re-sending what the
+// server already refused. Recovery is the next mint that succeeds: it
+// advances the generation and clears the mark.
 func (s *Source) Reject(prevGen uint64) (Credential, error) {
-	cred, err := s.Refresh(prevGen)
-	if err != nil {
-		s.mu.Lock()
-		if s.gen == prevGen {
-			s.credRejected = true
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	if s.gen == prevGen {
+		s.credRejected = true
 	}
-	return cred, err
+	s.mu.Unlock()
+	return s.Refresh(prevGen)
 }

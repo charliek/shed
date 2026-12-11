@@ -939,3 +939,119 @@ func TestAlertBeforePresentationRefusesNothing(t *testing.T) {
 		})
 	}
 }
+
+// TestRejectedCertificateIsNotPresentedDuringItsRenewal: a rejection is
+// recorded before its renewal runs (sol PR 3 finding 1). Probe A presents
+// certificate A and gets a 401; its renewal blocks; probe B starts while it
+// runs. B never presents A: it waits for the renewal and presents its
+// certificate. The server counts its handshakes by leaf. The renewal is held
+// on a channel and released only once B is waiting on it (the shared-mint
+// hook fires for B), or B has finished without waiting. Negative control:
+// before the fix Reject marked A only after a failed renewal, so B's Ready
+// vouched for A and B presented it a second time (B reaches the renewal only
+// through its own Reject, after the server refused A).
+func TestRejectedCertificateIsNotPresentedDuringItsRenewal(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := servertls.LoadOrGenerateCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, serialA := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+	renewed, serialRenewed := issueTunnelCert(t, ca, "tunnel-key", 24*time.Hour)
+
+	var mu sync.Mutex
+	handshakes := map[string]int{}
+	accepted := probeStatusHandler(t, http.StatusBadRequest)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(r.TLS.PeerCertificates) > 0 && r.TLS.PeerCertificates[0].SerialNumber.Text(16) == serialA {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		accepted(w, r)
+	}))
+	srv.TLS = &tls.Config{
+		ClientAuth: tls.RequestClientCert,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) > 0 {
+				mu.Lock()
+				handshakes[cs.PeerCertificates[0].SerialNumber.Text(16)]++
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
+	target := ConnectTarget{Addr: addrOf(srv), TLSPin: servertls.Fingerprint(srv.Certificate().Raw)}
+
+	minting := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRenewal := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseRenewal()
+	// Each caller about to start or join the renewal signals here: A's
+	// Reject first (before its renewal runs), then B.
+	joining := make(chan struct{}, 8)
+	t.Cleanup(clienttoken.SetBeforeSharedMintForTest(func() {
+		select {
+		case joining <- struct{}{}:
+		default:
+		}
+	}))
+	var mints atomic.Int32
+	src := clienttoken.New(clienttoken.MTLSCredential(a, time.Now().Add(24*time.Hour)),
+		func() (clienttoken.Credential, error) {
+			if mints.Add(1) == 1 {
+				close(minting)
+			}
+			<-release
+			return clienttoken.MTLSCredential(renewed, time.Now().Add(24*time.Hour)), nil
+		})
+	client := NewConnectClient(target, src)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	errA := make(chan error, 1)
+	go func() { errA <- client.Probe(ctx, "myshed") }()
+	select {
+	case <-minting:
+	case err := <-errA:
+		t.Fatalf("probe A ended before its renewal ran: %v", err)
+	}
+	<-joining // A's, recorded before its renewal ran
+	errB := make(chan error, 1)
+	go func() { errB <- client.Probe(ctx, "myshed") }()
+	// The renewal is released only once B is waiting on it, or B has ended
+	// without waiting; never on a timer.
+	var gotB error
+	doneB := false
+	select {
+	case <-joining:
+	case gotB = <-errB:
+		doneB = true
+	case <-ctx.Done():
+		t.Fatal("probe B neither joined the renewal nor ended")
+	}
+	releaseRenewal()
+	if !doneB {
+		gotB = <-errB
+	}
+	if err := <-errA; err != nil {
+		t.Errorf("probe A = %v, want its retry with the renewed certificate answered", err)
+	}
+	if gotB != nil {
+		t.Errorf("probe B = %v, want answered with the renewed certificate", gotB)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := handshakes[serialA]; n != 1 {
+		t.Errorf("A was presented in %d handshake(s), want 1: B presented the refused certificate during its renewal", n)
+	}
+	if n := handshakes[serialRenewed]; n != 2 {
+		t.Errorf("the renewed certificate was presented in %d handshake(s), want 2 (A's retry and B)", n)
+	}
+	if n := mints.Load(); n != 1 {
+		t.Errorf("renewals = %d, want 1 (B joins A's)", n)
+	}
+}

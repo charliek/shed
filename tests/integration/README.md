@@ -141,6 +141,7 @@ tests they would have run, not the whole session.
 | `SHED_COMPUTE_REF_DIR`, `SHED_COMPUTE_REF_SERVER` | `~/.shed/dev-remote/ref`, the config's `name` | The reference service's directory (its `control/` and `ref.log`, as `make dev-compute-ref-up` makes them) and the name the dev server is enrolled under. |
 | `SHED_COMPUTE_CLIENT`, `SHED_REMOTE_CONFIG`, `SHED_SERVER_BIN` | `nocturn`, `~/.shed/dev-remote/server.yaml`, `bin/shed-server` | The service client the compute cases act as, the rendered config its bundle is issued from, and the binary that issues it. |
 | `SHED_REMOTE_RESTART`  | _unset_                                            | A shell command that restarts the remote dev server (e.g. `make -C <repo> dev-server-restart-remote`), for the degraded-start case of `test_remote_compute.py`. Unset, that case skips. |
+| `SHED_OPEN_HTTP_PORT`, `SHED_OPEN_SSH_PORT`, `SHED_OPEN_SHED`, `SHED_V015_MTLS_SERVER` (and `SHED_OPEN_HOST`, default `localhost`) | _unset_ (the case skips, naming each one unset) | `test_harness_selfcheck.py::test_dev_config_open_mode_cli_entry` (plan 047): an open shed-server on loopback (its plain HTTP and SSH ports), a running shed on it, and an entry in this user's `~/.shed/config.yaml` that a v0.15 CLI wrote for an mtls server. It also needs `SSH_AUTH_SOCK`. See [An open server's CLI entry](#an-open-servers-cli-entry-test_harness_selfcheckpy). |
 | `SHED_DEV_USERS`       | _unset_                                            | Makefile only. `itest` starts the Mac and FC dev servers (`dev-server-up`, `-up-fc` and their restarts) with the itest user list and tells `test-integration-dev-fc` so; empty means no user list (one implicit user). The remote dev server refuses it: its people come from the account service. |
 
 ## Fixtures
@@ -570,6 +571,48 @@ their real pass/fail signal. `LocalServer.server_version()` reads
 `/api/info` with the entry's own client certificate
 (`fixtures/server.py: client_cert_pair`), so the released-version gate works
 against an mtls server too.
+
+## An open server's CLI entry (`test_harness_selfcheck.py`)
+
+`test_dev_config_open_mode_cli_entry` checks the two entry modes a v0.16
+client holds (plan 047): `shed server add` against an open server writes
+`auth_mode: open`, `list --json` and `console` work through that entry, and an
+mtls entry a v0.15 CLI saved is used unchanged beside it. It runs the `shed`
+on `PATH` with a `HOME` of its own, so it never writes your `~/.shed`. It is
+opt-in, like the suite's other cases that need a particular server: with any
+of the variables below unset it skips, naming every one that is missing.
+
+| Variable | Names |
+|---|---|
+| `SHED_OPEN_HTTP_PORT` | The open server's plain HTTP port (a positive number). |
+| `SHED_OPEN_SSH_PORT` | Its SSH port (a dev server's is not 2222). |
+| `SHED_OPEN_SHED` | A shed on that server that is running, for `console`. |
+| `SHED_V015_MTLS_SERVER` | An entry in your `~/.shed/config.yaml` that a v0.15 CLI wrote for an mtls server, holding a certificate that has not expired. The case copies the config, `known_hosts` and that entry's credential directory into its own `HOME` (your files are only read), uses the entry there, and checks its endpoint, pin, host, SSH port, user and identity file are unchanged. |
+| `SHED_OPEN_HOST` | Optional: the open server's host (default `localhost`). |
+| `SSH_AUTH_SOCK` | An ssh agent holding a key the open server's SSH accepts: the CLI's `ssh` reaches the server through it, since the case's `HOME` has no keys. |
+
+Setting it up:
+
+1. **An open server on loopback.** Start a shed-server with `auth.mode: open`
+   bound to loopback, on ports of its own: for example the Mac dev server
+   with `devcontrol.OPEN_MODE_OVERRIDES` (`auth.mode: open`, no
+   `https_port`; it keeps `http_port: 18080` and SSH `12222`), or a
+   `bin/shed-server` with a config of its own on Linux. Never point the case
+   at an installed server's ports.
+2. **A running shed on it.** Add the server under a throwaway name
+   (`shed server add localhost --port 18080 --ssh-port 12222 --name open-setup`),
+   then `shed -s open-setup create open-itest`, and leave it running.
+3. **A v0.15-written mtls entry.** Use an entry for an mtls server that a
+   v0.15 `shed` added (before this machine's CLI was upgraded), such as a dev
+   server's. Run any command with it once so its certificate is current: the
+   case skips an entry whose certificate has expired.
+4. Run it:
+
+```bash
+SHED_OPEN_HTTP_PORT=18080 SHED_OPEN_SSH_PORT=12222 SHED_OPEN_SHED=open-itest \
+  SHED_V015_MTLS_SERVER=my-server-dev \
+  uv run pytest test_harness_selfcheck.py -k open_mode_cli_entry -v
+```
 
 ## Named users (`auth.users`)
 

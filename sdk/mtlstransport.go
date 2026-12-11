@@ -153,9 +153,6 @@ func certificateRefused(status int, err error) bool {
 // flight when a renewal lands).
 const maxCertPools = 2
 
-// maxRefusedLeaves bounds the refused certificates certTransport remembers.
-const maxRefusedLeaves = 64
-
 // leafKey identifies a certificate by its leaf's DER.
 type leafKey [sha256.Size]byte
 
@@ -180,10 +177,14 @@ type certTransport struct {
 	provider ClientCertProvider
 	now      func() time.Time
 
-	mu      sync.Mutex
-	pools   []certPool
-	refused map[leafKey]struct{}
-	order   []leafKey // refused, oldest first
+	mu    sync.Mutex
+	pools []certPool
+	// refused holds each refused leaf with its own NotAfter. An entry is
+	// pruned only once that has passed (usableLeaf refuses the leaf from then
+	// on anyway), never earlier: there is no count cap, and every entry
+	// follows a presentation the server refused, so the set is bounded by
+	// time.
+	refused map[leafKey]time.Time
 }
 
 type certPool struct {
@@ -202,7 +203,8 @@ func (m *certTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return refuse(errPlainHTTPForMTLS)
 	}
 	cert := m.provider.ClientCertificate()
-	if _, err := usableLeaf(cert, m.now()); err != nil {
+	leaf, err := usableLeaf(cert, m.now())
+	if err != nil {
 		return refuse(err)
 	}
 	key := keyOf(cert)
@@ -213,12 +215,12 @@ func (m *certTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := pool.RoundTrip(req)
 	if err != nil {
 		if certificateRefused(0, err) {
-			m.refuse(key)
+			m.refuse(key, leaf.NotAfter)
 		}
 		return nil, err
 	}
 	if certificateRefused(resp.StatusCode, nil) {
-		m.refuse(key)
+		m.refuse(key, leaf.NotAfter)
 		// The pool closed its idle connections, but the one carrying this
 		// response is not idle yet (and over HTTP/2 a busy connection does not
 		// remember to close later): it is closed when the body is.
@@ -239,21 +241,22 @@ func (c *closeThen) Close() error {
 	return err
 }
 
-// refuse records that the server refused the certificate with this leaf, and
-// drops its pool, closing its idle connections.
-func (m *certTransport) refuse(key leafKey) {
+// refuse records that the server refused the certificate with this leaf
+// (whose NotAfter is notAfter), and drops its pool, closing its idle
+// connections. The leaf is remembered until notAfter passes; entries whose
+// leaf has expired are pruned here, and no other.
+func (m *certTransport) refuse(key leafKey, notAfter time.Time) {
+	now := m.now()
 	m.mu.Lock()
 	if m.refused == nil {
-		m.refused = make(map[leafKey]struct{})
+		m.refused = make(map[leafKey]time.Time)
 	}
-	if _, ok := m.refused[key]; !ok {
-		m.refused[key] = struct{}{}
-		m.order = append(m.order, key)
-		if len(m.order) > maxRefusedLeaves {
-			delete(m.refused, m.order[0])
-			m.order = m.order[1:]
+	for k, until := range m.refused {
+		if !now.Before(until) {
+			delete(m.refused, k)
 		}
 	}
+	m.refused[key] = notAfter
 	var dropped *http.Transport
 	for i, p := range m.pools {
 		if p.key == key {
