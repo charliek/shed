@@ -119,6 +119,18 @@ func (s *Server) handleDirectory(w http.ResponseWriter, r *http.Request) {
 	var rules Rules
 	var users []User
 	for attempt := 1; ; attempt++ {
+		// The server's own record is the snapshot's first read (contract:
+		// "read again as the first read of the list's snapshot"), so a
+		// server disabled by a writer the pull waited for is refused, ahead
+		// of the rules and of any failed read after it.
+		if disabled, err = s.inputs.Disabled(clientID); err != nil {
+			unavailable(err)
+			return
+		}
+		if disabled {
+			writeV1Error(w, http.StatusForbidden, "SERVER_DISABLED", "the server is disabled", 0)
+			return
+		}
 		if rules, err = s.rules(); err != nil {
 			unavailable(err)
 			return

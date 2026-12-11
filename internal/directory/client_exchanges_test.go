@@ -1,21 +1,26 @@
 package directory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // exchangeStep is one step of an exchange: its request's method and path,
 // and the response recorded for it.
 type exchangeStep struct {
 	Request struct {
-		Method string `json:"method"`
-		Path   string `json:"path"`
+		Method  string             `json:"method"`
+		Path    string             `json:"path"`
+		Headers map[string]*string `json:"headers"`
 	} `json:"request"`
 	Response struct {
 		Status  int                `json:"status"`
@@ -82,6 +87,7 @@ var exchangeExpectations = map[string]Kind{
 // client (rule 13), so their answers are not asked for.
 func TestClientOnExchanges(t *testing.T) {
 	ran := map[string]int{}
+	statedRuns := 0
 	for _, rel := range fixtureFiles(t, "fixtures/exchanges", ".json") {
 		var ex struct {
 			Name string         `json:"name"`
@@ -109,12 +115,79 @@ func TestClientOnExchanges(t *testing.T) {
 				err := runExchangeStep(t, req, st.served())
 				checkExchangeOutcome(t, st, want, err)
 			})
+			// A rules exchange's pull is also run with a client stating
+			// what the step stated (1 for 1 or more: the highest this
+			// client enforces), so every recorded rules answer is taken
+			// end to end by a client that reads it.
+			if req == "GET /v1/directory" && strings.HasPrefix(ex.Name, "directory-rules-") && st.statesRules() {
+				statedRuns++
+				t.Run(fmt.Sprintf("%s/%d/stated", ex.Name, i), func(t *testing.T) {
+					runStatedPull(t, st, want)
+				})
+			}
 		}
 	}
 	for key := range exchangeExpectations {
 		if ran[key] == 0 {
 			t.Errorf("no exchange answers %q any more; drop it from the table", key)
 		}
+	}
+	if statedRuns == 0 {
+		t.Error("no rules exchange's pull was run with a client that states its rules")
+	}
+}
+
+// statesRules says the step's request states a rules version of 1 or more
+// (one X-Shed-Rules-Version of 1 to 3 digits, no leading zero, whitespace
+// around it trimmed), as the service reads it.
+func (s exchangeStep) statesRules() bool {
+	for name, v := range s.Request.Headers {
+		if v == nil || !strings.EqualFold(name, HeaderRulesVersion) {
+			continue
+		}
+		t := strings.Trim(*v, " \t")
+		n, err := strconv.Atoi(t)
+		return err == nil && len(t) <= 3 && t[0] >= '1' && t[0] <= '9' && n >= 1
+	}
+	return false
+}
+
+// runStatedPull pulls the step's recorded answer with a client stating the
+// rules version this client enforces, and holds the outcome to want: a good
+// answer's rules are held when it carries a member of that version (its
+// bytes and revision as recorded) and none when it carries version 0.
+func runStatedPull(t *testing.T, st exchangeStep, want Kind) {
+	t.Helper()
+	fs := newFakeService(t)
+	s := st.served()
+	fs.directory = []served{s}
+	p, err := fs.statedClient(t, worldOrg, netrules.StatedVersion).Pull(context.Background())
+	checkExchangeOutcome(t, st, want, err)
+	if err != nil {
+		return
+	}
+	var body struct {
+		Rules json.RawMessage `json:"rules"`
+	}
+	if err := json.Unmarshal(s.body, &body); err != nil {
+		t.Fatal(err)
+	}
+	var head struct {
+		Version  int    `json:"version"`
+		Revision uint64 `json:"revision"`
+	}
+	if err := json.Unmarshal(body.Rules, &head); err != nil {
+		t.Fatal(err)
+	}
+	r := p.List.Rules
+	switch {
+	case head.Version == 0 && r != nil:
+		t.Errorf("version 0 recorded, rules held: %+v", r)
+	case head.Version == 0:
+	case r == nil:
+		t.Errorf("a member of version %d recorded (%s), no rules held", head.Version, body.Rules)
+	case r.Revision != head.Revision || !bytes.Equal(r.Raw, body.Rules):
+		t.Errorf("held revision %d, %s; recorded revision %d, %s", r.Revision, r.Raw, head.Revision, body.Rules)
 	}
 }
 

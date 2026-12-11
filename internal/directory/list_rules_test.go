@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -125,6 +126,38 @@ func TestDecodeListRulesVersion1(t *testing.T) {
 	}
 	if got2, _ := l2.Rules.NormalForm(); string(got2) != want || l2.Rules.Digest == m.Digest {
 		t.Errorf("without the empty members: %s (digest equal %v), want the same normal form and another digest", got2, l2.Rules.Digest == m.Digest)
+	}
+	// The digest is over the bytes as received, never a re-encoding: the
+	// same member with other whitespace or key spacing has its own bytes,
+	// each digest is the SHA-256 of exactly those, and they all differ.
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, []byte(rulesV1), "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	digests := map[[32]byte]string{m.Digest: "as written"}
+	for name, variant := range map[string]string{
+		"indented":            indented.String(),
+		"spaced keys":         strings.ReplaceAll(rulesV1, `":`, `" : `),
+		"spaced after commas": strings.ReplaceAll(rulesV1, `,"`, `, "`),
+		"inside the braces":   "{\n\t " + strings.TrimSuffix(strings.TrimPrefix(rulesV1, "{"), "}") + " \n}",
+	} {
+		lv, err := DecodeList(rulesBody(variant), worldOrg, 1)
+		if err != nil || lv.Rules == nil {
+			t.Fatalf("%s: %v, rules %v", name, err, lv)
+		}
+		if !bytes.Equal(lv.Rules.Raw, []byte(variant)) {
+			t.Errorf("%s: raw\n got %q\nwant %q", name, lv.Rules.Raw, variant)
+		}
+		if lv.Rules.Digest != sha256.Sum256([]byte(variant)) {
+			t.Errorf("%s: digest is not the SHA-256 of its exact bytes", name)
+		}
+		if got, _ := lv.Rules.NormalForm(); string(got) != want {
+			t.Errorf("%s: normal form %s, want the same as written", name, got)
+		}
+		if other, ok := digests[lv.Rules.Digest]; ok {
+			t.Errorf("%s: the same digest as %s", name, other)
+		}
+		digests[lv.Rules.Digest] = name
 	}
 	empty, err := netrules.DecodeMember([]byte(`{"version":1,"revision":2,"rule_sets":{},"people":{"default_rule_sets":[],"published_rule_sets_only":false}}`), 1)
 	if err != nil {

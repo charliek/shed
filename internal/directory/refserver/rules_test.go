@@ -3,6 +3,7 @@ package refserver
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -815,13 +816,76 @@ func TestControlDirLockFile(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, lockFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere"), filepath.Join(dir, lockFile)); err != nil {
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.Symlink(target, filepath.Join(dir, lockFile)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cd.Snapshot(); err == nil {
 		t.Error("a symbolic link at .lock was followed")
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "elsewhere")); err == nil {
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Error("the link's target was made")
+	}
+}
+
+// TestControlDirDisabledUnderTheLock checks the server's own record is the
+// snapshot's first read: a pull that passed the record before a writer's
+// exclusive lock, and waits for it, sees the server the writer disabled,
+// and is refused 403 SERVER_DISABLED, ahead of its rules being ahead
+// (accepted 5 against a stored 3).
+func TestControlDirDisabledUnderTheLock(t *testing.T) {
+	c := newControlServer(t)
+	c.write("users.json", `[]`)
+	c.write("rules.json", `{"revision": 3, "document": {"rule_sets": {}, "people": {}}}`)
+	c.write("codes", "build-1 code-one\n")
+	id, key, status := c.enrol("code-one")
+	if status != http.StatusCreated {
+		t.Fatalf("enrol: %d", status)
+	}
+	tok, status := c.token(id, key)
+	if status != http.StatusOK {
+		t.Fatalf("token: %d", status)
+	}
+	cd := c.srv.inputs.(*ControlDir)
+	unlock, err := cd.LockExclusive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The pull has read the record (not yet disabled) once it logs its
+	// headers; it then waits for the lock.
+	logged := make(chan struct{})
+	var once sync.Once
+	c.srv.logf = func(format string, args ...any) {
+		if strings.HasPrefix(format, "directory pull by") {
+			once.Do(func() { close(logged) })
+		}
+	}
+	type result struct {
+		status int
+		body   []byte
+	}
+	pulled := make(chan result, 1)
+	go func() {
+		status, b := c.pullRaw(tok, states("1", "5", "5"))
+		pulled <- result{status, b}
+	}()
+	select {
+	case <-logged:
+	case r := <-pulled:
+		unlock()
+		t.Fatalf("the pull answered before the writer released its lock: %d %s", r.status, r.body)
+	case <-time.After(5 * time.Second):
+		unlock()
+		t.Fatal("the pull never read the server's record")
+	}
+	writePrivate(t, filepath.Join(c.dir, "disabled"), id+"\n")
+	unlock()
+	select {
+	case r := <-pulled:
+		if r.status != http.StatusForbidden || !bytes.Contains(r.body, []byte(`"SERVER_DISABLED"`)) {
+			t.Errorf("a server disabled under the lock: %d %s, want 403 SERVER_DISABLED", r.status, r.body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pull did not answer after the writer released its lock")
 	}
 }
