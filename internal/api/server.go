@@ -24,7 +24,8 @@ type Server struct {
 	backend backend.Backend
 	cfg     *config.ServerConfig
 	// rules is the rule-set catalog: each request that resolves or checks
-	// rule sets takes one Snapshot of it (netrules.Static of cfg).
+	// rule sets takes one Snapshot of it (netrules.Static of cfg until
+	// SetRules).
 	rules      netrules.Catalog
 	sshHostKey string
 	plugins    *plugin.Registry
@@ -126,6 +127,13 @@ func (s *Server) SetClientCAInfo(fingerprint string, notAfter time.Time) {
 	s.caFingerprint = fingerprint
 	s.caNotAfter = notAfter
 }
+
+// SetRules gives the server the rule-set catalog its requests read: the one
+// the backends were built with (on a server linked to an account service,
+// the one that carries the published layer). Called once at start-up,
+// before the router serves; NewServer's is the config's alone
+// (netrules.Static).
+func (s *Server) SetRules(c netrules.Catalog) { s.rules = c }
 
 // NewServer creates a new API server. Every backend call it makes goes
 // through the access guard: b is wrapped in a backend.Guard unless it is one

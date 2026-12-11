@@ -90,6 +90,30 @@ var (
 	// a create or start of such a shed is refused rather than run unguarded.
 	ErrNetworkEnforcementUnavailableSentinel = errors.New("network enforcement is unavailable")
 
+	// ErrNetworkSettingsUnknownSentinel is returned when a person's shed may
+	// not be created, started or assigned because the server has received
+	// the organization's published rules and does not know the settings in
+	// force now (its list is not trusted, or the refusal marker exists).
+	// The API answers 503 NETWORK_SETTINGS_UNKNOWN.
+	ErrNetworkSettingsUnknownSentinel = errors.New("the organization's network settings are not known on this server")
+
+	// ErrNetworkOutsideSettingsSentinel is returned when a person's shed is
+	// started or assigned while its network mode or rule sets are outside
+	// the organization's settings for people. The API answers 409
+	// NETWORK_OUTSIDE_SETTINGS.
+	ErrNetworkOutsideSettingsSentinel = errors.New("the shed is outside the organization's network settings")
+
+	// ErrNetworkModeNotAllowedSentinel is returned when a person's create
+	// would get a network mode the organization's settings do not allow.
+	// The API answers 403 NETWORK_MODE_NOT_ALLOWED.
+	ErrNetworkModeNotAllowedSentinel = errors.New("network mode not allowed by the organization's settings")
+
+	// ErrNetworkRulesNotAllowedSentinel is returned when a person's create
+	// names a rule set that is not the organization's while the settings
+	// allow only published rule sets. The API answers 403
+	// NETWORK_RULES_NOT_ALLOWED.
+	ErrNetworkRulesNotAllowedSentinel = errors.New("rule set not allowed by the organization's settings")
+
 	// ErrServerLimitReachedSentinel is returned when a create or start would
 	// pass the remote backend's limits.max_running or limits.max_sheds.
 	ErrServerLimitReachedSentinel = errors.New("server limit reached")
@@ -1779,6 +1803,24 @@ const (
 	// ErrNetworkRulesRequired (400) means a gated create named no rule set
 	// on a server with no network.default_rules.
 	ErrNetworkRulesRequired = "NETWORK_RULES_REQUIRED"
+	// ErrNetworkSettingsUnknown (503) means a person's create, start or
+	// assign was refused because the server has received the
+	// organization's published rules and does not know the settings in
+	// force now (its list is not trusted, or the last pull's rules were
+	// refused with none kept).
+	ErrNetworkSettingsUnknown = "NETWORK_SETTINGS_UNKNOWN"
+	// ErrNetworkModeNotAllowed (403) means a person's create would get a
+	// network mode the organization's settings for people do not allow.
+	ErrNetworkModeNotAllowed = "NETWORK_MODE_NOT_ALLOWED"
+	// ErrNetworkRulesNotAllowed (403) means a person's create names a rule
+	// set that is not the organization's while its settings allow only
+	// published rule sets.
+	ErrNetworkRulesNotAllowed = "NETWORK_RULES_NOT_ALLOWED"
+	// ErrNetworkOutsideSettings (409) means a person's shed was started or
+	// assigned while its network mode or rule sets are outside the
+	// organization's settings for people: recreate it. Never a create's
+	// answer (a 409 on create reads as "the shed exists").
+	ErrNetworkOutsideSettings = "NETWORK_OUTSIDE_SETTINGS"
 
 	ErrSnapshotNotFound        = "SNAPSHOT_NOT_FOUND"
 	ErrSnapshotAlreadyExists   = "SNAPSHOT_ALREADY_EXISTS"

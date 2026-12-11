@@ -697,6 +697,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// The audit log is handed to both front doors by runFrontDoors, before
 	// either serves.
 	apiServer := api.NewServer(guard, cfg, hostKey, pluginRegistry, pluginBridge)
+	// The API reads the one catalog the backends were built with.
+	apiServer.SetRules(rules)
 	apiServer.SetKeyRefresher(userLookup) // `shed users refresh`, in every mode
 	apiServer.SetDelivery(deliveryService)
 	if clientCA != nil {

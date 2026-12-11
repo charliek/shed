@@ -201,7 +201,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 		s := newServer(t, ciTestPolicy())
 		rec := httptest.NewRecorder()
 		req := &config.CreateShedRequest{Name: "a", NetworkRules: []string{"staging", "github", "staging"}}
-		got, ok := s.resolveNetworkRules(rec, admin, s.rules.Snapshot(), req, config.NetworkProfileGated)
+		got, _, ok := s.resolveNetworkRules(rec, admin, s.rules.Snapshot(), nil, req, config.NetworkProfileGated)
 		if !ok || !slices.Equal(got, []string{"github", "staging"}) {
 			t.Fatalf("%v %v %s", got, ok, rec.Body)
 		}
@@ -216,7 +216,7 @@ func TestNetworkRulesRequest(t *testing.T) {
 			t.Fatalf("refused: %s", rule)
 		}
 		rec := httptest.NewRecorder()
-		got, ok := s.resolveNetworkRules(rec, c, s.rules.Snapshot(), req, config.NetworkProfileGated)
+		got, _, ok := s.resolveNetworkRules(rec, c, s.rules.Snapshot(), nil, req, config.NetworkProfileGated)
 		if !ok || !slices.Equal(got, []string{"github", "staging"}) {
 			t.Fatalf("%v %v %s", got, ok, rec.Body)
 		}

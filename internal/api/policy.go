@@ -131,22 +131,26 @@ func requireAdmin(w http.ResponseWriter, r *http.Request, what string) bool {
 	return false
 }
 
-// resolveNetworkProfile returns the network mode a create gets. Admin: the
-// request's (a known mode, else 400 INVALID_NETWORK_PROFILE), or the server's
-// network.default_profile when omitted. Service client: its pinned
-// policy.network (a different explicit value was already refused by
-// clientCreateRefusal). Whether the backend enforces the mode is checked
-// after the rule sets (networkModeSupported). ok=false means a refusal was
-// written.
-func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, req *config.CreateShedRequest) (string, bool) {
+// resolveNetworkProfile returns the network mode a create gets. A user: the
+// request's (a known mode, else 400 INVALID_NETWORK_PROFILE), or when
+// omitted the organization's default mode for people (people, the settings
+// that bind the caller; nil: none), else the server's
+// network.default_profile. Service client: its pinned policy.network (a
+// different explicit value was already refused by clientCreateRefusal).
+// Whether the settings allow the mode, and whether the backend enforces
+// it, are checked after (networkModeSupported once the rule sets are).
+// ok=false means a refusal was written.
+func (s *Server) resolveNetworkProfile(w http.ResponseWriter, c Caller, people *netrules.People, req *config.CreateShedRequest) (string, bool) {
 	var profile string
 	switch {
 	case c.IsClient():
 		profile = c.Client.Policy.NetworkProfile()
-	case req.Network == "":
-		profile = s.cfg.NetworkDefaultProfile()
-	default:
+	case req.Network != "":
 		profile = req.Network
+	case people != nil && people.DefaultMode != "":
+		profile = people.DefaultMode
+	default:
+		profile = s.cfg.NetworkDefaultProfile()
 	}
 	if !s.networkModeValid(w, profile) {
 		return "", false
@@ -168,9 +172,11 @@ func (s *Server) networkModeValid(w http.ResponseWriter, mode string) bool {
 // networkModeSupported writes the refusal of a mode the backend does not
 // enforce (422 NETWORK_PROFILE_UNSUPPORTED, naming the mode, the backend and
 // the modes it does enforce) and returns false. mode must be a mode
-// (networkModeValid). The create order is: the mode's name (400), the rule
-// sets (400, NETWORK_RULES_REQUIRED included), this (422), then a service
-// client's policy (403).
+// (networkModeValid). The create order is: the mode's name (400), a mode
+// the organization's settings do not allow a person (403), the rule sets
+// (400, a set not allowed under published rule sets only 403,
+// NETWORK_RULES_REQUIRED included), this (422), then a service client's
+// policy (403).
 func (s *Server) networkModeSupported(w http.ResponseWriter, mode string) bool {
 	if mode != config.NetworkProfileOpen && !backend.SupportsNetworkProfile(s.backend, mode) {
 		writeError(w, http.StatusUnprocessableEntity, config.ErrNetworkProfileUnsupported,
@@ -212,41 +218,101 @@ func (s *Server) networkRulesRequestOK(w http.ResponseWriter, c Caller, snap *ne
 
 // writeNetworkRulesRequired writes 400 NETWORK_RULES_REQUIRED (plan 043
 // R8): a gated create left with no rule sets. A caller who may read the
-// server's rule sets is told which there are; a service client is not.
-func writeNetworkRulesRequired(w http.ResponseWriter, c Caller, snap *netrules.Snapshot) {
+// server's rule sets is told which there are (a person under published rule
+// sets only, the organization's alone); a service client is not.
+func writeNetworkRulesRequired(w http.ResponseWriter, c Caller, snap *netrules.Snapshot, people *netrules.People) {
 	msg := fmt.Sprintf("network %s needs rule sets: name them (this server offers %s), or set network.default_rules", config.NetworkProfileGated, config.JoinChoices(snap.Names()))
-	if c.IsClient() {
+	switch {
+	case c.IsClient():
 		msg = fmt.Sprintf("network %s needs rule sets: the client's policy names none and the server has no network.default_rules", config.NetworkProfileGated)
+	case people != nil && people.PublishedRuleSetsOnly:
+		if org := organizationNames(snap); len(org) > 0 {
+			msg = fmt.Sprintf("network %s needs rule sets: name some the organization publishes (%s)", config.NetworkProfileGated, config.JoinChoices(org))
+		} else {
+			msg = fmt.Sprintf("network %s needs rule sets, and the organization publishes none: only its rule sets may be named", config.NetworkProfileGated)
+		}
 	}
 	writeError(w, http.StatusBadRequest, config.ErrNetworkRulesRequired, msg)
 }
 
+// writeNetworkRefusal writes err as mapBackendError maps it: one of the
+// refusals netrules gives a create.
+func writeNetworkRefusal(w http.ResponseWriter, err error) {
+	status, code, msg := mapBackendError(err)
+	writeError(w, status, code, msg)
+}
+
+// organizationNames are the names of snap whose winning origin is the
+// organization's, sorted.
+func organizationNames(snap *netrules.Snapshot) []string {
+	var out []string
+	for _, n := range snap.Names() {
+		if _, origin, ok := snap.Lookup(n); ok && origin == netrules.OriginOrganization {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
 // resolveNetworkRules returns the rule-set names a create stores, for the
-// mode resolveNetworkProfile gave it, once networkRulesRequestOK has passed
-// the names asked for: none unless gated; for gated the request's names,
-// else a service client's policy.rules (or the server's
-// network.default_rules for a client with none), else the server's
-// network.default_rules. A gated create left with no names is 400
+// mode resolveNetworkProfile gave it, split by their winning origin in snap
+// (the request's one snapshot): names, the operator's and built-in ones
+// (Shed.NetworkRules), and org, the organization's
+// (Shed.NetworkRulesOrganization). A service client's are all names: it
+// reads the config's sets alone and cannot name a published one.
+//
+// The selection is the request's names, or, for a gated shed that named
+// none (ruling B11: no other mode gets a default): a service client's
+// policy.rules (or the server's network.default_rules for a client with
+// none); for a user bound by the organization's settings (people), its
+// default_rule_sets when it names some, else none under published rule
+// sets only; else the server's network.default_rules. The selection is then
+// checked as named ones are (networkRulesRequestOK: names only with gated,
+// each a set snap has, the bounds; 400 INVALID_NETWORK_RULES); under
+// published rule sets only a name whose origin is not the organization's is
+// 403 NETWORK_RULES_NOT_ALLOWED; a gated create left with no names is 400
 // NETWORK_RULES_REQUIRED (plan 043 R8). The names are sorted, each once.
 // ok=false means a refusal was written.
-func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, snap *netrules.Snapshot, req *config.CreateShedRequest, mode string) ([]string, bool) {
+func (s *Server) resolveNetworkRules(w http.ResponseWriter, c Caller, snap *netrules.Snapshot, people *netrules.People, req *config.CreateShedRequest, mode string) (names, org []string, ok bool) {
+	selected := config.NormalizeRuleNames(req.NetworkRules)
+	if len(selected) == 0 && mode == config.NetworkProfileGated {
+		switch {
+		case c.IsClient():
+			selected = s.cfg.ClientNetworkRules(c.Client.Policy)
+		case people != nil && len(people.DefaultRuleSets) > 0:
+			selected = config.NormalizeRuleNames(people.DefaultRuleSets)
+		case people != nil && people.PublishedRuleSetsOnly:
+			selected = nil
+		default:
+			selected = s.cfg.NetworkDefaultRules()
+		}
+	}
+	if !s.networkRulesRequestOK(w, c, snap, mode, selected) {
+		return nil, nil, false
+	}
 	if mode != config.NetworkProfileGated {
-		return nil, true
+		return nil, nil, true
 	}
-	var names []string
-	switch {
-	case len(req.NetworkRules) > 0:
-		names = config.NormalizeRuleNames(req.NetworkRules)
-	case c.IsClient():
-		names = s.cfg.ClientNetworkRules(c.Client.Policy)
-	default:
-		names = s.cfg.NetworkDefaultRules()
+	if len(selected) == 0 {
+		writeNetworkRulesRequired(w, c, snap, people)
+		return nil, nil, false
 	}
-	if len(names) == 0 {
-		writeNetworkRulesRequired(w, c, snap)
-		return nil, false
+	if c.IsClient() {
+		return selected, nil, true
 	}
-	return names, true
+	var others []string
+	for _, n := range selected {
+		if _, origin, _ := snap.Lookup(n); origin == netrules.OriginOrganization {
+			org = append(org, n)
+		} else {
+			others = append(others, n)
+		}
+	}
+	if people != nil && people.PublishedRuleSetsOnly && len(others) > 0 {
+		writeNetworkRefusal(w, netrules.RulesNotAllowed(others))
+		return nil, nil, false
+	}
+	return others, org, true
 }
 
 // resolveMountSelection turns a create request's mounts field into the

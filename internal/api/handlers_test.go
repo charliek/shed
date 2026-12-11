@@ -213,6 +213,10 @@ func TestMapBackendError_SentinelErrors(t *testing.T) {
 		{"image not found", fmt.Errorf("%w", config.ErrImageNotFoundSentinel), http.StatusNotFound, config.ErrImageNotFound},
 		{"image in use", fmt.Errorf("%w", config.ErrImageInUseSentinel), http.StatusConflict, config.ErrImageInUse},
 		{"invalid shed request", fmt.Errorf("%w: --from-snapshot cannot be combined with --image or --repo", config.ErrInvalidShedRequestSentinel), http.StatusBadRequest, config.ErrInvalidRequest},
+		{"network settings unknown", fmt.Errorf("%w: not trusted", config.ErrNetworkSettingsUnknownSentinel), http.StatusServiceUnavailable, config.ErrNetworkSettingsUnknown},
+		{"network mode not allowed", fmt.Errorf("%w: open", config.ErrNetworkModeNotAllowedSentinel), http.StatusForbidden, config.ErrNetworkModeNotAllowed},
+		{"network rules not allowed", fmt.Errorf("%w: ops", config.ErrNetworkRulesNotAllowedSentinel), http.StatusForbidden, config.ErrNetworkRulesNotAllowed},
+		{"network outside settings", fmt.Errorf("%w: mydev", config.ErrNetworkOutsideSettingsSentinel), http.StatusConflict, config.ErrNetworkOutsideSettings},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

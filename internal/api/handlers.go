@@ -15,6 +15,7 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/version"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/go-chi/chi/v5"
@@ -210,8 +211,25 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The request's one snapshot of the rule-set catalog: every rule-set
-	// check below reads it.
+	// check below reads it, and the names the shed stores are split by
+	// their winning origin from it.
 	rulesSnap := s.rules.Snapshot()
+	// A user's create is first decided by the organization's settings for
+	// people (plan 047 §3.3.5): on a server that has received published
+	// rules, a person's create is refused while the settings are not known
+	// (503) or the person is not in the list (403), and otherwise keeps the
+	// settings (people, nil when none bind the caller: today's order). A
+	// create cannot name another owner, so the caller's origin decides. A
+	// service client is never bound.
+	var people *netrules.People
+	if !caller.IsClient() {
+		p, err := netrules.Settings(rulesSnap, &config.Shed{Name: req.Name, User: caller.User, UserOrigin: rulesSnap.UserOrigin(caller.User)})
+		if err != nil {
+			writeBackendError(w, r.Context(), err)
+			return
+		}
+		people = p
+	}
 
 	// A service client's create policy runs before any validation that
 	// touches the host (local_dir existence would otherwise be an oracle for
@@ -238,7 +256,7 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if mode == config.NetworkProfileGated && len(req.NetworkRules) == 0 && len(s.cfg.ClientNetworkRules(caller.Client.Policy)) == 0 {
-			writeNetworkRulesRequired(w, caller, rulesSnap)
+			writeNetworkRulesRequired(w, caller, rulesSnap, nil)
 			return
 		}
 		if req.Network != "" && !s.networkModeSupported(w, req.Network) {
@@ -335,24 +353,30 @@ func (s *Server) handleCreateShed(w http.ResponseWriter, r *http.Request) {
 
 	// The network profile, resolved and written back so the backend always
 	// sees an explicit value.
-	network, ok := s.resolveNetworkProfile(w, caller, &req)
+	network, ok := s.resolveNetworkProfile(w, caller, people, &req)
 	if !ok {
 		return
 	}
-	// The order of plan 043 §3.1, as for a client: the mode's name (400),
-	// the rule sets asked for (400), a gated shed left with none (400), then
-	// whether the backend enforces the mode (422). The rule sets a gated
-	// shed gets are resolved and written back like the mode (none for any
-	// other mode).
-	if !s.networkRulesRequestOK(w, caller, rulesSnap, network, req.NetworkRules) {
+	// The order of plan 043 §3.1 and plan 047 §3.3.5: the mode's name
+	// (400), a mode the organization's settings do not allow a person
+	// (403), the rule sets (asked, else the defaults) checked as one
+	// selection (400, a set that is not the organization's under published
+	// rule sets only 403, a gated shed left with none 400), then whether
+	// the backend enforces the mode (422): a default the backend refuses
+	// is refused, never weakened. The rule sets a gated shed gets are
+	// resolved and written back like the mode (none for any other mode),
+	// split by their winning origin.
+	if !people.AllowsMode(network) {
+		writeNetworkRefusal(w, netrules.ModeNotAllowed(people, network))
 		return
 	}
-	rules, ok := s.resolveNetworkRules(w, caller, rulesSnap, &req, network)
+	rules, orgRules, ok := s.resolveNetworkRules(w, caller, rulesSnap, people, &req, network)
 	if !ok || !s.networkModeSupported(w, network) {
 		return
 	}
 	req.Network = network
 	req.NetworkRules = rules
+	req.NetworkRulesOrganization = orgRules
 	// A gated shed's credentials reach it as gate credentials only (plan 045
 	// P6): a server mount such as ~/.config/gh would put the server's own
 	// credentials in the guest, which the gate passes because they are not
@@ -1004,6 +1028,21 @@ func mapBackendError(err error) (int, string, string) {
 	}
 	if errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		return http.StatusServiceUnavailable, config.ErrNetworkEnforcementUnavailable, err.Error()
+	}
+	// The organization's settings for people (plan 047 §3.3.5). Outside
+	// the settings is a 409 for a start or an assign only; a create is
+	// refused with its own 403s.
+	if errors.Is(err, config.ErrNetworkSettingsUnknownSentinel) {
+		return http.StatusServiceUnavailable, config.ErrNetworkSettingsUnknown, err.Error()
+	}
+	if errors.Is(err, config.ErrNetworkModeNotAllowedSentinel) {
+		return http.StatusForbidden, config.ErrNetworkModeNotAllowed, err.Error()
+	}
+	if errors.Is(err, config.ErrNetworkRulesNotAllowedSentinel) {
+		return http.StatusForbidden, config.ErrNetworkRulesNotAllowed, err.Error()
+	}
+	if errors.Is(err, config.ErrNetworkOutsideSettingsSentinel) {
+		return http.StatusConflict, config.ErrNetworkOutsideSettings, err.Error()
 	}
 	// A cloud backend's refusals. None is a 409: a client reads a 409 on
 	// create as "the shed exists".
