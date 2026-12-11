@@ -704,7 +704,7 @@ Skipped entries (1):
 | `State` | `trusted`, `expired` (the list's trust time ended), `no-copy` (enrolled, no list yet), `not-enrolled` or `enrolment-unusable`, with the reason in brackets |
 | `Trusted until` | The end of the list's trust time; while it is trusted, about how long is left by this machine's clock (the server's state is what counts) |
 | `Last attempt`, `Last error`, `Next attempt` | The last pull, why it failed, and when the next is due (`due now` when none is scheduled) |
-| `Kept copy` | `kept`, `none`, `unused` (the copy found at start failed a check), `not-written` (the last good pull's copy could not be written; the old one was removed) or `stale-on-disk` (a copy that must not be used could not be removed), with why in brackets |
+| `Kept copy` | `kept`, `none`, `unused` (the copy found at start failed a check), `not-written` (the last good pull's copy could not be written; the old one was removed) or `stale-on-disk` (a copy that must not be used could not be removed, or an old copy kept as the only record of the published rules accepted), with why in brackets |
 | `Rules` | The [published rules](network.md#rules-published-by-the-account-service) this server holds, in one of the forms below |
 | `Users` | `SOURCE` is `local` for a local admin, `directory` for a list user, `config` on a server with `auth.users`. A name from the service is quoted |
 | `Skipped entries` | The list's entries the server does not answer for, each quoted with its reason |

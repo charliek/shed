@@ -114,7 +114,10 @@ const (
 	// CopyStale: a copy on disk that must not be used at the next start could
 	// not be removed (CopyError says which, and why): the old copy after a
 	// failed write, the new, unpublished copy after its list was not
-	// published, or a copy whose trust time ended. A restart would bring
+	// published, or a copy whose trust time ended; or an old copy kept on
+	// purpose after a failed write, as the only record on disk of the rules
+	// of version 1 accepted, when their floor marker could not be written
+	// either (it is the floor a restart keeps). A restart would bring
 	// back its list for what remains of its trust time (for one whose trust
 	// time ended: while the clock reads before that end).
 	CopyStale CopyCondition = "stale-on-disk"
@@ -1291,7 +1294,10 @@ func (es enrolState) describe() string {
 // good records a good pull: the copy is written durably, then the list is
 // published. When the copy cannot be written the old one is removed, so a
 // restart cannot bring back a person the new list removed, and the list is
-// published in memory only.
+// published in memory only. The one exception is an old copy that is the
+// only record on disk of the rules of version 1 this server accepted, when
+// the floor marker cannot be written either: it stays (stale), so a
+// restart never goes below it (B1.2).
 //
 // Write, then publish: the rule this order keeps is that the copy on disk is
 // never OLDER than the list published, so no restart brings back a person a
@@ -1321,20 +1327,74 @@ func (r *Runtime) good(seq uint64, start time.Time, d *StateDir, e *Enrolment, p
 		return r.failed(start, &Failure{Step: StepDirectory, Kind: KindBadAnswer, Rules: refusal.Code, Err: refusal})
 	}
 	cond, why := CopyKept, ""
+	// What the old copy holds is decided before it is written over: whether
+	// it is the only record on disk of the rules accepted before this pull,
+	// and then its digest, so that what a failed write left can be told.
+	oldFloor, kept := r.copyFloorLocked()
+	var oldSum *[32]byte
+	if kept {
+		oldSum = r.copySum(d)
+	}
 	data, err := marshalCopy(e, p)
+	disk := copyOnDiskOld
 	if err == nil {
 		err = r.writeCopy(d, data)
+		if err != nil && kept {
+			// A write can fail after its rename (the directory's sync):
+			// the new copy is then on disk. It is taken as written.
+			if disk = r.copyOnDisk(d, data, oldSum); disk == copyOnDiskNew {
+				r.logf("directory: the kept copy's write reported an error (%v), but the new copy is in place on disk: it is kept", err)
+				err = nil
+			}
+		}
 	}
 	// The marker is dealt with before the publication, which carries its
 	// new state: removed when the copy holds the accepted rules, written as
 	// their floor when no copy does (before the old copy is removed).
 	mp := r.markerPlanLocked(d, e, acc, err == nil)
+	keptFloor := false
 	if err != nil {
-		cond, why = r.dropCopy(d, err, "the copy on disk remains")
-		// A floor that could not be written is tried once more now: the
-		// old copy's removal may have freed the space it needs, and the
-		// floor must be on disk before the list is published.
-		r.retryFloorLocked(d, &mp)
+		if kept && floorPending(mp) {
+			// The old copy is the only record on disk of the rules this
+			// server accepted before (B1.2): it is never removed before a
+			// replacement is on disk. The floor is tried once more; if it
+			// is still not written the old copy stays, stale, and a
+			// restart keeps its revision (the new one is lost, never the
+			// floor). The list is published in memory, as for any copy
+			// not written, and the floor's write is tried again at each
+			// pull.
+			r.retryFloorLocked(d, &mp)
+			keptFloor = floorPending(mp)
+		}
+		switch {
+		case keptFloor && disk == copyOnDiskUnknown:
+			// What is on disk is neither the old copy nor the new one (or
+			// cannot be read), and no floor could be written: the pull
+			// fails, nothing is published or removed, and the floor of the
+			// rules held is written as a marker (tried again at each pull)
+			// in case the file is not the old copy.
+			why = fmt.Sprintf("%v; what the copy on disk holds is not known (neither the old copy nor the new one), and the rules marker could not be written: it is left, and revision %d stays in force", err, oldFloor.revision)
+			_ = r.writeMarkerLocked(d, markerFile{
+				Format: MarkerFormat, WrittenAt: r.now().UTC(), Reason: MarkerCopyNotWritten, Issuer: e.Issuer, ClientID: e.ClientID,
+				RulesVersion: oldFloor.version, RulesRevision: oldFloor.revision,
+			}, true)
+			r.mu.Lock()
+			r.copyCond, r.copyErr, r.copyEnd, r.endLogged = CopyStale, why, time.Time{}, ""
+			r.mu.Unlock()
+			r.copyMu.Unlock()
+			r.logStale()
+			return r.failed(start, fmt.Errorf("keeping the copy: %s", why))
+		case keptFloor:
+			cond, why = CopyStale, fmt.Sprintf("%v; the copy on disk remains: it is the only record on disk of the rules revision %d this server accepted, and the rules marker could not be written", err, oldFloor.revision)
+		default:
+			cond, why = r.dropCopy(d, err, "the copy on disk remains")
+			// A floor that could not be written is tried once more now:
+			// the old copy's removal may have freed the space it needs,
+			// and the floor must be on disk before the list is published.
+			// (The old copy was not the only record of a floor: a marker
+			// on disk carries it, or it held none.)
+			r.retryFloorLocked(d, &mp)
+		}
 	}
 	before := r.State()
 	prev, _ := r.held()
@@ -1356,14 +1416,34 @@ func (r *Runtime) good(seq uint64, start time.Time, d *StateDir, e *Enrolment, p
 			err = errors.New("a newer list was published first")
 		}
 		// A copy of a list this server did not publish is removed: the next
-		// start must not prefer it to what this server holds.
+		// start must not prefer it to what this server holds. It replaced
+		// the old copy, so it may be the only record on disk of the rules
+		// the server still holds (its revision is at or above theirs): the
+		// marker is put back and their floor written first, and the copy
+		// is removed only once the floor is on disk; otherwise it stays.
+		undone := false
 		if cond == CopyKept {
-			cond, why = r.dropCopy(d, fmt.Errorf("the list was not published: %w", err), "the new, unpublished copy remains on disk")
+			r.undoMarkerPlanLocked(d, e, mp, CopyNotWritten)
+			undone = true
+			notPublished := fmt.Errorf("the list was not published: %w", err)
+			if r.floorOnDiskLocked() {
+				cond, why = r.dropCopy(d, notPublished, "the new, unpublished copy remains on disk")
+			} else {
+				cond, why = CopyStale, fmt.Sprintf("%v; the new, unpublished copy remains on disk: the rules marker could not be written, and it holds a revision at or above the rules this server holds", notPublished)
+			}
 		}
-		r.undoMarkerPlanLocked(d, e, mp, cond)
 		r.mu.Lock()
-		r.copyCond, r.copyErr, r.copyEnd, r.endLogged = cond, why, time.Time{}, ""
+		if keptFloor {
+			// The old copy, kept as the floor, is the list the server still
+			// holds: its condition stays what it was before this pull.
+			cond = r.copyCond
+		} else {
+			r.copyCond, r.copyErr, r.copyEnd, r.endLogged = cond, why, time.Time{}, ""
+		}
 		r.mu.Unlock()
+		if !undone {
+			r.undoMarkerPlanLocked(d, e, mp, cond)
+		}
 		r.copyMu.Unlock()
 		return r.failed(start, fmt.Errorf("installing the list: %w", err))
 	}

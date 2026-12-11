@@ -791,6 +791,62 @@ func TestRulesMarkerPutBackWhenTheListIsNotPublished(t *testing.T) {
 		svc.dir.setMember(versionZeroMember)
 		refusedRow(t, "version 0 after the restart", again.refresh(t), "rules_refused:revision")
 	})
+	// PR 2 review: the unpublished copy replaced the old one, the only
+	// record of revision 7; when the floor marker cannot be written it is
+	// not removed (its revision, 8, is above the floor), so a restart does
+	// not go below 7.
+	t.Run("the floor not writable", func(t *testing.T) {
+		clock, svc, dir, opsLine, _ := rtSetup(t)
+		var stepBack atomic.Bool
+		var markerFails failSwitch
+		svc.dir.setMember(rulesMember(7, "git.example.test"))
+		srv := startRules(t, svc, dir, opsLine, markerFails.writeMarkerFails, func(rt *Runtime) {
+			write := rt.writeCopy
+			rt.writeCopy = func(d *StateDir, data []byte) error {
+				err := write(d, data)
+				if stepBack.Load() {
+					clock.set(clock.Now().Add(-time.Second))
+				}
+				return err
+			}
+		})
+		goodRow(t, "the first pull", srv.refresh(t))
+		old := copyBytes(t, dir)
+		clock.advance(time.Minute)
+		svc.dir.setMember(rulesMember(8, "git.example.test"))
+		stepBack.Store(true)
+		markerFails.on.Store(true)
+		row := srv.refresh(t)
+		stepBack.Store(false)
+		markerFails.on.Store(false)
+		if row.Status != users.DirectoryRefreshFailed || !strings.Contains(row.Error, "installing the list") {
+			t.Fatalf("the unpublished pull: %+v", row)
+		}
+		if b := copyBytes(t, dir); b == nil || bytes.Equal(b, old) {
+			t.Fatal("the unpublished copy, the only record of the floor, was removed")
+		}
+		if m := markerOn(t, dir); m != nil {
+			t.Fatalf("a marker is on disk: %+v", m)
+		}
+		if st := srv.rt.Status(); st.Copy != CopyStale || !strings.Contains(st.CopyError, "unpublished copy remains") {
+			t.Fatalf("the copy's status: %s, %q", st.Copy, st.CopyError)
+		}
+		if s := srv.snap(); s.Revision != 7 {
+			t.Fatalf("the catalog: %+v", s)
+		}
+		srv.stop()
+		// Past the time the unpublished copy arrived at (the step back
+		// that kept its list from being published).
+		clock.advance(time.Minute)
+		again := startRules(t, svc, dir, opsLine)
+		if st := again.rules(); st.RevisionAccepted != 8 {
+			t.Fatalf("status after a restart: %+v", st)
+		}
+		svc.dir.setMember(versionZeroMember)
+		refusedRow(t, "version 0 after the restart", again.refresh(t), "rules_refused:revision")
+		svc.dir.setMember(rulesMember(6, "git.example.test"))
+		refusedRow(t, "a revision below the floor after the restart", again.refresh(t), "rules_refused:revision")
+	})
 }
 
 // TestRulesStatedZeroIsInert: a runtime stating version 0 (production until
@@ -1074,9 +1130,8 @@ func TestRulesStatusMarkerReasonFollowsTheFlag(t *testing.T) {
 
 // TestRulesFloorRetriedInTheSamePull (S2 repeat review): with the old copy
 // on disk and the disk full, a floor whose first write fails is written
-// again in the same pull, after the old copy's removal frees space, so it
-// is on disk before the list is published, not only at the next turn of
-// the schedule.
+// again in the same pull, before the old copy is removed, so it is on disk
+// before the list is published, not only at the next turn of the schedule.
 func TestRulesFloorRetriedInTheSamePull(t *testing.T) {
 	_, svc, dir, opsLine, _ := rtSetup(t)
 	svc.dir.setMember(rulesMember(7, "git.example.test"))
@@ -1123,5 +1178,139 @@ func TestRulesFloorRetriedInTheSamePull(t *testing.T) {
 	srv.rt.rulesMu.Unlock()
 	if op != markerOpNone {
 		t.Errorf("the marker's write is still pending (op %d)", op)
+	}
+}
+
+// TestRulesFloorKeptWhenTheMarkerCannotBeWritten (PR 2 review): the old
+// copy holds revision 7 and is its only record on disk, and a pull at
+// revision 8 cannot write the floor marker; its copy write fails, and what
+// the failed write left on disk decides:
+//
+//   - the old copy (the write failed before its rename): it is not removed,
+//     byte for byte, stale (status says why); the list is published in
+//     memory, and a restart keeps revision 7;
+//   - the new copy (the write failed after its rename): it is taken as
+//     written, the list published, and a restart keeps revision 8;
+//   - neither: the pull fails, nothing is published or removed, and the
+//     floor of revision 7 is written as a marker at the next try, so a
+//     restart keeps revision 7 even though the file is not a copy.
+//
+// After each restart an answer of version 0, or below the floor, is
+// refused.
+func TestRulesFloorKeptWhenTheMarkerCannotBeWritten(t *testing.T) {
+	notACopy := []byte("not a copy\n")
+	for _, tc := range []struct {
+		name string
+		// left is what the failed write leaves on disk: "old", "new" or
+		// "neither".
+		left string
+		// write is the failing copy write (write: the real one).
+		write func(write func(*StateDir, []byte) error, d *StateDir, data []byte) error
+		// good: the pull is good (else failed, the list not published).
+		good bool
+		// cond is the copy's condition after the pull.
+		cond CopyCondition
+		// floor is the revision a restart keeps.
+		floor uint64
+	}{
+		{"the old copy left", "old", func(_ func(*StateDir, []byte) error, _ *StateDir, _ []byte) error {
+			return errors.New("no space left on device")
+		}, true, CopyStale, 7},
+		{"the new copy left", "new", func(write func(*StateDir, []byte) error, d *StateDir, data []byte) error {
+			if err := write(d, data); err != nil {
+				return err
+			}
+			return errors.New("sync directory: input/output error")
+		}, true, CopyKept, 8},
+		{"neither left", "neither", func(write func(*StateDir, []byte) error, d *StateDir, _ []byte) error {
+			if err := write(d, notACopy); err != nil {
+				return err
+			}
+			return errors.New("sync directory: input/output error")
+		}, false, CopyStale, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, svc, dir, opsLine, ada := rtSetup(t)
+			svc.dir.setMember(rulesMember(7, "git.example.test"))
+			var copyFails, markerFails failSwitch
+			srv := startRules(t, svc, dir, opsLine, markerFails.writeMarkerFails, func(rt *Runtime) {
+				write := rt.writeCopy
+				rt.writeCopy = func(d *StateDir, data []byte) error {
+					if copyFails.on.Load() {
+						return tc.write(write, d, data)
+					}
+					return write(d, data)
+				}
+			})
+			goodRow(t, "the first pull", srv.refresh(t))
+			old := copyBytes(t, dir)
+			if old == nil {
+				t.Fatal("no old copy on disk")
+			}
+			copyFails.on.Store(true)
+			markerFails.on.Store(true)
+			svc.dir.setMember(rulesMember(8, "git.example.test"))
+			row := srv.refresh(t)
+			copyFails.on.Store(false)
+			if tc.good {
+				goodRow(t, "the pull whose copy write failed", row)
+			} else if row.Status != users.DirectoryRefreshFailed || !strings.Contains(row.Error, "is not known") {
+				t.Fatalf("the pull whose copy write left neither: %+v; want a failed pull", row)
+			}
+			onDisk := copyBytes(t, dir)
+			switch tc.left {
+			case "old":
+				if !bytes.Equal(onDisk, old) {
+					t.Fatal("the old copy, the only record of revision 7, was not kept")
+				}
+			case "new":
+				if onDisk == nil || bytes.Equal(onDisk, old) {
+					t.Fatal("the new copy is not on disk")
+				}
+			default:
+				if !bytes.Equal(onDisk, notACopy) {
+					t.Fatalf("the file on disk was changed: %q", onDisk)
+				}
+			}
+			if m := markerOn(t, dir); m != nil {
+				t.Fatalf("a marker is on disk: %+v", m)
+			}
+			st := srv.rt.Status()
+			if st.Copy != tc.cond || (tc.cond == CopyStale && !strings.Contains(st.CopyError, "revision 7")) {
+				t.Fatalf("the copy's status: %s, %q; want %s", st.Copy, st.CopyError, tc.cond)
+			}
+			wantRev := uint64(8)
+			if !tc.good {
+				wantRev = 7
+			}
+			if s := srv.snap(); !s.Received || !s.Trusted || s.Revision != wantRev || srv.owner(ada.fp) != "ada" {
+				t.Fatalf("in this process: %+v; want revision %d held", s, wantRev)
+			}
+			markerFails.on.Store(false)
+			if !tc.good {
+				// The floor's marker is written at the next try.
+				svc.dir.setOutage(true)
+				_ = srv.refresh(t)
+				svc.dir.setOutage(false)
+				if m := markerOn(t, dir); m == nil || m.Reason != MarkerCopyNotWritten || m.RulesRevision != 7 {
+					t.Fatalf("the floor of the rules held, at the next try: %+v", m)
+				}
+			}
+			srv.stop()
+
+			again := startRules(t, svc, dir, opsLine)
+			if st := again.rules(); st.RevisionAccepted != tc.floor {
+				t.Fatalf("status after a restart: %+v; want revision %d accepted", st, tc.floor)
+			}
+			svc.dir.setMember(versionZeroMember)
+			refusedRow(t, "version 0 after the restart", again.refresh(t), "rules_refused:revision")
+			svc.dir.setMember(rulesMember(tc.floor-1, "git.example.test"))
+			refusedRow(t, "a revision below the floor after the restart", again.refresh(t), "rules_refused:revision")
+			svc.dir.setMember(rulesMember(9, "git.example.test"))
+			goodRow(t, "a pull whose copy is written", again.refresh(t))
+			if markerOn(t, dir) != nil || copyBytes(t, dir) == nil {
+				t.Error("the pull whose copy is written did not leave the copy alone on disk")
+			}
+		})
 	}
 }

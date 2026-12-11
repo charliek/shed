@@ -1,6 +1,7 @@
 package directory
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -475,12 +476,88 @@ func floorWritten(acc acceptedRules) string {
 	return fmt.Sprintf("directory: rules marker written (%s, revision %d): no kept copy holds the accepted rules; a restart keeps their revision and people's sheds do not launch then until a good pull", MarkerCopyNotWritten, acc.revision)
 }
 
+// copyFloorLocked reports whether the kept copy on disk may be the only
+// record on disk of the rules accepted before this pull (acc): they are of
+// version 1, the copy on disk is the one found at start or written by a
+// pull (kept, or stale: not removed), and no marker on disk carries them.
+// Such a copy is never removed before a replacement is on disk (the new
+// copy, or the floor). Called before the marker plan. copyMu is held.
+func (r *Runtime) copyFloorLocked() (acc acceptedRules, kept bool) {
+	if r.stated == 0 {
+		return acceptedRules{}, false
+	}
+	r.mu.Lock()
+	cond := r.copyCond
+	r.mu.Unlock()
+	r.rulesMu.Lock()
+	acc, mk := r.rs.acc, r.rs.mk
+	r.rulesMu.Unlock()
+	onDisk := cond == CopyKept || cond == CopyStale
+	return acc, onDisk && acc.version >= 1 && !mk.standsFor(acc)
+}
+
+// floorOnDiskLocked reports whether the rules the server holds need no
+// copy on disk to keep their floor: they are not of version 1, or a marker
+// on disk carries them. copyMu is held.
+func (r *Runtime) floorOnDiskLocked() bool {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	return r.rs.acc.version < 1 || r.rs.mk.standsFor(r.rs.acc)
+}
+
+// copyOnDiskState is what a failed write of the kept copy left on disk.
+type copyOnDiskState int
+
+const (
+	// copyOnDiskOld: the old copy (the write failed before its rename).
+	copyOnDiskOld copyOnDiskState = iota
+	// copyOnDiskNew: the new copy (the write failed after its rename).
+	copyOnDiskNew
+	// copyOnDiskUnknown: neither, or it cannot be read.
+	copyOnDiskUnknown
+)
+
+// copySum is the SHA-256 of the kept copy on disk (nil: there is none, or
+// it cannot be read). copyMu is held.
+func (r *Runtime) copySum(d *StateDir) *[32]byte {
+	b, err := d.ReadFile(CopyFileName, MaxCopyFileSize)
+	if err != nil {
+		return nil
+	}
+	sum := sha256.Sum256(b)
+	return &sum
+}
+
+// copyOnDisk tells what a failed write of data as the kept copy left on
+// disk: the new copy (its bytes), the old one (the digest oldSum, taken
+// before the write), or neither (or it cannot be read). copyMu is held.
+func (r *Runtime) copyOnDisk(d *StateDir, data []byte, oldSum *[32]byte) copyOnDiskState {
+	sum := r.copySum(d)
+	switch {
+	case sum == nil:
+		return copyOnDiskUnknown
+	case *sum == sha256.Sum256(data):
+		return copyOnDiskNew
+	case oldSum != nil && *sum == *oldSum:
+		return copyOnDiskOld
+	}
+	return copyOnDiskUnknown
+}
+
+// floorPending reports whether mp's floor could not be written: it is in
+// memory only.
+func floorPending(mp markerPlan) bool {
+	return mp.next != nil && mp.next.op == markerOpWrite
+}
+
 // retryFloorLocked tries once more, in the same pull, a floor write of mp
-// that failed: after dropCopy, which may have freed the space it needed, so
-// that the floor is on disk before the list is published rather than at
-// the next turn of the schedule. copyMu is held.
+// that failed, so that the floor is on disk before the list is published
+// rather than at the next turn of the schedule: after dropCopy, which may
+// have freed the space it needed, or, when the old copy is the only record
+// of a floor (copyFloorLocked), before the old copy may be removed.
+// copyMu is held.
 func (r *Runtime) retryFloorLocked(d *StateDir, mp *markerPlan) {
-	if mp.next == nil || mp.next.op != markerOpWrite {
+	if !floorPending(*mp) {
 		return
 	}
 	if err := r.putMarker(d, mp.next.data); err != nil {
