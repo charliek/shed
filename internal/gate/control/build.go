@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // StateShed is one running gated shed for BuildSetState: its source IPv4
@@ -98,9 +100,10 @@ func policyBound(p *policy.Policy) int {
 
 // BuildSetState assembles the set_state request id with the given
 // generation for the running gated sheds: it resolves each shed's policy
-// against cfg, budgets it against what is left of MaxMessageBytes before it
-// encodes it, and encodes the whole request. Sheds with the same rule-set
-// names share one resolution and one encoded policy; a shed's own gate
+// from snap (the one snapshot of the rule-set catalog this push reads),
+// budgets it against what is left of MaxMessageBytes before it encodes it,
+// and encodes the whole request. Sheds with the same rule-set names from
+// the same origins share one resolution and one encoded policy; a shed's own gate
 // credentials, values and CA (StateShed.Gate) are attached after it, to
 // that shed's state alone, and count against the limit. As soon as the state
 // would pass the limit it stops, resolving and encoding nothing more, with a
@@ -109,11 +112,13 @@ func policyBound(p *policy.Policy) int {
 //
 // A shed whose policy cannot be resolved is left out (closed) and reported
 // in Unresolved. Two sheds at one address are an error.
-func BuildSetState(cfg *config.ServerConfig, id, generation uint64, sheds []StateShed) (*BuiltState, error) {
-	return buildSetState(cfg.ResolveShedNetworkRules, id, generation, sheds, MaxMessageBytes)
+func BuildSetState(snap *netrules.Snapshot, id, generation uint64, sheds []StateShed) (*BuiltState, error) {
+	auditOff := func(sh *config.Shed) bool { return netrules.AuditOff(snap, sh) }
+	return buildSetState(snap.ResolveShed, auditOff, id, generation, sheds, MaxMessageBytes)
 }
 
-// resolved is one resolution, shared by the sheds with the same names.
+// resolved is one resolution, shared by the sheds with the same key
+// (resolutionKey).
 type resolved struct {
 	pol     policy.Policy
 	raw     json.RawMessage
@@ -121,7 +126,9 @@ type resolved struct {
 	err     error
 }
 
-func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), id, generation uint64, sheds []StateShed, limit int) (*BuiltState, error) {
+// auditOff reports whether the operator's audit is off for a shed's policy
+// (netrules.AuditOff; nil: never), which its resolution key must hold.
+func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), auditOff func(*config.Shed) bool, id, generation uint64, sheds []StateShed, limit int) (*BuiltState, error) {
 	order := slices.Clone(sheds)
 	slices.SortFunc(order, func(a, b StateShed) int { return a.Addr.Compare(b.Addr) })
 	out := &BuiltState{
@@ -143,7 +150,7 @@ func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), 
 		if err != nil {
 			return nil, fmt.Errorf("control: set_state: %s: %w", s.Addr, err)
 		}
-		key := resolutionKey(s.Shed)
+		key := resolutionKey(s.Shed, auditOff != nil && auditOff(s.Shed))
 		r := cache[key]
 		if r == nil {
 			r = &resolved{}
@@ -204,9 +211,43 @@ func buildSetState(resolve func(*config.Shed) (policy.Policy, []string, error), 
 	return out, nil
 }
 
-// resolutionKey is what a shed's resolution depends on besides the config:
-// its rule-set names and which of them were the server's own at create.
-func resolutionKey(sh *config.Shed) string {
-	return sh.NetworkProfile + "\x00" + strings.Join(config.NormalizeRuleNames(sh.NetworkRules), ",") +
-		"\x00" + strings.Join(config.NormalizeRuleNames(sh.NetworkRulesServer), ",")
+// The origins a resolution key gives a stored name: one the shed recorded
+// as the operator's own set (network_rules_server), which never resolves to
+// a set of another origin; one it did not, which resolves to the
+// operator's set or else the built-in one; and one it stored as the
+// organization's (network_rules_organization), which resolves to the
+// published set alone.
+const (
+	keyOperator          = "operator"
+	keyOperatorOrBuiltIn = "operator_or_built_in"
+	keyOrganization      = "organization"
+)
+
+// resolutionKey is what a shed's resolution reads of its record (the
+// snapshot is the same for every shed of one build): its mode, each of
+// its rule-set names with the origin it was stored with, from all three
+// stored lists, and whether the operator's audit is off for it (a bound
+// shed on a server that has received published rules, plan 047 §3.3.7).
+// Two sheds with a name of one spelling from different origins, or with
+// the same names and different audit, never share a resolution. Stored names are not checked on this
+// path (a malformed one gives nothing), so each is quoted whole
+// (strconv.Quote, which keeps every byte apart), never joined with a
+// separator a name could hold.
+func resolutionKey(sh *config.Shed, auditOff bool) string {
+	var b strings.Builder
+	b.WriteString(strconv.Quote(sh.NetworkProfile))
+	if auditOff {
+		b.WriteString(" audit:off")
+	}
+	for _, n := range config.NormalizeRuleNames(sh.NetworkRules) {
+		origin := keyOperatorOrBuiltIn
+		if slices.Contains(sh.NetworkRulesServer, n) {
+			origin = keyOperator
+		}
+		b.WriteString(" " + strconv.Quote(n) + ":" + origin)
+	}
+	for _, n := range config.NormalizeRuleNames(sh.NetworkRulesOrganization) {
+		b.WriteString(" " + strconv.Quote(n) + ":" + keyOrganization)
+	}
+	return b.String()
 }

@@ -90,6 +90,30 @@ var (
 	// a create or start of such a shed is refused rather than run unguarded.
 	ErrNetworkEnforcementUnavailableSentinel = errors.New("network enforcement is unavailable")
 
+	// ErrNetworkSettingsUnknownSentinel is returned when a person's shed may
+	// not be created, started or assigned because the server has received
+	// the organization's published rules and does not know the settings in
+	// force now (its list is not trusted, or the refusal marker exists).
+	// The API answers 503 NETWORK_SETTINGS_UNKNOWN.
+	ErrNetworkSettingsUnknownSentinel = errors.New("the organization's network settings are not known on this server")
+
+	// ErrNetworkOutsideSettingsSentinel is returned when a person's shed is
+	// started or assigned while its network mode or rule sets are outside
+	// the organization's settings for people. The API answers 409
+	// NETWORK_OUTSIDE_SETTINGS.
+	ErrNetworkOutsideSettingsSentinel = errors.New("the shed is outside the organization's network settings")
+
+	// ErrNetworkModeNotAllowedSentinel is returned when a person's create
+	// would get a network mode the organization's settings do not allow.
+	// The API answers 403 NETWORK_MODE_NOT_ALLOWED.
+	ErrNetworkModeNotAllowedSentinel = errors.New("network mode not allowed by the organization's settings")
+
+	// ErrNetworkRulesNotAllowedSentinel is returned when a person's create
+	// names a rule set that is not the organization's while the settings
+	// allow only published rule sets. The API answers 403
+	// NETWORK_RULES_NOT_ALLOWED.
+	ErrNetworkRulesNotAllowedSentinel = errors.New("rule set not allowed by the organization's settings")
+
 	// ErrServerLimitReachedSentinel is returned when a create or start would
 	// pass the remote backend's limits.max_running or limits.max_sheds.
 	ErrServerLimitReachedSentinel = errors.New("server limit reached")
@@ -319,23 +343,45 @@ type Shed struct {
 	// "gated" or "none"), fixed at create. A shed created before network profiles existed
 	// reports "open".
 	NetworkProfile string `json:"network_profile,omitempty" yaml:"network_profile,omitempty"`
-	// NetworkRules are the rule-set names a gated shed was created with,
-	// fixed at create (sorted, each once). The shed stores names, never the
-	// rules: its policy is resolved from the server's config when it starts.
-	// Empty for every other mode.
+	// NetworkRules are the rule-set names a gated shed was created with
+	// that were the operator's or built-in sets (the organization's are in
+	// NetworkRulesOrganization), fixed at create (sorted, each once). The
+	// shed stores names, never the rules: its policy is resolved from the
+	// server's rule sets when it starts. Empty for every other mode.
 	NetworkRules []string `json:"network_rules,omitempty" yaml:"network_rules,omitempty"`
 	// NetworkRulesServer are the names among NetworkRules that were the
 	// server's own sets (network.rule_sets), not built-in ones, when the
 	// shed was created. Such a name resolves only to the server's own set:
 	// if that set is removed, the name gives nothing, never the built-in of
-	// the same name (ResolveShedNetworkPolicy). Kept by the backend in the
+	// the same name (ShedRuleSet). Kept by the backend in the
 	// shed's metadata (network_rules_server); not on the API record.
 	NetworkRulesServer []string `json:"-" yaml:"-"`
-	// NetworkRulesMissing are the names among NetworkRules that the server
-	// no longer has (plan 043 R7): they give the shed nothing. Computed
-	// when a record is reported (the access guard's report step, from the
-	// server's config), never stored; omitted when none is missing.
+	// NetworkRulesOrganization are the rule-set names a gated shed was
+	// created with that were the organization's (published by the account
+	// service), fixed at create (sorted, each once). They are never in
+	// NetworkRules: a name is stored in the list of the origin that gave it
+	// the set. Such a name resolves only to the organization's published
+	// set: once that set is removed, or the list is no longer trusted, the
+	// name gives nothing, never an operator or built-in set of the same
+	// name (plan 047 §3.3.4, plan 043 R7). Kept in the shed's metadata
+	// (network_rules_organization), which a server older than plan 047
+	// ignores: it sees fewer names, never another origin's set.
+	NetworkRulesOrganization []string `json:"network_rules_organization,omitempty" yaml:"-"`
+	// NetworkRulesMissing are the names among NetworkRules and
+	// NetworkRulesOrganization that the server no longer has (plan 043
+	// R7): they give the shed nothing. Computed when a record is reported
+	// (the access guard's report step, from the server's rule-set
+	// catalog), never stored; omitted when none is missing.
 	NetworkRulesMissing []string `json:"network_rules_missing,omitempty" yaml:"-"`
+	// NetworkOutsideSettings says a bound shed is outside the
+	// organization's settings in force, so a start would be refused (plan
+	// 047 §3.3.6, L9). Computed when a record is reported (the access
+	// guard's report step), never stored; omitted otherwise.
+	NetworkOutsideSettings bool `json:"network_outside_settings,omitempty" yaml:"-"`
+	// UserOrigin is where the shed's user came from when it was created
+	// ("local" or "directory", plan 040; "" for a record from before it
+	// that has not been stamped), as the backend stores it. Not on the API.
+	UserOrigin string `json:"-" yaml:"-"`
 	// Isolation is the isolation in force for the shed: "none", "firewall"
 	// (a restricted mode, held by the server host's own firewall) or
 	// "topology" (the isolated profile, held by the network's topology). It
@@ -589,6 +635,18 @@ const (
 	// StatusReasonFirewall (stopped, error): the firewall check was failing
 	// when the server was about to ask the cloud for the VM, so it did not.
 	StatusReasonFirewall = "firewall"
+	// StatusReasonNetworkSettings (stopped): a start was refused at its
+	// launch, just before the server would have asked the account service
+	// for the machine, because the shed is outside the organization's
+	// network settings (plan 047, 409 NETWORK_OUTSIDE_SETTINGS). Set only
+	// on a start.
+	StatusReasonNetworkSettings = "network_settings"
+	// StatusReasonNetworkSettingsUnknown (stopped, error, starting): a
+	// create or start was refused at its launch because the organization's
+	// network settings are not known on this server now (503
+	// NETWORK_SETTINGS_UNKNOWN); a create kept for a later pass (starting)
+	// is sent once they are.
+	StatusReasonNetworkSettingsUnknown = "network_settings_unknown"
 )
 
 // Session represents a tmux session within a shed container.
@@ -929,6 +987,39 @@ type DirectoryStatus struct {
 	// or fingerprint), when every key of every local admin has expired: then
 	// no local admin can log in. Absent otherwise.
 	ExpiredLocalAdmins []string `json:"expired_local_admins,omitempty"`
+	// Rules is the state of the rules the account service publishes.
+	Rules *DirectoryRulesStatus `json:"rules,omitempty"`
+}
+
+// DirectoryRulesStatus is the state of the rules a directory server holds
+// from its account service.
+type DirectoryRulesStatus struct {
+	// State is none (nothing published held), in_force (the trusted list
+	// holds rules), not_trusted (rules received, the list not trusted:
+	// people's sheds do not launch), refused (the last pull was refused for
+	// its rules; the rules kept are enforced) or marker (the refusal marker
+	// exists: people's sheds do not launch).
+	State string `json:"state"`
+	// Revision is the revision of the rules of the trusted list (absent:
+	// none), and Sets how many rule sets they hold.
+	Revision uint64 `json:"revision,omitempty"`
+	Sets     int    `json:"sets"`
+	// RevisionAccepted is the revision this server has accepted (the kept
+	// copy's, or the marker's after a trust end), and RevisionInForce the
+	// one every backend has acknowledged; 0: none.
+	RevisionAccepted uint64 `json:"revision_accepted"`
+	RevisionInForce  uint64 `json:"revision_in_force"`
+	// StatedVersion is the rules version this server states on each pull.
+	StatedVersion int `json:"stated_version"`
+	// Received: this server has received published rules.
+	Received bool `json:"received"`
+	// MarkerReason is the marker's reason (rules_refused:<code>,
+	// trust_ended, or marker_unusable when it cannot be read); absent with
+	// no marker.
+	MarkerReason string `json:"marker_reason,omitempty"`
+	// Refused is the last refusal of a pull for its rules member
+	// (rules_refused:<code>); absent after an accepted pull.
+	Refused string `json:"refused,omitempty"`
 }
 
 // SkippedEntry is one entry of a directory's list that the server does not
@@ -1443,6 +1534,12 @@ type CreateShedRequest struct {
 	// writes the effective list back here, sorted and each once; empty for
 	// every mode but gated.
 	NetworkRules []string `json:"network_rules,omitempty"`
+	// NetworkRulesOrganization are the names among the effective rule sets
+	// whose winning origin is the organization's (published by the account
+	// service). Like Owner it never comes from the wire (json:"-"): the API
+	// server writes it, and the backend stores it beside NetworkRules
+	// (Shed.NetworkRulesOrganization). Empty for every mode but gated.
+	NetworkRulesOrganization []string `json:"-"`
 
 	// Owner and ResolvedMounts are set by the API server after
 	// authorization (json:"-": no caller can set them on the wire). Owner is
@@ -1723,6 +1820,24 @@ const (
 	// ErrNetworkRulesRequired (400) means a gated create named no rule set
 	// on a server with no network.default_rules.
 	ErrNetworkRulesRequired = "NETWORK_RULES_REQUIRED"
+	// ErrNetworkSettingsUnknown (503) means a person's create, start or
+	// assign was refused because the server has received the
+	// organization's published rules and does not know the settings in
+	// force now (its list is not trusted, or the last pull's rules were
+	// refused with none kept).
+	ErrNetworkSettingsUnknown = "NETWORK_SETTINGS_UNKNOWN"
+	// ErrNetworkModeNotAllowed (403) means a person's create would get a
+	// network mode the organization's settings for people do not allow.
+	ErrNetworkModeNotAllowed = "NETWORK_MODE_NOT_ALLOWED"
+	// ErrNetworkRulesNotAllowed (403) means a person's create names a rule
+	// set that is not the organization's while its settings allow only
+	// published rule sets.
+	ErrNetworkRulesNotAllowed = "NETWORK_RULES_NOT_ALLOWED"
+	// ErrNetworkOutsideSettings (409) means a person's shed was started or
+	// assigned while its network mode or rule sets are outside the
+	// organization's settings for people: recreate it. Never a create's
+	// answer (a 409 on create reads as "the shed exists").
+	ErrNetworkOutsideSettings = "NETWORK_OUTSIDE_SETTINGS"
 
 	ErrSnapshotNotFound        = "SNAPSHOT_NOT_FOUND"
 	ErrSnapshotAlreadyExists   = "SNAPSHOT_ALREADY_EXISTS"

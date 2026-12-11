@@ -108,7 +108,7 @@ func (h gcredHost) Close(ctx context.Context, sh *config.Shed) error {
 // fence its seams (called after initFence).
 func (c *Client) initGateCredentials() {
 	store := gatecred.NewStore(func(name string) string { return InstanceDir(c.cfg.InstanceDir, name) })
-	c.gcred = lifecycle.New(store, c.serverCfg, gcredHost{c: c}, log.Printf)
+	c.gcred = lifecycle.New(store, c.serverCfg, c.rules, gcredHost{c: c}, log.Printf)
 	if c.fence == nil {
 		return
 	}

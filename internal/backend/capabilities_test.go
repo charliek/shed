@@ -125,7 +125,7 @@ func TestNetworkModes(t *testing.T) {
 }
 
 func TestCapabilitiesOf(t *testing.T) {
-	local := Capabilities{Mounts: true, Snapshots: true, Reset: true, ImageManagement: true, GuestArch: runtime.GOARCH}
+	local := Capabilities{Mounts: true, Snapshots: true, Reset: true, ImageManagement: true, Assign: true, GuestArch: runtime.GOARCH}
 	fc := local
 	fc.Isolation = IsolationFirewall
 	tests := []struct {

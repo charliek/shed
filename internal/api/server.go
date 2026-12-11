@@ -9,6 +9,7 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/source"
 	"github.com/charliek/shed/internal/users"
@@ -20,8 +21,12 @@ import (
 type Server struct {
 	// backend is always a *backend.Guard (or nil): every call is decided by
 	// the access rule for the principal on the request's context.
-	backend    backend.Backend
-	cfg        *config.ServerConfig
+	backend backend.Backend
+	cfg     *config.ServerConfig
+	// rules is the rule-set catalog: each request that resolves or checks
+	// rule sets takes one Snapshot of it (netrules.Static of cfg until
+	// SetRules).
+	rules      netrules.Catalog
 	sshHostKey string
 	plugins    *plugin.Registry
 	bridge     *plugin.Bridge
@@ -123,25 +128,37 @@ func (s *Server) SetClientCAInfo(fingerprint string, notAfter time.Time) {
 	s.caNotAfter = notAfter
 }
 
+// SetRules gives the server the rule-set catalog its requests read: the one
+// the backends were built with (on a server linked to an account service,
+// the one that carries the published layer), and gives it to the guard,
+// which admits starts and assignments against it. Called once at start-up,
+// before the router serves; NewServer's is the config's alone
+// (netrules.Static).
+func (s *Server) SetRules(c netrules.Catalog) {
+	s.rules = c
+	// The guard admits starts and assignments, and reports records, from
+	// the same catalog.
+	if g, ok := s.backend.(*backend.Guard); ok {
+		g.SetRules(c)
+	}
+}
+
 // NewServer creates a new API server. Every backend call it makes goes
 // through the access guard: b is wrapped in a backend.Guard unless it is one
 // already (shed-server passes the one Guard the SSH server shares).
 func NewServer(b backend.Backend, cfg *config.ServerConfig, sshHostKey string, plugins *plugin.Registry, bridge *plugin.Bridge) *Server {
-	var guarded backend.Backend
-	if b != nil {
-		g := backend.Guarded(b)
-		// A shed record names the rule sets the server no longer has
-		// (network_rules_missing), from this config.
-		g.SetNetworkRulesMissing(cfg.MissingShedNetworkRules)
-		guarded = g
-	}
-	return &Server{
-		backend:    guarded,
+	s := &Server{
 		cfg:        cfg,
+		rules:      netrules.Static(cfg),
 		sshHostKey: sshHostKey,
 		plugins:    plugins,
 		bridge:     bridge,
 	}
+	if b != nil {
+		s.backend = backend.Guarded(b)
+	}
+	s.SetRules(s.rules)
+	return s
 }
 
 // useCommonMiddleware installs the shared middleware stack. RealIP is

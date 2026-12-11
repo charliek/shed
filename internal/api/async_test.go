@@ -678,6 +678,8 @@ func TestSettledErrorKeepsTheRefusalCode(t *testing.T) {
 		{config.StatusReasonLimit, config.ErrServerLimitReached, http.StatusServiceUnavailable},
 		{config.StatusReasonFirewall, config.ErrFirewallCheckFailed, http.StatusServiceUnavailable},
 		{config.StatusReasonCreateFailed, config.ErrBackendError, http.StatusInternalServerError},
+		{config.StatusReasonNetworkSettingsUnknown, config.ErrNetworkSettingsUnknown, http.StatusServiceUnavailable},
+		{config.StatusReasonNetworkSettings, config.ErrNetworkOutsideSettings, http.StatusConflict},
 	}
 	for _, tt := range tests {
 		t.Run(tt.reason, func(t *testing.T) {

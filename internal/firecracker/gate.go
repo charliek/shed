@@ -35,6 +35,10 @@ type gateRunner interface {
 	Open() bool
 	ShedState(addr netip.Addr, sh *config.Shed) (state, reason string)
 	Hold(ctx context.Context) (release func(), err error)
+	// Repush pushes the running gated sheds' state again from a new
+	// snapshot of the catalog (plan 047 §3.3.8), and reports the
+	// generation it holds (Config.Applied).
+	Repush(ctx context.Context)
 	// SetExtraArgs gives the gate other resolvers: a running gate started
 	// with others is replaced.
 	SetExtraArgs(args []string)
@@ -228,17 +232,17 @@ func newGate(c *Client, gateway string, egress gateEgress) gateRunner {
 	gp := c.serverCfg.GatePorts()
 	paths := gatePaths(c.cfg)
 	s, err := supervisor.New(supervisor.Config{
-		ServerName:   c.serverCfg.Name,
-		ServerConfig: c.serverCfg,
-		Binary:       gateBinary(),
-		User:         c.serverCfg.GateUser(),
-		ListenIP:     ip,
-		Ports:        gate.Ports{HTTP: gp.HTTP, TLS: gp.TLS, TCP: gp.TCP, DNS: gp.DNS},
-		SocketPath:   paths.Socket,
-		RecordPath:   paths.Record,
-		AuditPath:    paths.Audit,
-		LogPath:      paths.Log,
-		ExtraArgs:    egress.args(),
+		ServerName: c.serverCfg.Name,
+		Rules:      c.rules,
+		Binary:     gateBinary(),
+		User:       c.serverCfg.GateUser(),
+		ListenIP:   ip,
+		Ports:      gate.Ports{HTTP: gp.HTTP, TLS: gp.TLS, TCP: gp.TCP, DNS: gp.DNS},
+		SocketPath: paths.Socket,
+		RecordPath: paths.Record,
+		AuditPath:  paths.Audit,
+		LogPath:    paths.Log,
+		ExtraArgs:  egress.args(),
 		// The fence holds the gate's traffic for the uid read at start: a
 		// gate under another uid would not be held, so none is started.
 		MayStart: egress.mayStart,
@@ -251,7 +255,10 @@ func newGate(c *Client, gateway string, egress gateEgress) gateRunner {
 		Attach:   c.gcred.Attach,
 		OnHeld:   c.gcred.Held,
 		OnPushed: c.gcred.Pushed,
-		Env:      gateTestEnv(c.serverCfg),
+		// The generation of the rules each acknowledged state was built
+		// from (plan 047 B5).
+		Applied: c.reportRules,
+		Env:     gateTestEnv(c.serverCfg),
 	})
 	if err != nil {
 		log.Printf("Warning: gate: %v; gated sheds cannot run", err)

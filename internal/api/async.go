@@ -109,6 +109,13 @@ func settledError(shed *config.Shed) error {
 		// Nothing was made; the client may try again once the check
 		// passes, exactly as when the request itself is refused.
 		return fmt.Errorf("%w: %s", config.ErrFirewallCheckFailedSentinel, msg)
+	case config.StatusReasonNetworkSettingsUnknown:
+		// The launch recheck found the settings unknown (503, as the
+		// request's own admission answers it).
+		return fmt.Errorf("%w: %s", config.ErrNetworkSettingsUnknownSentinel, msg)
+	case config.StatusReasonNetworkSettings:
+		// The shed is outside the settings (409, as a start answers it).
+		return fmt.Errorf("%w: %s", config.ErrNetworkOutsideSettingsSentinel, msg)
 	}
 	return fmt.Errorf("%w: %s", errSettledNotRunning, msg)
 }

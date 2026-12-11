@@ -28,6 +28,7 @@ import (
 	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/retry"
 	"github.com/charliek/shed/internal/stallwatch"
@@ -45,6 +46,13 @@ var mountRetryBackoffs = []time.Duration{500 * time.Millisecond, 2 * time.Second
 type Client struct {
 	cfg       *config.VZConfig
 	serverCfg *config.ServerConfig
+	// rules is the rule-set catalog the sheds' policies are resolved from
+	// (the network helpers' states, gate credentials, the sets a create
+	// records).
+	rules netrules.Catalog
+	// rulesApplied reports the fan-out generations of the rules this
+	// backend acknowledged (plan 047 §3.3.8; nil: none told).
+	rulesApplied backend.RulesApplied
 
 	mu  sync.Mutex
 	vms map[string]*VM // name -> VM
@@ -101,8 +109,13 @@ type Client struct {
 // startup. nil leaves every delivery not applicable.
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
 
-// NewClient creates a new VZ client.
-func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, bridge *plugin.Bridge) (*Client, error) {
+// NewClient creates a new VZ client whose sheds' rule sets are resolved
+// through rules; applied is told each generation of the rules it
+// acknowledged (nil: no one).
+func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, applied backend.RulesApplied, bridge *plugin.Bridge) (*Client, error) {
+	if rules == nil {
+		return nil, errors.New("vz client: no rule-set catalog")
+	}
 	if runtime.GOARCH != "arm64" {
 		return nil, fmt.Errorf("vz backend currently supports macOS Apple Silicon (arm64) only")
 	}
@@ -110,8 +123,11 @@ func NewClient(cfg *config.VZConfig, serverCfg *config.ServerConfig, bridge *plu
 	client := &Client{
 		cfg:       cfg,
 		serverCfg: serverCfg,
+		rules:     rules,
 		vms:       make(map[string]*VM),
 		credMgr:   vmutil.NewCredentialManager(serverCfg, bridge, string(config.BackendVZ), vmutil.NewHealthTracker()),
+
+		rulesApplied: applied,
 
 		procCmdline: readProcCmdline,
 	}
@@ -283,6 +299,11 @@ func (c *Client) acquireCreateLock(name string) func() {
 // Close closes the client and releases resources.
 func (c *Client) Close() error {
 	c.credMgr.Close()
+	// No re-push of the rules starts after this, and one waiting to retry
+	// ends.
+	if c.fence != nil {
+		c.fence.closeRules()
+	}
 	// The gate-credential work ends first: nothing is asked or applied
 	// after it, and a fail-closed push or close under way (an owner
 	// change) runs to its end before the gate is left to the next server.
@@ -980,8 +1001,10 @@ func metadataToShed(meta *Metadata, ipAddress string) *config.Shed {
 		NetworkProfile: config.EffectiveNetworkProfile(meta.NetworkProfile),
 		Delivery:       config.NewShedDelivery(meta.Delivery, time.Now()),
 
-		NetworkRules:       slices.Clone(meta.NetworkRules),
-		NetworkRulesServer: slices.Clone(meta.NetworkRulesServer),
+		NetworkRules:             slices.Clone(meta.NetworkRules),
+		NetworkRulesServer:       slices.Clone(meta.NetworkRulesServer),
+		NetworkRulesOrganization: slices.Clone(meta.NetworkRulesOrganization),
+		UserOrigin:               meta.UserOrigin,
 	}
 }
 

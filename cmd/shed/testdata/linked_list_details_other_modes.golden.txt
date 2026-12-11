@@ -1,0 +1,38 @@
+Name:           open
+Status:         stopped
+Backend:        -
+Created:        2026-11-11 01:02:03
+Owner:          -
+Server Mounts:  -
+Network:        open
+Warning:        outside the organization's settings for people: recreate it
+
+---
+Name:           isolated
+Status:         stopped
+Backend:        -
+Created:        2026-11-11 01:02:03
+Owner:          -
+Server Mounts:  -
+Network:        isolated
+Warning:        outside the organization's settings for people: recreate it
+
+---
+Name:           none
+Status:         stopped
+Backend:        -
+Created:        2026-11-11 01:02:03
+Owner:          -
+Server Mounts:  -
+Network:        none
+Warning:        outside the organization's settings for people: recreate it
+
+---
+Name:           inside
+Status:         stopped
+Backend:        -
+Created:        2026-11-11 01:02:03
+Owner:          -
+Server Mounts:  -
+Network:        open
+

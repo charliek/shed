@@ -23,6 +23,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/charliek/shed/internal/vmimage/clone"
 	"github.com/charliek/shed/internal/vmutil"
@@ -387,11 +388,14 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 		MountSelection: config.NewShedMountSelection(req.ResolvedMounts, string(net.profile)),
 		NetworkProfile: string(net.profile),
 		// The names alone, for a gated shed only: its policy is resolved
-		// from the server's config when it starts.
+		// from the server's rule-set catalog when it starts.
 		NetworkRules: storedNetworkRules(net.profile, req.NetworkRules),
 		// Which of them are the server's own sets, so removing one never
 		// gives the shed a built-in set of the same name.
-		NetworkRulesServer: b.c.serverCfg.ServerRuleSetNames(storedNetworkRules(net.profile, req.NetworkRules)),
+		NetworkRulesServer: b.c.rules.Snapshot().OperatorNames(storedNetworkRules(net.profile, req.NetworkRules)),
+		// The names the API gave the organization's published sets: they
+		// resolve to those sets alone.
+		NetworkRulesOrganization: storedNetworkRules(net.profile, req.NetworkRulesOrganization),
 		// Every step owed until the create's delivery decides it.
 		Delivery: delivery.NewRecord(),
 	}
@@ -432,6 +436,11 @@ func (b *fcCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 		return nil, fmt.Errorf("failed to create VM: %w", err)
 	}
 
+	// The launch recheck, the gate set up and no VM process yet: a refusal
+	// unwinds the create, the gate's removal included.
+	if err := b.c.admitLaunch(meta, netrules.ActionCreate); err != nil {
+		return nil, err
+	}
 	// Phase/Status emitted by the orchestrator before calling this hook.
 	if err := vm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start VM: %w", err)
@@ -699,11 +708,26 @@ func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 	if err != nil {
 		return nil, fmt.Errorf("failed to create VM: %w", err)
 	}
+	// The launch recheck, the gate set up and no VM process yet: a refusal
+	// unwinds the start, the gate's removal included.
+	if err := b.c.admitLaunch(meta, netrules.ActionStart); err != nil {
+		return nil, err
+	}
 	if err := vm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start VM: %w", err)
 	}
 	b.c.registerStopVMCleanups(cleanup, vm)
 	return fcVMHandle{vm: vm}, nil
+}
+
+// admitLaunch is the launch recheck (plan 047 §3.3.6, ruling B2): under the
+// shed's lifecycle lock, after its gate is set up and immediately before
+// its VM process starts, the shed is admitted again against a fresh
+// snapshot of the catalog the client was built with (netrules.Admit), so a
+// change of the organization's settings since the API admitted it is not
+// missed. A change after this point finds the shed running (L9).
+func (c *Client) admitLaunch(meta *Metadata, act netrules.Action) error {
+	return netrules.Admit(c.rules.Snapshot(), metadataToShed(meta), act)
 }
 
 // errStopVMNotRun is the rollback's "stop VM" result until that cleanup has

@@ -350,6 +350,13 @@ func runServe(cmd *cobra.Command, args []string) error {
 		dirRuntime = rt
 	}
 
+	// The one rule-set catalog the API, the guard and the backend share
+	// (the runtime's on a server linked to an account service, the
+	// config's alone otherwise), and the fan-out of a change of the rules
+	// from the account service to the backend (plan 047 §3.3.8): the
+	// backend is built with its slot's report, and attached once built.
+	rules, rulesFan, rulesSlot := serverRules(cfg, dirRuntime)
+
 	// Initialize the configured backend. backendStateDir is captured
 	// per-backend: the backend's persistent state directory, which holds the
 	// audit log and the credential source bindings.
@@ -389,7 +396,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if fcCfg == nil {
 			fcCfg = config.DefaultFirecrackerConfig()
 		}
-		fcClient, err := firecracker.NewClient(fcCfg, cfg, pluginBridge)
+		fcClient, err := firecracker.NewClient(fcCfg, cfg, rules, rulesSlot.applied, pluginBridge)
 		if err != nil {
 			return fmt.Errorf("failed to create firecracker client: %w", err)
 		}
@@ -405,7 +412,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		if vzCfg == nil {
 			return fmt.Errorf("vz backend enabled but vz config is missing")
 		}
-		vzClient, err := vz.NewClient(vzCfg, cfg, pluginBridge)
+		vzClient, err := vz.NewClient(vzCfg, cfg, rules, rulesSlot.applied, pluginBridge)
 		if err != nil {
 			return fmt.Errorf("failed to create vz client: %w", err)
 		}
@@ -434,7 +441,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 			defer func() { _ = l.Close() }()
 		}
 		auditLog, auditOpened = l, true
-		rb, err := newRemoteBackend(cfg, pluginBridge, session, auditLog)
+		rb, err := newRemoteBackend(cfg, pluginBridge, session, auditLog, rules)
 		if err != nil {
 			return err
 		}
@@ -454,6 +461,12 @@ func runServe(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("unsupported backend type: %s", cfg.DefaultBackend)
 	}
 	defer be.Close()
+	// A backend that pushes no rules (the remote one) acknowledges each
+	// generation at once; on a linked Firecracker or VZ server one that
+	// does not is refused, and the server does not start.
+	if err := rulesSlot.attach(be); err != nil {
+		return err
+	}
 
 	// The credential bus pin: the store of each user's credential source,
 	// in the backend's persistent state directory (beside the audit logs;
@@ -646,7 +659,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// credentials withheld while the list was not trusted (the sheds
 		// adopted above included); then the pulls and the trust watch start,
 		// until shutdown.
-		onPublication(dirUsers, sshServer, gateCreds)
+		onPublication(dirUsers, sshServer, gateCreds, rulesFan)
 		userLookup.StartRefresh(refreshCtx)
 	}
 
@@ -692,6 +705,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// The audit log is handed to both front doors by runFrontDoors, before
 	// either serves.
 	apiServer := api.NewServer(guard, cfg, hostKey, pluginRegistry, pluginBridge)
+	// The API reads the one catalog the backends were built with.
+	apiServer.SetRules(rules)
 	apiServer.SetKeyRefresher(userLookup) // `shed users refresh`, in every mode
 	apiServer.SetDelivery(deliveryService)
 	if clientCA != nil {
@@ -1449,11 +1464,25 @@ func attachAuditLog(l *audit.Log, apiServer *api.Server, sshServer *sshd.Server)
 // users (gc; nil: none, plan 045 P13): a trusted list without a shed's
 // user clears its gate credentials, one not trusted withholds them from
 // the gate (never clears), and a trusted one pushes again those withheld.
-func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager) {
+// A change of its rules (fan; nil: none) starts a generation and asks the
+// backend to push its running gated sheds' state again (plan 047 §3.3.8).
+// The state published before the hook was set (the kept copy, or the rules
+// flags, that the runtime's Load published at start) is told to the
+// fan-out once, so the rules the server enforces from it start a
+// generation and come in force once the backend acknowledged them, even
+// when every pull after a restart is refused and publishes nothing (plan
+// 047 §3.3.8: the restarted backend's first acknowledged push reports the
+// current generation). It is told under the publication lock, as a hook
+// is, and only when no hook was told of the current state: a publication
+// the hook heard first leaves nothing to replay, so no second generation
+// starts for one state. Nothing here blocks.
+func onPublication(rt *directory.Runtime, s *sshd.Server, gc *lifecycle.Manager, fan *rulesFanout) {
 	rt.SetPublicationHook(func(p directory.Publication) {
 		s.CloseConnectionsExcept(p.Has)
 		gc.ListPublished()
+		fan.published(p)
 	})
+	rt.ReplayPublication(fan.published)
 }
 
 // newUserLookup builds the user lookup both front doors ask. With

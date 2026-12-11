@@ -10,6 +10,7 @@ import (
 
 	"github.com/charliek/shed/internal/audit"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote"
 	"github.com/charliek/shed/internal/remote/provider"
@@ -33,9 +34,10 @@ const backendReadyTimeout = 2 * time.Minute
 // (ssh with the server's client key, or the local test link) and the record
 // cache. auditLog (nil: audit off) is the server's audit log, given at
 // construction so that the start-up pass records the sheds it drops whose
-// machines the service deleted. It makes no call to the service; the caller
-// runs Reconcile.
-func newRemoteBackend(cfg *config.ServerConfig, bridge *plugin.Bridge, session service.Session, auditLog *audit.Log) (*remote.Backend, error) {
+// machines the service deleted. rules is the catalog each create's and
+// start's submission to the provider is admitted against (the launch
+// recheck). It makes no call to the service; the caller runs Reconcile.
+func newRemoteBackend(cfg *config.ServerConfig, bridge *plugin.Bridge, session service.Session, auditLog *audit.Log, rules netrules.Catalog) (*remote.Backend, error) {
 	rcfg := cfg.Remote
 	if rcfg == nil {
 		return nil, fmt.Errorf("remote backend enabled but the remote config block is missing")
@@ -100,6 +102,7 @@ func newRemoteBackend(cfg *config.ServerConfig, bridge *plugin.Bridge, session s
 	return remote.New(remote.Options{
 		Config:          rcfg,
 		Server:          cfg,
+		Rules:           rules,
 		Provider:        prov,
 		Links:           links,
 		StateDir:        rcfg.StateDirPath(stateRoot),

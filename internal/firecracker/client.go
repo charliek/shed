@@ -23,6 +23,7 @@ import (
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
 	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/retry"
 	"github.com/charliek/shed/internal/stallwatch"
@@ -42,7 +43,10 @@ var mountRetryBackoffs = []time.Duration{500 * time.Millisecond, 2 * time.Second
 type Client struct {
 	cfg       *config.FirecrackerConfig
 	serverCfg *config.ServerConfig
-	netMgr    *NetworkManager
+	// rules is the rule-set catalog the sheds' policies are resolved from
+	// (the gate's pushes, gate credentials, the sets a create records).
+	rules  netrules.Catalog
+	netMgr *NetworkManager
 
 	mu        sync.Mutex
 	vms       map[string]*VM         // name -> VM
@@ -105,6 +109,11 @@ type Client struct {
 	// gcred is its sheds' gate credentials and CAs (plan 045; nil in a
 	// zero-value Client: none).
 	gcred *lifecycle.Manager
+	// rulesApplied reports the fan-out generations of the rules this
+	// backend acknowledged (plan 047 §3.3.8; nil: none told), and repush
+	// runs the re-pushes the publication hook asks for (RulesChanged).
+	rulesApplied backend.RulesApplied
+	repush       rulesRepush
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
 	// procRoot is where the network policy reads this server's VM processes
@@ -127,8 +136,13 @@ type Client struct {
 // startup. nil leaves every delivery not applicable.
 func (c *Client) SetDelivery(s *delivery.Service) { c.deliverySvc = s }
 
-// NewClient creates a new Firecracker client.
-func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, bridge *plugin.Bridge) (*Client, error) {
+// NewClient creates a new Firecracker client whose sheds' rule sets are
+// resolved through rules, and that reports to applied each fan-out
+// generation of the rules its gate acknowledged (nil: none told).
+func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, rules netrules.Catalog, applied backend.RulesApplied, bridge *plugin.Bridge) (*Client, error) {
+	if rules == nil {
+		return nil, errors.New("firecracker client: no rule-set catalog")
+	}
 	netMgr, err := NewNetworkManager(cfg.BridgeName, cfg.BridgeCIDR, cfg.TAPPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create network manager: %w", err)
@@ -137,6 +151,7 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 	client := &Client{
 		cfg:       cfg,
 		serverCfg: serverCfg,
+		rules:     rules,
 		netMgr:    netMgr,
 		vms:       make(map[string]*VM),
 		usedCIDs:  make(map[uint32]string),
@@ -153,6 +168,8 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, br
 	}
 	client.netpol = newNetworkPolicy(cfg, serverCfg, netMgr.Gateway(), egress)
 	client.gcred = newGateCredentials(client)
+	// Before the gate supervisor is built: it reports to it.
+	client.rulesApplied = applied
 	client.gate = newGate(client, netMgr.Gateway(), egress)
 
 	// Load existing instances to populate CID and IP maps
@@ -393,6 +410,17 @@ func (c *Client) Close() error {
 	closeP9ServerSet(servers)
 
 	c.credMgr.Close()
+	// No re-push starts from here on. One under way is not waited for: a
+	// re-push stuck in a slow set_state (bounded by the gate's
+	// acknowledgement timeout) can outlast the gate supervisor's Close,
+	// which waits CloseWait at most for the supervisor's lock. That is
+	// harmless: the gate keeps whatever state it then holds, as it does
+	// across every stop (plan 043 Q2), and the next server adopts it and
+	// pushes its own. The re-push's report comes only from an acknowledged
+	// state (or a gate verifiably stopped), so it is true whenever it lands;
+	// it only moves the revision in force this process keeps in memory, and
+	// the process's exit ends the re-push.
+	c.closeRepush()
 	// The gate-credential work ends first: nothing is asked or applied
 	// after it, and a fail-closed push or close under way (an owner
 	// change) runs to its end before the gate is left to the next server.
@@ -759,30 +787,32 @@ func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 func metadataToShed(meta *Metadata) *config.Shed {
 	owner, user := config.ShedOwnership(meta.Owner, meta.User)
 	return &config.Shed{
-		Name:               meta.Name,
-		ID:                 meta.ID,
-		Status:             meta.Status,
-		CreatedAt:          meta.CreatedAt,
-		Repo:               meta.Repo,
-		ContainerID:        fmt.Sprintf("fc-%s", meta.Name),
-		Backend:            meta.Backend,
-		IPAddress:          meta.IPAddress,
-		CPUs:               meta.CPUs,
-		MemoryMB:           meta.MemoryMB,
-		PID:                meta.PID,
-		RootfsPath:         meta.RootfsPath,
-		ProjectMounts:      meta.ProjectMounts,
-		LandingDir:         meta.LandingDir,
-		Image:              meta.Image,
-		ImageDigest:        meta.LowerDigest,
-		FromSnapshot:       meta.FromSnapshot,
-		Owner:              owner,
-		User:               user,
-		Mounts:             config.EffectiveMountSelection(meta.MountSelection),
-		NetworkProfile:     config.EffectiveNetworkProfile(meta.NetworkProfile),
-		NetworkRules:       slices.Clone(meta.NetworkRules),
-		NetworkRulesServer: slices.Clone(meta.NetworkRulesServer),
-		Delivery:           config.NewShedDelivery(meta.Delivery, time.Now()),
+		Name:                     meta.Name,
+		ID:                       meta.ID,
+		Status:                   meta.Status,
+		CreatedAt:                meta.CreatedAt,
+		Repo:                     meta.Repo,
+		ContainerID:              fmt.Sprintf("fc-%s", meta.Name),
+		Backend:                  meta.Backend,
+		IPAddress:                meta.IPAddress,
+		CPUs:                     meta.CPUs,
+		MemoryMB:                 meta.MemoryMB,
+		PID:                      meta.PID,
+		RootfsPath:               meta.RootfsPath,
+		ProjectMounts:            meta.ProjectMounts,
+		LandingDir:               meta.LandingDir,
+		Image:                    meta.Image,
+		ImageDigest:              meta.LowerDigest,
+		FromSnapshot:             meta.FromSnapshot,
+		Owner:                    owner,
+		User:                     user,
+		Mounts:                   config.EffectiveMountSelection(meta.MountSelection),
+		NetworkProfile:           config.EffectiveNetworkProfile(meta.NetworkProfile),
+		NetworkRules:             slices.Clone(meta.NetworkRules),
+		NetworkRulesServer:       slices.Clone(meta.NetworkRulesServer),
+		NetworkRulesOrganization: slices.Clone(meta.NetworkRulesOrganization),
+		UserOrigin:               meta.UserOrigin,
+		Delivery:                 config.NewShedDelivery(meta.Delivery, time.Now()),
 	}
 }
 

@@ -477,15 +477,26 @@ func networkForServer(info *config.ServerInfo, serverName, network string) (stri
 // its sets, and a warning naming any the server no longer has (plan 043
 // R7).
 func writeShedRuleSets(out io.Writer, sh config.Shed) {
-	if sh.NetworkProfile != config.NetworkProfileGated {
-		return
+	gated := sh.NetworkProfile == config.NetworkProfileGated
+	if gated {
+		sets := "none (`shed network show` says what it reaches)"
+		if len(sh.NetworkRules) > 0 || len(sh.NetworkRulesOrganization) > 0 {
+			// Both lists, the organization's names marked (a shed of a server
+			// with no account service has only the first, and prints as before).
+			names := slices.Clone(sh.NetworkRules)
+			for _, n := range sh.NetworkRulesOrganization {
+				names = append(names, n+" (organization)")
+			}
+			sets = sdkbootstrap.SafeText(strings.Join(names, ", "))
+		}
+		fmt.Fprintf(out, "Rule Sets:      %s\n", sets)
 	}
-	sets := "none (`shed network show` says what it reaches)"
-	if len(sh.NetworkRules) > 0 {
-		sets = sdkbootstrap.SafeText(strings.Join(sh.NetworkRules, ", "))
+	// Outside the organization's settings is a shed's mode as much as its
+	// rule sets: any mode shows it.
+	if sh.NetworkOutsideSettings {
+		fmt.Fprintln(out, "Warning:        outside the organization's settings for people: recreate it")
 	}
-	fmt.Fprintf(out, "Rule Sets:      %s\n", sets)
-	if len(sh.NetworkRulesMissing) > 0 {
+	if gated && len(sh.NetworkRulesMissing) > 0 {
 		fmt.Fprintf(out, "Warning:        the server no longer has rule set(s) %s: they give the shed nothing\n",
 			sdkbootstrap.SafeText(strings.Join(sh.NetworkRulesMissing, ", ")))
 	}
@@ -699,6 +710,12 @@ type shedJSON struct {
 	// the ones the server no longer has, as the record carries them.
 	NetworkRules        []string `json:"network_rules,omitempty"`
 	NetworkRulesMissing []string `json:"network_rules_missing,omitempty"`
+	// NetworkRulesOrganization are the names among the rule sets that the
+	// organization published, and NetworkOutsideSettings marks a shed
+	// outside the organization's settings (a server linked to an account
+	// service sends them).
+	NetworkRulesOrganization []string `json:"network_rules_organization,omitempty"`
+	NetworkOutsideSettings   bool     `json:"network_outside_settings,omitempty"`
 	// Isolation and Arch are the record's members of the same names, as
 	// `shed --json create` and the API carry them (config.Shed): omitted when
 	// the server sends none.
@@ -716,31 +733,33 @@ func shedListJSON(sheds []listedShed) []shedJSON {
 	result := make([]shedJSON, 0, len(sheds))
 	for _, s := range sheds {
 		sj := shedJSON{
-			Name:                s.shed.Name,
-			ID:                  s.shed.ID,
-			Server:              s.server,
-			Status:              s.shed.Status,
-			StatusReason:        s.shed.StatusReason,
-			CreatedAt:           s.shed.CreatedAt,
-			Backend:             s.shed.Backend,
-			IPAddress:           s.shed.IPAddress,
-			CPUs:                s.shed.CPUs,
-			MemoryMB:            s.shed.MemoryMB,
-			Repo:                s.shed.Repo,
-			PID:                 s.shed.PID,
-			RootfsPath:          s.shed.RootfsPath,
-			ProjectMounts:       s.shed.ProjectMounts,
-			LandingDir:          s.shed.LandingDir,
-			Owner:               s.shed.Owner,
-			User:                s.shed.User,
-			Mounts:              s.shed.Mounts,
-			NetworkProfile:      s.shed.NetworkProfile,
-			NetworkRules:        s.shed.NetworkRules,
-			NetworkRulesMissing: s.shed.NetworkRulesMissing,
-			Isolation:           s.shed.Isolation,
-			Arch:                s.shed.Arch,
-			Delivery:            s.shed.Delivery,
-			Cloud:               s.shed.Cloud,
+			Name:                     s.shed.Name,
+			ID:                       s.shed.ID,
+			Server:                   s.server,
+			Status:                   s.shed.Status,
+			StatusReason:             s.shed.StatusReason,
+			CreatedAt:                s.shed.CreatedAt,
+			Backend:                  s.shed.Backend,
+			IPAddress:                s.shed.IPAddress,
+			CPUs:                     s.shed.CPUs,
+			MemoryMB:                 s.shed.MemoryMB,
+			Repo:                     s.shed.Repo,
+			PID:                      s.shed.PID,
+			RootfsPath:               s.shed.RootfsPath,
+			ProjectMounts:            s.shed.ProjectMounts,
+			LandingDir:               s.shed.LandingDir,
+			Owner:                    s.shed.Owner,
+			User:                     s.shed.User,
+			Mounts:                   s.shed.Mounts,
+			NetworkProfile:           s.shed.NetworkProfile,
+			NetworkRules:             s.shed.NetworkRules,
+			NetworkRulesMissing:      s.shed.NetworkRulesMissing,
+			NetworkRulesOrganization: s.shed.NetworkRulesOrganization,
+			NetworkOutsideSettings:   s.shed.NetworkOutsideSettings,
+			Isolation:                s.shed.Isolation,
+			Arch:                     s.shed.Arch,
+			Delivery:                 s.shed.Delivery,
+			Cloud:                    s.shed.Cloud,
 		}
 		if s.shed.Status == config.StatusRunning {
 			sj.SSH = shedSSHString(s.shed.Name, s.server)

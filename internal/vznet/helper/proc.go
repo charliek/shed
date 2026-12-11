@@ -39,6 +39,19 @@ type Procs interface {
 	WatchExit(pid int, start uint64) (exited <-chan struct{}, stop func(), err error)
 }
 
+// ProcTable reads the process table, read-only: a server ending a helper
+// whose holder does not answer finds the holder's children by their parent
+// (plan 047, ruling B5). SystemProcTable is this platform's.
+type ProcTable interface {
+	// Children are the pids of the processes whose parent is ppid, zombies
+	// left out (darwin: kern.proc.all's e_ppid; Linux: /proc/<pid>/stat
+	// field 4).
+	Children(ppid int) ([]int, error)
+	// Parent is pid's parent pid. ErrNoProcess when the process is gone,
+	// a zombie included.
+	Parent(pid int) (int, error)
+}
+
 // Alive reports whether the process pid with start time start runs.
 func Alive(p Procs, pid int, start uint64) (bool, error) {
 	if pid <= 0 {

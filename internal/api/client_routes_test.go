@@ -671,6 +671,39 @@ func TestClientCreateSetsOwnerAndMounts(t *testing.T) {
 	}
 }
 
+// The organization's rule-set names a create stores are the server's to
+// write (plan 047 §3.3.4): a caller's forged keys reach the backend as
+// nothing, for an admin and for a service client, gated or not.
+func TestCreateForgedOrganizationNamesZeroed(t *testing.T) {
+	be := newClientFakeBackend()
+	_, router := clientTestServer(t, be, defaultTestPolicy())
+	forged := `"network_rules_organization":["staging"],"NetworkRulesOrganization":["staging"],"networkrulesorganization":["staging"]`
+	for _, tt := range []struct {
+		name   string
+		caller *x509.Certificate
+		body   string
+	}{
+		{"admin open", adminLeaf(), `{"name":"box-a",` + forged + `}`},
+		{"admin gated", adminLeaf(), `{"name":"box-b","network":"gated","network_rules":["github"],` + forged + `}`},
+		{"service client", serviceLeaf(testClientName), `{"name":"` + testClientName + `-a",` + forged + `}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if r := do(router, tt.caller, "POST", "/api/sheds", tt.body); r.code != http.StatusCreated {
+				t.Fatalf("create = %d %s", r.code, r.body)
+			}
+		})
+	}
+	got := be.createdSnapshot()
+	if len(got) != 3 {
+		t.Fatalf("backend saw %d creates, want 3", len(got))
+	}
+	for _, req := range got {
+		if req.NetworkRulesOrganization != nil {
+			t.Errorf("%s: the backend was asked to store organization names %v", req.Name, req.NetworkRulesOrganization)
+		}
+	}
+}
+
 func TestAdminCreateMounts(t *testing.T) {
 	be := newClientFakeBackend()
 	_, router := clientTestServer(t, be, defaultTestPolicy())

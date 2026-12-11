@@ -1294,6 +1294,11 @@ func nicArgNames(arg, path string) bool {
 	return found == 1
 }
 
+// StackChildArgs are the stack child's arguments after its executable, as
+// shed-server's holder starts it: what a server that ends a child by its
+// launch record checks its argv against.
+func StackChildArgs() []string { return []string{"vz-net", "stack"} }
+
 // HolderMainOptions are the parts of a holder that are not on its command
 // line.
 type HolderMainOptions struct {

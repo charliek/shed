@@ -49,6 +49,9 @@ type fakeGate struct {
 	holds    int
 	// added is the last record each Add gave, by address.
 	added map[netip.Addr]*config.Shed
+	// onRepush runs in Repush after it records its call (outside the
+	// lock).
+	onRepush func()
 }
 
 func (g *fakeGate) record(s string) {
@@ -130,6 +133,16 @@ func (g *fakeGate) Hold(context.Context) (func(), error) {
 }
 
 func (g *fakeGate) Close() {}
+
+func (g *fakeGate) Repush(context.Context) {
+	g.record("repush")
+	g.mu.Lock()
+	hook := g.onRepush
+	g.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+}
 
 func (g *fakeGate) SetExtraArgs(args []string) { g.record("args " + strings.Join(args, " ")) }
 

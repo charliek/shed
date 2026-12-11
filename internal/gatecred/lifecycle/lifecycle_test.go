@@ -20,6 +20,7 @@ import (
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 var t0 = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -241,7 +242,8 @@ func (e *env) restartServer() {
 		e.logMu = &sync.Mutex{}
 	}
 	mu := e.logMu
-	e.m = New(store, testCfg(), e.host, func(f string, a ...any) {
+	cfg := testCfg()
+	e.m = New(store, cfg, netrules.Static(cfg), e.host, func(f string, a ...any) {
 		mu.Lock()
 		fmt.Fprintf(e.logs, f+"\n", a...)
 		mu.Unlock()
@@ -923,7 +925,8 @@ func TestUnsetOriginFailsClosed(t *testing.T) {
 	e := newEnv(t, config.NetworkProfileGated, "apis")
 	e.replace("github")
 	store := gatecred.NewStore(func(name string) string { return filepath.Join(e.root, name) })
-	m := New(store, testCfg(), e.host, func(f string, a ...any) { fmt.Fprintf(e.logs, f+"\n", a...) })
+	cfg := testCfg()
+	m := New(store, cfg, netrules.Static(cfg), e.host, func(f string, a ...any) { fmt.Fprintf(e.logs, f+"\n", a...) })
 	e.host.m = m
 	if g := m.Attach(e.sh); g != nil && (len(g.Credentials) != 0 || g.Values != nil) {
 		t.Fatalf("with no origin function the push carries %+v", g)
@@ -1929,7 +1932,8 @@ func TestListPublishedNeverWaitsOnTheStore(t *testing.T) {
 		}
 		return filepath.Join(root, name)
 	})
-	m := New(store, testCfg(), &fakeHost{}, nil)
+	cfg := testCfg()
+	m := New(store, cfg, netrules.Static(cfg), &fakeHost{}, nil)
 	stall.Store(true)
 	written := make(chan error, 1)
 	go func() {

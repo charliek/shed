@@ -8,12 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -26,6 +28,49 @@ func newUserTestClient(t *testing.T, instanceDir string) *Client {
 		cfg:     &config.VZConfig{InstanceDir: instanceDir, SnapshotsDir: filepath.Join(instanceDir, "..", "snapshots")},
 		vms:     make(map[string]*VM),
 		credMgr: vmutil.NewCredentialManager(nil, plugin.NewBridge(plugin.NewRegistry(), false), string(config.BackendVZ), vmutil.NewHealthTracker()),
+		// No server config: its catalog is the built-in sets alone.
+		rules: netrules.Static(nil),
+	}
+}
+
+// A gated create records which of its rule-set names are the operator's
+// own sets as the client's rule-set catalog has them (plan 047 S1b), not as
+// any other config does.
+func TestCreateRecordsOperatorSetsFromTheCatalog(t *testing.T) {
+	operator := &config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+		"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
+		"github":  {Allow: []config.RuleEntryConfig{}},
+	}}}
+	asked := []string{"staging", "packages", "github", "staging"}
+	for _, tt := range []struct {
+		name        string
+		catalog     *config.ServerConfig
+		network     string
+		rules, ours []string
+	}{
+		{"the catalog has operator sets", operator, config.NetworkProfileGated, []string{"github", "packages", "staging"}, []string{"github", "staging"}},
+		{"the catalog has none", &config.ServerConfig{}, config.NetworkProfileGated, []string{"github", "packages", "staging"}, nil},
+		{"not gated", operator, config.NetworkProfileOpen, nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := newUserTestClient(t, dir)
+			// The server config has no rule sets: only the catalog does.
+			c.serverCfg = &config.ServerConfig{}
+			c.rules = netrules.Static(tt.catalog)
+			req := config.CreateShedRequest{Name: "box", Network: tt.network, NetworkRules: asked}
+			if _, err := (&vzCreator{c: c}).BuildAndPersistMetadata(context.Background(), req,
+				&vzPreFlight{cpus: 2, memoryMB: 512}, vzUpper{path: filepath.Join(t.TempDir(), "upper.img")}, vzNet{}, backend.NewCleanup()); err != nil {
+				t.Fatalf("BuildAndPersistMetadata: %v", err)
+			}
+			onDisk, err := LoadMetadata(dir, "box")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(onDisk.NetworkRules, tt.rules) || !slices.Equal(onDisk.NetworkRulesServer, tt.ours) {
+				t.Errorf("stored names %v, the operator's %v; want %v, %v", onDisk.NetworkRules, onDisk.NetworkRulesServer, tt.rules, tt.ours)
+			}
+		})
 	}
 }
 

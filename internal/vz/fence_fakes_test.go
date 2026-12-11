@@ -21,6 +21,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vznet/helper"
 )
 
@@ -33,6 +34,14 @@ type fakeProc struct {
 	// diesWith: this process exits when that pid does (a holder with its
 	// vfkit, a child with its holder).
 	diesWith []int
+	// parent is its parent pid (1 once its parent exits, as launchd
+	// adopts it); stopped: SIGSTOPped (frozen).
+	parent  int
+	stopped bool
+	// restarts: a holder that starts a new stack child when one is
+	// killed while it runs (not stopped); restarted records each.
+	restarts  bool
+	restarted []int
 }
 
 // fakeProcs is the process table.
@@ -45,6 +54,11 @@ type fakeProcs struct {
 	fallback helper.Procs
 	// startErr: the pid's start time cannot be read (unverifiable).
 	startErr map[int]error
+	// onArgs runs after each Args answers, without the table's lock (a
+	// process that exits right after its argv was read).
+	onArgs func(pid int)
+	// tableErr: the process table cannot be read (Children).
+	tableErr error
 }
 
 func newFakeProcs() *fakeProcs { return &fakeProcs{procs: map[int]*fakeProc{}, next: 1000} }
@@ -56,6 +70,51 @@ func (p *fakeProcs) spawn(args ...string) int {
 	p.next++
 	p.procs[p.next] = &fakeProc{start: uint64(p.next) * 7, args: args, exit: make(chan struct{})}
 	return p.next
+}
+
+// spawnChild adds a running process whose parent is parent.
+func (p *fakeProcs) spawnChild(parent int, args ...string) int {
+	pid := p.spawn(args...)
+	p.mu.Lock()
+	p.procs[pid].parent = parent
+	p.mu.Unlock()
+	return pid
+}
+
+// Children is the process table's (helper.ProcTable): the live processes
+// whose parent is ppid.
+func (p *fakeProcs) Children(ppid int) ([]int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tableErr != nil {
+		return nil, p.tableErr
+	}
+	var out []int
+	for pid, pr := range p.procs {
+		if pr.parent == ppid && !pr.dead {
+			out = append(out, pid)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func (p *fakeProcs) Parent(pid int) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pr, ok := p.procs[pid]
+	if !ok || pr.dead {
+		return 0, helper.ErrNoProcess
+	}
+	return pr.parent, nil
+}
+
+// frozen: pid is SIGSTOPped.
+func (p *fakeProcs) frozen(pid int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pr, ok := p.procs[pid]
+	return ok && !pr.dead && pr.stopped
 }
 
 func (p *fakeProcs) start(pid int) uint64 {
@@ -84,6 +143,16 @@ func (p *fakeProcs) killLocked(pid int) {
 	}
 	pr.dead = true
 	close(pr.exit)
+	for _, o := range p.procs {
+		if o.parent == pid {
+			o.parent = 1
+		}
+	}
+	if h := p.procs[pr.parent]; h != nil && h.restarts && !h.dead && !h.stopped {
+		p.next++
+		p.procs[p.next] = &fakeProc{start: uint64(p.next) * 7, args: slices.Clone(pr.args), exit: make(chan struct{}), parent: pr.parent}
+		h.restarted = append(h.restarted, p.next)
+	}
 	for other, o := range p.procs {
 		for _, w := range o.diesWith {
 			if w == pid {
@@ -117,6 +186,16 @@ func (p *fakeProcs) StartTime(pid int) (uint64, error) {
 }
 
 func (p *fakeProcs) Args(pid int) ([]string, error) {
+	p.mu.Lock()
+	hook := p.onArgs
+	p.mu.Unlock()
+	if hook != nil {
+		defer hook(pid)
+	}
+	return p.args(pid)
+}
+
+func (p *fakeProcs) args(pid int) ([]string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pr, ok := p.procs[pid]
@@ -173,6 +252,8 @@ type fakeConn struct {
 	// hangStatus: Status blocks until its context ends, then the
 	// connection ends (as a timed-out call on the real client does).
 	hangStatus bool
+	// statusErr: Status fails with it at once (the connection stays up).
+	statusErr error
 	// deadAfterStatus: the connection ends right after a status answer.
 	deadAfterStatus bool
 	statusCalls     atomic.Int32
@@ -205,9 +286,12 @@ type fakeConn struct {
 
 func (c *fakeConn) Identity() helper.Identity { return c.id }
 
+// frozen: the holder is SIGSTOPped, so it answers nothing.
+func (c *fakeConn) frozen() bool { return c.procs != nil && c.procs.frozen(c.id.PID) }
+
 func (c *fakeConn) SetShedState(ctx context.Context, st helper.ShedState) (*helper.ApplyResult, error) {
 	c.mu.Lock()
-	hang, err, inactive, onSet := c.hangState, c.setStateErr, c.inactive, c.onSet
+	hang, err, inactive, onSet := c.hangState || c.frozen(), c.setStateErr, c.inactive, c.onSet
 	c.mu.Unlock()
 	if onSet != nil {
 		onSet()
@@ -273,8 +357,11 @@ func (c *fakeConn) statusLocked() *helper.Status {
 func (c *fakeConn) Status(ctx context.Context) (*helper.Status, error) {
 	c.statusCalls.Add(1)
 	c.mu.Lock()
-	hang := c.hangStatus
+	hang, serr := c.hangStatus || c.frozen(), c.statusErr
 	c.mu.Unlock()
+	if serr != nil {
+		return nil, serr
+	}
 	if hang {
 		<-ctx.Done()
 		c.Close()
@@ -306,7 +393,7 @@ func (c *fakeConn) ReplaceChild(_ context.Context, path string) (*helper.Status,
 	}
 	if c.procs != nil && c.child > 0 {
 		c.procs.kill(c.child)
-		c.child = c.procs.spawn("shed-server", "vz-net", "stack")
+		c.child = c.procs.spawnChild(c.id.PID, "shed-server", "vz-net", "stack")
 		c.procs.link(c.child, c.id.PID)
 	}
 	c.build = "this-build"
@@ -324,6 +411,10 @@ func (c *fakeConn) Stop(ctx context.Context) error {
 	c.mu.Unlock()
 	if err != nil {
 		return err
+	}
+	if c.frozen() {
+		<-ctx.Done()
+		return ctx.Err()
 	}
 	if !noKill && c.procs != nil {
 		c.procs.kill(c.id.PID)
@@ -392,7 +483,7 @@ func (h *fakeHelpers) Launch(ctx context.Context, o helper.LaunchOptions) (fence
 	}
 	argv := helper.HolderArgv(o.Executable, &o)
 	pid := h.procs.spawn(argv...)
-	child := h.procs.spawn("shed-server", "vz-net", "stack")
+	child := h.procs.spawnChild(pid, "shed-server", "vz-net", "stack")
 	h.procs.link(child, pid)
 	c := h.newConn(pid, child, o, argv)
 	if prep != nil {
@@ -521,11 +612,13 @@ func newFenceEnvAt(t *testing.T, root string, srv *config.ServerConfig, procs *f
 		Executable:  "/opt/shed/bin/shed-server",
 		Build:       "this-build",
 		Server:      srv,
+		Rules:       netrules.Static(srv),
 		StopTimeout: 50 * time.Millisecond,
 	})
 	f.inBuild = true
 	f.helpers = helpers
 	f.procs = procs
+	f.table = procs
 	f.signal = func(pid int, sig syscall.Signal) error {
 		e.mu.Lock()
 		e.signals = append(e.signals, fmt.Sprintf("%d:%s", pid, sig))
@@ -533,7 +626,19 @@ func newFenceEnvAt(t *testing.T, root string, srv *config.ServerConfig, procs *f
 		if !procs.alive(pid) {
 			return syscall.ESRCH
 		}
+		if sig == syscall.SIGSTOP || sig == syscall.SIGCONT {
+			procs.mu.Lock()
+			procs.procs[pid].stopped = sig == syscall.SIGSTOP
+			procs.mu.Unlock()
+			return nil
+		}
 		procs.kill(pid)
+		// A holder's signal ends its connection, as its exit closes the
+		// real one. (A holder that exits with its vfkit keeps the fake's:
+		// the teardown tests read a stop answered by such a holder.)
+		if c := helpers.conn(pid); c != nil {
+			c.Close()
+		}
 		return nil
 	}
 	f.scutil = func(context.Context) (string, error) {
@@ -626,6 +731,9 @@ func (e *fenceEnv) startShed(name string) (vfkit int, err error) {
 		return vfkit, err
 	}
 	e.f.started(name, sh.Shed.CreatedAt)
+	// The start's compare of the rules' snapshot (plan 047 §3.3.8), as
+	// restrictedStarted makes it.
+	e.f.startedRules(e.ctx, sh.Shed)
 	e.setRunning(name, vfkit)
 	return vfkit, nil
 }

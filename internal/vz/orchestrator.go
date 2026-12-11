@@ -21,6 +21,7 @@ import (
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vmimage"
 	"github.com/charliek/shed/internal/vmimage/clone"
 	"github.com/charliek/shed/internal/vmutil"
@@ -339,8 +340,10 @@ func (b *vzCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 
 		NetworkRules: rules,
 		// Which of them were the server's own sets (as Firecracker).
-		NetworkRulesServer: b.c.serverCfg.ServerRuleSetNames(rules),
-		GuestMAC:           guestMAC,
+		NetworkRulesServer: b.c.rules.Snapshot().OperatorNames(rules),
+		// The organization's names, apart (as Firecracker).
+		NetworkRulesOrganization: storedNetworkRules(network, req.NetworkRulesOrganization),
+		GuestMAC:                 guestMAC,
 	}
 
 	// Register BEFORE Save: Save's `os.MkdirAll` runs first, so a
@@ -400,7 +403,15 @@ func (b *vzCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 //
 // create is the boot of a create: a gated shed's gate state is readied for
 // its helper's first state (prepareGateBoot), which a create fails on.
+//
+// Immediately before vfkit starts (a restricted shed's helper launched and
+// applied), the shed is admitted again (admitLaunch); a refusal unwinds
+// through cleanup, which tears the helper down.
 func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *backend.Cleanup, create bool) (orchestrator.VMHandle, error) {
+	act := netrules.ActionStart
+	if create {
+		act = netrules.ActionCreate
+	}
 	if restrictedMode(meta.NetworkProfile) {
 		if err := c.prepareGateBoot(ctx, meta, create); err != nil {
 			return nil, err
@@ -408,11 +419,17 @@ func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *b
 		if err := c.prepareRestrictedVM(ctx, meta, vm, cleanup); err != nil {
 			return nil, err
 		}
+		if err := c.admitLaunch(meta, act); err != nil {
+			return nil, err
+		}
 		if err := vm.Start(ctx); err != nil {
 			return nil, fmt.Errorf("failed to start VM: %w", err)
 		}
-		c.restrictedStarted(meta)
+		c.restrictedStarted(ctx, meta)
 		return vzVMHandle{vm: vm}, nil
+	}
+	if err := c.admitLaunch(meta, act); err != nil {
+		return nil, err
 	}
 	if err := vm.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start VM: %w", err)
@@ -421,6 +438,16 @@ func (c *Client) startVM(ctx context.Context, meta *Metadata, vm *VM, cleanup *b
 		return vm.Stop(context.Background())
 	})
 	return vzVMHandle{vm: vm}, nil
+}
+
+// admitLaunch is the launch recheck (plan 047 §3.3.6, ruling B2): under the
+// shed's lifecycle lock, after a restricted shed's helper is set up and
+// immediately before vfkit starts, the shed is admitted again against a
+// fresh snapshot of the catalog the client was built with (netrules.Admit),
+// so a change of the organization's settings since the API admitted it is
+// not missed. A change after this point finds the shed running (L9).
+func (c *Client) admitLaunch(meta *Metadata, act netrules.Action) error {
+	return netrules.Admit(c.rules.Snapshot(), metadataToShed(meta, ""), act)
 }
 
 // FinalizeStartedVM bumps the metadata's Status/PID, re-saves, and

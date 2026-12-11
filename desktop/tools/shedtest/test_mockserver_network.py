@@ -163,3 +163,28 @@ def test_close_lines_never_take_a_place_under_the_limit(nmock):
     # Without a verdict every event matches, close lines included, newest first.
     status, doc = _get(nmock, "/api/sheds/box/network/log?limit=5")
     assert [x["event"] for x in doc["lines"]] == ["decision", "decision", "close", "close", "close"]
+
+
+def test_a_linked_server_answers_with_origins_and_the_new_flags(nmock):
+    # Plan 047: a linked server's sets carry their origin; `outside_settings` and
+    # `ca_missing` appear only when set.
+    nmock.set_network_linked()
+    nmock.set_sheds([{**BOX, "network_rules": ["corp", "models", "staging"]}, dict(PLAIN)])
+    assert _get(nmock, "/api/sheds/box/network") == (200, _fixture("shed-gated-linked.json"))
+    nmock.set_sheds([{**BOX, "network_rules": ["corp"]}, dict(PLAIN)])
+    with nmock._lock:
+        nmock.network_outside_settings.add("box")
+        nmock.network_ca_missing.add("box")
+        nmock.network_fence["box"] = {"state": "closed", "reason": "rules_not_applied"}
+    assert _get(nmock, "/api/sheds/box/network") == \
+        (200, _fixture("shed-gated-outside-settings.json"))
+
+
+def test_a_standalone_mock_sends_no_linked_member(nmock):
+    with nmock._lock:
+        nmock.network_outside_settings.add("box")
+        nmock.network_ca_missing.add("box")
+    status, doc = _get(nmock, "/api/sheds/box/network")
+    assert status == 200
+    assert "outside_settings" not in doc and "ca_missing" not in doc
+    assert all("origin" not in s for s in doc["rule_sets"])

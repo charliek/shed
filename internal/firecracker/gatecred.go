@@ -88,7 +88,7 @@ func (h gcredHost) Close(ctx context.Context, sh *config.Shed) error {
 // newGateCredentials is the client's lifecycle manager.
 func newGateCredentials(c *Client) *lifecycle.Manager {
 	store := gatecred.NewStore(func(name string) string { return InstanceDir(c.cfg.InstanceDir, name) })
-	return lifecycle.New(store, c.serverCfg, gcredHost{c: c}, log.Printf)
+	return lifecycle.New(store, c.serverCfg, c.rules, gcredHost{c: c}, log.Printf)
 }
 
 // GateCredentials is the server's gate-credential lifecycle (shed-server

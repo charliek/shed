@@ -308,9 +308,12 @@ are outside its reach.
   the old copy is removed, so a restart cannot bring back someone the new list
   removed, and the new list is used in memory only (`shed users status`:
   `Kept copy: not-written`). If the old copy cannot be removed either, status
-  shows `stale-on-disk` and the log warns at every pull: this is the one case
-  in which a restart brings back the old list, for what remains of its trust
-  time.
+  shows `stale-on-disk` and the log warns at every pull: a restart then brings
+  back the old list, for what remains of its trust time. The same holds, on
+  purpose, for an old copy that is the only record on disk of the published
+  rules the server accepted when their marker cannot be written either: it
+  is kept, so a restart never goes below its revision
+  ([Rules from the account service](../guides/rules-from-the-account-service.md#limits)).
 - **The trust time** is `auth.directory.trust` counted from when the good
   answer arrived, on the wall clock (a host that sleeps past it stops
   honouring the list when it wakes). From its end the server answers for the

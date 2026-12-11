@@ -51,7 +51,7 @@ the order changes, so a plan or a page that names "step 4" stays right.
 | 1 | One network setting, the gate, restricted modes on Firecracker | 043 | Released in v0.14.1 |
 | 2 | Restricted modes on VZ | 044 | Released in v0.15.0 |
 | 3 | Credentials at the gate, from the desktop app | 045 | Released in v0.15.0 |
-| 8 | Rules from the account service | 047 | Being planned |
+| 8 | Rules from the account service | 047 | Built, release pending |
 | 7 | Credentials at the gate, from the account service | | Not designed |
 | 4 | Service clients at the account service | 046 | Planned. Deferred on 2026-12-10 |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
@@ -151,8 +151,12 @@ clients, and cloud sheds.
 An organisation publishes rule sets, defaults and locks once, through the
 directory contract's `rules` member. Every linked server enforces them.
 
-Done when a rule set published once is enforced on Firecracker and VZ, and on
-cloud machines where a cloud gate exists.
+Built (plan 047), release pending. A rule set published once is enforced on
+Firecracker and VZ: a person's create, start and assign are held to the
+organisation's settings, and a change reaches running gated sheds without a
+restart. See [Rules from the account service](guides/rules-from-the-account-service.md).
+Cloud machines are not covered until a cloud gate exists (see
+[Gated cloud sheds](#gated-cloud-sheds)).
 
 ### 7. Credentials at the gate, from the account service
 
@@ -162,6 +166,18 @@ server it reaches the gate and never the guest. The gate, the placeholder and
 the server's store of values are step 3's. This step adds the account service
 as a second place the values come from. The hosted source moves to
 provision contract v3 here, and v2 is deleted.
+
+Also to look at in this step's discovery:
+
+- Short-lived GitHub tokens minted by the account service (a GitHub App), so
+  no long-lived token is stored anywhere.
+- Version 2 of the credential plugin interface (`provide`), if the hosted
+  source's third contract version needs it.
+- Containers inside a shed trusting the gate's certificate authority, and
+  what a Docker restart needs. Agents that run Docker in a gated shed meet
+  this.
+- Already listed above: a client's policy mount can carry a real token into
+  a gated shed.
 
 Until step 6 the service releases a credential to the gate when the server
 asks, as it releases every stored credential today. Step 6 adds the person's
@@ -287,6 +303,12 @@ proven end to end on the cloud deployment and optional per deployment, so
 that a deployment can turn it off and fall back to `open` and `isolated`.
 Whether it is built before or after step 9 is decided there.
 
+Hardening to look at with it:
+
+- Name constraints and rotation for the gate's certificate authority.
+- A response that echoes request headers returns the held value to the guest
+  (response redaction).
+
 Requirements already recorded:
 
 - A credential is bound to one incarnation of one shed, never to an address
@@ -318,6 +340,27 @@ discovery.
   alone opens nothing on a linked server.
 - **Admin pages at the account service** for service clients, events and
   health, with an admin role separate from a person's own use of sheds.
+
+### Backlog
+
+Items with no step yet.
+
+- **Request IDs in the VZ helper protocol.** Today a status read that times
+  out stops the helper, which fails closed, and a status report can lag a
+  restarted child. Plan 047's push generation is a base for it.
+- **Git over SSH through the gate**, and keys passed as query parameters.
+- **The four accepted limits of plan 045** stay as recorded in the
+  [gate guide](guides/credentials-at-the-gate.md#limits): a rotated value
+  after a server crash; a write already under way when a request is revoked;
+  no HTTP/1.1 head deadline on terminated connections; a `hosts.yml` copied
+  under another name.
+
+### Waiting on other decisions
+
+- **AWS request signing**, with the deferred AWS work.
+- **A desktop editor for gate settings, and the desktop's "gate" badge**,
+  after the rethink of the clients that follows this roadmap.
+- **The phone app's move off token mode**, for the same reason.
 
 ## Firecracker Hardening
 

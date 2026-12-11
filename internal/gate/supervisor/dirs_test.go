@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // passableTempDir is a temporary directory that, with its parent (both
@@ -60,6 +61,7 @@ func TestNewSupervisorMakesNoDirectory(t *testing.T) {
 		RecordPath: filepath.Join(state, "gate.json"),
 		AuditPath:  filepath.Join(state, "gate", "audit.jsonl"),
 		LogPath:    filepath.Join(state, "gate.log"),
+		Rules:      netrules.Static(nil),
 		Logf:       t.Logf,
 	}
 	s, err := New(cfg)

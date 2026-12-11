@@ -28,6 +28,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/remote/provider"
 	"github.com/charliek/shed/internal/remote/provider/service"
@@ -105,6 +106,11 @@ type Options struct {
 	// Server is the whole server config; it supplies service clients'
 	// max_age and the settings provisioning reads. May be nil in tests.
 	Server *config.ServerConfig
+	// Rules is the rule-set catalog each submission that creates or starts
+	// a machine is admitted against (the launch recheck, plan 047 §3.3.6).
+	// nil: the config's alone (netrules.Static of Server), which admits
+	// everything.
+	Rules netrules.Catalog
 	// Provider is the cloud. Required.
 	Provider provider.Provider
 	// Links makes the connection to each guest's agent. Required.
@@ -332,6 +338,9 @@ func New(opts Options) (*Backend, error) {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.Rules == nil {
+		opts.Rules = netrules.Static(opts.Server)
 	}
 
 	fw, err := newFirewallState(opts.Config, opts.FirewallSources, opts.EchoClient)
@@ -628,6 +637,8 @@ func (b *Backend) shedOf(r *state.Record) *config.Shed {
 	shed := r.Shed
 	shed.Backend = config.BackendRemote
 	shed.Owner, shed.User = ownership(r)
+	// Where its user came from, as the record keeps it (not on the API).
+	shed.UserOrigin = r.UserOrigin
 	// A remote shed mounts nothing: its selection is explicitly empty, as on
 	// every backend's record a selection is reported (mount_selection). Set
 	// on the copy only; the stored record carries none.

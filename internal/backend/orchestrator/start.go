@@ -28,6 +28,7 @@ package orchestrator
 
 import (
 	"context"
+	"log"
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
@@ -193,6 +194,10 @@ func StartShed(ctx context.Context, b BackendStarter, req StartRequest) (*config
 	b.SetupCredentials(ctx, meta, vm)
 	b.RunStartupHook(ctx, meta, vm)
 
+	// Written inside the start, before it returns (the request log comes
+	// after the handler returns): plan 047's live case V10 orders a rules
+	// publication against it.
+	log.Printf("start: shed %s is running", meta.Name())
 	cleanup.Commit()
 	return b.ToShedResult(meta), nil
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/charliek/shed/internal/gate/control"
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Host is what the manager needs of a backend.
@@ -60,6 +61,9 @@ type Current struct {
 type Manager struct {
 	store *gatecred.Store
 	cfg   *config.ServerConfig
+	// rules is the rule-set catalog a shed's policy is resolved from (one
+	// snapshot per resolution).
+	rules netrules.Catalog
 	host  Host
 	logf  func(format string, args ...any)
 
@@ -154,13 +158,14 @@ const closeTimeout = 30 * time.Second
 // helper), which outlives the server, keeps the state it holds.
 const closeDrainTimeout = 15 * time.Second
 
-// New returns a manager whose sheds' files are under store.
-func New(store *gatecred.Store, cfg *config.ServerConfig, host Host, logf func(string, ...any)) *Manager {
+// New returns a manager whose sheds' files are under store, resolving their
+// rule sets through rules.
+func New(store *gatecred.Store, cfg *config.ServerConfig, rules netrules.Catalog, host Host, logf func(string, ...any)) *Manager {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{store: store, cfg: cfg, host: host, logf: logf, req: gatecred.NopRequester{},
+	return &Manager{store: store, cfg: cfg, rules: rules, host: host, logf: logf, req: gatecred.NopRequester{},
 		retry: RetryDelays, closeRetry: CloseRetryDelays, withholdRetry: WithholdRetryDelay, drain: closeDrainTimeout,
 		done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		closeBusy: map[string]bool{}, closeAgain: map[string]*config.Shed{},
@@ -295,9 +300,10 @@ func gated(sh *config.Shed) bool {
 	return sh != nil && config.EffectiveNetworkProfile(sh.NetworkProfile) == config.NetworkProfileGated
 }
 
-// rules is sh's policy from its rule sets alone (ok false: none resolves).
-func (m *Manager) rules(sh *config.Shed) (policy.Policy, bool) {
-	pol, _, err := m.cfg.ResolveShedNetworkRules(sh)
+// rulePolicy is sh's policy from its rule sets alone (ok false: none
+// resolves).
+func (m *Manager) rulePolicy(sh *config.Shed) (policy.Policy, bool) {
+	pol, _, err := m.rules.Snapshot().ResolveShed(sh)
 	return pol, err == nil
 }
 
@@ -310,8 +316,31 @@ func (m *Manager) terminates(sh *config.Shed, metas []gatecred.Meta) bool {
 	if len(metas) > 0 {
 		return true
 	}
-	pol, ok := m.rules(sh)
+	pol, ok := m.rulePolicy(sh)
 	return ok && pol.TerminatesAny()
+}
+
+// CAReady reports whether sh has the CA its rules need: false only for a
+// running gated shed whose resolved rule sets terminate a host (a paths or
+// methods rule, policy.TerminatesAny) while the CA store holds no CA for its
+// incarnation (plan 047 §3.3.9). It reads the store's snapshot, never the
+// in-memory Installed flag, which is per boot and reads false for every
+// running shed after a server restart. It takes only the store's lock, so it
+// is safe beside the credential path's own locking. A shed that needs no CA,
+// or whose store cannot be read (nothing to say), is ready.
+func (m *Manager) CAReady(sh *config.Shed) bool {
+	if m == nil || sh == nil || !gated(sh) || sh.Status != config.StatusRunning {
+		return true
+	}
+	pol, ok := m.rulePolicy(sh)
+	if !ok || !pol.TerminatesAny() {
+		return true
+	}
+	st, err := m.store.Snapshot(Inc(sh))
+	if err != nil {
+		return true
+	}
+	return st.HasCA
 }
 
 // Terminates reports whether gated sh's policy terminates a host.
@@ -1373,7 +1402,7 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 		withheld = isGated && st.Withheld
 	}
 	if isGated {
-		pol, resolved = m.rules(sh)
+		pol, resolved = m.rulePolicy(sh)
 	}
 	out := make([]config.ShedGateCredential, 0, len(st.Credentials))
 	for _, c := range st.Credentials {

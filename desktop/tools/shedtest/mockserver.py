@@ -675,6 +675,37 @@ class MockShedServer:
         #: another shed or incarnation than the one asked for (a server bug, or a
         #: name taken again between two reads), which the client must call gone.
         self.network_answer_as: dict[str, dict] = {}
+        #: A server linked to an account service (plan 047): each set carries its
+        #: `origin`, and a status may carry `outside_settings` / `ca_missing`. Off, the
+        #: answers are a standalone server's, byte for byte.
+        self.network_linked = False
+        #: Names of the sets the organisation published (their origin is `organization`).
+        self.network_org_sets: set[str] = set()
+        #: Sheds whose status says `outside_settings` / `ca_missing` (linked only).
+        self.network_outside_settings: set[str] = set()
+        self.network_ca_missing: set[str] = set()
+
+    def set_network_linked(self) -> None:
+        """Answer as a linked server: origins on every set, and the organisation's sets
+        of `rules-linked.json` (`corp`) published beside the others."""
+        doc = json.loads((NETWORK_FIXTURES / "rules-linked.json").read_text())
+        org = {x["name"]: {k: v for k, v in x.items() if k != "origin"}
+               for x in doc["rule_sets"] if x.get("origin") == "organization"}
+        with self._lock:
+            self.network_linked = True
+            self.network_org_sets = set(org)
+            self.network_rule_sets = {**self.network_rule_sets, **org}
+
+    def _network_set_view(self, st: dict) -> dict:
+        out = dict(st)
+        if self.network_linked:
+            if st["name"] in self.network_org_sets:
+                out["origin"] = "organization"
+            elif st.get("built_in"):
+                out["origin"] = "built_in"
+            else:
+                out["origin"] = "operator"
+        return out
 
     def set_network_feature(self, on: bool) -> None:
         """Advertise `network_rules` (a server with the network routes) or not (an older
@@ -739,7 +770,8 @@ class MockShedServer:
         have = [sets[n] for n in names if n in sets]
         missing = [n for n in names if n not in sets]
         if have:
-            out["rule_sets"] = [dict(x) for x in have]
+            with self._lock:
+                out["rule_sets"] = [self._network_set_view(x) for x in have]
         if missing:
             out["missing_rule_sets"] = missing
         if audit:
@@ -747,6 +779,10 @@ class MockShedServer:
         if shed.get("status") == "running":
             out["gate"] = dict(gate) if gate else {"state": "loaded"}
         with self._lock:
+            if self.network_linked and shed["name"] in self.network_outside_settings:
+                out["outside_settings"] = True
+            if self.network_linked and shed["name"] in self.network_ca_missing:
+                out["ca_missing"] = True
             out.update(self.network_answer_as.get("status", {}))
         return out
 

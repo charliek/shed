@@ -19,7 +19,7 @@ func credential(name, placeholder, host string) policy.Credential {
 // part only; each one's credentials, values and CA are its own, and a shed
 // without any keeps the shared encoding byte for byte.
 func TestBuildSetStatePerShedGate(t *testing.T) {
-	cfg := buildCfg()
+	snap := buildSnap()
 	alphaVal := gate.Secret("alpha-value-0123456789")
 	bravoVal := gate.Secret("bravo-value-0123456789")
 	alpha := &ShedGate{
@@ -35,7 +35,7 @@ func TestBuildSetStatePerShedGate(t *testing.T) {
 		Credentials: []policy.Credential{credential("github", "shedgate_cccccccccccccccccccccccccccccccc", "api.example.test")},
 		Values:      &gate.CredentialSet{Keep: true},
 	}
-	b, err := BuildSetState(cfg, 1, 1, []StateShed{
+	b, err := BuildSetState(snap, 1, 1, []StateShed{
 		{Addr: mustAddr("172.30.0.5"), Shed: gatedShed("alpha", "staging"), Gate: alpha},
 		{Addr: mustAddr("172.30.0.6"), Shed: gatedShed("bravo", "staging"), Gate: bravo},
 		{Addr: mustAddr("172.30.0.7"), Shed: gatedShed("charlie", "staging"), Gate: keep},
@@ -98,9 +98,9 @@ func TestBuildSetStatePerShedGate(t *testing.T) {
 
 // The values and the CA count against the message limit (P3).
 func TestBuildSetStateGateCountsBytes(t *testing.T) {
-	cfg := buildCfg()
+	snap := buildSnap()
 	sh := []StateShed{{Addr: mustAddr("172.30.0.5"), Shed: gatedShed("alpha", "staging")}}
-	base, err := buildSetState(cfg.ResolveShedNetworkRules, 1, 1, sh, MaxMessageBytes)
+	base, err := buildSetState(snap.ResolveShed, nil, 1, 1, sh, MaxMessageBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestBuildSetStateGateCountsBytes(t *testing.T) {
 	}
 	sh[0].Gate = &ShedGate{CA: &gate.CAMaterial{Cert: "c", Key: gate.Secret(big)}}
 	var tooLarge *StateTooLargeError
-	if _, err := buildSetState(cfg.ResolveShedNetworkRules, 1, 1, sh, len(base.Message)+1024); !errors.As(err, &tooLarge) {
+	if _, err := buildSetState(snap.ResolveShed, nil, 1, 1, sh, len(base.Message)+1024); !errors.As(err, &tooLarge) {
 		t.Fatalf("a CA past the limit: %v", err)
 	}
 }

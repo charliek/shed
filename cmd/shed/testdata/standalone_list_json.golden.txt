@@ -1,0 +1,1 @@
+[{"name":"g","server":"srv","status":"stopped","created_at":"2026-11-11T01:02:03Z","network_profile":"gated","network_rules":["github","old"],"network_rules_missing":["old"]},{"name":"o","server":"srv","status":"stopped","created_at":"2026-11-11T01:02:03Z","network_profile":"open"}]

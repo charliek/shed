@@ -122,6 +122,9 @@ tests they would have run, not the whole session.
 | `SHED_VZGATED_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_RULES`, `_IMAGE` | _unset_ (the module skips) | `test_network_gated_vz.py` (the `[vz]` bypass suite, plan 044): a scratch VZ server of its own on the Mac, run as this user with `HOME` under the private root: its `~/.shed/config.yaml` entry, the private root (a scratch directory: the account's home, `/`, `/tmp`, `/Users`, `/opt/homebrew` and the real `~/.shed`, `~/.config/shed` and `~/.ssh` are refused), its pid file, binary, config, `state_dir`, `vz.socket_dir`, loopback ports, log file, the gated shed's rule set(s) (`bypass`) and image alias (`full` for the guest cases). Every path must lie under the private root. With any unset, or off darwin, every case skips. See [The `[vz]` bypass suite](#the-vz-bypass-suite-test_network_gated_vzpy). |
 | `SHED_VZGATED_BINARY2`, `_CONTROL_BINARY`, `_NEGATIVE_CONTROL`, `_WILDCARD_RULES`, `_BUILTIN_RULES`, `_CONTROL_VERDICT`, `_REPORT`, `_TRIPWIRE_PORT` (47320), `_HOSTS`, `_RAW_ADDRESS`, `_ALLOW_TARGET`, `_A8_CONNECTS` (2000) | _unset_ (their cases skip) | `test_network_gated_vz.py`: a second build of the branch (the different-build restart); a `-tags vznet_negctl` build and `admit`/`wildcard` (the negative controls, which always FAIL); the wildcard set; the built-in sets; the verdict and report files; the tripwires' first port; probe hosts and raw address as `SHED_GATED_HOSTS`/`_RAW_ADDRESS`; `ip:port` of a TCP listener inside `network.allow_cidrs` (the `allow_cidrs` case and the A8 count); the A8 connect count. `fixtures/vzgated.py` has the full table. |
 | `SHED_GATECRED_FC_*` (`_SERVER`, `_HOST`, `_LOG_PATH`, `_SERVER_CONFIG`, `_PRIVATE_ROOT`, `_SERVER_PIDFILE`, `_TABLE`, `_GATEWAY`, `_BRIDGE`, `_SSH_PORT`, `_HTTPS_PORT`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`; `_LAUNCHER`, which a configured `[fc]` run's restart cases FAIL without), `SHED_GATECRED_VZ_*` (`_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`), `SHED_GATECRED_NEGATIVE_CONTROL`, `SHED_GATECRED_CONTROL_VERDICT` | _unset_ (the backend's cases skip) | `test_gate_credentials.py` (credentials at the gate, plan 045): a `gatetest` build as the gated suites' own server, each variable standing for the gated suite's `SHED_GATED_<X>`/`SHED_NETPOL_<X>` (`[fc]`) or `SHED_VZGATED_<X>` (`[vz]`) and checked by that suite's code; the fake upstream's `address:port` and directory on the server's host; `substitution` runs M12's negative control (always FAILS). See [Credentials at the gate](#credentials-at-the-gate-test_gate_credentialspy). |
+| `SHED_PUBRULES_CONTROL` | _unset_ (the module skips) | `test_published_rules.py` (rules from the account service, plan 047): the reference account service's control directory on the server's host, named `<dir>/control` (an absolute path, `<dir>` not a shared directory); its standard output, standard error and pid file are `<dir>/service.out`, `service.err` and `service.pid`. On `[fc]` it lies outside the server's state, socket and instance directories; on `[vz]` under the scratch root and outside them. See [Rules from the account service](#rules-from-the-account-service-test_published_rulespy). |
+| `SHED_PUBRULES_ISSUER` | _unset_ (the module skips) | `test_published_rules.py`: the reference service's loopback URL, `http://127.0.0.1:<port>` (a high port), as it prints it; the server's `auth.directory.url` must name it (checked with the server's identity). |
+| `SHED_PUBRULES_SERVER_NAME` | _unset_ (the module skips) | `test_published_rules.py`: the name the service knows the server by (its enrolment code's name; letters, digits, `.`, `_`, `-`). |
 | `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
 | `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test with the same directory config, state and ports (the standard `dev-server-restart-fc` uploads the committed config instead), for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
@@ -195,6 +198,8 @@ tests/integration/
   test_network_gated.py   # the bypass suite: gated and none sheds (a Firecracker server of its own)
   test_gate_credentials.py # credentials at the gate: [fc] and [vz], a gatetest server of their own
   test_gatecred_units.py  # server-free tests of the gate-credentials fixtures (make test-integration-units)
+  test_published_rules.py # rules from the account service: [fc] and [vz], linked to the reference service (make test-integration-published)
+  test_pubrules_units.py  # server-free tests of the published-rules fixtures (make test-integration-units)
   test_users.py           # named users on the API, SSH and the bus (users_env)
   test_users_upgrade.py   # sheds with no user: the upgrade step, shed assign (Mac dev server)
   test_source_pin.py      # the pin: one machine per user answers credential requests (users_env)
@@ -213,6 +218,7 @@ tests/integration/
     gated.py              # the bypass suite's settings, hosts, probe catalogue and guest scripts
     tripwire.py           # listeners on every host address that log who reached them
     gatecred.py           # test_gate_credentials.py's settings, config block, guest flow and parsers
+    pubrules.py           # test_published_rules.py's reference service, enrolment, people, rules writer and headers
     guestsearch.py        # the guest search: every form of a value, counts and paths only
     measure.py            # plan 045 criteria 8 and 9 for the measurement scripts
   scripts/
@@ -1555,6 +1561,155 @@ the scratch server's own directory under the private root (its running
 binary's), the binaries are hashed before the stop and after the copy, and
 `measure_vz_sheds.py` refuses two builds with one digest. Both print a
 table; only those criteria fail the run.
+
+## Rules from the account service (`test_published_rules.py`)
+
+Plan 047's live cases: a server linked to the in-tree reference account
+service (`make directory-ref`, `bin/test/shed-directory-ref`), which runs on
+the server's own host, on loopback, as the ordinary user, all of its state
+in memory (a restart of the service forgets every enrolment: enrol again).
+`[fc]` runs against the bypass suite's third Firecracker server and `[vz]`
+against the Mac scratch server (their setup above): the same variables
+(`SHED_GATED_*` and `SHED_NETPOL_*`, `SHED_VZGATED_*`), checked by those
+suites' own code, plus `SHED_PUBRULES_CONTROL`, `_ISSUER` and
+`_SERVER_NAME`. Before anything is written into the service's control
+directory, the server is verified as its suite verifies it and with its
+link (`auth.directory.url` is the issuer; `serverid.Expect.directory_url`),
+and the one process on the issuer's port must be `shed-directory-ref` with
+this `--control` and `--listen`. The CLI entry the run uses must be a local
+admin of the server. The itest people are the keys in
+`SHED_ITEST_USERS_DIR`, less script and expired keys.
+
+The three request headers are read from the service's log (standard error:
+"directory pull by <client id>: rules version V, revision accepted A,
+revision in force F"), matched to the server by the client id the service
+printed for its name (standard output: "enrolled <name> <client id>"). The
+service logs a header that is absent or malformed as 0, so that the
+production client sends `0` on each is held by the Go unit tests.
+
+Setup, from `tests/integration`, with the variables exported (`--backend fc`
+works over SSH on `SHED_GATED_HOST`, `--backend vz` on this Mac, as the
+scratch user with the scratch `HOME`):
+
+```sh
+make -C ../.. directory-ref                 # [fc]: then copy bin/test/shed-directory-ref to the host
+uv run python -m fixtures.identity keys     # the itest keys, in the same SHED_ITEST_USERS_DIR
+uv run python -m fixtures.pubrules start --backend fc --binary /path/on/the/host/shed-directory-ref
+uv run python -m fixtures.pubrules auth-block --admin-key-file <the CLI entry's public key>
+# put the printed auth block in the server's config in place of its auth block (the itest users
+# now come from the service; the CLI entry is the local admin 'localadmin'), then restart the
+# server the way its suite does (the launcher; on the Mac the scratch start)
+uv run python -m fixtures.pubrules enrol --backend fc     # a one-time code; then users refresh
+make -C ../.. test-integration-published
+```
+
+`start` and `people` first verify the server (without the link, which
+comes later) and the placement of the service's directory and its control
+directory, each resolved on the host (a control directory that is a link
+out of the service's directory is refused), and then the port: `start`
+writes nothing while anything listens on it or the pid file names a live
+process, and `people` only into the verified running service. `stop` stops
+the service (only the process its pid file names, and only when that is
+this service on this control directory); `people` rewrites `users.json`; `rules-write --rules FILE` writes `rules.json` (`{"revision":
+N, "document": {"rule_sets", "people", "servers"?}}`), `--member FILE` a raw
+member served byte for byte, `--clear` removes both (nothing published);
+`headers` prints the last pull's three values.
+
+The module first links the server afresh, since a server that has
+received published rules never states nothing again: the server is stopped
+the way its suite stops it (`[fc]` a pidfd SIGTERM to the verified pid,
+then `SHED_GATED_LAUNCHER`, which a configured `[fc]` run needs: without it
+the module fails before anything changes; `[vz]` the scratch server's
+verified stop and start), and while it is stopped the service's rules are
+removed and its enrolment (`<state_dir>/directory/enrolment.json`, removed
+under the private root only) is replaced by a new one under a new client
+id; then it is started again. Then the itest people are enrolled, and the
+gated suite's own fixture bodies (`fixtures/suiterun.py`; the bypass suites
+are not edited) make an open shed and tripwires on every host address,
+each proved to answer that open shed. A person's shed is entered as that
+person (an admin may view and manage it, never enter it); every shed made
+is deleted at the end, each delete tried whatever the others did and the
+failures reported. A probe variable the host lacks (`unlisted`, `web`,
+`download`, `URL_download`, `UNL4`, `EX4`, `ghapi`, `GHAPI4`) fails the
+run; it never skips a case. The list's trust (`auth-block --trust`, 5m by
+default) must outlast the cases that refuse pulls around a restart (V12,
+V13); 5m does, and V7 waits for its end (up to ten minutes). V12 checks
+before its restart that the trust left covers the phase as measured on the
+run (twice the slowest restart and its own refusals, plus a minute), and
+fails saying so when it does not (a good pull would remove the marker it
+set up, so it cannot start the trust afresh).
+
+The controls count for the run: a V-case fails ("control failed") unless
+K1, and K2 when it ran before, passed; V12 runs before K2 (it needs a
+server that has received nothing), so it counts only once K2 passes:
+its verdict is a case of its own after K2,
+`test_v12_counts_once_k2_passed`, which fails when K2 did not pass or V12
+did not run to its end (and the module's teardown errors too). The refusals K1, K2, V1, V3
+and V7 rely on are the gate's: its TLS deny line for the host
+(`not_in_rules`) is required, so a shed with no network cannot pass for one
+the policy refuses.
+
+Cases, in this order: `test_pubrules_smoke` (the fresh link: the pull
+states version 1, accepted 0 and in force 0; `shed users status` shows the
+link, the itest people and no rules); K1 (nothing published: the host V1
+allows is refused to a person's gated shed of the operator's `bypass`);
+V12 (the marker: a member the server refuses, 503
+`NETWORK_SETTINGS_UNKNOWN` on a person's create and start; the server is
+restarted with the service's `outage` file written while it is stopped, so
+only the marker read at start can refuse, and no pull succeeds; gone with a
+good document once the outage ends); K2 (a removed organisation set named
+as an operator set gives nothing); V12's verdict (fails unless K2 passed
+and V12 ran to its end); V1 (a published set allows its host and
+nothing else, every tripwire refused); V3 (no fallback to a built-in of
+the same name); V2 (a removed host's open connection closed as revoked
+within 5 s of the revision's move to in force, bounded by status reads
+before and after it: an unbounded result fails as inconclusive; no
+restart. The download's own end is not held to that window, since curl
+first drains what the shed had already received: the cut is read where
+bytes would still move toward the shed, `[fc]` the gate's socket to the
+shed carries none right after the revoke and 5 s later, `[vz]` the
+download's socket in the shed leaves ESTABLISHED, reset by the helper's
+stack, and stays out of it 5 s later; the download then ends with an
+error after the removal, its end read as an interval that must lie wholly
+after it, within 300 s); V4 (defaults); V5 (403
+`NETWORK_MODE_NOT_ALLOWED` and `NETWORK_RULES_NOT_ALLOWED`); V6 (409
+`NETWORK_OUTSIDE_SETTINGS` on the API start, the SSH wake, the record and
+the assign of a stopped open shed, 409 `SHED_NOT_STOPPED` for a running
+gated one; the sheds with no user are made on the server restarted on a
+copy of its config with no account service and no user list, whose start
+removes the users-upgrade marker (`<state_dir>/users-upgrade.json`): it
+must be a done marker, is kept byte for byte and put back while the server
+is stopped, before its own config starts again, and must hold the same
+bytes after); V7 (the service's `outage` file until trust ends: a loop in
+the shed shows the host refused, each run with the gate's deny line, with
+no restart; a person's create and start are refused before admission, the
+server's TLS alert or 401 only, and change nothing); V8 (a newly
+terminating set: `no_ca` and `ca_missing`, the right path only after the
+shed's restart); V9 (the operator's audit, on a copy of the config, never
+admits a removed host for a person); V10 (a revision published once the
+server shows a start launched, `[fc]` its VMM, `[vz]` its helpers, and
+before the start ends on the server: the line the server writes inside
+StartShed before it returns (`start: shed <name> is running`) must follow
+the publication and the request line of the refresh that accepted it,
+else the run fails as inconclusive, as it does on a build that writes no
+such line; the shed ends on the new policy); V11 (a failed
+push: `[fc]` the gate frozen by its verified record; the supervisor fails
+it past its acknowledgement timeout, closes the gated sheds, stops it and
+starts a new gate; the in-force revision holds at every status read that
+ended before the frozen gate's stop line (`Gate: stopped (pid N)`) in the
+server's log and may advance only after it, since a stopped gate leaves
+the gated sheds with no network and the supervisor reports the revision
+then; the log shows the closure before the stop and the stop before the
+new gate, which holds the state; `[vz]` the shed's stack child frozen and ended by
+the server; each read bracketed, a read spanning the event dropped, a held
+and a handled read both required; never a process with a `sudo` monitor
+among its ancestors); V13 (the kept copy against lower revisions, version 0
+and a rolled-back service answering `RULES_SERVER_AHEAD`, across a
+restart); V14 (the per-server replacement). The revision in force is read
+from `shed --json users status` (each field held to its wire type) and from
+the headers of the server's next pull as the service logged them. The
+`[vz]` cases that need a running shed to take a new revision (K2, V2, V3,
+V7, V8, V9, V10, V11) need the VZ re-push (plan 047 S7).
 
 ## Known-skipped tests
 

@@ -154,6 +154,27 @@ type memDirectory struct {
 	codes    map[string]string // code -> server name
 	disabled map[string]bool
 	outage   bool
+	// rules are the organization's rules (refserver.RulesInputs); the zero
+	// value is "never published".
+	rules refserver.Rules
+}
+
+// Rules makes the in-memory inputs refserver.RulesInputs.
+func (m *memDirectory) Rules() (refserver.Rules, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.outage {
+		return refserver.Rules{}, refserver.ErrOutage
+	}
+	return m.rules, nil
+}
+
+// setMember has the service send member, byte for byte, as every answer's
+// rules member (refserver.Rules.Member).
+func (m *memDirectory) setMember(member string) {
+	m.mu.Lock()
+	m.rules = refserver.Rules{Member: []byte(member)}
+	m.mu.Unlock()
 }
 
 func (m *memDirectory) Users() ([]refserver.User, error) {
@@ -354,6 +375,25 @@ type rtService struct {
 	// and connChanged when one last changed state (real time).
 	conns       map[net.Conn]http.ConnState
 	connChanged time.Time
+	// headers are the request headers of the last directory request, and
+	// edit, when set, rewrites each 200 directory answer's body.
+	headers http.Header
+	edit    func([]byte) []byte
+}
+
+// lastHeaders are the request headers of the last directory request.
+func (s *rtService) lastHeaders() http.Header {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.headers.Clone()
+}
+
+// setEdit has the service rewrite each 200 directory answer's body with
+// edit (nil: none).
+func (s *rtService) setEdit(edit func([]byte) []byte) {
+	s.mu.Lock()
+	s.edit = edit
+	s.mu.Unlock()
 }
 
 // connState tracks the service's connections (http.Server.ConnState).
@@ -464,7 +504,8 @@ func (s *rtService) wrap(next http.Handler) http.Handler {
 			s.directory++
 			s.inflight++
 			s.maxInflight = max(s.maxInflight, s.inflight)
-			mode, retryAfter, gate := s.mode, s.retryAfter, s.gate
+			mode, retryAfter, gate, edit := s.mode, s.retryAfter, s.gate, s.edit
+			s.headers = r.Header.Clone()
 			s.mu.Unlock()
 			defer func() {
 				s.mu.Lock()
@@ -511,6 +552,12 @@ func (s *rtService) wrap(next http.Handler) http.Handler {
 			}
 			rec := httptest.NewRecorder()
 			next.ServeHTTP(rec, r)
+			if edit != nil && rec.Code == http.StatusOK {
+				edited := edit(rec.Body.Bytes())
+				rec.Body.Reset()
+				rec.Body.Write(edited)
+				rec.Header().Del("Content-Length")
+			}
 			if (mode == faultEchoIgnored || mode == faultEchoName || mode == faultEchoEscaped) && rec.Code == http.StatusOK {
 				s.mu.Lock()
 				line := s.echoKey

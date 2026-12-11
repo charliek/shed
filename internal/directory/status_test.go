@@ -28,6 +28,8 @@ func TestUsersStatusInTheAPIsTerms(t *testing.T) {
 		Copy: CopyStale, CopyError: "removing it failed",
 		Users:   []StatusUser{{Name: "ada", Admin: true, Source: UserDirectory}, {Name: "ops", Admin: true, Source: UserLocal}},
 		Skipped: []Skip{{Name: "ops", Reason: SkipLocalAdminName}, {Name: "", Reason: SkipMalformed}},
+		Rules: RulesStatus{State: RulesMarker, Revision: 6, Sets: 3, RevisionAccepted: 7, RevisionInForce: 5, StatedVersion: 1,
+			Received: true, MarkerReason: MarkerTrustEnded, Refused: "rules_refused:entry"},
 	}
 	want := config.UsersStatusResponse{
 		Source: config.UsersSourceDirectory,
@@ -41,6 +43,8 @@ func TestUsersStatusInTheAPIsTerms(t *testing.T) {
 				{Name: "ops", Reason: "local-admin-name", Description: skipWords(SkipLocalAdminName)},
 				{Name: "", Reason: "malformed", Description: skipWords(SkipMalformed)},
 			},
+			Rules: &config.DirectoryRulesStatus{State: "marker", Revision: 6, Sets: 3, RevisionAccepted: 7, RevisionInForce: 5,
+				StatedVersion: 1, Received: true, MarkerReason: "trust_ended", Refused: "rules_refused:entry"},
 		},
 		Users: []config.UserStatus{
 			{Name: "ada", Admin: true, Source: config.UserFromDirectory},

@@ -33,6 +33,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vznet/helper"
 )
 
@@ -114,6 +115,9 @@ type fenceConfig struct {
 	Executable string
 	Build      string
 	Server     *config.ServerConfig
+	// Rules is the rule-set catalog a gated shed's policy is resolved from
+	// (one snapshot per state built).
+	Rules netrules.Catalog
 	// StopTimeout is how long a graceful stop waits for vfkit.
 	StopTimeout time.Duration
 }
@@ -178,6 +182,26 @@ type fenceEntry struct {
 	keepShed *config.Shed
 	keepGate *control.ShedGate
 	keepGen  uint64
+	// rules is the catalog snapshot the state of generation gen was built
+	// from, and noneSent says that state is none's (plan 047 §3.3.8).
+	rules    rulesStamp
+	noneSent bool
+	// quarantined: a push of the rules from the account service did not
+	// apply to this gated shed (plan 047 §3.3.8, A11), so every state built
+	// for it is none's and no other push (the watch's, a gate credential's,
+	// an adoption's) restores its mode. A later successful push of the
+	// rules, or a restart (a new entry), clears it. Under the shed's
+	// lifecycle lock.
+	quarantined bool
+	// valuesGone: the helper may store none's state (a quarantine's), which
+	// holds no gate credentials' values, so a state that asks it to keep
+	// them would keep none: such a state carries an empty list instead
+	// (refused until the values come again; Held asks for them). A stored
+	// state with a list of values clears it.
+	valuesGone bool
+	// rulesWhy is the last reason the rules could not be applied, logged
+	// once while it stays the same.
+	rulesWhy string
 }
 
 // fence is the server's VZ fence.
@@ -189,6 +213,7 @@ type fence struct {
 
 	helpers     fenceHelpers
 	procs       helper.Procs
+	table       helper.ProcTable
 	signal      func(pid int, sig syscall.Signal) error
 	scutil      func(ctx context.Context) (string, error)
 	shedInfo    func(name string) (*fenceShed, error)
@@ -204,7 +229,11 @@ type fence struct {
 	verifyTimeout time.Duration // a process's wait to be verified gone
 	startDeadline time.Duration // the holder's own no-orphan deadline
 	retryEvery    time.Duration // the watch's retry of kept teardowns
-	resolverEvery time.Duration // the watch's resolver read (V11: 30 s)
+	// rulesRetryEvery is the rules fan-out's retry of the sheds it could
+	// not finish (plan 047 §3.3.8: the watch's 5 s; its own, so tests set
+	// it alone).
+	rulesRetryEvery time.Duration
+	resolverEvery   time.Duration // the watch's resolver read (V11: 30 s)
 
 	mu            sync.Mutex
 	entries       map[string]*fenceEntry
@@ -239,6 +268,13 @@ type fence struct {
 	// gateEnv is added to each helper's environment (the gatetest
 	// build's settings, plan 045 G16; nothing in a release).
 	gateEnv []string
+
+	// rulesApplied reports the generations of the rules from the account
+	// service this fence acknowledged (backend.RulesApplied; nil: no one
+	// is told), and rulesRun is its fan-out (plan 047 §3.3.8). Set once by
+	// the client before the fence is used.
+	rulesApplied func(gen uint64)
+	rulesRun     fenceRules
 }
 
 // newFence returns a fence with the production seams; the caller sets the
@@ -250,21 +286,24 @@ func newFence(cfg fenceConfig) *fence {
 		inBuild: config.VZFenceInBuild,
 		helpers: systemHelpers{procs: procs},
 		procs:   procs,
+		table:   helper.SystemProcTable(),
 		signal:  func(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) },
 		scutil:  runScutilDNS,
 		logf:    log.Printf,
 		now:     time.Now,
 
-		policyTimeout: 5 * time.Second,
-		launchTimeout: 10 * time.Second,
-		adoptTimeout:  2 * time.Second,
-		verifyTimeout: 2 * time.Second,
-		startDeadline: 30 * time.Second,
-		retryEvery:    5 * time.Second,
-		resolverEvery: 30 * time.Second,
+		policyTimeout:   5 * time.Second,
+		launchTimeout:   10 * time.Second,
+		adoptTimeout:    2 * time.Second,
+		verifyTimeout:   2 * time.Second,
+		startDeadline:   30 * time.Second,
+		retryEvery:      5 * time.Second,
+		rulesRetryEvery: 5 * time.Second,
+		resolverEvery:   30 * time.Second,
 
 		entries:    map[string]*fenceEntry{},
 		unreadable: map[string]string{},
+		rulesRun:   fenceRules{kick: make(chan struct{}, 1)},
 	}
 }
 
@@ -509,7 +548,7 @@ func (f *fence) launch(ctx context.Context, sh *fenceShed) error {
 	}
 
 	ups, rev := f.upstreamsNow(ctx)
-	st, policyErr, g := f.buildStateGate(sh.Shed, 1, ups)
+	st, policyErr, g, stamp := f.buildStateGate(sh.Shed, 1, ups, false)
 	if policyErr != "" {
 		f.logf("ERROR: vz-net: shed %s: %s; it is given none's state (it reaches nothing)", name, policyErr)
 	}
@@ -563,6 +602,7 @@ func (f *fence) launch(ctx context.Context, sh *fenceShed) error {
 	}
 	f.mu.Lock()
 	e.gen, e.policyErr, e.upRev = st.Generation, policyErr, rev
+	e.rules, e.noneSent = stamp, st.Mode == helper.ModeNone
 	if res != nil {
 		e.apply = res
 	}
@@ -1252,55 +1292,70 @@ func (f *fence) ctlSilent(rec *fenceRecord) error {
 // ---------------------------------------------------------------------------
 
 // buildState is the state for sh at gen: its mode, the rule sets resolved
-// from the current config as Firecracker resolves them (gated), the audit
+// from a snapshot of the rule-set catalog as Firecracker resolves them
+// (gated), the audit
 // switch, allow_cidrs (isolated only) and the resolvers. A gated policy that
 // cannot be resolved, or an unknown stored mode, gives none's state and says
 // why (policyErr): a shed is never given less than its mode refuses.
 func (f *fence) buildState(sh *config.Shed, gen uint64, ups []string) (helper.ShedState, string) {
-	st, policyErr, _ := f.buildStateGate(sh, gen, ups)
+	st, policyErr, _, _ := f.buildStateGate(sh, gen, ups, false)
 	return st, policyErr
 }
 
 // buildStateGate is buildState with what gateAttach gave the state (nil:
-// nothing, or none's state).
-func (f *fence) buildStateGate(sh *config.Shed, gen uint64, ups []string) (helper.ShedState, string, *control.ShedGate) {
+// nothing, or none's state) and the catalog snapshot a gated shed's state
+// was built from. A quarantined shed's (plan 047 §3.3.8) is none's, whatever
+// its mode.
+func (f *fence) buildStateGate(sh *config.Shed, gen uint64, ups []string, quarantined bool) (helper.ShedState, string, *control.ShedGate, rulesStamp) {
 	srv := f.server()
 	id := gate.ShedIdentity{Name: sh.Name, CreatedAt: sh.CreatedAt, ID: sh.ID}
 	none := helper.ShedState{Generation: gen, Mode: helper.ModeNone, Identity: id}
+	if quarantined {
+		return none, "", nil, rulesStamp{}
+	}
 	switch sh.NetworkProfile {
 	case config.NetworkProfileIsolated:
-		return helper.ShedState{Generation: gen, Mode: helper.ModeIsolated, Identity: id, AllowCIDRs: srv.NetworkAllowCIDRs(), Upstreams: slices.Clone(ups)}, "", nil
+		return helper.ShedState{Generation: gen, Mode: helper.ModeIsolated, Identity: id, AllowCIDRs: srv.NetworkAllowCIDRs(), Upstreams: slices.Clone(ups)}, "", nil, rulesStamp{}
 	case config.NetworkProfileGated:
-		r, err := srv.ResolveShedNetworkPolicy(sh)
+		if f.cfg.Rules == nil {
+			return none, "the server has no rule-set catalog", nil, rulesStamp{}
+		}
+		snap := f.cfg.Rules.Snapshot()
+		stamp := rulesStamp{gen: snap.Gen, digest: snap.Digest}
+		pol, missing, err := snap.ResolveShed(sh)
 		if err != nil {
-			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: %v", err), nil
+			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: %v", err), nil, stamp
 		}
-		if len(r.Missing) > 0 {
-			f.logf("Warning: vz-net: gated shed %s: rule sets %v are not in the config; they give it nothing", sh.Name, r.Missing)
+		raw, err := json.Marshal(pol)
+		if err != nil {
+			return none, fmt.Sprintf("its rule sets cannot be resolved into a policy: shed %s: encoding its policy: %v", sh.Name, err), nil, stamp
 		}
-		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: r.JSON, Audit: srv.GateAudit(), Upstreams: slices.Clone(ups)}
+		if len(missing) > 0 {
+			f.logf("Warning: vz-net: gated shed %s: rule sets %v are not in the config; they give it nothing", sh.Name, missing)
+		}
+		st := helper.ShedState{Generation: gen, Mode: helper.ModeGated, Identity: id, Policy: raw, Audit: pol.Audit, Upstreams: slices.Clone(ups)}
 		var g *control.ShedGate
 		if f.gateAttach != nil {
 			if g = f.gateAttach(sh); g != nil {
 				// The shed's own gate credentials go into its policy (plan
 				// 045 P3), their values and its CA beside it.
 				if len(g.Credentials) > 0 {
-					pol := r.Policy
-					pol.Credentials = g.Credentials
-					raw, err := json.Marshal(pol)
+					withCreds := pol
+					withCreds.Credentials = g.Credentials
+					raw, err := json.Marshal(withCreds)
 					if err != nil {
-						return none, "its policy with its gate credentials does not encode", nil
+						return none, "its policy with its gate credentials does not encode", nil, stamp
 					}
 					st.Policy = raw
 				}
 				st.Credentials, st.CA = g.Values, g.CA
 			}
 		}
-		return st, "", g
+		return st, "", g, stamp
 	case config.NetworkProfileNone:
-		return none, "", nil
+		return none, "", nil, rulesStamp{}
 	}
-	return none, fmt.Sprintf("the stored network mode %q is not one this server knows; it is fenced as none", sh.NetworkProfile), nil
+	return none, fmt.Sprintf("the stored network mode %q is not one this server knows; it is fenced as none", sh.NetworkProfile), nil, rulesStamp{}
 }
 
 // pushState sends sh's state at the next generation and records the
@@ -1308,14 +1363,24 @@ func (f *fence) buildStateGate(sh *config.Shed, gen uint64, ups []string) (helpe
 // answered once by reading the stored one.
 func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) error {
 	f.mu.Lock()
-	conn, gen := e.conn, e.gen+1
+	conn, gen, quarantined, valuesGone := e.conn, e.gen+1, e.quarantined, e.valuesGone
 	f.mu.Unlock()
 	if conn == nil {
 		return errors.New("no connection to the network helper")
 	}
 	ups, rev := f.upstreamsNow(ctx)
 	for attempt := 0; ; attempt++ {
-		st, policyErr, g := f.buildStateGate(sh, gen, ups)
+		st, policyErr, g, stamp := f.buildStateGate(sh, gen, ups, quarantined)
+		if valuesGone && st.Credentials != nil && st.Credentials.Keep {
+			// The helper may hold none's state (plan 047 §3.3.8), which
+			// holds no values: keep would keep none (the holder's mergeKeep
+			// stores an empty list, and says so). The empty list is sent
+			// instead, so the server does not rely on that merge, nor on a
+			// state whose storing is unknown (the connection ended). The
+			// names the helper holds (none) reach gateHeld as keep's do,
+			// which asks for the values again.
+			st.Credentials = &gate.CredentialSet{Values: []gate.CredentialValue{}}
+		}
 		if policyErr != "" {
 			f.logf("ERROR: vz-net: shed %s: %s; it is given none's state (it reaches nothing)", sh.Name, policyErr)
 		}
@@ -1346,6 +1411,14 @@ func (f *fence) pushState(ctx context.Context, e *fenceEntry, sh *config.Shed) e
 		refused := code != "" && !stored
 		f.mu.Lock()
 		e.gen = gen
+		e.rules, e.noneSent = stamp, st.Mode == helper.ModeNone
+		switch {
+		case st.Mode == helper.ModeNone && (stored || connDead(conn)):
+			// Stored, or perhaps (the connection ended with no answer).
+			e.valuesGone = true
+		case stored && st.Credentials != nil && !st.Credentials.Keep:
+			e.valuesGone = false
+		}
 		e.keepShed, e.keepGate = nil, nil
 		if stored && err != nil && g != nil && g.Values != nil {
 			e.keepShed, e.keepGate, e.keepGen = sh, g, gen
@@ -2115,10 +2188,20 @@ func (f *fence) unverified(name string, createdAt time.Time, running bool) bool 
 		return false
 	case fenceLive:
 		// A teardown under way (under the lifecycle lock) is answered by
-		// its result: verified and forgotten, or kept.
-		return !e.tearing && (connDead(e.conn) || e.stale)
+		// its result: verified and forgotten, or kept. A shed the rules
+		// were not applied to is unverified until its helper applied
+		// none's state, or is ended (plan 047 §3.3.8).
+		return !e.tearing && (connDead(e.conn) || e.stale || (e.quarantined && !noneAppliedLocked(e)))
 	}
 	return true
+}
+
+// noneAppliedLocked: the helper's child applied the current generation,
+// whose state is none's (it forwards nothing). One stored and not applied
+// (awaitApply: no child, or the old one not verified gone) is not. f.mu is
+// held.
+func noneAppliedLocked(e *fenceEntry) bool {
+	return e.noneSent && !e.awaitApply && e.apply != nil && e.apply.Generation == e.gen
 }
 
 // fenceShedState is FenceReporter's for a running restricted shed: open
@@ -2139,9 +2222,21 @@ func (f *fence) fenceShedState(sh *config.Shed) (state, reason string, ok bool) 
 	}
 	switch e.state {
 	case fenceClosed:
+		if e.quarantined {
+			return config.FenceStateClosed, config.FenceReasonRulesNotApplied, true
+		}
 		return config.FenceStateClosed, config.FenceReasonTAPDown, true
 	case fenceLive:
 		if connDead(e.conn) || e.apply == nil || e.apply.Generation != e.gen {
+			return "", "", false
+		}
+		if e.quarantined {
+			// The rules were not applied (plan 047 §3.3.8): closed only
+			// once the helper's child applied none's state; until then the
+			// shed is unverified.
+			if noneAppliedLocked(e) {
+				return config.FenceStateClosed, config.FenceReasonRulesNotApplied, true
+			}
 			return "", "", false
 		}
 		if e.apply.PolicyActive {
@@ -2165,12 +2260,17 @@ func (f *fence) gateShedState(sh *config.Shed) (state, reason string, ok bool) {
 	}
 	switch e.state {
 	case fenceClosed:
+		if e.quarantined {
+			return config.GateStateDown, gateRulesNotApplied + "; its network helper is stopped until the shed restarts", true
+		}
 		return config.GateStateDown, "the shed's network helper is gone; its network is closed until it restarts", true
 	case fenceLive:
 		if connDead(e.conn) {
 			return "", "", false
 		}
 		switch {
+		case e.quarantined:
+			return config.GateStateDown, gateRulesNotApplied + "; it has no network until they are", true
 		case e.policyErr != "":
 			return config.GateStateRefused, e.policyErr, true
 		case e.awaitApply:
@@ -2187,4 +2287,633 @@ func (f *fence) gateShedState(sh *config.Shed) (state, reason string, ok bool) {
 		return config.GateStateDown, "the network helper has not applied the server's current state", true
 	}
 	return "", "", false
+}
+
+// ---------------------------------------------------------------------------
+// The rules from the account service (plan 047 §3.3.8; A11, ruling B5)
+// ---------------------------------------------------------------------------
+
+// gateRulesNotApplied is a gated shed's gate reason while the rules from the
+// account service are not applied to it.
+const gateRulesNotApplied = "the organization's rules could not be applied to the shed"
+
+// rulesStamp is the catalog snapshot a gated shed's state was built from:
+// the fan-out generation it carried and the published member's digest (zero
+// for a state that reads no catalog).
+type rulesStamp struct {
+	gen    uint64
+	digest [32]byte
+}
+
+// fenceRules is the fence's fan-out of a change of the rules (the VZ
+// backend's RulesChanged): at most one goroutine runs passes, each for the
+// newest generation asked for; a call that comes meanwhile ends the pass's
+// wait to retry (kick), and a pass for its generation follows.
+type fenceRules struct {
+	mu sync.Mutex
+	// busy: the goroutine runs; again: a call came while it ran; closed:
+	// the client is closing, and no pass starts.
+	busy, again, closed bool
+	// newest is the newest generation asked for.
+	newest uint64
+	// kick (one slot) ends a pass's wait: a newer generation, or the close.
+	kick chan struct{}
+}
+
+// rulesChanged is the VZ backend's backend.RulesRepusher: the publication
+// hook's call for generation gen. It never blocks.
+func (f *fence) rulesChanged(gen uint64) {
+	r := &f.rulesRun
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	if gen > r.newest {
+		r.newest = gen
+	}
+	if r.busy {
+		r.again = true
+		select {
+		case r.kick <- struct{}{}:
+		default:
+		}
+		return
+	}
+	r.busy = true
+	go f.rulesLoop()
+}
+
+// closeRules stops the fan-out: no pass starts after it, and a pass waiting
+// to retry ends without reporting.
+func (f *fence) closeRules() {
+	r := &f.rulesRun
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	select {
+	case r.kick <- struct{}{}:
+	default:
+	}
+}
+
+// rulesLoop runs passes until no call is left; a pass that finishes reports
+// its generation (rulesApplied), with none of the fence's locks held.
+func (f *fence) rulesLoop() {
+	r := &f.rulesRun
+	for {
+		r.mu.Lock()
+		gen, closed := r.newest, r.closed
+		r.again = false
+		select {
+		case <-r.kick:
+		default:
+		}
+		r.mu.Unlock()
+		if !closed && f.rulesPass(gen) && f.rulesApplied != nil {
+			f.rulesApplied(gen)
+		}
+		r.mu.Lock()
+		if !r.again || r.closed {
+			r.busy = false
+			r.mu.Unlock()
+			return
+		}
+		r.mu.Unlock()
+	}
+}
+
+// rulesPass applies generation gen to every gated shed's helper this fence
+// holds, and reports whether gen is acknowledged: each helper applied a
+// state built from a snapshot of gen or later (every snapshot taken after
+// the call is), or its shed is verified to have no network (none's state
+// answered, its helper stopped or ended by its record), or it is gone. Open,
+// isolated and none sheds are not touched (D-2).
+//
+// A shed whose lifecycle lock is busy (a start, a stop, an adoption under
+// way), whose helper is not live (launching, adopting, a kept teardown:
+// skipped, never quarantined), or whose end is not verified is tried again
+// every rulesRetryEvery, until each is done, a newer generation comes, or
+// the server stops; gen is not reported meanwhile. A key is tried with the
+// entry that holds it then (a launch of it since, or its adoption). A
+// record this server cannot read may name a gated shed whose helper
+// forwards: gen is not reported while one is unread, and while the records
+// cannot be listed every entry is looked at again each round. A launch that
+// begins after the pass did is not waited for: its state is built from a
+// snapshot of gen or later.
+func (f *fence) rulesPass(gen uint64) bool {
+	ctx := f.background()
+	pending := map[string]bool{}
+	done := map[string]*fenceEntry{}
+	all := true
+	lastLeft := -1
+	for {
+		f.mu.Lock()
+		if all {
+			for key, e := range f.entries {
+				if e.rec.Mode == config.NetworkProfileGated && done[key] != e {
+					pending[key] = true
+				}
+			}
+		}
+		for key := range f.unreadable {
+			if f.entries[key] == nil {
+				pending[key] = true
+			}
+		}
+		unlisted := f.listErr != ""
+		f.mu.Unlock()
+		for key := range pending {
+			if f.rulesStopping(ctx) {
+				// The server is stopping: nothing more is tried (a stop of
+				// the server stops no shed's helper).
+				return false
+			}
+			if e, ok := f.rulesKey(ctx, key); ok {
+				delete(pending, key)
+				if e != nil {
+					done[key] = e
+				}
+			}
+		}
+		// Unlisted, the records may name launches not held yet: the next
+		// round (the first after they are listed included) looks at every
+		// entry again.
+		all = unlisted
+		if len(pending) == 0 && !unlisted {
+			return true
+		}
+		if left := len(pending); left != lastLeft {
+			lastLeft = left
+			f.logf("vz-net: the rules of generation %d are not applied to %d gated launch(es) yet (or the restricted-launch records cannot be read); tried again every %s", gen, left, f.rulesRetryEvery)
+		}
+		t := time.NewTimer(f.rulesRetryEvery)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-f.rulesRun.kick:
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
+}
+
+// rulesKey applies the rules to the gated shed of the launch key holds,
+// under its lifecycle lock (never waited for), and reports whether it is
+// done, with the entry it is done for (nil when no entry holds the key: it
+// is done unless a record of it cannot be read).
+func (f *fence) rulesKey(ctx context.Context, key string) (*fenceEntry, bool) {
+	f.mu.Lock()
+	e := f.entries[key]
+	blocked := e == nil && f.blockedLocked(key) != ""
+	var name string
+	if e != nil {
+		// e.rec is replaced under f.mu (updateRecord).
+		name = e.rec.Name
+	}
+	f.mu.Unlock()
+	if e == nil {
+		return nil, !blocked
+	}
+	unlock, ok := f.tryLock(name)
+	if !ok {
+		return nil, false
+	}
+	defer unlock()
+	f.mu.Lock()
+	e = f.entries[key]
+	blocked = e == nil && f.blockedLocked(key) != ""
+	var rec *fenceRecord
+	var state fenceState
+	if e != nil {
+		rec, state = e.rec, e.state
+	}
+	f.mu.Unlock()
+	switch {
+	case e == nil:
+		return nil, !blocked
+	case rec.Mode != config.NetworkProfileGated, state == fenceClosed:
+		return e, true
+	case state != fenceLive:
+		return nil, false
+	}
+	info, err := f.shedInfo(rec.Name)
+	var sh *config.Shed
+	switch {
+	case errors.Is(err, errFenceNoShed):
+		// No metadata of the launch: its state cannot be built, so it is
+		// given none's.
+	case err != nil:
+		// Not read now (a transient failure): tried again.
+		f.rulesNote(e, fmt.Sprintf("vz-net: shed %s: its metadata cannot be read (%v); the rules are pushed to it once it can be", rec.Name, err))
+		return nil, false
+	case !info.Shed.CreatedAt.Equal(rec.CreatedAt):
+		// Another incarnation's metadata: this launch's state cannot be
+		// built from it.
+	case info.Shed.NetworkProfile != config.NetworkProfileGated:
+		return e, true
+	default:
+		sh = info.Shed
+	}
+	return e, f.applyRules(ctx, key, e, sh)
+}
+
+// applyRules pushes the rules to a live gated shed's helper, under its
+// lifecycle lock (plan 047 §3.3.8, A11, ruling B5): its quarantine is
+// lifted and its state pushed again from a new snapshot of the catalog.
+// When that is not applied and active (or sh is nil: there is no metadata
+// of this launch to build it from), the shed is quarantined: its helper is
+// given none's state; when that is not acknowledged, the helper is stopped
+// (closeHelper); when that fails, the holder and its stack child are ended
+// by the launch record (endHelper). A stop counts only when the holder's own
+// answer verified it and its current child gone (stopByAnswer); closeHelper
+// is not used, as its stopHelper verifies only the record's child. It
+// reports whether the shed is done:
+// the rules applied, or its network verified closed. Not done, it stays
+// quarantined and the caller tries it again.
+//
+// A server that is stopping (ctx ended, or the client closing) escalates
+// nothing: a push that failed then may have failed only because of the
+// stop, and a server's stop stops no shed's helper (as adoptOne and
+// watchConn leave them). The entry is left as it was, not done, for the
+// next server's adoption. Each step is begun only on a live server; once
+// begun it runs on a context the stop does not end, so the stop cannot
+// turn a stop that would answer into a kill.
+func (f *fence) applyRules(ctx context.Context, key string, e *fenceEntry, sh *config.Shed) bool {
+	if f.rulesStopping(ctx) {
+		return false
+	}
+	f.mu.Lock()
+	rec, was := e.rec, e.quarantined
+	e.quarantined = false
+	f.mu.Unlock()
+	why := "there is no metadata of this launch to build its state from"
+	if sh != nil {
+		err := f.repush(ctx, sh)
+		if err == nil {
+			f.mu.Lock()
+			e.rulesWhy = ""
+			f.mu.Unlock()
+			return true
+		}
+		why = err.Error()
+	}
+	if f.rulesStopping(ctx) {
+		f.mu.Lock()
+		e.quarantined = was
+		f.mu.Unlock()
+		return false
+	}
+	step := context.WithoutCancel(ctx)
+	f.mu.Lock()
+	e.quarantined = true
+	f.mu.Unlock()
+	name := rec.Name
+	qerr := f.quarantine(step, &config.Shed{Name: name, CreatedAt: rec.CreatedAt, ID: rec.ID})
+	if qerr == nil {
+		f.rulesNote(e, fmt.Sprintf("ERROR: vz-net: shed %s: the rules were not applied (%s); its helper is given none's state (it reaches nothing) until they are: restart the shed to try them again (or they are tried at the next change of the rules)", name, why))
+		return true
+	}
+	if f.rulesStopping(ctx) {
+		return false
+	}
+	cerr := f.stopByAnswer(step, key, e)
+	if cerr == nil {
+		f.helperGone(rec)
+		f.rulesNote(e, fmt.Sprintf("ERROR: vz-net: shed %s: the rules were not applied (%s), nor none's state (%v); its network helper is stopped: restart the shed to give it a network", name, why, qerr))
+		return true
+	}
+	if f.rulesStopping(ctx) {
+		return false
+	}
+	if err := f.endHelper(step, key, e); err != nil {
+		f.rulesNote(e, fmt.Sprintf("ERROR: vz-net: shed %s: the rules were not applied (%s), nor none's state (%v), and its network helper could not be stopped (%v) nor ended by its record (%v); it stays quarantined and is tried again", name, why, qerr, cerr, err))
+		return false
+	}
+	f.helperGone(rec)
+	f.rulesNote(e, fmt.Sprintf("ERROR: vz-net: shed %s: the rules were not applied (%s), nor none's state (%v), and its network helper could not be stopped (%v): it is ended by its record; restart the shed to give it a network", name, why, qerr, cerr))
+	return true
+}
+
+// helperGone tells the gate credentials' store that rec's helper, and the
+// values it held, are gone (plan 045 G10), as adoptOne's closed path does.
+func (f *fence) helperGone(rec *fenceRecord) {
+	if f.gateGone != nil {
+		f.gateGone(rec.Name, rec.CreatedAt)
+	}
+}
+
+// stopByAnswer tells e's live holder to stop. It holds only when the
+// holder's answer named the child it stopped and reaped, and the holder and
+// that child are then verified gone (helper.Client.Stop): a child the holder
+// restarted is the one checked, and no record is relied on. The entry is
+// then closed. Under the shed's lifecycle lock.
+func (f *fence) stopByAnswer(ctx context.Context, key string, e *fenceEntry) error {
+	f.mu.Lock()
+	conn := e.conn
+	f.mu.Unlock()
+	if conn == nil || connDead(conn) {
+		return errors.New("no connection to the network helper to tell it to stop")
+	}
+	vctx, cancel := context.WithTimeout(ctx, f.verifyTimeout)
+	defer cancel()
+	if err := conn.Stop(vctx); err != nil {
+		return err
+	}
+	f.closeEntry(key, e)
+	return nil
+}
+
+// closeEntry closes e (its helper verified gone) when it still holds key:
+// live, or marked for adoption again by the watch, which waits for the
+// shed's lock and then leaves a closed entry.
+func (f *fence) closeEntry(key string, e *fenceEntry) {
+	f.mu.Lock()
+	var dead fenceConn
+	if f.entries[key] == e && (e.state == fenceLive || e.state == fenceAdopting) {
+		e.state, dead, e.conn = fenceClosed, e.conn, nil
+	}
+	f.mu.Unlock()
+	if dead != nil {
+		dead.Close()
+	}
+}
+
+// rulesStopping: the server is stopping (ctx ended, or the fence's
+// background context: a start's push runs on a context that outlives it)
+// or the client is closing (closeRules).
+func (f *fence) rulesStopping(ctx context.Context) bool {
+	if ctx.Err() != nil || f.background().Err() != nil {
+		return true
+	}
+	r := &f.rulesRun
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
+// rulesNote logs msg once while it is e's last reason.
+func (f *fence) rulesNote(e *fenceEntry, msg string) {
+	f.mu.Lock()
+	same := e.rulesWhy == msg
+	e.rulesWhy = msg
+	f.mu.Unlock()
+	if !same {
+		f.logf("%s", msg)
+	}
+}
+
+// endHelper ends a live helper that did not stop, by the launch record
+// (ruling B5, P-n), with no answer needed from it: a frozen or hung holder
+// is the case it is for. Each process is verified (pid, start time, argv,
+// and a child's parent) immediately before its signal and verified gone
+// after, as stopVfkit ends vfkit; one that cannot be verified is never
+// signalled, and the end fails. In order:
+//
+//  1. The holder, verified alive, is SIGSTOPped: its restart loop can start
+//     no child from then on.
+//  2. Its children are read from the process table by parent pid (the
+//     record's child may be an old one: the record is not written when the
+//     holder restarts a child). The holder's status, when its connection
+//     answers before the stop, adds the child it names; the record's child
+//     is added too. A table that cannot be read fails the end (closed: the
+//     shed stays unverified).
+//  3. Every child is verified, its parent checked to be the stopped holder
+//     (once the holder exits its children are reparented, so the check is
+//     made while it is stopped), before any is signalled; then each is
+//     SIGKILLed, then the holder.
+//
+// An end that fails before the holder's SIGKILL sends it SIGCONT, so the
+// end leaves no holder stopped (one frozen before is resumed too) for the
+// next try. A holder already verified gone can start no child: the
+// record's child is ended alone, after the same verification less the
+// parent, and a record naming none fails the end (an unrecorded child of a
+// holder gone before this end exits with it, through its watch on the
+// holder; that is not verified here). A record naming no holder: the
+// connection is closed,
+// nothing may answer the control socket (ctlSilent), and the record's child
+// is ended. Once ended, the entry is closed; the holder's death also ends
+// its connection, and the watch then waits for the shed's lock (held here)
+// and leaves the closed entry; an end that fails after the holder's death
+// leaves it to that adoption, which closes the entry or stops the shed.
+// stopHelper is not used: it never signals an adopted holder. Under the
+// shed's lifecycle lock.
+func (f *fence) endHelper(ctx context.Context, key string, e *fenceEntry) error {
+	f.mu.Lock()
+	rec, conn := e.rec, e.conn
+	f.mu.Unlock()
+	if rec.Holder == nil {
+		if conn != nil {
+			conn.Close()
+		}
+		if err := f.ctlSilent(rec); err != nil {
+			return err
+		}
+		if c := rec.Child; c != nil {
+			if err := f.endProc(ctx, "the network helper's stack child", *c, stackChildArgv, 0); err != nil {
+				return err
+			}
+		}
+		f.closeEntry(key, e)
+		return nil
+	}
+	holder := *rec.Holder
+	want := slices.Clone(holder.Argv)
+	holderArgv := func(a []string) bool { return len(want) > 0 && slices.Equal(a, want) }
+	alive, err := f.procOurs("the network helper", holder, holderArgv, 0)
+	if err != nil {
+		return err
+	}
+	if !alive {
+		// Verified gone: no child can start. The record's child alone.
+		if rec.Child == nil {
+			return errors.New("the holder is gone and the record names no stack child to verify gone")
+		}
+		if err := f.endProc(ctx, "the network helper's stack child", *rec.Child, stackChildArgv, 0); err != nil {
+			return err
+		}
+		f.closeEntry(key, e)
+		return nil
+	}
+	var hint *fenceProc
+	if conn != nil && !connDead(conn) {
+		// An extra source, never a requirement: asked before the stop
+		// (a stopped holder answers nothing).
+		sctx, cancel := context.WithTimeout(ctx, f.verifyTimeout)
+		if s, err := conn.Status(sctx); err == nil && s.ChildPID > 0 {
+			hint = &fenceProc{PID: s.ChildPID, StartTime: s.ChildStart}
+		}
+		cancel()
+	}
+	if err := f.signal(holder.PID, syscall.SIGSTOP); err != nil {
+		return fmt.Errorf("the network helper (pid %d): SIGSTOP: %w", holder.PID, err)
+	}
+	if err := f.endStopped(ctx, holder, holderArgv, rec.Child, hint); err != nil {
+		// Left as found for the next try (ESRCH: it is gone, and the next
+		// try verifies that).
+		_ = f.signal(holder.PID, syscall.SIGCONT)
+		return err
+	}
+	if err := f.endProc(ctx, "the network helper", holder, holderArgv, 0); err != nil {
+		return err
+	}
+	f.closeEntry(key, e)
+	return nil
+}
+
+// endStopped ends the stopped holder's stack children: the process table's
+// (each with its start time read now), the status's (hint) and the
+// record's, each verified to be a child of the holder before its SIGKILL.
+func (f *fence) endStopped(ctx context.Context, holder fenceProc, holderArgv func([]string) bool, recChild, hint *fenceProc) error {
+	// The holder is checked again once stopped: its children are read by
+	// its pid.
+	if ok, err := f.procOurs("the network helper", holder, holderArgv, 0); err != nil || !ok {
+		return fmt.Errorf("the network helper (pid %d) is not verified after its SIGSTOP (%v)", holder.PID, err)
+	}
+	pids, err := f.table.Children(holder.PID)
+	if err != nil {
+		return fmt.Errorf("the network helper's children cannot be read from the process table: %w", err)
+	}
+	var kids []fenceProc
+	add := func(p fenceProc) {
+		if !slices.ContainsFunc(kids, func(k fenceProc) bool { return k.PID == p.PID && k.StartTime == p.StartTime }) {
+			kids = append(kids, p)
+		}
+	}
+	for _, pid := range pids {
+		start, err := f.procs.StartTime(pid)
+		if errors.Is(err, helper.ErrNoProcess) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("the network helper's child (pid %d): %w", pid, err)
+		}
+		add(fenceProc{PID: pid, StartTime: start})
+	}
+	if hint != nil {
+		add(*hint)
+	}
+	if recChild != nil {
+		add(*recChild)
+	}
+	// Every one is verified before any is signalled: a set with one that
+	// cannot be verified fails the end with nothing killed. endProc
+	// verifies each again immediately before its SIGKILL.
+	for _, c := range kids {
+		if _, err := f.procOurs("the network helper's stack child", c, stackChildArgv, holder.PID); err != nil {
+			return err
+		}
+	}
+	for _, c := range kids {
+		if err := f.endProc(ctx, "the network helper's stack child", c, stackChildArgv, holder.PID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stackChildArgv: argv is a stack child's (its executable, then
+// helper.StackChildArgs): the record keeps no child argv, and the child's
+// executable is the holder's own or this build's after a replacement.
+func stackChildArgv(argv []string) bool {
+	want := helper.StackChildArgs()
+	return len(argv) == len(want)+1 && slices.Equal(argv[1:], want)
+}
+
+// endProc ends process p (what names it): verified (procOurs) and
+// SIGKILLed when it is still p, then verified gone by pid and start time.
+// One that cannot be verified is never signalled. parent, when not 0, is
+// the pid p's parent must be.
+func (f *fence) endProc(ctx context.Context, what string, p fenceProc, argvOK func([]string) bool, parent int) error {
+	ours, err := f.procOurs(what, p, argvOK, parent)
+	if err != nil {
+		return err
+	}
+	if ours {
+		if err := f.signal(p.PID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("%s (pid %d): SIGKILL: %w", what, p.PID, err)
+		}
+	}
+	vctx, cancel := context.WithTimeout(ctx, f.verifyTimeout)
+	defer cancel()
+	if err := helper.WaitGone(vctx, f.procs, p.PID, p.StartTime); err != nil {
+		return fmt.Errorf("%s (pid %d) is not verified gone: %w", what, p.PID, err)
+	}
+	return nil
+}
+
+// procOurs verifies process p: true when its pid runs with p's start time,
+// an argv argvOK accepts and (parent not 0) that parent; false when it is
+// gone; an error when it cannot be verified (never signalled then).
+func (f *fence) procOurs(what string, p fenceProc, argvOK func([]string) bool, parent int) (bool, error) {
+	alive, err := helper.Alive(f.procs, p.PID, p.StartTime)
+	if err != nil {
+		return false, fmt.Errorf("%s (pid %d): %w", what, p.PID, err)
+	}
+	if !alive {
+		return false, nil
+	}
+	args, err := f.procs.Args(p.PID)
+	if errors.Is(err, helper.ErrNoProcess) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s (pid %d): its argv: %w", what, p.PID, err)
+	}
+	if !argvOK(args) {
+		return false, fmt.Errorf("pid %d has %s's start time but not its argv; not signalled", p.PID, what)
+	}
+	if parent != 0 {
+		pp, err := f.table.Parent(p.PID)
+		if errors.Is(err, helper.ErrNoProcess) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("%s (pid %d): its parent: %w", what, p.PID, err)
+		}
+		if pp != parent {
+			return false, fmt.Errorf("pid %d has %s's start time and argv but parent %d, not %d; not signalled", p.PID, what, pp, parent)
+		}
+	}
+	// The start time again, after the argv (as helper.Adopt): a process
+	// that exited while its argv was read, and a pid reused since, is not
+	// signalled. What is left is the time between this read and the
+	// signal (macOS has no pidfd), as stopVfkit's.
+	alive, err = helper.Alive(f.procs, p.PID, p.StartTime)
+	if err != nil {
+		return false, fmt.Errorf("%s (pid %d): %w", what, p.PID, err)
+	}
+	return alive, nil
+}
+
+// startedRules is a start's part (plan 047 §3.3.8, A11): once a gated
+// shed's helper is live (after started), under its lifecycle lock, the
+// catalog snapshot its state was built from is compared with the current
+// one; on a difference (the rules changed while it started) the state is
+// pushed again, a failure handled as the fan-out's. A shed it cannot finish
+// stays quarantined, and the fan-out of that change tries it again.
+func (f *fence) startedRules(ctx context.Context, sh *config.Shed) {
+	if f == nil || sh.NetworkProfile != config.NetworkProfileGated || f.cfg.Rules == nil {
+		return
+	}
+	key := fenceKey(sh.Name, sh.CreatedAt)
+	f.mu.Lock()
+	e := f.entries[key]
+	live := e != nil && e.state == fenceLive
+	var built rulesStamp
+	if live {
+		built = e.rules
+	}
+	f.mu.Unlock()
+	if !live {
+		return
+	}
+	snap := f.cfg.Rules.Snapshot()
+	if snap.Gen == built.gen && snap.Digest == built.digest {
+		return
+	}
+	f.logf("vz-net: shed %s: the rules changed while it started; its state is pushed again", sh.Name)
+	f.applyRules(ctx, key, e, sh)
 }

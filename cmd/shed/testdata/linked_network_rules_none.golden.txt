@@ -1,0 +1,4 @@
+Default rule sets: none (a gated shed must name its sets)
+
+SET     SOURCE    ORIGIN    HOST        PORTS
+github  built in  built_in  github.com  80, 443

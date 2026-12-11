@@ -1,0 +1,40 @@
+{
+  "audit": false,
+  "default_rules": [
+    "corp"
+  ],
+  "people": {
+    "default_mode": "gated",
+    "default_rule_sets": [
+      "corp"
+    ],
+    "modes": [
+      "gated",
+      "isolated"
+    ],
+    "published_rule_sets_only": true
+  },
+  "revision": 7,
+  "rule_sets": [
+    {
+      "allow": [
+        {
+          "host": "api.corp.example.test"
+        }
+      ],
+      "built_in": false,
+      "name": "corp",
+      "origin": "organization"
+    },
+    {
+      "allow": [
+        {
+          "host": "api.anthropic.com"
+        }
+      ],
+      "built_in": true,
+      "name": "models",
+      "origin": "built_in"
+    }
+  ]
+}

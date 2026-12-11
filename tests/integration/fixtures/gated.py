@@ -225,6 +225,18 @@ def target_from_env(env: Mapping[str, str] = os.environ) -> GatedTarget:
     )
 
 
+def server_expect(t: GatedTarget, entry: Optional[Mapping], directory_url: Optional[str] = None) -> serverid.Expect:
+    """What the server's identity is verified against (`serverid.fetch`),
+    from the target and the CLI entry. `directory_url`: the account service
+    the server must be linked to (`auth.directory.url`), for the
+    published-rules suite (`fixtures/pubrules.py`), which runs on this
+    suite's server; None checks no link."""
+    return serverid.Expect(config=t.config, https_port=t.https_port, ssh_port=t.ssh_port, ssh_host=t.host,
+                           table=t.table, bridge=t.bridge, gateway=t.gateway, cli_entry=entry,
+                           resolved=serverid.cli_resolved(entry), private_root=t.private_root,
+                           directory_url=directory_url)
+
+
 # --- the hosts ---------------------------------------------------------------
 #
 # Public, long-lived endpoints. Every one but `unlisted` and `ntp` is in the

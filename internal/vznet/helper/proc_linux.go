@@ -26,25 +26,12 @@ func SystemProcs() Procs { return linuxProcs{} }
 type linuxProcs struct{}
 
 func (linuxProcs) StartTime(pid int) (uint64, error) {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
-		return 0, ErrNoProcess
-	}
+	f, err := statFields(pid)
 	if err != nil {
 		return 0, err
 	}
-	// The command name (field 2) is in parentheses and may hold anything;
-	// the fields after the last ')' start with the state (field 3).
-	i := bytes.LastIndexByte(data, ')')
-	if i < 0 {
-		return 0, fmt.Errorf("/proc/%d/stat: no command name", pid)
-	}
-	f := strings.Fields(string(data[i+1:]))
 	if len(f) < 20 {
 		return 0, fmt.Errorf("/proc/%d/stat: %d fields", pid, len(f))
-	}
-	if f[0] == "Z" || f[0] == "X" {
-		return 0, ErrNoProcess
 	}
 	return strconv.ParseUint(f[19], 10, 64) // field 22
 }
@@ -61,6 +48,67 @@ func (linuxProcs) Args(pid int) ([]string, error) {
 		return nil, ErrNoProcess // a zombie has no argv
 	}
 	return strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00"), nil
+}
+
+// SystemProcTable is this platform's process table (the Linux stand-in).
+func SystemProcTable() ProcTable { return linuxProcs{} }
+
+// statFields are /proc/<pid>/stat's fields after the command name (field 3
+// on: the command name, field 2, is in parentheses and may hold anything);
+// ErrNoProcess for a process that is gone or a zombie.
+func statFields(pid int) ([]string, error) {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return nil, ErrNoProcess
+	}
+	if err != nil {
+		return nil, err
+	}
+	i := bytes.LastIndexByte(data, ')')
+	if i < 0 {
+		return nil, fmt.Errorf("/proc/%d/stat: no command name", pid)
+	}
+	f := strings.Fields(string(data[i+1:]))
+	if len(f) < 2 {
+		return nil, fmt.Errorf("/proc/%d/stat: %d fields", pid, len(f))
+	}
+	if f[0] == "Z" || f[0] == "X" {
+		return nil, ErrNoProcess
+	}
+	return f, nil
+}
+
+func (linuxProcs) Children(ppid int) ([]int, error) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, d := range ents {
+		pid, err := strconv.Atoi(d.Name())
+		if err != nil {
+			continue
+		}
+		f, err := statFields(pid)
+		if errors.Is(err, ErrNoProcess) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if f[1] == strconv.Itoa(ppid) {
+			out = append(out, pid)
+		}
+	}
+	return out, nil
+}
+
+func (linuxProcs) Parent(pid int) (int, error) {
+	f, err := statFields(pid)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(f[1]) // field 4
 }
 
 func (linuxProcs) PeerOf(c net.Conn) (Peer, error) {

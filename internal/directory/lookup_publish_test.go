@@ -212,6 +212,41 @@ func TestLookupClockJumpedPastTheDeadline(t *testing.T) {
 	}
 }
 
+// TestLookupReplayPublication checks ReplayPublication: nothing before any
+// publication; a state published while no hook was set is told once, as
+// the hook would have been told of it (the kept copy published at start,
+// before serve sets the hook); and nothing once the hook heard the current
+// state, so one state never starts two fan-out generations.
+func TestLookupReplayPublication(t *testing.T) {
+	rootLine, _ := newTestKey(t)
+	c := &testClock{t: trustT0}
+	l := trustLookup(t, c, rootLine, nil)
+	var told []Publication
+	replay := func() bool { return l.ReplayPublication(func(p Publication) { told = append(told, p) }) }
+	if replay() || len(told) != 0 {
+		t.Fatalf("a replay before any publication told %d", len(told))
+	}
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 1)
+	if !replay() || len(told) != 1 {
+		t.Fatalf("a state published with no hook set was told %d times, want once", len(told))
+	}
+	if p := told[0]; p.Gen != 2 || !p.Trusted || !p.Has("ada") {
+		t.Errorf("the replay told gen %d trusted %v ada %v; want gen 2, trusted, ada", p.Gen, p.Trusted, p.Has("ada"))
+	}
+	if replay() || len(told) != 1 {
+		t.Fatalf("a second replay told again (%d)", len(told))
+	}
+	// Published again with no hook, then once more with one: the hook
+	// heard the current state, so there is nothing to replay.
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 2)
+	var hooked int
+	l.SetPublicationHook(func(Publication) { hooked++ })
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 3)
+	if hooked != 1 || replay() || len(told) != 1 {
+		t.Fatalf("after a publication the hook heard: hook %d, replays %d; want 1 and none", hooked, len(told)-1)
+	}
+}
+
 // TestLookupLatchHoldsWhenTheClockMovesBack checks a list whose deadline a
 // reader found passed stays expired when the clock moves back before the
 // deadline, the trust check still publishes the end, and only a newly
@@ -250,6 +285,37 @@ func TestLookupLatchHoldsWhenTheClockMovesBack(t *testing.T) {
 	}
 	if st := l.State(); st.Expired || st.Seq != 2 || st.Gen != 4 {
 		t.Errorf("State after the new list = %+v; want trusted, seq 2, gen 4", st)
+	}
+}
+
+// TestLookupFlagsPublicationSharesTheLatch (S2 review): a publication of
+// the rules flags alone shares the latch of the snapshot it republishes. A
+// reader that loaded that snapshot before the publication and finds the
+// deadline passed after it latches the new snapshot too, so a clock moved
+// back does not let the list in again. A new list has a latch of its own.
+func TestLookupFlagsPublicationSharesTheLatch(t *testing.T) {
+	rootLine, _ := newTestKey(t)
+	c := &testClock{t: trustT0}
+	l := trustLookup(t, c, rootLine, nil)
+	install(t, l, adaAndBob(t), trustT0, time.Hour, 1)
+	old := l.snap.Load()
+	if !l.setRulesFlags(rulesFlags{received: true, marker: true}) || l.snap.Load() == old {
+		t.Fatal("the flags were not published")
+	}
+	c.set(trustT0.Add(time.Hour))
+	if l.trusted(old) != nil {
+		t.Fatal("the earlier snapshot is trusted at the deadline")
+	}
+	c.set(trustT0.Add(time.Minute))
+	if l.trusted(l.snap.Load()) != nil {
+		t.Error("the flags' snapshot is trusted after the clock moved back: its latch is not the one the reader set")
+	}
+	if _, ok := resolves(l, fpOf(t, keyAda)); ok || !l.State().Expired {
+		t.Error("ada resolves after the clock moved back")
+	}
+	install(t, l, adaAndBob(t), c.now(), time.Hour, 2)
+	if who, ok := resolves(l, fpOf(t, keyAda)); !ok || who != "ada" {
+		t.Errorf("after a new list ada's key resolves to %q %v", who, ok)
 	}
 }
 
@@ -363,7 +429,7 @@ func TestLookupStaleResultDiscarded(t *testing.T) {
 	c.set(trustT0.Add(2 * time.Hour))
 	end := trustEndOf(l.snap.Load())
 	install(t, l, onlyBob, c.now(), time.Hour, 6)
-	if _, ok := l.publish(end, noPull); ok {
+	if _, ok := l.publish(end, noPull, nil); ok {
 		t.Fatal("an end of the trust time made from a replaced state was published")
 	}
 	if who, ok := resolves(l, fpOf(t, keyBob)); !ok || who != "bob" {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // stuckChild is a started gate's handle whose signals fail while blocked:
@@ -66,7 +67,7 @@ func newStartupWorld(t *testing.T, procRoot string) *startupWorld {
 	sw := &startupWorld{blocked: true}
 	sw.cfg = Config{
 		ServerName:   "startup-test",
-		ServerConfig: &config.ServerConfig{Name: "startup-test"},
+		Rules:        netrules.Static(&config.ServerConfig{Name: "startup-test"}),
 		Binary:       bin,
 		User:         "startup-user",
 		ListenIP:     netip.MustParseAddr("127.0.0.1"),

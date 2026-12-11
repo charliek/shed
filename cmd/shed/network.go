@@ -226,6 +226,8 @@ func runNetworkRules(cmd *cobra.Command, args []string) error {
 // ruleSetSource says where a rule set comes from.
 func ruleSetSource(s config.NetworkRuleSet) string {
 	switch {
+	case s.Origin == config.RuleOriginOrganization:
+		return "published by the account service"
 	case s.BuiltIn:
 		return "built in"
 	case s.ReplacesBuiltIn:
@@ -271,11 +273,20 @@ func renderRuleSetEntries(out io.Writer, sets []config.NetworkRuleSet, withSourc
 	if withSource {
 		header = append(header, "SOURCE")
 	}
+	// An ORIGIN column only when the server sent origins (one linked to an
+	// account service); every other server's table is as it was.
+	withOrigin := withSource && slices.ContainsFunc(sets, func(s config.NetworkRuleSet) bool { return s.Origin != "" })
+	if withOrigin {
+		header = append(header, "ORIGIN")
+	}
 	fmt.Fprintln(w, strings.Join(append(header, "HOST", "PORTS"), "\t"))
 	for _, s := range sets {
 		first := []string{termSafe(s.Name)}
 		if withSource {
 			first = append(first, ruleSetSource(s))
+		}
+		if withOrigin {
+			first = append(first, termSafe(s.Origin))
 		}
 		blank := make([]string, len(first))
 		if len(s.Allow) == 0 {
@@ -302,8 +313,31 @@ func renderNetworkRules(out io.Writer, resp *config.NetworkRulesResponse) {
 	if resp.Audit {
 		fmt.Fprintln(out, "Audit:             on (gated sheds reach every public host, and what their rules would refuse is recorded)")
 	}
+	if p := resp.People; p != nil {
+		renderPeople(out, p, resp.Revision)
+	}
 	fmt.Fprintln(out)
 	renderRuleSetEntries(out, resp.RuleSets, true)
+}
+
+// renderPeople prints the settings the organization publishes for persons
+// (a server linked to an account service, with rules published).
+func renderPeople(out io.Writer, p *config.NetworkPeople, revision uint64) {
+	fmt.Fprintf(out, "People (published rules, revision %d):\n", revision)
+	modes := "any the server enforces"
+	if len(p.Modes) > 0 {
+		modes = termSafe(strings.Join(p.Modes, ", "))
+	}
+	fmt.Fprintf(out, "  Modes:               %s\n", modes)
+	if p.DefaultMode != "" {
+		fmt.Fprintf(out, "  Default mode:        %s\n", termSafe(p.DefaultMode))
+	}
+	if len(p.DefaultRuleSets) > 0 {
+		fmt.Fprintf(out, "  Default rule sets:   %s\n", termSafe(strings.Join(p.DefaultRuleSets, ", ")))
+	}
+	if p.PublishedRuleSetsOnly {
+		fmt.Fprintln(out, "  Rule sets:           published ones only")
+	}
 }
 
 // networkModeMeaning is the one line that says what a mode means (plan 043
@@ -360,6 +394,9 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 		}
 		fmt.Fprintf(out, "Fence:      %s\n", line)
 	}
+	if resp.OutsideSettings {
+		fmt.Fprintln(out, "Settings:   outside the organization's settings for people (it runs as launched): recreate it")
+	}
 	if resp.Mode != config.NetworkProfileGated {
 		if resp.PolicyError != "" {
 			fmt.Fprintf(out, "Policy:     %s\n", termSafe(resp.PolicyError))
@@ -394,6 +431,9 @@ func renderShedNetwork(out io.Writer, resp *config.ShedNetworkResponse) {
 			line += ": " + termSafe(g.Reason)
 		}
 		fmt.Fprintf(out, "Gate:       %s\n", line)
+	}
+	if resp.CAMissing {
+		fmt.Fprintln(out, "CA:         missing: a host its rules now terminate has no CA, so it is refused: restart the shed")
 	}
 	renderGateCredentials(out, resp.GateCredentials)
 	if len(resp.RuleSets) > 0 {
@@ -493,6 +533,8 @@ func fenceReasonWords(code string) string {
 		return "another server on this host holds the network tables' name, so this server enforces no network mode"
 	case config.FenceReasonFenceUnverified:
 		return "the server's network rules are not applied and verified yet"
+	case "rules_not_applied":
+		return "the organization's published rules are not applied to it yet"
 	}
 	return "reason " + termSafe(code)
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -647,6 +648,8 @@ func newResumeTestClient(t *testing.T, cfg *config.FirecrackerConfig, inspect fu
 		p9Servers:   make(map[string][]*P9Server),
 		credMgr:     vmutil.NewCredentialManager(nil, bridge, string(config.BackendFirecracker), vmutil.NewHealthTracker()),
 		procCmdline: inspect,
+		// No server config: its catalog is the built-in sets alone.
+		rules: netrules.Static(nil),
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	return c, bridge

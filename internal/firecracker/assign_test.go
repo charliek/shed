@@ -14,6 +14,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -96,6 +97,7 @@ func runningLegacyShed(t *testing.T) (*Client, *plugin.Bridge, *Metadata, string
 		p9Servers:   make(map[string][]*P9Server),
 		credMgr:     vmutil.NewCredentialManager(nil, bridge, string(config.BackendFirecracker), vmutil.NewHealthTracker()),
 		procCmdline: func(context.Context, int) (string, error) { return fcCmdline(cfg, "box"), nil },
+		rules:       netrules.Static(nil),
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	c.ResumeRunningInstances(context.Background())

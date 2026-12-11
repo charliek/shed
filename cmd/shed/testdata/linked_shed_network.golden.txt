@@ -1,0 +1,11 @@
+Shed:       box (created 2026-11-14 09:00:00)
+Mode:       gated: only the hosts in its rule sets
+Settings:   outside the organization's settings for people (it runs as launched): recreate it
+Rule sets:  acme (published by the account service), ops (this server)
+Reaches:    only the hosts in its rule sets
+Gate:       loaded
+CA:         missing: a host its rules now terminate has no CA, so it is refused: restart the shed
+
+SET   HOST               PORTS
+acme  docs.example.test  443; paths /v1/*
+ops   ops.example.test   80, 443

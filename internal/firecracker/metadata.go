@@ -158,6 +158,14 @@ type Metadata struct {
 	// (sorted, each once; absent when none). Such a name never resolves to
 	// a built-in set later (config.Shed.NetworkRulesServer).
 	NetworkRulesServer []string `json:"network_rules_server,omitempty"`
+	// NetworkRulesOrganization are the rule-set names a gated shed was
+	// created with that were the organization's published sets (sorted,
+	// each once; absent when none). They are not in NetworkRules, and
+	// resolve only to the published set of that name
+	// (config.Shed.NetworkRulesOrganization). Additive: the metadata
+	// version is unchanged, and a server older than plan 047 ignores the
+	// member (it sees fewer names, never another origin's set).
+	NetworkRulesOrganization []string `json:"network_rules_organization,omitempty"`
 
 	// Delivery is the shed's delivery record (the provision contract's
 	// record shape), saved after each step of a create or a provision. Nil

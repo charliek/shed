@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/netpolicy"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // A metadata file written before users existed loads with no user, and a
@@ -162,6 +164,47 @@ func TestCreateMetadataRecordsTheUser(t *testing.T) {
 	}
 	if onDisk.User != "alice" {
 		t.Errorf("stored user = %q, want alice", onDisk.User)
+	}
+}
+
+// A gated create records which of its rule-set names are the operator's
+// own sets as the client's rule-set catalog has them (plan 047 S1b), not as
+// any other config does.
+func TestCreateRecordsOperatorSetsFromTheCatalog(t *testing.T) {
+	operator := &config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+		"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
+		"github":  {Allow: []config.RuleEntryConfig{}},
+	}}}
+	asked := []string{"staging", "packages", "github", "staging"}
+	for _, tt := range []struct {
+		name        string
+		catalog     *config.ServerConfig
+		profile     netpolicy.Profile
+		rules, ours []string
+	}{
+		{"the catalog has operator sets", operator, "gated", []string{"github", "packages", "staging"}, []string{"github", "staging"}},
+		{"the catalog has none", &config.ServerConfig{}, "gated", []string{"github", "packages", "staging"}, nil},
+		{"not gated", operator, "open", nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, cfg := newP9TeardownClient(t)
+			// The server config has no rule sets: only the catalog does.
+			c.serverCfg = &config.ServerConfig{}
+			c.rules = netrules.Static(tt.catalog)
+			req := config.CreateShedRequest{Name: "box", NetworkRules: asked}
+			if _, err := (&fcCreator{c: c}).BuildAndPersistMetadata(context.Background(), req,
+				&fcPreFlight{cpus: 2, memoryMB: 512}, fcUpper{path: filepath.Join(t.TempDir(), "upper.ext4")},
+				fcNet{cid: 101, ipAddress: "172.30.0.3", tapDevice: "fc-tap-1", profile: tt.profile}, backend.NewCleanup()); err != nil {
+				t.Fatalf("BuildAndPersistMetadata: %v", err)
+			}
+			onDisk, err := LoadMetadata(cfg.InstanceDir, "box")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(onDisk.NetworkRules, tt.rules) || !slices.Equal(onDisk.NetworkRulesServer, tt.ours) {
+				t.Errorf("stored names %v, the operator's %v; want %v, %v", onDisk.NetworkRules, onDisk.NetworkRulesServer, tt.rules, tt.ours)
+			}
+		})
 	}
 }
 

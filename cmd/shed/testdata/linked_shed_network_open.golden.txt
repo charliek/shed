@@ -1,0 +1,4 @@
+Shed:       box (created 2026-11-14 09:00:00)
+Mode:       open: no restrictions
+Fence:      closed (the shed has no network for now): the organization's published rules are not applied to it yet
+Settings:   outside the organization's settings for people (it runs as launched): recreate it

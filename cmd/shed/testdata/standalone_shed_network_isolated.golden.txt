@@ -1,0 +1,3 @@
+Shed:       box (created 2026-11-14 09:00:00)
+Mode:       isolated: the internet only: cannot reach the host, the local network or other sheds
+Fence:      closed (the shed has no network for now): the server's network rules are not applied and verified yet

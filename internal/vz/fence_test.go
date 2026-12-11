@@ -23,6 +23,8 @@ import (
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate/control"
+	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/vznet/helper"
 )
 
@@ -270,6 +272,41 @@ func TestFenceBuildState(t *testing.T) {
 	sh.NetworkProfile, sh.NetworkRules = config.NetworkProfileGated, []string{"big"}
 	if st, why := e.f.buildState(sh, 5, ups); st.Mode != helper.ModeNone || why == "" {
 		t.Errorf("unresolvable gated policy: %+v %q", st, why)
+	}
+}
+
+// A gated shed's policy comes from a snapshot of the fence's rule-set
+// catalog (plan 047 S1b), not from the server config beside it; with no
+// catalog the shed is given none's state, and why.
+func TestFenceBuildStateReadsTheCatalog(t *testing.T) {
+	staging := netrules.Static(&config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+		"staging": {Allow: []config.RuleEntryConfig{{Host: "api.staging.example.test"}}},
+	}}})
+	sh := &config.Shed{Name: "box", CreatedAt: fenceT0, NetworkProfile: config.NetworkProfileGated,
+		NetworkRules: []string{"staging"}, NetworkRulesServer: []string{"staging"}}
+	for _, tt := range []struct {
+		name  string
+		rules netrules.Catalog
+		host  string // "": none's state, with a reason
+	}{
+		{"the catalog's set", staging, "api.staging.example.test"},
+		{"no catalog", nil, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newFenceEnv(t, &config.ServerConfig{})
+			e.f.cfg.Rules = tt.rules
+			st, why := e.f.buildState(sh, 1, nil)
+			if tt.host == "" {
+				if st.Mode != helper.ModeNone || why == "" {
+					t.Errorf("no catalog: %+v %q", st, why)
+				}
+				return
+			}
+			pol, err := policy.Parse(st.Policy)
+			if st.Mode != helper.ModeGated || why != "" || err != nil || len(pol.Allow) != 1 || pol.Allow[0].Host != tt.host {
+				t.Fatalf("state %+v why %q policy %+v (%v)", st, why, pol, err)
+			}
+		})
 	}
 }
 

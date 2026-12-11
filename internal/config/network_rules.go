@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -513,24 +512,6 @@ func ruleEntry(e RuleEntryConfig) policy.Entry {
 	return out
 }
 
-// NetworkRuleSets are every effective rule set, sorted by name.
-func (c *ServerConfig) NetworkRuleSets() []RuleSet {
-	names := BuiltinRuleSetNames()
-	if c != nil && c.Network != nil {
-		for n := range c.Network.RuleSets {
-			names = append(names, n)
-		}
-	}
-	names = NormalizeRuleNames(names)
-	out := make([]RuleSet, 0, len(names))
-	for _, n := range names {
-		if s, ok := c.NetworkRuleSet(n); ok {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 // ReplacedBuiltinRuleSets are the built-in sets the server's own rule sets
 // replace, sorted (the server logs them at start).
 func (c *ServerConfig) ReplacedBuiltinRuleSets() []string {
@@ -681,19 +662,23 @@ func (c *ServerConfig) CheckNetworkRules(names []string) error {
 	names = NormalizeRuleNames(names)
 	for _, n := range names {
 		if _, ok := c.NetworkRuleSet(n); !ok {
-			return fmt.Errorf("rule set %q is not one this server has (it has %s)", n, JoinChoices(ruleSetNames(c.NetworkRuleSets())))
+			return fmt.Errorf("rule set %q is not one this server has (it has %s)", n, JoinChoices(c.networkRuleSetNames()))
 		}
 	}
 	_, _, err := c.ResolveNetworkRules(names)
 	return err
 }
 
-func ruleSetNames(sets []RuleSet) []string {
-	out := make([]string, 0, len(sets))
-	for _, s := range sets {
-		out = append(out, s.Name)
+// networkRuleSetNames are the names of every rule set the config has, its
+// own and the built-in ones, sorted and each once.
+func (c *ServerConfig) networkRuleSetNames() []string {
+	names := BuiltinRuleSetNames()
+	if c != nil && c.Network != nil {
+		for n := range c.Network.RuleSets {
+			names = append(names, n)
+		}
 	}
-	return out
+	return NormalizeRuleNames(names)
 }
 
 // ResolveNetworkRules resolves rule-set names into the gate's policy
@@ -718,15 +703,29 @@ func (c *ServerConfig) ResolveNetworkRules(names []string) (pol policy.Policy, m
 // must be one of the server's own sets (network.rule_sets): one that is not
 // any more is missing, even when a built-in set has its name.
 func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol policy.Policy, missing []string, err error) {
-	pol = policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: c.GateAudit(), Allow: []policy.Entry{}}
-	seen := map[string]bool{}
+	var sets []RuleSet
 	for _, n := range NormalizeRuleNames(names) {
-		set, ok := c.shedRuleSet(n, serverOnly)
+		set, ok := c.ShedRuleSet(n, serverOnly)
 		if !ok {
 			missing = append(missing, n)
 			continue
 		}
-		pol.Sets = append(pol.Sets, n)
+		sets = append(sets, set)
+	}
+	pol, err = ResolveRuleSets(c.GateAudit(), sets)
+	return pol, missing, err
+}
+
+// ResolveRuleSets resolves rule sets, in name order and each once, into the
+// gate's policy (version 1, mode gated, audit as given): ResolveNetworkRules'
+// output for sets already looked up (the catalog of internal/netrules looks
+// them up in more than this config). More than MaxResolvedRuleEntries
+// entries is ErrTooManyRuleEntries.
+func ResolveRuleSets(audit bool, sets []RuleSet) (policy.Policy, error) {
+	pol := policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: audit, Allow: []policy.Entry{}}
+	seen := map[string]bool{}
+	for _, set := range sets {
+		pol.Sets = append(pol.Sets, set.Name)
 		for _, e := range set.Allow {
 			e.Ports = normalizePorts(e.Ports)
 			e.Paths = normalizeStrings(e.Paths)
@@ -740,7 +739,7 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		}
 	}
 	if len(pol.Allow) > MaxResolvedRuleEntries {
-		return policy.Policy{}, missing, fmt.Errorf("%w (%d)", ErrTooManyRuleEntries, len(pol.Allow))
+		return policy.Policy{}, fmt.Errorf("%w (%d)", ErrTooManyRuleEntries, len(pol.Allow))
 	}
 	slices.SortFunc(pol.Allow, func(a, b policy.Entry) int {
 		if c := strings.Compare(a.Host, b.Host); c != 0 {
@@ -755,16 +754,16 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 		return slices.Compare(a.Methods, b.Methods)
 	})
 	if err := pol.Validate(); err != nil {
-		return policy.Policy{}, missing, err
+		return policy.Policy{}, err
 	}
-	return pol, missing, nil
+	return pol, nil
 }
 
-// shedRuleSet is the set a shed's rule-set name n gives it: the effective
+// ShedRuleSet is the set a shed's rule-set name n gives it: the effective
 // set of that name, unless n is malformed, or the shed recorded it as the
 // server's own set (serverOnly) and the server now has only a built-in of
 // that name. ok is false when the name gives nothing (plan 043 R7).
-func (c *ServerConfig) shedRuleSet(n string, serverOnly []string) (RuleSet, bool) {
+func (c *ServerConfig) ShedRuleSet(n string, serverOnly []string) (RuleSet, bool) {
 	if policy.ValidateSetName(n) != nil {
 		return RuleSet{}, false
 	}
@@ -776,32 +775,6 @@ func (c *ServerConfig) shedRuleSet(n string, serverOnly []string) (RuleSet, bool
 		return RuleSet{}, false
 	}
 	return set, ok
-}
-
-// ShedNetworkRuleSets are a gated shed's rule sets as the current config
-// gives them: each of its names the server has, in name order, with its
-// entries, and the names that give it nothing (missing; R7), sorted. A shed
-// that is not gated has neither.
-func (c *ServerConfig) ShedNetworkRuleSets(sh *Shed) (sets []RuleSet, missing []string) {
-	if sh == nil || EffectiveNetworkProfile(sh.NetworkProfile) != NetworkProfileGated {
-		return nil, nil
-	}
-	for _, n := range NormalizeRuleNames(sh.NetworkRules) {
-		set, ok := c.shedRuleSet(n, sh.NetworkRulesServer)
-		if !ok {
-			missing = append(missing, n)
-			continue
-		}
-		sets = append(sets, set)
-	}
-	return sets, missing
-}
-
-// MissingShedNetworkRules are ShedNetworkRuleSets' missing names alone: a
-// shed record's network_rules_missing.
-func (c *ServerConfig) MissingShedNetworkRules(sh *Shed) []string {
-	_, missing := c.ShedNetworkRuleSets(sh)
-	return missing
 }
 
 func normalizePorts(ports []int) []int {
@@ -855,59 +828,6 @@ func entryKey(e policy.Entry) string {
 	return b.String()
 }
 
-// ResolvedNetworkPolicy is one shed's resolved policy.
-type ResolvedNetworkPolicy struct {
-	// Policy is the typed policy.
-	Policy policy.Policy
-	// JSON is Policy as the gate reads it (gate.ShedState.Policy).
-	JSON json.RawMessage
-	// Missing are the shed's rule-set names the server no longer has (or,
-	// for a name recorded as the server's own set, has only as a built-in);
-	// they contributed nothing. Plan 043 R7: the caller logs them and
-	// reports them in shed list -vv; it does not refuse the shed.
-	Missing []string
-}
-
-// ServerRuleSetNames are the names among names that are the server's own
-// rule sets (network.rule_sets) rather than built-in ones, sorted and each
-// once: what a gated shed stores beside its names at create
-// (Shed.NetworkRulesServer).
-func (c *ServerConfig) ServerRuleSetNames(names []string) []string {
-	if c == nil || c.Network == nil {
-		return nil
-	}
-	var out []string
-	for _, n := range NormalizeRuleNames(names) {
-		if _, ok := c.Network.RuleSets[n]; ok {
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
-// ResolveShedNetworkPolicy resolves a gated shed's stored rule-set names
-// against the current config (ResolveNetworkRules). A name the shed recorded
-// as the server's own set (Shed.NetworkRulesServer) that the config now has
-// only as a built-in is missing: removing an operator's set that replaced a
-// built-in never gives a running shed the built-in's hosts. A shed that is not gated
-// is ErrNotGated. A gated shed with no names resolves to an empty allow
-// list: it reaches nothing. On an error the shed must be given no policy,
-// which leaves it closed.
-func (c *ServerConfig) ResolveShedNetworkPolicy(sh *Shed) (*ResolvedNetworkPolicy, error) {
-	if sh == nil || EffectiveNetworkProfile(sh.NetworkProfile) != NetworkProfileGated {
-		return nil, ErrNotGated
-	}
-	pol, missing, err := c.ResolveShedNetworkRules(sh)
-	if err != nil {
-		return nil, err
-	}
-	data, err := json.Marshal(pol)
-	if err != nil {
-		return nil, fmt.Errorf("shed %s: encoding its policy: %w", sh.Name, err)
-	}
-	return &ResolvedNetworkPolicy{Policy: pol, JSON: data, Missing: missing}, nil
-}
-
 // backendRunsGate reports whether the server's backend can run a gate:
 // Firecracker, named or as what detect picks on this host. Run at config
 // load, before detect is resolved.
@@ -936,20 +856,6 @@ func (c *ServerConfig) validateGateBackend() error {
 		return fmt.Errorf("network.gate.ports is not supported on a %s server: its network helper listens on no port (remove it)", BackendVZ)
 	}
 	return nil
-}
-
-// ResolveShedNetworkRules is ResolveShedNetworkPolicy's typed policy,
-// without encoding it: for a caller that bounds the encoded size first
-// (control.BuildSetState).
-func (c *ServerConfig) ResolveShedNetworkRules(sh *Shed) (policy.Policy, []string, error) {
-	if sh == nil || EffectiveNetworkProfile(sh.NetworkProfile) != NetworkProfileGated {
-		return policy.Policy{}, nil, ErrNotGated
-	}
-	pol, missing, err := c.resolveNetworkRules(sh.NetworkRules, sh.NetworkRulesServer)
-	if err != nil {
-		return policy.Policy{}, missing, fmt.Errorf("shed %s: %w", sh.Name, err)
-	}
-	return pol, missing, nil
 }
 
 // gateUserPattern is a conventional system user name.

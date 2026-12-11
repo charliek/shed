@@ -14,6 +14,7 @@ import (
 
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/vmutil"
 )
@@ -102,6 +103,7 @@ func runningLegacyVZShed(t *testing.T) (*Client, *plugin.Bridge, *Metadata, stri
 		vms:         make(map[string]*VM),
 		credMgr:     vmutil.NewCredentialManager(nil, bridge, string(config.BackendVZ), vmutil.NewHealthTracker()),
 		procCmdline: func(context.Context, int) (string, error) { return vfkitCmdline(cfg, "box"), nil },
+		rules:       netrules.Static(nil),
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	c.ResumeRunningInstances(context.Background())

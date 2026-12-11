@@ -1,6 +1,6 @@
 # Network
 
-Every shed has a **network mode**, chosen when it is created and fixed for its life. The mode says what the shed's processes can reach on the network. This page covers the modes, the rule sets a `gated` shed reads, how a gated shed reaches the internet through the gate, which backend enforces which, where the setting appears, and how the Firecracker firewall that holds a restricted mode is kept in place.
+Every shed has a **network mode**, chosen when it is created and fixed for its life. The mode says what the shed's processes can reach on the network. This page covers the modes, the rule sets a `gated` shed reads, how a gated shed reaches the internet through the gate, [the rules an account service publishes](#rules-published-by-the-account-service), which backend enforces which, where the setting appears, and how the Firecracker firewall that holds a restricted mode is kept in place.
 
 Egress profiles, the egress proxy and the `egress` config block were removed in v0.14; see the [upgrade guide](../upgrades/v0.13-to-v0.14.md).
 
@@ -35,6 +35,8 @@ A server publishes the modes it enforces in `network_modes` of `GET /api/info`. 
 | `shed create` | `--network`, `--rules` | the four modes; a comma list of rule-set names |
 | Shed record | `network_profile` | the four modes |
 | Shed record | `network_rules` | the rule-set names a gated shed was created with; omitted for any other mode |
+| Shed record | `network_rules_organization` | the names among a shed's sets that the account service published ([below](#rules-published-by-the-account-service)); only on a server linked to one |
+| Shed record | `network_outside_settings` | `true` when the shed is outside the organization's settings for people; only on a linked server |
 | Shed record | `network_rules_missing` | the names among them the server no longer has ([a missing set](#a-rule-set-the-server-no-longer-has)) |
 | Server config | [`network.default_profile`](configuration.md#network-modes) | the four modes (default `open`) |
 | Server config | [`network.default_rules`, `network.rule_sets`, `network.gate`](configuration.md#network-modes) | the sets a gated create gets, the server's own sets, the gate's user, ports and audit switch |
@@ -49,13 +51,17 @@ The CLI refuses `--network gated` and `--network none` against a server that doe
 
 ## Refusals
 
-A create is checked in this order, and the first refusal is the answer: the mode's name, then the rule sets, then the backend, then a service client's policy.
+A create is checked in this order, and the first refusal is the answer: the mode's name, then the rule sets, then the backend, then a service client's policy. On a server linked to an account service that has published rules, a person's create takes the [order below](#the-create-order) instead.
 
 | Code | Status | Meaning |
 |---|---|---|
 | `INVALID_NETWORK_PROFILE` | 400 | `network` is not one of the four modes |
 | `INVALID_NETWORK_RULES` | 400 | `network_rules` came with a mode other than `gated`, names a set the server does not have, is malformed, or the sets together hold more than 1,024 entries |
 | `NETWORK_RULES_REQUIRED` | 400 | A `gated` create named no sets and the server has no `network.default_rules` (a service client's `policy.rules` counts) |
+| `NETWORK_MODE_NOT_ALLOWED` | 403 | A person's create gets a mode the organization's settings do not allow (linked servers; [below](#what-a-person-is-held-to)) |
+| `NETWORK_RULES_NOT_ALLOWED` | 403 | A person's create names a rule set that is not published while the organization's settings allow only published ones |
+| `NETWORK_OUTSIDE_SETTINGS` | 409 | A person's shed is started or assigned while its mode or rule sets are outside the organization's settings: recreate it. Never an answer to a create |
+| `NETWORK_SETTINGS_UNKNOWN` | 503 | The server has received published rules and does not know the settings in force now; a person's create, start or assign waits for a good pull |
 | `NETWORK_PROFILE_UNSUPPORTED` | 422 | The backend does not enforce the mode (anything but `open` on a VZ build without the network helper; `gated` and `none` on a remote server) |
 | `POLICY_VIOLATION` | 403 | A service client asked for a mode or rule sets other than its policy's |
 | `NETWORK_ENFORCEMENT_UNAVAILABLE` | 503 | The server cannot install or keep the firewall rules a restricted mode needs, cannot run the gate for a `gated` shed, or (on VZ) cannot verify a restricted shed's [network helper](vz-operations.md#the-network-helper), so it refuses to create or start the shed rather than run it unguarded |
@@ -212,11 +218,103 @@ A set in `network.rule_sets` with a built-in set's name **replaces that built-in
 
 ### Audit mode
 
-`network.gate.audit: true` is one server-wide switch. With it on, a gated shed may reach any **public** host, and every request its rules would have refused is recorded with the verdict `would_deny`. Private, host and metadata addresses stay closed: the gate's address guard still applies. Use it to find what a shed needs, then turn it off. `shed network show` and the desktop's Network section both say when audit is on.
+`network.gate.audit: true` is one server-wide switch. With it on, a gated shed may reach any **public** host, and every request its rules would have refused is recorded with the verdict `would_deny`. Private, host and metadata addresses stay closed: the gate's address guard still applies. Use it to find what a shed needs, then turn it off. `shed network show` and the desktop's Network section both say when audit is on. On a server that has received [published rules](#rules-published-by-the-account-service) audit is off for a person's gated sheds whatever this says; it keeps working for a local admin's and a service client's.
 
 ### A rule set the server no longer has
 
 A stored shed that names a set the server no longer has (removed from `rule_sets`, or a malformed name) gets **nothing** from that name, never the old content and never a refusal to start. Missing rules make a shed stricter, not looser. The server logs a warning (`gated shed <name> names rule set(s) … that this server does not have; they give it nothing`), and `shed list -vv`, `shed network show` and the desktop all show the missing names. An operator set that replaced a built-in and is later deleted counts as missing too: the shed does not fall back to the built-in's hosts.
+
+## Rules published by the account service
+
+A server that takes its users from an [account service](configuration.md#users-from-an-account-service) can be given an organization's **network rules**. The organization publishes them once, at the service, in the directory answer's `rules` member ([directory contract](directory-contract.md#rules-version-1)), and every linked server enforces them for the people the service lists. The set-up is in the guide [Rules from the account service](../guides/rules-from-the-account-service.md). This section is what a server does with them.
+
+What is published:
+
+- **Rule sets**: named lists of hosts, in the format of [`network.rule_sets`](#format). They are the organization's, and a person may name them in `shed create --rules`.
+- **Settings for people**: the modes a person may choose (`modes`), the mode of one who names none (`default_mode`), the sets of a gated shed that names none (`default_rule_sets`), and whether a person may name only published sets (`published_rule_sets_only`). An organization may give one server settings of its own, which replace the default ones whole for that server.
+
+Nothing here changes a standalone server: with no `auth.directory`, the answers of `GET /api/network/rules` and `GET /api/sheds/{name}/network` and what `shed network` prints are byte for byte what they were. A server linked to an account service adds its members even before anything is published (`origin` on each set, `people: null`, `revision: 0`), and enforces nothing new until rules arrive.
+
+### Where a set's name comes from
+
+A rule set's name is looked up in this order, and the first that has it wins: the organization's published sets, the server's own (`network.rule_sets`), the built-in ones. A published set therefore replaces an operator or built-in set of the same name, for a local admin too. `shed network rules` shows each set's origin:
+
+| Origin | Meaning |
+|---|---|
+| `organization` | Published by the account service |
+| `operator` | The server's own, under `network.rule_sets` |
+| `built_in` | From the binary |
+
+A shed stores the names it was created with in three lists, by the origin that won each name when it was created: `network_rules` (operator and built-in), the server's, and `network_rules_organization`. A stored organization name resolves only to a published set, never to an operator or built-in one: when the organization stops publishing it, the name gives the shed nothing ([the same as a missing set](#a-rule-set-the-server-no-longer-has)), and the shed is not outside the settings for that.
+
+### Who is held to the settings
+
+A shed is **bound** when it belongs to a person of the account service: its owner is not a service client and its user's origin is `directory` (a shed of an unknown origin that has a user counts as bound, so a shed made before origins were recorded is held until it is recreated or assigned). A local admin's sheds, a service client's sheds and a standalone server's sheds are never bound. Each shed records the origin of its user when it is created (`local` or `directory`).
+
+The settings bind only once the server has **received published rules**: it holds a kept copy whose rules are version 1, or a refusal marker (below). Before that, creates, starts and assigns are as they always were.
+
+### What a person is held to
+
+For a bound shed, the first row that matches decides. (A server's list of people is **trusted** until its trust time ends; see [Security › Users from an account service](security.md#users-from-an-account-service).)
+
+| Server has received published rules | List trusted | Owner in the list | Refusal marker present | Create | Start | Assign |
+|---|---|---|---|---|---|---|
+| no | any | any | n/a | as before | as before | as before |
+| yes | any | any | yes | `503 NETWORK_SETTINGS_UNKNOWN` | `503` | `503` |
+| yes | no | n/a | no | `503 NETWORK_SETTINGS_UNKNOWN` | `503` | `503` |
+| yes | yes | no | no | `403 FORBIDDEN` | `403` | `403` |
+| yes | yes | yes | no, `people` empty | as before, the published sets in the catalog | start | assign |
+| yes | yes | yes | no, settings known | [the create order](#the-create-order) | `409 NETWORK_OUTSIDE_SETTINGS` when outside, else start | `409` when outside, else assign |
+
+A shed is **outside the settings** when its mode is not in `people.modes`, or `published_rule_sets_only` holds and the shed stores an operator or built-in set name. A removed organization set makes a set missing, not a shed outside.
+
+A person's certificate stops authenticating when the list's trust time ends, so the public answer then is `401`, not one of the `503` rows. The `503` rows are reached while a refusal marker exists with a trusted list, at an SSH connection that would wake a stopped shed, and by a queued or resumed cloud launch.
+
+A **running** gated shed is not assigned to a person on a server that has received published rules: `409 SHED_NOT_STOPPED` (`shed <name> is running with network gated: stop it first, then assign it`). A stopped shed, or a running one in another mode, goes through the rows above. Assign on a remote server stays `501`.
+
+### The create order
+
+For a bound caller with the settings known, a create is checked in this order:
+
+1. The mode's name, when given (`400 INVALID_NETWORK_PROFILE`).
+2. The mode: the one asked for, else `people.default_mode`, else the server's `network.default_profile`.
+3. A mode not in `people.modes` is `403 NETWORK_MODE_NOT_ALLOWED`.
+4. The sets: those named, each by the origin that wins its name. A `gated` shed that names none gets the organization's `people.default_rule_sets` when it has them, otherwise the server's `network.default_rules`, unless `published_rule_sets_only` is on, in which case none (and step 5 answers `NETWORK_RULES_REQUIRED`). A shed in any other mode gets no default sets.
+5. The final selection is checked as a named one always is: sets only with `gated` (`400 INVALID_NETWORK_RULES`), each name known (`400`), at most 64 names and 1,024 resolved entries (`400`); under `published_rule_sets_only` a name that is not the organization's is `403 NETWORK_RULES_NOT_ALLOWED`; `gated` with none is `400 NETWORK_RULES_REQUIRED`.
+6. The backend enforces the mode (`422 NETWORK_PROFILE_UNSUPPORTED`). A default the backend refuses is refused, never weakened.
+
+### Start, assign and launch
+
+The same check runs again as late as it can: on Firecracker and VZ under the shed's lock, after the gate or the helper is set up and just before the VM process starts; on the remote backend before each request to the account service that creates or starts a machine, retries included. A settings change after that point treats the shed as running: it is not stopped, and its record shows `network_outside_settings`. A refused launch is cleaned up (a gate entry or helper is removed). `shed reset` is not a start and is not checked; the start after it is. A cloud start refused this way leaves the shed `stopped` with `status_reason` `network_settings` (outside the settings) or `network_settings_unknown`; a create kept for a later pass stays `starting` with the latter.
+
+### A change reaches running sheds
+
+When the published rules change (or the server first receives them, or loses the right to use them), the server pushes the new state to every **running gated** shed; open, isolated and `none` sheds are not touched. Nothing is restarted.
+
+- **Firecracker.** The gate is given the new state and acknowledges it. If the state is too large for the gate, the sheds that name organization sets are left out (closed, with the gate state `down` and the reason "the organization's rule sets do not fit in the gate's state") and the rest are pushed. If the gate does not acknowledge, every gated shed is closed until it does.
+- **VZ.** Each gated shed's helper is given the new state. A push that fails puts the shed in none's state at once (`rules_not_applied` on its [fence](#the-fence-for-a-gated-shed)); if that is not acknowledged the helper is asked to stop, and if it does not answer it is ended by its launch record: the helper is paused, its stack processes are found in the process table, and each is verified (process ID, start time and arguments) before it is killed and verified gone. A server that is stopping never ends a helper: the next server adopts it and pushes. The shed is retried every few seconds with no second publication. A start that races a revision pushes again when the revision changed under it.
+- **Remote.** Published sets are held and shown, never used (a remote shed cannot be `gated`); the settings for modes apply at admission and launch.
+
+Each re-push carries a **generation** number. The server reports the revision as **in force** to the account service only once every backend has acknowledged the newest generation, or has verified that each shed it could not update has no network. A shed started before a revision arrived counts as running: it is held to the new rules by the re-push, not stopped.
+
+A host that a new set needs terminated (a `paths` or `methods` entry, or a credential) on a running shed that has no CA is refused (`no_ca`) until the shed's next start, which makes and installs one. `shed network show` says so (`CA: missing`) and so does the desktop.
+
+### Failure behaviour
+
+| Event | Result |
+|---|---|
+| A pull's `rules` member is refused and the server holds version-1 rules | The pull fails and the kept copy stays. The server goes on enforcing the kept rules as if the pull were late; the account service shows it at the older revision |
+| A first document is refused (no version-1 rules kept) | The pull fails and `rules-refused.json` is written beside the kept copy. People's creates, starts and assigns are `503` until a good pull, across a restart |
+| The marker cannot be written, read or removed | The server behaves as if it exists, logs it and tries again at each pull |
+| The kept copy cannot be written after a good pull | The list is installed as today and the copy removed; a restart remembers no revision until the next good pull |
+| The trust time ends | The layer empties with the users, people cannot sign in, gated sheds are re-pushed, and the copy leaves the marker `trust_ended` with its revision, so a queued launch gets `503` |
+| The account service is rolled back or restored below what the server accepted | The server keeps its rules for its trust time; the service answers its pulls `503 RULES_SERVER_AHEAD` and its operator republishes |
+| The server stated a lower version (a downgrade) | The service withholds the people: [Upgrading](../upgrades/v0.15-to-v0.16.md) |
+| The shed-server is down | The gate (Firecracker) and the helpers (VZ) outlive it and keep enforcing the last state they were given. Nothing bounds how long |
+
+### The kept copy never goes down
+
+The server never accepts rules below what it has accepted: while its kept copy holds version-1 rules, a pull whose `rules` is version 0, absent or at a lower revision is a failed pull (`rules_refused:revision`) and the copy stays. A rolled-back or restored account service therefore cannot switch restrictions off. An equal revision with other content is accepted (the content, not the revision, is what changed). The refusal marker, `<state_dir>/directory/rules-refused.json`, records what the copy cannot: a refused first document, and a copy removed at the trust end. A new enrolment removes it. [`shed users status`](cli.md#shed-users-status) shows the state.
 
 ## Gated sheds
 
@@ -400,7 +498,7 @@ A gated shed starts in this order: the fence is installed, the shed's policy is 
 
 **A stored mode the server does not know is fenced as `none`.** A shed record whose `network_profile` is not one of the four modes (an edited or corrupted record) is not treated as `open`: its TAP is fenced as `none`, the server logs an `ERROR` naming the shed and the mode, and `shed network show` and the API's `policy_error` say so. An empty mode (a shed from before network modes) stays `open`.
 
-**The fence's state is reported beside the gate's.** [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) carries `fence` for a running shed that is not open: `open`, or `closed` with a reason code, about this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for, so its TAP is down), `tap_down` (its TAP is down for now: a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name) or `fence_unverified` (the server's rules are not applied and verified). A shed whose entry the kept tables vouch for stays `open` through a hold. The details (other sheds, processes, TAPs, servers) are only in the server's log. `shed network show` prints it as `Fence:`, and the desktop's Network section shows a closed fence as a warning.
+**The fence's state is reported beside the gate's.** [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) carries `fence` for a running shed that is not open: `open`, or `closed` with a reason code, about this shed alone: `rules_held` (the server's rules are held and this shed's entry is not vouched for, so its TAP is down), `tap_down` (its TAP is down for now: a gated shed waiting for the gate), `tables_claimed` (another server on the host holds the tables' name), `fence_unverified` (the server's rules are not applied and verified) or `rules_not_applied` (the account service's published rules changed and could not be applied to this shed yet; see [below](#a-change-reaches-running-sheds)). A shed whose entry the kept tables vouch for stays `open` through a hold. The details (other sheds, processes, TAPs, servers) are only in the server's log. `shed network show` prints it as `Fence:`, and the desktop's Network section shows a closed fence as a warning.
 
 ## How the firewall is kept
 

@@ -30,11 +30,11 @@ A shed's `status` is one of five values. `status_reason` explains a status where
 
 | `status` | Meaning | `status_reason` values |
 |---|---|---|
-| `starting` | A create or start is in progress (or kept for the next pass), or the server adopted the machine and has not yet reached its agent. | empty, `no_pin`, `unreachable`, `cloud_unreadable`, `firewall` |
+| `starting` | A create or start is in progress (or kept for the next pass), or the server adopted the machine and has not yet reached its agent. | empty, `no_pin`, `unreachable`, `cloud_unreadable`, `firewall`, `network_settings_unknown` |
 | `running` | The agent answered a probe. | empty |
 | `stopping` | A stop is in progress. | empty |
-| `stopped` | The machine is off and its disk is kept. | empty, `capacity`, `quota`, `limit`, `external`, `unreachable`, `host_key`, `access`, `layout`, `firewall` |
-| `error` | The create failed. The machine, if one was made, stays until the shed is deleted or its lease ends; the record goes with a delete, or at the first pass after the service no longer has that machine (the cause, when the service names one, goes to the log and the audit log). A create refused before it made a machine stays in `error` until it is deleted. | `capacity`, `quota`, `create_failed`, `host_key`, `access`, `layout`, `firewall` |
+| `stopped` | The machine is off and its disk is kept. | empty, `capacity`, `quota`, `limit`, `external`, `unreachable`, `host_key`, `access`, `layout`, `firewall`, `network_settings`, `network_settings_unknown` |
+| `error` | The create failed. The machine, if one was made, stays until the shed is deleted or its lease ends; the record goes with a delete, or at the first pass after the service no longer has that machine (the cause, when the service names one, goes to the log and the audit log). A create refused before it made a machine stays in `error` until it is deleted. | `capacity`, `quota`, `create_failed`, `host_key`, `access`, `layout`, `firewall`, `network_settings_unknown` |
 
 | Reason | Meaning |
 |---|---|
@@ -50,6 +50,8 @@ A shed's `status` is one of five values. `status_reason` explains a status where
 | `host_key` | The host key the machine presented did not match the pinned key, or the account service attested another: a create ends in `error`, and a start leaves the shed `stopped` with its machine stopped again. |
 | `access` | The machine offers no way in this server can use (only access kinds it does not know), or one at a host outside [`remote.access.allow`](#reaching-a-machine); the server does not dial it. |
 | `firewall` | The [ingress check](#ingress-and-the-firewall-modes) was failing when the server was about to ask for the machine, so it did not. |
+| `network_settings` | A start was refused just before the server would have asked for the machine, because the shed is outside the organization's [network settings](network.md#rules-published-by-the-account-service) (`409 NETWORK_OUTSIDE_SETTINGS`). Only on a start. |
+| `network_settings_unknown` | A create or start was refused at its launch because the organization's settings are not known on this server now (`503 NETWORK_SETTINGS_UNKNOWN`). A create kept for a later pass stays `starting` and is sent once they are known. |
 
 The server notices a machine stopped from outside shed at its next [pass over the service](#keeping-records-and-the-service-in-step), at most about a minute later, and until then lists the shed as `running`; it records it `stopped` with reason `external`.
 

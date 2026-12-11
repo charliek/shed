@@ -796,6 +796,8 @@ export function CredentialsView({ sources, sheds, shown }: {
         error: text("[data-check-error]"),
         about: pv ? text("[data-check-about]") : null,
         items: Array.from(el.querySelectorAll<HTMLElement>("[data-check-item]")).map((r) => ({ name: r.dataset.checkItem, ...cells(r) })),
+        version: pv ? text("[data-check-version]") : null,
+        held: Array.from(el.querySelectorAll("[data-check-held-item]")).map((p) => p.textContent),
         problems: Array.from(el.querySelectorAll("[data-check-problem]")).map((p) => p.textContent),
         left_out: text("[data-check-left-out]"),
         not_run: Array.from(el.querySelectorAll("[data-check-not-run]")).map((p) => p.textContent),

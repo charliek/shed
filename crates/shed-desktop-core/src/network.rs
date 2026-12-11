@@ -28,9 +28,9 @@ use shed_core::http::ApiFailure;
 use shed_core::models::display_source_text;
 use shed_core::network::{
     NetworkLog, NetworkLogLine, NetworkRuleSet, ShedNetwork, FEATURE_NETWORK_RULES, FENCE_OPEN,
-    FENCE_RULES_HELD, FENCE_TABLES_CLAIMED, FENCE_TAP_DOWN, FENCE_UNVERIFIED, GATE_DOWN,
-    GATE_LOADED, GATE_REFUSED, MODE_GATED, MODE_ISOLATED, MODE_NONE, MODE_OPEN, NETWORK_LOG_BUSY,
-    VERDICT_DENY, VERDICT_WOULD_DENY,
+    FENCE_RULES_HELD, FENCE_RULES_NOT_APPLIED, FENCE_TABLES_CLAIMED, FENCE_TAP_DOWN,
+    FENCE_UNVERIFIED, GATE_DOWN, GATE_LOADED, GATE_REFUSED, MODE_GATED, MODE_ISOLATED, MODE_NONE,
+    MODE_OPEN, NETWORK_LOG_BUSY, ORIGIN_ORGANIZATION, VERDICT_DENY, VERDICT_WOULD_DENY,
 };
 
 /// The most refusals read (and so folded) for one shed: the newest fifty.
@@ -256,7 +256,9 @@ pub fn refusal_verdicts(audit: bool) -> &'static [&'static str] {
 }
 
 fn rule_set_view(set: &NetworkRuleSet) -> Value {
-    let origin_words = if set.built_in {
+    let origin_words = if set.origin.as_deref() == Some(ORIGIN_ORGANIZATION) {
+        "published by the account service"
+    } else if set.built_in {
         "built in"
     } else if set.replaces_built_in {
         "defined on the server, in place of the built-in set"
@@ -321,6 +323,7 @@ fn fence_warning(state: &str, reason: Option<&str>) -> Option<String> {
         FENCE_TAP_DOWN => "its link is down until the gate holds its rules".to_string(),
         FENCE_TABLES_CLAIMED => "another server on this host holds the network tables' name, so this server enforces no network mode".to_string(),
         FENCE_UNVERIFIED => "the server's network rules are not applied and verified yet".to_string(),
+        FENCE_RULES_NOT_APPLIED => "the account service's published rules are not applied to this shed yet".to_string(),
         other => format!("reason {}", clean(other, 32)),
     };
     Some(format!("{lead}: {why}."))
@@ -337,6 +340,12 @@ pub fn status_view(server: &str, shed: &str, s: &ShedNetwork) -> Value {
         .and_then(|f| fence_warning(&f.state, f.reason.as_deref()))
     {
         warnings.push(json!({ "kind": "fence", "words": words }));
+    }
+    if s.outside_settings {
+        warnings.push(json!({
+            "kind": "outside_settings",
+            "words": "This shed is outside the organisation's settings now in force: recreate it.",
+        }));
     }
     if !gated {
         // A stored mode the server does not know: fenced as none.
@@ -360,6 +369,12 @@ pub fn status_view(server: &str, shed: &str, s: &ShedNetwork) -> Value {
             warnings.push(json!({
                 "kind": "policy",
                 "words": format!("This shed's rule sets cannot be used, so it reaches nothing: {}", clean(e, REASON_MAX)),
+            }));
+        }
+        if s.ca_missing {
+            warnings.push(json!({
+                "kind": "ca_missing",
+                "words": "A host in this shed's rule sets needs the gate to inspect its traffic and the shed has no certificate authority yet: that host is refused until the shed restarts.",
             }));
         }
         if s.audit {
@@ -1138,6 +1153,60 @@ mod tests {
                 format!("This shed has no network for now: {words}.")
             );
         }
+    }
+
+    #[test]
+    fn a_linked_servers_sets_say_who_published_them() {
+        let s: ShedNetwork = serde_json::from_str(fixture!("shed-gated-linked.json")).unwrap();
+        let v = status_view("mock", "box", &s);
+        let words: Vec<&str> = v["rule_sets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["origin_words"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "published by the account service",
+                "built in",
+                "defined on the server"
+            ]
+        );
+        assert_eq!(v["warnings"], json!([]));
+    }
+
+    #[test]
+    fn outside_settings_ca_missing_and_rules_not_applied_are_warnings() {
+        let s: ShedNetwork =
+            serde_json::from_str(fixture!("shed-gated-outside-settings.json")).unwrap();
+        let v = status_view("mock", "box", &s);
+        let w = v["warnings"].as_array().unwrap();
+        let kinds: Vec<&str> = w.iter().map(|x| x["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["fence", "outside_settings", "ca_missing"]);
+        assert_eq!(
+            w[0]["words"],
+            "This shed has no network for now: the account service's published rules are not applied to this shed yet."
+        );
+        assert_eq!(
+            w[1]["words"],
+            "This shed is outside the organisation's settings now in force: recreate it."
+        );
+        assert!(w[2]["words"]
+            .as_str()
+            .unwrap()
+            .contains("no certificate authority"));
+        // Outside the settings is said for a shed in any mode; ca_missing only for gated.
+        let mut iso = s.clone();
+        iso.mode = MODE_ISOLATED.into();
+        let v = status_view("mock", "box", &iso);
+        let kinds: Vec<&str> = v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["fence", "outside_settings"]);
     }
 
     #[test]

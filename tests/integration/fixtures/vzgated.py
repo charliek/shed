@@ -204,6 +204,17 @@ def target_from_env(env: Mapping[str, str] = os.environ, account_home: Optional[
     )
 
 
+def server_expect(t: VzTarget, entry: Optional[Mapping], directory_url: Optional[str] = None) -> SM.Expect:
+    """What the scratch server is verified against (`serverid_mac.verify`),
+    from the target and the CLI entry. `directory_url`: the account service
+    the server must be linked to (`auth.directory.url`), for the
+    published-rules suite (`fixtures/pubrules.py`), which runs on this
+    suite's server; None checks no link."""
+    return SM.Expect(private_root=t.private_root, pid_file=t.pid_file, binary=t.binary, config=t.config,
+                     https_port=t.https_port, ssh_port=t.ssh_port, state_dir=t.state_dir, socket_dir=t.socket_dir,
+                     log_path=t.log_path, cli_entry=entry or {}, directory_url=directory_url)
+
+
 def parse_addr_port(text: str) -> tuple[str, int]:
     addr, sep, port = text.rpartition(":")
     try:

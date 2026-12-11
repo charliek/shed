@@ -15,6 +15,7 @@ import (
 	"github.com/charliek/shed/internal/backend"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/netrules"
 	"github.com/charliek/shed/internal/remote/guest"
 	"github.com/charliek/shed/internal/remote/provider"
 	"github.com/charliek/shed/internal/remote/state"
@@ -551,6 +552,50 @@ func unknownOutcome(err error) bool {
 	return errors.Is(err, provider.ErrUnavailable) || errors.Is(err, provider.ErrInvalidReply) || isUnread(err)
 }
 
+// launchRefused is a submission that creates or starts a machine refused
+// at the launch recheck (admitLaunch): nothing was sent for it. It wraps
+// the refusal (netrules.Admit's sentinels).
+type launchRefused struct{ err error }
+
+func (e *launchRefused) Error() string { return e.err.Error() }
+func (e *launchRefused) Unwrap() error { return e.err }
+
+// settingsReason is the status reason of a launch refused by the
+// organization's settings: network_settings_unknown when they are not known
+// (503), outside otherwise (a start's network_settings, a create's
+// create_failed).
+func settingsReason(err error, outside string) string {
+	if errors.Is(err, config.ErrNetworkSettingsUnknownSentinel) {
+		return config.StatusReasonNetworkSettingsUnknown
+	}
+	return outside
+}
+
+// admitLaunch is the launch recheck (plan 047 §3.3.6, ruling B2), run
+// inside the closure that sends a create (kind state.JobCreate) or a start
+// (state.JobStart) to the provider, before each send, retries included.
+// Under b.mu the record must still be this job's incarnation and still in
+// that launch (starting, with the job), else errSuperseded; then
+// netrules.Admit decides on a fresh snapshot of the catalog, and a refusal
+// is a *launchRefused. A queued start and a job resumed after a restart run
+// it as any other.
+func (b *Backend) admitLaunch(j *job, kind string, act netrules.Action) error {
+	snap := b.opts.Rules.Snapshot()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r := b.currentLocked(j.name, j.id)
+	if r == nil || r.Shed.Status != config.StatusStarting || r.Job != kind {
+		return errSuperseded
+	}
+	sh := r.Shed
+	sh.Owner, sh.User = ownership(r)
+	sh.UserOrigin = r.UserOrigin
+	if err := netrules.Admit(snap, &sh, act); err != nil {
+		return &launchRefused{err}
+	}
+	return nil
+}
+
 // --- create ---
 
 func (b *Backend) runCreate(ctx context.Context, j *job) error {
@@ -725,6 +770,12 @@ func (b *Backend) runCreate(ctx context.Context, j *job) error {
 		var err error
 		for {
 			err = b.retryUnknown(cctx, rec.Spec.RequestID, func(string) error {
+				// The launch recheck, before each send (a resend after a
+				// lost reply included): a refusal sends nothing, and one
+				// after an unknown outcome is that outcome (retryUnknown).
+				if aerr := b.admitLaunch(j, state.JobCreate, netrules.ActionCreate); aerr != nil {
+					return aerr
+				}
 				var cerr error
 				pend, inst, cerr = b.prov.Create(cctx, *rec.Spec)
 				return cerr
@@ -745,10 +796,25 @@ func (b *Backend) runCreate(ctx context.Context, j *job) error {
 			}
 		}
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, errSuperseded) {
 				return errSuperseded
 			}
+			var refused *launchRefused
 			switch {
+			case errors.As(err, &refused):
+				// The organization's settings refused the shed before
+				// this run sent anything: as the firewall check, the
+				// create request's own run is refused; a later pass keeps
+				// a shed whose settings are not known now (503) for the
+				// next pass, and refuses one they refuse.
+				// A create never records network_settings (a start's
+				// reason): not known is network_settings_unknown, refused
+				// create_failed.
+				reason := settingsReason(refused, config.StatusReasonCreateFailed)
+				if fresh || !errors.Is(err, config.ErrNetworkSettingsUnknownSentinel) {
+					return b.refuseCreate(j, refused, reason)
+				}
+				return b.keepCreate(j, refused, reason)
 			case judgedCreate(err):
 				// The service judged this create and refused it.
 				return b.refuseCreate(j, err, config.StatusReasonCreateFailed)
@@ -1421,7 +1487,7 @@ func (b *Backend) runStart(ctx context.Context, j *job) error {
 			// the shed goes back to "stopped", which is true, and holds no
 			// run slot.
 			if inst.State != provider.StateStarting && inst.State != provider.StateRunning {
-				return b.refuseStart(j, gerr)
+				return b.refuseStart(j, gerr, config.StatusReasonFirewall)
 			}
 		}
 		// The request id is stored before the call: a retry, or the job
@@ -1435,9 +1501,34 @@ func (b *Backend) runStart(ctx context.Context, j *job) error {
 			}
 			return b.keep(j, state.JobStart, fmt.Errorf("recording the start's request id: %w", err))
 		}
-		pend, err = b.mutate(ctx, rec.Ref, rid, func(rid string) (provider.Pending, error) {
+		// The launch recheck, before each send (a resend after a lost reply
+		// or a busy machine included), unless the read made for this very
+		// send finds the machine already on its way up or running: a start
+		// that was accepted is followed, not judged again. A resend inside
+		// retryUnknown has no read of its own (the machine may have stopped
+		// since), so it is always rechecked.
+		var seen provider.State
+		read := false
+		pend, err = b.mutateSeeing(ctx, rec.Ref, rid, func(inst provider.Instance) { seen, read = inst.State, true }, func(rid string) (provider.Pending, error) {
+			follow := read && (seen == provider.StateStarting || seen == provider.StateRunning)
+			read = false
+			if !follow {
+				if aerr := b.admitLaunch(j, state.JobStart, netrules.ActionStart); aerr != nil {
+					return provider.Pending{}, aerr
+				}
+			}
 			return b.prov.Start(ctx, rec.Ref, rid)
 		})
+		if errors.Is(err, errSuperseded) {
+			return errSuperseded
+		}
+		if refused := (*launchRefused)(nil); errors.As(err, &refused) {
+			// Refused before any send of this run, so the machine was
+			// never started: the shed goes back to stopped and nothing
+			// is stopped (never failStart). A refusal of a resend after
+			// an unknown outcome is that outcome, kept below.
+			return b.refuseStart(j, refused, settingsReason(refused, config.StatusReasonNetworkSettings))
+		}
 		if unknownOutcome(err) || (sentBefore && notActed(err)) {
 			// The read that precedes the start call failed, or the start's
 			// reply never came: whether a start was accepted is not known.
@@ -1559,17 +1650,20 @@ func (b *Backend) failStart(j *job, cause error, reason string) error {
 	return cause
 }
 
-// refuseStart records a start the server did not send because the firewall
-// check is failing: the shed goes back to "stopped" with reason "firewall".
-// Nothing was asked of the cloud, so nothing is stopped.
-func (b *Backend) refuseStart(j *job, cause error) error {
+// refuseStart records a start the server did not send: the firewall check
+// is failing (reason "firewall"), or the organization's settings refused
+// it at the launch recheck (reason "network_settings", or
+// "network_settings_unknown" when they are not known). The shed goes back
+// to "stopped" with the reason. Nothing was asked of the cloud, so nothing
+// is stopped.
+func (b *Backend) refuseStart(j *job, cause error, reason string) error {
 	if j.ctx.Err() != nil {
 		return errSuperseded
 	}
 	b.logf("remote: start of shed %s was not sent: %v", j.name, cause)
 	if !b.update(j.name, j.id, func(r *state.Record) {
 		r.Shed.Status = config.StatusStopped
-		r.Shed.StatusReason = config.StatusReasonFirewall
+		r.Shed.StatusReason = reason
 		r.Job = ""
 		r.Queued = ""
 		r.Pending, r.Mutation = nil, nil

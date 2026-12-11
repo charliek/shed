@@ -114,7 +114,10 @@ const (
 	// CopyStale: a copy on disk that must not be used at the next start could
 	// not be removed (CopyError says which, and why): the old copy after a
 	// failed write, the new, unpublished copy after its list was not
-	// published, or a copy whose trust time ended. A restart would bring
+	// published, or a copy whose trust time ended; or an old copy kept on
+	// purpose after a failed write, as the only record on disk of the rules
+	// of version 1 accepted, when their floor marker could not be written
+	// either (it is the floor a restart keeps). A restart would bring
 	// back its list for what remains of its trust time (for one whose trust
 	// time ended: while the clock reads before that end).
 	CopyStale CopyCondition = "stale-on-disk"
@@ -136,8 +139,7 @@ type RuntimeOptions struct {
 	AllowPlainHTTP bool
 	// StatedRulesVersion is the rules version the runtime's pulls state and
 	// its pulls and its kept copy are read by (ClientConfig): 0, or
-	// netrules.StatedVersion once every path that enforces the rules is
-	// wired.
+	// netrules.StatedVersion, which a production server states.
 	StatedRulesVersion int
 	// RootCAs, when set, replace the system's roots for an https issuer:
 	// for tests.
@@ -270,6 +272,13 @@ type Runtime struct {
 	// deliver is the memory of a refusal of deliveries (deliver.go).
 	deliver deliverMemory
 
+	// rulesMu guards rs, the runtime's memory of the rules (marker.go). It
+	// is a leaf: nothing else is taken while it is held, so it may be taken
+	// under r.mu, copyMu, and in the publication hook (NextRulesGeneration).
+	// Every change of rs's accepted rules or marker is made under copyMu.
+	rulesMu sync.Mutex
+	rs      rulesState
+
 	// What has been logged, for the lines logged once per change of state.
 	failClass   string
 	enrolLogged string
@@ -280,6 +289,9 @@ type Runtime struct {
 	// Seams for tests in this package.
 	writeCopy    func(d *StateDir, data []byte) error
 	removeCopy   func(d *StateDir) error
+	readMarker   func(d *StateDir) ([]byte, error)
+	writeMarker  func(d *StateDir, data []byte) error
+	removeMarker func(d *StateDir) error
 	afterAttempt func(users.DirectoryRefresh)
 	// beforeWait runs when the schedule, having read the clock (now), found
 	// its next attempt (next) and armed its timer, is about to wait.
@@ -388,6 +400,9 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		copyCond:       CopyNone,
 		writeCopy:      func(d *StateDir, data []byte) error { return d.WriteFile(CopyFileName, data) },
 		removeCopy:     func(d *StateDir) error { return d.Remove(CopyFileName) },
+		readMarker:     func(d *StateDir) ([]byte, error) { return d.ReadFile(RulesRefusedFileName, MaxRulesRefusedFileSize) },
+		writeMarker:    func(d *StateDir, data []byte) error { return d.WriteFile(RulesRefusedFileName, data) },
+		removeMarker:   func(d *StateDir) error { return d.Remove(RulesRefusedFileName) },
 	}
 	if r.pullTimeout <= 0 {
 		r.pullTimeout = PullTimeout
@@ -470,6 +485,9 @@ func (r *Runtime) Load() {
 		return
 	}
 	defer clear(e.PrivateKey)
+	// The marker first: it may carry the revision of a copy removed at the
+	// end of its trust time.
+	r.rulesFor(d, e)
 
 	data, err := d.ReadFile(CopyFileName, MaxCopyFileSize)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -486,12 +504,16 @@ func (r *Runtime) Load() {
 		// again, whatever the clock says later, so it is removed now (the
 		// last good pull and its version stay known until the server
 		// stops).
+		// Its rules are accepted all the same: the trust end's marker
+		// (written before the copy is removed) carries them on.
+		r.acceptRules(r.mergedRules(c.list.Rules), nil)
 		r.mu.Lock()
 		r.pastTrust = c.fetchedAt.Add(r.trust)
 		r.lastGood, r.version = c.fetchedAt, c.list.Version
 		r.copyCond, r.copyErr = CopyUnused, "past its trust time"
 		r.mu.Unlock()
 		r.removeEndedCopy(d)
+		r.publishRulesFlags()
 		return
 	case err != nil:
 		r.copyUnused(fmt.Sprintf("%s: %v", d.Join(CopyFileName), err))
@@ -499,8 +521,10 @@ func (r *Runtime) Load() {
 	}
 	// The list and the runtime's record of it change together (see good).
 	r.mu.Lock()
-	ok, err := r.Install(c.list, c.fetchedAt, r.trust, seq)
+	was, flags := r.acceptRules(r.mergedRules(c.list.Rules), nil)
+	ok, err := r.install(c.list, c.fetchedAt, r.trust, seq, &flags)
 	if err != nil || !ok {
+		r.restoreRules(was)
 		r.mu.Unlock()
 		r.copyUnused(fmt.Sprintf("%s: not installed: %v", d.Join(CopyFileName), err))
 		return
@@ -987,8 +1011,10 @@ func (r *Runtime) nextAttemptLocked(now time.Time) time.Time {
 func (r *Runtime) schedule() {
 	for r.ctx.Err() == nil {
 		// At each turn: when the trust time has ended and the kept copy is
-		// not yet removed (or its removal failed), remove it.
+		// not yet removed (or its removal failed), remove it; and try again
+		// a step on the rules marker that failed.
 		r.removeExpiredCopy()
+		r.retryMarker()
 		now := r.now()
 		next := r.nextAttempt(now)
 		wait := next.Sub(now)
@@ -1058,6 +1084,13 @@ func (r *Runtime) attempt() (row users.DirectoryRefresh) {
 		return r.notEnrolled(seq, enrolState{state: StateEnrolmentUnusable, reason: fmt.Sprintf("%s: %v", d.Join(EnrolmentFileName), err)}, start)
 	}
 	r.enrolled(es)
+	// The rules state is this enrolment's (the marker read when it is
+	// new), and a step on the marker that failed is tried again, before
+	// the pull states its revisions.
+	r.copyMu.Lock()
+	r.rulesFor(d, e)
+	r.retryMarkerLocked(d)
+	r.copyMu.Unlock()
 	ctx, timedOut, end := r.pullContext()
 	p, err := client.Pull(ctx)
 	end()
@@ -1068,6 +1101,10 @@ func (r *Runtime) attempt() (row users.DirectoryRefresh) {
 	if err != nil {
 		if timedOut() {
 			err = r.timeoutFailure(err)
+		}
+		var f *Failure
+		if errors.As(err, &f) && f.Rules != "" {
+			return r.rulesRefused(start, d, e, f.Rules, err)
 		}
 		return r.failed(start, err)
 	}
@@ -1181,6 +1218,7 @@ func (r *Runtime) clientFor(e *Enrolment) (*Client, error) {
 		RootCAs:            r.rootCAs,
 		Now:                r.clock,
 		StatedRulesVersion: r.stated,
+		RulesRevisions:     r.rulesRevisions,
 	})
 	if err != nil {
 		return nil, err
@@ -1256,7 +1294,10 @@ func (es enrolState) describe() string {
 // good records a good pull: the copy is written durably, then the list is
 // published. When the copy cannot be written the old one is removed, so a
 // restart cannot bring back a person the new list removed, and the list is
-// published in memory only.
+// published in memory only. The one exception is an old copy that is the
+// only record on disk of the rules of version 1 this server accepted, when
+// the floor marker cannot be written either: it stays (stale), so a
+// restart never goes below it (B1.2).
 //
 // Write, then publish: the rule this order keeps is that the copy on disk is
 // never OLDER than the list published, so no restart brings back a person a
@@ -1277,13 +1318,83 @@ func (r *Runtime) good(seq uint64, start time.Time, d *StateDir, e *Enrolment, p
 		r.copyMu.Unlock()
 		return r.row(false, "the server is stopping")
 	}
+	// A server does not go below the rules it has accepted (B1.2): the
+	// answer is refused, nothing written or published, the copy kept.
+	acc, refusal := r.keptRules(p.List.Rules)
+	if refusal != nil {
+		r.refuseRulesLocked(d, e, refusal.Code)
+		r.copyMu.Unlock()
+		return r.failed(start, &Failure{Step: StepDirectory, Kind: KindBadAnswer, Rules: refusal.Code, Err: refusal})
+	}
 	cond, why := CopyKept, ""
+	// What the old copy holds is decided before it is written over: whether
+	// it is the only record on disk of the rules accepted before this pull,
+	// and then its digest, so that what a failed write left can be told.
+	oldFloor, kept := r.copyFloorLocked()
+	var oldSum *[32]byte
+	if kept {
+		oldSum = r.copySum(d)
+	}
 	data, err := marshalCopy(e, p)
+	disk := copyOnDiskOld
 	if err == nil {
 		err = r.writeCopy(d, data)
+		if err != nil && kept {
+			// A write can fail after its rename (the directory's sync):
+			// the new copy is then on disk. It is taken as written.
+			if disk = r.copyOnDisk(d, data, oldSum); disk == copyOnDiskNew {
+				r.logf("directory: the kept copy's write reported an error (%v), but the new copy is in place on disk: it is kept", err)
+				err = nil
+			}
+		}
 	}
+	// The marker is dealt with before the publication, which carries its
+	// new state: removed when the copy holds the accepted rules, written as
+	// their floor when no copy does (before the old copy is removed).
+	mp := r.markerPlanLocked(d, e, acc, err == nil)
+	keptFloor := false
 	if err != nil {
-		cond, why = r.dropCopy(d, err, "the copy on disk remains")
+		if kept && floorPending(mp) {
+			// The old copy is the only record on disk of the rules this
+			// server accepted before (B1.2): it is never removed before a
+			// replacement is on disk. The floor is tried once more; if it
+			// is still not written the old copy stays, stale, and a
+			// restart keeps its revision (the new one is lost, never the
+			// floor). The list is published in memory, as for any copy
+			// not written, and the floor's write is tried again at each
+			// pull.
+			r.retryFloorLocked(d, &mp)
+			keptFloor = floorPending(mp)
+		}
+		switch {
+		case keptFloor && disk == copyOnDiskUnknown:
+			// What is on disk is neither the old copy nor the new one (or
+			// cannot be read), and no floor could be written: the pull
+			// fails, nothing is published or removed, and the floor of the
+			// rules held is written as a marker (tried again at each pull)
+			// in case the file is not the old copy.
+			why = fmt.Sprintf("%v; what the copy on disk holds is not known (neither the old copy nor the new one), and the rules marker could not be written: it is left, and revision %d stays in force", err, oldFloor.revision)
+			_ = r.writeMarkerLocked(d, markerFile{
+				Format: MarkerFormat, WrittenAt: r.now().UTC(), Reason: MarkerCopyNotWritten, Issuer: e.Issuer, ClientID: e.ClientID,
+				RulesVersion: oldFloor.version, RulesRevision: oldFloor.revision,
+			}, true)
+			r.mu.Lock()
+			r.copyCond, r.copyErr, r.copyEnd, r.endLogged = CopyStale, why, time.Time{}, ""
+			r.mu.Unlock()
+			r.copyMu.Unlock()
+			r.logStale()
+			return r.failed(start, fmt.Errorf("keeping the copy: %s", why))
+		case keptFloor:
+			cond, why = CopyStale, fmt.Sprintf("%v; the copy on disk remains: it is the only record on disk of the rules revision %d this server accepted, and the rules marker could not be written", err, oldFloor.revision)
+		default:
+			cond, why = r.dropCopy(d, err, "the copy on disk remains")
+			// A floor that could not be written is tried once more now:
+			// the old copy's removal may have freed the space it needs,
+			// and the floor must be on disk before the list is published.
+			// (The old copy was not the only record of a floor: a marker
+			// on disk carries it, or it held none.)
+			r.retryFloorLocked(d, &mp)
+		}
 	}
 	before := r.State()
 	prev, _ := r.held()
@@ -1293,20 +1404,46 @@ func (r *Runtime) good(seq uint64, start time.Time, d *StateDir, e *Enrolment, p
 	// previous version or pull time. The readers of the lookup take no lock
 	// and see the new list at its publication, as before.
 	r.mu.Lock()
-	ok, err := r.Install(p.List, p.FetchedAt, r.trust, seq)
+	// The rules the list carries are accepted with it: committed before
+	// the publication (whose hook may start a fan-out for them), restored
+	// when the list is not published.
+	was, flags := r.acceptRules(acc, mp.next)
+	ok, err := r.install(p.List, p.FetchedAt, r.trust, seq, &flags)
 	if err != nil || !ok {
+		r.restoreRules(was)
 		r.mu.Unlock()
 		if err == nil {
 			err = errors.New("a newer list was published first")
 		}
 		// A copy of a list this server did not publish is removed: the next
-		// start must not prefer it to what this server holds.
+		// start must not prefer it to what this server holds. It replaced
+		// the old copy, so it may be the only record on disk of the rules
+		// the server still holds (its revision is at or above theirs): the
+		// marker is put back and their floor written first, and the copy
+		// is removed only once the floor is on disk; otherwise it stays.
+		undone := false
 		if cond == CopyKept {
-			cond, why = r.dropCopy(d, fmt.Errorf("the list was not published: %w", err), "the new, unpublished copy remains on disk")
+			r.undoMarkerPlanLocked(d, e, mp, CopyNotWritten)
+			undone = true
+			notPublished := fmt.Errorf("the list was not published: %w", err)
+			if r.floorOnDiskLocked() {
+				cond, why = r.dropCopy(d, notPublished, "the new, unpublished copy remains on disk")
+			} else {
+				cond, why = CopyStale, fmt.Sprintf("%v; the new, unpublished copy remains on disk: the rules marker could not be written, and it holds a revision at or above the rules this server holds", notPublished)
+			}
 		}
 		r.mu.Lock()
-		r.copyCond, r.copyErr, r.copyEnd, r.endLogged = cond, why, time.Time{}, ""
+		if keptFloor {
+			// The old copy, kept as the floor, is the list the server still
+			// holds: its condition stays what it was before this pull.
+			cond = r.copyCond
+		} else {
+			r.copyCond, r.copyErr, r.copyEnd, r.endLogged = cond, why, time.Time{}, ""
+		}
 		r.mu.Unlock()
+		if !undone {
+			r.undoMarkerPlanLocked(d, e, mp, cond)
+		}
 		r.copyMu.Unlock()
 		return r.failed(start, fmt.Errorf("installing the list: %w", err))
 	}
@@ -1323,6 +1460,7 @@ func (r *Runtime) good(seq uint64, start time.Time, d *StateDir, e *Enrolment, p
 	r.goodLogged = p.List.Version
 	next := r.next
 	r.mu.Unlock()
+	r.finishMarkerPlanLocked(d, mp)
 	r.copyMu.Unlock()
 
 	if p.HasSkew {
@@ -1432,9 +1570,18 @@ func (r *Runtime) removeExpiredCopy() {
 
 // removeEndedCopy removes the kept copy in d when the trust time of its list
 // has ended (trustEnd), and records the outcome; otherwise it does nothing.
+//
+// When the accepted rules are of version 1, the trust end's marker is
+// written first (markTrustEndedLocked), and the copy is removed only once
+// it is: a marker not written leaves the copy (never used again), and the
+// removal is tried again as one that failed.
 func (r *Runtime) removeEndedCopy(d *StateDir) {
 	end, ok := r.trustEnd()
 	if !ok {
+		return
+	}
+	if err := r.markTrustEndedLocked(d); err != nil {
+		r.endedCopy(end, fmt.Errorf("the rules marker that must stand for its rules could not be written first: %w", err))
 		return
 	}
 	r.endedCopy(end, r.removeCopy(d))
@@ -1527,6 +1674,9 @@ func describeFailure(f *Failure, err error, next time.Time, list string) (class,
 		return "other", fmt.Sprintf("directory: pull failed: %v; %s; %s", err, held, at), false
 	}
 	switch {
+	case f.Rules != "":
+		return "rules-refused:" + string(f.Rules), fmt.Sprintf("directory: the account service's answer is refused for its rules (%s%s): %v; %s; %s",
+			rulesRefusedPrefix, f.Rules, f, held, at), false
 	case f.Kind == KindInvalidClient:
 		return "token-refused", fmt.Sprintf("directory: the account service refused this server's login: %v; %s; %s", f, held, at), true
 	case f.Kind == KindInvalidToken:
@@ -1716,6 +1866,8 @@ type Status struct {
 	// Skipped are the entries of the list held that the server does not
 	// answer for.
 	Skipped []Skip
+	// Rules is the state of the published rules.
+	Rules RulesStatus
 }
 
 // Status reports the source's state now, coherently: the lookup's part (the
@@ -1745,6 +1897,7 @@ func (r *Runtime) Status() Status {
 		CopyError:    r.copyErr,
 		Users:        v.Users,
 		Skipped:      ls.Skipped,
+		Rules:        r.rulesStatusLocked(v),
 	}
 	if r.enrol.organization != "" {
 		st.Organization = r.enrol.organization
@@ -1797,4 +1950,243 @@ func (r *Runtime) StartupLines() []string {
 		lines = append(lines, "Users: no kept copy; only the local admins can log in until the first good pull")
 	}
 	return lines
+}
+
+// keptRules checks m, a pull's rules member of version 1 (nil: none),
+// against the rules the server has accepted (B1.2): while they are of
+// version 1, an answer with none, or with a revision below theirs, is
+// refused (rules_refused:revision). An equal revision with other content is
+// accepted: the digest is the change identity. An unusable marker stands
+// for rules of version 1 of a revision not known: an answer with none is
+// refused, and one with rules of version 1 is accepted (its revision the
+// floor from then on). It returns the accepted rules once m is.
+func (r *Runtime) keptRules(m *netrules.Member) (acceptedRules, *netrules.Refusal) {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	acc := r.rs.acc
+	if acc.version < 1 && r.rs.mk.unusable() && m == nil {
+		return acc, &netrules.Refusal{Code: netrules.CodeRevision,
+			Detail: "the answer holds no rules of version 1, and this server's rules marker cannot be read: it stands for rules of version 1 this server has accepted, of a revision it does not know"}
+	}
+	if acc.version >= 1 {
+		switch {
+		case m == nil:
+			return acc, &netrules.Refusal{Code: netrules.CodeRevision,
+				Detail: fmt.Sprintf("the answer holds no rules of version 1, and this server has accepted revision %d: it does not go below it", acc.revision)}
+		case m.Revision < acc.revision:
+			return acc, &netrules.Refusal{Code: netrules.CodeRevision,
+				Detail: fmt.Sprintf("the answer's rules revision %d is below the revision %d this server has accepted: it does not go below it", m.Revision, acc.revision)}
+		}
+	}
+	return mergeAccepted(acc, m), nil
+}
+
+// mergedRules are the accepted rules once m, a kept copy's member read at
+// start, is taken: the higher of its revision and the marker's.
+func (r *Runtime) mergedRules(m *netrules.Member) acceptedRules {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	return mergeAccepted(r.rs.acc, m)
+}
+
+// rulesMemory is what acceptRules replaces, for restoreRules.
+type rulesMemory struct {
+	acc     acceptedRules
+	refused string
+	mk      markerState
+}
+
+// acceptRules makes acc the accepted rules, as a list is published with
+// them (the last refusal forgotten), and mk (non-nil) the marker's state,
+// and returns what they replaced and the flags the list is published with.
+func (r *Runtime) acceptRules(acc acceptedRules, mk *markerState) (rulesMemory, rulesFlags) {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	was := rulesMemory{acc: r.rs.acc, refused: r.rs.refused, mk: r.rs.mk}
+	if r.stated != 0 {
+		r.rs.acc, r.rs.refused = acc, ""
+		if mk != nil {
+			r.rs.mk = *mk
+		}
+	}
+	return was, r.flagsLocked()
+}
+
+// restoreRules puts back what acceptRules replaced, when the list was not
+// published.
+func (r *Runtime) restoreRules(was rulesMemory) {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	r.rs.acc, r.rs.refused, r.rs.mk = was.acc, was.refused, was.mk
+}
+
+// rulesRefused records a pull refused for its rules member (code), with
+// err its failure: the marker written when no rules of version 1 are kept
+// (refuseRulesLocked), and the pull failed.
+func (r *Runtime) rulesRefused(start time.Time, d *StateDir, e *Enrolment, code netrules.Code, err error) users.DirectoryRefresh {
+	r.copyMu.Lock()
+	r.refuseRulesLocked(d, e, code)
+	r.copyMu.Unlock()
+	return r.failed(start, err)
+}
+
+// rulesRevisions are the revisions each pull states (the client's
+// RulesRevisions): the accepted rules' revision (the kept copy's, or the
+// marker's after a trust end) and the revision in force.
+func (r *Runtime) rulesRevisions() (accepted, inForce uint64) {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	return r.rs.acc.revision, r.rs.inForce
+}
+
+// NextRulesGeneration starts a fan-out generation for p, a publication
+// whose rules identity (Trusted, RulesDigest, RulesReceived, RulesMarker)
+// differs from the last one's, and returns it: the newest from then on. It
+// stands for p's rules (their revision and digest) when p's list is
+// trusted and holds rules of version 1 not above the accepted ones, else
+// for none (revision 0): the revision in force never exceeds the accepted
+// one. It takes no lock but the runtime's leaf lock, so the publication
+// hook may call it.
+func (r *Runtime) NextRulesGeneration(p Publication) uint64 {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	var rev uint64
+	var digest [32]byte
+	if p.Trusted && p.RulesDigest != ([32]byte{}) && r.rs.acc.version >= 1 && p.RulesRevision <= r.rs.acc.revision {
+		rev, digest = p.RulesRevision, p.RulesDigest
+	}
+	r.rs.gen++
+	r.rs.genRev, r.rs.genDigest = rev, digest
+	return r.rs.gen
+}
+
+// RulesApplied reports that generation gen is acknowledged: by every
+// backend (the caller counts them), each having pushed the state of a
+// snapshot of gen or later, or verified that each shed it could not update
+// has no network. The revision gen stands for is then the revision in
+// force, which the next pull states. A generation that is no longer the
+// newest is dropped (false), and so is one that stands for rules the
+// lookup no longer holds trusted (their trust time ended since): the
+// revision in force is only ever one in force now.
+func (r *Runtime) RulesApplied(gen uint64) bool {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	if gen == 0 || gen != r.rs.gen {
+		return false
+	}
+	if r.rs.genRev != 0 && !r.holdsRules(r.rs.genRev, r.rs.genDigest) {
+		return false
+	}
+	r.rs.inForce = r.rs.genRev
+	return true
+}
+
+// holdsRules reports whether the lookup's current snapshot is trusted and
+// holds the rules of revision rev and digest digest (one load, one check
+// of the trust time). It takes no lock, so it may run under r.rulesMu.
+func (r *Runtime) holdsRules(rev uint64, digest [32]byte) bool {
+	member, _, trusted, _ := r.rulesLayer()
+	return trusted && member != nil && member.Revision == rev && member.Digest == digest
+}
+
+// Rules is the catalog of this server, whose config is cfg: the config's
+// rule sets and the built-in ones, and the layer the account service
+// publishes. Each Snapshot is built from one snapshot of the lookup (the
+// users, the trust time, the member, the rules flags) and the runtime's
+// fan-out generation, read before it: a snapshot never carries a
+// generation newer than its state.
+func (r *Runtime) Rules(cfg *config.ServerConfig) netrules.Catalog {
+	return rulesCatalog{r: r, cfg: cfg}
+}
+
+type rulesCatalog struct {
+	r   *Runtime
+	cfg *config.ServerConfig
+}
+
+func (c rulesCatalog) Snapshot() *netrules.Snapshot {
+	c.r.rulesMu.Lock()
+	gen, refused := c.r.rs.gen, c.r.rs.refused
+	c.r.rulesMu.Unlock()
+	member, hasUser, trusted, flags := c.r.rulesLayer()
+	return netrules.Linked(c.cfg, netrules.Layer{
+		Published: member, HasUser: hasUser, Gen: gen,
+		Received: flags.received, Marker: flags.marker, Trusted: trusted, Refused: refused,
+	})
+}
+
+// RulesState is the state of the rules as status shows it.
+type RulesState string
+
+// The states of the rules.
+const (
+	// RulesNone: nothing published is held (and no marker).
+	RulesNone RulesState = "none"
+	// RulesInForce: the trusted list holds rules of version 1.
+	RulesInForce RulesState = "in_force"
+	// RulesNotTrusted: the server has received published rules, and the
+	// list is not trusted: people's sheds do not launch.
+	RulesNotTrusted RulesState = "not_trusted"
+	// RulesRefused: the last pull was refused for its rules member; the
+	// rules of version 1 kept are enforced.
+	RulesRefused RulesState = "refused"
+	// RulesMarker: the marker exists (or the server behaves as if it
+	// did): people's sheds do not launch.
+	RulesMarker RulesState = "marker"
+)
+
+// RulesStatus is the rules' part of Status.
+type RulesStatus struct {
+	State RulesState
+	// Revision is the revision of the rules of the trusted list (0: none),
+	// and Sets how many rule sets they hold.
+	Revision uint64
+	Sets     int
+	// RevisionAccepted and RevisionInForce are what the next pull states.
+	RevisionAccepted, RevisionInForce uint64
+	// StatedVersion is the rules version this server states.
+	StatedVersion int
+	// Received: the server has received published rules.
+	Received bool
+	// MarkerReason is the marker's reason when it exists (MarkerUnusable
+	// when it cannot be read; MarkerCopyNotWritten for the floor of rules
+	// no kept copy holds).
+	MarkerReason string
+	// Refused is the last refusal of a pull for its rules member
+	// ("rules_refused:<code>"; "" after an accepted pull).
+	Refused string
+}
+
+// rulesStatusLocked is the rules' part of a status, with v the lookup's
+// view it is read with; r.mu is held.
+func (r *Runtime) rulesStatusLocked(v view) RulesStatus {
+	r.rulesMu.Lock()
+	rs := r.rs
+	r.rulesMu.Unlock()
+	st := RulesStatus{
+		RevisionAccepted: rs.acc.revision, RevisionInForce: rs.inForce, StatedVersion: r.stated,
+		Received: v.Flags.received, Refused: rs.refused,
+	}
+	// The marker's reason goes with the published snapshot's marker flag, so
+	// no status pairs a state with a marker not yet published. A floor
+	// record sets no flag (it stops no shed), and is shown as it is.
+	if rs.mk.present && (v.Flags.marker || rs.mk.floor) {
+		st.MarkerReason = rs.mk.reason
+	}
+	if v.Rules != nil {
+		st.Revision, st.Sets = v.Rules.Revision, len(v.Rules.RuleSets)
+	}
+	switch {
+	case v.Flags.marker:
+		st.State = RulesMarker
+	case v.Flags.received && (!v.Listed || v.Expired):
+		st.State = RulesNotTrusted
+	case rs.refused != "":
+		st.State = RulesRefused
+	case v.Rules != nil:
+		st.State = RulesInForce
+	default:
+		st.State = RulesNone
+	}
+	return st
 }

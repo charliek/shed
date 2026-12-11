@@ -153,6 +153,7 @@ func newClientEnv(t *testing.T, srv *config.ServerConfig) *clientEnv {
 	c, _ := newResumeTestClient(t, cfg, nil)
 	c.serverCfg = srv
 	f := fe.f
+	c.rules = f.cfg.Rules // one catalog, as NewClient gives the client and its fence
 	f.shedInfo = c.fenceShedInfo
 	f.markStopped = c.fenceMarkStopped
 	f.lock = c.acquireCreateLock

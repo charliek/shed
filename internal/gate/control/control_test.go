@@ -16,6 +16,7 @@ import (
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/gate"
 	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden files")
@@ -82,11 +83,15 @@ func samplePolicy(t *testing.T) json.RawMessage {
 			{Host: "*.cdn.example.test"},
 		}},
 	}}}
-	r, err := cfg.ResolveShedNetworkPolicy(&config.Shed{Name: "alpha", NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"staging"}})
+	pol, _, err := netrules.Static(cfg).Snapshot().ResolveShed(&config.Shed{Name: "alpha", NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"staging"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r.JSON
+	raw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func sampleState(t *testing.T) SetStateParams {

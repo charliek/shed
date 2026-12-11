@@ -10,6 +10,7 @@ import (
 	"github.com/charliek/shed/internal/api"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/directory"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // A directory server's lookup reports its state at GET /api/users/status.
@@ -30,7 +31,9 @@ var (
 // directory) and the list, and the runtime that pulls the list. It reads the
 // enrolment and the kept copy in <stateDir>/directory and publishes the
 // copy's list when it may be used (directory.Runtime.Load). It sends
-// nothing: the first pull starts with StartRefresh.
+// nothing: the first pull starts with StartRefresh. Its pulls state the
+// rules version this build enforces (netrules.StatedVersion, plan 047 A1),
+// and the server's one rule-set catalog is the runtime's (serverRules).
 func newDirectoryUsers(cfg *config.ServerConfig, stateDir string) (*directory.Runtime, error) {
 	d := cfg.Auth.Directory
 	clients := make([]string, 0, len(cfg.Auth.Clients))
@@ -62,6 +65,10 @@ func newDirectoryUsers(cfg *config.ServerConfig, stateDir string) (*directory.Ru
 		Trust:          d.TrustPeriod(),
 		Timer:          directoryTimer,
 		PullTimeout:    directoryPullTimeout,
+		// Every path that enforces the rules is wired: the API's create,
+		// the guard's start and assign, each backend's launch recheck and
+		// the re-push, all from the runtime's catalog (serverRules).
+		StatedRulesVersion: netrules.StatedVersion,
 	})
 	if err != nil {
 		return nil, err
