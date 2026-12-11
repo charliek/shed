@@ -57,6 +57,7 @@ var exchangeExpectations = map[string]Kind{
 	"GET /v1/directory 403 SERVER_DISABLED":                KindServerDisabled,
 	"GET /v1/directory 403 INSUFFICIENT_SCOPE":             KindRefused,
 	"GET /v1/directory 429 RATE_LIMITED":                   KindRateLimited,
+	"GET /v1/directory 503 RULES_SERVER_AHEAD":             KindUnavailable,
 	"POST /oauth2/token 200":                               "",
 	"POST /oauth2/token 400 invalid_scope":                 KindRefused,
 	"POST /oauth2/token 401 invalid_client":                KindInvalidClient,

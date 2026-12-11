@@ -293,6 +293,17 @@ func TestControlDirChecks(t *testing.T) {
 		"expires null":     writeUsers(strings.Replace(good, `"label":"laptop"`, `"label":"laptop","expires":null`, 1)),
 		"expires a number": writeUsers(strings.Replace(good, `"label":"laptop"`, `"label":"laptop","expires":1`, 1)),
 		"invalid UTF-8":    writeUsers("[{\"name\":\"ada\xff\",\"admin\":true,\"keys\":[]}]"),
+		// Names are matched exactly: a case variant is a member the format
+		// does not name, never another spelling of one.
+		"Name beside name":    writeUsers(strings.Replace(good, `"name":"ada"`, `"name":"ada","Name":"bob"`, 1)),
+		"Name alone":          writeUsers(strings.Replace(good, `"name":"ada"`, `"Name":"ada"`, 1)),
+		"Admin beside admin":  writeUsers(strings.Replace(good, `"admin":true`, `"admin":true,"Admin":false`, 1)),
+		"Keys beside keys":    writeUsers(strings.Replace(good, `"admin":true`, `"admin":true,"Keys":[]`, 1)),
+		"Label beside label":  writeUsers(strings.Replace(good, `"label":"laptop"`, `"label":"laptop","Label":"desk"`, 1)),
+		"Expires":             writeUsers(strings.Replace(good, `"label":"laptop"`, `"label":"laptop","Expires":"2020-01-01T00:00:00Z"`, 1)),
+		"admin a string":      writeUsers(strings.Replace(good, `"admin":true`, `"admin":"true"`, 1)),
+		"keys an object":      writeUsers(`[{"name":"ada","admin":true,"keys":{}}]`),
+		"a key not an object": writeUsers(`[{"name":"ada","admin":true,"keys":[null]}]`),
 		"users.json a FIFO": func(dir string) error {
 			// Opened without blocking, and refused as not a regular file.
 			return unix.Mkfifo(filepath.Join(dir, "users.json"), 0o600)

@@ -8,12 +8,14 @@ import (
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/netrules"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -79,9 +81,20 @@ var (
 	skippedMembers        = memberSet("entry", "reason")
 	skipReasons           = memberSet("duplicate-member", "malformed", "invalid-name", "duplicate-name", "duplicate-key", "no-usable-key")
 	exhaustibleLimits     = memberSet("enroll", "token", "directory")
+	rulesPublishMembers   = memberSet("document", "revision")
+	rulesDocumentMembers  = memberSet("rule_sets", "people", "servers")
+	// rulesHeaders are the request headers of "Rules, version 1", as an
+	// exchange spells them; another X-Shed-Rules-* name is a misspelling.
+	rulesHeaders = memberSet("X-Shed-Rules-Version", "X-Shed-Rules-Revision-Accepted", "X-Shed-Rules-Revision-In-Force")
 )
 
-// beforeSteps are the six set-up steps, each with a check of its value.
+// notInNormalForm are the exchanges whose rules.publish document is not
+// written in normal form ("Exchanges", rules.publish): its people holds
+// only members the normal form leaves out.
+var notInNormalForm = memberSet("directory-rules-empty-document-unstated", "directory-rules-empty-document-stated")
+
+// beforeSteps are the eight set-up steps, each with a check of its value's
+// shape. A rules.publish value is checked further by rulesPublish.
 var beforeSteps = map[string]func(v any) bool{
 	"users.remove":    isNonEmptyString,
 	"servers.disable": isNonEmptyString,
@@ -103,6 +116,8 @@ var beforeSteps = map[string]func(v any) bool{
 	},
 	"lookups.fail":   func(v any) bool { return v == true },
 	"limits.exhaust": func(v any) bool { s, ok := v.(string); return ok && exhaustibleLimits[s] },
+	"rules.publish":  func(v any) bool { _, ok := v.(map[string]any); return ok },
+	"rules.clear":    func(v any) bool { return v == true },
 }
 
 var placeholderRx = regexp.MustCompile(`\{\{([^{}]*)\}\}`)
@@ -141,7 +156,13 @@ func decodeAny(raw []byte) (any, error) {
 }
 
 // shapeChecker collects the problems of one fixture.
-type shapeChecker struct{ problems []string }
+type shapeChecker struct {
+	problems []string
+	// scenario is the exchange's name; revision is the organization's
+	// stored rules revision as its set-up steps leave it, so far.
+	scenario string
+	revision uint64
+}
 
 func (c *shapeChecker) addf(format string, args ...any) {
 	c.problems = append(c.problems, fmt.Sprintf(format, args...))
@@ -219,6 +240,8 @@ func exchangeProblems(raw []byte, testKeys map[string]bool) []string {
 	}
 	if !isNonEmptyString(top["name"]) {
 		c.addf("the scenario has no name")
+	} else {
+		c.scenario = top["name"].(string)
 	}
 	if !isNonEmptyString(top["description"]) {
 		c.addf("the scenario has no description")
@@ -262,6 +285,13 @@ func (c *shapeChecker) step(where string, s map[string]any, testKeys map[string]
 					c.addf("%s: before[%d] is the set-up step %q, which the contract does not document", where, i, name)
 				case !check(val):
 					c.addf("%s: before[%d] %s has the value %v, which the contract does not allow", where, i, name, val)
+				case name == "rules.publish":
+					c.rulesPublish(fmt.Sprintf("%s: before[%d] rules.publish", where, i), val.(map[string]any))
+				case name == "rules.clear":
+					if c.revision == netrules.MaxRevision {
+						c.addf("%s: before[%d] rules.clear at the stored revision %d, which has no successor", where, i, c.revision)
+					}
+					c.revision++
 				}
 			}
 		}
@@ -297,6 +327,9 @@ func (c *shapeChecker) step(where string, s map[string]any, testKeys map[string]
 	usesAssertion, usesToken := false, false
 	if h, ok := req["headers"].(map[string]any); ok {
 		for _, k := range sortedKeys(h) {
+			if strings.HasPrefix(strings.ToLower(k), "x-shed-rules-") && !rulesHeaders[k] {
+				c.addf("%s: request header %s is not one of the three rules headers, as the contract spells them", where, k)
+			}
 			hv, ok := h[k].(string)
 			if !ok {
 				c.addf("%s: request header %s is not a string", where, k)
@@ -391,6 +424,94 @@ func (c *shapeChecker) step(where string, s map[string]any, testKeys map[string]
 			c.addf("%s: a directory 200's version is not {{version}}", where)
 		}
 	}
+}
+
+// rulesPublish checks a rules.publish value: exactly a document and a
+// revision from 1 to 2^53-1; the document's rule_sets and people objects,
+// and servers, if any, an object of people objects; every member it
+// resolves to (the default people, and each server's) one a client that
+// states 1 accepts (netrules.DecodeMember); and, but in the
+// notInNormalForm exchanges, its people objects and entries written in
+// normal form (netrules' types encode it). In those, its people must not
+// be in normal form,
+// and must be empty in it.
+func (c *shapeChecker) rulesPublish(where string, v map[string]any) {
+	c.object(where, v, rulesPublishMembers)
+	rev, ok := v["revision"].(json.Number)
+	n, err := strconv.ParseUint(string(rev), 10, 64)
+	if !ok || err != nil || n < 1 || n > netrules.MaxRevision {
+		c.addf("%s: revision %v is not an integer from 1 to %d", where, v["revision"], uint64(netrules.MaxRevision))
+		return
+	}
+	c.revision = n
+	doc := c.object(where+": document", v["document"], rulesDocumentMembers)
+	if doc == nil {
+		return
+	}
+	sets, okSets := doc["rule_sets"].(map[string]any)
+	people, okPeople := doc["people"].(map[string]any)
+	if !okSets || !okPeople {
+		c.addf("%s: the document's rule_sets and people are not both objects", where)
+		return
+	}
+	peoples := []map[string]any{people}
+	if sv, ok := doc["servers"]; ok {
+		servers, ok := sv.(map[string]any)
+		if !ok {
+			c.addf("%s: servers is not an object", where)
+			return
+		}
+		for _, name := range sortedKeys(servers) {
+			p, ok := servers[name].(map[string]any)
+			if name == "" || !ok {
+				c.addf("%s: servers[%q] is not a server's name and a people object", where, name)
+				return
+			}
+			peoples = append(peoples, p)
+		}
+	}
+	for i, p := range peoples {
+		raw, err := json.Marshal(map[string]any{"version": 1, "revision": rev, "rule_sets": sets, "people": p})
+		if err != nil {
+			c.addf("%s: %v", where, err)
+			return
+		}
+		m, err := netrules.DecodeMember(raw, netrules.StatedVersion)
+		if err != nil || m == nil {
+			c.addf("%s: people object %d: a client that states 1 does not accept the member: %v", where, i, err)
+			continue
+		}
+		if i == 0 && canonicalOf(sets) != canonicalOf(m.RuleSets) {
+			c.addf("%s: rule_sets has an entry not in normal form", where)
+		}
+		gotPeople, wantPeople := canonicalOf(p), canonicalOf(m.People)
+		switch {
+		case notInNormalForm[c.scenario]:
+			if gotPeople == wantPeople || wantPeople != "{}" {
+				c.addf("%s: people object %d is %s, not a people that is empty only in normal form", where, i, gotPeople)
+			}
+		case gotPeople != wantPeople:
+			c.addf("%s: people object %d is %s, not in normal form (%s)", where, i, gotPeople, wantPeople)
+		}
+	}
+}
+
+// canonicalOf is v's JSON with every object's keys sorted, its numbers
+// as written.
+func canonicalOf(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "<" + err.Error() + ">"
+	}
+	d, err := decodeAny(b)
+	if err != nil {
+		return "<" + err.Error() + ">"
+	}
+	out, err := json.Marshal(d)
+	if err != nil {
+		return "<" + err.Error() + ">"
+	}
+	return string(out)
 }
 
 func (c *shapeChecker) assertion(where string, v any, testKeys map[string]bool) {
@@ -677,13 +798,46 @@ func TestFixtureShapes(t *testing.T) {
 	}
 }
 
+// rulesExchangeRx is an exchange name of "Rules, version 1" as CONTRACT.md
+// writes it, in backquotes.
+var rulesExchangeRx = regexp.MustCompile("`(directory-rules-[a-z0-9-]+)`")
+
+// TestRulesExchangesListed checks the rules exchanges CONTRACT.md lists are
+// exactly the directory-rules-* files of fixtures/exchanges.
+func TestRulesExchangesListed(t *testing.T) {
+	listed := map[string]bool{}
+	for _, m := range rulesExchangeRx.FindAllSubmatch(readFixture(t, "CONTRACT.md"), -1) {
+		listed[string(m[1])] = true
+	}
+	files := map[string]bool{}
+	for _, rel := range fixtureFiles(t, "fixtures/exchanges", ".json") {
+		if name := strings.TrimSuffix(path.Base(rel), ".json"); strings.HasPrefix(name, "directory-rules-") {
+			files[name] = true
+		}
+	}
+	if len(listed) == 0 {
+		t.Fatal("CONTRACT.md lists no rules exchange; the check would pass vacuously")
+	}
+	for name := range listed {
+		if !files[name] {
+			t.Errorf("CONTRACT.md lists %s, which has no file", name)
+		}
+	}
+	for name := range files {
+		if !listed[name] {
+			t.Errorf("fixtures/exchanges/%s.json is not listed in CONTRACT.md", name)
+		}
+	}
+}
+
 const (
-	shapeHeaders    = `{"Cache-Control":"no-store","Content-Type":"application/json","ETag":null,"Pragma":null,"Retry-After":null,"WWW-Authenticate":null}`
-	shapeExchange   = `{"name":"x","description":"d","assertion":{"key":"server-ed25519","client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","lifetime":60},"request":{"method":"POST","path":"/oauth2/token","headers":{"Content-Type":"application/x-www-form-urlencoded"},"body":"client_assertion={{assertion}}"},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"access_token":"{{access_token}}"}},"then":[{"before":[{"clock.set":"2026-11-16T06:01:00Z"}],"token":{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["directory:read"],"nbf_offset":120},"request":{"method":"GET","path":"/v1/directory","headers":{"Authorization":"Bearer {{access_token}}"},"body":null},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"version":"{{version}}","users":[]}}}]}`
-	shapeGoodCase   = `{"name":"x","description":"d","response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]},{"name":"bob"}]}},"expect":{"result":"good","users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]}],"skipped":[{"entry":1,"reason":"malformed"}]}}`
-	shapeHeldRules  = `{"version":0,"revision":0,"sets":{},"people":{}}`
-	shapeStatedCase = `{"name":"z","description":"d","stated":1,"response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[]}},"expect":{"result":"good","users":[],"skipped":[],"rules":` + shapeHeldRules + `}}`
-	shapeFailCase   = `{"name":"y","description":"d","response":{"status":429,"headers":{"Retry-After":["30","30"]}},"expect":{"result":"failed","retry_after_seconds":null}}`
+	shapeHeaders       = `{"Cache-Control":"no-store","Content-Type":"application/json","ETag":null,"Pragma":null,"Retry-After":null,"WWW-Authenticate":null}`
+	shapeExchange      = `{"name":"x","description":"d","assertion":{"key":"server-ed25519","client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","lifetime":60},"request":{"method":"POST","path":"/oauth2/token","headers":{"Content-Type":"application/x-www-form-urlencoded"},"body":"client_assertion={{assertion}}"},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"access_token":"{{access_token}}"}},"then":[{"before":[{"clock.set":"2026-11-16T06:01:00Z"}],"token":{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["directory:read"],"nbf_offset":120},"request":{"method":"GET","path":"/v1/directory","headers":{"Authorization":"Bearer {{access_token}}"},"body":null},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"version":"{{version}}","users":[]}}}]}`
+	shapeGoodCase      = `{"name":"x","description":"d","response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]},{"name":"bob"}]}},"expect":{"result":"good","users":[{"name":"ada","admin":true,"keys":[{"key":"k","label":"l"}]}],"skipped":[{"entry":1,"reason":"malformed"}]}}`
+	shapeHeldRules     = `{"version":0,"revision":0,"sets":{},"people":{}}`
+	shapeStatedCase    = `{"name":"z","description":"d","stated":1,"response":{"status":200,"headers":{"Content-Type":"application/json"},"body":{"contract":1,"users":[]}},"expect":{"result":"good","users":[],"skipped":[],"rules":` + shapeHeldRules + `}}`
+	shapeRulesExchange = `{"name":"r","description":"d","before":[{"rules.publish":{"document":{"rule_sets":{"s":{"allow":[{"host":"a.example.test"}]}},"people":{"default_rule_sets":["s"]},"servers":{"srv-a":{"default_mode":"none"}}},"revision":7}},{"rules.clear":true}],"token":{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["directory:read"]},"request":{"method":"GET","path":"/v1/directory","headers":{"Authorization":"Bearer {{access_token}}","X-Shed-Rules-Version":"1"},"body":null},"response":{"status":200,"headers":` + shapeHeaders + `,"body":{"version":"{{version}}"}}}`
+	shapeFailCase      = `{"name":"y","description":"d","response":{"status":429,"headers":{"Retry-After":["30","30"]}},"expect":{"result":"failed","retry_after_seconds":null}}`
 )
 
 // TestFixtureShapeChecker is the checker's own control: a well-formed
@@ -693,6 +847,9 @@ func TestFixtureShapeChecker(t *testing.T) {
 	stems := memberSet("server-ed25519")
 	if p := exchangeProblems([]byte(shapeExchange), stems); len(p) != 0 {
 		t.Fatalf("the checker refuses a well-formed exchange: %v", p)
+	}
+	if p := exchangeProblems([]byte(shapeRulesExchange), stems); len(p) != 0 {
+		t.Fatalf("the checker refuses a well-formed exchange with rules steps: %v", p)
 	}
 	if p := clientProblems([]byte(shapeGoodCase)); len(p) != 0 {
 		t.Fatalf("the checker refuses a well-formed good client fixture: %v", p)
@@ -720,6 +877,26 @@ func TestFixtureShapeChecker(t *testing.T) {
 		{shapeExchange, `"nbf_offset":120}`, `"nbf_offset":120,"corrupt_signature":false}`},
 		{shapeExchange, `"nbf_offset":120}`, `"nbf_offset":120,"corrupt_signatur":true}`},
 		{shapeExchange, `"nbf_offset":120}`, `"nbf_offset":120,"kid":7}`},
+		{shapeRulesExchange, `"rules.clear":true`, `"rules.clear":false`},
+		{shapeRulesExchange, `"rules.publish"`, `"rules.publsh"`},
+		{shapeRulesExchange, `"revision":7`, `"revision":0`},
+		{shapeRulesExchange, `"revision":7`, `"revision":9007199254740992`},
+		{shapeRulesExchange, `"revision":7`, `"revision":"7"`},
+		{shapeRulesExchange, `"revision":7`, `"revision":7,"note":"x"`},
+		{shapeRulesExchange, `"revision":7`, `"revision":9007199254740991`}, // then cleared: no successor
+		{shapeRulesExchange, `"document"`, `"documnt"`},
+		{shapeRulesExchange, `"rule_sets":{"s"`, `"rule_sets":{},"sets":{"s"`},
+		{shapeRulesExchange, `"people":{"default_rule_sets":["s"]}`, `"people":[]`},
+		{shapeRulesExchange, `"default_rule_sets":["s"]`, `"default_rule_sets":["t"]`},
+		{shapeRulesExchange, `"default_rule_sets":["s"]`, `"default_rule_sets":["s"],"published_rule_sets_only":false`},
+		{shapeRulesExchange, `{"host":"a.example.test"}`, `{"host":"a.example.test","paths":[]}`},
+		{shapeRulesExchange, `"srv-a":{"default_mode":"none"}`, `"srv-a":[]`},
+		{shapeRulesExchange, `"srv-a":{"default_mode":"none"}`, `"srv-a":{"modes":["none"]}`},
+		{shapeRulesExchange, `"srv-a":{"default_mode":"none"}`, `"srv-a":{"default_mode":"none","default_rule_sets":[]}`},
+		{shapeRulesExchange, `"name":"r"`, `"name":"directory-rules-empty-document-unstated"`},
+		{shapeRulesExchange, `"name":"r"`, `"name":"directory-rules-empty-document-stated"`},
+		{shapeRulesExchange, `"X-Shed-Rules-Version"`, `"X-Shed-Rules-Versions"`},
+		{shapeRulesExchange, `"X-Shed-Rules-Version"`, `"X-SHED-RULES-VERSION"`},
 		{shapeGoodCase, `"malformed"`, `"malformd"`},
 		{shapeGoodCase, `"entry":1`, `"entry":2`},
 		{shapeGoodCase, `"reason"`, `"reasn"`},
@@ -742,7 +919,7 @@ func TestFixtureShapeChecker(t *testing.T) {
 		}
 		broken := []byte(strings.Replace(tc.base, tc.old, tc.new, 1))
 		var problems []string
-		if tc.base == shapeExchange {
+		if tc.base == shapeExchange || tc.base == shapeRulesExchange {
 			problems = exchangeProblems(broken, stems)
 		} else {
 			problems = clientProblems(broken)

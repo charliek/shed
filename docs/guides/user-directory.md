@@ -963,7 +963,11 @@ admin:
   `~/directory-trial/control/disabled`.
 
 Files you add to the control directory must not be writable by group or
-others (run `umask 077` in that shell too).
+others (run `umask 077` in that shell too). The reference server keeps a
+lock file there, `.lock`: a pull reads the users (and the organization's
+network rules, `rules.json`) while it holds a shared lock on it, so a script
+that changes more than one of those files at once holds the exclusive lock
+across the change, with `flock ~/directory-trial/control/.lock <command>`.
 
 `shed users status` shows each step. The reference server keeps everything
 else in memory: after it restarts, the trial server must [enrol

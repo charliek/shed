@@ -359,12 +359,19 @@ func TestServeList(t *testing.T) {
 	if string(b) != want {
 		t.Fatalf("served\n %s\nwant\n %s", b, want)
 	}
-	v0 := listVersion(served)
-	if again, _ := serveList(users, t0.Add(29*time.Minute)); listVersion(again) != v0 {
+	version := func(u []User) string {
+		b, err := json.Marshal(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return listVersion("example", versionZero, b)
+	}
+	v0 := version(served)
+	if again, _ := serveList(users, t0.Add(29*time.Minute)); version(again) != v0 {
 		t.Error("the version changed with no change of content")
 	}
 	at, _ := serveList(users, t0.Add(30*time.Minute)) // amy's desk key expires at its instant
-	if len(at[0].Keys) != 1 || listVersion(at) == v0 {
+	if len(at[0].Keys) != 1 || version(at) == v0 {
 		t.Errorf("at the key's expiry: %+v", at)
 	}
 	late, _ := serveList(users, t0.Add(time.Hour)) // zed's only key has expired

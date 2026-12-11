@@ -627,8 +627,9 @@ a service never relies on that.
     `{{message}}` (any non-empty string, in every `/v1` error's `message`),
     `{{description}}` (any non-empty string, in every OAuth
     `error_description`), `{{version}}` (64 lowercase hex digits; equal at
-    every step of a scenario where the list did not change, different where
-    it did). Placeholders are never widened to let an implementation pass.
+    the steps of a scenario whose answers have the same content, all but
+    `version` and `generated_at`, and different where the content
+    differs). Placeholders are never widened to let an implementation pass.
 13. **The client** uses the token endpoint its enrolment answer returned,
     sends the access token as an opaque bearer, and fetches no metadata or
     key set. *Service:* may serve RFC 8414 metadata and a JWKS; the
@@ -798,7 +799,9 @@ members left out, and nothing else changed (a repeated port stays, the
 order of every array stays). An empty `people` means `{}` in normal form.
 The normal form is used where this contract compares settings (the empty
 document, `expect.rules`, the documents of `rules.publish`); it never
-changes what a service sends or what a client receives.
+changes what a service sends or what a client receives, except that the
+empty document is always sent as `"rule_sets": {}` and `"people": {}`
+("What the service sends").
 
 **Read strictly.** Every object in a member of version 1 is read
 strictly: a member this section does not name is refused, so is a member
@@ -1125,7 +1128,8 @@ that expects a refusal).
     each replacing `people` whole for that server. Each server's member
     resolved from it is one a client stating 1 accepts. Its `people`
     objects and entries are written in normal form ("The member"), except
-    in `directory-rules-empty-document-unstated`, whose `people` holds only
+    in `directory-rules-empty-document-unstated` and
+    `directory-rules-empty-document-stated`, whose `people` holds only
     members the normal form leaves out;
   - `{"rules.clear": true}`: the organization's rules are cleared: its
     document is the empty one ("What the service sends"), its revision the
@@ -1161,7 +1165,7 @@ normalized away; any other placeholder is an error.
 | `{{access_token}}` | the 200 body of `POST /oauth2/token`, member `access_token` | a compact JWS with header `alg` `RS256`, `typ` `at+jwt` and `kid` `test-signing-1`, whose signature verifies under `test-keys/token-signing-key.pem`'s public key; claims `iss` = the issuer, `sub` = `client_id` = the scenario's client id, `aud` an array holding `<issuer>/v1`, `gty` = `client_credentials`, `scp` = `["directory:read"]`, `nbf` = `iat`, `exp` − `iat` = 600, `iat` within one second of the scenario's clock, `jti` non-empty and not seen before in the run. Bound for later requests (`Authorization: Bearer {{access_token}}`) |
 | `{{message}}` | every `/v1` error body, member `error.message` | any non-empty string (rule 12) |
 | `{{description}}` | every OAuth error body that has an `error_description` | any non-empty string (rule 12) |
-| `{{version}}` | every directory 200 body, member `version` | 64 lowercase hex digits; equal at every step of a scenario where the list did not change, different where it did (rule 12) |
+| `{{version}}` | every directory 200 body, member `version` | 64 lowercase hex digits; equal at the steps of a scenario whose answers have the same content (all but `version` and `generated_at`), different where it differs (rule 12) |
 
 Everything else the service computes from its clock and the world
 (`generated_at`, `expires`, the JWKS of the committed signing key, every
@@ -1222,6 +1226,16 @@ cleared, the server states 0: `"rules": {"version": 0}` and its users),
 `"default_rule_sets": []` and `"published_rule_sets_only": false`, empty
 in normal form; the server states 0: the answer `rules.clear` gives,
 `"rules": {"version": 0}` and its users),
+`directory-rules-empty-document-stated` (the same document; the server
+states 1: version 1 with its revision, `"rule_sets": {}` and
+`"people": {}`, never the stored `people` as it is written),
+`directory-rules-withheld-by-servers` (a document with no rule sets and
+an empty `people`, whose `servers` gives another server settings that are
+not empty: the document is not empty, so the server, stating 0, is
+withheld; stating 1, it receives version 1 with the default, empty,
+`people`), `directory-rules-stated-999` (a document published, the server
+states 999: it states 1 or more, so it receives the member of version 1
+and its users, not withheld),
 `directory-rules-server-ahead` (an accepted revision above the stored
 one, first with nothing published, then with a lower revision published:
 503 `RULES_SERVER_AHEAD`; then the stored revision itself: the member),

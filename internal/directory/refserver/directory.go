@@ -1,24 +1,30 @@
 package refserver
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // The list's limits and names (contract section 3).
@@ -53,8 +59,10 @@ const invalidTokenMessage = "the access token is missing or not valid"
 
 // handleDirectory answers GET /v1/directory. It checks, in order: the
 // token, its scope, the rate limit, then the server's own record (gone:
-// 401; disabled: 403), then reads the list and the server's record again,
-// so a list never holds a change made after the server was disabled.
+// 401; disabled: 403), then the organization's rules (a server ahead of
+// them: 503 RULES_SERVER_AHEAD, before any user is read), then reads the
+// list and the server's record again, so a list never holds a change made
+// after the server was disabled.
 func (s *Server) handleDirectory(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	clientID, scopes, err := s.verifyBearer(r, now)
@@ -92,10 +100,50 @@ func (s *Server) handleDirectory(w http.ResponseWriter, r *http.Request) {
 		writeV1Error(w, http.StatusForbidden, "SERVER_DISABLED", "the server is disabled", 0)
 		return
 	}
-	users, err := s.inputs.Users()
-	if err != nil {
-		unavailable(err)
-		return
+	stated, accepted, inForce := rulesHeaders(r.Header)
+	s.logf("directory pull by %s: rules version %d, revision accepted %d, revision in force %d", clientID, stated, accepted, inForce)
+	// The rules and the users are one snapshot: the rules are read before
+	// and after the users, and the pull is read again when they changed
+	// in between, so an answer never pairs the users of one state with
+	// the rules of another.
+	// With SnapshotInputs, both are read under its lock, so a writer that
+	// changes them together is never seen half done.
+	if si, ok := s.inputs.(SnapshotInputs); ok {
+		release, err := si.Snapshot()
+		if err != nil {
+			unavailable(err)
+			return
+		}
+		defer release()
+	}
+	var rules Rules
+	var users []User
+	for attempt := 1; ; attempt++ {
+		if rules, err = s.rules(); err != nil {
+			unavailable(err)
+			return
+		}
+		if rules.Member == nil && accepted > rules.Revision {
+			writeV1Error(w, http.StatusServiceUnavailable, "RULES_SERVER_AHEAD",
+				"the server reports a rules revision above the one the service holds: the service was rolled back or restored below what the server accepted", 0)
+			return
+		}
+		if users, err = s.inputs.Users(); err != nil {
+			unavailable(err)
+			return
+		}
+		again, err := s.rules()
+		if err != nil {
+			unavailable(err)
+			return
+		}
+		if reflect.DeepEqual(rules, again) {
+			break
+		}
+		if attempt == snapshotAttempts {
+			unavailable(fmt.Errorf("the rules changed while the list was read, %d times in a row", attempt))
+			return
+		}
 	}
 	if disabled, err = s.inputs.Disabled(clientID); err != nil {
 		unavailable(err)
@@ -110,17 +158,18 @@ func (s *Server) handleDirectory(w http.ResponseWriter, r *http.Request) {
 		unavailable(fmt.Errorf("the list breaks the contract's rules for a service: %w", err))
 		return
 	}
+	member, withheld, err := answerRules(rules, srv.name, stated)
+	if err != nil {
+		unavailable(fmt.Errorf("the rules break the contract's rules for a service: %w", err))
+		return
+	}
+	if withheld {
+		served = []User{}
+	}
 	// The whole answer is encoded and measured before a 200 is committed:
 	// one over rule 1's limit is never served, whatever made it so (the
 	// encoder escapes some characters to six bytes each).
-	body, err := json.Marshal(map[string]any{
-		"contract":     contractNumber,
-		"organization": s.org,
-		"version":      listVersion(served),
-		"generated_at": now.UTC().Format(timeLayout),
-		"rules":        map[string]int{"version": 0},
-		"users":        served,
-	})
+	body, err := directoryBody(s.org, now.UTC().Format(timeLayout), member, served)
 	if err != nil {
 		unavailable(fmt.Errorf("the answer could not be encoded: %w", err))
 		return
@@ -130,6 +179,128 @@ func (s *Server) handleDirectory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeBody(w, http.StatusOK, body, true)
+}
+
+// snapshotAttempts bounds how many times a pull reads the rules and the
+// users again because the rules changed in between: past it, the pull is a
+// failed lookup.
+const snapshotAttempts = 3
+
+// The request headers of "Rules, version 1".
+const (
+	headerRulesVersion  = "X-Shed-Rules-Version"
+	headerRulesAccepted = "X-Shed-Rules-Revision-Accepted"
+	headerRulesInForce  = "X-Shed-Rules-Revision-In-Force"
+)
+
+// rulesHeaders reads the three rules headers as the contract's grammar
+// says: a header given once, whose value (the whitespace around it aside)
+// is its digits with no leading zero, at most 3 for the stated version and
+// 16 for a revision, a revision at most 2^53-1. A header absent, given more
+// than once, or malformed counts as 0. In force above accepted is not
+// checked (the contract leaves it to the client).
+func rulesHeaders(h http.Header) (stated int, accepted, inForce uint64) {
+	return int(headerNumber(h, headerRulesVersion, 3, 999)),
+		headerNumber(h, headerRulesAccepted, 16, netrules.MaxRevision),
+		headerNumber(h, headerRulesInForce, 16, netrules.MaxRevision)
+}
+
+// headerNumber reads one rules header by the grammar rulesHeaders gives.
+func headerNumber(h http.Header, name string, maxDigits int, limit uint64) uint64 {
+	vals := h.Values(name)
+	if len(vals) != 1 {
+		return 0
+	}
+	v := strings.Trim(vals[0], " \t")
+	if v == "" || len(v) > maxDigits || (len(v) > 1 && v[0] == '0') {
+		return 0
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0
+		}
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil || n > limit {
+		return 0
+	}
+	return n
+}
+
+// rules reads the organization's rules; Inputs without RulesInputs have
+// never published.
+func (s *Server) rules() (Rules, error) {
+	ri, ok := s.inputs.(RulesInputs)
+	if !ok {
+		return Rules{}, nil
+	}
+	return ri.Rules()
+}
+
+// versionZero is the rules member of nothing published.
+var versionZero = []byte(`{"version":0}`)
+
+// answerRules is the rules member a server that states stated receives,
+// and whether its persons are withheld ("What the service sends"):
+//
+//	never published:      version 0, and its users, whatever it states
+//	a document not empty: version 1 to a server that states 1 or more;
+//	                      withheld (version 0, no users) from one that states 0
+//	the empty document:   version 1 with the revision, "rule_sets": {} and
+//	                      "people": {} to a server that states 1 or more;
+//	                      version 0, and its users, to one that states 0
+//
+// A server's own people settings replace the default ones whole. Ahead is
+// checked before (handleDirectory); Rules.Member is served as it is.
+func answerRules(r Rules, server string, stated int) (member []byte, withheld bool, err error) {
+	switch {
+	case r.Member != nil:
+		return r.Member, false, nil
+	case r.Revision == 0:
+		return versionZero, false, nil
+	case r.Revision > netrules.MaxRevision:
+		return nil, false, fmt.Errorf("the revision is above %d", uint64(netrules.MaxRevision))
+	}
+	empty, err := r.Document.judge(r.Revision)
+	if err != nil {
+		return nil, false, err
+	}
+	switch {
+	case stated >= 1 && empty:
+		member, err = RulesDocument{RuleSets: json.RawMessage(`{}`)}.member(r.Revision, json.RawMessage(`{}`))
+		return member, false, err
+	case stated >= 1:
+		people := r.Document.People
+		if own, ok := r.Document.Servers[server]; ok {
+			people = own
+		}
+		member, err = r.Document.member(r.Revision, people)
+		return member, false, err
+	case empty:
+		return versionZero, false, nil
+	default:
+		return versionZero, true, nil
+	}
+}
+
+// directoryBody encodes a directory answer: the members in name order, the
+// rules member as it is given (byte for byte), and the list's version.
+func directoryBody(org, generatedAt string, rules []byte, users []User) ([]byte, error) {
+	u, err := json.Marshal(users)
+	if err != nil {
+		return nil, err
+	}
+	o, err := json.Marshal(org)
+	if err != nil {
+		return nil, err
+	}
+	var b bytes.Buffer
+	fmt.Fprintf(&b, `{"contract":%d,"generated_at":%q,"organization":%s,"rules":`, contractNumber, generatedAt, o)
+	b.Write(rules)
+	b.WriteString(`,"users":`)
+	b.Write(u)
+	fmt.Fprintf(&b, `,"version":%q}`, listVersion(org, rules, u))
+	return b.Bytes(), nil
 }
 
 func writeInvalidToken(w http.ResponseWriter) {
@@ -376,13 +547,58 @@ func checkLabel(label string) error {
 	return nil
 }
 
-// listVersion is the SHA-256 of the served list's JSON: it changes whenever
-// the list's content does.
-func listVersion(served []User) string {
-	b, err := json.Marshal(served)
-	if err != nil {
-		panic(err)
+// listVersion is the SHA-256 of the answer's content, all but version and
+// generated_at (rule 12), as canonical JSON (keys sorted, numbers as
+// written): the same content gives the same version whatever its key
+// order, and any change of it (the rules alone included) another. A rules
+// member that is not strict JSON (Rules.Member, for a client's refusal
+// cases) has no canonical form: the parts are then hashed as they are,
+// each framed by its length, under another tag.
+func listVersion(org string, rules, users []byte) string {
+	h := sha256.New()
+	if content, err := canonicalContent(org, rules, users); err == nil {
+		h.Write([]byte("canonical\x00"))
+		h.Write(content)
+		return hex.EncodeToString(h.Sum(nil))
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	h.Write([]byte("raw\x00"))
+	for _, part := range [][]byte{[]byte(org), rules, users} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
+		h.Write(n[:])
+		h.Write(part)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// canonicalContent is the answer's content as canonical JSON.
+func canonicalContent(org string, rules, users []byte) ([]byte, error) {
+	r, err := canonicalValue(rules)
+	if err != nil {
+		return nil, err
+	}
+	u, err := canonicalValue(users)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(map[string]any{"contract": contractNumber, "organization": org, "rules": r, "users": u})
+}
+
+// canonicalValue decodes raw, one strict JSON value (no member named twice,
+// no unpaired surrogate), numbers as written, for json.Marshal to write back
+// with its keys sorted.
+func canonicalValue(raw []byte) (any, error) {
+	if err := checkStrictJSON(raw, 64); err != nil {
+		return nil, err
+	}
+	if unpairedSurrogate(raw) {
+		return nil, errors.New("an unpaired surrogate")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return v, nil
 }

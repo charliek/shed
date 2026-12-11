@@ -12,8 +12,9 @@
 //
 // It is for tests, never for production. All of its state (enrolled
 // servers, spent codes, the replay ledger, the compute service's machines)
-// is in memory, so a restart is a clean start; its users, codes and
-// disabled servers come from Inputs, which it only reads; nothing about
+// is in memory, so a restart is a clean start; its users, codes, disabled
+// servers and the organization's rules come from Inputs, which it only
+// reads; nothing about
 // them can be changed over HTTP (the compute calls change only the
 // compute service's own machines). Its
 // command, cmd/shed-directory-ref, serves plain HTTP on a loopback address
@@ -97,7 +98,11 @@ type Config struct {
 	Issuer string
 	// Organization is the organization's slug (contract rule 5).
 	Organization string
-	// Inputs are the users, codes and disabled servers.
+	// Inputs are the users, codes and disabled servers, and, when they
+	// offer RulesInputs, the organization's rules. When they also offer
+	// SnapshotInputs, a directory pull reads the rules and the users under
+	// its lock (ControlDir: a shared flock on .lock, which a writer that
+	// changes both takes exclusively).
 	Inputs Inputs
 	// SigningKey signs access tokens, under KeyID. Nil makes a new 2048-bit
 	// key at start, under a new key id.
