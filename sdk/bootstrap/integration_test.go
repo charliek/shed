@@ -148,10 +148,10 @@ func writeKnownHosts(t *testing.T, dir string, port int, key ssh.PublicKey) stri
 
 // TestRunHostKeyMismatchIsTerminal is the core security test: ssh is pinned to a
 // DIFFERENT host key than the server presents, so it must abort with the CHANGED
-// banner and Run must return the terminal bootstrap.ErrHostKeyMismatch.
+// banner and the exchange must return the terminal bootstrap.ErrHostKeyMismatch.
 func TestRunHostKeyMismatchIsTerminal(t *testing.T) {
 	requireSSH(t)
-	port, _ := startServer(t, `{"token":"x"}`)
+	port, _ := startServer(t, mtlsBundleJSON(t))
 
 	// Pin a wrong key for [127.0.0.1]:port → the server's real key won't match.
 	wrong, _ := newSigner(t)
@@ -159,7 +159,8 @@ func TestRunHostKeyMismatchIsTerminal(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, err := bootstrap.Run(ctx, bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh, Scope: "control", ClientKind: "test"})
+	_, err := bootstrap.RunWithCSR(ctx, bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh,
+		Scope: "control", ClientKind: "test", CSRBase64: "QUJD"})
 	if err == nil {
 		t.Fatal("expected a host key mismatch error")
 	}
@@ -168,16 +169,22 @@ func TestRunHostKeyMismatchIsTerminal(t *testing.T) {
 	}
 }
 
-// TestRunSuccess exercises the happy path end to end: correct pin + a client
-// identity the (accept-all) server admits → a decoded bundle.
-func TestRunSuccess(t *testing.T) {
-	requireSSH(t)
-	want := sdk.Bundle{HTTPSPort: 8443, TLSCertFingerprint: "sha256:abc", Token: "shed_control_xyz", Scope: "control", TokenID: "t1"}
-	bundleJSON, err := json.Marshal(want)
+// mtlsBundleJSON is an mtls bundle as a server writes it.
+func mtlsBundleJSON(t *testing.T) string {
+	t.Helper()
+	b, err := json.Marshal(sdk.Bundle{AuthMode: sdk.AuthModeMTLS, HTTPSPort: 8443, TLSCertFingerprint: "sha256:abc",
+		ClientCert: "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n", Scope: "control", CertSerial: "1a"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	port, hostKey := startServer(t, string(bundleJSON))
+	return string(b)
+}
+
+// TestRunWithCSRSuccess exercises the happy path end to end: correct pin + a
+// client identity the (accept-all) server admits → a decoded bundle.
+func TestRunWithCSRSuccess(t *testing.T) {
+	requireSSH(t)
+	port, hostKey := startServer(t, mtlsBundleJSON(t))
 
 	home := t.TempDir()
 	kh := writeKnownHosts(t, home, port, hostKey.PublicKey())
@@ -190,37 +197,24 @@ func TestRunSuccess(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	got, err := bootstrap.Run(ctx, bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh, Scope: "control", ClientKind: "test"})
+	got, err := bootstrap.RunWithCSR(ctx, bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh,
+		Scope: "control", ClientKind: "test", CSRBase64: "QUJD"})
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("RunWithCSR: %v", err)
 	}
-	if got.Token != want.Token || got.Scope != "control" || got.HTTPSPort != 8443 {
-		t.Errorf("bundle = %+v, want %+v", got, want)
+	if got.AuthMode != sdk.AuthModeMTLS || got.CertSerial != "1a" || got.Scope != "control" || got.HTTPSPort != 8443 {
+		t.Errorf("bundle = %+v", got)
 	}
 }
 
-// TestRunNeverSendsACSRButRunCredentialDoes pins the split between the two
-// entry points, asserted from the SERVER's side: Run is token-only and must
-// stay that way (a caller asking for a token depends on it), while RunCredential submits a
-// CSR to every server so a mode flip needs no client change.
-//
-// It drives the real Run/RunCredential over the real ssh client rather than
-// inspecting the argv a hand-cleared Params would produce. That distinction is
-// the whole point of the test: the property under protection is that RUN
-// clears CSRBase64, and any assertion that clears the field itself would still
-// pass after Run stopped doing so.
-func TestRunNeverSendsACSRButRunCredentialDoes(t *testing.T) {
+// TestEveryExchangeSendsACSR pins what each entry point sends, asserted from
+// the SERVER's side over the real ssh client: RunWithCSR relays the caller's
+// CSR verbatim, RunCredential generates and sends its own, and RunWithCSR
+// with no CSR is refused before ssh runs (ErrNoCSR), so the server receives
+// nothing.
+func TestEveryExchangeSendsACSR(t *testing.T) {
 	requireSSH(t)
-
-	// A token bundle: what a token-mode (or pre-mtls) server answers with. Both
-	// entry points accept it, so one server serves both halves of the test.
-	bundleJSON, err := json.Marshal(sdk.Bundle{
-		HTTPSPort: 8443, TLSCertFingerprint: "sha256:abc", Token: "shed_control_xyz", Scope: "control",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	port, hostKey, commands := startRecordingServer(t, string(bundleJSON))
+	port, hostKey, commands := startRecordingServer(t, mtlsBundleJSON(t))
 
 	home := t.TempDir()
 	kh := writeKnownHosts(t, home, port, hostKey.PublicKey())
@@ -228,13 +222,7 @@ func TestRunNeverSendsACSRButRunCredentialDoes(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("SSH_AUTH_SOCK", "")
 
-	p := bootstrap.Params{
-		Host: "127.0.0.1", Port: port, KnownHostsPath: kh, Scope: "control", ClientKind: "test",
-		// Set deliberately. Run must DISCARD it — a caller passing one (or a
-		// struct copied from a RunCredential call site) must not turn Run into an
-		// enrolling client behind its caller's back.
-		CSRBase64: "QUJD",
-	}
+	p := bootstrap.Params{Host: "127.0.0.1", Port: port, KnownHostsPath: kh, Scope: "control", ClientKind: "test"}
 
 	nextCommand := func(t *testing.T) string {
 		t.Helper()
@@ -247,38 +235,48 @@ func TestRunNeverSendsACSRButRunCredentialDoes(t *testing.T) {
 		}
 	}
 
-	t.Run("Run discards the CSR", func(t *testing.T) {
+	t.Run("RunWithCSR with no CSR sends nothing", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if _, err := bootstrap.Run(ctx, p); err != nil {
-			t.Fatalf("Run: %v", err)
+		if _, err := bootstrap.RunWithCSR(ctx, p); !errors.Is(err, bootstrap.ErrNoCSR) {
+			t.Fatalf("RunWithCSR = %v, want ErrNoCSR", err)
 		}
-		cmd := nextCommand(t)
-		if strings.Contains(cmd, "csr=") {
-			t.Errorf("Run sent a CSR: request line = %q", cmd)
-		}
-		if !strings.Contains(cmd, "control") {
-			t.Errorf("request line = %q, want it to carry the scope", cmd)
+		select {
+		case cmd := <-commands:
+			t.Fatalf("the server received %q", cmd)
+		case <-time.After(300 * time.Millisecond):
 		}
 	})
 
-	t.Run("RunCredential sends one", func(t *testing.T) {
+	t.Run("RunWithCSR relays the caller's", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		cred, err := bootstrap.RunCredential(ctx, p)
-		if err != nil {
-			t.Fatalf("RunCredential: %v", err)
+		relay := p
+		relay.CSRBase64 = "QUJD"
+		if _, err := bootstrap.RunWithCSR(ctx, relay); err != nil {
+			t.Fatalf("RunWithCSR: %v", err)
 		}
-		if cred.Mode() != sdk.AuthModeToken {
-			t.Errorf("Mode() = %q, want token (the server answered with a token bundle)", cred.Mode())
+		if cmd := nextCommand(t); !strings.HasSuffix(cmd, " csr=QUJD") {
+			t.Errorf("request line = %q, want the caller's CSR relayed", cmd)
+		}
+	})
+
+	t.Run("RunCredential sends its own", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		withPlaceholder := p
+		withPlaceholder.CSRBase64 = "QUJD"
+		// The server's certificate is for no key RunCredential made: unusable.
+		_, err := bootstrap.RunCredential(ctx, withPlaceholder)
+		var unusable *bootstrap.UnusableCertificateError
+		if !errors.As(err, &unusable) {
+			t.Fatalf("RunCredential = %v, want an *UnusableCertificateError", err)
 		}
 		cmd := nextCommand(t)
 		if !strings.Contains(cmd, "csr=") {
-			t.Fatalf("RunCredential sent no CSR: request line = %q — "+
-				"the Run assertion above would pass vacuously if this path were also CSR-free", cmd)
+			t.Fatalf("RunCredential sent no CSR: request line = %q", cmd)
 		}
-		// And it is a freshly generated one, not the placeholder Run was handed.
-		if strings.Contains(cmd, "csr=QUJD ") || strings.HasSuffix(cmd, "csr=QUJD") {
+		if strings.HasSuffix(cmd, "csr=QUJD") {
 			t.Errorf("RunCredential relayed the caller's CSRBase64 instead of generating one: %q", cmd)
 		}
 	})

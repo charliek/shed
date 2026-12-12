@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -413,25 +414,26 @@ func TestMTLSClientAuthenticatesEndToEnd(t *testing.T) {
 // Both halves are covered because they fire through different mechanisms and
 // both are load-bearing.
 func TestExpiredClientCertTriggersExactlyOneSilentRemint(t *testing.T) {
-	// The reactive half. The entry CLAIMS the certificate is good for another
-	// day (a skewed clock, or a certificate revoked early), so nothing proactive
-	// fires — the server's TLS rejection is the only signal, and the request
-	// must still succeed.
-	t.Run("reactive: the server refuses the handshake", func(t *testing.T) {
+	// The cached expiry lies. The entry CLAIMS the certificate is good for
+	// another day (a skewed clock, or an entry edited by hand), but the leaf
+	// held has expired: the leaf is what is read (plan 047 U1), so the
+	// renewal runs before any request, and the server sees only the request
+	// made with the new certificate.
+	t.Run("the cached expiry lies: the leaf is read", func(t *testing.T) {
 		testClientConfig(t)
 		m := newMTLSServer(t)
 
 		expired := m.credential(t, "cli-key", alreadyExpired)
 		entry := mtlsEntry(t, m, "srv", expired)
-		entry.ClientCertExpiresAt = time.Now().Add(24 * time.Hour) // a lie: nothing proactive fires
+		entry.ClientCertExpiresAt = time.Now().Add(24 * time.Hour) // a lie
 		putServerEntry(t, "srv", entry)
 
 		mints := stubBootstrap(func() sdk.Credential { return m.credential(t, "cli-key", farFromExpiry) })
 
 		e := clientConfig.Servers["srv"]
 		c := NewAPIClientFromEntry(&e, DefaultTimeout)
-		if got := mints.Load(); got != 0 {
-			t.Fatalf("mints = %d before the first request, want 0 (the entry claimed the cert was fresh)", got)
+		if got := mints.Load(); got != 1 {
+			t.Fatalf("mints = %d before the first request, want 1 (the expired leaf is renewed first)", got)
 		}
 
 		if _, err := c.GetInfo(); err != nil {
@@ -536,12 +538,15 @@ func TestTransportSurvivesRotation(t *testing.T) {
 		t.Fatalf("first request presented serial %s, want the stored %s", got, first.Bundle.CertSerial)
 	}
 
-	// Force a rotation the way an auth failure would.
+	// Force a rotation the way an auth failure would. The idle connection the
+	// first certificate proved is left in the pool (no CloseIdleConnections):
+	// the pool is keyed on the certificate, so the next request must not ride
+	// it (sol r2 finding 2).
 	_, gen := c.tokens.Current()
 	if _, err := c.tokens.Refresh(gen); err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
-	c.closeIdleConnections()
+	connsBefore := m.accepted.Load()
 
 	if c.transport != transportBefore {
 		t.Error("the transport was rebuilt across a rotation; it must be built once and reused")
@@ -563,152 +568,68 @@ func TestTransportSurvivesRotation(t *testing.T) {
 		t.Errorf("after rotation the server saw serial %s, want the re-minted %s — "+
 			"the unchanged transport did not pick up the new certificate", got, second.Bundle.CertSerial)
 	}
+	if got := m.accepted.Load() - connsBefore; got != 1 {
+		t.Errorf("the request after rotation opened %d connection(s), want 1 (its own, never the first certificate's)", got)
+	}
 	if got := m.lastAuth.Load().(string); got != "" {
 		t.Errorf("Authorization header sent after rotation: %q", got)
 	}
 }
 
-// TestModeFlipTokenToMTLS: an operator switches a server from auth.mode token
-// to mtls. The client's stored entry still says token, so it presents no
-// certificate, the server refuses the handshake, and the reactive path enrolls
-// — rewriting the entry to mtls and writing the credential files. No `shed
-// server add`, no user action.
-func TestModeFlipTokenToMTLS(t *testing.T) {
+// TestReauthRefusesATokenBundle: the server stops accepting the entry's
+// certificate and its bootstrap answers with a bearer token (a shed-server
+// older than 0.10.0, or one switched to a mode this client does not use).
+// The reactive re-mint is refused with the version mismatch named; the entry,
+// its mode and its certificate files are left exactly as they were, and
+// nothing but the one refused request reaches the server.
+func TestReauthRefusesATokenBundle(t *testing.T) {
 	cfgPath := testClientConfig(t)
 	m := newMTLSServer(t)
-
-	putServerEntry(t, "srv", config.ServerEntry{
-		Host: "127.0.0.1", SSHPort: 2222,
-		APIURL:                m.srv.URL,
-		TLSCertFingerprint:    m.pin,
-		AuthMode:              config.AuthModeToken,
-		ControlToken:          "shed_ctl_stale",
-		ControlTokenExpiresAt: time.Now().Add(24 * time.Hour), // far from expiry: only the reactive path can fire
-	})
-
-	issued := m.credential(t, "cli-key", farFromExpiry)
-	mints := stubBootstrap(func() sdk.Credential { return issued })
-
-	e := clientConfig.Servers["srv"]
-	c := NewAPIClientFromEntry(&e, DefaultTimeout)
-	if _, err := c.GetInfo(); err != nil {
-		t.Fatalf("the client should have enrolled and recovered: %v", err)
-	}
-	if got := mints.Load(); got != 1 {
-		t.Errorf("mints = %d, want 1", got)
-	}
-
-	// The entry migrated, in memory and on disk.
-	for _, cfg := range loadedAndInMemory(t, cfgPath) {
-		got := cfg.Servers["srv"]
-		if got.AuthMode != config.AuthModeMTLS {
-			t.Errorf("auth_mode = %q, want mtls", got.AuthMode)
-		}
-		if got.ControlToken != "" || !got.ControlTokenExpiresAt.IsZero() {
-			t.Errorf("the stale bearer token survived the flip: %+v", got)
-		}
-		if got.ClientCertFile == "" || got.ClientKeyFile == "" {
-			t.Errorf("the entry does not point at the issued credential: %+v", got)
-		}
-		if !got.ClientCertExpiresAt.Equal(issued.Bundle.ExpiresAt) {
-			t.Errorf("client_cert_expires_at = %v, want %v", got.ClientCertExpiresAt, issued.Bundle.ExpiresAt)
-		}
-	}
-
-	// And the credential really is on disk, loadable as a pair.
+	stale := m.credential(t, "cli-key", farFromExpiry) // far from expiry: reactive path only
+	putServerEntry(t, "srv", mtlsEntry(t, m, "srv", stale))
+	m.revoke(stale.Bundle.CertSerial)
 	stored := clientConfig.Servers["srv"]
-	if _, err := tls.LoadX509KeyPair(stored.ClientCertFile, stored.ClientKeyFile); err != nil {
-		t.Errorf("the persisted credential does not load: %v", err)
-	}
-}
+	before := snapshotFiles(t, cfgPath, stored.ClientCertFile, stored.ClientKeyFile)
 
-// TestModeFlipMTLSToToken is the other direction: the server goes back to
-// token mode, so it no longer requests a certificate and answers the CLI's
-// (certificate-less, token-less) request with a 401. The client re-bootstraps,
-// gets a bearer token, and — importantly — DELETES the now-useless private key
-// rather than leaving it on disk forever.
-func TestModeFlipMTLSToToken(t *testing.T) {
-	cfgPath := testClientConfig(t)
-
-	var hits int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&hits, 1)
-		if r.Header.Get("Authorization") != "Bearer shed_ctl_fresh" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"name":"srv","ssh_port":2222,"auth_mode":"token"}`)
-	}))
-	defer srv.Close()
-	pin := servertls.Fingerprint(srv.Certificate().Raw)
-
-	// Stand up a credential store entry as if the server were still mtls.
-	ca := newMTLSServer(t) // borrowed only for its CA / issuance helper
-	cred := ca.credential(t, "cli-key", farFromExpiry)
-	certPath, keyPath, err := config.WriteClientCredentials("srv",
-		[]byte(cred.Bundle.ClientCert), cred.KeyPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	putServerEntry(t, "srv", config.ServerEntry{
-		Host: "127.0.0.1", SSHPort: 2222,
-		APIURL:              srv.URL,
-		TLSCertFingerprint:  pin,
-		AuthMode:            config.AuthModeMTLS,
-		ClientCertFile:      certPath,
-		ClientKeyFile:       keyPath,
-		ClientCertExpiresAt: time.Now().Add(24 * time.Hour), // far from expiry: reactive path only
-		User:                testUser,
-	})
-
-	newExpiry := time.Now().Add(24 * time.Hour)
-	mints := stubBootstrap(func() sdk.Credential {
-		return sdk.Credential{Bundle: sdk.Bundle{
-			AuthMode: sdk.AuthModeToken, HTTPSPort: 443, TLSCertFingerprint: pin,
-			Token: "shed_ctl_fresh", Scope: "control", ExpiresAt: newExpiry,
-		}}
-	})
+	// Through the SDK's own decoding (a 0.9.x server's token bundle).
+	runs := fakeBootstrapSSHAnswer(t, fmt.Sprintf(`{"auth_mode":"token","https_port":443,"tls_cert_fingerprint":%q,`+
+		`"token":"shed_ctl_fresh","scope":"control","expires_at":%q}`,
+		m.pin, time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)))
 
 	e := clientConfig.Servers["srv"]
-	c := NewAPIClientFromEntry(&e, DefaultTimeout)
-	if _, err := c.GetInfo(); err != nil {
-		t.Fatalf("the client should have recovered a bearer token: %v", err)
+	_, err := NewAPIClientFromEntry(&e, DefaultTimeout).GetInfo()
+	if err == nil || !strings.Contains(err.Error(), `a credential this client does not use (auth_mode "token")`) {
+		t.Fatalf("GetInfo = %v, want the bundle-mode refusal", err)
 	}
-	if got := mints.Load(); got != 1 {
-		t.Errorf("mints = %d, want 1", got)
+	if got := runs(); got != 1 {
+		t.Errorf("ssh ran %d time(s), want 1", got)
 	}
-	if got := atomic.LoadInt32(&hits); got != 2 {
-		t.Errorf("server saw %d requests, want 2 (401 then the authenticated retry)", got)
+	if got := m.requests.Load(); got != 1 {
+		t.Errorf("server saw %d requests, want 1 (the refused one; no retry)", got)
 	}
-
-	for _, cfg := range loadedAndInMemory(t, cfgPath) {
-		got := cfg.Servers["srv"]
-		if got.AuthMode != config.AuthModeToken {
-			t.Errorf("auth_mode = %q, want token", got.AuthMode)
-		}
-		if got.ControlToken != "shed_ctl_fresh" {
-			t.Errorf("control_token = %q, want the fresh one", got.ControlToken)
-		}
-		if got.ClientCertFile != "" || got.ClientKeyFile != "" || !got.ClientCertExpiresAt.IsZero() {
-			t.Errorf("the certificate fields survived the flip back to token mode: %+v", got)
-		}
+	if got := m.lastAuth.Load().(string); got != "" {
+		t.Errorf("a request carried Authorization %q", got)
 	}
-	// The private key must be gone, not merely unreferenced.
-	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
-		t.Errorf("the obsolete private key is still on disk at %s (err=%v)", keyPath, err)
+	before.assertUnchanged(t)
+	stored = clientConfig.Servers["srv"]
+	if stored.AuthMode != config.AuthModeMTLS {
+		t.Errorf("auth_mode = %q, want mtls", stored.AuthMode)
+	}
+	if _, err := tls.LoadX509KeyPair(stored.ClientCertFile, stored.ClientKeyFile); err != nil {
+		t.Errorf("the stored credential was disturbed: %v", err)
 	}
 }
 
-// TestCredentialLessEntryEnrolls is the upgrade-path recovery: an entry that
-// holds NO credential of any kind against a server that demands one.
+// TestCredentialLessEntryEnrolls is the upgrade-path recovery: an mtls entry
+// that holds no certificate against a server that demands one.
 //
 // That state is routine rather than exotic. A pre-mtls client — the brew-
 // installed binary a user still has around mid-upgrade — loads config.yaml into
 // its own ServerEntry struct and re-saves it, silently dropping every key it
-// predates (auth_mode, client_cert_file, client_key_file,
-// client_cert_expires_at). What is left is an https entry with a TLS pin and
-// nothing to present.
+// predates (client_cert_file, client_key_file, client_cert_expires_at). What
+// is left is an https entry with a TLS pin and nothing to present. (An entry
+// that also lost its auth_mode is refused, naming the re-add: plan 047 reads
+// the mode, never the transport.)
 //
 // Before the credential-less enrollment path existed, such an entry failed
 // PERMANENTLY: it was read as an open server (static, not refreshable), so the
@@ -716,20 +637,20 @@ func TestModeFlipMTLSToToken(t *testing.T) {
 // the first place. Every invocation died at the same `remote error: tls:
 // certificate required`.
 //
-// Both server modes are covered, because the client does not (and must not)
-// guess which one it is talking to: the bootstrap answers in whatever mode the
-// server is actually in, and the entry adopts it.
+// An open entry is covered too: it presents nothing and never enrols, over
+// plain HTTP and behind pinned TLS alike.
 func TestCredentialLessEntryEnrolls(t *testing.T) {
 	t.Run("mtls server: enrolls, adopts mtls, restores the entry", func(t *testing.T) {
 		cfgPath := testClientConfig(t)
 		m := newMTLSServer(t)
 
-		// Exactly what an older client leaves behind: endpoint + pin, no
-		// credential fields at all.
+		// What an older client leaves behind: endpoint, pin and mode, no
+		// certificate fields at all.
 		putServerEntry(t, "srv", config.ServerEntry{
 			Host: "127.0.0.1", SSHPort: 2222,
 			APIURL:             m.srv.URL,
 			TLSCertFingerprint: m.pin,
+			AuthMode:           config.AuthModeMTLS,
 		})
 
 		issued := m.credential(t, "cli-key", farFromExpiry)
@@ -786,62 +707,6 @@ func TestCredentialLessEntryEnrolls(t *testing.T) {
 		}
 	})
 
-	t.Run("token server: enrolls, adopts token, restores the entry", func(t *testing.T) {
-		cfgPath := testClientConfig(t)
-
-		var hits int32
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			atomic.AddInt32(&hits, 1)
-			if r.Header.Get("Authorization") != "Bearer shed_ctl_fresh" {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"name":"srv","ssh_port":2222,"auth_mode":"token"}`)
-		}))
-		defer srv.Close()
-		pin := servertls.Fingerprint(srv.Certificate().Raw)
-
-		putServerEntry(t, "srv", config.ServerEntry{
-			Host: "127.0.0.1", SSHPort: 2222,
-			APIURL:             srv.URL,
-			TLSCertFingerprint: pin,
-		})
-
-		newExpiry := time.Now().Add(24 * time.Hour)
-		mints := stubBootstrap(func() sdk.Credential {
-			return sdk.Credential{Bundle: sdk.Bundle{
-				AuthMode: sdk.AuthModeToken, HTTPSPort: 443, TLSCertFingerprint: pin,
-				Token: "shed_ctl_fresh", Scope: "control", ExpiresAt: newExpiry,
-			}}
-		})
-
-		e := clientConfig.Servers["srv"]
-		c := NewAPIClientFromEntry(&e, DefaultTimeout)
-		if _, err := c.GetInfo(); err != nil {
-			t.Fatalf("GetInfo after enrollment: %v", err)
-		}
-		if got := mints.Load(); got != 1 {
-			t.Errorf("mints = %d, want 1", got)
-		}
-		if got := atomic.LoadInt32(&hits); got != 1 {
-			t.Errorf("server saw %d requests, want 1 (the enrollment landed before the first one)", got)
-		}
-
-		for _, cfg := range loadedAndInMemory(t, cfgPath) {
-			got := cfg.Servers["srv"]
-			if got.AuthMode != config.AuthModeToken {
-				t.Errorf("auth_mode = %q, want token", got.AuthMode)
-			}
-			if got.ControlToken != "shed_ctl_fresh" {
-				t.Errorf("control_token = %q, want the enrolled one", got.ControlToken)
-			}
-			if !got.ControlTokenExpiresAt.Equal(newExpiry) {
-				t.Errorf("control_token_expires_at = %v, want %v", got.ControlTokenExpiresAt, newExpiry)
-			}
-		}
-	})
-
 	// The other half of the discrimination: an OPEN server also has no
 	// credential, and must keep costing zero SSH round-trips. Reading "no
 	// credential" as "enroll" unconditionally would put a bootstrap in front of
@@ -856,7 +721,7 @@ func TestCredentialLessEntryEnrolls(t *testing.T) {
 		defer srv.Close()
 
 		host, port := hostPortOf(t, srv.URL)
-		putServerEntry(t, "srv", config.ServerEntry{Host: host, HTTPPort: port, SSHPort: 2222})
+		putServerEntry(t, "srv", config.ServerEntry{Host: host, HTTPPort: port, SSHPort: 2222, AuthMode: config.AuthModeOpen})
 
 		mints := stubBootstrap(func() sdk.Credential { return sdk.Credential{} })
 
@@ -868,6 +733,51 @@ func TestCredentialLessEntryEnrolls(t *testing.T) {
 		if got := mints.Load(); got != 0 {
 			t.Errorf("mints = %d against an open server, want 0", got)
 		}
+	})
+
+	// Plan 047 U3: an open entry behind pinned TLS (an https api_url and a
+	// pin) builds no enrolment either, and presents no certificate even to a
+	// server that asks for one. Before, the transport decided, and such an
+	// entry enrolled over SSH on construction.
+	t.Run("open server behind pinned TLS: no credential, no bootstrap", func(t *testing.T) {
+		cfgPath := testClientConfig(t)
+
+		var sawCert atomic.Bool
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(r.TLS.PeerCertificates) > 0 {
+				sawCert.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"name":"srv","ssh_port":2222,"auth_mode":"open"}`)
+		}))
+		srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+		srv.StartTLS()
+		defer srv.Close()
+
+		putServerEntry(t, "srv", config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: srv.URL,
+			TLSCertFingerprint: servertls.Fingerprint(srv.Certificate().Raw), AuthMode: config.AuthModeOpen})
+		before := snapshotFiles(t, cfgPath)
+		mints := stubBootstrap(func() sdk.Credential {
+			t.Error("an open entry ran the bootstrap")
+			return sdk.Credential{}
+		})
+
+		e := clientConfig.Servers["srv"]
+		for _, c := range []*APIClient{NewAPIClientFromEntry(&e, DefaultTimeout), NewAPIClientFromNamedEntry("srv", &e, DefaultTimeout)} {
+			if !c.CredentialSource().IsOpen() || c.CredentialSource().Refreshable() {
+				t.Error("an open entry's client has a credential source that can mint")
+			}
+			if _, err := c.GetInfo(); err != nil {
+				t.Fatalf("GetInfo against an open server behind pinned TLS: %v", err)
+			}
+		}
+		if got := mints.Load(); got != 0 {
+			t.Errorf("mints = %d, want 0", got)
+		}
+		if sawCert.Load() {
+			t.Error("an open entry presented a client certificate")
+		}
+		before.assertUnchanged(t)
 	})
 }
 
@@ -883,6 +793,7 @@ func TestNamedEntryEnrollsWithDuplicateEndpointAlias(t *testing.T) {
 		Host: "127.0.0.1", SSHPort: 2222,
 		APIURL:             "https://localhost:18443",
 		TLSCertFingerprint: m.pin,
+		AuthMode:           config.AuthModeMTLS,
 	}
 	putServerEntry(t, "my-server-dev", entry)
 	putServerEntry(t, "dev-mtls", entry)
@@ -901,7 +812,7 @@ func TestNamedEntryEnrollsWithDuplicateEndpointAlias(t *testing.T) {
 			t.Errorf("selected alias was not updated with the issued credential: %+v", got)
 		}
 		other := cfg.Servers["my-server-dev"]
-		if other.AuthMode != "" || other.ClientCertFile != "" || other.ClientKeyFile != "" {
+		if other.AuthMode != config.AuthModeMTLS || other.ClientCertFile != "" || other.ClientKeyFile != "" {
 			t.Errorf("unselected alias was modified: %+v", other)
 		}
 	}
@@ -926,6 +837,7 @@ func TestCredentialLessEntryWithoutConfigMatchMintsWithoutPersisting(t *testing.
 		Host: "127.0.0.1", SSHPort: 2222,
 		APIURL:             "https://localhost:18443",
 		TLSCertFingerprint: m.pin,
+		AuthMode:           config.AuthModeMTLS,
 	}
 	issued := m.credential(t, "cli-key", farFromExpiry)
 	mints := stubBootstrap(func() sdk.Credential { return issued })
@@ -981,6 +893,7 @@ func TestTunnelCredentialSourceRefreshIsMintOnly(t *testing.T) {
 		Host: "127.0.0.1", SSHPort: 2222,
 		APIURL:             "https://localhost:18443",
 		TLSCertFingerprint: m.pin,
+		AuthMode:           config.AuthModeMTLS,
 		// The row records the user the daemon is issued: a daemon never takes
 		// up a user the row does not record (TestMintOnlyRefreshIsHeld).
 		User: testUser,
@@ -1010,7 +923,7 @@ func TestTunnelCredentialSourceRefreshIsMintOnly(t *testing.T) {
 	if fresh.ClientCertificate() == nil {
 		t.Fatal("tunnel did not adopt the freshly minted certificate in memory")
 	}
-	if got := clientConfig.Servers["dev-mtls"]; got.AuthMode != "" || got.ClientCertFile != "" || got.ClientKeyFile != "" {
+	if got := clientConfig.Servers["dev-mtls"]; got != entry {
 		t.Errorf("tunnel refresh rewrote its config entry: %+v", got)
 	}
 	if _, err := os.Stat(config.ServerCredsDir("dev-mtls")); !os.IsNotExist(err) {

@@ -18,8 +18,8 @@ func TestServerListJSONCarriesIdentityFile(t *testing.T) {
 	stubBootstrapResult(sdk.Credential{}, errors.New("test: ssh is not reachable"))
 	key := writeKey(t, t.TempDir(), "id_admin")
 	port := freeClosedPort(t)
-	putServerEntry(t, "work", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222})
-	putServerEntry(t, "work-admin", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222, IdentityFile: key})
+	putServerEntry(t, "work", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222, AuthMode: config.AuthModeOpen})
+	putServerEntry(t, "work-admin", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222, IdentityFile: key, AuthMode: config.AuthModeOpen})
 
 	rows := listJSON(t)
 	if got, ok := rows["work-admin"]["identity_file"]; !ok || got != key {

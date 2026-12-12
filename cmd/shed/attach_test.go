@@ -58,7 +58,7 @@ func TestAttachNewRefusesExistingSession(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	entry := &config.ServerEntry{Host: "mini3", APIURL: srv.URL, SSHPort: 2222}
+	entry := &config.ServerEntry{Host: "shed.example.test", APIURL: srv.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen}
 	clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{"myserver": *entry}}
 
 	execSSHCalled := false

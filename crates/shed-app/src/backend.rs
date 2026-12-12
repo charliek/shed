@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use tokio::runtime::Handle;
 
+use shed_core::config::AuthMode;
 use shed_core::config::ShedConfig;
 use shed_core::create::{CreateProgress, CreateStore};
 use shed_core::http::{new_request_id, ApiFailure, Client, ShedError, SourceError};
@@ -21,7 +22,7 @@ use shed_core::models::{
     SourceUnbound, SystemDiskUsage, MAX_EXTEND_HOURS, SOURCE_TEXT_MAX_BYTES,
 };
 use shed_core::terminal::{self, TerminalCommand};
-use shed_core::token::{ControlTokenProvider, CredentialObserver, TokenMinter};
+use shed_core::token::{ControlTokenProvider, TokenMinter};
 
 use crate::auth_modes::AuthModeRegistry;
 use crate::extend::{incarnation, lease_end, ExtendBook, NotAdmitted, UnknownExtend};
@@ -54,6 +55,10 @@ struct SshTarget {
     /// The entry's `identity_file` as config.yaml holds it ("" for none), checked at each
     /// use before it reaches an argv.
     identity_file: String,
+    /// The entry's refusal for SSH, as its HTTP client's ([`entry_refusal`]): an entry
+    /// the reader did not read says how to repair it; one in no mode this client uses
+    /// (plan 047 U2) is refused for its mode. Nothing is dialled.
+    refusal: Option<String>,
 }
 
 /// Everything `shed-app::rc` needs to build the RC ssh argv for one shed, resolved
@@ -90,9 +95,10 @@ impl Backend {
     }
 
     /// As [`from_env_parts`](Self::from_env_parts), but threads a control-token
-    /// `minter` (the desktop's `shed-source` SSH-bootstrap minter) into every non-mock server's client, so a
-    /// secure server mints/refreshes its control credential through it and fails
-    /// closed on a mint failure (F6). GTK passes `None` (static-token only).
+    /// `minter` (the desktop's `shed-source` SSH-bootstrap minter) into every non-mock
+    /// `auth_mode: mtls` server's client, so it mints/refreshes its control certificate
+    /// through it and fails closed on a mint failure (F6). Without one, an mtls entry is
+    /// refused.
     ///
     /// `unreachable_hosts` is a TEST-ONLY per-host down simulation consulted only in
     /// the mock arm (see [`from_config_with_minter`](Self::from_config_with_minter)).
@@ -116,11 +122,10 @@ impl Backend {
     /// As [`from_env_parts_with_minter`](Self::from_env_parts_with_minter), but
     /// also SEEDS `modes` from the config's `auth_mode` entries and attaches it
     /// as the [`CredentialObserver`] of every provider it builds (plan 002 §7 P1
-    /// / P5).
+    /// / P5), so a certificate adopted marks its `mtls` entry learned.
     ///
-    /// The registry is passed in rather than returned because the minter — which
-    /// reads it to decide whether to expect a certificate — is constructed
-    /// BEFORE the Backend (the desktop's launch order).
+    /// The registry is passed in rather than returned because the desktop builds it
+    /// before the Backend and reports it (`hosts.auth`) on its own.
     pub fn from_env_parts_with_credentials(
         test_mode: bool,
         mock_base_url: Option<&str>,
@@ -159,15 +164,16 @@ impl Backend {
     /// Build clients from an already-parsed config. When `mock_base_url` is set
     /// (test mode) every server is redirected to a hermetic mock — the one it names,
     /// or the server's own override in it ([`crate::mock_url_for`]) — plain HTTP, no
-    /// pin, no token, so no real host is touched.
+    /// pin, no credential, so no real host is touched. An entry in no mode this client
+    /// uses is refused there too.
     pub fn from_config(config: &ShedConfig, mock_base_url: Option<&str>) -> Self {
         Self::from_config_with_minter(config, mock_base_url, None, &HashSet::new())
     }
 
-    /// As [`from_config`](Self::from_config), but threads a control-token `minter`
-    /// into every non-mock server (see
+    /// As [`from_config`](Self::from_config), but threads a control-certificate
+    /// `minter` into every non-mock `auth_mode: mtls` server (see
     /// [`from_env_parts_with_minter`](Self::from_env_parts_with_minter)). The mock
-    /// path never gets a minter (hermetic — a static, tokenless mock).
+    /// path never gets a minter (hermetic — a credential-less mock).
     ///
     /// `unreachable_hosts` is a TEST-ONLY per-host down simulation: in the mock arm
     /// a server whose NAME is in the set is pointed at a closed port
@@ -197,80 +203,9 @@ impl Backend {
             .servers
             .iter()
             .filter_map(|s| {
-                let client = match mock_base_url {
-                    Some(mock) => {
-                        let url = if unreachable_hosts.contains(&s.name) {
-                            "http://127.0.0.1:1".to_string()
-                        } else {
-                            crate::mock_url::mock_url_for(mock, &s.name)
-                        };
-                        Client::new(url, s.name.clone(), String::new(), None, None)
-                    }
-                    None => {
-                        // A pin on a non-https URL fails closed in Client::new → that
-                        // server is skipped rather than sent plaintext. Secure servers
-                        // mint/refresh their control credential via the minter; on
-                        // a mint failure the client sends nothing — never the static
-                        // config token (F6).
-                        let r = s.resolved_endpoint();
-                        let pin = (!r.pin.is_empty()).then_some(r.pin);
-                        // Three real-server arms. Both minter arms build the
-                        // provider here so it is held to the entry's `user`: a
-                        // certificate issued for another named user, or one that
-                        // names none, is refused (plan 037 §3.2.2). The entry is
-                        // read once, at start; a changed `user` needs a restart.
-                        let held_user = (!s.user.is_empty()).then(|| s.user.clone());
-                        match (minter, modes, identity_refusal(s, minter.is_some())) {
-                            // An entry the config reader did not read at all (plan 037
-                            // A8: a line in it is not a plain `key: value`, or its
-                            // host is null) has no host to trust: its client sends
-                            // nothing anywhere, and every request is the refusal, so
-                            // the entry is still listed and says why.
-                            (_, _, Some(refusal)) if entry_unread(s) => {
-                                Client::refused(s.name.clone(), refusal)
-                            }
-                            // An entry whose `identity_file` cannot be used (its value
-                            // breaks the rule, or the reader could not read it exactly),
-                            // or one that names an identity file and holds a stored
-                            // control token (it names no SSH key; plan 037 A8): the
-                            // client's every credential is that refusal, nothing is
-                            // minted and no token is sent.
-                            (_, _, Some(refusal)) => {
-                                let provider = Arc::new(ControlTokenProvider::new(
-                                    s.name.clone(),
-                                    Arc::new(RefusingMinter(refusal)) as Arc<dyn TokenMinter>,
-                                ));
-                                Client::with_provider(r.base_url, s.name.clone(), pin, provider)
-                            }
-                            (Some(m), Some(obs), None) => {
-                                let provider = Arc::new(
-                                    ControlTokenProvider::new(s.name.clone(), Arc::clone(m))
-                                        .with_held_user(held_user)
-                                        .with_observer(
-                                            Arc::clone(obs) as Arc<dyn CredentialObserver>
-                                        ),
-                                );
-                                Client::with_provider(r.base_url, s.name.clone(), pin, provider)
-                            }
-                            (Some(m), None, None) => {
-                                let provider = Arc::new(
-                                    ControlTokenProvider::new(s.name.clone(), Arc::clone(m))
-                                        .with_held_user(held_user),
-                                );
-                                Client::with_provider(r.base_url, s.name.clone(), pin, provider)
-                            }
-                            // No minter: the static open-mode config token, as before.
-                            (None, _, None) => Client::new(
-                                r.base_url,
-                                s.name.clone(),
-                                s.control_token.clone(),
-                                pin,
-                                None,
-                            ),
-                        }
-                    }
-                }
-                .ok()?;
+                let client =
+                    Self::client_for_entry(s, mock_base_url, minter, modes, unreachable_hosts)
+                        .ok()?;
                 Some((s.name.clone(), client))
             })
             .collect();
@@ -284,6 +219,7 @@ impl Backend {
                         host: s.host.clone(),
                         port: s.ssh_port,
                         identity_file: s.identity_file.clone(),
+                        refusal: entry_refusal(s),
                     },
                 )
             })
@@ -294,6 +230,85 @@ impl Backend {
             default_server: config.default_server.clone(),
             creates: CreateStore::new(),
             extends: ExtendBook::default(),
+        }
+    }
+
+    /// One entry's client (plan 047 §2). The entry's mode decides it, in mock mode too:
+    /// an entry in no mode this client uses is [`Client::refused`] with its refusal and
+    /// nothing is dialled; `open` presents nothing and never mints; `mtls` mints its
+    /// control certificate through `minter` (none: refused). An `Err` leaves the server
+    /// out, as a pin on a non-https URL always has.
+    fn client_for_entry(
+        s: &shed_core::config::ShedServerEntry,
+        mock_base_url: Option<&str>,
+        minter: Option<&Arc<dyn TokenMinter>>,
+        modes: Option<&Arc<AuthModeRegistry>>,
+        unreachable_hosts: &HashSet<String>,
+    ) -> Result<Client, ShedError> {
+        let name = s.name.clone();
+        // An entry the config reader did not read at all (plan 037 A8: a line in it is
+        // not a plain `key: value`, or its host is null) has no host to trust: its
+        // client sends nothing anywhere, and every request is the refusal, so the entry
+        // is still listed and says why.
+        if let Some(refusal) = entry_refusal(s) {
+            return Client::refused(name, refusal);
+        }
+        let mode = match s.auth_mode() {
+            Ok(mode) => mode,
+            Err(refusal) => return Client::refused(name, refusal),
+        };
+        if let Some(mock) = mock_base_url {
+            let url = if unreachable_hosts.contains(&s.name) {
+                "http://127.0.0.1:1".to_string()
+            } else {
+                crate::mock_url::mock_url_for(mock, &s.name)
+            };
+            return Client::new(url, name, None, None);
+        }
+        // A pin on a non-https URL fails closed in Client::new → that server is skipped
+        // rather than sent plaintext.
+        let r = s.resolved_endpoint();
+        let pin = (!r.pin.is_empty()).then_some(r.pin);
+        match mode {
+            AuthMode::Open => Client::new(r.base_url, name, pin, None),
+            AuthMode::Mtls => {
+                let Some(m) = minter else {
+                    return Client::refused(
+                        name,
+                        format!(
+                            "server {}: an auth.mode: mtls entry needs a client certificate, \
+                             and this client cannot enrol one",
+                            shed_core::token::display_server_name(&s.name)
+                        ),
+                    );
+                };
+                // An entry whose `identity_file` cannot be used (its value breaks the
+                // rule, or the reader could not read it exactly): the client's every
+                // credential is that refusal and nothing is minted (plan 037 A8).
+                let provider = match identity_refusal(s) {
+                    Some(refusal) => ControlTokenProvider::new(
+                        s.name.clone(),
+                        Arc::new(RefusingMinter(refusal)) as Arc<dyn TokenMinter>,
+                    ),
+                    // Held to the entry's `user`: a certificate issued for another named
+                    // user, or one that names none, is refused (plan 037 §3.2.2). The
+                    // entry is read once, at start; a changed `user` needs a restart.
+                    None => {
+                        let held_user = (!s.user.is_empty()).then(|| s.user.clone());
+                        let p = ControlTokenProvider::new(s.name.clone(), Arc::clone(m))
+                            .with_held_user(held_user);
+                        // Bound to the server this entry names now (review sol 6).
+                        match modes {
+                            Some(modes) => p.with_observer(modes.observer_for(s)),
+                            None => p,
+                        }
+                    }
+                };
+                // An mtls entry without a pinned https URL is refused by name rather
+                // than left out: a certificate is never presented without a pin.
+                Client::with_provider(r.base_url, name.clone(), pin, Arc::new(provider))
+                    .or_else(|e| Client::refused(name, e.to_string()))
+            }
         }
     }
 
@@ -739,6 +754,9 @@ impl Backend {
     ) -> Result<TerminalCommand, ShedError> {
         let (name, target) = resolve_entry(&self.ssh_targets, self.default_server.as_deref(), host)
             .ok_or_else(|| no_configured_host(host))?;
+        if let Some(refusal) = &target.refusal {
+            return Err(ShedError::Config(refusal.clone()));
+        }
         // The entry's own SSH key, checked now (its value, and the file is a regular
         // file): one that cannot be used never reaches an argv (plan 037 A8, the Go
         // CLI's `baseSSHArgs`).
@@ -764,6 +782,9 @@ impl Backend {
     pub fn resolve_rc_target(&self, host: Option<&str>) -> Result<RcTarget, ShedError> {
         let (name, target) = resolve_entry(&self.ssh_targets, self.default_server.as_deref(), host)
             .ok_or_else(|| no_configured_host(host))?;
+        if let Some(refusal) = &target.refusal {
+            return Err(ShedError::Config(refusal.clone()));
+        }
         Ok(RcTarget {
             server_name: name.clone(),
             ssh_host: target.host.clone(),
@@ -856,21 +877,21 @@ fn resolve<'a, T>(
 
 /// Why an entry's control client must present nothing, for its `identity_file` (plan 037
 /// A8): its value cannot be used (it breaks the value rule, or the config reader could not
-/// read it, or the entry, exactly), or — with no minter, so the client would send the
-/// stored token — it names an identity file and holds a `control_token`, which says
-/// nothing about which SSH key it was issued for. `None` for every other entry, which
-/// builds as it always did.
-fn identity_refusal(s: &shed_core::config::ShedServerEntry, has_minter: bool) -> Option<String> {
-    if let Err(e) = shed_core::identityfile::check_entry_value(&s.name, &s.identity_file) {
-        return Some(e.to_string());
-    }
-    (!has_minter && !s.identity_file.is_empty() && !s.control_token.is_empty()).then(|| {
-        shed_core::identityfile::stored_token_message(
-            &s.name,
-            &s.identity_file,
-            shed_core::token::shell_server_name(&s.name).as_deref(),
-        )
-    })
+/// read it, or the entry, exactly). `None` for every other entry.
+fn identity_refusal(s: &shed_core::config::ShedServerEntry) -> Option<String> {
+    shed_core::identityfile::check_entry_value(&s.name, &s.identity_file)
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// Why an entry is used by no way in, before its mode decides anything: one the config
+/// reader did not read at all says how to repair it (plan 037 A8), which comes first,
+/// since its `auth_mode` was never read either; else its mode refusal (plan 047 U2).
+fn entry_refusal(s: &shed_core::config::ShedServerEntry) -> Option<String> {
+    entry_unread(s)
+        .then(|| identity_refusal(s))
+        .flatten()
+        .or_else(|| s.auth_mode().err())
 }
 
 /// Whether the config reader read none of the entry ([`ShedServerEntry`]'s
@@ -882,13 +903,16 @@ fn entry_unread(s: &shed_core::config::ShedServerEntry) -> bool {
 }
 
 /// The minter of a client that must present nothing: every mint is the refusal it was
-/// built with ([`identity_refusal`]). It never runs ssh and never answers a credential, so
-/// a stored token is never sent.
+/// built with ([`identity_refusal`]). It never runs ssh and never answers a credential.
 struct RefusingMinter(String);
 
 #[async_trait::async_trait]
 impl TokenMinter for RefusingMinter {
-    async fn mint(&self, _server: &str) -> Result<shed_core::token::MintedToken, ShedError> {
+    async fn mint_credential(
+        &self,
+        _server: &str,
+        _req: &shed_core::token::CredentialRequest,
+    ) -> Result<shed_core::token::MintedCertificate, ShedError> {
         Err(ShedError::Config(self.0.clone()))
     }
 }
@@ -1222,7 +1246,7 @@ mod tests {
     }
 
     fn client_at(name: &str, base_url: String) -> (String, Client) {
-        let client = Client::new(base_url, name.to_string(), String::new(), None, None).unwrap();
+        let client = Client::new(base_url, name.to_string(), None, None).unwrap();
         (name.to_string(), client)
     }
 
@@ -1242,6 +1266,7 @@ mod tests {
             host: "127.0.0.1".into(),
             http_port: 8080,
             ssh_port: 2222,
+            auth_mode: "open".into(),
             ..Default::default()
         }
     }
@@ -1255,36 +1280,65 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TokenMinter for PatCertMinter {
-        async fn mint(&self, _server: &str) -> Result<shed_core::token::MintedToken, ShedError> {
-            unreachable!("an mtls-capable minter is asked through mint_credential")
-        }
-        fn supports_mtls(&self) -> bool {
-            true
-        }
         async fn mint_credential(
             &self,
             _server: &str,
             _req: &shed_core::token::CredentialRequest,
-        ) -> Result<shed_core::token::MintedCredential, ShedError> {
-            Ok(shed_core::token::MintedCredential::Certificate(
-                shed_core::token::MintedCertificate {
-                    cert_pem: include_str!("../../fixtures/clientuser/issued-pat.pem").into(),
-                    serial: "01".into(),
-                    expires_at_unix: Some(4_102_444_800),
-                },
-            ))
+        ) -> Result<shed_core::token::MintedCertificate, ShedError> {
+            Ok(shed_core::token::MintedCertificate {
+                cert_pem: include_str!("../../fixtures/clientuser/issued-pat.pem").into(),
+                serial: "01".into(),
+                expires_at_unix: Some(4_102_444_800),
+            })
         }
     }
 
-    /// A config of one server at `url`, held to `user`.
-    fn held_config(url: &str, user: &str) -> ShedConfig {
+    /// Counts its mints, each a refusal (so nothing is ever adopted or sent).
+    struct CountingMinter(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl TokenMinter for CountingMinter {
+        async fn mint_credential(
+            &self,
+            _server: &str,
+            _req: &shed_core::token::CredentialRequest,
+        ) -> Result<shed_core::token::MintedCertificate, ShedError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ShedError::Config("counted mint".into()))
+        }
+    }
+
+    /// A pin no server answers with: an mtls entry needs one, and the tests below
+    /// never get as far as a connection.
+    fn some_pin() -> String {
+        format!("sha256:{}", "a".repeat(64))
+    }
+
+    /// A config of one `auth_mode: mtls` server, held to `user`, at a pinned https
+    /// URL nothing listens on: every outcome below is decided before a connection.
+    fn held_config(user: &str) -> ShedConfig {
+        ShedConfig {
+            servers: vec![shed_core::config::ShedServerEntry {
+                name: "shed".into(),
+                host: "127.0.0.1".into(),
+                api_url: "https://127.0.0.1:1".into(),
+                tls_cert_fingerprint: some_pin(),
+                auth_mode: "mtls".into(),
+                user: user.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A config of one server at `url` in `auth_mode` (`""`: none).
+    fn mode_config(url: &str, auth_mode: &str) -> ShedConfig {
         ShedConfig {
             servers: vec![shed_core::config::ShedServerEntry {
                 name: "shed".into(),
                 host: "127.0.0.1".into(),
                 api_url: url.into(),
-                control_token: "static-tok".into(),
-                user: user.into(),
+                auth_mode: auth_mode.into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -1293,20 +1347,13 @@ mod tests {
 
     /// Both minter arms build a provider held to the entry's `user` (plan 037
     /// §3.2.2): pat's certificate on an entry held to admin is refused with the
-    /// held-user message, which reaches the caller once the server refuses the
-    /// unauthenticated request.
+    /// held-user message, and with nothing held the request is that refusal, never
+    /// sent (plan 047 U1).
     #[tokio::test]
     async fn both_minter_arms_hold_the_entrys_user() {
-        let server = MockServer::start_async().await;
-        server
-            .mock_async(|w, t| {
-                w.method(GET).path("/api/sheds");
-                t.status(401);
-            })
-            .await;
         let minter: Arc<dyn TokenMinter> = Arc::new(PatCertMinter);
         let modes = Arc::new(crate::auth_modes::AuthModeRegistry::new());
-        let config = held_config(&server.base_url(), "admin");
+        let config = held_config("admin");
         for (arm, observer) in [("observer", Some(&modes)), ("no observer", None)] {
             let backend = Backend::from_config_with_credentials(
                 &config,
@@ -1333,7 +1380,7 @@ mod tests {
         // The control: with no `user` the same certificate passes the user rule
         // and fails only on its key — so the message above came from the hold.
         let backend = Backend::from_config_with_credentials(
-            &held_config(&server.base_url(), ""),
+            &held_config(""),
             None,
             Some(&minter),
             None,
@@ -1344,28 +1391,156 @@ mod tests {
         assert!(!err.to_string().contains("held to"), "{err}");
     }
 
-    /// The no-minter arm keeps sending the static open-mode token from config.
+    /// Plan 047 §2, the Backend's three arms: an `auth_mode: open` entry builds no
+    /// provider (the minter is never asked) and its requests go out with no
+    /// credential; an mtls entry with no minter, and an entry in no mode this client
+    /// uses, are `Client::refused` with their message, and nothing is sent.
     #[tokio::test]
-    async fn the_no_minter_arm_still_sends_the_static_token() {
+    async fn an_entrys_mode_decides_its_client() {
         let server = MockServer::start_async().await;
-        let with_token = server
+        let sheds = server
             .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/sheds")
-                    .header("authorization", "Bearer static-tok");
+                w.method(GET).path("/api/sheds");
                 t.status(200).body(r#"{"sheds":[]}"#);
             })
             .await;
+        let counting = Arc::new(CountingMinter(std::sync::atomic::AtomicUsize::new(0)));
+        let minter: Arc<dyn TokenMinter> = counting.clone();
+
+        // open: listed, sent, never minted for — with a minter installed.
+        for mode in ["open", "OPEN"] {
+            let backend = Backend::from_config_with_credentials(
+                &mode_config(&server.base_url(), mode),
+                None,
+                Some(&minter),
+                None,
+                &HashSet::new(),
+            );
+            backend.host_clients()[0].1.list_sheds().await.unwrap();
+        }
+        assert_eq!(sheds.hits_async().await, 2);
+        assert_eq!(
+            counting.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an open entry is never minted for"
+        );
+
+        // Refused by mode: absent, token, secure, an unknown mode. Nothing is sent,
+        // nothing is minted, and the entry is still listed with its refusal.
+        for mode in ["", "token", "secure", "quantum"] {
+            let backend = Backend::from_config_with_credentials(
+                &mode_config(&server.base_url(), mode),
+                None,
+                Some(&minter),
+                None,
+                &HashSet::new(),
+            );
+            let clients = backend.host_clients();
+            assert_eq!(clients.len(), 1, "{mode:?}: still listed");
+            match clients[0].1.list_sheds().await {
+                Err(ShedError::Config(m)) => assert_eq!(
+                    m,
+                    shed_core::config::entry_mode_refusal("shed", mode),
+                    "{mode:?}"
+                ),
+                other => panic!("{mode:?}: want the refusal, got {other:?}"),
+            }
+        }
+
+        // mtls with no minter: refused, it cannot enrol.
         let backend = Backend::from_config_with_credentials(
-            &held_config(&server.base_url(), "pat"),
+            &held_config(""),
             None,
             None,
             None,
             &HashSet::new(),
         );
-        let sheds = backend.host_clients()[0].1.list_sheds().await.unwrap();
-        assert!(sheds.is_empty());
-        assert_eq!(with_token.hits_async().await, 1);
+        let err = backend.host_clients()[0].1.list_sheds().await.unwrap_err();
+        assert!(err.to_string().contains("cannot enrol"), "{err}");
+
+        // mtls with no pin: refused by name, not left out.
+        let backend = Backend::from_config_with_credentials(
+            &mode_config(&server.base_url(), "mtls"),
+            None,
+            Some(&minter),
+            None,
+            &HashSet::new(),
+        );
+        let clients = backend.host_clients();
+        assert_eq!(clients.len(), 1);
+        let err = clients[0].1.list_sheds().await.unwrap_err();
+        assert!(
+            err.to_string().contains("needs a pinned https URL"),
+            "{err}"
+        );
+
+        assert_eq!(
+            sheds.hits_async().await,
+            2,
+            "no refused entry sent anything"
+        );
+        assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Mock mode follows the same rule: an entry in no mode this client uses is
+    /// refused there too, and an open or mtls one goes to the mock with nothing.
+    #[tokio::test]
+    async fn mock_mode_refuses_an_entry_in_no_usable_mode() {
+        let server = MockServer::start_async().await;
+        let sheds = server
+            .mock_async(|w, t| {
+                w.method(GET).path("/api/sheds");
+                t.status(200).body(r#"{"sheds":[]}"#);
+            })
+            .await;
+        for (mode, sent) in [
+            ("open", true),
+            ("mtls", true),
+            ("", false),
+            ("token", false),
+        ] {
+            let backend = Backend::from_config_with_credentials(
+                &mode_config("https://never.example.test", mode),
+                Some(&server.base_url()),
+                None,
+                None,
+                &HashSet::new(),
+            );
+            let got = backend.host_clients()[0].1.list_sheds().await;
+            assert_eq!(got.is_ok(), sent, "{mode:?}: {got:?}");
+        }
+        assert_eq!(sheds.hits_async().await, 2);
+    }
+
+    /// Plan 047 U2: SSH is refused for an entry in no mode this client uses, as HTTP
+    /// is, before any argv is built.
+    #[test]
+    fn ssh_targets_carry_the_mode_refusal() {
+        let backend = Backend::from_config_with_credentials(
+            &mode_config("https://never.example.test", "token"),
+            None,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        let want = shed_core::config::entry_mode_refusal("shed", "token");
+        match backend.terminal_preview(Some("shed"), "box", None) {
+            Err(ShedError::Config(m)) => assert_eq!(m, want),
+            other => panic!("terminal: {other:?}"),
+        }
+        match backend.resolve_rc_target(Some("shed")) {
+            Err(ShedError::Config(m)) => assert_eq!(m, want),
+            other => panic!("rc: {other:?}"),
+        }
+        let open = Backend::from_config_with_credentials(
+            &mode_config("https://never.example.test", "open"),
+            None,
+            None,
+            None,
+            &HashSet::new(),
+        );
+        open.terminal_preview(Some("shed"), "box", None).unwrap();
+        open.resolve_rc_target(Some("shed")).unwrap();
     }
 
     /// A key file as an identity file in `dir` (its contents are never read).
@@ -1375,43 +1550,6 @@ mod tests {
         path.to_str().unwrap().to_string()
     }
 
-    /// The stored token (plan 037 A8): an entry with an identity file never
-    /// presents the control token config.yaml holds for it (it names no key).
-    /// The no-minter arm refuses with the Go CLI's message instead, and the token
-    /// is never sent; without the identity file it is sent as before
-    /// ([`the_no_minter_arm_still_sends_the_static_token`]).
-    #[tokio::test]
-    async fn a_stored_token_is_never_sent_for_an_entry_with_an_identity_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = identity_file_in(dir.path());
-        let server = MockServer::start_async().await;
-        let with_token = server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/sheds")
-                    .header("authorization", "Bearer static-tok");
-                t.status(200).body(r#"{"sheds":[]}"#);
-            })
-            .await;
-        let unauthenticated = server
-            .mock_async(|w, t| {
-                w.method(GET).path("/api/sheds");
-                t.status(401);
-            })
-            .await;
-        let mut config = held_config(&server.base_url(), "");
-        config.servers[0].identity_file = key.clone();
-        let backend =
-            Backend::from_config_with_credentials(&config, None, None, None, &HashSet::new());
-        let err = backend.host_clients()[0].1.list_sheds().await.unwrap_err();
-        let refusal = shed_core::identityfile::stored_token_message("shed", &key, Some("shed"));
-        assert!(err.to_string().starts_with(&refusal), "{err}");
-        assert_eq!(with_token.hits_async().await, 0, "the token was never sent");
-        // The client's rule for a failed credential: one request with none, whose
-        // refusal is explained by the credential's.
-        assert_eq!(unauthenticated.hits_async().await, 1);
-    }
-
     /// An entry whose `identity_file` cannot be used (its value breaks the rule,
     /// or the config reader could not read it, or the entry, exactly) is not
     /// used by any arm (plan 037 A8): its client's credential is the refusal,
@@ -1419,44 +1557,7 @@ mod tests {
     /// entry whose identity file can be used builds the arms as before.
     #[tokio::test]
     async fn an_identity_file_that_cannot_be_used_refuses_every_arm() {
-        struct Counting(std::sync::atomic::AtomicUsize);
-        #[async_trait::async_trait]
-        impl TokenMinter for Counting {
-            async fn mint(
-                &self,
-                _server: &str,
-            ) -> Result<shed_core::token::MintedToken, ShedError> {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(shed_core::token::MintedToken {
-                    token: "issued-tok".into(),
-                    expires_at_unix: Some(4_102_444_800),
-                })
-            }
-        }
-        let server = MockServer::start_async().await;
-        let issued = server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/sheds")
-                    .header("authorization", "Bearer issued-tok");
-                t.status(200).body(r#"{"sheds":[]}"#);
-            })
-            .await;
-        let static_token = server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/sheds")
-                    .header("authorization", "Bearer static-tok");
-                t.status(200).body(r#"{"sheds":[]}"#);
-            })
-            .await;
-        server
-            .mock_async(|w, t| {
-                w.method(GET).path("/api/sheds");
-                t.status(401);
-            })
-            .await;
-        let counting = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        let counting = Arc::new(CountingMinter(std::sync::atomic::AtomicUsize::new(0)));
         let minter: Arc<dyn TokenMinter> = counting.clone();
         let modes = Arc::new(crate::auth_modes::AuthModeRegistry::new());
         for bad in [
@@ -1464,13 +1565,9 @@ mod tests {
             shed_core::identityfile::IDENTITY_FILE_UNREADABLE,
             shed_core::identityfile::IDENTITY_FILE_ENTRY_UNREADABLE,
         ] {
-            let mut config = held_config(&server.base_url(), "");
+            let mut config = held_config("");
             config.servers[0].identity_file = bad.to_string();
-            for (minter, observer) in [
-                (Some(&minter), Some(&modes)),
-                (Some(&minter), None),
-                (None, None),
-            ] {
+            for (minter, observer) in [(Some(&minter), Some(&modes)), (Some(&minter), None)] {
                 let backend = Backend::from_config_with_credentials(
                     &config,
                     None,
@@ -1488,16 +1585,10 @@ mod tests {
             }
         }
         assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(issued.hits_async().await, 0);
-        assert_eq!(
-            static_token.hits_async().await,
-            0,
-            "the token was never sent"
-        );
 
-        // A usable identity file: the minter arms build as before.
+        // A usable identity file: the minter is asked, as before.
         let dir = tempfile::tempdir().unwrap();
-        let mut config = held_config(&server.base_url(), "");
+        let mut config = held_config("");
         config.servers[0].identity_file = identity_file_in(dir.path());
         let backend = Backend::from_config_with_credentials(
             &config,
@@ -1506,7 +1597,8 @@ mod tests {
             None,
             &HashSet::new(),
         );
-        backend.host_clients()[0].1.list_sheds().await.unwrap();
+        let err = backend.host_clients()[0].1.list_sheds().await.unwrap_err();
+        assert!(err.to_string().contains("counted mint"), "{err}");
         assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1529,7 +1621,7 @@ mod tests {
         );
         assert_eq!(config.servers.len(), 1, "never dropped silently");
         // The same state with a host it could reach: still nothing is sent.
-        let mut reachable = held_config(&server.base_url(), "");
+        let mut reachable = mode_config(&server.base_url(), "open");
         reachable.servers[0].identity_file =
             shed_core::identityfile::IDENTITY_FILE_ENTRY_UNREADABLE.to_string();
         for (config, name) in [(config, "prod"), (reachable, "shed")] {
@@ -1549,6 +1641,20 @@ mod tests {
                 .last_error
                 .unwrap()
                 .contains("write its fields one per line"));
+            // Review CR8: SSH says the same repair, not the mode refusal of an
+            // `auth_mode` the reader never read.
+            for err in [
+                backend
+                    .terminal_preview(Some(name), "box", None)
+                    .unwrap_err(),
+                backend.resolve_rc_target(Some(name)).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&err, ShedError::Config(m)
+                        if m.starts_with(&format!("entry {name:?} cannot be used: shed reads a server entry"))),
+                    "{err}"
+                );
+            }
         }
         assert_eq!(any.hits_async().await, 0, "nothing was sent");
     }
@@ -1568,6 +1674,7 @@ mod tests {
                 http_port: 8080,
                 ssh_port: 2200,
                 identity_file: key.clone(),
+                auth_mode: "open".into(),
                 ..Default::default()
             }],
             default_server: Some("prod".into()),
@@ -1620,7 +1727,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "servers:\n    real:\n        host: 127.0.0.1\n        http_port: {}\ndefault_server: real\n",
+                "servers:\n    real:\n        host: 127.0.0.1\n        http_port: {}\n        auth_mode: open\ndefault_server: real\n",
                 real.port()
             ),
         )
@@ -2424,6 +2531,7 @@ mod tests {
                 host: "10.0.0.9".into(),
                 http_port: 8080,
                 ssh_port: 2200,
+                auth_mode: "open".into(),
                 ..Default::default()
             }],
             default_server: Some("prod".into()),

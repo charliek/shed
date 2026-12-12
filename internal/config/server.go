@@ -507,7 +507,7 @@ func (c *ServerConfig) validateAuth() error {
 	if c.Auth != nil {
 		switch c.Auth.Mode {
 		case "", AuthModeOpen, AuthModeMTLS:
-		case AuthModeToken, authModeSecureAlias:
+		case "token", "secure":
 			// The loaders refuse these from the raw YAML first
 			// (rejectRemovedAuthKeys); this catches a hand-built config.
 			return removedAuthModeError(c.Auth.Mode)
@@ -2020,7 +2020,7 @@ func rejectRemovedAuthKeys(data []byte) error {
 	// The bearer-token mode (and its pre-rename spelling "secure") was removed.
 	// Refused here, from the raw YAML and before any default is applied, so a
 	// config that names it never loads and nothing falls back to open.
-	if mode, ok := stringValue(auth["mode"]); ok && (mode == AuthModeToken || mode == authModeSecureAlias) {
+	if mode, ok := stringValue(auth["mode"]); ok && (mode == "token" || mode == "secure") {
 		return removedAuthModeError(mode)
 	}
 	// auth.token_ttl was renamed auth.cert_ttl (the token mode it was named for
@@ -2344,25 +2344,6 @@ func applyModeAndCommonDefaults(cfg *ServerConfig) {
 	if cfg.Terminal == nil {
 		cfg.Terminal = terminal.DefaultConfig()
 	}
-}
-
-// authModeSecureAlias is the pre-rename spelling of AuthModeToken. A server
-// config naming either fails to load (removedAuthModeError); the constant
-// remains for that check and for the client boundary (NormalizeAuthMode),
-// because a 0.9.x server still reports token mode as "secure" on /api/info.
-const authModeSecureAlias = "secure"
-
-// NormalizeAuthMode maps the pre-rename "secure" auth.mode spelling to the
-// canonical "token"; every other value passes through unchanged. It is the
-// client-boundary half of a wire-compat contract with servers older than this
-// one: a 0.9.x server in token mode reports "secure" on /api/info, and the CLI
-// must normalize what it decodes before comparing against the AuthMode*
-// constants. This server never reports either spelling.
-func NormalizeAuthMode(mode string) string {
-	if mode == authModeSecureAlias {
-		return AuthModeToken
-	}
-	return mode
 }
 
 // LoadServerConfigFromPath loads server configuration from a specific path.

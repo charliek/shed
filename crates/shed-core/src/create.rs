@@ -141,7 +141,7 @@ mod tests {
     use httpmock::prelude::*;
 
     fn client(server: &MockServer) -> Client {
-        Client::new(server.base_url(), "mini2".into(), String::new(), None, None).unwrap()
+        Client::new(server.base_url(), "mini2".into(), None, None).unwrap()
     }
 
     /// Poll a create to its terminal (non-`Progress`) state.

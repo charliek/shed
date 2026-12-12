@@ -2376,15 +2376,15 @@ impl Handler {
         Ok(json!({}))
     }
 
-    /// `hosts.auth` → per-server credential mode: what the config entry claims
-    /// and what this SESSION has learned (plan 002 §7 P1).
+    /// `hosts.auth` → per-server credential mode: what the config entry records
+    /// and whether this SESSION has had a certificate for it (plan 047 §2).
     ///
     /// The app's whole mtls surface, and deliberately a read-only one. Nothing
-    /// here is persisted — `~/.shed/config.yaml` is CLI-owned, this parser is
-    /// read-only and lossy, and a learned mode costs one silent re-bootstrap on
-    /// the next cold launch. `learned` is what distinguishes "the CLI cached
-    /// this" from "a mint proved it", which is what a driver needs to assert a
-    /// live token→mtls flip.
+    /// here is persisted — `~/.shed/config.yaml` is CLI-owned. `auth_mode` is
+    /// `mtls` or `open`; an entry in no mode this client uses is absent here, and
+    /// its refusal is its client's per-host error row (`sheds.list`'s
+    /// `host_errors`). `learned` is true once a certificate was minted or adopted
+    /// for an mtls entry.
     fn hosts_auth(&self) -> Value {
         let hosts = self
             .app
@@ -2392,12 +2392,13 @@ impl Handler {
             .map(|r| {
                 r.snapshot()
                     .into_iter()
-                    .map(|(name, s)| {
-                        json!({
+                    .filter_map(|(name, s)| {
+                        let mode = s.mode.as_ref().ok()?;
+                        Some(json!({
                             "name": name,
-                            "auth_mode": s.mode.as_str(),
+                            "auth_mode": mode.as_str(),
                             "learned": s.learned,
-                        })
+                        }))
                     })
                     .collect::<Vec<_>>()
             })

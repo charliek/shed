@@ -314,9 +314,9 @@ func TestNoSuggestedCommandHoldsShellSyntax(t *testing.T) {
 		kinds++
 		msgs = append(msgs, msg)
 	}
-	if kinds < int(config.RefusedStoredTokenForKey) {
-		t.Fatalf("built %d refusal kinds, want every kind through RefusedStoredTokenForKey (%d)",
-			kinds, config.RefusedStoredTokenForKey)
+	if kinds < int(config.RefusedMTLSUnpinned) {
+		t.Fatalf("built %d refusal kinds, want every kind through RefusedMTLSUnpinned (%d)",
+			kinds, config.RefusedMTLSUnpinned)
 	}
 
 	// Every reason an identity file is refused for, from real files.

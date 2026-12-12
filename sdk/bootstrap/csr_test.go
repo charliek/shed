@@ -337,67 +337,172 @@ func TestSSHArgsCarryCSR(t *testing.T) {
 	})
 }
 
-// Run's own CSR-clearing is asserted in integration_test.go
-// (TestRunNeverSendsACSRButRunCredentialDoes), against a real ssh client and a
-// real server that records the request line it received.
-//
-// It deliberately does NOT live here. The obvious unit test — clear CSRBase64
-// by hand, then inspect sshArgs — asserts only that sshArgs relays what it is
-// given, which TestSSHArgsCarryCSR already covers. It would keep passing if Run
-// stopped clearing the field, which is the single thing it exists to protect.
+// TestDecodeBundleModes is the decoding table of plan 047 (U4): only an mtls
+// bundle with a certificate, an https port and a pin, and no token or token
+// id, is used. Every other mode (absent, empty, token, secure, open, an
+// unknown one, the wrong case) is a *BundleModeError, decided before the
+// credential's shape is looked at, so a bundle in such a mode gets the
+// version-mismatch words whatever it carries (sol 7: never the shape's
+// "empty token" or "no client certificate"). An mtls bundle with a token or a
+// token id beside the certificate (a mixed bundle) is refused the same way.
+func TestDecodeBundleModes(t *testing.T) {
+	const cert = `"client_cert":"-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n"`
+	const rest = `"https_port":8443,"tls_cert_fingerprint":"sha256:a","scope":"control","cert_serial":"1a","expires_at":"2030-01-02T03:04:05Z"`
+	mtls := `{"auth_mode":"mtls",` + cert + `,` + rest + `}`
+	legacy := `{"http_port":8080,"https_port":8443,"tls_cert_fingerprint":"sha256:a","token":"t","scope":"control","token_id":"i","expires_at":"2030-01-02T03:04:05Z"}`
 
-// TestDecodeBundleModeDispatch covers the validation ladder each mode gets, and
-// most importantly that a LEGACY bundle (no auth_mode) still takes the token
-// path exactly as it always did.
-func TestDecodeBundleModeDispatch(t *testing.T) {
-	const legacy = `{"http_port":8080,"https_port":8443,"tls_cert_fingerprint":"sha256:a","token":"t","scope":"control","token_id":"i","expires_at":"2030-01-02T03:04:05Z"}`
-	const mtls = `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:a","client_cert":"-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n","scope":"control","cert_serial":"1a","expires_at":"2030-01-02T03:04:05Z"}`
-
+	type want struct {
+		mode         string // the BundleModeError's Mode; "-" for none expected
+		carriesToken bool
+		shown        string // what its text names
+	}
+	refused := func(mode, shown string) want { return want{mode: mode, shown: shown} }
+	mixed := want{mode: "mtls", carriesToken: true, shown: `auth_mode "mtls" with a bearer token`}
 	tests := []struct {
-		name     string
-		json     string
-		wantErr  string
-		wantMode string
+		name string
+		json string
+		want want
 	}{
-		{"legacy token bundle (no auth_mode)", legacy, "", sdk.AuthModeToken},
-		{"explicit token bundle", `{"auth_mode":"token",` + legacy[1:], "", sdk.AuthModeToken},
-		{"mtls bundle", mtls, "", sdk.AuthModeMTLS},
-
-		// Token-mode ladder, unchanged from before mtls existed.
-		{"token bundle with no token", `{"https_port":8443,"tls_cert_fingerprint":"sha256:a","scope":"control"}`, "empty token", ""},
-		{"token bundle with no port", `{"token":"t","scope":"control"}`, "no usable API port", ""},
-		{"token bundle with https but no pin", `{"https_port":8443,"token":"t","scope":"control"}`, "without a TLS fingerprint", ""},
-
-		// mtls ladder: strictly tighter, because the certificate IS the
-		// credential and mtls exists only on the TLS listener.
-		{"mtls bundle with no certificate", `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no client certificate", ""},
-		{"mtls bundle with no https port", `{"auth_mode":"mtls","client_cert":"x","tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no HTTPS port", ""},
-		{"mtls bundle with no pin", `{"auth_mode":"mtls","https_port":8443,"client_cert":"x","scope":"control"}`, "without a TLS fingerprint", ""},
-		{"mtls bundle carrying a bearer token", `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:a","client_cert":"x","token":"t","scope":"control"}`, "unexpectedly carries a bearer token", ""},
-
-		// Shared framing rules.
-		{"trailing garbage", legacy + `{"more":1}`, "trailing data", ""},
-		{"not json", `nope`, "no valid bootstrap bundle", ""},
-		{"scope mismatch", `{"https_port":8443,"tls_cert_fingerprint":"sha256:a","token":"t","scope":"credentials"}`, "scope mismatch", ""},
+		{"absent, a 0.9.x token bundle", legacy, refused("", "no auth_mode")},
+		{"absent, no token", `{` + rest + `}`, refused("", "no auth_mode")},
+		{"absent, with a certificate", `{` + cert + `,` + rest + `}`, refused("", "no auth_mode")},
+		{"empty", `{"auth_mode":"",` + rest + `}`, refused("", "no auth_mode")},
+		{"token, with a token", `{"auth_mode":"token","token":"t",` + rest + `}`, refused("token", `auth_mode "token"`)},
+		{"token, no token", `{"auth_mode":"token",` + rest + `}`, refused("token", `auth_mode "token"`)},
+		{"token, with a certificate", `{"auth_mode":"token","token":"t",` + cert + `,` + rest + `}`, refused("token", `auth_mode "token"`)},
+		{"secure, with a token", `{"auth_mode":"secure","token":"t",` + rest + `}`, refused("secure", `auth_mode "secure"`)},
+		{"secure, no token", `{"auth_mode":"secure",` + rest + `}`, refused("secure", `auth_mode "secure"`)},
+		{"open", `{"auth_mode":"open",` + rest + `}`, refused("open", `auth_mode "open"`)},
+		{"open, no port", `{"auth_mode":"open","scope":"control"}`, refused("open", `auth_mode "open"`)},
+		{"unknown", `{"auth_mode":"quantum",` + cert + `,` + rest + `}`, refused("quantum", `auth_mode "quantum"`)},
+		{"the wrong case", `{"auth_mode":"MTLS",` + cert + `,` + rest + `}`, refused("MTLS", `auth_mode "MTLS"`)},
+		{"mtls with a token", `{"auth_mode":"mtls","token":"t",` + cert + `,` + rest + `}`, mixed},
+		{"mtls with a token id", `{"auth_mode":"mtls","token_id":"i",` + cert + `,` + rest + `}`, mixed},
+		{"mtls with a token and a token id", `{"auth_mode":"mtls","token":"t","token_id":"i",` + cert + `,` + rest + `}`, mixed},
+		{"mtls with a whitespace token", `{"auth_mode":"mtls","token":" ",` + cert + `,` + rest + `}`, mixed},
+		{"mtls with a token and no certificate", `{"auth_mode":"mtls","token":"t",` + rest + `}`, mixed},
+		// The mode is read before any field is decoded into its type: fields
+		// that do not fit an mtls bundle do not hide the refusal.
+		{"token, a certificate that is not a string", `{"auth_mode":"token","client_cert":123}`, refused("token", `auth_mode "token"`)},
+		{"token, a port that is not a number", `{"auth_mode":"token","token":"t","https_port":"8443"}`, refused("token", `auth_mode "token"`)},
+		{"absent, a port that is not a number", `{"https_port":"8443","token":"t"}`, refused("", "no auth_mode")},
+		{"null", `{"auth_mode":null,` + rest + `}`, refused("", "no auth_mode")},
+		{"not a string", `{"auth_mode":5,` + rest + `}`, refused("5", `auth_mode "5"`)},
+		{"a long value that is not a string", `{"auth_mode":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],` + rest + `}`,
+			refused(`["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...`, `auth_mode "[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..."`)},
+		// Names are matched without regard to case, as the typed decode does.
+		{"an upper-case key, token", `{"AUTH_MODE":"token","client_cert":123}`, refused("token", `auth_mode "token"`)},
+		{"an upper-case key, mtls (control)", `{"AUTH_MODE":"mtls",` + cert + `,` + rest + `}`, want{mode: "-"}},
+		{"mtls with a token that is not a string", `{"auth_mode":"mtls","token":7,` + cert + `,` + rest + `}`, mixed},
+		{"mtls with an upper-case token key", `{"auth_mode":"mtls","TOKEN":"t",` + cert + `,` + rest + `}`, mixed},
+		{"mtls (control)", mtls, want{mode: "-"}},
+		{"mtls with an empty token and token id (control)", `{"auth_mode":"mtls","token":"","token_id":"",` + cert + `,` + rest + `}`, want{mode: "-"}},
+		{"mtls with a null token and token id (control)", `{"auth_mode":"mtls","token":null,"token_id":null,` + cert + `,` + rest + `}`, want{mode: "-"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			b, err := decodeBundle([]byte(tt.json), "control")
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
+			if tt.want.mode == "-" {
+				if err != nil {
+					t.Fatalf("decodeBundle: %v", err)
 				}
-				// A decode error must never quote stdout — it carries the credential.
-				if strings.Contains(err.Error(), "BEGIN CERTIFICATE") || strings.Contains(err.Error(), `"t"`) {
-					t.Errorf("the error leaked bundle contents: %v", err)
+				if b.AuthMode != sdk.AuthModeMTLS || b.ClientCert == "" || b.HTTPSPort != 8443 || b.CertSerial != "1a" {
+					t.Errorf("bundle = %+v", b)
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("decodeBundle: %v", err)
+			var bm *BundleModeError
+			if !errors.As(err, &bm) {
+				t.Fatalf("err = %v (%T), want a *BundleModeError", err, err)
 			}
-			if b.Mode() != tt.wantMode {
-				t.Errorf("Mode() = %q, want %q", b.Mode(), tt.wantMode)
+			if bm.Mode != tt.want.mode || bm.CarriesToken != tt.want.carriesToken {
+				t.Errorf("refusal = %+v, want mode %q, carries a token %v", bm, tt.want.mode, tt.want.carriesToken)
+			}
+			wantText := "the server answered the bootstrap with a credential this client does not use (" + tt.want.shown +
+				"): the server and client versions do not match; this client enrols client certificates only " +
+				"(auth.mode: mtls, shed-server 0.10.0 or later)"
+			if err.Error() != wantText {
+				t.Errorf("text = %q,\nwant %q", err, wantText)
+			}
+			if b != (sdk.Bundle{}) {
+				t.Errorf("a refused bundle came back: %+v", b)
+			}
+		})
+	}
+}
+
+// TestDecodeBundleRefusesAFieldNamedTwice: a bundle that names a field twice,
+// in any case (the typed decode would keep whichever came last), is refused as
+// malformed before its mode or token is read, and the refusal shows no name
+// or value. Negative control: the same bundles with the first of the two
+// names removed are decided on what they then say.
+func TestDecodeBundleRefusesAFieldNamedTwice(t *testing.T) {
+	const rest = `"client_cert":"x","https_port":8443,"tls_cert_fingerprint":"sha256:a","scope":"control"`
+	for _, tc := range []struct {
+		name, first, second string
+		thenMode            string // the BundleModeError's Mode without the first name; "-" decodes
+	}{
+		{"a token in another case hidden by an empty one", `"TOKEN":"secret-tok",`, `"auth_mode":"mtls","token":"",`, "-"},
+		{"a token id in another case hidden by an empty one", `"Token_Id":"secret-id",`, `"auth_mode":"mtls","token_id":"",`, "-"},
+		{"the same token twice", `"token":"secret-tok",`, `"auth_mode":"mtls","token":"",`, "-"},
+		{"a mode in another case", `"Auth_Mode":"token",`, `"auth_mode":"mtls",`, "-"},
+		{"the same mode twice", `"auth_mode":"token",`, `"auth_mode":"mtls",`, "-"},
+		{"mtls hidden by a token mode", `"auth_mode":"mtls",`, `"AUTH_MODE":"token",`, "token"},
+		{"a Kelvin sign", "\"to\u212aen\":\"secret-tok\",", `"auth_mode":"mtls","token":"",`, "-"},
+		{"a mismatched type after the mode", `"auth_mode":"mtls",`, `"Auth_Mode":"token","cert_serial":5,`, "token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decodeBundle([]byte(`{`+tc.first+tc.second+rest+`}`), "control")
+			if !errors.Is(err, errFieldTwice) {
+				t.Fatalf("err = %v, want errFieldTwice", err)
+			}
+			var bm *BundleModeError
+			if errors.As(err, &bm) || strings.Contains(err.Error(), "secret") || strings.Contains(strings.ToLower(err.Error()), "token") {
+				t.Errorf("err = %q: a mode refusal, or it shows a name or value", err)
+			}
+			_, err = decodeBundle([]byte(`{`+tc.second+rest+`}`), "control")
+			if tc.thenMode == "-" {
+				if err != nil {
+					t.Fatalf("without the first name: %v (control)", err)
+				}
+				return
+			}
+			if !errors.As(err, &bm) || bm.Mode != tc.thenMode {
+				t.Fatalf("without the first name: %v, want the mode refusal %q (control)", err, tc.thenMode)
+			}
+		})
+	}
+}
+
+// TestDecodeBundleShape: an mtls bundle must carry a certificate, an https
+// port from 1 to 65535 and a pin, and echo the requested scope (when it echoes one).
+// Negative control: the valid bundle decodes.
+func TestDecodeBundleShape(t *testing.T) {
+	tests := []struct {
+		name, json, wantErr string
+	}{
+		{"valid (control)", `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:a","client_cert":"x","scope":"control"}`, ""},
+		{"no certificate", `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no client certificate"},
+		{"no https port", `{"auth_mode":"mtls","client_cert":"x","tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no HTTPS port"},
+		{"a negative https port", `{"auth_mode":"mtls","https_port":-1,"client_cert":"x","tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no HTTPS port"},
+		{"an http port and no https port", `{"auth_mode":"mtls","http_port":8080,"client_cert":"x","tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no HTTPS port"},
+		{"an https port above 65535", `{"auth_mode":"mtls","https_port":65536,"client_cert":"x","tls_cert_fingerprint":"sha256:a","scope":"control"}`, "HTTPS port out of range (65536)"},
+		{"https port 65535 (control)", `{"auth_mode":"mtls","https_port":65535,"client_cert":"x","tls_cert_fingerprint":"sha256:a","scope":"control"}`, ""},
+		{"mtls, a certificate that is not a string", `{"auth_mode":"mtls","https_port":8443,"client_cert":123,"tls_cert_fingerprint":"sha256:a","scope":"control"}`, "no valid bootstrap bundle"},
+		{"no pin", `{"auth_mode":"mtls","https_port":8443,"client_cert":"x","scope":"control"}`, "without a TLS fingerprint"},
+		{"another scope", `{"auth_mode":"mtls","https_port":8443,"tls_cert_fingerprint":"sha256:a","client_cert":"x","scope":"credentials"}`, "scope mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := decodeBundle([]byte(tt.json), "control")
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("decodeBundle: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
 			}
 		})
 	}

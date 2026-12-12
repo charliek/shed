@@ -426,24 +426,6 @@ pub fn identity_config_lines(path: &str, indent: &str) -> String {
     )
 }
 
-/// A stored control token on an entry with an identity file (Go
-/// `RefusedStoredTokenForKey`): never presented. `refetch` is the entry's name as one word
-/// of the suggested command, or `None` when no pasted word is safe (the advice is then
-/// given in words). Go's text says "no request was sent"; the app's client still sends its
-/// request with no credential (its rule for every failed credential), so this text says
-/// what is true there: the token was not sent.
-pub fn stored_token_message(entry: &str, path: &str, refetch: Option<&str>) -> String {
-    let fix = match refetch {
-        Some(word) => format!("Enrol it again: shed server update {word} --refetch"),
-        None => "Enrol it again with shed server update and --refetch for this entry".to_string(),
-    };
-    format!(
-        "entry {entry:?} cannot be used: it holds a control token, which does not say which SSH \
-         key it was issued for, and the entry uses only its identity_file {path:?}; the token \
-         was not sent. {fix}"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

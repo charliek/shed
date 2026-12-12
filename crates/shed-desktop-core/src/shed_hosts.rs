@@ -2747,6 +2747,7 @@ mod tests {
                 http_port: 8080,
                 ssh_port: 2222,
                 identity_file: identity_file.to_string(),
+                auth_mode: "open".to_string(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -3349,6 +3350,7 @@ mod tests {
             host: "127.0.0.1".to_string(),
             http_port: 8081,
             ssh_port: 2223,
+            auth_mode: "open".to_string(),
             ..Default::default()
         });
         let hosts = Arc::new(ShedHosts::start_with(

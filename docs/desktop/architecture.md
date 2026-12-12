@@ -91,11 +91,11 @@ whole list.
 Shed lifecycle has **no push event stream**, so the dashboard **polls** `GET /api/sheds`
 on an interval. SSE is used *only* for create-progress (which the server does stream).
 
-Every call to a server reached over `https` presents a control-scope credential: on an `mtls`
-server a client certificate whose private key is generated in the app and never leaves it,
+Every call on an `mtls` entry (always pinned `https`) presents a control-scope credential: a client
+certificate whose private key is generated in the app and never leaves it,
 obtained over the server's `_bootstrap` SSH channel by `shed-source` and kept in
-memory only (a server older than 0.10.0 still in token mode, removed in 0.10.0, gets a bearer token the same way). An
-`open` server is reached over plain `http`, listens on loopback only, and takes no credential.
+memory only. An `open` entry, whether `http` or `https`, presents no credential and makes no attempt to
+obtain one; an entry in any other mode is refused. An open server listens on loopback only.
 The app never exposes a server further.
 
 ### The credential source for delivery

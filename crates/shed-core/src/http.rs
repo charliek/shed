@@ -15,14 +15,20 @@
 //! through one re-auth path, [`Client::send_authed`]: classify the outcome
 //! ([`crate::authfail`]: an HTTP 401 or a peer TLS alert naming a certificate
 //! problem), invalidate the credential, re-mint once, retry once. There is no
-//! second policy for streams, and none of it branches on the mode the client
-//! believes it is in — which is what makes a server-side token↔mtls flip
-//! recover in either direction with no operator action (plan 001 D5).
+//! second policy for streams.
+//!
+//! Two kinds of client (plan 047): one for an `auth.mode: mtls` entry, backed by a
+//! [`ControlTokenProvider`] — it needs a pinned https URL and sends nothing without a
+//! certificate (U1) — and one for an `auth.mode: open` entry, with no provider, which
+//! presents nothing and never mints. A provider-backed client keeps a connection pool
+//! per certificate, shared by its clones, and writes a request only on a connection
+//! where the server asked for and received that certificate.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use rustls::sign::CertifiedKey;
 use thiserror::Error;
 
 use crate::models::{
@@ -30,7 +36,7 @@ use crate::models::{
     ShedImage, ShedList, SourceDocument, SourceUnbound, SystemDiskUsage,
 };
 use crate::sse::SseParser;
-use crate::token::{ControlTokenProvider, TokenMinter};
+use crate::token::{ControlTokenProvider, CredentialFailure, TokenMinter};
 
 /// Every failure the shed-server client surfaces.
 #[derive(Debug, Error)]
@@ -218,58 +224,35 @@ pub trait CreateSink: Send + Sync {
 ///
 /// Holding the transport is load-bearing for the STREAMING callers: a
 /// `reqwest::Response`'s body is fed by a connection its client owns, so a stream
-/// must outlive the `Arc` that dialed it — including across a
-/// [`Client::recycle_transport`] that replaces the shared one mid-stream.
+/// must outlive the `Arc` that dialed it — including across a pool purge
+/// ([`Transports::purge`]) that drops the shared one mid-stream.
 struct Sent {
     resp: reqwest::Response,
     transport: Arc<reqwest::Client>,
 }
 
 /// What a credential resolution produced: what to present, and — when a mint
-/// failed — why there is nothing better to present.
+/// failed but something usable was still held — why it is only a survivor.
 ///
-/// The pairing is what lets a failed mint be neither discarded nor fatal. The
-/// error travels WITH the request instead of replacing it, because whether it
-/// matters is the server's answer to give: an `auth.mode: open` server (which
-/// shed-app also wires a minter to, and for which minting necessarily fails —
-/// there is no credential to issue) answers the unauthenticated request
-/// perfectly well, while an enforcing server refuses it and the carried error
-/// is precisely the explanation the refusal lacks. See [`Client::credential`]
-/// and [`Client::send_authed`].
+/// A provider-backed client never gets here with nothing to present: a failed mint
+/// with nothing held is the request's error, before any dial (plan 047 U1;
+/// [`Client::credential`]). A provider-less (open) client presents nothing.
 #[derive(Default)]
 struct Resolution {
-    /// The credential to present: freshly minted, cached, or the SURVIVOR of a
-    /// failed mint. `None` means the request goes out unauthenticated.
-    cred: Option<crate::token::Credential>,
-    /// The mint failure behind a missing or merely surviving credential.
+    /// The certificate to present, with the identity a transport presents it as:
+    /// freshly minted, cached, or the SURVIVOR of a failed mint. `None` only for a
+    /// provider-less (open) client.
+    cred: Option<crate::token::Held>,
+    /// The mint failure behind a merely surviving credential.
     mint_error: Option<ShedError>,
-    /// Set only with no `cred`: `mint_error` is the held-user refusal
-    /// ([`crate::token::held_user_refusal`]). The server issues certificates, so a
-    /// request with nothing to present cannot be authenticated: it is not sent, and the
-    /// refusal alone is the caller's error ([`Client::send_authed`]).
-    held_user_refused: bool,
 }
 
 impl Resolution {
     /// A resolution with nothing to explain: this credential is what to present.
-    fn presenting(cred: crate::token::Credential) -> Self {
+    fn presenting(cred: crate::token::Held) -> Self {
         Self {
             cred: Some(cred),
             mint_error: None,
-            held_user_refused: false,
-        }
-    }
-
-    /// The held-user refusal this resolution ends in, when it has nothing to present:
-    /// what the caller gets instead of a request.
-    fn into_held_user_refusal(self) -> Result<Self, ShedError> {
-        match self {
-            Resolution {
-                cred: None,
-                mint_error: Some(refusal),
-                held_user_refused: true,
-            } => Err(refusal),
-            other => Ok(other),
         }
     }
 }
@@ -299,24 +282,6 @@ fn refused_because(outcome: &Result<reqwest::Response, ShedError>, mint: ShedErr
     }
 }
 
-/// Annotate a TRANSPORT-LEVEL wire failure with the mint failure that left the
-/// request unauthenticated. The wire error keeps its identity (it is what
-/// actually happened on the socket); the mint error rides along as context,
-/// because an unclassified handshake refusal plus "credential setup failed:
-/// the broker cannot mint a certificate" is diagnosable where either alone is not. Only for
-/// `Err` outcomes — never for an HTTP status (see the call site's comment).
-fn with_mint_context(wire: &ShedError, mint: &ShedError) -> ShedError {
-    // A `Transport` keeps its inner message rather than its `Display` so the
-    // annotated form is not re-prefixed with "transport error: ".
-    let wire = match wire {
-        ShedError::Transport(m) => m.clone(),
-        other => other.to_string(),
-    };
-    ShedError::Transport(format!(
-        "{wire}; additionally, credential setup failed: {mint}"
-    ))
-}
-
 /// Report a refusal the retry machinery decided not to act on: the mint error
 /// that explains it when there is one ([`refused_because`]), the refusal itself
 /// otherwise.
@@ -331,72 +296,199 @@ fn refuse(
     }
 }
 
-/// One attempt: build the request against `http`, apply `bearer`, send. The
-/// response is returned WHATEVER its status — classification is the caller's
-/// (a 401 has to be told apart from a 404, and only the caller knows which
-/// statuses are success for its route).
+/// A failed [`Client::send_authed`], and whether a request may have reached the
+/// server. A failure decided before anything was dialed (no certificate held, one past
+/// its expiry, a mint that failed) is `sent: false`: a caller that must know whether
+/// its request may have acted ([`Client::extend_with`]) never reads it as unknown.
+#[derive(Debug)]
+struct SendFailure {
+    error: ShedError,
+    sent: bool,
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl SendFailure {
+    fn unsent(error: ShedError) -> Self {
+        Self { error, sent: false }
+    }
+
+    fn sent(error: ShedError) -> Self {
+        Self { error, sent: true }
+    }
+}
+
+impl From<SendFailure> for ShedError {
+    fn from(f: SendFailure) -> Self {
+        f.error
+    }
+}
+
+/// The connection pools of one server, shared by every clone of its [`Client`]
+/// (plan 047 U1, Go's `servertls.PinnedMTLSTransport`).
+///
+/// A provider-backed client keeps one `reqwest::Client` per certificate, each built
+/// to present exactly that certificate ([`crate::tls::presenting_client_builder`]),
+/// so a request rides only connections its own certificate authenticated: a rotation
+/// starts a new pool, and a refused certificate's pool is dropped
+/// ([`Self::purge`]) and never built again. At most [`MAX_CERT_POOLS`] are kept, the
+/// least recently used dropped first. An open client has one transport that presents
+/// nothing.
+struct Transports {
+    pin: Option<String>,
+    /// The transport of a client without a provider; `None` for a provider-backed one.
+    open: Option<Arc<reqwest::Client>>,
+    pools: std::sync::Mutex<Pools>,
+}
+
+#[derive(Default)]
+struct Pools {
+    /// Per certificate, most recently used last.
+    by_cert: Vec<(Arc<CertifiedKey>, Arc<reqwest::Client>)>,
+    /// The SHA-256 of each refused leaf's DER, with the leaf's NotAfter: never pooled
+    /// again, however the same certificate comes back, until that NotAfter passes (one
+    /// with none readable is kept). No count is kept to: an unexpired refusal is never
+    /// forgotten.
+    refused: Vec<([u8; 32], Option<i64>)>,
+}
+
+/// How many per-certificate pools a client keeps: the current certificate's and the
+/// one before it, whose in-flight requests may still be finishing (Go's
+/// `maxCertPools`).
+const MAX_CERT_POOLS: usize = 2;
+
+/// The SHA-256 of a certificate's leaf DER: what a refusal is remembered by.
+fn leaf_digest(certified: &CertifiedKey) -> [u8; 32] {
+    use sha2::Digest;
+    let leaf = certified.cert.first().map_or(&[][..], |c| c.as_ref());
+    sha2::Sha256::digest(leaf).into()
+}
+
+impl Transports {
+    /// The pool presenting `certified`, built on first use; `None` for a certificate
+    /// the server refused ([`Self::purge`]), checked under the same lock, so a request
+    /// that resolved it before the refusal never builds its pool again.
+    fn for_cert(
+        &self,
+        certified: &Arc<CertifiedKey>,
+    ) -> Result<Option<Arc<reqwest::Client>>, ShedError> {
+        let mut guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let Pools {
+            by_cert: pools,
+            refused,
+        } = &mut *guard;
+        let digest = leaf_digest(certified);
+        if refused.iter().any(|(d, _)| *d == digest) {
+            return Ok(None);
+        }
+        if let Some(i) = pools.iter().position(|(k, _)| Arc::ptr_eq(k, certified)) {
+            let entry = pools.remove(i);
+            let transport = entry.1.clone();
+            pools.push(entry);
+            return Ok(Some(transport));
+        }
+        let pin = self.pin.as_deref().ok_or_else(|| {
+            ShedError::Config("no pinned https URL; nothing is sent without one".into())
+        })?;
+        let transport = Arc::new(
+            crate::tls::presenting_client_builder(pin, certified.clone())?
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| ShedError::Transport(crate::authfail::flatten(&e)))?,
+        );
+        pools.push((certified.clone(), transport.clone()));
+        while pools.len() > MAX_CERT_POOLS {
+            pools.remove(0);
+        }
+        Ok(Some(transport))
+    }
+
+    /// Drop the pool of a certificate the server refused, and never build it again
+    /// while it is unexpired: its idle connections all carry that identity. A request
+    /// still holding the transport finishes on it. Refusals whose leaf has expired are
+    /// let go here; no other is.
+    fn purge(&self, certified: &Arc<CertifiedKey>) {
+        let mut guard = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        guard.by_cert.retain(|(k, _)| !Arc::ptr_eq(k, certified));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        guard.refused.retain(|(_, t)| !t.is_some_and(|t| t <= now));
+        let digest = leaf_digest(certified);
+        if !guard.refused.iter().any(|(d, _)| *d == digest) {
+            let not_after = certified
+                .cert
+                .first()
+                .and_then(|c| crate::certuser::cert_not_after(c));
+            guard.refused.push((digest, not_after));
+        }
+    }
+
+    #[cfg(test)]
+    fn pooled(&self) -> Vec<Arc<CertifiedKey>> {
+        self.pools
+            .lock()
+            .unwrap()
+            .by_cert
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+}
+
+/// One attempt: build the request against `http`, send. The credential, when there
+/// is one, is the client certificate the transport presents at the handshake. The
+/// response is returned WHATEVER its status — classification is the caller's (a 401
+/// has to be told apart from a 404, and only the caller knows which statuses are
+/// success for its route).
 async fn send_once(
     http: &reqwest::Client,
     build: &impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-    bearer: Option<&str>,
 ) -> Result<reqwest::Response, ShedError> {
-    let mut req = build(http);
-    if let Some(tok) = bearer {
-        req = req.bearer_auth(tok);
-    }
-    req.send()
+    build(http)
+        .send()
         .await
         .map_err(|e| ShedError::Transport(crate::authfail::flatten(&e)))
 }
 
+/// Whether `outcome` is an authentication refusal ([`crate::authfail::is_auth_failure`]).
+fn auth_refused(outcome: &Result<reqwest::Response, ShedError>) -> bool {
+    match outcome {
+        Ok(resp) => crate::authfail::is_auth_failure(Some(resp.status().as_u16()), None),
+        Err(e) => crate::authfail::is_auth_failure(None, Some(e)),
+    }
+}
+
 /// A read client for one shed-server host. `Clone` is cheap (the transport and
-/// the token provider are Arc-backed) so a create task can own its own handle
-/// sharing the same token cache.
+/// the credential provider are Arc-backed) so a create task can own its own handle
+/// sharing the same certificate cache.
 pub struct Client {
     base_url: String,
     server_name: String,
-    /// Static open-mode config token; used only when there is no `token_provider`.
-    token: String,
+    /// The certificate provider of an `auth.mode: mtls` client; `None` for an open
+    /// one (it presents nothing).
     token_provider: Option<Arc<ControlTokenProvider>>,
-    /// The transport. Built once, and replaced only by
-    /// [`Client::recycle_transport`] — never by a credential change.
-    ///
-    /// `Arc`-wrapped on top of reqwest's own internal `Arc` for one reason: it
-    /// gives the transport contract an ASSERTABLE identity. The rotation test
-    /// compares `Arc::as_ptr` across a credential swap, so "we did not rebuild
-    /// the client" is proven rather than asserted in a comment; the pooled-
-    /// revocation test compares it the other way, so the pool purge is proven
-    /// too.
-    ///
-    /// The extra `RwLock` exists for ONE operation — [`Client::recycle_transport`],
-    /// the connection-pool purge a refused CERTIFICATE forces. Every read path
-    /// clones the inner `Arc` once per request and works on that, so a recycle can
-    /// never yank a transport out from under an in-flight request or stream.
-    http: std::sync::RwLock<Arc<reqwest::Client>>,
-    /// The two inputs [`build_http_client`] needs, retained so the transport can
-    /// be rebuilt identically (same pin, same resolver) when its pool has to go.
-    pin: Option<String>,
-    resolver: Arc<crate::tls::ClientCertResolver>,
+    /// The connection pools, shared by every clone ([`Transports`]).
+    transports: Arc<Transports>,
     /// Set only by [`Client::refused`]: why this client sends nothing. Every
     /// request fails with it before a URL is built.
     refusal: Option<String>,
 }
 
 impl Clone for Client {
-    /// Clones share the token cache and the resolver, and each takes the CURRENT
-    /// transport. A later recycle in one handle is not seen by the other — which
-    /// is the same "each handle keeps the pool it is using" property clones had
-    /// before, and is safe because a stale pool is self-correcting: the first
-    /// rejection on it recycles that handle too.
+    /// Clones share the certificate provider and the connection pools: a pool one
+    /// clone drops (a refused certificate's) is gone for every clone.
     fn clone(&self) -> Self {
         Self {
             base_url: self.base_url.clone(),
             server_name: self.server_name.clone(),
-            token: self.token.clone(),
             token_provider: self.token_provider.clone(),
-            http: std::sync::RwLock::new(self.transport()),
-            pin: self.pin.clone(),
-            resolver: self.resolver.clone(),
+            transports: self.transports.clone(),
             refusal: self.refusal.clone(),
         }
     }
@@ -408,28 +500,30 @@ impl Client {
         &self.base_url
     }
 
-    /// `base_url` is injected by the app. `token` is the static open-mode config
-    /// token (sent only when there's no minter). `pin` (`sha256:<hex>`) enables
-    /// leaf pinning; a pin on a non-https URL is refused (fail-closed). `minter`,
-    /// when present, backs a control-token FSM whose minted token is sent — and
-    /// on a mint failure NO token is sent (never the static one; no downgrade).
+    /// `base_url` is injected by the app. `pin` (`sha256:<hex>`) enables leaf
+    /// pinning; a pin on a non-https URL is refused (fail-closed). `minter`, when
+    /// present, backs the certificate provider of an `auth.mode: mtls` client, which
+    /// needs the pin ([`Self::with_provider`]); without one the client presents
+    /// nothing (`auth.mode: open`).
     pub fn new(
         base_url: String,
         server_name: String,
-        token: String,
         pin: Option<String>,
         minter: Option<Arc<dyn TokenMinter>>,
     ) -> Result<Self, ShedError> {
         let token_provider =
             minter.map(|m| Arc::new(ControlTokenProvider::new(server_name.clone(), m)));
-        Self::build(base_url, server_name, token, pin, token_provider)
+        Self::build(base_url, server_name, pin, token_provider)
     }
 
     /// Like [`Self::new`] but with a caller-tuned [`ControlTokenProvider`]
-    /// (plan 001 §3.4 Client plumbing): Phase B builds a provider with its
-    /// jitter/cooldown/seed/window knobs and hands it over; `new` keeps
-    /// constructing the default-knobbed provider from a bare minter.
-    /// Provider-backed by definition, so there is no static-token parameter.
+    /// (plan 001 §3.4 Client plumbing): the app builds a provider with its
+    /// jitter/cooldown/window knobs and hands it over; `new` keeps constructing the
+    /// default-knobbed provider from a bare minter.
+    ///
+    /// A provider-backed client needs a pinned https URL: the certificate is
+    /// presented only through the pinned transport, so without a pin a request would
+    /// go out with nothing (plan 047 U1). Refused at construction.
     ///
     /// A `Client`+provider pair is immutable per transport identity — the
     /// Dart provider's identity binding is deliberately NOT ported (§3.4):
@@ -442,7 +536,7 @@ impl Client {
         pin: Option<String>,
         provider: Arc<ControlTokenProvider>,
     ) -> Result<Self, ShedError> {
-        Self::build(base_url, server_name, String::new(), pin, Some(provider))
+        Self::build(base_url, server_name, pin, Some(provider))
     }
 
     /// A client for a configured server it must never contact: every request
@@ -451,17 +545,16 @@ impl Client {
     /// (plan 037 A8: it has no host it could trust), so the entry is still
     /// listed, and says why it cannot be used, rather than silently dropped.
     pub fn refused(server_name: String, refusal: String) -> Result<Self, ShedError> {
-        let mut client = Self::build(String::new(), server_name, String::new(), None, None)?;
+        let mut client = Self::build(String::new(), server_name, None, None)?;
         client.refusal = Some(refusal);
         Ok(client)
     }
 
     /// Shared tail of the constructors: pin validation (fail-closed on a
-    /// non-https URL) + the reqwest client build.
+    /// non-https URL; a provider needs a pin) + the reqwest client build.
     fn build(
         base_url: String,
         server_name: String,
-        token: String,
         pin: Option<String>,
         token_provider: Option<Arc<ControlTokenProvider>>,
     ) -> Result<Self, ShedError> {
@@ -471,181 +564,62 @@ impl Client {
                 "TLS pin configured for a non-https URL {base_url}; refusing to send unpinned plaintext"
             )));
         }
-        // The adaptive transport (plan 001 D5): the client-certificate resolver is
-        // installed ALWAYS — the provider's when there is one, an empty one
-        // otherwise — so a credential that arrives (or changes shape) later needs
-        // no new client. An empty resolver behaves exactly like the previous
-        // `.with_no_client_auth()` build.
-        let resolver = token_provider
-            .as_ref()
-            .map(|p| p.cert_resolver())
-            .unwrap_or_default();
-        let http = std::sync::RwLock::new(Arc::new(build_http_client(
-            pin.as_deref(),
-            resolver.clone(),
-        )?));
+        if token_provider.is_some() && pin.is_none() {
+            return Err(ShedError::Config(format!(
+                "server {}: an auth.mode: mtls entry needs a pinned https URL \
+                 (tls_cert_fingerprint); nothing is sent without one",
+                crate::token::display_server_name(&server_name)
+            )));
+        }
+        // A provider-backed client builds a transport per certificate, on demand
+        // ([`Transports::for_cert`]); an open one has one that presents nothing.
+        let open = match token_provider {
+            Some(_) => None,
+            None => Some(Arc::new(build_http_client(pin.as_deref(), Arc::default())?)),
+        };
         Ok(Self {
             base_url,
             server_name,
-            token,
             token_provider,
-            http,
-            pin,
-            resolver,
+            transports: Arc::new(Transports {
+                pin,
+                open,
+                pools: std::sync::Mutex::new(Pools::default()),
+            }),
             refusal: None,
         })
     }
 
-    /// The transport to use for one request or stream. Cloning the `Arc` up front
-    /// means the caller keeps ITS transport for the whole exchange even if a
-    /// concurrent rejection recycles the shared one.
-    fn transport(&self) -> Arc<reqwest::Client> {
-        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Replace the connection pool: build a fresh `reqwest::Client` (same pin,
-    /// same certificate resolver), install it as this handle's transport, and
-    /// return it for the retry to use.
-    ///
-    /// # The pooled-identity problem, and why this is the fix
-    ///
-    /// In mtls mode the credential is presented at the HANDSHAKE, so it is a
-    /// property of the CONNECTION, not of the request. When a server refuses that
-    /// identity — an expired certificate, or one whose SSH key left the allowlist,
-    /// caught by shed-server's per-request re-validation — re-minting is only half
-    /// a recovery. The retry is checked out of the pool onto the SAME connection,
-    /// which still presents the OLD certificate, and is refused again; worse, that
-    /// connection stays in the pool and is re-used by every LATER request, so each
-    /// one costs a rejection plus a mint (and a mint can be a real SSH round trip,
-    /// or a Touch ID prompt) forever. The pool has to lose it.
-    ///
-    /// Go does this with `Transport.CloseIdleConnections()` after a refresh.
-    /// reqwest 0.12 has no equivalent at any layer, which is why this is a rebuild
-    /// rather than a purge:
-    ///
-    ///   * there is no `close_idle_connections` on `reqwest::Client` (checked
-    ///     against 0.12.28) and no access to the underlying hyper pool;
-    ///   * varying a header does NOT re-key the pool (pooling is keyed on
-    ///     scheme/host/port + proxy), so a "connection epoch" header buys nothing;
-    ///   * a custom connector cannot invalidate connections that are already IN
-    ///     the pool — the pool sits above it;
-    ///   * `pool_max_idle_per_host(0)` would prevent the problem, but by paying a
-    ///     full TLS handshake on every request forever — including for the entire
-    ///     token-mode fleet, which has no pooled-identity problem at all — to fix
-    ///     a path taken only on a rare failure;
-    ///   * a THROWAWAY client for just the retry fixes the one request and leaves
-    ///     the poisoned connection in the main pool, i.e. the mint-per-request
-    ///     steady state above. (Verified, not assumed: the pooled connection is
-    ///     genuinely re-used — see
-    ///     `mtls_tests::a_revoked_identity_recovers_on_a_pooled_keepalive_connection`,
-    ///     which asserts the refused identity handshook exactly once, i.e. its
-    ///     rejection really did arrive on a POOLED connection.)
-    ///
-    /// Dropping the old client drops its pool; connections still in use are
-    /// unaffected, because every caller holds the `Arc` it started with (see
-    /// [`Sent`], which keeps a streaming response's transport alive).
-    ///
-    /// # Scope: only when a certificate is involved
-    ///
-    /// [`Self::send_authed`] calls this only when the credential on either side of
-    /// the re-mint is an mtls one — either the refused connection presented a
-    /// certificate, or the freshly minted credential is one that can only be
-    /// presented at a handshake (so the pooled, certificate-less connections are
-    /// equally useless). A token-mode 401 recycles nothing: a bearer travels per
-    /// request, so the pool is not part of the credential and throwing away good
-    /// connections would be pure cost.
-    ///
-    /// # Relationship to the immutable-transport contract
-    ///
-    /// The contract (plan 001 D5) is that a credential CHANGE — a rotation, a
-    /// token↔mtls flip — needs no transport rebuild and no swap owned by any layer
-    /// above. That still holds exactly: rotations and flips write through the
-    /// shared resolver, the `Client` object, its provider and its resolver are
-    /// never replaced, and no caller observes anything. What is scoped out of the
-    /// contract here is the one case it never covered: a pool holding connections
-    /// authenticated as an identity the server has REFUSED. Those connections are
-    /// not reusable state, they are stale credentials.
-    ///
-    /// Belt-and-braces with the server-side half: shed-server answers an
-    /// identity-rejection 401 with `Connection: close`
-    /// (`internal/api/auth.go:closeIdentityBoundConnection`), which fixes this for
-    /// every client, in every language. This path is what makes the Rust client
-    /// correct against a server that does not.
-    fn recycle_transport(&self) -> Result<Arc<reqwest::Client>, ShedError> {
-        let fresh = Arc::new(build_http_client(
-            self.pin.as_deref(),
-            self.resolver.clone(),
-        )?);
-        *self.http.write().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
-        Ok(fresh)
-    }
-
-    /// The transport's identity — the address of the `reqwest::Client` currently
-    /// backing this handle. Only for tests asserting the transport contract: it
-    /// must not change for a credential rotation or a mode flip, and it changes
-    /// exactly once when a refused certificate forces a pool purge
-    /// ([`Self::recycle_transport`]).
+    /// The certificates whose pools this client (and every clone) keeps, least
+    /// recently used first. Only for tests asserting the pool contract.
     #[cfg(test)]
-    pub(crate) fn transport_id(&self) -> usize {
-        Arc::as_ptr(&self.transport()) as usize
+    pub(crate) fn pooled(&self) -> Vec<Arc<CertifiedKey>> {
+        self.transports.pooled()
     }
 
-    /// The bearer token to send, or `None`. Provider-backed clients send the
-    /// minted token, or the surviving one when the mint failed with something
-    /// still held, or NOTHING when neither exists (never the static token — no
-    /// secure-by-default downgrade); provider-less clients send the static token.
-    /// The mint error that explains that last state rides along with the request
-    /// ([`Resolution`]) rather than showing up here.
+    /// The provider's current certificate, resolving (minting) it if needed.
     ///
-    /// Test-only since the request path was unified on
-    /// [`Self::send_authed`], which pins the whole CREDENTIAL (the header is only
-    /// half of one in mtls mode) rather than just its bearer half. Tests keep it
-    /// as the shortest way to ask "what would the next request send?".
-    #[cfg(test)]
-    pub(crate) async fn bearer(&self) -> Option<String> {
-        self.credential()
-            .await
-            .cred
-            .and_then(|c| c.bearer_token().map(str::to_string))
-    }
-
-    /// The provider's current credential, resolving (minting) it if needed.
+    /// The certificate leaves through the resolver rather than through this return
+    /// value: what is returned is what the request will present, kept for the
+    /// re-auth path's identity comparison. A provider-less (open) client resolves
+    /// nothing and presents nothing.
     ///
-    /// This is where an mtls credential is obtained too: nothing about the call
-    /// site changes, because the certificate leaves through the resolver rather
-    /// than through this return value. A provider-less client has no credential to
-    /// resolve — its static token is applied by [`Self::bearer`] instead.
+    /// # A failed mint with nothing held is the request's error
     ///
-    /// # A failed mint is CARRIED, not discarded and not raised
+    /// Three outcomes:
     ///
-    /// Three outcomes, and the difference between the last two is the point:
-    ///
-    ///   * a credential to present, freshly minted or cached;
+    ///   * a certificate to present, freshly minted or cached;
     ///   * the mint FAILED but the provider still holds something usable
     ///     ([`crate::token::ControlTokenProvider::surviving_credential`]) —
     ///     present the survivor and let the request proceed (Go parity,
     ///     `66abaa9`: "presenting something the server might still accept beats
-    ///     presenting nothing"). The error rides along so a refusal can name it;
-    ///   * the mint failed and NOTHING usable is held — the request still goes
-    ///     out, unauthenticated, with the error riding along. Except when the
-    ///     failure is the held-user refusal (the server issued a certificate for
-    ///     another user, or one that names no user): that server issues
-    ///     certificates, so nothing it would accept is held, and the request is
-    ///     not sent at all ([`Resolution::held_user_refused`]). After such a
-    ///     refusal a held certificate past its expiry counts as nothing held
-    ///     ([`crate::token::ControlTokenProvider::surviving_credential_after`],
-    ///     plan 037 A25).
-    ///
-    /// That last case used to `.ok()`-discard the error, which is why an mtls
-    /// server answered by a broker too old to mint a certificate reported a
-    /// bare 401 instead of saying so. Raising it here instead
-    /// would be the opposite bug: shed-app installs the shared minter on EVERY
-    /// server (`shed-app/src/backend.rs`), including `auth.mode: open` ones,
-    /// where the mint fails because there is no credential to issue and the
-    /// unauthenticated request is exactly right. So the error is carried and
-    /// only becomes the caller's error if the server actually refuses the
-    /// attempt — see [`Self::send_authed`], which is where the two cases
-    /// separate, and [`refused_because`], which shapes the message.
+    ///     presenting nothing"). The error rides along so a refusal can name it.
+    ///     A certificate past its expiry (the bundle's or its leaf's own NotAfter) is
+    ///     never a survivor, whatever the failure ([`crate::token::ControlTokenProvider::survivor`],
+    ///     plan 047 U1);
+    ///   * the mint failed and NOTHING usable is held — the request is not sent at
+    ///     all, and the mint's error is the caller's error (plan 047 U1: an mtls
+    ///     entry never sends a request without a certificate).
     ///
     /// # Accepted: a survivor the server still accepts hides its mint error
     ///
@@ -655,34 +629,22 @@ impl Client {
     /// Go side accepts, and it is not degraded service — the requests work. The
     /// moment the server refuses the survivor the error surfaces automatically
     /// through the refusal path below.
-    async fn credential(&self) -> Resolution {
-        match &self.token_provider {
-            Some(p) => match p.credential_checked().await {
-                Ok(cred) => Resolution::presenting(cred),
-                // A certificate past its expiry is no survivor after a held-user
-                // refusal (plan 037 A25): the request is then not sent.
-                Err(failure) => match p
-                    .surviving_credential_after(failure.held_user_refused)
-                    .await
-                {
-                    Some(surviving) => Resolution {
-                        cred: Some(surviving),
-                        mint_error: Some(failure.error),
-                        held_user_refused: false,
-                    },
-                    None => Resolution {
-                        cred: None,
-                        mint_error: Some(failure.error),
-                        held_user_refused: failure.held_user_refused,
-                    },
-                },
+    ///
+    /// The failure says whether it is the held-user refusal, which the re-auth path
+    /// reports alone ([`Self::send_authed`]).
+    async fn credential(&self) -> Result<Resolution, CredentialFailure> {
+        let Some(p) = &self.token_provider else {
+            return Ok(Resolution::default());
+        };
+        match p.credential_checked().await {
+            Ok(cred) => Ok(Resolution::presenting(cred)),
+            Err(failure) => match p.survivor().await {
+                Some(surviving) => Ok(Resolution {
+                    cred: Some(surviving),
+                    mint_error: Some(failure.error),
+                }),
+                None => Err(failure),
             },
-            None if !self.token.is_empty() => Resolution::presenting(crate::token::Credential {
-                mode: Some(crate::token::AuthMode::Token),
-                token: self.token.clone(),
-                ..Default::default()
-            }),
-            None => Resolution::default(),
         }
     }
 
@@ -694,9 +656,9 @@ impl Client {
     /// than block forever. Used by [`Self::request`] for both the initial and the
     /// retry resolution.
     ///
-    /// The timeout is the ONLY error it can produce: a mint failure is carried
-    /// inside the [`Resolution`], not raised (see [`Self::credential`]).
-    async fn bounded_credential(&self, bound: Duration) -> Result<Resolution, ShedError> {
+    /// A mint failure with a survivor is carried inside the [`Resolution`]; one with
+    /// nothing held is the error (see [`Self::credential`]).
+    async fn bounded_credential(&self, bound: Duration) -> Result<Resolution, CredentialFailure> {
         // The message names the stage that stalled: this timeout fires when the
         // MINTER (the credential broker on desktop; the SSH bootstrap elsewhere) sat on
         // the resolution past the request bound, and "credential resolution" alone
@@ -704,16 +666,17 @@ impl Client {
         // the network instead of the broker.
         tokio::time::timeout(bound, self.credential())
             .await
-            .map_err(|_| {
-                ShedError::Transport(
+            .map_err(|_| CredentialFailure {
+                error: ShedError::Transport(
                     "credential resolution timed out; the credential minter \
                      (the credential broker on desktop) did not answer in time"
                         .into(),
-                )
-            })
+                ),
+                held_user_refused: false,
+            })?
     }
 
-    /// Reactive invalidation of the credential a request actually used, BOUNDED
+    /// Reactive invalidation of the certificate a refused request presented, BOUNDED
     /// by `bound`: invalidating only contends on the provider mutex, but that
     /// mutex is held across a mint by design, so a concurrent wedged mint could
     /// otherwise pin the await forever. `false` means the bound elapsed and the
@@ -721,21 +684,25 @@ impl Client {
     /// the stale credential one extra cycle and the next failure retries the
     /// invalidate). No-op `true` for provider-less clients.
     ///
-    /// What "if current" means differs by state and is the provider's call — the
-    /// stale-401 guard in token state, unconditional in mtls state where a
-    /// certificate cannot be attributed to a request (see
-    /// [`crate::token::ControlTokenProvider::invalidate_if_current_credential`]).
-    async fn invalidate_used(
+    /// `presented` is the certificate the refused request presented: each transport
+    /// presents exactly one ([`Transports`]), so the refusal is attributed, and a
+    /// certificate the provider has already replaced is left alone
+    /// ([`crate::token::ControlTokenProvider::reject_held`]). `None` invalidates
+    /// whatever is held.
+    async fn invalidate_current(
         &self,
-        used: Option<&crate::token::Credential>,
         bound: Duration,
+        presented: Option<&crate::token::Held>,
     ) -> bool {
-        let (Some(p), Some(cred)) = (&self.token_provider, used) else {
+        let Some(p) = &self.token_provider else {
             return true;
         };
-        tokio::time::timeout(bound, p.invalidate_if_current_credential(cred))
-            .await
-            .is_ok()
+        match presented {
+            Some(held) => tokio::time::timeout(bound, p.reject_held(held))
+                .await
+                .is_ok(),
+            None => tokio::time::timeout(bound, p.invalidate()).await.is_ok(),
+        }
     }
 
     /// Build a request URL from literal path `segments` and `query` pairs.
@@ -780,55 +747,59 @@ impl Client {
     }
 
     /// Send once, and on a provider-backed AUTH-SHAPED failure re-mint the
-    /// credential and retry once, ON A FRESH CONNECTION (at-most-once, mirrors
-    /// the SDK/CLI).
+    /// certificate and retry once, on the new certificate's own pool (at-most-once,
+    /// mirrors the SDK/CLI's `sendWithReauth`).
     ///
     /// This is the ONE re-auth path in this client. The unary JSON/lifecycle
     /// requests ([`Self::request`]) and the SSE create stream
-    /// ([`Self::create_stream`]) route through it, so a rejected credential
+    /// ([`Self::create_stream`]) route through it, so a rejected certificate
     /// recovers identically whether it was refused with a 401 or with a TLS
     /// alert, and whether the response was going to be a JSON body or an event
-    /// stream. (The stream previously classified nothing and only invalidated a
-    /// BEARER token, which is always `None` in mtls state — a revoked
-    /// certificate left it failing forever.)
+    /// stream.
     ///
     /// "Auth-shaped" is [`crate::authfail::is_auth_failure`]: an HTTP 401, or a
     /// peer TLS alert naming a certificate problem. Both shapes are handled the
-    /// same way and REGARDLESS of the mode this client believes it is in — that
-    /// symmetry is what makes a server-side token↔mtls flip recover with no
-    /// operator action, in either direction (plan 001 D5).
+    /// same way.
     ///
-    /// The retry is SKIPPED — surfacing the refusal — when:
-    ///   * the attempt had NOTHING to present because the mint failed
-    ///     ([`Resolution::mint_error`] with no credential). The refusal IS that
-    ///     mint failure, observed one round trip later, so it is reported as
-    ///     such ([`refused_because`]) and the mint is NOT re-attempted: it
-    ///     failed moments ago, and a provider inside its failure cooldown would
-    ///     answer the redacted marker, replacing the actionable message with
-    ///     "control token mint failed". Exactly one mint attempt per request in
-    ///     that state;
+    /// # What a provider-backed request presents (plan 047 U1)
+    ///
+    /// `resolved` is what this attempt goes out with: the certificate and the mint
+    /// error that explains a merely surviving one. Each certificate has a transport of
+    /// its own that presents exactly it ([`Transports`]), and a connection of it
+    /// carries HTTP only after the server asked for and received that certificate
+    /// ([`crate::tls::presenting_client_builder`]). Before every send:
+    ///
+    ///   * a certificate the provider no longer holds (rejected, or replaced since it
+    ///     was resolved) is resolved again; nothing held is the error, nothing sent;
+    ///   * a certificate past its expiry, the bundle's or its leaf's own NotAfter, is
+    ///     not sent ([`Self::certificate_expired`]).
+    ///
+    /// # The refusal
+    ///
+    /// On an auth-shaped refusal the refused certificate's pool is dropped (its idle
+    /// connections all carry that identity) and the certificate is rejected, then a
+    /// replacement is resolved and the request sent once more on its pool. The retry
+    /// is SKIPPED — surfacing the refusal — when:
     ///   * the invalidate timed out (a wedged mint holds the provider mutex;
     ///     the follow-up resolution would block on the same mutex);
-    ///   * the re-resolved credential is missing or unusable — a provider-backed
-    ///     request never retries UNAUTHENTICATED: the re-mint failed, and
-    ///     dropping the credential is a guaranteed second rejection;
-    ///   * the re-resolved credential has the same identity as the rejected one
-    ///     (same bearer token, or same certificate serial) — a guaranteed second
-    ///     rejection. The successful same-credential re-mint also re-CACHED the
-    ///     rejected value, so it is invalidated again before returning — the
-    ///     must-mint flag stays armed and no later call serves it.
+    ///   * the re-resolution failed — a provider-backed request never retries
+    ///     without a certificate: the re-mint failed, and its error is reported;
+    ///   * the re-resolved certificate has the same identity (serial) as the
+    ///     rejected one — a guaranteed second rejection. The successful
+    ///     same-credential re-mint also re-CACHED the rejected value, so it is
+    ///     invalidated again before returning — the must-mint flag stays armed and
+    ///     no later call serves it;
+    ///   * the replacement may not be sent (expired).
     ///
-    /// In every one of those skips the reported error is the mint failure when
-    /// there is one — the freshest one, i.e. the re-mint's over the one carried
-    /// in — and the plain refusal otherwise. "The broker cannot mint a
-    /// replacement" is the actionable half of "the server refused what we had",
-    /// and Go says the same: `cmd/shed`'s `reauthenticated` returns a failed
-    /// re-mint rather than the 401 that triggered it.
+    /// A retry that is refused too is not retried again: its certificate's pool is
+    /// dropped and the certificate rejected, so no later request presents it, and the
+    /// refusal is the answer.
     ///
-    /// A held-user refusal ([`Resolution::held_user_refused`]) is never sent at all:
-    /// when the resolution, or the re-resolution after a refusal, ends in one with
-    /// nothing to present, that refusal is returned as it is, before any dial and with
-    /// no transport error after it (plan 037 A23).
+    /// In every skip the reported error is the mint failure when there is one — the
+    /// freshest one, i.e. the re-mint's over the one carried in — and the plain refusal
+    /// otherwise. "The broker cannot mint a replacement" is the actionable half of "the
+    /// server refused what we had", and Go says the same: `cmd/shed`'s
+    /// `reauthenticated` returns a failed re-mint rather than the 401 that triggered it.
     ///
     /// Ahead of all that, the ambiguous "connection was not ready" shape
     /// ([`crate::authfail::is_connection_lost_message`]) gets ONE plain re-send:
@@ -838,155 +809,191 @@ impl Client {
     /// what a server restart produces, and a needless mint can cost a real SSH
     /// round-trip (and, on desktop, a Touch ID prompt).
     ///
-    /// `resolved` is what this attempt goes out with — the captured credential
-    /// (if any) plus the mint error that explains its absence or staleness. Note
-    /// that the capture is authoritative only for the HEADER: in mtls state the
-    /// certificate is read live from the resolver at handshake time, which is
-    /// why invalidation there is attribution-free (see
-    /// [`Self::invalidate_used`]).
-    ///
-    /// # Pool purge on an mtls invalidation, re-mint or not
-    ///
-    /// When the credential this attempt USED was a certificate, the pool is
-    /// purged ([`Self::recycle_transport`]) as soon as the invalidation lands —
-    /// not only when a replacement is successfully minted. Those idle pooled
-    /// connections were all dialed under the identity the server just refused,
-    /// so they are stale credentials whether or not a replacement exists; a
-    /// failed re-mint used to leave every one of them checked in, ready to
-    /// re-present the refused certificate on the next request. (shed-server's
-    /// `Connection: close` on an identity-bound 401 only closes the ONE
-    /// connection the refusal came back on, and a TLS-alert refusal has no
-    /// response to carry a header at all.)
-    ///
-    /// `build` is invoked per attempt against the transport the attempt uses, so
-    /// the retry can be issued on [`Self::fresh_transport`] — that is what makes
-    /// the retry a NEW connection carrying the NEW certificate rather than a
-    /// pooled one still presenting the rejected identity.
+    /// `build` is invoked per attempt against the transport the attempt uses. The
+    /// failure says whether a request may have reached the server ([`SendFailure`]).
     async fn send_authed(
         &self,
         bound: Duration,
         resolved: Resolution,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-    ) -> Result<Sent, ShedError> {
-        // A held-user refusal with nothing held: no request goes out (it could not be
-        // authenticated), and the refusal is the whole error.
-        let Resolution {
-            cred: used,
-            mint_error,
-            held_user_refused: _,
-        } = resolved.into_held_user_refusal()?;
-        let bearer = used
-            .as_ref()
-            .and_then(|c| c.bearer_token().map(str::to_string));
-        let transport = self.transport();
-        let mut outcome = send_once(&transport, &build, bearer.as_deref()).await;
+    ) -> Result<Sent, SendFailure> {
+        let Some(p) = &self.token_provider else {
+            let transport = self.transports.open.clone().ok_or_else(|| {
+                SendFailure::unsent(ShedError::Config("no transport for this server".into()))
+            })?;
+            let mut outcome = send_once(&transport, &build).await;
+            if matches!(&outcome, Err(ShedError::Transport(msg)) if crate::authfail::is_connection_lost_message(msg))
+            {
+                outcome = send_once(&transport, &build).await;
+            }
+            return outcome
+                .map(|resp| Sent { resp, transport })
+                .map_err(SendFailure::sent);
+        };
+        // A certificate rejected or replaced since it was resolved is resolved again,
+        // and once more when another request had it refused before its pool was taken.
+        let mut resolved = resolved;
+        let mut again = true;
+        let (used, mint_error, mut transport) = loop {
+            if !resolved
+                .cred
+                .as_ref()
+                .is_some_and(|held| p.still_holds(held))
+            {
+                resolved = self
+                    .bounded_credential(bound)
+                    .await
+                    .map_err(|f| SendFailure::unsent(f.error))?;
+            }
+            let Resolution { cred, mint_error } = resolved;
+            let used = cred.ok_or_else(|| SendFailure::unsent(self.no_certificate_held()))?;
+            match self.presenting(p, &used) {
+                Ok(transport) => break (used, mint_error, transport),
+                Err(_) if again && !p.still_holds(&used) => {
+                    again = false;
+                    resolved = Resolution::default();
+                }
+                Err(f) => return Err(f),
+            }
+        };
+        let mut outcome = send_once(&transport, &build).await;
         if matches!(&outcome, Err(ShedError::Transport(msg)) if crate::authfail::is_connection_lost_message(msg))
         {
-            outcome = send_once(&transport, &build, bearer.as_deref()).await;
+            // That send never reached the wire; the re-send passes the same check, and
+            // the response it gets is held with the client that served it.
+            transport = self.presenting(p, &used)?;
+            outcome = send_once(&transport, &build).await;
         }
 
-        let auth_shaped = match &outcome {
-            Ok(resp) => crate::authfail::is_auth_failure(Some(resp.status().as_u16()), None),
-            Err(e) => crate::authfail::is_auth_failure(None, Some(e)),
-        };
         let sent = |resp| Sent {
             resp,
             transport: transport.clone(),
         };
-        if !auth_shaped || self.token_provider.is_none() {
-            // The mint-error promotion below runs only for auth-shaped refusals,
-            // so this `!auth_shaped` return fires FIRST and would silently drop a
-            // carried mint error (the control-flow subtlety of shed#297's
-            // secondary hole — do not "simplify" the promotion above this
-            // return). When the wire itself failed and nothing was presented,
-            // the failed mint is context the raw error lacks: append it WITHOUT
-            // replacing the wire error's identity. A `BadStatus` (404/500) or a
-            // healthy response keeps today's behavior — an open-mode server
-            // answers fine while carrying a mint error, and an unrelated HTTP
-            // status must never be masked by a broker message.
-            if let (Err(wire), None, Some(mint)) = (&outcome, &used, &mint_error) {
-                return Err(with_mint_context(wire, mint));
-            }
-            return outcome.map(sent);
+        if !auth_refused(&outcome) {
+            return outcome.map(sent).map_err(SendFailure::sent);
         }
-        // Nothing was presented because the mint failed: report THAT, and do not
-        // re-mint what just failed (see the skip list above).
-        let mint_error = match (used.as_ref(), mint_error) {
-            (None, Some(e)) => return Err(refused_because(&outcome, e)),
-            (_, carried) => carried,
-        };
-        if !self.invalidate_used(used.as_ref(), bound).await {
+        // The refused identity was connection-bound: drop its pool, whether or not a
+        // replacement can be minted.
+        self.transports.purge(&used.certified);
+        if !self.invalidate_current(bound, Some(&used)).await {
             // Wedged provider — no retry.
-            return refuse(outcome, mint_error, sent);
+            return refuse(outcome, mint_error, sent).map_err(SendFailure::sent);
         }
-        // The refused identity was connection-bound, so every idle pooled
-        // connection is carrying it. Purge them on the INVALIDATION, before the
-        // re-mint that may not succeed (see the pool-purge note above). A
-        // token-state refusal recycles nothing: a bearer travels per request.
-        let purged = match used.as_ref().and_then(|c| c.mode) {
-            Some(crate::token::AuthMode::Mtls) => Some(self.recycle_transport()?),
-            _ => None,
+        let (fresh, remint_error) = match self.bounded_credential(bound).await {
+            Ok(Resolution {
+                cred: Some(fresh),
+                mint_error,
+            }) => (fresh, mint_error),
+            // Never retry without a certificate; the freshest explanation wins.
+            Ok(Resolution { cred: None, .. }) => {
+                return refuse(outcome, mint_error, sent).map_err(SendFailure::sent)
+            }
+            // A held-user refusal with nothing left to present is the refusal
+            // alone, not the refused request's error after it (plan 037 A23).
+            Err(f) if f.held_user_refused => return Err(SendFailure::sent(f.error)),
+            Err(f) => return refuse(outcome, Some(f.error), sent).map_err(SendFailure::sent),
         };
-        // The re-mint refused by the held-user rule, with nothing left to present: the
-        // refusal alone, not the refused request's own error after it.
-        let Resolution {
-            cred: fresh,
-            mint_error: remint_error,
-            held_user_refused: _,
-        } = self
-            .bounded_credential(bound)
-            .await?
-            .into_held_user_refusal()?;
-        let Some(fresh) = fresh.filter(crate::token::Credential::usable) else {
-            // Never retry unauthenticated; the freshest explanation wins.
-            return refuse(outcome, remint_error.or(mint_error), sent);
-        };
-        if used.as_ref().map(|c| c.identity()) == Some(fresh.identity()) {
+        if used.cred.identity() == fresh.cred.identity() {
             // Re-arm the must-mint flag the same-credential re-mint just cleared,
             // so the rejected credential is never served again. (A survivor can
             // land here too — same identity, and the mint that would have
             // replaced it failed — which is why the re-mint error is reported.)
-            let _ = self.invalidate_used(used.as_ref(), bound).await;
-            return refuse(outcome, remint_error, sent);
+            self.transports.purge(&fresh.certified);
+            let _ = self.invalidate_current(bound, Some(&fresh)).await;
+            return refuse(outcome, remint_error, sent).map_err(SendFailure::sent);
         }
+        let retry_transport = match self.presenting(p, &fresh) {
+            Ok(t) => t,
+            Err(f) => {
+                return refuse(outcome, Some(remint_error.unwrap_or(f.error)), sent)
+                    .map_err(SendFailure::sent)
+            }
+        };
         // Drop the refused response BEFORE retrying, so a 401 whose body is still
         // unread cannot hold its connection open behind the retry.
         drop(outcome);
-        // The retry rides the pool purged above; a token→mtls flip purges here
-        // instead, because the certificate can only be presented at a handshake
-        // and every pooled connection is certificate-less. A token→token re-mint
-        // keeps the pool — a bearer is not part of the connection.
-        let retry_transport = match purged {
-            Some(fresh_pool) => fresh_pool,
-            None if matches!(fresh.mode, Some(crate::token::AuthMode::Mtls)) => {
-                self.recycle_transport()?
-            }
-            None => transport,
+        let retried = send_once(&retry_transport, &build).await;
+        if auth_refused(&retried) {
+            // Refused again: no third attempt, and neither the pool nor the provider
+            // keeps the retry's certificate.
+            self.transports.purge(&fresh.certified);
+            let _ = self.invalidate_current(bound, Some(&fresh)).await;
+        }
+        retried
+            .map(|resp| Sent {
+                resp,
+                transport: retry_transport,
+            })
+            .map_err(SendFailure::sent)
+    }
+
+    /// The transport that presents `held`, after the pre-send check: a certificate
+    /// past its expiry is not sent (plan 047 U1), and neither is one the provider no
+    /// longer holds or the server refused.
+    fn presenting(
+        &self,
+        p: &ControlTokenProvider,
+        held: &crate::token::Held,
+    ) -> Result<Arc<reqwest::Client>, SendFailure> {
+        if p.expired_now(held) {
+            return Err(SendFailure::unsent(self.certificate_expired()));
+        }
+        let pooled = match p.still_holds(held) {
+            true => self.transports.for_cert(&held.certified),
+            false => Ok(None),
         };
-        let resp = send_once(&retry_transport, &build, fresh.bearer_token()).await?;
-        Ok(Sent {
-            resp,
-            transport: retry_transport,
-        })
+        match pooled {
+            Ok(Some(transport)) => Ok(transport),
+            Ok(None) => Err(SendFailure::unsent(self.certificate_refused())),
+            Err(e) => Err(SendFailure::unsent(e)),
+        }
+    }
+
+    /// The error of a request whose certificate the server refused, or the provider
+    /// no longer holds: refused before anything was dialed.
+    fn certificate_refused(&self) -> ShedError {
+        ShedError::Config(format!(
+            "server {}: the client certificate was refused or replaced, so the request was \
+             not sent",
+            crate::token::display_server_name(&self.server_name)
+        ))
+    }
+
+    /// The error of a provider-backed request with no certificate to present: a
+    /// refusal made before anything was dialed.
+    fn no_certificate_held(&self) -> ShedError {
+        ShedError::Config(format!(
+            "server {}: no client certificate is held, so the request was not sent",
+            crate::token::display_server_name(&self.server_name)
+        ))
+    }
+
+    /// The error of a request whose certificate has expired (by the bundle or by its
+    /// leaf's own NotAfter): a refusal made before anything was dialed.
+    fn certificate_expired(&self) -> ShedError {
+        ShedError::Config(format!(
+            "server {}: the client certificate held has expired, so the request was not sent",
+            crate::token::display_server_name(&self.server_name)
+        ))
     }
 
     /// [`Self::send_authed`] with the credential resolved here, bounded by the
     /// same `bound` (a foreign [`crate::TokenMinter`] impl can hang, and the
     /// provider holds its mutex across a mint).
     ///
-    /// A mint failure does not abort the call here — it rides along in the
-    /// [`Resolution`] and becomes the error only if the server refuses the
-    /// attempt ([`Self::send_authed`]). Every path reaches the wire through this
-    /// function (unary JSON/lifecycle via [`Self::request`], and the SSE create
-    /// stream, [`Self::create_stream`]), so both get that behavior identically: open servers keep working, and a refusal
-    /// carries the actionable message instead of a bare 401.
+    /// A mint failure with nothing held aborts the call here, before any dial (plan
+    /// 047 U1); one with a survivor rides along in the [`Resolution`] and becomes
+    /// the error only if the server refuses the attempt ([`Self::send_authed`]).
+    /// Every path reaches the wire through this function (unary JSON/lifecycle via
+    /// [`Self::request`], and the SSE create stream, [`Self::create_stream`]), so
+    /// both get that behavior identically.
     async fn send_resolved(
         &self,
         bound: Duration,
         build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     ) -> Result<Sent, ShedError> {
-        let resolved = self.bounded_credential(bound).await?;
-        self.send_authed(bound, resolved, build).await
+        let resolved = self.bounded_credential(bound).await.map_err(|f| f.error)?;
+        Ok(self.send_authed(bound, resolved, build).await?)
     }
 
     /// A JSON/lifecycle request: [`Self::send_resolved`] plus the status check and
@@ -1057,8 +1064,38 @@ impl Client {
         max_body: usize,
         max_error_body: usize,
     ) -> Result<SourceAnswer, ShedError> {
+        let resolved = self
+            .bounded_credential(timeout)
+            .await
+            .map_err(|f| f.error)?;
+        Ok(self
+            .request_answer_resolved(
+                resolved,
+                method,
+                url,
+                timeout,
+                body,
+                (max_body, max_error_body),
+            )
+            .await?)
+    }
+
+    /// [`Self::request_answer`] with the credential already resolved: a caller that
+    /// must tell a failure before anything was sent (the mint) from one on the wire
+    /// resolves first ([`Self::extend_with`]); the failure says whether a request may
+    /// have reached the server ([`SendFailure`]). `limits` is the 2xx body cap, then the
+    /// error body cap.
+    async fn request_answer_resolved(
+        &self,
+        resolved: Resolution,
+        method: reqwest::Method,
+        url: &reqwest::Url,
+        timeout: Duration,
+        body: Option<&serde_json::Value>,
+        (max_body, max_error_body): (usize, usize),
+    ) -> Result<SourceAnswer, SendFailure> {
         let sent = self
-            .send_resolved(timeout, |http| {
+            .send_authed(timeout, resolved, |http| {
                 let mut req = http.request(method.clone(), url.clone()).timeout(timeout);
                 if let Some(b) = body {
                     req = req.json(b);
@@ -1074,7 +1111,7 @@ impl Client {
         let cap = if success { max_body } else { max_error_body };
         let too_large = || ShedError::Decode(format!("the answer is larger than {max_body} bytes"));
         if success && resp.content_length().is_some_and(|n| n > cap as u64) {
-            return Err(too_large());
+            return Err(SendFailure::sent(too_large()));
         }
         let mut out = Vec::new();
         let mut broken = None;
@@ -1088,12 +1125,12 @@ impl Client {
                     broken = Some(flatten(e));
                     break;
                 }
-                Err(e) => return Err(flatten(e)),
+                Err(e) => return Err(SendFailure::sent(flatten(e))),
             };
             let room = cap - out.len();
             if chunk.len() > room {
                 if success {
-                    return Err(too_large());
+                    return Err(SendFailure::sent(too_large()));
                 }
                 out.extend_from_slice(&chunk[..room]);
                 break;
@@ -1380,8 +1417,9 @@ impl Client {
     /// `POST /api/sheds` with `Accept: text/event-stream`: streams progress then
     /// a final shed, delivered via `sink`. A transport/parse/error-event failure,
     /// or a stream that ends without a `complete`, is delivered as
-    /// `sink.on_error`. Create mints its token inline once and does NOT 401-retry
-    /// (one-shot stream), never downgrading to the static token.
+    /// `sink.on_error`. The connect phase goes through the one re-auth path
+    /// ([`Self::send_authed`]); nothing is sent without a certificate on an mtls
+    /// client.
     pub async fn create_shed(&self, req: &CreateShedRequest, sink: &dyn CreateSink) {
         if let Err(e) = self.create_stream(req, sink).await {
             sink.on_error(e.to_string());
@@ -1762,27 +1800,42 @@ impl Client {
         // the lease, and only an answer that judged this request id says whether.
         let mut earlier_unknown = false;
         loop {
+            // The credential first: a mint that fails with nothing held sends nothing
+            // (plan 047 U1), so this attempt cannot have moved the lease. It is
+            // unresolved only when an earlier send's outcome was unknown.
+            let resolved = match self.bounded_credential(WRITE_TIMEOUT).await {
+                Ok(r) => r,
+                Err(f) => {
+                    return ExtendOutcome {
+                        result: Err(ApiFailure::from_shed(&f.error)),
+                        unresolved: earlier_unknown,
+                    }
+                }
+            };
             // By status first: a 4xx is final even when its body broke off (its code
             // is then unknown), a 5xx is sent again whatever its body.
             // `unread`: the server answered 2xx (the lease moved) but its shed could not
             // be read (too large, or not a shed): not sent again, and not definite.
             let (result, again, unread) = match self
-                .request_answer(
+                .request_answer_resolved(
+                    resolved,
                     reqwest::Method::POST,
                     &url,
                     WRITE_TIMEOUT,
                     Some(&body),
-                    MAX_DOCUMENT_BYTES,
-                    MAX_ERROR_BODY_BYTES,
+                    (MAX_DOCUMENT_BYTES, MAX_ERROR_BODY_BYTES),
                 )
                 .await
             {
-                Err(e) => (
-                    Err(ApiFailure::from_shed(&e)),
-                    matches!(e, ShedError::Transport(_)),
+                // A failure decided before anything was dialed (no certificate, an
+                // expired one, a mint that failed) did not move the lease: not sent
+                // again, and not unknown.
+                Err(f) => (
+                    Err(ApiFailure::from_shed(&f.error)),
+                    f.sent && matches!(f.error, ShedError::Transport(_)),
                     // `request_answer` decodes nothing: its only `Decode` is a 2xx
                     // answer past the size limit.
-                    matches!(e, ShedError::Decode(_)),
+                    matches!(f.error, ShedError::Decode(_)),
                 ),
                 Ok(a) if (200..300).contains(&a.status) => {
                     let result = self.answered_shed(a.status, &a.body);
@@ -2074,19 +2127,11 @@ fn decode_error(data: &str, cloud: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::token::MintedToken;
     use httpmock::prelude::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     fn client(server: &MockServer) -> Client {
-        Client::new(
-            server.base_url(),
-            "mini2".to_string(),
-            String::new(),
-            None,
-            None,
-        )
-        .unwrap()
+        Client::new(server.base_url(), "mini2".to_string(), None, None).unwrap()
     }
 
     // ---- credential sources (plan 035 §3.4) ----
@@ -2390,7 +2435,7 @@ mod tests {
     }
 
     fn client_at(base: String) -> Client {
-        Client::new(base, "mini2".to_string(), String::new(), None, None).unwrap()
+        Client::new(base, "mini2".to_string(), None, None).unwrap()
     }
 
     const BUSY_BODY: &str = r#"{"error":{"code":"SOURCE_BUSY","message":"being saved"}}"#;
@@ -2741,518 +2786,109 @@ mod tests {
         ));
     }
 
-    // A minter returning tok-1, tok-2, ... on successive mints.
-    struct SeqMinter {
-        calls: AtomicUsize,
-    }
-    #[async_trait::async_trait]
-    impl TokenMinter for SeqMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok(MintedToken {
-                token: format!("tok-{n}"),
-                expires_at_unix: None,
-            })
-        }
-    }
+    /// A minter that fails every mint.
     struct FailMinter;
     #[async_trait::async_trait]
     impl TokenMinter for FailMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
+        async fn mint_credential(
+            &self,
+            _server: &str,
+            _req: &crate::token::CredentialRequest,
+        ) -> Result<crate::token::MintedCertificate, ShedError> {
             Err(ShedError::Transport("mint down".into()))
         }
     }
 
+    /// A pin the TLS layer accepts, for a client that is never dialled.
+    fn unused_pin() -> Option<String> {
+        Some(format!("sha256:{}", "a".repeat(64)))
+    }
+
+    /// An `auth.mode: open` client (no provider) resolves nothing and presents
+    /// nothing, and its requests go out.
     #[tokio::test]
-    async fn provider_sends_bearer_token() {
+    async fn an_open_client_presents_nothing_and_never_mints() {
         let server = MockServer::start_async().await;
         server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer tok-1");
-                t.status(200)
-                    .body(include_str!("../../fixtures/server_info.json"));
-            })
-            .await;
-        let minter = Arc::new(SeqMinter {
-            calls: AtomicUsize::new(0),
-        });
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter),
-        )
-        .unwrap();
-        assert_eq!(c.info().await.unwrap().name, "mini2");
-    }
-
-    #[tokio::test]
-    async fn retries_once_on_401_with_reminted_token() {
-        let server = MockServer::start_async().await;
-        // Stale token -> 401.
-        server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer tok-1");
-                t.status(401);
-            })
-            .await;
-        // Re-minted token -> 200.
-        server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer tok-2");
-                t.status(200)
-                    .body(include_str!("../../fixtures/server_info.json"));
-            })
-            .await;
-        let minter = Arc::new(SeqMinter {
-            calls: AtomicUsize::new(0),
-        });
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter),
-        )
-        .unwrap();
-        assert_eq!(c.info().await.unwrap().name, "mini2"); // succeeds after retry
-    }
-
-    // A minter that always returns the SAME token, however often it's called.
-    struct SameMinter {
-        calls: AtomicUsize,
-    }
-    #[async_trait::async_trait]
-    impl TokenMinter for SameMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MintedToken {
-                token: "tok-same".into(),
-                expires_at_unix: None,
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn retry_skipped_when_remint_returns_the_same_rejected_token() {
-        // Plan §3.4: after the 401 → invalidate_if_current, the forced re-mint
-        // yields the SAME rejected token — a retry would be a guaranteed
-        // second 401, so request() skips it: exactly ONE request hits the
-        // server and the original 401 surfaces.
-        let server = MockServer::start_async().await;
-        let m = server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer tok-same");
-                t.status(401);
-            })
-            .await;
-        let minter = Arc::new(SameMinter {
-            calls: AtomicUsize::new(0),
-        });
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-        let err = c.info().await.unwrap_err();
-        assert!(matches!(err, ShedError::BadStatus(401)), "got {err:?}");
-        assert_eq!(
-            m.hits_async().await,
-            1,
-            "the same-token retry must be skipped"
-        );
-        // Two mints: the initial resolve + the forced post-invalidate re-mint
-        // that produced the identical token.
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn retry_never_proceeds_unauthenticated_when_the_remint_fails() {
-        // C6 adversarial review #2a: after the 401 → invalidate, the forced
-        // re-mint FAILS, so nothing presentable is left. The retry must be
-        // skipped — a provider-backed request never drops its Authorization
-        // header (an unauthenticated retry against a secure server is a
-        // guaranteed second 401 and ships the request with no proof of
-        // identity) — and the failure the user sees is the MINT error, not the
-        // 401 that triggered it: "the replacement could not be minted" is the
-        // actionable half, and Go says the same (`cmd/shed`'s `reauthenticated`
-        // returns a failed re-mint unwrapped).
-        struct FlipMinter {
-            calls: AtomicUsize,
-        }
-        #[async_trait::async_trait]
-        impl TokenMinter for FlipMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 1 {
-                    Ok(MintedToken {
-                        token: "tok-1".into(),
-                        expires_at_unix: None,
-                    })
-                } else {
-                    Err(ShedError::Transport("mint down".into()))
-                }
-            }
-        }
-        let server = MockServer::start_async().await;
-        // An unauthenticated retry would hit THIS mock and turn the result
-        // into Ok — assert it is never touched.
-        let unauth = server
-            .mock_async(|w, t| {
-                w.method(GET).path("/api/info").matches(|req| {
-                    !req.headers.as_ref().is_some_and(|h| {
-                        h.iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                    })
-                });
-                t.status(200)
-                    .body(include_str!("../../fixtures/server_info.json"));
-            })
-            .await;
-        let authed = server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer tok-1");
-                t.status(401);
-            })
-            .await;
-        let minter = Arc::new(FlipMinter {
-            calls: AtomicUsize::new(0),
-        });
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-        let err = c.info().await.unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("mint down") && msg.contains("HTTP 401"),
-            "the mint error leads, with the refusal as context: {err:?}"
-        );
-        assert_eq!(authed.hits_async().await, 1, "exactly one authed attempt");
-        assert_eq!(unauth.hits_async().await, 0, "no unauthenticated retry");
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 2); // initial + failed re-mint
-    }
-
-    // ---- A failed mint is CARRIED, and explains a refusal ----
-    //
-    // Plan 002 C2(i): the resolution used to be `.ok()`-discarded, so a provider
-    // that could not mint sent the request UNAUTHENTICATED and reported whatever
-    // the server said back — a generic 401 or TLS alert. The one message worth
-    // reading ("this server issues certificates; the broker cannot mint a certificate",
-    // "the SSH bootstrap is unreachable") was thrown away at the call site. Go has
-    // said the actionable thing all along (`cmd/shed`'s `reauthenticated`
-    // returns the failed re-mint unwrapped; `sdk`'s `setAuth` names what goes on
-    // the wire); these pin the Rust half.
-    //
-    // The error is carried rather than raised because the SAME state is normal
-    // on an `auth.mode: open` server — shed-app installs the shared minter on
-    // every server, and there is no credential for an open one to issue — so the
-    // unauthenticated request must still go out and succeed. The pair below is
-    // the whole contract: open server → works; enforcing server → the refusal
-    // reports the mint failure.
-
-    /// A minter that always fails with a fixed, recognisable message, counting
-    /// attempts. The message stands in for the real one a broker that
-    /// cannot mint for an mtls server produces.
-    struct CountingFailMinter {
-        calls: AtomicUsize,
-    }
-    const UPGRADE_MSG: &str =
-        "this server issues client certificates; the broker cannot mint a certificate";
-    impl CountingFailMinter {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                calls: AtomicUsize::new(0),
-            })
-        }
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-    #[async_trait::async_trait]
-    impl TokenMinter for CountingFailMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(ShedError::Transport(UPGRADE_MSG.into()))
-        }
-    }
-
-    #[tokio::test]
-    async fn an_open_server_still_answers_when_the_mint_fails() {
-        // The regression guard for the carry-don't-raise rule: an open server
-        // (whose minter necessarily fails — nothing to issue) must keep working
-        // exactly as before. The mock ONLY matches a request with no
-        // Authorization header, so a token sneaking out would 404 instead.
-        let server = MockServer::start_async().await;
-        let unauth = server
-            .mock_async(|w, t| {
-                w.method(GET).path("/api/info").matches(|req| {
-                    !req.headers.as_ref().is_some_and(|h| {
-                        h.iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                    })
-                });
-                t.status(200)
-                    .body(include_str!("../../fixtures/server_info.json"));
-            })
-            .await;
-        let minter = CountingFailMinter::new();
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-
-        assert_eq!(c.info().await.unwrap().name, "mini2");
-        assert_eq!(unauth.hits_async().await, 1, "the request went out");
-        assert_eq!(minter.calls(), 1, "one mint attempt, its failure ignored");
-    }
-
-    #[tokio::test]
-    async fn a_refusal_reports_the_mint_error_instead_of_the_bare_401() {
-        // Same client state, enforcing server: the request goes out with nothing
-        // to present, is refused, and the error names WHY nothing could be
-        // presented — with the refusal itself as context. This is the message
-        // the `.ok()` swallow used to lose.
-        let server = MockServer::start_async().await;
-        let refused = server
             .mock_async(|w, t| {
                 w.method(GET).path("/api/info");
-                t.status(401);
-            })
-            .await;
-        let minter = CountingFailMinter::new();
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-
-        let err = c.info().await.unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains(UPGRADE_MSG) && msg.contains("HTTP 401"),
-            "the mint error must lead, the 401 as context: {err:?}"
-        );
-        assert_eq!(refused.hits_async().await, 1, "one attempt, no retry");
-        // Exactly ONE mint: the refusal of a request that had nothing to present
-        // is the mint failure observed a round trip later — re-minting it here
-        // would both cost a round trip and (inside the provider's failure
-        // cooldown) replace the actionable text with the redacted marker.
-        assert_eq!(minter.calls(), 1, "one mint attempt per request");
-    }
-
-    #[tokio::test]
-    async fn a_surviving_credential_is_presented_when_the_mint_fails() {
-        // The other half of the contract: the mint failed but the provider still
-        // HOLDS something usable (here a seeded token the clock has moved past,
-        // which is why the resolution minted at all). The survivor goes on the
-        // wire — the server may well still accept it — and the mint error must
-        // not fail a request that had a credential to send.
-        let server = MockServer::start_async().await;
-        server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer surviving-tok");
                 t.status(200)
                     .body(include_str!("../../fixtures/server_info.json"));
             })
             .await;
-        let minter = CountingFailMinter::new();
-        let provider = Arc::new(
-            ControlTokenProvider::new("mini2".into(), minter.clone())
-                .with_seed(MintedToken {
-                    token: "surviving-tok".into(),
-                    expires_at_unix: Some(1_000),
-                })
-                .with_now(|| 5_000),
-        );
-        let c = Client::with_provider(server.base_url(), "mini2".into(), None, provider.clone())
-            .unwrap();
-
+        let c = client(&server);
+        let Ok(resolved) = c.credential().await else {
+            panic!("an open client resolves")
+        };
+        assert!(resolved.cred.is_none());
         assert_eq!(c.info().await.unwrap().name, "mini2");
-        assert_eq!(minter.calls(), 1, "the mint was attempted and failed");
-        assert_eq!(
-            provider.surviving_credential().await.map(|c| c.token),
-            Some("surviving-tok".to_string()),
-            "the failed mint leaves the held credential in place"
-        );
     }
 
-    #[tokio::test]
-    async fn the_streaming_path_reports_the_mint_error_when_refused() {
-        // The create stream resolves through the same helper every unary call
-        // does, so both halves of the contract reach it: the stream is
-        // attempted, and the refusal reports the mint failure rather than a
-        // bare 401.
-        let server = MockServer::start_async().await;
-        let create = server
-            .mock_async(|w, t| {
-                w.method(POST).path("/api/sheds");
-                t.status(401);
-            })
-            .await;
-        let minter = CountingFailMinter::new();
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-
-        let sink = Arc::new(RecordingSink::default());
-        let req = CreateShedRequest {
-            name: "folio".into(),
-            ..Default::default()
-        };
-        c.create_shed(&req, sink.as_ref()).await;
-        let snap = sink.snapshot();
-        assert!(
-            snap.error
-                .as_deref()
-                .is_some_and(|m| m.contains(UPGRADE_MSG) && m.contains("HTTP 401")),
-            "create must report the mint error, got {:?}",
-            snap.error
-        );
-        assert!(snap.shed.is_none());
-
-        assert_eq!(create.hits_async().await, 1, "one attempt, no retry");
-        // One mint attempt per stream call — never a failed mint immediately
-        // re-attempted by the retry machinery.
-        assert_eq!(minter.calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_open_server_streams_when_the_mint_fails() {
-        // The open-server half for the streaming paths: the create stream still
-        // opens and completes with no credential at all.
-        let server = MockServer::start_async().await;
-        server
-            .mock_async(|w, t| {
-                w.method(POST).path("/api/sheds").matches(|req| {
-                    !req.headers.as_ref().is_some_and(|h| {
-                        h.iter()
-                            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                    })
-                });
-                t.status(200)
-                    .header("content-type", "text/event-stream")
-                    .body("event: complete\ndata: {\"name\":\"folio\",\"status\":\"running\"}\n\n");
-            })
-            .await;
-        let minter = CountingFailMinter::new();
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-
-        let sink = Arc::new(RecordingSink::default());
-        let req = CreateShedRequest {
-            name: "folio".into(),
-            ..Default::default()
-        };
-        c.create_shed(&req, sink.as_ref()).await;
-        let snap = sink.snapshot();
-        assert_eq!(snap.error, None, "the open server's stream must succeed");
-        assert_eq!(snap.shed.map(|s| s.name).as_deref(), Some("folio"));
-        assert_eq!(minter.calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn rejected_token_is_not_served_after_a_same_token_retry_skip() {
-        // C6 adversarial review #2c: the successful same-token re-mint
-        // re-caches the rejected token and clears the must-mint flag; the
-        // equality-skip path must invalidate it AGAIN so a SUBSEQUENT call
-        // force-mints instead of serving the rejected token from cache.
-        struct ScriptMinter {
-            calls: AtomicUsize,
-            script: Vec<&'static str>,
+    /// Plan 047 U1: a provider-backed (mtls) client needs a pinned https URL —
+    /// without a pin the certificate could never be presented, so construction is
+    /// refused rather than a request sent with nothing.
+    #[test]
+    fn a_provider_backed_client_needs_a_pin() {
+        for url in ["http://x", "https://x"] {
+            let err = Client::new(url.into(), "s".into(), None, Some(Arc::new(FailMinter)))
+                .err()
+                .expect("refused");
+            let ShedError::Config(m) = err else {
+                panic!("a config error")
+            };
+            assert!(m.contains("needs a pinned https URL"), "{m}");
+            let provider = Arc::new(ControlTokenProvider::new("s".into(), Arc::new(FailMinter)));
+            assert!(matches!(
+                Client::with_provider(url.into(), "s".into(), None, provider),
+                Err(ShedError::Config(_))
+            ));
         }
-        #[async_trait::async_trait]
-        impl TokenMinter for ScriptMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-                let n = self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(MintedToken {
-                    token: self.script[n.min(self.script.len() - 1)].into(),
-                    expires_at_unix: None,
-                })
-            }
-        }
-        let server = MockServer::start_async().await;
-        let m = server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer tok-same");
-                t.status(401);
-            })
-            .await;
-        let minter = Arc::new(ScriptMinter {
-            calls: AtomicUsize::new(0),
-            script: vec!["tok-same", "tok-same", "tok-fresh"],
-        });
+        // With a pin on https it builds.
+        assert!(Client::new(
+            "https://x".into(),
+            "s".into(),
+            unused_pin(),
+            Some(Arc::new(FailMinter))
+        )
+        .is_ok());
+    }
+
+    /// Plan 047 U1: a failed mint with nothing held is the request's error, before
+    /// any dial — no request goes out without a certificate. (The live-wire half,
+    /// with the accept count of a real TLS listener, is
+    /// `mtls_tests::a_failed_first_mint_sends_nothing`.)
+    #[tokio::test]
+    async fn a_failed_mint_with_nothing_held_is_the_error() {
         let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
+            "https://127.0.0.1:1".into(),
+            "s".into(),
+            unused_pin(),
+            Some(Arc::new(FailMinter)),
         )
         .unwrap();
+        let err = c.credential().await.err().expect("no resolution").error;
+        assert!(err.to_string().contains("mint down"), "{err}");
         let err = c.info().await.unwrap_err();
-        assert!(matches!(err, ShedError::BadStatus(401)), "got {err:?}");
-        assert_eq!(m.hits_async().await, 1, "same-token retry skipped");
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 2);
-        // The next bearer resolution must FORCE a mint (call 3 → tok-fresh),
-        // never serve the rejected tok-same from the re-populated cache.
-        assert_eq!(c.bearer().await.as_deref(), Some("tok-fresh"));
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 3);
+        assert!(err.to_string().contains("mint down"), "{err}");
     }
 
     #[tokio::test]
-    async fn invalidate_used_is_bounded_when_the_provider_mutex_is_wedged() {
+    async fn invalidate_current_is_bounded_when_the_provider_mutex_is_wedged() {
         // C6 adversarial review #5b: the invalidate contends on the provider
         // mutex, which is held ACROSS a mint by design — a wedged concurrent
         // mint must not pin the auth-failure path forever. Wedge the mutex with
-        // a never-resolving mint, then assert invalidate_used returns false
+        // a never-resolving mint, then assert invalidate_current returns false
         // within its bound instead of hanging.
         struct WedgeMinter {
             entered: std::sync::atomic::AtomicBool,
         }
         #[async_trait::async_trait]
         impl TokenMinter for WedgeMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
+            async fn mint_credential(
+                &self,
+                _server: &str,
+                _req: &crate::token::CredentialRequest,
+            ) -> Result<crate::token::MintedCertificate, ShedError> {
                 self.entered.store(true, Ordering::SeqCst);
                 std::future::pending().await
             }
@@ -3262,9 +2898,9 @@ mod tests {
         });
         let provider = Arc::new(ControlTokenProvider::new("mini2".into(), minter.clone()));
         let c = Client::with_provider(
-            "http://127.0.0.1:9".into(),
+            "https://127.0.0.1:9".into(),
             "mini2".into(),
-            None,
+            unused_pin(),
             provider.clone(),
         )
         .unwrap();
@@ -3272,7 +2908,7 @@ mod tests {
         // mint forever (dropped with the test runtime).
         let wedger = provider.clone();
         tokio::spawn(async move {
-            let _ = wedger.token().await;
+            let _ = wedger.credential().await;
         });
         // Real-time poll (repo test convention) until the mint holds the lock.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3280,60 +2916,21 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "wedge never started");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let rejected = crate::token::Credential {
-            mode: Some(crate::token::AuthMode::Token),
-            token: "tok-x".into(),
-            ..Default::default()
-        };
         let invalidated = tokio::time::timeout(
             Duration::from_secs(5),
-            c.invalidate_used(Some(&rejected), Duration::from_millis(100)),
+            c.invalidate_current(Duration::from_millis(100), None),
         )
         .await
-        .expect("invalidate_used must return within its bound, not hang");
+        .expect("invalidate_current must return within its bound, not hang");
         assert!(
             !invalidated,
             "a wedged provider must report a timed-out invalidate"
         );
     }
 
-    #[tokio::test]
-    async fn with_provider_client_sends_the_tuned_providers_token() {
-        // Client::with_provider (plan §3.4 Client plumbing): a caller-tuned
-        // provider (here: seeded) backs the client — the seed is sent as the
-        // bearer with no mint.
-        let server = MockServer::start_async().await;
-        server
-            .mock_async(|w, t| {
-                w.method(GET)
-                    .path("/api/info")
-                    .header("authorization", "Bearer seeded-tok");
-                t.status(200)
-                    .body(include_str!("../../fixtures/server_info.json"));
-            })
-            .await;
-        let minter = Arc::new(SeqMinter {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = Arc::new(
-            ControlTokenProvider::new("mini2".into(), minter.clone()).with_seed(MintedToken {
-                token: "seeded-tok".into(),
-                expires_at_unix: None,
-            }),
-        );
-        let c = Client::with_provider(server.base_url(), "mini2".into(), None, provider).unwrap();
-        assert_eq!(c.info().await.unwrap().name, "mini2");
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 0, "seed used, no mint");
-    }
-
     #[test]
     fn with_provider_pin_on_non_https_is_config_error() {
-        let provider = Arc::new(ControlTokenProvider::new(
-            "s".into(),
-            Arc::new(SeqMinter {
-                calls: AtomicUsize::new(0),
-            }),
-        ));
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), Arc::new(FailMinter)));
         let result = Client::with_provider(
             "http://x".into(),
             "s".into(),
@@ -3343,34 +2940,7 @@ mod tests {
         assert!(matches!(result, Err(ShedError::Config(_))));
     }
 
-    #[tokio::test]
-    async fn static_token_used_without_provider() {
-        let c = Client::new(
-            "http://x".into(),
-            "s".into(),
-            "static-tok".into(),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(c.bearer().await, Some("static-tok".to_string()));
-    }
-
-    #[tokio::test]
-    async fn mint_failure_is_fail_closed_no_downgrade() {
-        // Provider fails + a static token is set → NO token (never the static).
-        let c = Client::new(
-            "http://x".into(),
-            "s".into(),
-            "static-tok".into(),
-            None,
-            Some(Arc::new(FailMinter)),
-        )
-        .unwrap();
-        assert_eq!(c.bearer().await, None);
-    }
-
-    // ---- plan 006 D5/D6 — mint-error plumbing + the typed upgrade case ----
+    // ---- plan 006 D5/D6 — mint-error plumbing ----
 
     #[test]
     fn refused_because_leads_with_the_mint_error() {
@@ -3394,73 +2964,10 @@ mod tests {
     }
 
     #[test]
-    fn mint_context_keeps_the_wire_errors_identity() {
-        let wire = ShedError::Transport("connection refused".into());
-        let mint = ShedError::Config("the broker cannot mint a certificate".into());
-        let ShedError::Transport(m) = with_mint_context(&wire, &mint) else {
-            panic!("the wire error's variant must survive");
-        };
-        assert!(m.starts_with("connection refused"), "{m}");
-        assert!(
-            m.contains("additionally, credential setup failed: the broker cannot mint"),
-            "{m}"
-        );
-    }
-
-    #[tokio::test]
-    async fn unrelated_status_is_never_masked_by_a_mint_error() {
-        // An open-mode 404 (or any non-auth status) must surface AS the status:
-        // the carried mint error explains nothing about it (plan 006 D5's
-        // narrowing — the blanket "mint error wins when nothing was presented"
-        // would have replaced this 404 with a broker message).
-        let server = MockServer::start_async().await;
-        server
-            .mock_async(|w, t| {
-                w.method(GET).path("/api/info");
-                t.status(404);
-            })
-            .await;
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(Arc::new(FailMinter)),
-        )
-        .unwrap();
-        let e = c.info().await.unwrap_err();
-        assert!(matches!(e, ShedError::BadStatus(404)), "got {e:?}");
-    }
-
-    #[tokio::test]
-    async fn transport_failure_with_a_failed_mint_carries_both() {
-        // The shed#297 secondary hole: a non-auth-shaped TRANSPORT failure used
-        // to silently drop the carried mint error at the `!auth_shaped` early
-        // return. Now the wire error keeps its identity and the mint failure
-        // rides along as context.
-        let c = Client::new(
-            // Port 1 is never listening: a fast ECONNREFUSED.
-            "http://127.0.0.1:1".into(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(Arc::new(FailMinter)),
-        )
-        .unwrap();
-        let e = c.info().await.unwrap_err();
-        let ShedError::Transport(m) = e else {
-            panic!("expected the wire transport identity, got a different variant");
-        };
-        assert!(m.contains("additionally, credential setup failed"), "{m}");
-        assert!(m.contains("mint down"), "{m}");
-    }
-
-    #[test]
     fn pin_on_non_https_is_config_error() {
         let result = Client::new(
             "http://x".into(),
             "s".into(),
-            String::new(),
             Some("sha256:aa".into()),
             None,
         );
@@ -3825,62 +3332,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn create_401_remints_and_retries_once() {
-        // Create runs the same classify → invalidate → one re-mint → retry path
-        // as every other request (it used to be one-shot, invalidating only a
-        // bearer token — `None` in mtls state, so a refused certificate left
-        // create permanently failing). The JSON body is re-sent on the retry.
-        let server = MockServer::start_async().await;
-        let stale = server
-            .mock_async(|w, t| {
-                w.method(POST)
-                    .path("/api/sheds")
-                    .header("authorization", "Bearer tok-1");
-                t.status(401);
-            })
-            .await;
-        let fresh = server
-            .mock_async(|w, t| {
-                w.method(POST)
-                    .path("/api/sheds")
-                    .header("authorization", "Bearer tok-2")
-                    .json_body(serde_json::json!({"name": "x"}));
-                t.status(200)
-                    .header("content-type", "text/event-stream")
-                    .body("event: progress\ndata: {\"message\":\"building\"}\n\nevent: complete\ndata: {\"name\":\"x\",\"status\":\"running\"}\n\n");
-            })
-            .await;
-        let minter = Arc::new(SeqMinter {
-            calls: AtomicUsize::new(0),
-        });
-        let c = Client::new(
-            server.base_url(),
-            "mini2".into(),
-            String::new(),
-            None,
-            Some(minter.clone()),
-        )
-        .unwrap();
-        // Prime the provider cache with tok-1.
-        let _ = c.bearer().await;
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 1);
-
-        let sink = Arc::new(RecordingSink::default());
-        let req = CreateShedRequest {
-            name: "x".into(),
-            ..Default::default()
-        };
-        c.create_shed(&req, sink.as_ref()).await;
-        let snap = sink.snapshot();
-        assert_eq!(snap.error, None, "create should have recovered");
-        assert_eq!(snap.messages, vec!["building"]);
-        assert_eq!(snap.shed.expect("a complete shed").name, "x");
-        assert_eq!(stale.hits_async().await, 1, "exactly one rejected attempt");
-        assert_eq!(fresh.hits_async().await, 1, "exactly one retry");
-        assert_eq!(minter.calls.load(Ordering::SeqCst), 2, "one re-mint");
-    }
-
     // ---- overview (fetchOverview cases ported from mobile's
     // overview_test.dart:119-134) ----
 
@@ -4042,7 +3493,7 @@ mod tests {
         // ""/"."/".." can't be neutralized by encoding alone (a raw ".." that
         // reached the wire would be dot-normalized by the server's router into
         // a different route) — build_url refuses them outright.
-        let c = Client::new("http://x".into(), "s".into(), String::new(), None, None).unwrap();
+        let c = Client::new("http://x".into(), "s".into(), None, None).unwrap();
         assert!(matches!(c.delete("..").await, Err(ShedError::Config(_))));
         assert!(matches!(
             c.delete_session("proj", ".").await,
@@ -4055,22 +3506,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_bearer_resolution_is_bounded_against_a_hung_mint() {
-        // The bearer resolution in request() is bounded by the request's own
+    async fn request_credential_resolution_is_bounded_against_a_hung_mint() {
+        // The credential resolution in request() is bounded by the request's own
         // timeout: a foreign TokenMinter that never resolves must surface as an
-        // error within the bound, not hang every JSON/lifecycle call. Mirrors
+        // error within the bound, not hang every JSON/lifecycle call.
         struct NeverMinter;
         #[async_trait::async_trait]
         impl TokenMinter for NeverMinter {
-            async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
+            async fn mint_credential(
+                &self,
+                _server: &str,
+                _req: &crate::token::CredentialRequest,
+            ) -> Result<crate::token::MintedCertificate, ShedError> {
                 std::future::pending().await
             }
         }
         let c = Client::new(
-            "http://127.0.0.1:9".into(),
+            "https://127.0.0.1:9".into(),
             "s".into(),
-            String::new(),
-            None,
+            unused_pin(),
             Some(Arc::new(NeverMinter)),
         )
         .unwrap();
@@ -4666,39 +4120,39 @@ mod tests {
     }
 }
 
-/// The adaptive transport end to end (plan 001 D5), against real in-process TLS
-/// listeners rather than a mock: a client that enrolls, rotates, and follows a
-/// server-side mode flip — all on ONE `reqwest::Client` that is never rebuilt.
+/// The mtls transport end to end, against real in-process TLS listeners rather than a
+/// mock: a client that enrolls, rotates and recovers from a refused identity, with a
+/// connection pool per certificate (plan 047 U1).
 #[cfg(test)]
 mod mtls_tests {
     use super::*;
     use crate::testtls::*;
-    use crate::token::{
-        AuthMode, ControlTokenProvider, CredentialObserver, CredentialRequest, MintedCredential,
-        MintedToken, TokenMinter,
-    };
+    use crate::token::{ControlTokenProvider, CredentialRequest, MintedCertificate, TokenMinter};
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    /// What the mock server hands back on the next mint — flipped mid-test to
-    /// model an operator changing `auth.mode`.
+    /// What the mock server hands back on the next mint.
     #[derive(Clone)]
     enum Issue {
         Certificate,
-        /// A certificate signed by the right CA but already EXPIRED — the shape
-        /// the server refuses inside the handshake, with a TLS alert rather than
-        /// an HTTP status.
+        /// A certificate signed by the right CA but already EXPIRED: refused at
+        /// adoption, before anything is sent (plan 047 U1).
         ExpiredCertificate,
-        Token(String),
+        /// A valid certificate signed by ANOTHER CA — one the server refuses inside
+        /// the handshake (an `UnknownCA` alert).
+        OtherCa,
+        /// A certificate whose serial is always the same — a re-mint that returns
+        /// the rejected credential's identity again.
+        SameSerial,
     }
 
     /// A minter that behaves like the real `_bootstrap` exchange: it receives the
-    /// CSR, signs it with the server's CA (or issues a bearer token instead),
-    /// serializes the SAME JSON bundle shape the Go server emits, and decodes it
-    /// back through [`crate::token::parse_credential_bundle`] — so these tests
-    /// exercise the wire decoder, not a hand-built credential.
+    /// CSR, signs it with the server's CA, serializes the SAME JSON bundle shape the
+    /// Go server emits, and decodes it back through
+    /// [`crate::token::parse_credential_bundle`] — so these tests exercise the wire
+    /// decoder, not a hand-built credential.
     struct CaMinter {
         ca: Arc<TestCa>,
         issue: Mutex<Issue>,
@@ -4756,34 +4210,26 @@ mod mtls_tests {
 
     #[async_trait::async_trait]
     impl TokenMinter for CaMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            unreachable!("an mtls-capable minter is driven through mint_credential")
-        }
-
-        fn supports_mtls(&self) -> bool {
-            true
-        }
-
         async fn mint_credential(
             &self,
             _server: &str,
             req: &CredentialRequest,
-        ) -> Result<MintedCredential, ShedError> {
+        ) -> Result<MintedCertificate, ShedError> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Some(csr) = req.csr_base64() {
-                self.csrs.lock().unwrap().push(csr.to_string());
-            }
+            self.csrs.lock().unwrap().push(req.csr_base64().to_string());
             if self.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
             }
             let issue = self.issue.lock().unwrap().clone();
             let expired = matches!(issue, Issue::ExpiredCertificate);
-            let bundle = match issue {
-                Issue::Certificate | Issue::ExpiredCertificate => {
-                    let csr = req
-                        .csr_base64()
-                        .ok_or_else(|| ShedError::Transport("no CSR offered".into()))?;
-                    let der = BASE64.decode(csr.as_bytes()).unwrap();
+            let serial_n = if matches!(issue, Issue::SameSerial) {
+                7
+            } else {
+                n as u64
+            };
+            let bundle = {
+                {
+                    let der = BASE64.decode(req.csr_base64().as_bytes()).unwrap();
                     let (pem, serial) = if self.foreign_key {
                         let other = self.ca.client_cert(
                             &format!("SHA256:client-{n}"),
@@ -4791,6 +4237,14 @@ mod mtls_tests {
                             valid_window(),
                         );
                         (other.cert_pem, "beef".to_string())
+                    } else if matches!(issue, Issue::OtherCa) {
+                        TestCa::new("other-ca").sign_csr(
+                            &der,
+                            &format!("SHA256:client-{n}"),
+                            "control",
+                            serial_n,
+                            valid_window(),
+                        )
                     } else {
                         let window = if expired {
                             expired_window()
@@ -4801,7 +4255,7 @@ mod mtls_tests {
                             &der,
                             &format!("SHA256:client-{n}"),
                             "control",
-                            n as u64,
+                            serial_n,
                             window,
                         )
                     };
@@ -4815,16 +4269,6 @@ mod mtls_tests {
                         "expires_at": "2036-01-01T00:00:00Z",
                     })
                 }
-                Issue::Token(t) => serde_json::json!({
-                    "auth_mode": "token",
-                    "http_port": 8080,
-                    "https_port": 8443,
-                    "tls_cert_fingerprint": "sha256:aa",
-                    "token": t,
-                    "scope": "control",
-                    "token_id": "id-1",
-                    "expires_at": "2036-01-01T00:00:00Z",
-                }),
             };
             crate::token::parse_credential_bundle(&bundle.to_string(), None)
                 .map_err(|e| ShedError::Transport(e.to_string()))
@@ -4857,17 +4301,11 @@ mod mtls_tests {
     }
     #[async_trait::async_trait]
     impl TokenMinter for FailAfterEnroll {
-        async fn mint(&self, server: &str) -> Result<MintedToken, ShedError> {
-            self.inner.mint(server).await
-        }
-        fn supports_mtls(&self) -> bool {
-            true
-        }
         async fn mint_credential(
             &self,
             server: &str,
             req: &CredentialRequest,
-        ) -> Result<MintedCredential, ShedError> {
+        ) -> Result<MintedCertificate, ShedError> {
             if self.fail.load(Ordering::SeqCst) {
                 self.failed.fetch_add(1, Ordering::SeqCst);
                 return Err(ShedError::Transport(MTLS_MINT_DOWN.into()));
@@ -4876,32 +4314,225 @@ mod mtls_tests {
         }
     }
 
-    /// Records every `mode_changed` event, in order.
-    #[derive(Default)]
-    struct ModeLog(Mutex<Vec<AuthMode>>);
-    impl ModeLog {
-        /// Assert the delivered sequence, waiting for it (bounded) first.
-        ///
-        /// Observer callbacks are delivered off the provider's dispatcher thread
-        /// (token.rs `CredentialEvents`), so they are asynchronous with respect to
-        /// the request that triggered the mint — reading immediately after
-        /// `get()` would race delivery. The wait is the consumer-side shape too:
-        /// a UI learns the flip a beat after the request it rode on.
-        async fn wait_for(&self, expected: &[AuthMode]) {
-            for _ in 0..400 {
-                if self.0.lock().unwrap().len() >= expected.len() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let got = self.0.lock().unwrap().clone();
-            assert_eq!(got, expected, "mode_changed sequence");
-        }
+    fn certified(issued: &IssuedCert) -> Arc<CertifiedKey> {
+        Arc::new(
+            crate::tls::certified_key_from_pem(&issued.cert_pem, &issued.key_pkcs8_der).unwrap(),
+        )
     }
-    impl CredentialObserver for ModeLog {
-        fn on_mode_changed(&self, _server: &str, mode: AuthMode) {
-            self.0.lock().unwrap().push(mode);
+
+    /// Review neon PR3 8: an auth alert sent before the client certificate was presented
+    /// (here, straight after the ClientHello) refuses nothing: no pool is purged, the
+    /// provider keeps its certificate and nothing is minted again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alert_before_the_certificate_was_presented_refuses_nothing() {
+        let (addr, task) = spawn_alert_server(49).await;
+        let minter = CaMinter::new(Arc::new(TestCa::new("shed-ca")));
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = Client::with_provider(
+            format!("https://localhost:{}", addr.port()),
+            "s".into(),
+            Some(format!("sha256:{}", "0".repeat(64))),
+            provider.clone(),
+        )
+        .unwrap();
+        let err = get(&c).await.unwrap_err();
+        task.abort();
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
+        assert!(
+            err.to_string().contains(crate::authfail::UNPRESENTED),
+            "{err}"
+        );
+        assert_eq!(minter.calls(), 1, "nothing minted again");
+        let held = provider.cert_resolver().current().expect("still held");
+        assert!(
+            c.transports.for_cert(&held).unwrap().is_some(),
+            "not refused"
+        );
+    }
+
+    /// Review sol PR3 2b: rustls hands the certificate over at the CertificateRequest,
+    /// before it verifies the server. A certificate alert from a peer that reached the
+    /// CertificateRequest but never proved the pin refuses nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alert_after_the_certificate_request_before_the_pin_refuses_nothing() {
+        let ca = TestCa::new("shed-ca");
+        let (addr, task) = spawn_cert_request_alert_server(ca.server_cert().der, 49).await;
+        let minter = CaMinter::new(Arc::new(TestCa::new("shed-ca")));
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = Client::with_provider(
+            format!("https://localhost:{}", addr.port()),
+            "s".into(),
+            Some(format!("sha256:{}", "0".repeat(64))),
+            provider.clone(),
+        )
+        .unwrap();
+        let err = get(&c).await.unwrap_err();
+        task.abort();
+        assert!(err.to_string().contains("AccessDenied"), "{err}");
+        assert_eq!(minter.calls(), 1, "nothing minted again");
+        let held = provider.cert_resolver().current().expect("still held");
+        assert!(
+            c.transports.for_cert(&held).unwrap().is_some(),
+            "not refused"
+        );
+    }
+
+    /// Review sol PR3 2b, the other side: TLS 1.2 refuses a certificate during the
+    /// connect, after the pin was verified and the certificate sent. That alert is the
+    /// pinned server's refusal, and reads as one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_after_the_pin_and_the_certificate_is_a_refusal() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_mtls_server(&ca, TlsVersion::V12, false).await;
+        let foreign = TestCa::new("other-ca");
+        let refused = certified(&foreign.client_cert("SHA256:foreign", "control", valid_window()));
+        let http = crate::tls::presenting_client_builder(&srv.pin, refused)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = http
+            .get(format!("{}/api/info", srv.base_url()))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = crate::authfail::flatten(&err);
+        assert!(shown.contains("UnknownCA"), "{shown}");
+        assert!(crate::authfail::is_auth_shaped_message(&shown), "{shown}");
+    }
+
+    /// Review sol PR3 2a: a leaf whose NotAfter falls within the handshake's bound is
+    /// not presented: rustls would send it only after the server's Finished.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_expiring_within_the_handshake_bound_is_not_presented() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                allow_unauthenticated: true,
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let now = std::time::SystemTime::now();
+        let window = (
+            now - Duration::from_secs(3600),
+            now + Duration::from_secs(5),
+        );
+        let soon = certified(&ca.client_cert("SHA256:client-1", "control", window));
+        let http = crate::tls::presenting_client_builder(&srv.pin, soon)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = http
+            .get(format!("{}/api/info", srv.base_url()))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = crate::authfail::flatten(&err);
+        assert!(shown.contains("so none was presented"), "{shown}");
+        assert_eq!(srv.request_count(), 0, "nothing was sent");
+    }
+
+    /// Review neon PR3 4a: a leaf past its NotAfter is not presented, whenever the
+    /// handshake happens: the connection is closed with nothing sent (Go's
+    /// `GetClientCertificate`). The server here would take a connection with no
+    /// certificate, so only the client's refusal ends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_leaf_past_its_not_after_is_not_presented_at_the_handshake() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                allow_unauthenticated: true,
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let expired = certified(&ca.client_cert("SHA256:client-1", "control", expired_window()));
+        let http = crate::tls::presenting_client_builder(&srv.pin, expired)
+            .unwrap()
+            .build()
+            .unwrap();
+        let err = http
+            .get(format!("{}/api/info", srv.base_url()))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = crate::authfail::flatten(&err);
+        assert!(shown.contains("so none was presented"), "{shown}");
+        assert_eq!(srv.request_count(), 0, "nothing was sent");
+    }
+
+    /// Review neon PR3 4b: the connect and the TLS handshake are bounded at
+    /// [`crate::tls::CONNECT_TIMEOUT`], with no request timeout set: a server that takes
+    /// the TCP connection and stalls the handshake is given up on then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_handshake_is_given_up_at_the_connect_timeout() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                handshake_delay: Duration::from_secs(60),
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let held = certified(&ca.client_cert("SHA256:client-1", "control", valid_window()));
+        let http = crate::tls::presenting_client_builder(&srv.pin, held)
+            .unwrap()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(30),
+            http.get(format!("{}/api/info", srv.base_url())).send(),
+        )
+        .await
+        .expect("the handshake is bounded");
+        let took = started.elapsed();
+        assert!(sent.unwrap_err().is_timeout());
+        assert!(took >= crate::tls::CONNECT_TIMEOUT, "{took:?}");
+        assert!(
+            took < crate::tls::CONNECT_TIMEOUT + Duration::from_secs(5),
+            "{took:?}"
+        );
+        assert_eq!(srv.accept_count(), 1);
+    }
+
+    /// Review neon PR3 4c: a refusal is remembered by the leaf's SHA-256, so the same
+    /// certificate built again is still refused, until the leaf's NotAfter.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_certificate_is_known_by_its_leaf_not_its_pointer() {
+        let ca = TestCa::new("shed-ca");
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = CaMinter::new(Arc::new(TestCa::new("shed-ca")));
+        let c = client_for(
+            &srv,
+            Arc::new(ControlTokenProvider::new("s".into(), minter)),
+        );
+        let issued = ca.client_cert("SHA256:client-1", "control", valid_window());
+        let (refused, again) = (certified(&issued), certified(&issued));
+        c.transports.purge(&refused);
+        assert!(
+            c.transports.for_cert(&again).unwrap().is_none(),
+            "the same leaf, another key object"
+        );
+        // Review sol PR3 3: however many others are refused after it, an unexpired
+        // refusal is kept; an expired one is let go at the next refusal.
+        let gone = certified(&ca.client_cert("SHA256:gone", "control", expired_window()));
+        c.transports.purge(&gone);
+        for i in 0..100 {
+            let other = ca.client_cert(&format!("SHA256:other-{i}"), "control", valid_window());
+            c.transports.purge(&certified(&other));
         }
+        assert!(
+            c.transports.for_cert(&again).unwrap().is_none(),
+            "still refused while unexpired"
+        );
+        assert!(
+            c.transports.for_cert(&gone).unwrap().is_some(),
+            "an expired refusal is let go"
+        );
     }
 
     /// No request follows a redirect (plan 037 A25, as the CLI's `RefuseRedirects`): a
@@ -4927,14 +4558,7 @@ mod mtls_tests {
             },
         )
         .await;
-        let c = Client::new(
-            srv.base_url(),
-            "s".into(),
-            String::new(),
-            Some(srv.pin.clone()),
-            None,
-        )
-        .unwrap();
+        let c = Client::new(srv.base_url(), "s".into(), Some(srv.pin.clone()), None).unwrap();
         match c.info().await {
             Err(ShedError::BadStatus(302)) => {}
             other => panic!("want the 302 as the answer, got {other:?}"),
@@ -4949,6 +4573,14 @@ mod mtls_tests {
             0,
             "the listener the redirect named saw no connection"
         );
+    }
+
+    /// The real clock, in unix seconds: the test certificates' validity is real time.
+    fn default_unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
     }
 
     fn client_for(srv: &TlsServer, provider: Arc<ControlTokenProvider>) -> Client {
@@ -5004,115 +4636,226 @@ mod mtls_tests {
         let csrs = minter.csrs();
         assert_eq!(csrs.len(), 1);
         assert_eq!(BASE64.decode(csrs[0].as_bytes()).unwrap()[0], 0x30);
-        // The provider reports the adopted shape, and no bearer is ever sent.
+        // The provider holds the adopted certificate and presents it.
         let cred = provider.credential().await.unwrap();
-        assert_eq!(cred.mode, Some(AuthMode::Mtls));
-        assert_eq!(cred.bearer_token(), None);
+        assert!(cred.usable());
         assert!(provider.cert_resolver().current().is_some());
     }
 
-    // (b) ROTATION: serial A → serial B across a forced reconnect, on the SAME
-    // reqwest::Client instance (plan 001 D5's rotation acceptance test).
+    // (b) ROTATION on a KEEP-ALIVE server (plan 047 U1, review sol 3 / neon 2): after
+    // serial A → serial B, no request rides a connection A authenticated, though the
+    // server keeps A's connection open, and every clone of the client uses B's pool.
+    //
+    // The server authorizes only B once the rotation lands: a request that rode A's
+    // pooled connection would be refused with a 401 and cost a re-mint.
     #[tokio::test(flavor = "multi_thread")]
-    async fn rotation_presents_the_new_certificate_without_rebuilding_the_transport() {
+    async fn rotation_uses_the_new_certificates_pool_on_every_clone() {
         let ca = Arc::new(TestCa::new("shed-ca"));
-        // close_after_each: the server drops the connection after each response,
-        // so request #2 must re-handshake — the "forced reconnect" the AC names.
-        let srv = spawn_mtls_server(&ca, TlsVersion::Any, true).await;
+        let srv = spawn_flip_server(
+            &ca,
+            ServerAuthMode::MtlsAllow(vec!["SHA256:client-1".into()]),
+            false, // keep-alive: A's connection stays open and pooled
+        )
+        .await;
         let minter = CaMinter::new(ca.clone());
         let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
         let c = client_for(&srv, provider.clone());
+        let clone = c.clone();
 
-        let transport_before = c.transport_id();
         get(&c).await.unwrap();
         let cert_a = provider.cert_resolver().current().unwrap();
 
-        // Rotate: the credential is refused / near expiry → one re-mint.
-        //
-        // This is the test that caught TLS 1.3 session RESUMPTION silently
-        // re-presenting the OLD identity — see the resumption note in
-        // `tls::pinned_client_config_with_client_auth`. Without that fix the
-        // server below sees `client-1` twice.
+        // Rotate. This is also the test that caught TLS 1.3 session RESUMPTION
+        // silently re-presenting the OLD identity (see the resumption note in
+        // `tls::presenting_client_builder`): without that, the server sees
+        // `client-1` twice.
         provider.invalidate().await;
+        srv.set_mode(ServerAuthMode::MtlsAllow(vec!["SHA256:client-2".into()]));
         get(&c).await.unwrap();
         let cert_b = provider.cert_resolver().current().unwrap();
-
-        assert_eq!(
-            c.transport_id(),
-            transport_before,
-            "rotation must not rebuild the reqwest::Client"
-        );
-        assert!(
-            !Arc::ptr_eq(&cert_a, &cert_b),
-            "the resolver must hold a NEW certified key"
-        );
-        assert_eq!(minter.calls(), 2);
+        assert!(!Arc::ptr_eq(&cert_a, &cert_b), "a NEW certified key");
+        assert_eq!(minter.calls(), 2, "one rotation, and no 401 re-mint");
         assert_eq!(minter.csrs().len(), 2, "each renewal generates a fresh CSR");
         assert_ne!(minter.csrs()[0], minter.csrs()[1], "fresh keypair per mint");
-        // Two handshakes, serial A then serial B — the server saw the rotation.
-        assert_eq!(srv.handshake_count(), 2);
+
+        // A clone made BEFORE the rotation rides B's pool too: no new dial, no 401.
+        get(&clone).await.unwrap();
+        get(&c.clone()).await.unwrap();
+        assert_eq!(minter.calls(), 2, "no clone rode A's connection");
         assert_eq!(
             srv.client_cns(),
-            vec!["SHA256:client-1".to_string(), "SHA256:client-2".to_string()]
+            vec!["SHA256:client-1".to_string(), "SHA256:client-2".to_string()],
+            "one handshake per certificate, shared by every clone"
+        );
+        assert!(
+            c.pooled().last().is_some_and(|k| Arc::ptr_eq(k, &cert_b)),
+            "B's pool is the most recent"
         );
     }
 
-    // (c) MODE FLIP, both directions, on one transport: mtls → token → mtls, each
-    // flip driven only by the server's answer and recovered by a single silent
-    // re-mint (plan 001 D5's migration story).
+    // (c) Plan 047 U1: an mtls client never sends a request without a
+    // certificate. A first mint that fails leaves nothing held, so the request is
+    // the mint's error and the listener sees no connection at all — for a JSON
+    // request and for the create stream alike.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_server_mode_flip_never_rebuilds_the_client() {
+    async fn a_failed_first_mint_sends_nothing() {
         let ca = Arc::new(TestCa::new("shed-ca"));
-        let srv = spawn_flip_server(&ca, ServerAuthMode::Mtls, true).await;
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = FailAfterEnroll::new(CaMinter::new(ca.clone()));
+        minter.set_fail();
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = client_for(&srv, provider);
+
+        let err = get(&c).await.unwrap_err();
+        assert!(err.to_string().contains(MTLS_MINT_DOWN), "{err}");
+
+        let sink = Arc::new(CreateLog::default());
+        let req = CreateShedRequest {
+            name: "x".into(),
+            ..Default::default()
+        };
+        c.create_shed(&req, sink.as_ref()).await;
+        let error = sink.error.lock().unwrap().clone();
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains(MTLS_MINT_DOWN)),
+            "{error:?}"
+        );
+
+        assert_eq!(srv.accept_count(), 0, "nothing was dialled");
+        assert_eq!(minter.failed_calls(), 2, "one mint attempt per request");
+    }
+
+    // (c2) The retry is skipped when the re-mint returns the rejected
+    // certificate's identity (its serial) again — a guaranteed second rejection —
+    // and the must-mint flag is re-armed, so the rejected credential is never
+    // served afterwards.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_re_mint_with_the_same_serial_is_not_retried() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_flip_server(&ca, ServerAuthMode::MtlsAllow(Vec::new()), true).await;
         let minter = CaMinter::new(ca.clone());
-        let log = Arc::new(ModeLog::default());
-        let provider = Arc::new(
-            ControlTokenProvider::new("s".into(), minter.clone())
-                .with_observer(log.clone() as Arc<dyn CredentialObserver>),
-        );
+        minter.set_issue(Issue::SameSerial);
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
         let c = client_for(&srv, provider.clone());
-        let resolver = provider.cert_resolver();
 
-        // Phase 1 — mtls: the certificate authorizes the request.
-        get(&c).await.unwrap();
-        log.wait_for(&[AuthMode::Mtls]).await;
-        assert!(provider.cert_resolver().current().is_some());
-
-        // Phase 2 — the operator flips the server to token mode. The next request
-        // still presents the (now meaningless) certificate, gets a 401, and the
-        // client re-mints, adopts the token, and retries — all silently.
-        srv.set_mode(ServerAuthMode::Token("tok-flip".into()));
-        minter.set_issue(Issue::Token("tok-flip".into()));
-        get(&c).await.unwrap();
-        log.wait_for(&[AuthMode::Mtls, AuthMode::Token]).await;
+        let err = get(&c).await.unwrap_err();
+        assert!(
+            matches!(err, ShedError::BadStatus(401)),
+            "the refusal, not a retry: {err:?}"
+        );
+        assert_eq!(minter.calls(), 2, "the first mint and the one re-mint");
         assert_eq!(
-            provider.credential().await.unwrap().bearer_token(),
-            Some("tok-flip")
+            srv.accept_count(),
+            1,
+            "the re-minted serial was not sent again"
         );
         assert!(
-            provider.cert_resolver().current().is_none(),
-            "the stale certificate must be withdrawn from the transport"
+            provider.surviving_credential().await.is_none(),
+            "the same-serial re-mint is invalidated again, never served"
         );
+    }
 
-        // Phase 3 — and back again.
-        srv.set_mode(ServerAuthMode::Mtls);
-        minter.set_issue(Issue::Certificate);
-        get(&c).await.unwrap();
-        log.wait_for(&[AuthMode::Mtls, AuthMode::Token, AuthMode::Mtls])
-            .await;
-        assert!(provider.cert_resolver().current().is_some());
+    // Plan 047 U1, the dispatch check (review O2): a certificate withdrawn between the
+    // resolution and the send (a concurrent refusal's invalidation) is resolved once
+    // more; with nothing to present after that, nothing is dialled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_certificate_withdrawn_before_dispatch_is_resolved_again_or_nothing_is_sent() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, true).await;
+        let minter = FailAfterEnroll::new(CaMinter::new(ca.clone()));
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = client_for(&srv, provider.clone());
+        let url = c.build_url(&["api", "info"], &[]).unwrap();
 
-        // The flip is invisible ABOVE this client, which is what D5 asks for: the
-        // same `Client`, the same provider, the same resolver handle carried the
-        // whole mtls → token → mtls journey, and nothing had to be reconstructed
-        // by a caller. The connection POOL is a different matter — each flip has a
-        // certificate on one side of it, and a pool cannot carry one (see
-        // `Client::recycle_transport`), so it is purged rather than reused.
+        // A re-mint that works: the request goes out, with the fresh certificate.
+        let Ok(resolved) = c.credential().await else {
+            panic!("the first mint resolves");
+        };
+        provider.invalidate().await;
+        assert!(provider.cert_resolver().current().is_none());
+        let sent = c
+            .send_authed(GET_TIMEOUT, resolved, |h| h.get(url.clone()))
+            .await
+            .unwrap();
+        assert_eq!(sent.resp.status().as_u16(), 200);
+        drop(sent);
+        assert_eq!(srv.accept_count(), 1);
+        assert_eq!(srv.client_cns(), vec!["SHA256:client-2".to_string()]);
+
+        // One that fails: the request is the error, and nothing is dialled.
+        let Ok(resolved) = c.credential().await else {
+            panic!("the held certificate resolves");
+        };
+        minter.set_fail();
+        provider.invalidate().await;
+        let err = c
+            .send_authed(GET_TIMEOUT, resolved, |h| h.get(url.clone()))
+            .await
+            .err()
+            .expect("not sent");
+        assert!(err.to_string().contains(MTLS_MINT_DOWN), "{err}");
+        assert!(!err.sent, "refused before anything was dialled");
+        assert_eq!(srv.accept_count(), 1, "nothing more was dialled");
+    }
+
+    // Review CR6: an extend whose mint fails with nothing held sent nothing, so its
+    // outcome is definite (never `unresolved`), after one mint attempt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extend_whose_mint_fails_sent_nothing_and_is_not_unresolved() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = FailAfterEnroll::new(CaMinter::new(ca.clone()));
+        minter.set_fail();
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = client_for(&srv, provider);
+
+        let out = c.extend_with("box", 2, "req-1", Duration::ZERO).await;
+        let Err(failure) = &out.result else {
+            panic!("the mint failed: {:?}", out.result);
+        };
         assert!(
-            Arc::ptr_eq(&provider.cert_resolver(), &resolver),
-            "the flip must be a write through the SAME resolver, not a new one"
+            format!("{failure:?}").contains(MTLS_MINT_DOWN),
+            "{failure:?}"
         );
-        assert_eq!(minter.calls(), 3, "one mint per flip, no retry storms");
+        assert!(!out.unresolved, "nothing was sent, so nothing is unknown");
+        assert_eq!(minter.failed_calls(), 1, "not tried again");
+        assert_eq!(srv.accept_count(), 0, "nothing was dialled");
+    }
+
+    // Review neon 6: a refusal made inside the send path before anything was dialled
+    // (here, a certificate that expired after the extend resolved it) is not a send
+    // whose outcome is unknown: not sent again, and not unresolved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_extend_refused_before_the_send_is_not_unresolved() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = CaMinter::new(ca.clone());
+        let start = default_unix_now();
+        // The extend's resolution reads the clock once; every later read is past the
+        // leaf's NotAfter, so the send path's check refuses it.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let provider = Arc::new(
+            ControlTokenProvider::new("s".into(), minter.clone()).with_now(move || {
+                match counted.fetch_add(1, Ordering::SeqCst) {
+                    0 => start,
+                    _ => start + 2 * 3600,
+                }
+            }),
+        );
+        let c = client_for(&srv, provider);
+
+        let out = c.extend_with("box", 2, "req-1", Duration::ZERO).await;
+        let Err(failure) = &out.result else {
+            panic!("refused before the send: {:?}", out.result);
+        };
+        assert!(
+            format!("{failure:?}").contains("has expired"),
+            "{failure:?}"
+        );
+        assert!(!out.unresolved, "nothing was sent, so nothing is unknown");
+        assert_eq!(minter.calls(), 1, "not tried again");
+        assert_eq!(srv.accept_count(), 0, "nothing was dialled");
     }
 
     // (b2) The POOLED path, which is the one that actually bites: a keep-alive
@@ -5150,10 +4893,10 @@ mod mtls_tests {
         let minter = CaMinter::new(ca.clone());
         let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
         let c = client_for(&srv, provider.clone());
-        let transport = c.transport_id();
 
         get(&c).await.unwrap();
         assert_eq!(srv.handshake_count(), 1);
+        let cert_a = provider.cert_resolver().current().unwrap();
 
         // The SSH key leaves the allowlist: the certificate this connection
         // presented is refused from now on, and only the NEXT one is accepted.
@@ -5187,9 +4930,8 @@ mod mtls_tests {
             cns[1..].iter().all(|cn| cn == "SHA256:client-2"),
             "every handshake after the re-mint carries the NEW identity: {cns:?}"
         );
-        assert_ne!(
-            c.transport_id(),
-            transport,
+        assert!(
+            !c.pooled().iter().any(|k| Arc::ptr_eq(k, &cert_a)),
             "the pool that held the refused connection must be gone, not reused"
         );
 
@@ -5283,16 +5025,16 @@ mod mtls_tests {
     }
 
     /// A listener that refuses the FIRST certificate at the TLS layer: the mint
-    /// hands out an expired certificate, so the rejection arrives as a
-    /// `CertificateExpired` alert with no HTTP response at all — the shape the
+    /// hands out a certificate another CA signed, so the rejection arrives as an
+    /// `UnknownCA` alert with no HTTP response at all — the shape the
     /// streams used to flatten and give up on.
     async fn tls_alert_setup() -> (TlsServer, Arc<CaMinter>, Arc<ControlTokenProvider>) {
         let ca = Arc::new(TestCa::new("shed-ca"));
         let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
         let minter = CaMinter::new(ca.clone());
-        minter.set_issue(Issue::ExpiredCertificate);
+        minter.set_issue(Issue::OtherCa);
         let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
-        // Enroll NOW, while the mint is the expired one, so the credential the
+        // Enroll NOW, while the mint is the other CA's, so the credential the
         // stream goes out with is already the doomed one. From here the minter
         // issues valid certificates, so the re-mint can recover.
         provider.credential().await.unwrap();
@@ -5386,21 +5128,12 @@ mod mtls_tests {
         assert_eq!(minter.calls(), 2, "exactly one re-mint");
     }
 
-    // ---- The capture/transmit race (FIX 3) ----
+    // ---- A stale capture ----
     //
-    // `send_authed` pins the credential it puts in the HEADER, but reqwest gives
-    // no per-request TLS control: the resolver is read live during the handshake,
-    // so a mint that lands between the capture and the dial means the request goes
-    // out as credential N+1 while having recorded N. (A pooled connection is the
-    // same problem in a different order — it presents whatever was current when it
-    // was dialed.)
-    //
-    // Reproduced deterministically, with no timing at all: `send_authed` takes the
-    // captured credential as an argument, so the test hands it a STALE one while
-    // the provider holds a newer one — exactly the state the race produces.
-    // Attributing the failure to the capture would dismiss it as "stale, we
-    // already rotated past that", invalidate nothing, and re-send the credential
-    // the server just refused.
+    // A request resolves credential N, and a concurrent mint moves the provider to
+    // N+1 before it is sent. Each certificate has a transport of its own, so the
+    // capture would present N exactly; it is resolved again before the send instead
+    // (N is no longer held), and the refusal of N+1 it then gets is acted on.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_capture_still_invalidates_and_recovers() {
         let ca = Arc::new(TestCa::new("shed-ca"));
@@ -5415,10 +5148,12 @@ mod mtls_tests {
         let c = client_for(&srv, provider.clone());
 
         // Credential N (client-1) is captured...
-        let captured = provider.credential().await.unwrap();
-        assert_eq!(captured.cert_serial, "1");
-        // ...and a concurrent mint moves the provider (and the resolver the
-        // handshake reads) to N+1 (client-2) before this request is dialed.
+        let Ok(captured) = provider.credential_checked().await else {
+            panic!("the first mint resolves");
+        };
+        assert_eq!(captured.cred.cert_serial, "1");
+        // ...and a concurrent mint moves the provider to N+1 (client-2) before this
+        // request is dialed.
         provider.invalidate().await;
         let current = provider.credential().await.unwrap();
         assert_eq!(current.cert_serial, "2");
@@ -5445,64 +5180,200 @@ mod mtls_tests {
         );
     }
 
-    // ---- mtls half of the C2(i) contract ----
+    // ---- A renewal that fails (plan 047 U1, review sol 2 / neon 1) ----
     //
-    // The token half (`http::tests::a_surviving_credential_is_presented_when_the
-    // _mint_fails`) proves the survivor goes out in a header; this proves the
-    // same for the credential that travels in the HANDSHAKE. The armed
-    // certificate outlives a failed re-mint (the provider's cache and the
-    // resolver are both untouched by a mint failure), so the request proceeds
-    // presenting it rather than failing with the mint error — Go's
-    // "presenting something the server might still accept beats presenting
-    // nothing" (`66abaa9`).
+    // A certificate still valid is kept and presented when its proactive renewal
+    // fails (Go's "presenting something the server might still accept beats presenting
+    // nothing", `66abaa9`). One past its expiry is not presented, whatever the failure
+    // was: the request is the mint's error and nothing is dialled. The expiry that
+    // counts is the leaf's own NotAfter: the bundle here says 2036, the leaf an hour
+    // from now.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_armed_certificate_is_still_presented_when_the_re_mint_fails() {
+    async fn a_valid_certificate_survives_a_failed_renewal_and_an_expired_one_is_not_sent() {
         let ca = Arc::new(TestCa::new("shed-ca"));
-        // close_after_each: request #2 must re-handshake, so what it presents is
-        // observable rather than inherited from a pooled connection.
-        let srv = spawn_mtls_server(&ca, TlsVersion::Any, true).await;
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
         let minter = FailAfterEnroll::new(CaMinter::new(ca.clone()));
-        let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let start = default_unix_now();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(start));
+        let ticking = clock.clone();
+        let provider = Arc::new(
+            ControlTokenProvider::new("s".into(), minter.clone())
+                .with_now(move || ticking.load(Ordering::SeqCst))
+                // Every request is inside the renewal window of the 2036 bundle.
+                .with_refresh_window(Duration::from_secs(20 * 365 * 86_400)),
+        );
+        let c = client_for(&srv, provider.clone());
+        get(&c).await.unwrap(); // enrolled as client-1
+        minter.set_fail();
+
+        // Still valid: the renewal fails, the certificate is presented.
+        get(&c)
+            .await
+            .expect("a still-valid certificate is kept when its renewal fails");
+        assert_eq!(minter.failed_calls(), 1, "the renewal was attempted, once");
+        assert_eq!(srv.client_cns(), vec!["SHA256:client-1".to_string()]);
+        let accepted = srv.accept_count();
+
+        // Past the leaf's NotAfter (an hour from `start`), the bundle's 2036 aside:
+        // the mint fails and there is no survivor, so nothing is dialled.
+        clock.store(start + 2 * 3600, Ordering::SeqCst);
+        let err = get(&c).await.unwrap_err();
+        assert!(err.to_string().contains(MTLS_MINT_DOWN), "{err}");
+        assert_eq!(srv.accept_count(), accepted, "nothing was dialled");
+        assert!(
+            c.credential().await.is_err(),
+            "an expired certificate is no survivor"
+        );
+        assert!(provider.surviving_credential().await.is_none());
+    }
+
+    // Plan 047 U1, before every send: a certificate that expires between its resolution
+    // and the send is not sent, and the failure says nothing was sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_certificate_that_expires_before_the_send_is_not_sent() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = CaMinter::new(ca.clone());
+        let start = default_unix_now();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(start));
         let ticking = clock.clone();
         let provider = Arc::new(
             ControlTokenProvider::new("s".into(), minter.clone())
                 .with_now(move || ticking.load(Ordering::SeqCst)),
         );
         let c = client_for(&srv, provider.clone());
-        get(&c).await.unwrap(); // enrolled as client-1, certificate armed
-
-        // The clock moves past the certificate's expiry, so the next resolution
-        // MUST mint — and the broker can no longer mint one.
-        clock.store(4_000_000_000, Ordering::SeqCst);
-        minter.set_fail();
-
-        get(&c)
+        let url = c.build_url(&["api", "info"], &[]).unwrap();
+        let Ok(resolved) = c.credential().await else {
+            panic!("the first mint resolves");
+        };
+        clock.store(start + 2 * 3600, Ordering::SeqCst);
+        let err = c
+            .send_authed(GET_TIMEOUT, resolved, |h| h.get(url.clone()))
             .await
-            .expect("the surviving certificate must still be presented");
-        assert_eq!(minter.failed_calls(), 1, "the re-mint was attempted, once");
+            .err()
+            .expect("not sent");
+        assert!(!err.sent, "refused before anything was dialled");
+        assert!(err.to_string().contains("has expired"), "{err}");
+        assert_eq!(srv.accept_count(), 0, "nothing was dialled");
+    }
+
+    // Plan 047 U1, at adoption: a leaf already past its NotAfter is refused, whatever
+    // the bundle's `expires_at` says, and nothing is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_leaf_is_refused_at_adoption() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_mtls_server(&ca, TlsVersion::Any, false).await;
+        let minter = CaMinter::new(ca.clone());
+        minter.set_issue(Issue::ExpiredCertificate);
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = client_for(&srv, provider.clone());
+
+        let err = get(&c).await.unwrap_err();
+        assert!(err.to_string().contains("already expired"), "{err}");
+        assert!(provider.cert_resolver().current().is_none(), "nothing held");
+        assert_eq!(srv.accept_count(), 0, "nothing was dialled");
+    }
+
+    // Plan 047 U1, review sol 4 / neon 4: a retry the server refuses too is not retried
+    // again, and neither the provider nor the pool keeps its certificate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_retry_is_dropped_from_the_provider_and_the_pool() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_flip_server(&ca, ServerAuthMode::MtlsAllow(Vec::new()), false).await;
+        let minter = CaMinter::new(ca.clone());
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = client_for(&srv, provider.clone());
+
+        let err = get(&c).await.unwrap_err();
+        assert!(matches!(err, ShedError::BadStatus(401)), "{err:?}");
         assert_eq!(
-            srv.client_cns(),
-            vec!["SHA256:client-1".to_string(), "SHA256:client-1".to_string()],
-            "the second handshake presented the surviving certificate"
+            minter.calls(),
+            2,
+            "the first mint and one re-mint, no third"
         );
         assert!(
-            provider.cert_resolver().current().is_some(),
-            "a failed mint must not withdraw the armed identity"
+            provider.cert_resolver().current().is_none(),
+            "the refused retry's certificate is not held"
         );
-        // And the resolution HANDS BACK that identity rather than a bare `None`:
-        // the request captures it, so a rejection of the surviving certificate is
-        // attributed and invalidated like any other. (Before C2(i) this resolved
-        // to `None` — the certificate went out via the resolver with the request
-        // believing it carried nothing.) The mint error rides along with it.
-        let resolved = c.credential().await;
-        let presented = resolved.cred.expect("something to present");
-        assert_eq!(presented.mode, Some(AuthMode::Mtls));
-        assert_eq!(presented.cert_serial, "1");
+        assert!(provider.surviving_credential().await.is_none());
+        assert!(c.pooled().is_empty(), "no pool keeps a refused certificate");
+
+        // The next request mints again rather than presenting the refused one.
+        let _ = get(&c).await;
+        assert_eq!(minter.calls(), 4);
+    }
+
+    // Review neon r2 3: two callers share a client. B resolved C1 and passed the held
+    // check when A sent with C1, was refused and moved to C2. B's pool for C1 is never
+    // built again; B is answered with C2 instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_certificates_pool_is_never_rebuilt() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_flip_server(
+            &ca,
+            ServerAuthMode::MtlsAllow(vec!["SHA256:client-2".into()]),
+            false,
+        )
+        .await;
+        let minter = CaMinter::new(ca.clone());
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let a = client_for(&srv, provider.clone());
+        let b = a.clone();
+        let Ok(c1) = provider.credential_checked().await else {
+            panic!("the first mint resolves");
+        };
+
+        get(&a).await.unwrap();
+        assert_eq!(minter.calls(), 2, "A was refused C1 and moved to C2");
+        let refused = |c: &Client| c.pooled().iter().any(|k| Arc::ptr_eq(k, &c1.certified));
+        assert!(!refused(&b));
+
+        // B, past its held check with C1: nothing builds C1's pool again.
+        let err = b.presenting(&provider, &c1).unwrap_err();
+        assert!(!err.sent);
+        assert!(b.transports.for_cert(&c1.certified).unwrap().is_none());
+        assert!(!refused(&b), "C1's pool is not rebuilt");
+
+        // B's send from its C1 resolution goes out with C2.
+        let url = b.build_url(&["api", "info"], &[]).unwrap();
+        let sent = b
+            .send_authed(GET_TIMEOUT, Resolution::presenting(c1.clone()), |http| {
+                http.get(url.clone()).timeout(GET_TIMEOUT)
+            })
+            .await
+            .unwrap();
+        assert_eq!(sent.resp.status().as_u16(), 200);
+        assert_eq!(minter.calls(), 2);
+        assert!(!refused(&b));
+    }
+
+    // Plan 047 U1, review sol 1 / neon 3: a connection carries HTTP only after the
+    // pinned server asked for the client certificate and got it. A pinned server that
+    // does no client authentication receives no request at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pinned_server_that_does_not_ask_for_the_certificate_receives_nothing() {
+        let ca = Arc::new(TestCa::new("shed-ca"));
+        let srv = spawn_server(
+            &ca,
+            ServerOpts {
+                no_client_auth: true,
+                ..ServerOpts::default()
+            },
+        )
+        .await;
+        let minter = CaMinter::new(ca.clone());
+        let provider = Arc::new(ControlTokenProvider::new("s".into(), minter.clone()));
+        let c = client_for(&srv, provider.clone());
+
+        let err = get(&c).await.unwrap_err();
         assert!(
-            resolved.mint_error.is_some(),
-            "the failed mint is carried alongside the survivor"
+            err.to_string()
+                .contains("did not ask for this client's certificate"),
+            "{err}"
         );
-        assert_eq!(minter.failed_calls(), 2, "one attempt per resolution");
+        assert!(srv.accept_count() >= 1, "the server was reached");
+        assert_eq!(srv.request_count(), 0, "no request was written");
+        assert_eq!(minter.calls(), 1, "not a refusal: nothing to re-mint");
     }
 
     // The pool purge is driven by the INVALIDATION, not by a successful re-mint.
@@ -5526,7 +5397,7 @@ mod mtls_tests {
         let c = client_for(&srv, provider.clone());
 
         get(&c).await.unwrap(); // enrolled as client-1, connection pooled
-        let poisoned_pool = c.transport_id();
+        assert_eq!(c.pooled().len(), 1);
 
         // The identity is revoked AND the broker can no longer mint.
         srv.set_mode(ServerAuthMode::MtlsAllow(vec!["SHA256:client-2".into()]));
@@ -5538,9 +5409,8 @@ mod mtls_tests {
             msg.contains(MTLS_MINT_DOWN),
             "the failed re-mint is what the caller hears about: {err:?}"
         );
-        assert_ne!(
-            c.transport_id(),
-            poisoned_pool,
+        assert!(
+            c.pooled().is_empty(),
             "the pool holding the refused identity must be gone, re-mint or not"
         );
         assert!(
@@ -5560,22 +5430,16 @@ mod mtls_tests {
         let c = client_for(&srv, provider.clone());
 
         let err = get_stable(&c).await.unwrap_err();
-        // Nothing usable was ever installed, so the request goes out with no
-        // certificate and the listener refuses it inside the handshake — and the
-        // error the caller sees names WHY there was nothing to present, with the
-        // TLS refusal as context. (It used to report only the listener's generic
-        // `CertificateRequired` alert: the C2(i) swallow.)
+        // Nothing usable was ever adopted, so nothing is sent (plan 047 U1): the
+        // error the caller sees is WHY there is nothing to present, and the listener
+        // sees no connection at all.
         assert!(provider.cert_resolver().current().is_none());
         let msg = err.to_string();
         assert!(
             msg.contains("minted client certificate unusable"),
             "the adoption failure must lead: {err:?}"
         );
-        assert_eq!(
-            srv.handshake_count(),
-            0,
-            "no handshake COMPLETED — the listener requires a certificate"
-        );
+        assert_eq!(srv.accept_count(), 0, "nothing was dialled");
         assert!(provider.credential().await.is_err());
     }
 
@@ -5607,37 +5471,31 @@ mod mtls_tests {
 
     #[async_trait::async_trait]
     impl TokenMinter for UserCaMinter {
-        async fn mint(&self, _server: &str) -> Result<MintedToken, ShedError> {
-            unreachable!("an mtls-capable minter is driven through mint_credential")
-        }
-        fn supports_mtls(&self) -> bool {
-            true
-        }
         async fn mint_credential(
             &self,
             _server: &str,
             req: &CredentialRequest,
-        ) -> Result<MintedCredential, ShedError> {
+        ) -> Result<MintedCertificate, ShedError> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            let der = BASE64
-                .decode(req.csr_base64().expect("a CSR").as_bytes())
-                .unwrap();
+            let der = BASE64.decode(req.csr_base64().as_bytes()).unwrap();
             let user = self.user.lock().unwrap().clone();
             let (pem, serial) = self.ca.sign_csr_for(
                 &der,
                 &format!("SHA256:client-{n}"),
                 "control",
                 n as u64,
-                valid_window(),
+                // The leaf ends when the bundle says (the tests' clocks run there).
+                (
+                    std::time::SystemTime::now() - Duration::from_secs(3600),
+                    std::time::UNIX_EPOCH + Duration::from_secs(4_102_444_800),
+                ),
                 &user,
             );
-            Ok(MintedCredential::Certificate(
-                crate::token::MintedCertificate {
-                    cert_pem: pem,
-                    serial,
-                    expires_at_unix: Some(4_102_444_800),
-                },
-            ))
+            Ok(MintedCertificate {
+                cert_pem: pem,
+                serial,
+                expires_at_unix: Some(4_102_444_800),
+            })
         }
     }
 

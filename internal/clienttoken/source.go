@@ -1,21 +1,17 @@
 // Package clienttoken holds the credential a shed client presents to a
 // shed-server and transparently re-mints it. It is shared by every in-tree
-// client that talks to a secure server: the CLI API client and the tunnel
-// Connect client.
+// client that talks to a server: the CLI API client and the tunnel Connect
+// client.
 //
-// A Source is a two-state machine over the shapes a shed-server issues:
+// A stored entry has exactly two usable modes (config.ServerEntry.Mode), and a
+// Source serves each:
 //
-//	token(bearer, expiry)     — auth.mode: token (and legacy/open servers)
-//	mtls(certificate, expiry) — auth.mode: mtls
+//	mtls — a client certificate, enrolled over SSH and re-minted near expiry
+//	       (New); a request is never dispatched without one (Ready).
+//	open — nothing at all, never minted (None).
 //
-// Which state it is in is decided by the SERVER, at each bootstrap, not by
-// local configuration: the injected refresh callback returns whichever
-// Credential the server minted, and the Source adopts it. An operator flipping
-// a server between token and mtls therefore does not require clients to be
-// reconfigured — the next re-mint moves the Source (and, above it, the stored
-// config entry) to the other state. That is why refresh returns a Credential
-// and not a token string, and why the transport above never branches on the
-// state it *expects* to be in.
+// An entry with any other mode is refused before a Source is built for it
+// (Refused).
 //
 // Refresh is proactive (before expiry) and reactive (on an auth-shaped
 // failure), generation-aware, and coalesced so concurrent callers mint at most
@@ -36,12 +32,10 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// Credential modes. They mirror the server's config.AuthMode* / sdk.AuthMode*
-// literals for the two shapes a bootstrap can return.
-const (
-	ModeToken = "token"
-	ModeMTLS  = "mtls"
-)
+// ModeMTLS is the mode of a client-certificate credential. It mirrors the
+// server's config.AuthModeMTLS / sdk.AuthModeMTLS literal, the one shape a
+// bootstrap returns.
+const ModeMTLS = "mtls"
 
 // RefreshWindow is how long before expiry a credential is proactively re-minted
 // by EnsureFresh, so a request never races the expiry. It is a fixed threshold,
@@ -53,11 +47,35 @@ const (
 // auth.cert_ttl knob.
 const RefreshWindow = 2 * time.Hour
 
-// ErrStatic is returned by Refresh when the Source has no refresh callback (a
-// static token, an open server, or a plain-HTTP client). Callers use it — or,
-// preferably, a prior Refreshable() check — to know an auth failure must not be
-// retried.
+// RenewalCooldown is how long a Source waits, after a proactive renewal that
+// failed, before it runs another, while the certificate it holds is still
+// valid and not rejected. Without it every request in the renewal window
+// would run the SSH bootstrap first (each up to its own timeout) while that
+// keeps failing. A Source holding nothing usable always mints.
+const RenewalCooldown = time.Minute
+
+// ErrStatic is returned by Refresh when the Source has no refresh callback (an
+// open entry, or a certificate checked once and never re-minted). Callers use
+// it — or, preferably, a prior Refreshable() check — to know an auth failure
+// must not be retried.
 var ErrStatic = errors.New("clienttoken: source has no refresh callback")
+
+// ErrNoCertificate is Ready's error for a Source that must present a client
+// certificate and holds none, when no mint ran that could say why (a Source
+// with no refresh callback).
+var ErrNoCertificate = errors.New("no client certificate to present; no request was sent")
+
+// ErrCertificateExpired is Ready's error when the certificate held is past its
+// leaf's own NotAfter and nothing replaced it (a Source that cannot mint, or a
+// mint that returned no error and nothing valid): an expired certificate is
+// never presented, and no request was sent.
+var ErrCertificateExpired = errors.New("the client certificate held has expired; no request was sent")
+
+// ErrCertificateRejected is Ready's error when the certificate held was
+// rejected by the server and nothing replaced it, and no renewal could say
+// why (a Source that cannot mint): a rejected certificate is not presented
+// again, and no request was sent.
+var ErrCertificateRejected = errors.New("the client certificate held was rejected by the server; no request was sent")
 
 // Refusal is implemented by an error that ends a Source for good: the entry the
 // Source was built from must not be used at all (its stored certificate is for
@@ -97,6 +115,28 @@ func SetClockForTest(now func() time.Time) (restore func()) {
 	return func() { timeNow = orig }
 }
 
+// SetBeforeSharedMintForTest sets the hook that runs as a caller is about to
+// start or join the shared mint (a renewal, including one another caller is
+// already running), and returns the function that puts the previous one back.
+// It is a test seam for packages that drive a Source through a client (a test
+// that must know a request is waiting on a running renewal); nothing outside a
+// test calls it.
+func SetBeforeSharedMintForTest(fn func()) (restore func()) {
+	orig := beforeSharedMint
+	beforeSharedMint = fn
+	return func() { beforeSharedMint = orig }
+}
+
+// afterEnsureFresh, when set, runs in Ready between its freshness check and
+// its snapshot of the held credential: the window in which another caller's
+// rejection can land. Test-only; nil in production.
+var afterEnsureFresh func()
+
+// beforeSharedMint, when set, runs in refreshGen after its generation check
+// and before it enters the shared mint: the window in which another caller's
+// failed renewal can record a cooldown. Test-only; nil in production.
+var beforeSharedMint func()
+
 // afterSharedMint, when set, runs in refreshGen right after the shared mint
 // returns to a caller and before that caller does anything else: the window in
 // which a refusal must already be recorded. Test-only; nil in production.
@@ -120,73 +160,49 @@ func invalidatesHeld(err error) bool {
 }
 
 // stillValid reports whether cred may still be presented at now, judged from
-// the credential itself: for a certificate, the NotAfter of the leaf actually
-// held (never the cached ExpiresAt, which is a scheduling hint recorded beside
-// it and can be stale or wrong); for a token, its recorded expiry, which is
-// all a token has (zero: not known to be valid). A certificate whose leaf
-// cannot be read is not valid.
+// the certificate itself: the NotAfter of the leaf actually held (never the
+// cached ExpiresAt, which is a scheduling hint recorded beside it and can be
+// stale or wrong). No certificate, or one whose leaf cannot be read, is not
+// valid.
 func stillValid(cred Credential, now time.Time) bool {
-	if !cred.Usable() {
+	c := cred.ClientCertificate()
+	if c == nil {
 		return false
 	}
-	if c := cred.ClientCertificate(); c != nil {
-		leaf := c.Leaf
-		if leaf == nil {
-			if len(c.Certificate) == 0 {
-				return false
-			}
-			parsed, err := x509.ParseCertificate(c.Certificate[0])
-			if err != nil {
-				return false
-			}
-			leaf = parsed
+	leaf := c.Leaf
+	if leaf == nil {
+		if len(c.Certificate) == 0 {
+			return false
 		}
-		return now.Before(leaf.NotAfter)
+		parsed, err := x509.ParseCertificate(c.Certificate[0])
+		if err != nil {
+			return false
+		}
+		leaf = parsed
 	}
-	return !cred.ExpiresAt.IsZero() && now.Before(cred.ExpiresAt)
+	return now.Before(leaf.NotAfter)
 }
 
-// Credential is one minted authentication credential: EITHER a bearer token OR
-// a client certificate, plus when it expires.
+// Credential is one minted authentication credential: a client certificate,
+// plus when it expires.
 //
-// The zero value is a usable "no credential" (an open server): Mode is empty,
-// which is neither ModeToken nor ModeMTLS, and both accessors return nothing.
+// The zero value is "no credential" (an open entry): Mode is empty, and
+// ClientCertificate returns nil.
 type Credential struct {
-	// Mode is ModeToken or ModeMTLS (or "" for no credential at all).
+	// Mode is ModeMTLS, or "" for no credential at all.
 	Mode string
-	// Token is the bearer token. Meaningful only when Mode is ModeToken.
-	Token string
 	// Cert is the client certificate, already assembled for the TLS stack
 	// (leaf + private key). Meaningful only when Mode is ModeMTLS. Treated as
 	// immutable once stored: it is handed to concurrent handshakes by pointer.
 	Cert *tls.Certificate
 	// ExpiresAt is when the credential stops being accepted. Zero means "never
-	// proactively re-mint" — a static or legacy credential.
+	// proactively re-mint".
 	ExpiresAt time.Time
-}
-
-// TokenCredential builds a bearer-token credential.
-func TokenCredential(token string, expiresAt time.Time) Credential {
-	return Credential{Mode: ModeToken, Token: token, ExpiresAt: expiresAt}
 }
 
 // MTLSCredential builds a client-certificate credential.
 func MTLSCredential(cert *tls.Certificate, expiresAt time.Time) Credential {
 	return Credential{Mode: ModeMTLS, Cert: cert, ExpiresAt: expiresAt}
-}
-
-// BearerToken returns the token to send in an Authorization header, or "" when
-// this credential is not a bearer token.
-//
-// The mode gate is load-bearing, not defensive tidiness: in mtls mode the
-// server never reads the Authorization header, and a client that kept sending
-// a stale bearer alongside its certificate would be shipping a live credential
-// to an endpoint that ignores it — pure downside.
-func (c Credential) BearerToken() string {
-	if c.Mode != ModeToken {
-		return ""
-	}
-	return c.Token
 }
 
 // ClientCertificate returns the certificate to present at a TLS handshake, or
@@ -198,32 +214,33 @@ func (c Credential) ClientCertificate() *tls.Certificate {
 	return c.Cert
 }
 
-// Usable reports whether this credential has anything to present to a server: a
-// bearer token in token state, a certificate in mtls state.
+// Usable reports whether this credential has a certificate to present.
 //
-// The zero Credential is NOT usable, and neither is a mode whose payload is
-// missing (an mtls credential with no certificate — the shape a stored entry
-// degrades to when its certificate files are gone). Both mean the same thing to
-// a request: it will be sent unauthenticated, and a server that demands a
-// credential will refuse it.
+// The zero Credential is NOT usable, and neither is an mtls credential with no
+// certificate (the shape a stored entry degrades to when its certificate files
+// are gone). A Source that must present a certificate never dispatches a
+// request without one (Ready).
 //
 // It is what EnsureFresh keys the "mint before the first request" decision on,
 // because expiry alone cannot express it: a credential we never had has no
 // expiry to be near.
 func (c Credential) Usable() bool {
-	return c.BearerToken() != "" || c.ClientCertificate() != nil
+	return c.ClientCertificate() != nil
 }
 
 // Source is a concurrency-safe holder for the current Credential, with an
-// optional refresh callback. The zero value is not usable; construct with New
-// or Static.
+// optional refresh callback. The zero value is not usable; construct with New,
+// None or Refused.
 type Source struct {
 	mu   sync.Mutex
 	cred Credential
-	// gen counts credential generations. It replaces the old "compare the token
-	// string" identity check: a certificate has no natural string form to
-	// compare, and after a mode flip the two generations are not even the same
-	// kind of value. A monotonic counter is the one identity that survives both.
+	// open says this is an open entry's Source (None): it holds and presents
+	// nothing, never mints, and Ready lets a request go out with nothing.
+	// Every other Source must present a client certificate.
+	open bool
+	// gen counts credential generations: a certificate has no natural string
+	// form to compare, so a monotonic counter is the identity a caller hands
+	// back to Refresh.
 	gen uint64
 	// refresh mints a new credential. nil ⇒ static: the credential never
 	// changes. It is invoked without the mutex held, at most once per coalesced
@@ -231,11 +248,12 @@ type Source struct {
 	refresh func() (Credential, error)
 	sf      singleflight.Group
 	// credRejected records that the server REFUSED the credential of the
-	// current generation while the replacement mint failed (Reject). While
-	// set, EnsureFreshErr stops treating the credential as fresh: every call
-	// re-attempts the mint and surfaces the mint error instead of vouching
-	// for something the server already turned away. Cleared when a mint
-	// advances the generation. Only meaningful for the generation it was set
+	// current generation (Reject). It is set before the replacement mint
+	// runs, so no request takes the refused credential while the mint is in
+	// flight. While set, EnsureFreshErr stops treating the credential as
+	// fresh (a caller joins the running mint, or starts one) and Ready never
+	// returns it. Cleared only when a mint advances the generation: a failed
+	// mint leaves it set. Only meaningful for the generation it was set
 	// against — both writes hold mu and check gen.
 	credRejected bool
 	// refused, when set, is the terminal state: the entry must not be used.
@@ -252,12 +270,28 @@ type Source struct {
 	// reactive Refresh), kept becomes the terminal refusal. Guarded by mu;
 	// set only inside the shared mint (refreshGen), never cleared.
 	kept error
+	// cooldownUntil and cooldownErr record a failed PROACTIVE renewal of
+	// generation cooldownGen while the held credential was still valid and
+	// not rejected: until cooldownUntil, EnsureFreshErr returns cooldownErr
+	// without minting again, as long as the generation is unchanged and the
+	// held credential is still valid and not rejected (RenewalCooldown).
+	// Guarded by mu; set only inside the shared mint (refreshGen).
+	cooldownUntil time.Time
+	cooldownGen   uint64
+	cooldownErr   error
 }
 
-// New returns a refreshing Source seeded with initial. A nil refresh yields a
-// static Source.
+// New returns a Source that must present a client certificate, seeded with
+// initial and re-minted by refresh. A nil refresh yields a Source that never
+// mints: it presents initial's certificate, or no request is sent (Ready).
 func New(initial Credential, refresh func() (Credential, error)) *Source {
 	return &Source{cred: initial, refresh: refresh}
+}
+
+// None returns an open entry's Source: it holds nothing, presents nothing,
+// never mints, and never runs ssh.
+func None() *Source {
+	return &Source{open: true}
 }
 
 // Refused returns a Source in the terminal state: it holds no credential, has
@@ -301,16 +335,6 @@ func (s *Source) refuse(err error) {
 	}
 }
 
-// Static returns a Source that never mints — Token returns token, EnsureFresh
-// is a no-op, and Refresh returns ErrStatic. An empty token yields a Source
-// with no credential at all (an open server).
-func Static(token string) *Source {
-	if token == "" {
-		return &Source{}
-	}
-	return &Source{cred: Credential{Mode: ModeToken, Token: token}}
-}
-
 // Current returns the live credential and the generation it belongs to. The
 // generation is what a caller hands back to Refresh after an auth failure, so a
 // request that lost a race against a concurrent re-mint does not trigger a
@@ -321,15 +345,8 @@ func (s *Source) Current() (Credential, uint64) {
 	return s.cred, s.gen
 }
 
-// Token returns the current bearer token ("" in mtls state or with no
-// credential). Cheap and safe to call on every request build.
-func (s *Source) Token() string {
-	cred, _ := s.Current()
-	return cred.BearerToken()
-}
-
-// ClientCertificate returns the current client certificate (nil in token
-// state). It is the function installed as tls.Config.GetClientCertificate's
+// ClientCertificate returns the current client certificate (nil when there is
+// none). It is the function installed as tls.Config.GetClientCertificate's
 // backing source, so it is called on every handshake from arbitrary goroutines.
 func (s *Source) ClientCertificate() *tls.Certificate {
 	cred, _ := s.Current()
@@ -344,17 +361,15 @@ type pinnedKey struct{}
 // WithPinned returns a context that pins cred as THE credential for the request
 // it is attached to.
 //
-// It exists because a request transmits its credential through two independent
-// channels — the Authorization header (built when the request is assembled) and
-// the TLS client certificate (fetched by the TLS stack during the handshake) —
-// and each of them, left to itself, re-reads the live Source at a DIFFERENT
-// moment. A concurrent re-mint landing between those two reads means the
-// generation a caller recorded is not the generation it sent, and the reactive
-// retry then re-sends the credential the server just rejected (Refresh sees the
-// recorded generation as stale and skips the mint).
+// It exists because a request's certificate is fetched by the TLS stack during
+// the handshake, at a DIFFERENT moment from the one at which the caller
+// recorded its generation. A concurrent re-mint landing between the two means
+// the generation a caller recorded is not the generation it sent, and the
+// reactive retry then re-sends the credential the server just rejected
+// (Refresh sees the recorded generation as stale and skips the mint).
 //
 // Pinning closes that window: the caller captures (credential, generation)
-// once, atomically, and both channels read back the SAME captured value. The
+// once, atomically, and the handshake reads back the SAME captured value. The
 // generation recorded is provably the generation transmitted.
 //
 // For an http.Transport dial the TLS handshake runs under the context of the
@@ -402,7 +417,7 @@ func (s *Source) CertificateFor(ctx context.Context) *tls.Certificate {
 	return s.ClientCertificate()
 }
 
-// Mode returns the current credential's mode (ModeToken, ModeMTLS, or "").
+// Mode returns the current credential's mode (ModeMTLS, or "").
 func (s *Source) Mode() string {
 	cred, _ := s.Current()
 	return cred.Mode
@@ -416,8 +431,7 @@ func (s *Source) ExpiresAt() time.Time {
 }
 
 // Refreshable reports whether this Source can re-mint. Callers gate their
-// reactive retry on it so a static credential behaves exactly as before (no
-// retry).
+// reactive retry on it, so a Source that cannot mint is never retried.
 func (s *Source) Refreshable() bool {
 	return s.refresh != nil
 }
@@ -448,8 +462,8 @@ func needsRefresh(expiresAt, now time.Time) bool {
 //     retry to act on.
 //
 // It is best-effort: a mint error leaves the existing credential in place (the
-// reactive Refresh path surfaces errors to a real request). No-op for a static
-// Source — an open server holds nothing usable either, and has nothing to mint.
+// reactive Refresh path surfaces errors to a real request). No-op for a Source
+// with no refresh: an open entry holds nothing and has nothing to mint.
 func (s *Source) EnsureFresh() { _ = s.EnsureFreshErr() }
 
 // EnsureFreshErr is EnsureFresh with the mint error returned instead of
@@ -491,14 +505,112 @@ func (s *Source) EnsureFreshErr() error {
 		return nil
 	}
 	// A rejected credential is disqualified from the fast path even when its
-	// local expiry looks fine: the server refused it and the replacement mint
-	// failed (Reject), so vouching for it here would hand the caller the very
-	// credential the server just turned away — and swallow the reason why.
-	if cred.Usable() && !needsRefresh(cred.ExpiresAt, now) && !rejected {
+	// local expiry looks fine: the server refused it (Reject; its replacement
+	// mint is running or failed), so vouching for it here would hand the
+	// caller the very credential the server just turned away — and swallow
+	// the reason why. The caller joins the running mint, or starts one.
+	// The fast path needs a certificate whose leaf is valid now: a cached
+	// expiry that is zero or wrong never vouches for an expired leaf.
+	if stillValid(cred, now) && !needsRefresh(cred.ExpiresAt, now) && !rejected {
 		return nil
+	}
+	if err := s.coolingDown(now); err != nil {
+		return err // a renewal failed a moment ago and what is held is still good
 	}
 	_, err := s.refreshGen(gen, false)
 	return err
+}
+
+// coolingDown returns the error of the last failed proactive renewal while
+// its cooldown runs (RenewalCooldown): the generation it failed to replace is
+// still the one held, that credential is still valid at now, and the server
+// has not rejected it. Otherwise nil, and a mint may run.
+func (s *Source) coolingDown(now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coolingDownLocked(now)
+}
+
+// coolingDownLocked is coolingDown with s.mu held.
+func (s *Source) coolingDownLocked(now time.Time) error {
+	if s.cooldownErr == nil || s.gen != s.cooldownGen || !now.Before(s.cooldownUntil) ||
+		s.credRejected || !stillValid(s.cred, now) {
+		return nil
+	}
+	return s.cooldownErr
+}
+
+// IsOpen reports whether this is an open entry's Source (None): it presents
+// nothing and never mints.
+func (s *Source) IsOpen() bool {
+	return s.open
+}
+
+// Ready is the check every request makes immediately before it is dispatched,
+// and it returns the credential that request transmits and the generation it
+// belongs to, captured in one atomic read (see WithPinned).
+//
+// A refused Source returns its refusal. An open entry's Source (None) returns
+// the zero credential: the request goes out with nothing. Every other Source
+// must present a client certificate (plan 047 U1): Ready first mints when the
+// held one is missing or near its expiry (EnsureFreshErr), and then returns
+// one only when
+//
+//   - that mint did not fail, and the certificate held is valid (its leaf's
+//     own NotAfter, whatever the cached expiry says) and not rejected (a
+//     rejection recorded after the check passed sends Ready through the
+//     check once more, which renews it); or
+//   - the mint failed, and the certificate still held is valid (its leaf's
+//     own NotAfter), not withdrawn by a refusal, and not one the server has
+//     rejected (Reject): it is kept, as the failed renewal of a certificate
+//     the server still accepts.
+//
+// Otherwise nothing is sent, and the error is the mint's (or
+// ErrCertificateExpired for an expired certificate nothing replaced,
+// ErrCertificateRejected for a rejected one, or ErrNoCertificate, when no mint
+// ran that could say why).
+//
+// After a renewal that failed while the held certificate was still good, no
+// other renewal runs for RenewalCooldown: requests go out with the held
+// certificate meanwhile, instead of each running the SSH bootstrap first.
+func (s *Source) Ready() (Credential, uint64, error) {
+	if err := s.Err(); err != nil {
+		return Credential{}, 0, err
+	}
+	if s.open {
+		return Credential{}, 0, nil
+	}
+	for attempt := 0; ; attempt++ {
+		mintErr := s.EnsureFreshErr()
+		if afterEnsureFresh != nil {
+			afterEnsureFresh()
+		}
+		now := timeNow()
+		s.mu.Lock()
+		s.expireKeptLocked(now)
+		cred, gen, rejected, refused := s.cred, s.gen, s.credRejected, s.refused
+		s.mu.Unlock()
+		switch {
+		case refused != nil:
+			return Credential{}, 0, refused
+		case rejected && mintErr == nil && attempt == 0:
+			// Rejected after the freshness check passed (another caller's
+			// Reject, whose renewal may still be running): checked again,
+			// which joins or runs the renewal under the rejection's rules.
+			continue
+		case rejected && mintErr == nil:
+			return Credential{}, 0, ErrCertificateRejected
+		case mintErr == nil && stillValid(cred, now):
+			return cred, gen, nil
+		case mintErr != nil && !rejected && stillValid(cred, now):
+			return cred, gen, nil
+		case mintErr != nil:
+			return Credential{}, 0, mintErr
+		case cred.Usable():
+			return Credential{}, 0, ErrCertificateExpired
+		}
+		return Credential{}, 0, ErrNoCertificate
+	}
 }
 
 // Refresh re-mints the credential and returns the new one. It is:
@@ -550,8 +662,21 @@ func (s *Source) refreshGen(prevGen uint64, reactive bool) (Credential, error) {
 	// Key the singleflight by the generation being replaced. Same-generation
 	// callers coalesce onto one mint; a caller replacing a DIFFERENT generation
 	// uses a different key and gets its own mint rather than a stale answer.
+	if beforeSharedMint != nil {
+		beforeSharedMint()
+	}
 	v, err, _ := s.sf.Do(strconv.FormatUint(prevGen, 10), func() (interface{}, error) {
 		s.mu.Lock()
+		if !reactive {
+			// A proactive caller may have passed EnsureFreshErr's cooldown
+			// check before another caller's failed renewal recorded one: it
+			// is checked again here, under the lock, so no second renewal
+			// runs inside the cooldown.
+			if err := s.coolingDownLocked(timeNow()); err != nil {
+				s.mu.Unlock()
+				return Credential{}, err
+			}
+		}
 		if s.refused != nil {
 			refused := s.refused
 			s.mu.Unlock()
@@ -587,6 +712,8 @@ func (s *Source) refreshGen(prevGen uint64, reactive bool) (Credential, error) {
 		if mintErr != nil {
 			if IsRefusal(mintErr) {
 				s.recordRefusalLocked(mintErr, reactive)
+			} else if now := timeNow(); !reactive && !s.credRejected && stillValid(s.cred, now) {
+				s.cooldownUntil, s.cooldownGen, s.cooldownErr = now.Add(RenewalCooldown), s.gen, mintErr
 			}
 			return Credential{}, mintErr
 		}
@@ -628,22 +755,20 @@ func (s *Source) recordRefusalLocked(err error, reactive bool) {
 // belonging to prevGen (a 401, or a TLS alert naming the certificate). The
 // difference is what a FAILED mint leaves behind. Refresh keeps quiet — a
 // proactive refresh failing says nothing about the credential it would have
-// replaced, which the server may still be accepting happily. Reject remembers
-// the rejection: the credential itself stays in place to be presented (a
-// rejection can be transient — a mid-rotation allowlist refresh — and
-// presenting something the server might still accept beats presenting
-// nothing), but EnsureFreshErr stops vouching for it, so every subsequent
-// request re-attempts the mint and surfaces the mint error instead of
-// silently re-sending what the server already refused. Recovery is the next
-// mint that succeeds — it advances the generation and clears the mark.
+// replaced, which the server may still be accepting happily. Reject marks
+// the credential rejected (credRejected) under the lock BEFORE the mint runs,
+// when prevGen is still the current generation, so a request that starts
+// while the mint is in flight never presents it: its Ready joins the mint and
+// returns its outcome (the new credential, or the mint's error with nothing
+// sent). A failed mint leaves the mark in place, so every later request
+// re-attempts the mint and surfaces its error instead of re-sending what the
+// server already refused. Recovery is the next mint that succeeds: it
+// advances the generation and clears the mark.
 func (s *Source) Reject(prevGen uint64) (Credential, error) {
-	cred, err := s.Refresh(prevGen)
-	if err != nil {
-		s.mu.Lock()
-		if s.gen == prevGen {
-			s.credRejected = true
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	if s.gen == prevGen {
+		s.credRejected = true
 	}
-	return cred, err
+	s.mu.Unlock()
+	return s.Refresh(prevGen)
 }

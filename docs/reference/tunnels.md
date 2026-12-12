@@ -162,9 +162,8 @@ cannot tunnel into another user's shed. Two behaviors matter:
   renewed credential **in memory only**, so a long-lived daemon won't rewrite
   `~/.shed/config.yaml` and clobber a concurrent foreground edit.
 
-An open server (loopback only) has no credential, so neither applies. Against
-a server older than v0.10.0 running token mode, the tunnel does the same with
-a bearer token.
+An open server has no credential, so neither applies: its tunnel sends none
+and never tries SSH for one.
 
 ## Port Conflicts
 

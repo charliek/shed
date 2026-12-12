@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -246,7 +245,7 @@ func sshToShed(name string, command []string) error {
 	}
 
 	// Replace current process with ssh
-	if err := syscall.Exec(sshPath, sshArgs, os.Environ()); err != nil {
+	if err := execSSH(sshPath, sshArgs, os.Environ()); err != nil {
 		return fmt.Errorf("failed to exec ssh: %w", err)
 	}
 

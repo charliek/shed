@@ -2,7 +2,7 @@
   "_comment": [
     "Written by internal/config/clientconfig_fixture_test.go (UPDATE_CLIENTCONFIG=1 go test ./internal/config -run TestClientConfigFixture); do not edit by hand.",
     "config.yaml is what the CLI's save path (config.ClientConfig.Save) writes for these values; servers are what the CLI holds for each entry. A machines: section in config.yaml is an opaque passthrough and is not decoded.",
-    "Each Rust reader (shed-core's config reader, the broker's discovery) must read every server's host, ssh_port, user and identity_file as recorded here. See README.md."
+    "Each Rust reader (shed-core's config reader, the broker's discovery) must read every server's host, ssh_port, user and identity_file as recorded here, and decode its auth_mode as recorded (\"mtls\", \"open\", or \"\" for an entry the CLI refuses). See README.md."
   ],
   "default_server": "prod:blue",
   "servers": [
@@ -11,77 +11,96 @@
       "host": "number.example.test",
       "ssh_port": 22,
       "user": "",
-      "identity_file": ""
+      "identity_file": "",
+      "auth_mode": ""
     },
     {
       "name": "127.0.0.1:8443",
       "host": "127.0.0.1",
       "ssh_port": 12222,
       "user": "",
-      "identity_file": ""
+      "identity_file": "",
+      "auth_mode": ""
     },
     {
       "name": "build #1",
       "host": "build.example.test",
       "ssh_port": 22,
       "user": "",
-      "identity_file": ""
+      "identity_file": "",
+      "auth_mode": ""
     },
     {
       "name": "hash",
       "host": "hash.example.test",
       "ssh_port": 22,
       "user": "",
-      "identity_file": "/home/pat/.ssh/id #work"
+      "identity_file": "/home/pat/.ssh/id #work",
+      "auth_mode": ""
     },
     {
       "name": "minimal",
       "host": "minimal.example.test",
       "ssh_port": 0,
       "user": "",
-      "identity_file": ""
+      "identity_file": "",
+      "auth_mode": ""
     },
     {
       "name": "non-ascii",
       "host": "café.example.test",
       "ssh_port": 22,
       "user": "pat",
-      "identity_file": "/home/pat/.ssh/clé_travail"
+      "identity_file": "/home/pat/.ssh/clé_travail",
+      "auth_mode": ""
+    },
+    {
+      "name": "open",
+      "host": "open.example.test",
+      "ssh_port": 2222,
+      "user": "",
+      "identity_file": "/home/pat/.ssh/id_open",
+      "auth_mode": "open"
     },
     {
       "name": "prod",
       "host": "prod.example.test",
       "ssh_port": 2222,
       "user": "pat",
-      "identity_file": "/home/pat/.ssh/id_work"
+      "identity_file": "/home/pat/.ssh/id_work",
+      "auth_mode": "mtls"
     },
     {
       "name": "prod:blue",
       "host": "blue.example.test",
       "ssh_port": 2222,
       "user": "pat",
-      "identity_file": "/home/pat/.ssh/id:blue"
+      "identity_file": "/home/pat/.ssh/id:blue",
+      "auth_mode": ""
     },
     {
       "name": "quote",
       "host": "quote.example.test",
       "ssh_port": 22,
       "user": "",
-      "identity_file": "/home/pat/.ssh/pat's key"
+      "identity_file": "/home/pat/.ssh/pat's key",
+      "auth_mode": ""
     },
     {
       "name": "team: blue",
       "host": "team.example.test",
       "ssh_port": 22,
       "user": "admin",
-      "identity_file": ""
+      "identity_file": "",
+      "auth_mode": ""
     },
     {
       "name": "true",
       "host": "bool.example.test",
       "ssh_port": 22,
       "user": "",
-      "identity_file": ""
+      "identity_file": "",
+      "auth_mode": ""
     }
   ]
 }

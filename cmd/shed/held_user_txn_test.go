@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -505,10 +506,12 @@ func TestEveryReaderChecksThePairAgainstItsRow(t *testing.T) {
 // the transport backstop is on every client
 // ---------------------------------------------------------------------------
 
-// TestUnpinnedClientRefusedLaterNeverDials: a plain-HTTP client whose source
-// is refused after it was built (a refresh refused mid-command) cannot reach
-// its server through any http.Client it hands out: the refusal gate wraps the
-// default transport too.
+// TestUnpinnedClientRefusedLaterNeverDials: a plain-HTTP client with a
+// certificate source cannot reach its server through any http.Client it hands
+// out: it is refused when it is built (a certificate is presented only over
+// pinned https, plan 047 U1), and the refusal gate wraps the default transport
+// too, so a refusal recorded later (a refresh refused mid-command) changes
+// nothing.
 func TestUnpinnedClientRefusedLaterNeverDials(t *testing.T) {
 	var accepted atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -519,7 +522,7 @@ func TestUnpinnedClientRefusedLaterNeverDials(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	refusal := &config.EntryRefusedError{Entry: "srv", Kind: config.RefusedIssuedUserChange, CertUser: "admin", EntryUser: "pat"}
-	src := clienttoken.New(clienttoken.TokenCredential("tok", time.Now().Add(24*time.Hour)),
+	src := clienttoken.New(clienttoken.MTLSCredential(&tls.Certificate{}, time.Now().Add(24*time.Hour)),
 		func() (clienttoken.Credential, error) { return clienttoken.Credential{}, refusal })
 	c := newAPIClientWithSource(srv.URL, "", src, DefaultTimeout)
 	_, gen := src.Current()
@@ -529,8 +532,9 @@ func TestUnpinnedClientRefusedLaterNeverDials(t *testing.T) {
 
 	for what, client := range map[string]*http.Client{"httpClient": c.httpClient, "newHTTPClient": c.newHTTPClient(0)} {
 		_, err := client.Get(srv.URL + "/api/info")
-		if _, ok := config.AsEntryRefused(err); !ok {
-			t.Errorf("%s: err = %v, want the refusal", what, err)
+		var unpinned *unpinnedCertificateError
+		if !errors.As(err, &unpinned) || !clienttoken.IsRefusal(err) {
+			t.Errorf("%s: err = %v, want the unpinned-certificate refusal", what, err)
 		}
 	}
 	if got := accepted.Load(); got != 0 {
@@ -648,6 +652,7 @@ func TestTunnelSourceHeldToTheUserTheClientAdopted(t *testing.T) {
 	m := newMTLSServer(t)
 	putServerEntry(t, "srv", config.ServerEntry{
 		Host: "127.0.0.1", SSHPort: 2222, APIURL: m.srv.URL, TLSCertFingerprint: m.pin,
+		AuthMode: config.AuthModeMTLS,
 	})
 	next := m.credential(t, "cli-key", farFromExpiry)
 	stubBootstrap(func() sdk.Credential { return next })
@@ -661,7 +666,7 @@ func TestTunnelSourceHeldToTheUserTheClientAdopted(t *testing.T) {
 		t.Fatal("test setup: the caller's copy is supposed to be stale")
 	}
 
-	target, err := connectTargetFromEntry(&stale, "")
+	target, err := connectTargetFromEntry("srv", &stale)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -314,11 +314,11 @@ class TauriClient(_RcOps, IPCClient):
         return self.call("credentials.dump").get("credentials")
 
     def hosts_auth(self) -> list[dict]:
-        """Per-server credential mode (plan 002 C3): `[{name, auth_mode, learned}]`,
-        name-sorted. `auth_mode` is `token`|`mtls`; `learned` is False while the value
-        is only the config entry's cached claim and True once a mint in THIS session
-        produced that shape. Nothing here is persisted — the app never writes
-        config.yaml."""
+        """Per-server credential mode (plan 047 §2): `[{name, auth_mode, learned}]`,
+        name-sorted. `auth_mode` is `mtls`|`open`; an entry in no mode this client uses
+        is absent, and its refusal is its per-host error row (`sheds_host_errors`).
+        `learned` is True once a certificate was minted or adopted in THIS session for
+        an mtls entry. Nothing here is persisted — the app never writes config.yaml."""
         return self.call("hosts.auth")["hosts"]
 
     def current_pane(self) -> str | None:

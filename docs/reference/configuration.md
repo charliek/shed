@@ -10,16 +10,24 @@ The client configuration stores server connections and cached shed locations.
 
 ```yaml
 servers:
+  # An mtls entry: written by `shed server add`, which also obtains the
+  # client certificate over SSH (the files under ~/.shed/creds/<name>/).
   mini-desktop:
-    host: mini-desktop.tailnet.ts.net
-    http_port: 8080
+    host: mini-desktop.example.test
     ssh_port: 2222
+    api_url: https://mini-desktop.example.test:8443
+    tls_cert_fingerprint: sha256:0123abcd...   # the server's pin
+    auth_mode: mtls
+    client_cert_file: ~/.shed/creds/mini-desktop/client.crt
+    client_key_file: ~/.shed/creds/mini-desktop/client.key
     added_at: "2026-01-20T10:00:00Z"
 
-  cloud-vps:
-    host: vps.tailnet.ts.net
+  # An open entry: a server on loopback with auth.mode: open; no credential.
+  local:
+    host: 127.0.0.1
     http_port: 8080
     ssh_port: 2222
+    auth_mode: open
     added_at: "2026-01-19T14:00:00Z"
 
 default_server: mini-desktop
@@ -44,13 +52,11 @@ sheds:
 | `servers.<name>.ssh_port` | int | SSH server port |
 | `servers.<name>.api_url` | string | HTTPS control-plane URL (e.g. `https://host:8443`); overrides scheme+host+port. Set by `shed server add --https-port`. |
 | `servers.<name>.tls_cert_fingerprint` | string | Pinned TLS cert fingerprint (`sha256:...`) — the server's own leaf, pinned for an mtls server. |
-| `servers.<name>.control_token` | string | Control-scoped bearer token for the CLI/desktop, from a server older than v0.10.0 running token mode. Auto-written and refreshed by `shed server add`. Absent for an mtls server. |
-| `servers.<name>.control_token_expires_at` | timestamp | Expiry of `control_token`; the CLI refreshes near this and on a 401. Auto-managed. |
-| `servers.<name>.auth_mode` | string | The credential shape the server last issued at bootstrap: `mtls`, or `token` from a server older than v0.10.0. **Absent means `token`** (every entry written before certificate support existed predates this field). Not a setting — it's a cache of what the server last said; a bootstrap that comes back in the other mode rewrites it, which is how a server moved from token to mtls is picked up without re-adding every client. |
+| `servers.<name>.auth_mode` | string | How the CLI and desktop reach this server: `mtls` (present the entry's client certificate, enrolled over SSH) or `open` (present nothing; the server is `auth.mode: open`, loopback only). Written by `shed server add`, and by `shed server update NAME --refetch` against a server that runs `auth.mode: mtls` (which writes `mtls` whatever the entry recorded). **Absent, or any other value, means the entry is refused** (the server and client versions do not match): for a server that runs mtls, `--refetch`; for one that runs open, remove it and add it again. Nothing else rewrites it. The `control_token`, `credentials_token` and `control_token_expires_at` keys of an older entry are ignored and dropped at the next save. |
 | `servers.<name>.client_cert_file` / `client_key_file` | string | Paths (under `~/.shed/creds/<server>/`, mode 0700/0600) to this entry's client certificate and private key. Set only in mtls mode. |
 | `servers.<name>.client_cert_expires_at` | timestamp | Expiry of the client certificate; the CLI re-enrolls before a request would race expiry. Set only in mtls mode. |
-| `servers.<name>.user` | string | The named user this entry is held to: the user its client certificates name. Set at `shed server add` and `shed server update --refetch`, and by a renewal when the entry records none yet; changed only by `--refetch --allow-user-change`. A certificate for another user, or one that names no user, is refused. Absent for a server with no user list and for an entry never enrolled for a named user. Kept when the server goes back to issuing control tokens (a server older than v0.10.0), so a certificate it issues once upgraded again must name the same user. Do not edit it by hand: an entry whose `user` does not match its certificate is refused until `shed server update <name> --refetch`. |
-| `servers.<name>.identity_file` | string | The SSH key this entry uses. Set, three things hold, each checked at defined points (when a stored certificate is loaded, when an enrolment is checked, and when it is adopted), not continuously: the entry's API identity is that key and no other (an enrolment is accepted only when the server's certificate was made for that key and the entry still names the same file and key when it is adopted, and a stored certificate made for another key is never presented: the entry enrols again with this key on its next use; a control token, issued or stored, names no key and is refused); the CLI's own ssh for the entry never rides a connection another key opened (`-o ControlMaster=no -o ControlPath=none`); and ssh offers that key first and no key that is only in the agent (`-i <path> -o IdentitiesOnly=yes`). The stanzas the CLI generates carry `IdentityFile "<path>"`, `IdentitiesOnly yes`, `ControlMaster no` and `ControlPath none`. The limits: ssh still offers, after this key, the `IdentityFile` lines your own ssh config names for the host; keep no other `IdentityFile` for that host if the entry must use one key for shell access too. The no-shared-connection promise is about the ssh the CLI runs, whose command-line options win; in an ssh config the first value wins, so an earlier stanza of your own that sets `ControlMaster` or `ControlPath` for the host takes precedence over the generated one, and another program connecting through the alias gets what your config decides. `shed attach` refuses an alias you declared outside shed's managed block, but reads `~/.ssh/config` only: an alias defined in a file it pulls in with `Include` is not seen. Between the checks the key is not watched: a certificate a running process already loaded stays in use until it next loads or renews one, and a key file replaced after ssh read it is caught at the next check. A long-running tunnel whose key file is absent when it renews (a key on removable media) stops accepting new connections and must be started again once the key is back; the key file is read while the CLI holds its config lock, so a key on a stalled network filesystem stalls the command. Set by `--identity-file` on `shed server add` and `shed server update`. An absolute path in valid UTF-8; refused (by the flag and when edited by hand) if it begins or ends with whitespace or contains NUL, CR, LF, `"`, `\`, `#`, `%` or `$`. The file is checked at each use, before ssh runs: it must be readable, and its public key learnable without a passphrase (an OpenSSH-format key, or a `.pub` beside it). See [CLI › One SSH key per entry](cli.md#one-ssh-key-per-entry). |
+| `servers.<name>.user` | string | The named user this entry is held to: the user its client certificates name. Set at `shed server add` and `shed server update --refetch`, and by a renewal when the entry records none yet; changed only by `--refetch --allow-user-change`. A certificate for another user, or one that names no user, is refused. Absent for a server with no user list and for an entry never enrolled for a named user. Do not edit it by hand: an entry whose `user` does not match its certificate is refused until `shed server update <name> --refetch`. |
+| `servers.<name>.identity_file` | string | The SSH key this entry uses. Set, three things hold, each checked at defined points (when a stored certificate is loaded, when an enrolment is checked, and when it is adopted), not continuously: the entry's API identity is that key and no other (an enrolment is accepted only when the server's certificate was made for that key and the entry still names the same file and key when it is adopted, and a stored certificate made for another key is never presented: the entry enrols again with this key on its next use); the CLI's own ssh for the entry never rides a connection another key opened (`-o ControlMaster=no -o ControlPath=none`); and ssh offers that key first and no key that is only in the agent (`-i <path> -o IdentitiesOnly=yes`). The stanzas the CLI generates carry `IdentityFile "<path>"`, `IdentitiesOnly yes`, `ControlMaster no` and `ControlPath none`. The limits: ssh still offers, after this key, the `IdentityFile` lines your own ssh config names for the host; keep no other `IdentityFile` for that host if the entry must use one key for shell access too. The no-shared-connection promise is about the ssh the CLI runs, whose command-line options win; in an ssh config the first value wins, so an earlier stanza of your own that sets `ControlMaster` or `ControlPath` for the host takes precedence over the generated one, and another program connecting through the alias gets what your config decides. `shed attach` refuses an alias you declared outside shed's managed block, but reads `~/.ssh/config` only: an alias defined in a file it pulls in with `Include` is not seen. Between the checks the key is not watched: a certificate a running process already loaded stays in use until it next loads or renews one, and a key file replaced after ssh read it is caught at the next check. A long-running tunnel whose key file is absent when it renews (a key on removable media) stops accepting new connections and must be started again once the key is back; the key file is read while the CLI holds its config lock, so a key on a stalled network filesystem stalls the command. Set by `--identity-file` on `shed server add` and `shed server update`. An absolute path in valid UTF-8; refused (by the flag and when edited by hand) if it begins or ends with whitespace or contains NUL, CR, LF, `"`, `\`, `#`, `%` or `$`. The file is checked at each use, before ssh runs: it must be readable, and its public key learnable without a passphrase (an OpenSSH-format key, or a `.pub` beside it). See [CLI › One SSH key per entry](cli.md#one-ssh-key-per-entry). |
 | `default_server` | string | Default server for commands |
 | `sheds` | map | Cached shed locations |
 | `machines` | YAML node | Not decoded. Preserved as an opaque YAML subtree on save — YAML formatting and indentation may be normalized on re-encode. The desktop app and `shed roost-provider` do not list these hosts; an interactive session on one belongs in the `roost` app. |
@@ -124,8 +130,11 @@ The bearer-token mode (`auth.mode: token`, and its older spelling `secure`)
 was **removed in v0.10.0**: a config that names it fails to load with a message
 naming `mtls`, and so does `allow_insecure_exposure` and an open server bound
 beyond loopback. Nothing falls back to open. Switch such a server to
-`auth.mode: mtls`; clients re-enroll with a certificate on their next request.
-Current clients still speak the token protocol to servers older than v0.10.0.
+`auth.mode: mtls`. A v0.8.1 to v0.15 client re-enrolls with a certificate on its
+next request; a v0.16 client no longer speaks the token protocol and refuses an
+old token entry until you run `shed server remove NAME` and `shed server add HOST
+--name NAME` (see the [v0.15 to v0.16 upgrade
+guide](../upgrades/v0.15-to-v0.16.md#clients-hold-two-entry-modes-mtls-and-open)).
 
 | `auth.mode` | HTTP credential | SSH allowlist | Notes |
 |-------------|------------------|----------------|-------|

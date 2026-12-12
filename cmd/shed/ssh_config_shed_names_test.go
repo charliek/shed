@@ -59,7 +59,7 @@ func TestSSHConfigInstallSkipsShedNamesThatAreNotShedNames(t *testing.T) {
 	names := append([]string{"good"}, hostileShedNames...)
 	names = append(names, "also-good")
 	srv := namedShedsServer(t, names)
-	putServerEntry(t, "srv", config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: srv.URL})
+	putServerEntry(t, "srv", config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: srv.URL, AuthMode: config.AuthModeOpen})
 
 	origJSON, origInstall, origDry, origAll := jsonFlag, sshConfigInstall, sshConfigDryRun, sshConfigAll
 	t.Cleanup(func() {
@@ -117,7 +117,7 @@ func TestSSHConfigPrintSkipsShedNamesThatAreNotShedNames(t *testing.T) {
 	testClientConfig(t)
 	stubBootstrapIdentity(sdk.Credential{}, errors.New("test: the bootstrap must not run"))
 	srv := namedShedsServer(t, append([]string{"good"}, hostileShedNames...))
-	putServerEntry(t, "srv", config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: srv.URL})
+	putServerEntry(t, "srv", config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: srv.URL, AuthMode: config.AuthModeOpen})
 
 	origJSON, origInstall, origDry := jsonFlag, sshConfigInstall, sshConfigDryRun
 	t.Cleanup(func() { jsonFlag, sshConfigInstall, sshConfigDryRun = origJSON, origInstall, origDry })
@@ -148,7 +148,7 @@ func TestSSHConfigPrintSkipsShedNamesThatAreNotShedNames(t *testing.T) {
 
 	// Only hostile names: the command fails and nothing is written.
 	only := namedShedsServer(t, hostileShedNames)
-	putServerEntry(t, "srv", config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: only.URL})
+	putServerEntry(t, "srv", config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: only.URL, AuthMode: config.AuthModeOpen})
 	jsonFlag, sshConfigInstall = false, true
 	var runErr error
 	_ = captureStderr(t, func() {

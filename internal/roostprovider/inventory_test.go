@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charliek/shed/internal/clienttoken"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/servertls"
 )
@@ -67,6 +69,12 @@ func captureStderr(t *testing.T, fn func()) string {
 // exercised (that path is covered elsewhere).
 func generateClientCert(t *testing.T, cn string, user *string) (certPEM, keyPEM []byte) {
 	t.Helper()
+	return generateClientCertUntil(t, cn, user, time.Now().Add(24*time.Hour))
+}
+
+// generateClientCertUntil is generateClientCert with the leaf's NotAfter.
+func generateClientCertUntil(t *testing.T, cn string, user *string, notAfter time.Time) (certPEM, keyPEM []byte) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -78,8 +86,8 @@ func generateClientCert(t *testing.T, cn string, user *string) (certPEM, keyPEM 
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
 		Subject:      subject,
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotBefore:    notAfter.Add(-48 * time.Hour),
+		NotAfter:     notAfter,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
@@ -114,9 +122,10 @@ func shedsHandler(t *testing.T, sheds ...config.Shed) (http.HandlerFunc, *int32)
 // ts, matching what `shed server add` writes for an open server.
 func openEntry(ts *httptest.Server) config.ServerEntry {
 	return config.ServerEntry{
-		Host:    "127.0.0.1",
-		APIURL:  ts.URL,
-		SSHPort: 2222,
+		Host:     "127.0.0.1",
+		APIURL:   ts.URL,
+		SSHPort:  2222,
+		AuthMode: config.AuthModeOpen,
 	}
 }
 
@@ -138,24 +147,92 @@ func TestInventory_RunningShedsOnly(t *testing.T) {
 	}
 }
 
-func TestInventory_BearerTokenIsSent(t *testing.T) {
-	var gotAuth string
-	handler, _ := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
-		handler(w, r)
-	}))
-	defer ts.Close()
+// TestInventory_OpenEntryPresentsNothing: an open entry is listed with no
+// credential at all, whatever its transport: no Authorization header over
+// plain HTTP, and no client certificate over pinned TLS even when the server
+// asks for one (plan 047: the mode, not the transport, decides).
+func TestInventory_OpenEntryPresentsNothing(t *testing.T) {
+	t.Run("plain http", func(t *testing.T) {
+		var gotAuth atomic.Value
+		handler, _ := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotAuth.Store(r.Header.Get("Authorization"))
+			handler(w, r)
+		}))
+		defer ts.Close()
 
-	entry := openEntry(ts)
-	entry.ControlToken = "shed_control_abc123"
+		got := Inventory(context.Background(), map[string]config.ServerEntry{"srv": openEntry(ts)}, 0).Sheds
+		if len(got) != 1 {
+			t.Fatalf("want 1 running shed, got %#v", got)
+		}
+		if a := gotAuth.Load(); a != "" {
+			t.Fatalf("Authorization header = %q, want none", a)
+		}
+	})
+	t.Run("pinned tls", func(t *testing.T) {
+		var sawClientCert atomic.Bool
+		handler, hits := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
+		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				sawClientCert.Store(true)
+			}
+			handler(w, r)
+		}))
+		ts.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+		ts.StartTLS()
+		defer ts.Close()
 
-	got := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0).Sheds
-	if len(got) != 1 {
-		t.Fatalf("want 1 running shed, got %#v", got)
-	}
-	if gotAuth != "Bearer shed_control_abc123" {
-		t.Fatalf("Authorization header = %q, want the stored token", gotAuth)
+		user := "pat"
+		certPath, keyPath := writeClientCert(t, &user)
+		entry := openEntry(ts)
+		entry.TLSCertFingerprint = servertls.Fingerprint(ts.Certificate().Raw)
+		// Stale certificate paths on an open entry are never read or presented.
+		entry.ClientCertFile, entry.ClientKeyFile = certPath, keyPath
+
+		got := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0).Sheds
+		if len(got) != 1 || atomic.LoadInt32(hits) != 1 {
+			t.Fatalf("want 1 running shed over pinned TLS, got %#v (hits %d)", got, atomic.LoadInt32(hits))
+		}
+		if sawClientCert.Load() {
+			t.Fatal("an open entry presented a client certificate")
+		}
+	})
+}
+
+// TestInventory_RefusedModeIsNeverDialled: an entry whose auth_mode is absent
+// or not one this client uses is refused by name (plan 047), and its server
+// sees no connection at all. The negative control is the same entry with
+// auth_mode open, which is listed.
+func TestInventory_RefusedModeIsNeverDialled(t *testing.T) {
+	for _, mode := range []string{"", "token", "secure"} {
+		t.Run("auth_mode "+mode, func(t *testing.T) {
+			handler, hits := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
+			ts := httptest.NewUnstartedServer(http.HandlerFunc(handler))
+			counter := &countingListener{Listener: ts.Listener}
+			ts.Listener = counter
+			ts.Start()
+			defer ts.Close()
+
+			entry := openEntry(ts)
+			entry.AuthMode = mode
+			out := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0)
+			r, refused := config.AsEntryRefused(out.Refused["srv"])
+			if !refused || r.Kind != config.RefusedAuthModeUnknown || r.Entry != "srv" || r.AuthMode != mode {
+				t.Fatalf("refused = %#v, want srv refused for its auth_mode %q", out.Refused, mode)
+			}
+			if !strings.Contains(r.Error(), `server entry "srv" records no auth mode this client can use`) {
+				t.Errorf("message %q does not name the entry", r.Error())
+			}
+			if n := counter.accepted.Load(); n != 0 || atomic.LoadInt32(hits) != 0 || len(out.Answered) != 0 {
+				t.Fatalf("the refused entry made %d connection(s), %d request(s)", n, atomic.LoadInt32(hits))
+			}
+
+			entry.AuthMode = config.AuthModeOpen
+			out = Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0)
+			if len(out.Sheds) != 1 || len(out.Refused) != 0 {
+				t.Fatalf("the negative control (auth_mode open) = %#v: the test proves nothing", out)
+			}
+		})
 	}
 }
 
@@ -258,7 +335,9 @@ func TestInventory_ReturnsPromptlyWhenParentContextIsCancelled(t *testing.T) {
 	// goroutine can actually exit instead of blocking for the rest of the
 	// test binary's life.
 	t.Cleanup(func() {
-		if w, err := os.OpenFile(fifoPath, os.O_WRONLY, 0); err == nil {
+		// Non-blocking: if no reader ever opened the FIFO, the open fails
+		// instead of hanging the test binary.
+		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			_ = w.Close()
 		}
 	})
@@ -269,12 +348,15 @@ func TestInventory_ReturnsPromptlyWhenParentContextIsCancelled(t *testing.T) {
 	defer blocked.Close()
 
 	fifoEntry := config.ServerEntry{
-		Host:           "127.0.0.1",
-		APIURL:         blocked.URL,
-		SSHPort:        2222,
-		AuthMode:       config.AuthModeMTLS,
-		ClientCertFile: fifoPath, // os.ReadFile on this blocks forever: no writer, no context
-		ClientKeyFile:  fifoPath,
+		Host: "127.0.0.1",
+		// Pinned https, so the entry is not refused before its certificate
+		// is read; nothing listens there, and the read never ends anyway.
+		APIURL:             "https://127.0.0.1:1",
+		TLSCertFingerprint: "sha256:00",
+		SSHPort:            2222,
+		AuthMode:           config.AuthModeMTLS,
+		ClientCertFile:     fifoPath, // os.ReadFile on this blocks forever: no writer, no context
+		ClientKeyFile:      fifoPath,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -333,23 +415,31 @@ func (zeroReader) Read(p []byte) (int, error) {
 
 // TestFetchSheds_FollowsNoRedirect: a pinned endpoint answering GET
 // /api/sheds with a 302 to a plain-http listener. The fetch fails on the 302,
-// and the plain listener sees no request, so the stored token never travels in
-// the clear. Negative control: a client that follows redirects reaches the
-// plain listener, which answers with a shed list, with the token.
+// and the plain listener sees no request. Negative control: a client that
+// follows redirects reaches the plain listener, which answers with a shed
+// list.
 func TestFetchSheds_FollowsNoRedirect(t *testing.T) {
 	handler, hits := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
 	plain := httptest.NewServer(handler)
 	defer plain.Close()
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusFound)
 	}))
+	// It asks for a client certificate, as a shed-server does.
+	ts.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	ts.StartTLS()
 	defer ts.Close()
 
+	user := "pat"
+	certPath, keyPath := writeClientCert(t, &user)
 	entry := config.ServerEntry{
 		Host:               "127.0.0.1",
 		APIURL:             ts.URL,
 		SSHPort:            2222,
-		ControlToken:       "shed_control_abc123",
+		AuthMode:           config.AuthModeMTLS,
+		ClientCertFile:     certPath,
+		ClientKeyFile:      keyPath,
+		User:               user,
 		TLSCertFingerprint: servertls.Fingerprint(ts.Certificate().Raw),
 	}
 	_, err := fetchSheds(context.Background(), entry, 5*time.Second)
@@ -361,11 +451,11 @@ func TestFetchSheds_FollowsNoRedirect(t *testing.T) {
 	}
 }
 
-// TestInventory_FingerprintOverPlaintextIsSkipped covers fix 3: an entry with a
-// stored TLS fingerprint (and therefore a stored, real credential) but a
-// plaintext (http://) base URL must never be dialed — sending that
-// credential would leak it in cleartext, and the pinned transport's
-// certificate check never even runs against an http:// URL.
+// TestInventory_FingerprintOverPlaintextIsSkipped covers fix 3: an mtls entry
+// with a stored TLS fingerprint but a plaintext (http://) base URL must never
+// be dialed — its certificate is presented only over pinned TLS, and the
+// pinned transport's certificate check never even runs against an http://
+// URL. It is the entry's refusal (config.RefusedMTLSUnpinned).
 func TestInventory_FingerprintOverPlaintextIsSkipped(t *testing.T) {
 	handler, hits := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
 	ts := httptest.NewServer(http.HandlerFunc(handler))
@@ -375,11 +465,15 @@ func TestInventory_FingerprintOverPlaintextIsSkipped(t *testing.T) {
 		Host:               "127.0.0.1",
 		APIURL:             ts.URL, // deliberately http://, not https://
 		SSHPort:            2222,
-		ControlToken:       "shed_control_abc123",
+		AuthMode:           config.AuthModeMTLS,
 		TLSCertFingerprint: "sha256:deadbeef",
 	}
 
-	got := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0).Sheds
+	out := Inventory(context.Background(), map[string]config.ServerEntry{"srv": entry}, 0)
+	got := out.Sheds
+	if r, ok := config.AsEntryRefused(out.Refused["srv"]); !ok || r.Kind != config.RefusedMTLSUnpinned {
+		t.Fatalf("refused = %#v, want srv refused as an unpinned mtls entry", out.Refused)
+	}
 	if len(got) != 0 {
 		t.Fatalf("a fingerprinted entry over plaintext must be skipped, got %#v", got)
 	}
@@ -392,7 +486,7 @@ func TestInventory_FingerprintOverPlaintextIsSkipped(t *testing.T) {
 // success test the package was missing entirely: every other mtls-shaped
 // test here stops before ever dialing (no cert files recorded), so a
 // regression that made src.CertificateFor a no-op (returning nil, e.g. a
-// typo'd condition in stashedCredential or fetchSheds) would leave every
+// typo'd condition in stashedSource or fetchSheds) would leave every
 // prior test green. This one runs a TLS server that REQUIRES a client
 // certificate and asserts the server actually saw one, on the security-
 // critical path.
@@ -439,7 +533,13 @@ func TestInventory_MTLSEntrySendsClientCertificateAndSucceeds(t *testing.T) {
 // for none) and its key into a temp dir and returns their paths.
 func writeClientCert(t *testing.T, user *string) (certPath, keyPath string) {
 	t.Helper()
-	certPEM, keyPEM := generateClientCert(t, "roostprovider-test-client", user)
+	return writeClientCertUntil(t, user, time.Now().Add(24*time.Hour))
+}
+
+// writeClientCertUntil is writeClientCert with the leaf's NotAfter.
+func writeClientCertUntil(t *testing.T, user *string, notAfter time.Time) (certPath, keyPath string) {
+	t.Helper()
+	certPEM, keyPEM := generateClientCertUntil(t, "roostprovider-test-client", user, notAfter)
 	dir := t.TempDir()
 	certPath = filepath.Join(dir, "client.crt")
 	keyPath = filepath.Join(dir, "client.key")
@@ -633,14 +733,15 @@ func TestInventory_NoStoredCredentialIsSkippedWithoutDialing(t *testing.T) {
 // "the handler was never hit".
 func TestInventory_MTLSEntryWithNoCertFilesIsSkipped(t *testing.T) {
 	handler, hits := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
-	ts := httptest.NewServer(http.HandlerFunc(handler))
+	ts := httptest.NewTLSServer(http.HandlerFunc(handler))
 	defer ts.Close()
 
 	entry := config.ServerEntry{
-		Host:     "127.0.0.1",
-		APIURL:   ts.URL,
-		SSHPort:  2222,
-		AuthMode: config.AuthModeMTLS,
+		Host:               "127.0.0.1",
+		APIURL:             ts.URL,
+		SSHPort:            2222,
+		AuthMode:           config.AuthModeMTLS,
+		TLSCertFingerprint: servertls.Fingerprint(ts.Certificate().Raw),
 		// ClientCertFile/ClientKeyFile deliberately unset.
 	}
 	beforeEntry := entry
@@ -780,4 +881,69 @@ func TestInventory_TracksWhichServersAnswered(t *testing.T) {
 	}, 2*time.Second)
 	m := ListMenu(allDown)
 	assertNoneRow(t, m.Items[0], "no shed-server answered", "down")
+}
+
+// TestFetchSheds_PresentsOnlyAValidLeafWhereItIsAsked: inventory's source
+// never mints, so what it holds is all it has. An expired stored leaf is
+// refused before any connection, whatever expiry the entry recorded (zero, or
+// one that lies), and a pinned server that does not ask for a client
+// certificate gets the handshake and no request (sol 1, sol 2). Negative
+// control: a valid leaf against a server that asks is presented and answered.
+func TestFetchSheds_PresentsOnlyAValidLeafWhereItIsAsked(t *testing.T) {
+	user := "pat"
+	start := func(t *testing.T, auth tls.ClientAuthType) (*httptest.Server, *countingListener, *int32) {
+		handler, hits := shedsHandler(t, config.Shed{Name: "a", Status: config.StatusRunning})
+		ts := httptest.NewUnstartedServer(handler)
+		ln := &countingListener{Listener: ts.Listener}
+		ts.Listener = ln
+		ts.TLS = &tls.Config{ClientAuth: auth}
+		ts.StartTLS()
+		t.Cleanup(ts.Close)
+		return ts, ln, hits
+	}
+	entryFor := func(ts *httptest.Server, notAfter, cached time.Time) config.ServerEntry {
+		certPath, keyPath := writeClientCertUntil(t, &user, notAfter)
+		return config.ServerEntry{Host: "127.0.0.1", APIURL: ts.URL, SSHPort: 2222, AuthMode: config.AuthModeMTLS,
+			ClientCertFile: certPath, ClientKeyFile: keyPath, User: user, ClientCertExpiresAt: cached,
+			TLSCertFingerprint: servertls.Fingerprint(ts.Certificate().Raw)}
+	}
+	now := time.Now()
+
+	for _, cached := range []struct {
+		name string
+		at   time.Time
+	}{{"a zero cached expiry", time.Time{}}, {"a cached expiry that lies", now.Add(24 * time.Hour)}} {
+		t.Run("an expired leaf, "+cached.name, func(t *testing.T) {
+			ts, ln, _ := start(t, tls.RequestClientCert)
+			_, err := fetchSheds(context.Background(), entryFor(ts, now.Add(-time.Minute), cached.at), 5*time.Second)
+			if !errors.Is(err, clienttoken.ErrCertificateExpired) {
+				t.Errorf("err = %v, want ErrCertificateExpired", err)
+			}
+			if n := ln.accepted.Load(); n != 0 {
+				t.Errorf("the server accepted %d connection(s), want 0", n)
+			}
+		})
+	}
+
+	t.Run("a server that does not ask", func(t *testing.T) {
+		ts, _, hits := start(t, tls.NoClientCert)
+		_, err := fetchSheds(context.Background(), entryFor(ts, now.Add(24*time.Hour), now.Add(24*time.Hour)), 5*time.Second)
+		if !errors.Is(err, servertls.ErrClientCertificateNotPresented) {
+			t.Errorf("err = %v, want ErrClientCertificateNotPresented", err)
+		}
+		if n := atomic.LoadInt32(hits); n != 0 {
+			t.Errorf("the server saw %d request(s), want 0", n)
+		}
+	})
+
+	t.Run("a valid leaf where it is asked (control)", func(t *testing.T) {
+		ts, _, hits := start(t, tls.RequestClientCert)
+		resp, err := fetchSheds(context.Background(), entryFor(ts, now.Add(24*time.Hour), time.Time{}), 5*time.Second)
+		if err != nil || len(resp.Sheds) != 1 {
+			t.Fatalf("fetchSheds = %+v, %v; want the one shed", resp, err)
+		}
+		if atomic.LoadInt32(hits) != 1 {
+			t.Errorf("the server saw %d request(s), want 1", atomic.LoadInt32(hits))
+		}
+	})
 }

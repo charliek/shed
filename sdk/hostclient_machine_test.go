@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -362,16 +363,10 @@ func TestRespondReportsSourceRefusals(t *testing.T) {
 	}
 }
 
-// countingTokens is a TokenProvider that counts Invalidate calls.
-type countingTokens struct{ invalidated atomic.Int32 }
-
-func (c *countingTokens) Token() (string, error) { return "tok", nil }
-func (c *countingTokens) Invalidate()            { c.invalidated.Add(1) }
-
 // TestSubscribeRetriesSourceRefusals: a subscription refused as not the
 // source, or as a duplicate of this machine's own stream, keeps retrying on
 // the backoff (a duplicate 409 is not the terminal 409), shows the refusal in
-// Status as a SourceError, and never re-mints the credential.
+// Status as a SourceError, and never renews the certificate.
 func TestSubscribeRetriesSourceRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		what   string
@@ -385,14 +380,13 @@ func TestSubscribeRetriesSourceRefusals(t *testing.T) {
 	} {
 		t.Run(tc.what, func(t *testing.T) {
 			var hits atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			m := newMTLSTestServer(t, tls.RequestClientCert, nil, func(w http.ResponseWriter, _ *http.Request, _ int) {
 				hits.Add(1)
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
-			}))
-			defer srv.Close()
-			tokens := &countingTokens{}
-			c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithTokenProvider(tokens), WithMachine(testMachineID, "laptop"))
+			})
+			certs := &renewingCerts{certs: []*tls.Certificate{liveCert(t, "laptop")}}
+			c := certClient(m, certs, WithMachine(testMachineID, "laptop"))
 			ctx, cancel := context.WithCancel(context.Background())
 			ch := c.Subscribe(ctx, "ns")
 			waitFor(t, "a retry", func() bool { return hits.Load() >= 2 })
@@ -404,8 +398,8 @@ func TestSubscribeRetriesSourceRefusals(t *testing.T) {
 			if tc.want == ErrSourceNotBound && se.MachineName != "desk" {
 				t.Errorf("status names %q, want the bound machine desk", se.MachineName)
 			}
-			if n := tokens.invalidated.Load(); n != 0 {
-				t.Errorf("the credential was invalidated %d times on a source refusal", n)
+			if n := certs.invalidations(); n != 0 {
+				t.Errorf("the certificate was invalidated %d times on a source refusal", n)
 			}
 			cancel()
 			for range ch {
@@ -704,7 +698,7 @@ func TestRedirectsNeverLeaveTheConfiguredOrigin(t *testing.T) {
 		var elsewhere atomic.Int32
 		srv := httptest.NewServer(redirecting(func(*http.Request) string { return otherSrv.URL + "/moved" }, &elsewhere))
 		defer srv.Close()
-		c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithToken("tok"), WithMachine(testMachineID, "laptop"))
+		c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithMachine(testMachineID, "laptop"))
 		checkRedirectNotFollowed(t, c)
 		if n := other.Load(); n != 0 {
 			t.Fatalf("the other origin received %d requests", n)
@@ -719,7 +713,7 @@ func TestRedirectsNeverLeaveTheConfiguredOrigin(t *testing.T) {
 		srv.Config.Handler = redirecting(func(*http.Request) string { return fmt.Sprintf("http://localhost:%d/moved", port) }, &elsewhere)
 		srv.Start()
 		defer srv.Close()
-		c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithToken("tok"), WithMachine(testMachineID, "laptop"))
+		c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithMachine(testMachineID, "laptop"))
 		checkRedirectNotFollowed(t, c)
 		if n := elsewhere.Load(); n != 0 {
 			t.Fatalf("the other host name received %d requests", n)
@@ -739,7 +733,7 @@ func TestHTTPSRedirectToHTTPIsNotFollowed(t *testing.T) {
 	var elsewhere atomic.Int32
 	srv := httptest.NewTLSServer(redirecting(func(*http.Request) string { return plainSrv.URL + "/moved" }, &elsewhere))
 	defer srv.Close()
-	c := NewHostClient(WithServerURL(srv.URL), WithHTTPClient(srv.Client()), WithLogger(quietLogger()), WithToken("tok"), WithMachine(testMachineID, "laptop"))
+	c := NewHostClient(WithServerURL(srv.URL), WithHTTPClient(srv.Client()), WithLogger(quietLogger()), WithMachine(testMachineID, "laptop"))
 	checkRedirectNotFollowed(t, c)
 	if n := plain.Load(); n != 0 {
 		t.Fatalf("the plain-http origin received %d requests", n)
@@ -747,8 +741,8 @@ func TestHTTPSRedirectToHTTPIsNotFollowed(t *testing.T) {
 }
 
 // TestSameOriginRedirectIsFollowed: a redirect within the configured origin
-// is followed, and the request it leads to still carries the machine headers
-// and the credential.
+// is followed, and the request it leads to still carries the machine headers.
+// (TestSameOriginRedirectPresentsTheCertificate has the certificate.)
 func TestSameOriginRedirectIsFollowed(t *testing.T) {
 	rec := &recordedHeaders{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -762,7 +756,7 @@ func TestSameOriginRedirectIsFollowed(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
-	c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithToken("tok"), WithMachine(testMachineID, "laptop"))
+	c := NewHostClient(WithServerURL(srv.URL), WithLogger(quietLogger()), WithMachine(testMachineID, "laptop"))
 	if err := respondWithin(t, c, 3*time.Second); err != nil {
 		t.Fatalf("Respond = %v, want the same-origin redirect followed", err)
 	}
@@ -776,9 +770,6 @@ func TestSameOriginRedirectIsFollowed(t *testing.T) {
 	}
 	if got := rec.respond.Get(HeaderMachineName); got != "laptop" {
 		t.Errorf("%s = %q after the redirect, want laptop", HeaderMachineName, got)
-	}
-	if got := rec.respond.Get("Authorization"); got != "Bearer tok" {
-		t.Errorf("Authorization = %q after the redirect, want the bearer token", got)
 	}
 }
 

@@ -884,7 +884,9 @@ mod tests {
         let write = |servers: &[&str]| {
             let mut text = String::from("servers:\n");
             for s in servers {
-                text.push_str(&format!("    {s}:\n        host: {s}.example.test\n"));
+                text.push_str(&format!(
+                    "    {s}:\n        host: {s}.example.test\n        auth_mode: open\n"
+                ));
             }
             std::fs::write(&cfg, text).unwrap();
         };
@@ -903,7 +905,6 @@ mod tests {
         let target = |name: &str, url: &str| ServerTarget {
             name: name.into(),
             url: url.into(),
-            token: String::new(),
             tls_fingerprint: String::new(),
             ssh_host: String::new(),
             ssh_port: 0,

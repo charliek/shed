@@ -12,25 +12,31 @@ servers:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     desk:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     account:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     paused:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     fresh:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     old:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
 default_server: here
 sheds: {}

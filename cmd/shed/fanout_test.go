@@ -10,8 +10,8 @@ import (
 
 func TestForEachServer_AllSucceed(t *testing.T) {
 	servers := map[string]config.ServerEntry{
-		"alpha": {Host: "a.example.com", HTTPPort: 8080},
-		"bravo": {Host: "b.example.com", HTTPPort: 8081},
+		"alpha": {Host: "a.example.test", HTTPPort: 8080, AuthMode: config.AuthModeOpen},
+		"bravo": {Host: "b.example.test", HTTPPort: 8081, AuthMode: config.AuthModeOpen},
 	}
 
 	var calls int32
@@ -42,8 +42,8 @@ func TestForEachServer_AllSucceed(t *testing.T) {
 
 func TestForEachServer_OneOffline(t *testing.T) {
 	servers := map[string]config.ServerEntry{
-		"online":  {Host: "ok.example.com", HTTPPort: 8080},
-		"offline": {Host: "bad.example.com", HTTPPort: 8080},
+		"online":  {Host: "ok.example.test", HTTPPort: 8080, AuthMode: config.AuthModeOpen},
+		"offline": {Host: "bad.example.test", HTTPPort: 8080, AuthMode: config.AuthModeOpen},
 	}
 
 	sentinel := errors.New("connection refused")
@@ -74,8 +74,8 @@ func TestForEachServer_OneOffline(t *testing.T) {
 
 func TestForEachServer_AllOffline(t *testing.T) {
 	servers := map[string]config.ServerEntry{
-		"a": {Host: "a.example.com", HTTPPort: 8080},
-		"b": {Host: "b.example.com", HTTPPort: 8080},
+		"a": {Host: "a.example.test", HTTPPort: 8080, AuthMode: config.AuthModeOpen},
+		"b": {Host: "b.example.test", HTTPPort: 8080, AuthMode: config.AuthModeOpen},
 	}
 
 	sentinel := errors.New("connection refused")

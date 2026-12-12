@@ -14,7 +14,8 @@ shed-lane = { path = "../shed-lane" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `raw_value`: a bootstrap bundle's fields as they came (`bundle.rs`, Go `rawMode`).
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
 rustls = { workspace = true }
@@ -23,6 +24,10 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 futures-util = { workspace = true }
 uuid = { workspace = true }
+# The connector layer that refuses a connection on which the client certificate
+# was not presented (`tls::presenting_client_builder`, reqwest's `connector_layer`).
+tower-layer = "0.3"
+tower-service = "0.3"
 # TLS fingerprint validation (`token.rs`).
 regex = "1"
 # `O_NONBLOCK` FIFO guard (`identityfile.rs`).

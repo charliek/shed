@@ -1,8 +1,8 @@
 package main
 
 // Tests for the binding of an entry to its identity_file at the points it is
-// checked (plan 037 P-a, A7's third review): a stored control token is never
-// presented for an entry with an identity file; an enrolment is adopted only
+// checked (plan 037 P-a, A7's third review): an entry with no usable
+// auth_mode is never dialled (plan 047 U2); an enrolment is adopted only
 // against the identity it was made with; an identity file that cannot be used
 // is an entry refusal everywhere; `ssh-config --install` regenerates the
 // managed block whole when it must change, and refuses markers that frame no
@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,95 +34,128 @@ import (
 	"github.com/charliek/shed/sdk"
 )
 
-// tokenRecorder is a plain-HTTP server that records every request and the
-// bearer token it carried.
-type tokenRecorder struct {
+// requestRecorder is a plain-HTTP server that records every request and the
+// Authorization header it carried.
+type requestRecorder struct {
 	srv      *httptest.Server
 	requests atomic.Int32
 	auth     atomic.Value // string
 }
 
-func newTokenRecorder(t *testing.T) *tokenRecorder {
+func newRequestRecorder(t *testing.T) *requestRecorder {
 	t.Helper()
-	rec := &tokenRecorder{}
+	rec := &requestRecorder{}
 	rec.auth.Store("")
 	rec.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec.requests.Add(1)
 		rec.auth.Store(r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"name":"srv","http_port":0,"ssh_port":2222,"auth_mode":"token"}`)
+		_, _ = io.WriteString(w, `{"name":"srv","http_port":0,"ssh_port":2222,"auth_mode":"open"}`)
 	}))
 	t.Cleanup(rec.srv.Close)
 	return rec
 }
 
-// TestStoredTokenNeverPresentedForAnIdentityEntry (P-a): a control token names
-// no SSH key, so an entry with an identity_file that holds one (written
-// before the identity_file was set) is a refused client, through the named
-// and the unnamed constructor, with a static token and with a refreshable
-// one, and so is the tunnel's source built from it: the token never reaches
-// the server, no ssh is run, and the refusal names the refetch. The negative
-// control is the same entry without its identity_file, whose token the server
-// does see.
-func TestStoredTokenNeverPresentedForAnIdentityEntry(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		expires time.Time
-		named   bool
-	}{
-		{"a static token, the named client", time.Time{}, true},
-		{"a static token, the unnamed client", time.Time{}, false},
-		{"a refreshable token, the named client", time.Now().Add(24 * time.Hour), true},
-		{"a refreshable token, the unnamed client", time.Now().Add(24 * time.Hour), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testClientConfig(t)
-			rec := newTokenRecorder(t)
-			key := writeKey(t, t.TempDir(), "id_work")
-			entry := config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: rec.srv.URL,
-				AuthMode: config.AuthModeToken, ControlToken: "stored-token-T", ControlTokenExpiresAt: tc.expires,
-				IdentityFile: key}
-			putServerEntry(t, "srv", entry)
-			calls, _ := stubBootstrapIdentity(sdk.Credential{}, errors.New("test: the bootstrap must not run"))
-			build := func(e config.ServerEntry) *APIClient {
-				if tc.named {
-					return NewAPIClientFromNamedEntry("srv", &e, DefaultTimeout)
-				}
-				return NewAPIClientFromEntry(&e, DefaultTimeout)
-			}
+// TestRefusedModeIsNeverDialled (plan 047 U2): an entry whose auth_mode is
+// absent (a 0.9.x token entry, an open entry from before 0.16.0) or one this
+// client does not use is a refused client, through the named and the unnamed
+// constructor, with or without an identity file and stale token keys; its
+// Status is refused, its tunnel target and source are refused, no request
+// reaches its server and no ssh is run. The negative control is the same
+// entry with auth_mode open, which reaches the server and presents nothing.
+func TestRefusedModeIsNeverDialled(t *testing.T) {
+	for _, mode := range []string{"", "token", "secure"} {
+		for _, named := range []bool{true, false} {
+			for _, identity := range []bool{true, false} {
+				name := fmt.Sprintf("auth_mode %q, named %v, identity file %v", mode, named, identity)
+				t.Run(name, func(t *testing.T) {
+					cfgPath := testClientConfig(t)
+					rec := newRequestRecorder(t)
+					host, port := hostPort(t, rec.srv.URL)
+					entry := config.ServerEntry{Host: host, HTTPPort: port, SSHPort: 2222, AuthMode: mode}
+					if identity {
+						entry.IdentityFile = writeKey(t, t.TempDir(), "id_work")
+					}
+					putServerEntry(t, "srv", entry)
+					// A 0.9.x token entry's keys, which this client no longer reads.
+					writeRawEntryKeys(t, cfgPath, "srv", "control_token: stored-token-T", "control_token_expires_at: 2030-01-02T03:04:05Z")
+					calls, _ := stubBootstrapIdentity(sdk.Credential{}, errors.New("test: the bootstrap must not run"))
+					build := func(e config.ServerEntry) *APIClient {
+						if named {
+							return NewAPIClientFromNamedEntry("srv", &e, DefaultTimeout)
+						}
+						return NewAPIClientFromEntry(&e, DefaultTimeout)
+					}
 
-			c := build(entry)
-			_, err := c.GetInfo()
-			r := asRefusal(t, err, config.RefusedStoredTokenForKey)
-			if r.Entry != "srv" || r.IdentityFile != key || !strings.Contains(err.Error(), "shed server update srv --refetch") {
-				t.Errorf("refusal = %v, want srv refused, naming its identity file and the refetch", err)
-			}
-			if status, serr := c.Status(); status != serverStatusRefused || serr == nil {
-				t.Errorf("Status = %q, %v; want refused", status, serr)
-			}
-			if src := tunnelCredentialSource(c, "srv", &entry, tunnels.ConnectTarget{TLSPin: "sha256:00"}); src == nil || src.Err() == nil {
-				t.Error("the tunnel's source is not refused")
-			}
-			if n := rec.requests.Load(); n != 0 {
-				t.Fatalf("the server saw %d request(s) (last with %q), want 0", n, rec.auth.Load())
-			}
-			if calls.Load() != 0 {
-				t.Errorf("the bootstrap ran %d time(s), want 0", calls.Load())
-			}
+					c := build(entry)
+					_, err := c.GetInfo()
+					r := asRefusal(t, err, config.RefusedAuthModeUnknown)
+					if r.AuthMode != mode || !strings.Contains(err.Error(), "records no auth mode this client can use") {
+						t.Errorf("refusal = %v, want the auth-mode refusal recording %q", err, mode)
+					}
+					if named && r.Entry != "srv" {
+						t.Errorf("the refusal names entry %q, want srv", r.Entry)
+					}
+					if status, serr := c.Status(); status != serverStatusRefused || serr == nil {
+						t.Errorf("Status = %q, %v; want refused", status, serr)
+					}
+					if _, terr := connectTargetFromEntry("srv", &entry); terr == nil {
+						t.Error("the tunnel target is not refused")
+					}
+					if src := tunnelCredentialSource(c, "srv", &entry, tunnels.ConnectTarget{Addr: rec.srv.Listener.Addr().String()}); src == nil || src.Err() == nil {
+						t.Error("the tunnel's source is not refused")
+					}
+					if n := rec.requests.Load(); n != 0 {
+						t.Fatalf("the server saw %d request(s), want 0", n)
+					}
+					if calls.Load() != 0 {
+						t.Errorf("the bootstrap ran %d time(s), want 0", calls.Load())
+					}
 
-			// The negative control: without an identity file the token is
-			// presented, so the zero above would have been seen otherwise.
-			entry.IdentityFile = ""
-			putServerEntry(t, "srv", entry)
-			if _, err := build(entry).GetInfo(); err != nil {
-				t.Fatalf("GetInfo without an identity file: %v", err)
+					// The negative control: auth_mode open reaches the server,
+					// presenting nothing.
+					entry.AuthMode = config.AuthModeOpen
+					putServerEntry(t, "srv", entry)
+					if _, err := build(entry).GetInfo(); err != nil {
+						t.Fatalf("GetInfo with auth_mode open: %v", err)
+					}
+					if rec.requests.Load() != 1 || rec.auth.Load() != "" {
+						t.Fatalf("auth_mode open: %d request(s), Authorization %q; want 1 and none",
+							rec.requests.Load(), rec.auth.Load())
+					}
+				})
 			}
-			if rec.requests.Load() != 1 || rec.auth.Load() != "Bearer stored-token-T" {
-				t.Fatalf("without an identity file the token was not presented (%d request(s), %q)",
-					rec.requests.Load(), rec.auth.Load())
-			}
-		})
+		}
 	}
+}
+
+// writeRawEntryKeys adds raw YAML keys ("key: value" lines) to entry name's
+// mapping in the config file at cfgPath, as a hand edit or an older client
+// would leave them, and reloads the in-memory config from it.
+func writeRawEntryKeys(t *testing.T, cfgPath, name string, keys ...string) {
+	t.Helper()
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^[ ]+` + regexp.QuoteMeta(name) + `:\n([ ]+)`).FindSubmatchIndex(raw)
+	if m == nil {
+		t.Fatalf("no entry %q in:\n%s", name, raw)
+	}
+	indent := string(raw[m[2]:m[3]])
+	var add strings.Builder
+	for _, k := range keys {
+		add.WriteString(indent + k + "\n")
+	}
+	out := string(raw[:m[2]]) + add.String() + string(raw[m[2]:])
+	if err := os.WriteFile(cfgPath, []byte(out), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadClientConfigFromPath(cfgPath)
+	if err != nil {
+		t.Fatalf("the config with stale keys does not load: %v\n%s", err, out)
+	}
+	clientConfig = cfg
 }
 
 // setIdentityFileAsAnotherProcess is `shed server update srv --identity-file
@@ -465,17 +499,17 @@ func TestIdentityFileRefusalEndsTheSource(t *testing.T) {
 	}
 }
 
-// TestIdentityFileRefusedWithNoStoredCertificate: an entry with no stored
-// certificate (an mtls entry whose files are gone, and a secure entry with no
-// credential at all) whose identity file cannot be used is a refused client:
-// nothing is sent, not even a request without a certificate.
+// TestIdentityFileRefusedWithNoStoredCertificate: an mtls entry with no
+// stored certificate (its files are gone) whose identity file cannot be used
+// is a refused client: nothing is sent, not even a request without a
+// certificate. (An entry with no auth_mode is refused for that first:
+// TestRefusedModeIsNeverDialled.)
 func TestIdentityFileRefusedWithNoStoredCertificate(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		mode string
 	}{
 		{"an mtls entry with no certificate", config.AuthModeMTLS},
-		{"a secure entry with no credential", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testClientConfig(t)
@@ -749,7 +783,7 @@ func TestSSHConfigInstallEscapesUpdatedNames(t *testing.T) {
 func TestIdentityPathEscapedInReports(t *testing.T) {
 	testClientConfig(t)
 	withCleanAddFlags(t)
-	putServerEntry(t, "plain", config.ServerEntry{Host: "shed.example.test", HTTPPort: 8080, SSHPort: 2222})
+	putServerEntry(t, "plain", config.ServerEntry{Host: "shed.example.test", HTTPPort: 8080, SSHPort: 2222, AuthMode: config.AuthModeOpen})
 	key := writeKey(t, t.TempDir(), "id_\x1b[31mwork\x1b]0;title\x07")
 
 	serverUpdateIdentityFile = optionalString{value: key, set: true}

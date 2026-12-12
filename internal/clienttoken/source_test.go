@@ -16,7 +16,7 @@ func TestNeedsRefresh(t *testing.T) {
 		expiresAt time.Time
 		want      bool
 	}{
-		{"zero expiry (static token / open server) never refreshes", time.Time{}, false},
+		{"zero expiry (open server) never refreshes", time.Time{}, false},
 		{"far-future expiry does not refresh", now.Add(24 * time.Hour), false},
 		{"within the refresh window refreshes", now.Add(time.Hour), true},
 		{"exactly at the window edge refreshes", now.Add(RefreshWindow), true},
@@ -31,13 +31,24 @@ func TestNeedsRefresh(t *testing.T) {
 	}
 }
 
-// countingRefresh returns a refresh callback that mints "tokN" tokens and counts
-// invocations.
+// countingRefresh returns a refresh callback that mints certificates marked
+// "tokN" and counts invocations.
 func countingRefresh(count *int32, ttl time.Duration) func() (Credential, error) {
 	return func() (Credential, error) {
 		n := atomic.AddInt32(count, 1)
-		return TokenCredential("tok"+strconv.Itoa(int(n)), time.Now().Add(ttl)), nil
+		return named("tok"+strconv.Itoa(int(n)), time.Now().Add(ttl)), nil
 	}
+}
+
+// named is a certificate credential whose marker (certMarker) identifies it,
+// the way a test tells one generation's credential from another's.
+func named(marker string, expiresAt time.Time) Credential {
+	return MTLSCredential(certFor(marker), expiresAt)
+}
+
+// held is the marker of the certificate s holds now ("" for none).
+func held(s *Source) string {
+	return certMarker(s.ClientCertificate())
 }
 
 // gen returns the source's current generation, for the prevGen argument.
@@ -46,37 +57,43 @@ func gen(s *Source) uint64 {
 	return g
 }
 
-func TestStaticSourceNeverMints(t *testing.T) {
-	s := Static("static-tok")
+// TestNoneSourceNeverMints: an open entry's Source holds nothing, presents
+// nothing, never mints, and lets a request go out with nothing (Ready).
+func TestNoneSourceNeverMints(t *testing.T) {
+	s := None()
 	if s.Refreshable() {
-		t.Error("static source must not be refreshable")
+		t.Error("an open source must not be refreshable")
 	}
-	if s.Token() != "static-tok" {
-		t.Errorf("Token = %q, want static-tok", s.Token())
+	if !s.IsOpen() {
+		t.Error("None is not open")
 	}
 	s.EnsureFresh() // no-op
-	if s.Token() != "static-tok" {
-		t.Errorf("EnsureFresh mutated a static token: %q", s.Token())
+	if cred, _ := s.Current(); cred.Usable() || s.ClientCertificate() != nil {
+		t.Errorf("an open source holds a credential: %+v", cred)
 	}
 	cred, err := s.Refresh(gen(s))
 	if !errors.Is(err, ErrStatic) {
-		t.Errorf("Refresh on static: err = %v, want ErrStatic", err)
+		t.Errorf("Refresh on open: err = %v, want ErrStatic", err)
 	}
-	if cred.Token != "static-tok" {
-		t.Errorf("Refresh on static returned unexpected token %q", cred.Token)
+	if cred.Usable() {
+		t.Errorf("Refresh on open returned a credential: %+v", cred)
+	}
+	ready, _, err := s.Ready()
+	if err != nil || ready.Usable() {
+		t.Errorf("Ready on open = %+v, %v; want nothing and no error", ready, err)
 	}
 }
 
 func TestEnsureFreshWithinWindowMintsOnce(t *testing.T) {
 	var count int32
 	// Expiry inside the window ⇒ EnsureFresh should mint.
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), countingRefresh(&count, 24*time.Hour))
+	s := New(named("old", time.Now().Add(time.Hour)), countingRefresh(&count, 24*time.Hour))
 	s.EnsureFresh()
 	if got := atomic.LoadInt32(&count); got != 1 {
 		t.Fatalf("mint count = %d, want 1", got)
 	}
-	if s.Token() != "tok1" {
-		t.Errorf("token = %q, want tok1", s.Token())
+	if held(s) != "tok1" {
+		t.Errorf("certificate = %q, want tok1", held(s))
 	}
 	// Now far from expiry ⇒ a second EnsureFresh must NOT mint again.
 	s.EnsureFresh()
@@ -87,20 +104,20 @@ func TestEnsureFreshWithinWindowMintsOnce(t *testing.T) {
 
 func TestEnsureFreshFarFromExpiryDoesNotMint(t *testing.T) {
 	var count int32
-	s := New(TokenCredential("old", time.Now().Add(24*time.Hour)), countingRefresh(&count, 24*time.Hour))
+	s := New(named("old", time.Now().Add(24*time.Hour)), countingRefresh(&count, 24*time.Hour))
 	s.EnsureFresh()
 	if got := atomic.LoadInt32(&count); got != 0 {
 		t.Errorf("mint count = %d, want 0 (far from expiry)", got)
 	}
-	if s.Token() != "old" {
-		t.Errorf("token = %q, want old (unchanged)", s.Token())
+	if held(s) != "old" {
+		t.Errorf("certificate = %q, want old (unchanged)", held(s))
 	}
 }
 
 func TestEnsureFreshZeroExpiryDoesNotMint(t *testing.T) {
 	var count int32
 	// Refreshable but zero expiry: proactive refresh must not fire.
-	s := New(TokenCredential("old", time.Time{}), countingRefresh(&count, 24*time.Hour))
+	s := New(named("old", time.Time{}), countingRefresh(&count, 24*time.Hour))
 	s.EnsureFresh()
 	if got := atomic.LoadInt32(&count); got != 0 {
 		t.Errorf("mint count = %d, want 0 (zero expiry)", got)
@@ -117,12 +134,10 @@ func TestCredentialUsable(t *testing.T) {
 		cred Credential
 		want bool
 	}{
-		{"a bearer token is usable", TokenCredential("tok", time.Now()), true},
 		{"a certificate is usable", MTLSCredential(certFor("c1"), time.Now()), true},
 		{"the zero credential holds nothing", Credential{}, false},
 		{"mtls with no certificate holds nothing", Credential{Mode: ModeMTLS}, false},
-		{"token mode with an empty token holds nothing", Credential{Mode: ModeToken}, false},
-		{"a certificate recorded under token mode is not presentable", Credential{Mode: ModeToken, Cert: certFor("c1")}, false},
+		{"a certificate recorded under no mode is not presentable", Credential{Cert: certFor("c1")}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,7 +162,6 @@ func TestEnsureFreshWithNoCredentialMints(t *testing.T) {
 		{"no credential at all (entry stripped by an older client)", Credential{}},
 		{"mtls mode with no certificate (credential files gone)", Credential{Mode: ModeMTLS}},
 		{"mtls mode with no certificate and a far-future expiry", Credential{Mode: ModeMTLS, ExpiresAt: time.Now().Add(24 * time.Hour)}},
-		{"token mode with an empty token", Credential{Mode: ModeToken, ExpiresAt: time.Now().Add(24 * time.Hour)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -157,8 +171,8 @@ func TestEnsureFreshWithNoCredentialMints(t *testing.T) {
 			if got := atomic.LoadInt32(&count); got != 1 {
 				t.Fatalf("mint count = %d, want 1 (the source held nothing to present)", got)
 			}
-			if s.Token() != "tok1" {
-				t.Errorf("token = %q, want tok1", s.Token())
+			if held(s) != "tok1" {
+				t.Errorf("certificate = %q, want tok1", held(s))
 			}
 			// And exactly once: the minted credential is usable and far from
 			// expiry, so a second call must be a no-op rather than an SSH
@@ -171,13 +185,13 @@ func TestEnsureFreshWithNoCredentialMints(t *testing.T) {
 	}
 }
 
-// TestEnsureFreshWithNoCredentialStaysStatic: an open server holds nothing
-// either, and must NOT pay a mint for it. The gate is the refresh callback (a
-// static Source has none), not the credential.
+// TestEnsureFreshWithNoCredentialStaysStatic: an open entry holds nothing
+// either, and must NOT pay a mint for it. The gate is the refresh callback (an
+// open Source has none), not the credential.
 func TestEnsureFreshWithNoCredentialStaysStatic(t *testing.T) {
-	s := Static("")
+	s := None()
 	if s.Refreshable() {
-		t.Fatal("an empty Static source must not be refreshable")
+		t.Fatal("an open source must not be refreshable")
 	}
 	s.EnsureFresh() // must not panic, must not mint
 	if cred, _ := s.Current(); cred.Usable() {
@@ -188,16 +202,16 @@ func TestEnsureFreshWithNoCredentialStaysStatic(t *testing.T) {
 func TestRefreshMintsAndUpdatesExpiry(t *testing.T) {
 	var count int32
 	exp := time.Now().Add(24 * time.Hour)
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), func() (Credential, error) {
+	s := New(named("old", time.Now().Add(time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&count, 1)
-		return TokenCredential("new", exp), nil
+		return named("new", exp), nil
 	})
 	cred, err := s.Refresh(gen(s))
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
-	if cred.Token != "new" || s.Token() != "new" {
-		t.Errorf("token = %q / %q, want new", cred.Token, s.Token())
+	if certMarker(cred.Cert) != "new" || held(s) != "new" {
+		t.Errorf("certificate = %q / %q, want new", certMarker(cred.Cert), held(s))
 	}
 	if !s.ExpiresAt().Equal(exp) {
 		t.Errorf("expiry = %v, want %v (updated on refresh)", s.ExpiresAt(), exp)
@@ -209,9 +223,9 @@ func TestRefreshMintsAndUpdatesExpiry(t *testing.T) {
 
 func TestRefreshGenerationAware(t *testing.T) {
 	var count int32
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), countingRefresh(&count, 24*time.Hour))
+	s := New(named("old", time.Now().Add(time.Hour)), countingRefresh(&count, 24*time.Hour))
 	gen0 := gen(s)
-	// First auth failure at generation 0 ⇒ mints (token becomes tok1).
+	// First auth failure at generation 0 ⇒ mints (the certificate becomes tok1).
 	if _, err := s.Refresh(gen0); err != nil {
 		t.Fatal(err)
 	}
@@ -221,8 +235,8 @@ func TestRefreshGenerationAware(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cred.Token != "tok1" {
-		t.Errorf("stale Refresh returned %q, want the current tok1", cred.Token)
+	if certMarker(cred.Cert) != "tok1" {
+		t.Errorf("stale Refresh returned %q, want the current tok1", certMarker(cred.Cert))
 	}
 	if got := atomic.LoadInt32(&count); got != 1 {
 		t.Errorf("mint count = %d, want 1 (generation-aware, no double mint)", got)
@@ -231,14 +245,14 @@ func TestRefreshGenerationAware(t *testing.T) {
 
 func TestRefreshError(t *testing.T) {
 	sentinel := errors.New("mint boom")
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), func() (Credential, error) {
+	s := New(named("old", time.Now().Add(time.Hour)), func() (Credential, error) {
 		return Credential{}, sentinel
 	})
 	if _, err := s.Refresh(gen(s)); !errors.Is(err, sentinel) {
 		t.Errorf("Refresh err = %v, want the mint error", err)
 	}
-	if s.Token() != "old" {
-		t.Errorf("token = %q, want old (unchanged after a failed mint)", s.Token())
+	if held(s) != "old" {
+		t.Errorf("certificate = %q, want old (unchanged after a failed mint)", held(s))
 	}
 }
 
@@ -251,7 +265,7 @@ func TestRefreshError(t *testing.T) {
 func TestRejectFailedMintDisqualifiesTheCredential(t *testing.T) {
 	sentinel := errors.New("ssh mint down")
 	var mints int32
-	s := New(TokenCredential("rejected", time.Now().Add(24*time.Hour)), func() (Credential, error) {
+	s := New(named("rejected", time.Now().Add(24*time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&mints, 1)
 		return Credential{}, sentinel
 	})
@@ -267,8 +281,8 @@ func TestRejectFailedMintDisqualifiesTheCredential(t *testing.T) {
 	}
 	// The credential itself survives — presenting something the server might
 	// still accept beats presenting nothing.
-	if s.Token() != "rejected" {
-		t.Errorf("token = %q, want the surviving rejected credential", s.Token())
+	if held(s) != "rejected" {
+		t.Errorf("certificate = %q, want the surviving rejected credential", held(s))
 	}
 	// But EnsureFreshErr no longer vouches for it: it re-attempts the mint
 	// and surfaces the error.
@@ -285,12 +299,12 @@ func TestRejectFailedMintDisqualifiesTheCredential(t *testing.T) {
 func TestRejectRecoversOnNextSuccessfulMint(t *testing.T) {
 	var mints int32
 	fail := int32(1)
-	s := New(TokenCredential("rejected", time.Now().Add(24*time.Hour)), func() (Credential, error) {
+	s := New(named("rejected", time.Now().Add(24*time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&mints, 1)
 		if atomic.LoadInt32(&fail) == 1 {
 			return Credential{}, errors.New("ssh mint down")
 		}
-		return TokenCredential("fresh", time.Now().Add(24*time.Hour)), nil
+		return named("fresh", time.Now().Add(24*time.Hour)), nil
 	})
 
 	if _, err := s.Reject(gen(s)); err == nil {
@@ -300,8 +314,8 @@ func TestRejectRecoversOnNextSuccessfulMint(t *testing.T) {
 	if err := s.EnsureFreshErr(); err != nil {
 		t.Fatalf("EnsureFreshErr with the minter back: %v", err)
 	}
-	if s.Token() != "fresh" {
-		t.Errorf("token = %q, want fresh", s.Token())
+	if held(s) != "fresh" {
+		t.Errorf("certificate = %q, want fresh", held(s))
 	}
 	// The mark is cleared: no further mint on the next check.
 	before := atomic.LoadInt32(&mints)
@@ -318,7 +332,7 @@ func TestRejectRecoversOnNextSuccessfulMint(t *testing.T) {
 // accept it happily, so EnsureFreshErr keeps its fast path.
 func TestRefreshFailureDoesNotDisqualify(t *testing.T) {
 	calls := int32(0)
-	s := New(TokenCredential("current", time.Now().Add(24*time.Hour)), func() (Credential, error) {
+	s := New(named("current", time.Now().Add(24*time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&calls, 1)
 		return Credential{}, errors.New("transient")
 	})
@@ -337,8 +351,8 @@ func TestRefreshFailureDoesNotDisqualify(t *testing.T) {
 // the race against a concurrent successful re-mint must not poison the NEW
 // credential's standing.
 func TestRejectStaleGenerationDoesNotDisqualify(t *testing.T) {
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), func() (Credential, error) {
-		return TokenCredential("new", time.Now().Add(24*time.Hour)), nil
+	s := New(named("old", time.Now().Add(time.Hour)), func() (Credential, error) {
+		return named("new", time.Now().Add(24*time.Hour)), nil
 	})
 	gen0 := gen(s)
 	if _, err := s.Refresh(gen0); err != nil { // concurrent re-mint already advanced
@@ -367,11 +381,11 @@ func TestRejectStaleGenerationDoesNotDisqualify(t *testing.T) {
 func TestRejectLosingTheMintRaceDoesNotPoisonTheFreshCredential(t *testing.T) {
 	var s *Source
 	var mints int32
-	s = New(TokenCredential("rejected", time.Now().Add(time.Hour)), func() (Credential, error) {
+	s = New(named("rejected", time.Now().Add(time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&mints, 1)
 		// A concurrent mint lands while this one is failing.
 		s.mu.Lock()
-		s.cred = TokenCredential("fresh", time.Now().Add(24*time.Hour))
+		s.cred = named("fresh", time.Now().Add(24*time.Hour))
 		s.gen++
 		s.credRejected = false
 		s.mu.Unlock()
@@ -381,8 +395,8 @@ func TestRejectLosingTheMintRaceDoesNotPoisonTheFreshCredential(t *testing.T) {
 	if _, err := s.Reject(gen(s)); err == nil {
 		t.Fatal("Reject should surface its own mint failure")
 	}
-	if s.Token() != "fresh" {
-		t.Fatalf("token = %q, want the concurrently-minted fresh one", s.Token())
+	if held(s) != "fresh" {
+		t.Fatalf("certificate = %q, want the concurrently-minted fresh one", held(s))
 	}
 	if err := s.EnsureFreshErr(); err != nil {
 		t.Errorf("EnsureFreshErr = %v, want nil (the fresh credential must not carry the stale rejection)", err)
@@ -393,15 +407,15 @@ func TestRejectLosingTheMintRaceDoesNotPoisonTheFreshCredential(t *testing.T) {
 }
 
 // TestRefreshConcurrentCoalesces fires many goroutines that all 401 with the same
-// prev token; singleflight + the generation check must yield exactly one mint.
+// prev certificate; singleflight + the generation check must yield exactly one mint.
 // Run with -race for the concurrency guarantee.
 func TestRefreshConcurrentCoalesces(t *testing.T) {
 	var count int32
 	release := make(chan struct{})
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), func() (Credential, error) {
+	s := New(named("old", time.Now().Add(time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&count, 1)
 		<-release // hold the mint open so concurrent callers pile onto singleflight
-		return TokenCredential("new", time.Now().Add(24*time.Hour)), nil
+		return named("new", time.Now().Add(24*time.Hour)), nil
 	})
 	gen0 := gen(s)
 
@@ -417,7 +431,7 @@ func TestRefreshConcurrentCoalesces(t *testing.T) {
 				t.Errorf("goroutine %d: %v", i, err)
 				return
 			}
-			toks[i] = cred.Token
+			toks[i] = certMarker(cred.Cert)
 		}(i)
 	}
 	// Let the goroutines enter Refresh, then release the single in-flight mint.
@@ -437,7 +451,7 @@ func TestRefreshConcurrentCoalesces(t *testing.T) {
 
 // TestRefreshDifferentGenerationsDoNotCoalesce proves a stale-generation caller
 // cannot starve a current-generation mint. While a current-gen mint (prev==cur)
-// is in flight, a stale caller (prev != cur) must return the current token
+// is in flight, a stale caller (prev != cur) must return the current certificate
 // immediately without blocking on — or coalescing with — that mint. (This fails
 // against a constant singleflight key, which would coalesce the two.)
 func TestRefreshDifferentGenerationsDoNotCoalesce(t *testing.T) {
@@ -445,21 +459,21 @@ func TestRefreshDifferentGenerationsDoNotCoalesce(t *testing.T) {
 	var once sync.Once
 	mintStarted := make(chan struct{})
 	release := make(chan struct{})
-	s := New(TokenCredential("cur", time.Now().Add(time.Hour)), func() (Credential, error) {
+	s := New(named("cur", time.Now().Add(time.Hour)), func() (Credential, error) {
 		atomic.AddInt32(&count, 1)
 		once.Do(func() { close(mintStarted) })
 		<-release
-		return TokenCredential("minted", time.Now().Add(24*time.Hour)), nil
+		return named("minted", time.Now().Add(24*time.Hour)), nil
 	})
 	gen0 := gen(s)
 
 	curDone := make(chan string, 1)
-	go func() { c, _ := s.Refresh(gen0); curDone <- c.Token }() // current gen → mints (blocks)
-	<-mintStarted                                               // mint is in flight
+	go func() { c, _ := s.Refresh(gen0); curDone <- certMarker(c.Cert) }() // current gen → mints (blocks)
+	<-mintStarted                                                          // mint is in flight
 
 	staleDone := make(chan string, 1)
 	// A DIFFERENT (already-superseded) generation must not coalesce onto it.
-	go func() { c, _ := s.Refresh(gen0 + 99); staleDone <- c.Token }()
+	go func() { c, _ := s.Refresh(gen0 + 99); staleDone <- certMarker(c.Cert) }()
 	select {
 	case tok := <-staleDone:
 		if tok != "cur" {
@@ -482,7 +496,7 @@ func TestRefreshDifferentGenerationsDoNotCoalesce(t *testing.T) {
 // under -race with no assertion beyond "no data race / no panic".
 func TestEnsureFreshAndRefreshRace(t *testing.T) {
 	var count int32
-	s := New(TokenCredential("old", time.Now().Add(time.Hour)), countingRefresh(&count, time.Hour))
+	s := New(named("old", time.Now().Add(time.Hour)), countingRefresh(&count, time.Hour))
 	var wg sync.WaitGroup
 	for i := 0; i < 24; i++ {
 		wg.Add(1)
@@ -493,7 +507,7 @@ func TestEnsureFreshAndRefreshRace(t *testing.T) {
 			} else {
 				_, _ = s.Refresh(gen(s))
 			}
-			_ = s.Token()
+			_ = held(s)
 			_ = s.ExpiresAt()
 		}(i)
 	}

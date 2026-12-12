@@ -108,10 +108,11 @@ func attachPlain(name, serverName string, entry *config.ServerEntry, shed *confi
 	return execSSHTmux(serverName, name, entry, tmuxCmd)
 }
 
-// execSSH is the process-replacement seam execSSHTmux hands off to. Production
-// wires it to the real syscall.Exec; a test overrides it to capture the argv
-// syscall.Exec would have received instead of actually replacing the process
-// (see TestAttachPlainTmuxArgvGolden). Never swapped outside tests.
+// execSSH is the process-replacement seam execSSHTmux and sshToShed (console,
+// exec) hand off to. Production wires it to the real syscall.Exec; a test
+// overrides it to capture the argv syscall.Exec would have received instead
+// of actually replacing the process (see TestAttachPlainTmuxArgvGolden). Never
+// swapped outside tests.
 var execSSH = syscall.Exec
 
 // stderrIsTerminal is isStderrTTY, the question the plain attach's banner

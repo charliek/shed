@@ -1,5 +1,5 @@
-// Package bootstrap mints a shed HTTP token over a server's reserved `_bootstrap`
-// SSH channel by invoking the system `ssh` client. Running the real ssh client
+// Package bootstrap gets a shed client certificate issued over a server's
+// reserved `_bootstrap` SSH channel by invoking the system `ssh` client. Running the real ssh client
 // (rather than an in-process SSH library) means the exchange transparently honors
 // the user's agent, macOS Keychain, 1Password/Secretive `IdentityAgent`,
 // hardware keys, and `~/.ssh/config` — the same way `shed server add`, `shed
@@ -10,7 +10,7 @@
 // MITM. This package only *classifies* a failure as terminal (a confirmed host-key
 // change) versus retryable, so callers like a credential broker can fail closed without
 // re-implementing host-key verification. It never logs or returns stdout, which
-// carries the freshly minted token.
+// carries the freshly issued credential.
 package bootstrap
 
 import (
@@ -34,7 +34,8 @@ import (
 )
 
 // bootstrapUser mirrors the server's reserved SSH username (internal/sshd
-// reservedBootstrapUser): connecting as it mints + returns an HTTP token bundle.
+// reservedBootstrapUser): connecting as it issues a client certificate and
+// returns it in a bundle.
 const bootstrapUser = "_bootstrap"
 
 // DefaultTimeout bounds the whole ssh exchange when the caller's ctx has no
@@ -58,7 +59,8 @@ const maxErrStderr = 2 << 10
 // — so only this marker latches terminal.
 const hostKeyChangedMarker = "REMOTE HOST IDENTIFICATION HAS CHANGED"
 
-// Outcome sentinels for Run, co-located with the function that produces them.
+// Outcome sentinels for an exchange, co-located with the function that
+// produces them.
 // Only ErrHostKeyMismatch is terminal; the rest are retryable so a caller fails
 // closed without permanently wedging a healthy server.
 var (
@@ -86,7 +88,42 @@ var (
 	// errNoClientCertificate is the bundle-shape check's error for an mtls
 	// bundle whose client_cert is missing, empty or only whitespace.
 	errNoClientCertificate = errors.New("sdk/bootstrap: mtls bundle carries no client certificate")
+
+	// ErrNoCSR is RunWithCSR's refusal of a request with no CSR to relay,
+	// before ssh is spawned: a bootstrap without one is answered by no
+	// server this client uses.
+	ErrNoCSR = errors.New("sdk/bootstrap: no CSR to relay; this client enrols client certificates only")
 )
+
+// BundleModeError refuses a bootstrap bundle whose auth_mode is not mtls
+// (absent, a shed-server older than 0.10.0's "token", anything else), or an
+// mtls bundle that also carries a bearer token or a token id. The server and
+// this client are versions apart. It is decided first, before the bundle's
+// credential is looked at, so its text is the same whatever else the bundle
+// carries. Nothing from the bundle is returned.
+//
+// A caller finds it by type (errors.As), never by its words: its text shows
+// the mode the server sent.
+type BundleModeError struct {
+	// Mode is the auth_mode the server sent ("" when it sent none).
+	Mode string
+	// CarriesToken is set for an mtls bundle that also carried a bearer
+	// token or a token id.
+	CarriesToken bool
+}
+
+func (e *BundleModeError) Error() string {
+	shown := "no auth_mode"
+	if e.Mode != "" {
+		shown = fmt.Sprintf("auth_mode %q", e.Mode)
+	}
+	if e.CarriesToken {
+		shown += " with a bearer token"
+	}
+	return fmt.Sprintf("the server answered the bootstrap with a credential this client does not use (%s): "+
+		"the server and client versions do not match; this client enrols client certificates only "+
+		"(auth.mode: mtls, shed-server 0.10.0 or later)", shown)
+}
 
 // UnusableCertificateError is RunCredential's error for an mtls bundle whose
 // client_cert cannot be used: it is missing, empty or only whitespace, it is
@@ -116,12 +153,11 @@ type Params struct {
 	Scope          string
 	ClientKind     string
 	// CSRBase64 is a standard-base64 PKCS#10 CertificationRequest DER, sent as
-	// the `csr=<value>` request argument so an mtls-mode server can issue a
-	// client certificate. Empty means "no CSR" — the legacy, token-only shape.
-	//
-	// Callers do not build this themselves: RunCredential generates the keypair
-	// and fills it in. It is a Params field (rather than an internal detail)
-	// only so validate() covers it on the same path as every other argv element.
+	// the `csr=<value>` request argument so the server can issue a client
+	// certificate. RunCredential generates the keypair and fills it in;
+	// RunWithCSR relays the caller's and refuses an empty one (ErrNoCSR). It
+	// is a Params field (rather than an internal detail) so validate() covers
+	// it on the same path as every other argv element.
 	CSRBase64 string
 	// IdentityFile, when set, is the one private (or public) key file ssh may
 	// offer: the argv gains `-i <IdentityFile> -o IdentitiesOnly=yes -o
@@ -129,7 +165,7 @@ type Params struct {
 	// options and before `-l`. It is a server entry's identity_file, so an
 	// entry enrols with that key first and with no agent-only key, never over
 	// a shared connection another key opened. It must
-	// pass ValidateIdentityFile (validate refuses it otherwise), and Run checks
+	// pass ValidateIdentityFile (validate refuses it otherwise), and the exchange checks
 	// it is a readable regular file before ssh is spawned (CheckIdentityFile).
 	// Empty leaves the argv exactly as it is without the field.
 	IdentityFile string
@@ -319,8 +355,8 @@ func IdentityKeyArgs(path string) []string {
 }
 
 // Args returns the ssh arguments (without the ssh binary) of a bootstrap
-// exchange with p, after validating p as Run does (the identity file's value
-// included; not the file itself, which Run checks before it spawns ssh). It
+// exchange with p, after validating p as an exchange does (the identity file's value
+// included; not the file itself, which the exchange checks before it spawns ssh). It
 // lets a caller show or compare the exact argv a bootstrap runs.
 func Args(p Params) ([]string, error) {
 	if err := validate(p); err != nil {
@@ -384,9 +420,7 @@ func sshArgs(p Params) []string {
 	}
 	// The server parses everything after the scope order-independently, so the
 	// CSR is appended last and a kind-less request (`control csr=...`) is equally
-	// valid. A pre-mtls server only ever inspected position 1, so the extra
-	// argument is silently ignored there — which is what makes always sending it
-	// safe against every server generation.
+	// valid.
 	if p.CSRBase64 != "" {
 		args = append(args, csrArgPrefix+p.CSRBase64)
 	}
@@ -460,41 +494,21 @@ func validateCSRArg(csr string) error {
 	return nil
 }
 
-// Run executes the bootstrap exchange via the system ssh client and returns the
-// minted bundle. ssh enforces the host-key pin; Run classifies the outcome:
+// RunCredential executes the bootstrap exchange via the system ssh client: it
+// generates a fresh P-256 keypair, submits the CSR with the request, and
+// returns the client certificate the server issued with the matching private
+// key. ssh enforces the host-key pin; the outcome is classified:
 //
-//   - terminal sdk.ErrHostKeyMismatch only when ssh exits 255 AND prints the
+//   - terminal ErrHostKeyMismatch only when ssh exits 255 AND prints the
 //     "REMOTE HOST IDENTIFICATION HAS CHANGED" banner (a confirmed change);
 //   - ErrHostKeyVerificationFailed / ErrNoSSHIdentities and other non-terminal
-//     errors otherwise.
+//     errors otherwise;
+//   - a *BundleModeError for an answer that is not an mtls bundle (see
+//     BundleModeError);
+//   - an *UnusableCertificateError for an mtls bundle whose certificate is
+//     missing, unreadable, or not for the submitted key.
 //
 // stdout (which carries the credential) is never placed in an error or logged.
-//
-// Run sends no CSR, so an mtls-mode server refuses it with the upgrade message.
-// Use RunCredential to speak to a server of either mode.
-func Run(ctx context.Context, p Params) (sdk.Bundle, error) {
-	p.CSRBase64 = "" // Run is the token-only entry point; RunCredential owns CSRs
-	return run(ctx, p)
-}
-
-// RunCredential is the mode-agnostic bootstrap: it generates a fresh P-256
-// keypair, submits the CSR alongside the request, and returns whichever
-// credential the server issued — a bearer token or a client certificate + the
-// matching private key.
-//
-// The CSR is sent UNCONDITIONALLY, to every server, because the client cannot
-// know the server's mode in advance and the mode can change under it. That is
-// safe in all three directions:
-//
-//   - a pre-mtls server only ever read request position 1, so the extra
-//     argument is ignored and a token comes back;
-//   - a token-mode server accepts and then deliberately ignores csr= for exactly
-//     that legacy parity, so a token comes back;
-//   - an mtls-mode server signs it.
-//
-// Always sending it is therefore what makes a mode flip a non-event for the
-// caller: whichever mode the server is in today, one exchange returns the
-// credential that mode issues.
 func RunCredential(ctx context.Context, p Params) (sdk.Credential, error) {
 	kp, err := newClientKeyPair()
 	if err != nil {
@@ -506,17 +520,11 @@ func RunCredential(ctx context.Context, p Params) (sdk.Credential, error) {
 	if errors.Is(err, errNoClientCertificate) {
 		// The server answered with an mtls bundle that carries no certificate:
 		// as unusable as a malformed one (matchesIssuedCert), and typed the same.
-		// Run and RunWithCSR keep the plain error.
+		// RunWithCSR keeps the plain error.
 		return sdk.Credential{}, &UnusableCertificateError{Err: err}
 	}
 	if err != nil {
 		return sdk.Credential{}, err
-	}
-	if bundle.Mode() != sdk.AuthModeMTLS {
-		// Token mode: the generated key is simply discarded. Generating it
-		// unconditionally costs a P-256 keygen (microseconds) and buys a single
-		// code path that does not have to predict the server's mode.
-		return sdk.Credential{Bundle: bundle}, nil
 	}
 	if err := kp.matchesIssuedCert([]byte(bundle.ClientCert)); err != nil {
 		return sdk.Credential{}, err
@@ -526,30 +534,29 @@ func RunCredential(ctx context.Context, p Params) (sdk.Credential, error) {
 
 // RunWithCSR submits a CSR the CALLER generated and returns the raw bundle.
 //
-// It is the relay shape, and it exists for exactly one reason: one part of a
-// program holds a credential whose private key must never leave it, while the
-// SSH channel that can get that key certified belongs to another part (the
-// desktop app's broker relays the app's control credential this way, in its
-// own Rust code). The key holder generates the keypair and hands over only the
-// CSR, and the relaying side runs this — passing the CSR through untouched and
-// handing back the certificate the server issued. No private key exists on the
-// relaying side of that exchange, which is why RunCredential (which generates
-// its own keypair and would return a certificate the key holder cannot use) is
-// the wrong entry point for it.
+// It is the relay shape: one part of a program holds a credential whose
+// private key must never leave it, while the SSH channel that can get that key
+// certified belongs to another part. The key holder generates the keypair and
+// hands over only the CSR, and the relaying side runs this — passing the CSR
+// through untouched and handing back the certificate the server issued. No
+// private key exists on the relaying side of that exchange, which is why
+// RunCredential (which generates its own keypair and would return a
+// certificate the key holder cannot use) is the wrong entry point for it.
 //
-// An empty p.CSRBase64 makes this identical to Run, and against an mtls server
-// the result is the server's own explicit upgrade error — the honest answer for
-// a caller that had no CSR to relay.
+// An empty p.CSRBase64 is refused with ErrNoCSR before ssh is spawned.
 //
-// The returned Bundle is validated for shape (an mtls bundle must carry a
-// certificate, a token bundle a token) but NOT against a private key: this side
-// does not have one. Verifying that the certificate matches the key is the
-// caller's job, at the end of the relay, where the key is.
+// The returned Bundle is checked as RunCredential's is (an mtls bundle with a
+// certificate, an https port and a pin, and no token) but NOT against a private
+// key: this side does not have one. Verifying that the certificate matches the
+// key is the caller's job, at the end of the relay, where the key is.
 func RunWithCSR(ctx context.Context, p Params) (sdk.Bundle, error) {
+	if p.CSRBase64 == "" {
+		return sdk.Bundle{}, ErrNoCSR
+	}
 	return run(ctx, p)
 }
 
-// run is the shared body of Run, RunCredential and RunWithCSR.
+// run is the shared body of RunCredential and RunWithCSR.
 func run(ctx context.Context, p Params) (sdk.Bundle, error) {
 	if err := validate(p); err != nil {
 		return sdk.Bundle{}, err
@@ -620,7 +627,7 @@ const noSSHIdentitiesHint = "(no key ssh can reach, for example an agent ssh can
 // classify maps a non-zero ssh exit to a typed error. Only a confirmed host-key
 // change (exit 255 + the CHANGED banner, detected over the full stderr stream) is
 // the terminal sdk.ErrHostKeyMismatch; everything else is retryable. The stderr
-// surfaced in an error is clipped — stdout (the token) is never referenced here.
+// surfaced in an error is clipped — stdout (the credential) is never referenced here.
 // exit is ssh's exit code (-1 when the process did not exit normally).
 func classify(runErr error, exit int, hostKeyChanged bool, stderrText string) error {
 	msg := clip(strings.TrimSpace(stderrText), maxErrStderr)
@@ -645,30 +652,39 @@ func classify(runErr error, exit int, hostKeyChanged bool, stderrText string) er
 }
 
 // decodeBundle validates ssh stdout: a single JSON object, no trailing garbage,
-// the credential its declared mode requires, and (when the server echoes one) a
-// matching scope. The raw stdout is NEVER included in an error — it carries the
-// credential.
+// no field named twice, an mtls bundle with no token beside it, the
+// certificate, https port and pin it requires, and (when the server echoes
+// one) a matching scope. The raw stdout is NEVER included in an error — it
+// carries the credential.
 //
-// Mode dispatch is the one subtle part. A bundle with NO auth_mode key is a
-// pre-mtls server's token bundle and must validate exactly as it always did —
-// see sdk.Bundle.Mode, which owns that rule.
+// The mode is decided first, before the credential's shape is looked at and
+// before any field is decoded into its type: a bundle in any mode but mtls
+// (absent, "token", "secure", "open", anything else) is a *BundleModeError
+// whatever else it carries, and so is an mtls bundle that carries a bearer
+// token or a token id. Field names are matched as the typed decode matches
+// them, without regard to case, so a name given twice in any case is refused
+// as malformed: the decode would keep whichever came last.
 func decodeBundle(out []byte, wantScope string) (sdk.Bundle, error) {
-	dec := json.NewDecoder(bytes.NewReader(out))
+	malformed := errors.New("sdk/bootstrap: ssh produced no valid bootstrap bundle")
+	fields, err := topLevelFields(out)
+	if errors.Is(err, errFieldTwice) {
+		return sdk.Bundle{}, err
+	}
+	if err != nil {
+		return sdk.Bundle{}, malformed
+	}
+	mode := rawMode(fields[foldKey("auth_mode")])
+	if mode != sdk.AuthModeMTLS {
+		return sdk.Bundle{}, &BundleModeError{Mode: mode}
+	}
+	if rawSet(fields[foldKey("token")]) || rawSet(fields[foldKey("token_id")]) {
+		return sdk.Bundle{}, &BundleModeError{Mode: mode, CarriesToken: true}
+	}
 	var b sdk.Bundle
-	if err := dec.Decode(&b); err != nil {
-		return sdk.Bundle{}, errors.New("sdk/bootstrap: ssh produced no valid bootstrap bundle")
+	if err := json.Unmarshal(out, &b); err != nil {
+		return sdk.Bundle{}, malformed
 	}
-	// Require EOF after the single object — Decoder.More() does not reliably
-	// reject trailing data at the top level, so read the next token and insist
-	// the stream is exhausted (modulo trailing whitespace).
-	if _, err := dec.Token(); err != io.EOF {
-		return sdk.Bundle{}, errors.New("sdk/bootstrap: unexpected trailing data after bootstrap bundle")
-	}
-	if b.Mode() == sdk.AuthModeMTLS {
-		if err := validateMTLSBundle(b); err != nil {
-			return sdk.Bundle{}, err
-		}
-	} else if err := validateTokenBundle(b); err != nil {
+	if err := validateMTLSBundle(b); err != nil {
 		return sdk.Bundle{}, err
 	}
 	if b.Scope != "" && b.Scope != wantScope {
@@ -677,46 +693,111 @@ func decodeBundle(out []byte, wantScope string) (sdk.Bundle, error) {
 	return b, nil
 }
 
-// validateTokenBundle is the pre-mtls validation ladder, unchanged: it is what
-// a legacy bundle (no auth_mode) and an explicit token bundle both go through.
-func validateTokenBundle(b sdk.Bundle) error {
-	if strings.TrimSpace(b.Token) == "" {
-		return errors.New("sdk/bootstrap: bootstrap returned an empty token")
+// errFieldTwice refuses a bundle that names a field twice (in any case). No
+// name or value is shown.
+var errFieldTwice = errors.New("sdk/bootstrap: the bootstrap bundle names a field twice; it is malformed")
+
+// topLevelFields walks out as one JSON object followed by nothing, returning
+// its fields' raw values keyed by foldKey of their names. A name given twice
+// (in any case) is errFieldTwice; anything else that is not one object is an
+// error.
+func topLevelFields(out []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(out))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, errors.New("not an object")
 	}
-	// The bundle must carry a reachable API endpoint — the caller builds the base
-	// URL from the dialed host plus HTTPSPort (preferred) or HTTPPort. A token with
-	// neither is unusable, so reject it here rather than failing opaquely later.
-	if b.HTTPSPort == 0 && b.HTTPPort == 0 {
-		return errors.New("sdk/bootstrap: bootstrap bundle has no usable API port")
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, ok := tok.(string)
+		if !ok {
+			return nil, errors.New("not a field name")
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		k := foldKey(name)
+		if _, twice := fields[k]; twice {
+			return nil, errFieldTwice
+		}
+		fields[k] = v
 	}
-	// HTTPS is pinned via the TLS fingerprint (see Bundle); an HTTPS port without
-	// one can't be verified, so reject it rather than risk an unpinned downgrade.
-	if b.HTTPSPort != 0 && strings.TrimSpace(b.TLSCertFingerprint) == "" {
-		return errors.New("sdk/bootstrap: bootstrap bundle advertises HTTPS without a TLS fingerprint to pin")
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, errors.New("unterminated object")
 	}
-	return nil
+	// Require EOF after the single object — Decoder.More() does not reliably
+	// reject trailing data at the top level, so read the next token and insist
+	// the stream is exhausted (modulo trailing whitespace).
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("trailing data")
+	}
+	return fields, nil
 }
 
-// validateMTLSBundle checks what an mtls bundle must carry. The requirements
-// are strictly tighter than the token shape's: the certificate is the entire
-// credential, and mtls exists only on the TLS listener, so an https port and a
-// pin are not optional the way they are for a token (which a legacy server may
-// still serve over plain HTTP).
+// foldKey is name with every rune replaced by the least rune that folds to
+// it, so two names are equal under it exactly when strings.EqualFold says so,
+// as encoding/json matches a field name.
+func foldKey(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
+}
+
+// maxShownMode bounds how much of an auth_mode that is not a string is shown.
+const maxShownMode = 32
+
+// rawMode is the auth_mode a bundle names: its string, or "" when it names
+// none (absent or null). A value that is not a string is shown as its JSON
+// text, cut to maxShownMode bytes.
+func rawMode(v json.RawMessage) string {
+	if v == nil {
+		return ""
+	}
+	var s string // null leaves it ""
+	if err := json.Unmarshal(v, &s); err == nil {
+		return s
+	}
+	if len(v) > maxShownMode {
+		return string(v[:maxShownMode]) + "..."
+	}
+	return string(v)
+}
+
+// rawSet reports whether a bundle field holds anything: present, not null and
+// not the empty string. A token field of any other value (a whitespace string
+// or another type included) is a token.
+func rawSet(v json.RawMessage) bool {
+	return v != nil && string(v) != "null" && string(v) != `""`
+}
+
+// validateMTLSBundle checks what an mtls bundle must carry: the certificate is
+// the entire credential, and mtls exists only on the TLS listener, so an https
+// port and a pin are required. (A token beside it is refused before this, by
+// decodeBundle.)
 func validateMTLSBundle(b sdk.Bundle) error {
 	if strings.TrimSpace(b.ClientCert) == "" {
 		return errNoClientCertificate
 	}
-	if b.HTTPSPort == 0 {
+	if b.HTTPSPort <= 0 {
 		return errors.New("sdk/bootstrap: mtls bundle has no HTTPS port (mtls is only served over TLS)")
+	}
+	if b.HTTPSPort > 65535 {
+		return fmt.Errorf("sdk/bootstrap: mtls bundle has an HTTPS port out of range (%d)", b.HTTPSPort)
 	}
 	if strings.TrimSpace(b.TLSCertFingerprint) == "" {
 		return errors.New("sdk/bootstrap: mtls bundle advertises HTTPS without a TLS fingerprint to pin")
-	}
-	// A bearer token alongside a certificate would be a server that does not
-	// know its own mode; the mtls middleware never reads the Authorization
-	// header, so carrying one could only mislead.
-	if strings.TrimSpace(b.Token) != "" {
-		return errors.New("sdk/bootstrap: mtls bundle unexpectedly carries a bearer token")
 	}
 	return nil
 }

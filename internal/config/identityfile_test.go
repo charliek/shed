@@ -391,9 +391,7 @@ func TestNameIdentityFileError(t *testing.T) {
 
 // TestIdentityFileErrorIsAnEntryRefusal: an identity file that cannot be used
 // is a refusal of the entry (clienttoken.IsRefusal, found by type however it
-// is wrapped) that withdraws what a source holds; and a stored control token
-// on an entry with an identity file is refused with a message that names the
-// entry, its identity file and the refetch.
+// is wrapped) that withdraws what a source holds.
 func TestIdentityFileErrorIsAnEntryRefusal(t *testing.T) {
 	err := fmt.Errorf("refresh: %w", &IdentityFileError{Entry: "srv", Path: "/home/pat/.ssh/id_work", Reason: "the file does not exist"})
 	if !clienttoken.IsRefusal(err) {
@@ -402,17 +400,6 @@ func TestIdentityFileErrorIsAnEntryRefusal(t *testing.T) {
 	var held interface{ InvalidatesHeld() bool }
 	if !errors.As(err, &held) || !held.InvalidatesHeld() {
 		t.Error("an identity-file refusal does not withdraw what is held")
-	}
-
-	stored := StoredTokenRefusal("srv", &ServerEntry{IdentityFile: "/home/pat/.ssh/id_work"})
-	want := `entry "srv" cannot be used: it holds a control token, which does not say which SSH key it was issued for, ` +
-		`and the entry uses only its identity_file "/home/pat/.ssh/id_work"; no request was sent. ` +
-		`Enrol it again: shed server update srv --refetch`
-	if got := stored.Error(); got != want {
-		t.Errorf("message:\n got %q\nwant %q", got, want)
-	}
-	if !clienttoken.IsRefusal(stored) {
-		t.Error("the stored-token refusal is not a refusal")
 	}
 }
 

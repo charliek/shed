@@ -33,11 +33,12 @@ func newFakeShedServer(t *testing.T, hasSheds ...string) *httptest.Server {
 	return srv
 }
 
-// addFakeServer registers a plain-HTTP server entry (no TLS/token wiring) in
-// clientConfig under name, pointed at srv.
+// addFakeServer registers a plain-HTTP open server entry (no TLS, no
+// credential) in clientConfig under name, pointed at srv.
 func addFakeServer(name string, srv *httptest.Server) {
 	clientConfig.Servers[name] = config.ServerEntry{
-		APIURL: srv.URL,
+		APIURL:   srv.URL,
+		AuthMode: config.AuthModeOpen,
 	}
 }
 

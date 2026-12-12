@@ -334,7 +334,7 @@ func TestClientAfterFirstEnrolmentInTheLookupWorks(t *testing.T) {
 	if _, err := c.GetInfo(); err != nil {
 		t.Fatalf("the command's next client failed after a successful enrolment: %v", err)
 	}
-	target, err := connectTargetFromEntry(entry, "")
+	target, err := connectTargetFromEntry(serverName, entry)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,9 +38,9 @@ func TestIsAuthFailure(t *testing.T) {
 		want   bool
 	}{
 		// --- status-driven -------------------------------------------------
-		// One signal, two callers: token mode's expiry, and mtls mode's
-		// per-request re-validation of a certificate the handshake accepted.
-		{"401 is the token-mode and mtls per-request signal", http.StatusUnauthorized, nil, true},
+		// The mtls per-request re-validation of a certificate the handshake
+		// accepted.
+		{"401 is the mtls per-request signal", http.StatusUnauthorized, nil, true},
 		{"200 is not a failure", http.StatusOK, nil, false},
 		{"403 is authenticated-but-forbidden, re-minting cannot help", http.StatusForbidden, nil, false},
 		{"500 is a server fault, not an auth failure", http.StatusInternalServerError, nil, false},
@@ -261,7 +261,7 @@ func TestIsAuthFailureAgainstRealTLSRejection(t *testing.T) {
 		cert    *tls.Certificate
 	}{
 		// The no-certificate case, in the version our client and server
-		// actually negotiate. This is the token→mtls mode-flip trigger.
+		// actually negotiate. This is the first-enrolment trigger.
 		{"TLS1.3 no certificate", tls.VersionTLS13, nil},
 		{"TLS1.3 empty certificate (our GetClientCertificate fallback)", tls.VersionTLS13, &empty},
 		// Rejection of a certificate we DO hold — unambiguous in both versions.

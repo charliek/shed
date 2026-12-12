@@ -139,7 +139,7 @@ func runCreateAgainst(t *testing.T, f *fakeCreateServer, mounts string) error {
 		}
 	})
 	clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{
-		"fake": {Host: "127.0.0.1", APIURL: f.URL},
+		"fake": {Host: "127.0.0.1", APIURL: f.URL, AuthMode: config.AuthModeOpen},
 	}}
 	serverFlag = "fake"
 	if err := createCmd.Flags().Set("mounts", mounts); err != nil {

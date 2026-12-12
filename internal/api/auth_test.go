@@ -43,7 +43,7 @@ func TestAuthMiddlewareOpenIsPassthrough(t *testing.T) {
 // code must still not fall back to open, and a bearer token must not help:
 // every request, the old bootstrap-exempt routes included, is refused.
 func TestAuthMiddlewareRefusesRemovedModes(t *testing.T) {
-	for _, mode := range []string{config.AuthModeToken, "secure", "bogus"} {
+	for _, mode := range []string{"token", "secure", "bogus"} {
 		s := &Server{cfg: &config.ServerConfig{Auth: &config.AuthConfig{Mode: mode}}}
 		for _, path := range []string{"/api/sheds", "/api/info", "/api/ssh-host-key", "/api/plugins/listeners"} {
 			for _, header := range []string{"", "Bearer shed_control_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} {

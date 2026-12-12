@@ -3,10 +3,10 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -30,7 +30,8 @@ import (
 // srvEndpoint is the entry these tests treat as "the server this credential was
 // minted against".
 func srvEndpoint() config.ServerEntry {
-	return config.ServerEntry{Host: "h.example", SSHPort: 2222, APIURL: "https://h.example:8443"}
+	return config.ServerEntry{Host: "h.example.test", SSHPort: 2222, APIURL: "https://h.example.test:8443",
+		TLSCertFingerprint: "sha256:00", AuthMode: config.AuthModeMTLS}
 }
 
 // asAnotherProcess applies mutate to the config FILE through a second,
@@ -70,8 +71,8 @@ func TestCredentialPersistAbortsWhenTheEntryWentAway(t *testing.T) {
 		delete(c.Servers, "srv")
 	})
 
-	err := saveServerEntry("srv", "refreshed token", srvEndpoint(), func(e *config.ServerEntry) {
-		e.ControlToken = "resurrection"
+	err := saveServerEntry("srv", "refreshed certificate", srvEndpoint(), func(e *config.ServerEntry) {
+		e.ClientCertFile = "/tmp/resurrection.pem"
 	})
 	if err == nil {
 		t.Fatal("the persist should have aborted: the entry no longer exists on disk")
@@ -79,8 +80,8 @@ func TestCredentialPersistAbortsWhenTheEntryWentAway(t *testing.T) {
 	if _, ok := onDisk(t, cfgPath).Servers["srv"]; ok {
 		t.Error("the removed entry was resurrected by the credential persist")
 	}
-	if got := clientConfig.Servers["srv"].ControlToken; got != "" {
-		t.Errorf("in-memory token = %q, want untouched by an aborted persist", got)
+	if got := clientConfig.Servers["srv"].ClientCertFile; got != "" {
+		t.Errorf("in-memory client_cert_file = %q, want untouched by an aborted persist", got)
 	}
 }
 
@@ -124,15 +125,15 @@ func TestCredentialPersistDoesNotCommitUnrelatedInMemoryDirt(t *testing.T) {
 	// Dirt nobody asked to persist.
 	clientConfig.Sheds["half-finished"] = config.ShedCache{Server: "srv", Status: "running"}
 
-	if err := saveServerEntry("srv", "refreshed token", srvEndpoint(), func(e *config.ServerEntry) {
-		e.ControlToken = "tok"
+	if err := saveServerEntry("srv", "refreshed certificate", srvEndpoint(), func(e *config.ServerEntry) {
+		e.ClientCertFile = "/tmp/c.pem"
 	}); err != nil {
 		t.Fatalf("saveServerEntry: %v", err)
 	}
 
 	loaded := onDisk(t, cfgPath)
-	if got := loaded.Servers["srv"].ControlToken; got != "tok" {
-		t.Errorf("on-disk token = %q, want tok", got)
+	if got := loaded.Servers["srv"].ClientCertFile; got != "/tmp/c.pem" {
+		t.Errorf("on-disk client_cert_file = %q, want /tmp/c.pem", got)
 	}
 	if _, ok := loaded.Sheds["half-finished"]; ok {
 		t.Error("an unrelated in-memory cache entry rode along with the credential persist")
@@ -151,15 +152,15 @@ func TestCredentialPersistMergesIntoAConcurrentWrite(t *testing.T) {
 		c.CacheShed("myshed", "srv", "running")
 	})
 
-	if err := saveServerEntry("srv", "refreshed token", srvEndpoint(), func(e *config.ServerEntry) {
-		e.ControlToken = "freshly-minted"
+	if err := saveServerEntry("srv", "refreshed certificate", srvEndpoint(), func(e *config.ServerEntry) {
+		e.ClientCertFile = "/tmp/freshly-minted.pem"
 	}); err != nil {
 		t.Fatalf("saveServerEntry: %v", err)
 	}
 
 	loaded := onDisk(t, cfgPath)
-	if got := loaded.Servers["srv"].ControlToken; got != "freshly-minted" {
-		t.Errorf("on-disk token = %q, want freshly-minted", got)
+	if got := loaded.Servers["srv"].ClientCertFile; got != "/tmp/freshly-minted.pem" {
+		t.Errorf("on-disk client_cert_file = %q, want /tmp/freshly-minted.pem", got)
 	}
 	if got := loaded.Sheds["myshed"].Server; got != "srv" {
 		t.Errorf("the other process's shed cache was clobbered: %+v", loaded.Sheds)
@@ -184,8 +185,8 @@ func TestConcurrentClientConfigWritesAllSurvive(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			endpoint := config.ServerEntry{Host: n + ".example", SSHPort: 2222, APIURL: "https://" + n + ".example:8443"}
-			if err := saveServerEntry(n, "refreshed token", endpoint, func(e *config.ServerEntry) {
-				e.ControlToken = "tok-" + n
+			if err := saveServerEntry(n, "refreshed certificate", endpoint, func(e *config.ServerEntry) {
+				e.ClientCertFile = "/tmp/" + n + ".pem"
 			}); err != nil {
 				t.Errorf("saveServerEntry(%s): %v", n, err)
 			}
@@ -202,8 +203,8 @@ func TestConcurrentClientConfigWritesAllSurvive(t *testing.T) {
 
 	loaded := onDisk(t, cfgPath)
 	for _, n := range names {
-		if got := loaded.Servers[n].ControlToken; got != "tok-"+n {
-			t.Errorf("server %s token = %q, want tok-%s", n, got, n)
+		if got := loaded.Servers[n].ClientCertFile; got != "/tmp/"+n+".pem" {
+			t.Errorf("server %s client_cert_file = %q, want /tmp/%s.pem", n, got, n)
 		}
 		if got := loaded.Sheds["shed-"+n].Server; got != n {
 			t.Errorf("shed-%s cached server = %q, want %s", n, got, n)
@@ -211,51 +212,61 @@ func TestConcurrentClientConfigWritesAllSurvive(t *testing.T) {
 	}
 }
 
-// TestTokenMTLSFlipLeavesConfigAndFilesConsistent walks a server through both
-// halves of a mode flip and asserts the invariant that matters after each one:
-// config.yaml never names credential material that is not on disk.
-//
-// The two persists take the server's credential lock BEFORE the config lock —
-// the pinned ordering — which is what stops the file deletion in one from
-// landing between the file write and the config update in the other.
-func TestTokenMTLSFlipLeavesConfigAndFilesConsistent(t *testing.T) {
-	cfgPath := testClientConfig(t)
-	endpoint := srvEndpoint()
-	putServerEntry(t, "srv", endpoint)
-
+// TestRenewalNeverChangesTheMode (plan 047 U3): a renewal writes an mtls
+// entry's certificate and leaves its auth_mode as recorded; and a row another
+// process changed to another mode (open, or none) while the mint ran is
+// refused under the config lock, with nothing written: the row keeps the
+// mode it has and names no certificate. The negative control is the first
+// half: the same persist on a row that still records mtls is written.
+func TestRenewalNeverChangesTheMode(t *testing.T) {
 	issuer := newMTLSCredentialIssuer(t)
 
-	// token → mtls: the certificate is written, then the entry starts naming it.
-	if _, err := persistMTLSCredential("srv", endpoint, issuer.credential(t, "cli-key", farFromExpiry), "", testUser, false, nil, ""); err != nil {
-		t.Fatalf("persist: %v", err)
-	}
-	stored := onDisk(t, cfgPath).Servers["srv"]
-	if stored.AuthMode != config.AuthModeMTLS || stored.ClientCertFile == "" || stored.ClientKeyFile == "" {
-		t.Fatalf("entry did not move to mtls: %+v", stored)
-	}
-	for _, p := range []string{stored.ClientCertFile, stored.ClientKeyFile} {
-		if _, err := os.Stat(p); err != nil {
-			t.Fatalf("config names %s but it is not on disk: %v", p, err)
+	t.Run("an mtls row keeps its mode", func(t *testing.T) {
+		cfgPath := testClientConfig(t)
+		endpoint := srvEndpoint()
+		putServerEntry(t, "srv", endpoint)
+		if _, err := persistMTLSCredential("srv", endpoint, issuer.credential(t, "cli-key", farFromExpiry), "", testUser, false, nil, ""); err != nil {
+			t.Fatalf("persist: %v", err)
 		}
-	}
+		stored := onDisk(t, cfgPath).Servers["srv"]
+		if stored.AuthMode != config.AuthModeMTLS || stored.ClientCertFile == "" || stored.ClientKeyFile == "" {
+			t.Fatalf("entry after the renewal: %+v", stored)
+		}
+		for _, p := range []string{stored.ClientCertFile, stored.ClientKeyFile} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("config names %s but it is not on disk: %v", p, err)
+			}
+		}
+	})
 
-	// mtls → token: the entry stops naming the pair BEFORE the pair is deleted.
-	persistTokenCredential("srv", endpoint, "fresh-token", time.Now().Add(24*time.Hour))
-	stored = onDisk(t, cfgPath).Servers["srv"]
-	if stored.AuthMode != config.AuthModeToken || stored.ControlToken != "fresh-token" {
-		t.Fatalf("entry did not move back to token: %+v", stored)
-	}
-	if stored.ClientCertFile != "" || stored.ClientKeyFile != "" {
-		t.Errorf("the entry still names certificate files after the flip: %+v", stored)
-	}
-	if _, err := os.Stat(config.ServerCredsDir("srv")); !os.IsNotExist(err) {
-		t.Errorf("the credential directory survived the flip back to token mode (err=%v)", err)
+	for _, mode := range []string{config.AuthModeOpen, ""} {
+		t.Run("a row changed to auth_mode "+strconv.Quote(mode)+" is refused", func(t *testing.T) {
+			cfgPath := testClientConfig(t)
+			endpoint := srvEndpoint()
+			putServerEntry(t, "srv", endpoint)
+			asAnotherProcess(t, cfgPath, func(c *config.ClientConfig) {
+				e := c.Servers["srv"]
+				e.AuthMode = mode
+				c.Servers["srv"] = e
+			})
+			before := onDisk(t, cfgPath).Servers["srv"]
+
+			_, err := persistMTLSCredential("srv", endpoint, issuer.credential(t, "cli-key", farFromExpiry), "", testUser, false, nil, "")
+			r := asRefusal(t, err, config.RefusedEntryUnreadable)
+			if !strings.Contains(r.Error(), "no longer records auth_mode mtls") {
+				t.Errorf("refusal = %v, want it to name the changed mode", r)
+			}
+			stored := onDisk(t, cfgPath).Servers["srv"]
+			if stored.AuthMode != mode || stored.ClientCertFile != "" || stored != before {
+				t.Errorf("the changed row was written: %+v, want %+v", stored, before)
+			}
+		})
 	}
 }
 
 // TestMTLSPersistSkipsWhenItsMaterialWentAway: between WriteClientCredentials
 // (which takes and releases the store lock internally) and the config update, a
-// concurrent flip back to token mode can delete the pair. Recording the paths
+// concurrent `shed server remove` can delete the pair. Recording the paths
 // anyway would leave config.yaml pointing at nothing — the one state the client
 // cannot recover from on its own.
 func TestMTLSPersistSkipsWhenItsMaterialWentAway(t *testing.T) {
@@ -267,8 +278,8 @@ func TestMTLSPersistSkipsWhenItsMaterialWentAway(t *testing.T) {
 	if _, _, err := config.WriteClientCredentials("srv", []byte(cred.Bundle.ClientCert), cred.KeyPEM); err != nil {
 		t.Fatal(err)
 	}
-	// Stand in for the concurrent token-mode persist that removed the pair
-	// after this one wrote it.
+	// Stand in for the concurrent removal that deleted the pair after this
+	// one wrote it.
 	if err := config.RemoveServerCredentials("srv"); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +319,7 @@ func TestUpdateClosuresAreDeterministic(t *testing.T) {
 	cfgPath := testClientConfig(t)
 
 	t.Run("server add", func(t *testing.T) {
-		if err := saveAddedServer("added", config.ServerEntry{Host: "h.example", SSHPort: 2222}); err != nil {
+		if err := saveAddedServer("added", config.ServerEntry{Host: "h.example.test", SSHPort: 2222}); err != nil {
 			t.Fatalf("saveAddedServer: %v", err)
 		}
 		if clientConfig.Servers["added"].AddedAt.IsZero() {
@@ -339,9 +350,9 @@ func TestUpdateClosuresAreDeterministic(t *testing.T) {
 	})
 
 	t.Run("credential persist", func(t *testing.T) {
-		endpoint := config.ServerEntry{Host: "h.example", SSHPort: 2222}
-		if err := saveServerEntry("added", "refreshed token", endpoint, func(e *config.ServerEntry) {
-			e.ControlToken = "tok"
+		endpoint := config.ServerEntry{Host: "h.example.test", SSHPort: 2222}
+		if err := saveServerEntry("added", "refreshed certificate", endpoint, func(e *config.ServerEntry) {
+			e.ClientCertFile = "/tmp/c.pem"
 		}); err != nil {
 			t.Fatalf("saveServerEntry: %v", err)
 		}

@@ -63,6 +63,8 @@ struct State {
     counter: u64,
     /// Behave as a v3 server: echo the version to a `GET` naming 3.
     v3: bool,
+    /// Connections accepted (TCP, before any TLS handshake).
+    accepts: u64,
 }
 
 /// A TLS fake's config, and the label of each client certificate (by its DER).
@@ -112,6 +114,7 @@ impl Fake {
         let tls = tls.map(|(cfg, labels)| (tokio_rustls::TlsAcceptor::from(cfg), Arc::new(labels)));
         tokio::spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
+                state.lock().unwrap().accepts += 1;
                 let (state, changed) = (state.clone(), changed.clone());
                 match &tls {
                     None => {
@@ -141,6 +144,11 @@ impl Fake {
             }
         });
         fake
+    }
+
+    /// Connections accepted so far (TCP, before any TLS handshake).
+    pub fn accepts(&self) -> u64 {
+        self.state.lock().unwrap().accepts
     }
 
     /// The next stream is answered with `status` and `body` (and `headers`).

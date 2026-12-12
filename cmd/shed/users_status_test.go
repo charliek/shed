@@ -541,7 +541,7 @@ func usersRig(t *testing.T, refresh config.UsersRefreshResponse, status config.U
 		}
 	}))
 	t.Cleanup(srv.Close)
-	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL})
+	putServerEntry(t, "srv", config.ServerEntry{APIURL: srv.URL, AuthMode: config.AuthModeOpen})
 	if err := clientConfig.Update(func(c *config.ClientConfig) { c.DefaultServer = "srv" }); err != nil {
 		t.Fatal(err)
 	}

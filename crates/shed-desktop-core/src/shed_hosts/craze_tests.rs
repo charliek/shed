@@ -49,6 +49,7 @@ fn config_with_servers(names: &[&str]) -> ShedConfig {
                 host: "127.0.0.1".to_string(),
                 http_port: 8080,
                 ssh_port: 2222,
+                auth_mode: "open".to_string(),
                 ..Default::default()
             })
             .collect(),

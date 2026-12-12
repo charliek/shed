@@ -35,7 +35,6 @@ pub(crate) fn target(url: &str) -> ServerTarget {
     ServerTarget {
         name: "mini".into(),
         url: url.into(),
-        token: String::new(),
         tls_fingerprint: String::new(),
         ssh_host: "127.0.0.1".into(),
         ssh_port: 0,
@@ -304,9 +303,9 @@ struct CountingCreds {
 
 #[async_trait::async_trait]
 impl StreamCredentials for CountingCreds {
-    async fn ready(&self) -> Result<String, String> {
+    async fn ready(&self) -> Result<(), String> {
         self.readies.fetch_add(1, Ordering::SeqCst);
-        Ok(String::new())
+        Ok(())
     }
     fn certificate(&self) -> Option<Arc<CertifiedKey>> {
         None
@@ -596,6 +595,60 @@ struct Pki {
 }
 
 fn pki() -> Pki {
+    pki_asking(None)
+}
+
+/// A server's client-certificate verifier that asks for a certificate only while `ask`
+/// reads `true` (per handshake): with it off, the server never requests one.
+#[derive(Debug)]
+struct AskWhile {
+    inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    ask: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for AskWhile {
+    fn offer_client_auth(&self) -> bool {
+        self.ask.load(Ordering::SeqCst)
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        self.ask.load(Ordering::SeqCst)
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// [`pki`], its server asking for a client certificate only while `ask` (when given)
+/// reads `true`.
+fn pki_asking(ask: Option<Arc<std::sync::atomic::AtomicBool>>) -> Pki {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -635,6 +688,13 @@ fn pki() -> Pki {
     )
     .build()
     .unwrap();
+    let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = match ask {
+        Some(ask) => Arc::new(AskWhile {
+            inner: verifier,
+            ask,
+        }),
+        None => verifier,
+    };
     let server = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -659,9 +719,9 @@ struct SwapCreds {
 
 #[async_trait::async_trait]
 impl StreamCredentials for SwapCreds {
-    async fn ready(&self) -> Result<String, String> {
+    async fn ready(&self) -> Result<(), String> {
         self.renew.store(false, Ordering::SeqCst);
-        Ok(String::new())
+        Ok(())
     }
     fn certificate(&self) -> Option<Arc<CertifiedKey>> {
         Some(self.cert.lock().unwrap().clone())
@@ -1774,4 +1834,270 @@ fn a_stream_is_v3_only_on_exactly_one_echo_of_3() {
     for v2 in [&[][..], &["2"], &["3", "3"], &["2,3"], &["03"], &["3 "]] {
         assert_eq!(stream_version(&map(v2)), 2, "{v2:?}");
     }
+}
+
+/// A credential that needs a certificate (an `mtls` server's) and holds none after
+/// `ready`: the certificate was withdrawn between readiness and the stream.
+#[derive(Default)]
+struct NoCertCreds {
+    readies: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl StreamCredentials for NoCertCreds {
+    async fn ready(&self) -> Result<(), String> {
+        self.readies.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn certificate(&self) -> Option<Arc<CertifiedKey>> {
+        None
+    }
+    fn refused(&self) {}
+    fn requires_certificate(&self) -> bool {
+        true
+    }
+}
+
+/// Plan 047 U1 (review O1): a credential that needs a certificate and finds none held
+/// after `ready` opens no connection. Each stream ends as a credential failure, and the
+/// server sees nothing, however many are tried.
+#[tokio::test]
+async fn a_certificate_credential_with_none_held_dials_nothing() {
+    let pki = pki();
+    let fake = Fake::start_tls(pki.server.clone(), Vec::new()).await;
+    let creds = Arc::new(NoCertCreds::default());
+    let mut t = target(&fake.url);
+    t.tls_fingerprint = pki.pin.clone();
+    let client = DeliveryClient::new(&t, machine(), creds.clone())
+        .unwrap()
+        .with_timing(fast());
+    let status = new_status();
+    let (stop, rx) = watch::channel(false);
+    let st = status.clone();
+    let task = tokio::spawn(async move { client.run(Arc::new(Recorder::default()), st, rx).await });
+    let r = Running { status, stop, task };
+    r.wait_status("a credential failure", |s| {
+        s.last_error == Some(ErrorClass::Credentials)
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while creds.readies.load(Ordering::SeqCst) < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "streams are tried again"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.accepts(), 0, "no connection was built");
+    assert!(fake.streams().is_empty());
+    r.stop().await;
+}
+
+/// Plan 047 U1 (review O1): a credential that needs a certificate is used only at a
+/// pinned https URL, as the control path's client; at plain http (even loopback) the
+/// client is refused and nothing is dialled.
+#[tokio::test]
+async fn a_certificate_credential_is_refused_without_a_pinned_https_url() {
+    let fake = Fake::start().await;
+    let creds = Arc::new(NoCertCreds::default());
+    let Err(err) = DeliveryClient::new(&target(&fake.url), machine(), creds.clone()) else {
+        panic!("refused");
+    };
+    assert_eq!(
+        err,
+        "server \"mini\": an auth.mode: mtls entry needs a pinned https URL \
+         (tls_cert_fingerprint); nothing is sent without one"
+    );
+    // The same plain-http target takes a credential that presents nothing.
+    DeliveryClient::new(&target(&fake.url), machine(), Arc::new(NoCredentials)).unwrap();
+    assert_eq!(creds.readies.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.accepts(), 0);
+}
+
+/// Review sol 1: a stream's certificate is proven sent before any HTTP byte, on the
+/// stream's GET and on each answer's POST. A pinned server that does not ask for it
+/// receives no request: first no stream opens at all; then, with a stream open, an
+/// answer on a new connection the server does not ask on is never posted.
+#[tokio::test]
+async fn a_server_that_does_not_ask_for_the_certificate_receives_nothing() {
+    let ask = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pki = pki_asking(Some(ask.clone()));
+    let labels = vec![(pki.clients[0].0.clone(), "A".to_string())];
+    let fake = Fake::start_tls(pki.server.clone(), labels).await;
+    let creds = Arc::new(SwapCreds {
+        cert: Mutex::new(pki.clients[0].1.clone()),
+        renew: Default::default(),
+    });
+    let mut t = target(&fake.url);
+    t.tls_fingerprint = pki.pin.clone();
+    let client = DeliveryClient::new(&t, machine(), creds.clone())
+        .unwrap()
+        .with_timing(fast());
+    let status = new_status();
+    let (stop, rx) = watch::channel(false);
+    let st = status.clone();
+    let task = tokio::spawn(async move { client.run(Arc::new(Recorder::default()), st, rx).await });
+    let r = Running { status, stop, task };
+
+    // The GET: handshakes are made and refused before the request.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while fake.accepts() < 3 {
+        assert!(tokio::time::Instant::now() < deadline, "streams are tried");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fake.streams().is_empty(), "no stream request was sent");
+
+    // The POST: the stream opens once the server asks, then the answer's own
+    // connection is not asked.
+    ask.store(true, Ordering::SeqCst);
+    fake.wait_streams(1).await;
+    assert_eq!(fake.streams()[0].peer.as_deref(), Some("A"));
+    ask.store(false, Ordering::SeqCst);
+    fake.push(&request_event("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", FAR));
+    r.wait_status("the answer failed", |s| s.refused == 1).await;
+    assert!(fake.posts().is_empty(), "no answer was posted");
+    r.stop().await;
+}
+
+/// Review sol 7: every refusal of a stream client shows the entry's name escaped, so a
+/// hand-edited name's escape sequence or newline never reaches a message raw.
+#[test]
+fn a_refused_client_shows_the_name_escaped() {
+    let cases = [
+        ("not a url", ""),
+        ("https://127.0.0.1:18443", ""),
+        ("http://127.0.0.1:8080", "sha256:00"),
+        ("http://192.0.2.1:8080", ""),
+        ("ftp://127.0.0.1", ""),
+    ];
+    for (url, pin) in cases {
+        let mut t = target(url);
+        t.name = "mi\u{1b}[2J\nni".into();
+        t.tls_fingerprint = pin.into();
+        let Err(err) = DeliveryClient::new(&t, machine(), Arc::new(NoCredentials)) else {
+            panic!("{url}: refused");
+        };
+        assert!(
+            err.starts_with(r#"server "mi\u{1b}[2J\nni": "#),
+            "{url}: {err:?}"
+        );
+        assert!(!err.contains('\u{1b}') && !err.contains('\n'), "{err:?}");
+    }
+}
+
+/// A credential due for renewal whose renewals never yield another certificate.
+struct DueCreds {
+    cert: Arc<CertifiedKey>,
+    readies: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl StreamCredentials for DueCreds {
+    async fn ready(&self) -> Result<(), String> {
+        self.readies.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn certificate(&self) -> Option<Arc<CertifiedKey>> {
+        Some(self.cert.clone())
+    }
+    fn refused(&self) {}
+    fn needs_refresh(&self) -> bool {
+        true
+    }
+    fn requires_certificate(&self) -> bool {
+        true
+    }
+}
+
+/// Review neon r2 1: a renewal that is due but yields nothing new runs beside the
+/// stream, which stays open on its certificate: one stream however many checks pass.
+#[tokio::test]
+async fn a_renewal_that_yields_nothing_new_keeps_the_stream() {
+    let pki = pki();
+    let labels = vec![(pki.clients[0].0.clone(), "A".to_string())];
+    let fake = Fake::start_tls(pki.server.clone(), labels).await;
+    let creds = Arc::new(DueCreds {
+        cert: pki.clients[0].1.clone(),
+        readies: AtomicUsize::new(0),
+    });
+    let mut t = target(&fake.url);
+    t.tls_fingerprint = pki.pin.clone();
+    let client = DeliveryClient::new(&t, machine(), creds.clone())
+        .unwrap()
+        .with_timing(Timing {
+            refresh_check: Duration::from_millis(20),
+            ..fast()
+        });
+    let status = new_status();
+    let (stop, rx) = watch::channel(false);
+    let st = status.clone();
+    let task = tokio::spawn(async move { client.run(Arc::new(Recorder::default()), st, rx).await });
+    let r = Running { status, stop, task };
+    fake.wait_streams(1).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while creds.readies.load(Ordering::SeqCst) < 6 {
+        assert!(tokio::time::Instant::now() < deadline, "renewals run");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.streams().len(), 1, "no stream churn");
+    assert_eq!(r.status.lock().unwrap().streams, 1);
+    r.stop().await;
+}
+
+/// A credential whose certificate is held when a stream opens and withdrawn by the next
+/// check, every time.
+struct WithdrawnCreds {
+    cert: Arc<CertifiedKey>,
+    reads: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl StreamCredentials for WithdrawnCreds {
+    async fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn certificate(&self) -> Option<Arc<CertifiedKey>> {
+        self.reads
+            .fetch_add(1, Ordering::SeqCst)
+            .is_multiple_of(2)
+            .then(|| self.cert.clone())
+    }
+    fn refused(&self) {}
+    fn requires_certificate(&self) -> bool {
+        true
+    }
+}
+
+/// Review neon r2 1: a stream ended because its certificate was withdrawn, with none
+/// adopted, reconnects on the growing backoff, not from the floor each time.
+#[tokio::test]
+async fn a_withdrawn_certificate_backs_off_as_a_failure() {
+    let pki = pki();
+    let labels = vec![(pki.clients[0].0.clone(), "A".to_string())];
+    let fake = Fake::start_tls(pki.server.clone(), labels).await;
+    let creds = Arc::new(WithdrawnCreds {
+        cert: pki.clients[0].1.clone(),
+        reads: AtomicUsize::new(0),
+    });
+    let mut t = target(&fake.url);
+    t.tls_fingerprint = pki.pin.clone();
+    let client = DeliveryClient::new(&t, machine(), creds.clone())
+        .unwrap()
+        .with_timing(Timing {
+            min_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_secs(2),
+            refresh_check: Duration::from_millis(10),
+            ..fast()
+        });
+    let status = new_status();
+    let (stop, rx) = watch::channel(false);
+    let st = status.clone();
+    let task = tokio::spawn(async move { client.run(Arc::new(Recorder::default()), st, rx).await });
+    let r = Running { status, stop, task };
+    fake.wait_streams(1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // 10, 20, 40 ... 640 ms: about eight streams in the time; from the floor, dozens.
+    let streams = fake.streams().len();
+    assert!((2..=12).contains(&streams), "{streams} streams");
+    r.stop().await;
 }

@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use shed_core::config::AuthMode;
 use shed_provision::{
     valid_message, Answer, FingerprintKey, PreviewItem, Problem, ProblemCode, Reason, Request,
 };
@@ -380,11 +381,7 @@ impl DeliveryRuntime {
                 move |t: &ServerTarget,
                       fence: watch::Receiver<bool>|
                       -> Arc<dyn StreamCredentials> {
-                    if t.is_secure() {
-                        Arc::new(SourceCredentials::new(minter.clone(), t.clone(), fence))
-                    } else {
-                        Arc::new(NoCredentials)
-                    }
+                    stream_credentials(&minter, t, fence)
                 },
             );
             let tasks = SourceTasks::new(
@@ -450,7 +447,11 @@ impl DeliveryRuntime {
         match targets {
             Ok(t) => {
                 *err = None;
-                *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = t;
+                {
+                    let mut targets = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+                    log_newly_refused(&targets, &t);
+                    *targets = t;
+                }
                 self.reconcile_unpaused(tasks);
             }
             // A config that cannot be read keeps the streams that run.
@@ -458,15 +459,16 @@ impl DeliveryRuntime {
         }
     }
 
-    /// Runs a stream for every server last read that is not paused (the caller holds
-    /// the `config_error` lock).
+    /// Runs a stream for every server last read that is not paused and whose entry this
+    /// client can use ([`ServerTarget::usable`]: its mode, and a pinned https URL for an
+    /// `mtls` one; the caller holds the `config_error` lock).
     fn reconcile_unpaused(&self, tasks: &SourceTasks) {
         let wanted: Vec<ServerTarget> = self
             .targets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|t| !self.paused.contains(&t.name))
+            .filter(|t| t.usable().is_ok() && !self.paused.contains(&t.name))
             .cloned()
             .collect();
         tasks.reconcile(&wanted);
@@ -532,9 +534,21 @@ impl DeliveryRuntime {
     }
 
     /// "Answer from here": `server` leaves the paused set and, when the config lists it,
-    /// its stream starts again; `true` when it was paused.
+    /// its stream starts again; `true` when it was paused. An entry this client cannot
+    /// use (its mode, or an `mtls` entry with no pinned https URL) runs no stream, so it
+    /// is not resumed: its refusal is the error and it stays paused.
     pub fn resume(&self, server: &str) -> Result<bool, String> {
         let _serial = self.config_error.lock().unwrap_or_else(|e| e.into_inner());
+        let refused = self
+            .targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|t| t.name == server)
+            .and_then(|t| t.usable().err());
+        if let Some(refusal) = refused {
+            return Err(refusal);
+        }
         let was = self.paused.contains(server);
         let configured = self.configured();
         let names: Vec<&str> = configured.iter().map(String::as_str).collect();
@@ -952,6 +966,38 @@ pub(crate) fn tests_answering(rt: &DeliveryRuntime) -> impl Answerer {
     Answering(rt.answerer.clone())
 }
 
+/// A stream's credential (plan 047 §2): the entry's mode, not its transport, decides.
+/// `mtls` mints the credentials-scope certificate; `open` presents nothing and never
+/// mints. A refused entry runs no stream at all ([`DeliveryRuntime::reconcile_unpaused`]),
+/// so it never gets here; were it to, it would present nothing (and an `mtls` one with
+/// no pinned https URL would be refused by the delivery client itself).
+fn stream_credentials(
+    minter: &Arc<dyn Minter>,
+    t: &ServerTarget,
+    fence: watch::Receiver<bool>,
+) -> Arc<dyn StreamCredentials> {
+    match t.mode() {
+        Ok(AuthMode::Mtls) => Arc::new(SourceCredentials::new(minter.clone(), t.clone(), fence)),
+        Ok(AuthMode::Open) | Err(_) => Arc::new(NoCredentials),
+    }
+}
+
+/// Logs, once per change, each server whose entry is refused in `new`
+/// ([`ServerTarget::usable`]) and was not, with the same refusal, in `old` (plan 047
+/// §2: such a target runs no stream). The name is logged escaped.
+fn log_newly_refused(old: &[ServerTarget], new: &[ServerTarget]) {
+    for t in new {
+        let Err(refusal) = t.usable() else { continue };
+        let was = old
+            .iter()
+            .any(|o| o.name == t.name && o.usable().err().as_ref() == Some(&refusal));
+        if !was {
+            let shown = shed_core::token::display_server_name(&t.name);
+            tracing::warn!(server = %shown, "delivery: no stream: {refusal}");
+        }
+    }
+}
+
 /// The servers to hold a stream on: the shed CLI config's, redirected in test mode.
 fn targets_of(opts: &DeliveryOptions) -> Result<Vec<ServerTarget>, String> {
     let path = opts.shed_config_path.to_string_lossy();
@@ -969,6 +1015,11 @@ fn targets_of(opts: &DeliveryOptions) -> Result<Vec<ServerTarget>, String> {
             };
             t.tls_fingerprint = String::new();
             t.ssh_port = 0;
+            // The hermetic mock takes no credential: a usable entry runs open there,
+            // and a refused one stays refused.
+            if t.mode().is_ok() {
+                t.auth_mode = "open".into();
+            }
         }
     }
     Ok(targets)
@@ -1053,7 +1104,7 @@ mod tests {
         let cfg = dir.path().join("config.yaml");
         std::fs::write(
             &cfg,
-            "servers:\n    a:\n        host: a.example.test\n        ssh_port: 2222\n        api_url: https://a.example.test:18443\n        tls_cert_fingerprint: sha256:00\n    b:\n        host: b.example.test\n",
+            "servers:\n    a:\n        host: a.example.test\n        ssh_port: 2222\n        api_url: https://a.example.test:18443\n        tls_cert_fingerprint: sha256:00\n        auth_mode: mtls\n    b:\n        host: b.example.test\n",
         )
         .unwrap();
         let opts = DeliveryOptions {
@@ -1071,8 +1122,14 @@ mod tests {
         let t = targets_of(&opts).unwrap();
         assert_eq!(t[0].url, "http://127.0.0.1:9");
         assert_eq!((t[0].ssh_port, t[0].tls_fingerprint.as_str()), (0, ""));
-        assert!(!t[0].is_secure());
+        assert!(!t[0].is_https());
+        assert_eq!(
+            t[0].mode(),
+            Ok(AuthMode::Open),
+            "the mock takes no credential"
+        );
         assert_eq!(t[1].url, "http://127.0.0.1:1");
+        assert!(t[1].mode().is_err(), "a refused entry stays refused");
         let none = DeliveryOptions {
             shed_config_path: PathBuf::new(),
             ..opts
@@ -1437,7 +1494,9 @@ mod tests {
         let cfg = dir.join("config.yaml");
         let mut text = String::from("servers:\n");
         for s in servers {
-            text.push_str(&format!("    {s}:\n        host: {s}.example.test\n"));
+            text.push_str(&format!(
+                "    {s}:\n        host: {s}.example.test\n        auth_mode: open\n"
+            ));
         }
         std::fs::write(&cfg, text).unwrap();
         DeliveryOptions {
@@ -1465,7 +1524,11 @@ mod tests {
         opts.mock_base_url = None;
         let cfg = opts.shed_config_path.clone();
         let at = |host: &str| {
-            std::fs::write(&cfg, format!("servers:\n    x:\n        host: {host}\n")).unwrap()
+            std::fs::write(
+                &cfg,
+                format!("servers:\n    x:\n        host: {host}\n        auth_mode: open\n"),
+            )
+            .unwrap()
         };
         at("a.example.test");
         let rt = started(opts).await;
@@ -1496,6 +1559,138 @@ mod tests {
         .unwrap();
         assert!(rt.rescan_now().is_err());
         assert!(url(&rt).unwrap().contains("b.example.test"));
+        rt.drain();
+    }
+
+    /// Plan 047 §2: an open entry's stream credential presents nothing and never mints;
+    /// an mtls one mints its certificate.
+    #[tokio::test]
+    async fn the_entrys_mode_picks_the_stream_credential() {
+        use shed_source::minter::{Minted, MinterError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting(AtomicUsize);
+        #[async_trait::async_trait]
+        impl Minter for Counting {
+            async fn mint(&self, _: &ServerTarget, _: &str) -> Result<Minted, MinterError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(MinterError::new("counted".into()))
+            }
+        }
+        let counting = Arc::new(Counting(AtomicUsize::new(0)));
+        let minter: Arc<dyn Minter> = counting.clone();
+        let (_tx, fence) = watch::channel(false);
+        let target = |mode: &str| ServerTarget {
+            name: String::new(),
+            url: "https://a.example.test:18443".into(),
+            tls_fingerprint: "sha256:00".into(),
+            ssh_host: "a.example.test".into(),
+            ssh_port: 2222,
+            auth_mode: mode.into(),
+            user: String::new(),
+            identity_file: String::new(),
+        };
+
+        let open = stream_credentials(&minter, &target("open"), fence.clone());
+        open.ready().await.unwrap();
+        assert!(open.certificate().is_none());
+        assert_eq!(counting.0.load(Ordering::SeqCst), 0, "open never mints");
+
+        let mtls = stream_credentials(&minter, &target("mtls"), fence);
+        let err = mtls.ready().await.unwrap_err();
+        assert!(err.contains("counted"), "{err}");
+        assert_eq!(counting.0.load(Ordering::SeqCst), 1, "mtls mints");
+    }
+
+    /// Plan 047 §2: an entry in no mode this client uses is listed but runs no stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_entry_runs_no_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = two_server_opts(dir.path(), &["a", "b"]);
+        std::fs::write(
+            &opts.shed_config_path,
+            "servers:\n    a:\n        host: a.example.test\n        auth_mode: open\n    \
+             b:\n        host: b.example.test\n        auth_mode: token\n",
+        )
+        .unwrap();
+        let rt = started(opts).await;
+        assert_eq!(running(&rt), ["a"]);
+        assert_eq!(rt.configured(), ["a", "b"], "still listed");
+        rt.drain();
+    }
+
+    /// Plan 047 U1 (review O1): an `mtls` entry with no pinned https URL is refused as
+    /// the control path refuses it. It runs no stream, so the server it names sees no
+    /// connection at all; an `https` one with no pin is refused the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_mtls_entry_without_a_pinned_https_url_dials_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counted = accepts.clone();
+        let server = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = two_server_opts(dir.path(), &["x"]);
+        opts.mock_base_url = None;
+        std::fs::write(
+            &opts.shed_config_path,
+            format!(
+                "servers:\n    x:\n        host: 127.0.0.1\n        http_port: {port}\n        \
+                 auth_mode: mtls\n    y:\n        host: 127.0.0.1\n        \
+                 api_url: https://127.0.0.1:{port}\n        auth_mode: mtls\n"
+            ),
+        )
+        .unwrap();
+        let rt = started(opts).await;
+        assert!(running(&rt).is_empty(), "{:?}", running(&rt));
+        assert_eq!(rt.configured(), ["x", "y"], "still listed");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 0, "nothing was dialled");
+        let want = |n: &str| {
+            format!(
+                "server \"{n}\": an auth.mode: mtls entry needs a pinned https URL \
+                 (tls_cert_fingerprint); nothing is sent without one"
+            )
+        };
+        // Review CR12: such an entry is not resumed (it would run no stream).
+        rt.pause("x").unwrap();
+        assert_eq!(rt.resume("x"), Err(want("x")));
+        assert_eq!(rt.resume("y"), Err(want("y")));
+        assert!(
+            rt.is_paused("x"),
+            "a refused resume leaves the pause as it was"
+        );
+        assert!(running(&rt).is_empty());
+        rt.drain();
+        server.abort();
+    }
+
+    /// Review CR12: "Answer from here" on an entry in no mode this client uses is its
+    /// refusal, not `Ok(true)` with no stream; it stays paused. A usable one resumes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_entry_is_not_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = two_server_opts(dir.path(), &["a", "b"]);
+        std::fs::write(
+            &opts.shed_config_path,
+            "servers:\n    a:\n        host: a.example.test\n        auth_mode: open\n    \
+             b:\n        host: b.example.test\n        auth_mode: token\n",
+        )
+        .unwrap();
+        let rt = started(opts).await;
+        rt.pause("a").unwrap();
+        rt.pause("b").unwrap();
+        assert_eq!(
+            rt.resume("b"),
+            Err(shed_core::config::entry_mode_refusal("b", "token"))
+        );
+        assert!(rt.is_paused("b"));
+        assert_eq!(rt.resume("a"), Ok(true));
+        assert_eq!(running(&rt), ["a"]);
         rt.drain();
     }
 

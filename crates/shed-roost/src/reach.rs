@@ -1507,12 +1507,24 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// ([`crate::ssh_endpoint::check_identity`]), since the key may be removed after
 /// the shed was registered; a connection an already-open tunnel makes later is
 /// not checked again.
+///
+/// A server entry in no mode this client uses (plan 047 §2: its `auth_mode` is absent
+/// or anything but `mtls` or `open`) is the `Err` too, the entry's refusal: nothing is
+/// dialled for it, and the mode is judged before the identity file is looked at, as Go
+/// does. Only an entry the reader could not read is refused for that first.
 pub fn shed_reach_entry(
     server: &shed_core::config::ShedServerEntry,
     shed: &str,
 ) -> Result<SshEndpoint, String> {
-    shed_core::identityfile::check_entry_file(&server.name, &server.identity_file)
-        .map_err(|e| e.to_string())?;
+    let file = || {
+        shed_core::identityfile::check_entry_file(&server.name, &server.identity_file)
+            .map_err(|e| e.to_string())
+    };
+    if server.identity_file == shed_core::identityfile::IDENTITY_FILE_ENTRY_UNREADABLE {
+        file()?;
+    }
+    server.auth_mode()?;
+    file()?;
     Ok(SshEndpoint {
         name: format!("roost:{}/{}", server.name, shed),
         // The parser defaults `host` to the entry name, but a hand-written
@@ -7253,6 +7265,7 @@ exec {env_bin} -i {assignments} /bin/sh -c "$remote"
             name: "popos".to_string(),
             host: "10.0.0.4".to_string(),
             ssh_port: 2222,
+            auth_mode: "mtls".to_string(),
             ..Default::default()
         };
         let reach = shed_reach_entry(&server, "p019-a").unwrap();
@@ -7280,9 +7293,45 @@ exec {env_bin} -i {assignments} /bin/sh -c "$remote"
         let bare = shed_core::config::ShedServerEntry {
             name: "popos".to_string(),
             ssh_port: 22,
+            auth_mode: "open".to_string(),
             ..Default::default()
         };
         assert_eq!(shed_reach_entry(&bare, "p019-a").unwrap().host, "popos");
+    }
+
+    /// Plan 047 U2: a server entry in no mode this client uses is no reach entry, so
+    /// no ssh; the refusal is the entry's, the same text as its HTTP client's. The mode
+    /// is judged before the identity file (review neon PR3 6); only an entry the reader
+    /// could not read is refused for that first.
+    #[test]
+    fn a_shed_reach_entry_is_refused_for_an_unusable_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").to_str().unwrap().to_string();
+        for mode in ["", "token", "secure", "quantum"] {
+            for identity_file in [String::new(), gone.clone()] {
+                let server = shed_core::config::ShedServerEntry {
+                    name: "box".to_string(),
+                    host: "box.example.test".to_string(),
+                    ssh_port: 2222,
+                    auth_mode: mode.to_string(),
+                    identity_file,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    shed_reach_entry(&server, "p019-a").unwrap_err(),
+                    shed_core::config::entry_mode_refusal("box", mode),
+                    "{mode:?}"
+                );
+            }
+            let unread = shed_core::config::ShedServerEntry {
+                name: "box".to_string(),
+                auth_mode: mode.to_string(),
+                identity_file: shed_core::identityfile::IDENTITY_FILE_ENTRY_UNREADABLE.into(),
+                ..Default::default()
+            };
+            let err = shed_reach_entry(&unread, "p019-a").unwrap_err();
+            assert!(err.starts_with("entry \"box\" cannot be used: "), "{err}");
+        }
     }
 
     /// A key file in a temp dir, as an identity file (its contents are never
@@ -7305,6 +7354,7 @@ exec {env_bin} -i {assignments} /bin/sh -c "$remote"
             host: "10.0.0.4".to_string(),
             ssh_port: 2222,
             identity_file: key.clone(),
+            auth_mode: "mtls".to_string(),
             ..Default::default()
         };
         let reach = shed_reach_entry(&server, "p019-a").unwrap();

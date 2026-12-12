@@ -35,13 +35,14 @@ func answering(t *testing.T, status int, body string) string {
 }
 
 // refusingCertificates is a pinned endpoint whose TLS layer requires a client
-// certificate, which a token-mode client does not present: it refuses with a
-// TLS alert once the handshake has proved it holds the pinned certificate.
+// certificate from a CA of its own, which no certificate the client holds is
+// issued by: it refuses with a TLS alert once the handshake has proved it
+// holds the pinned certificate.
 func refusingCertificates(t *testing.T) string {
 	t.Helper()
 	srv, _ := pinnedEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("a request got past the certificate requirement: %s %s", r.Method, r.URL.Path)
-	}), &tls.Config{ClientAuth: tls.RequireAnyClientCert})
+	}), &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: newMTLSCredentialIssuer(t).ca.Pool()})
 	return srv.URL
 }
 
@@ -101,7 +102,7 @@ func closedEndpoint(t *testing.T) string {
 	return "https://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(freeClosedPort(t)))
 }
 
-// TestRefetchAnAnswerIsNotAMovedPort: a token-mode refetch whose entry's own
+// TestRefetchAnAnswerIsNotAMovedPort: a refetch whose entry's own
 // endpoint (not the port the server reports) fails in each way. An answer is
 // refused there, naming the endpoint and what it answered; the endpoint the
 // server reports is never tried, and nothing is written. Only an endpoint
@@ -125,7 +126,7 @@ func TestRefetchAnAnswerIsNotAMovedPort(t *testing.T) {
 		{"a 200 whose body does not decode", func(t *testing.T) string { return answering(t, http.StatusOK, "not json") },
 			[]string{"could not be used", "failed to parse response"}},
 		{"a TLS refusal of the credential", refusingCertificates,
-			[]string{"refused it", "certificate required"}},
+			[]string{"refused it", "unknown certificate authority"}},
 		{"a closed port moves the entry", closedEndpoint, nil},
 		{"another certificate (the pin does not match) moves the entry",
 			func(t *testing.T) string { return otherCertEndpoint(t).URL }, nil},
@@ -134,7 +135,7 @@ func TestRefetchAnAnswerIsNotAMovedPort(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := tc.stored(t)
-			w := newTokenRefetchWorld(t, func(string) string { return stored })
+			w := newRefetchWorld(t, func(string) string { return stored })
 			out, err := w.refetch(t)
 
 			if tc.wantErr == nil {
@@ -142,7 +143,7 @@ func TestRefetchAnAnswerIsNotAMovedPort(t *testing.T) {
 					t.Fatalf("refetch: %v\n%s", err, out)
 				}
 				for _, cfg := range loadedAndInMemory(t, config.GetClientConfigPath()) {
-					if got := cfg.Servers["tok"].APIURL; got != w.reportedURL {
+					if got := cfg.Servers["srv"].APIURL; got != w.reportedURL {
 						t.Errorf("api_url = %q, want the reported %q", got, w.reportedURL)
 					}
 				}
@@ -191,12 +192,24 @@ func TestEndpointUnreachedByType(t *testing.T) {
 		{"a 503", func(t *testing.T) string { return answering(t, http.StatusServiceUnavailable, "") }, false},
 		{"a body that does not decode", func(t *testing.T) string { return answering(t, http.StatusOK, "[") }, false},
 		{"a TLS refusal of the credential", refusingCertificates, false},
+		// The pinned server completed the handshake without asking for the
+		// certificate (servertls.ErrClientCertificateNotPresented): an answer.
+		{"a pinned server that does not ask for the certificate", func(t *testing.T) string {
+			srv, _ := pinnedEndpoint(t, http.NotFoundHandler(), &tls.Config{ClientAuth: tls.NoClientCert})
+			return srv.URL
+		}, false},
 		{"a URL that does not parse (never sent)", func(t *testing.T) string { return closedEndpoint(t) + "\n" }, false},
 	}
 	pin := servertls.Fingerprint(mustHTTPTestCert(t))
+	issued := newMTLSCredentialIssuer(t).credential(t, "cli-key", farFromExpiry)
+	cert, err := tls.X509KeyPair([]byte(issued.Bundle.ClientCert), issued.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			client := newAPIClientWithSource(tc.url(t), pin, clienttoken.Static("shed_ctl_x"), DefaultTimeout)
+			src := clienttoken.New(clienttoken.MTLSCredential(&cert, issued.Bundle.ExpiresAt), nil)
+			client := newAPIClientWithSource(tc.url(t), pin, src, DefaultTimeout)
 			client.httpClient = client.newHTTPClient(300 * time.Millisecond)
 			_, err := client.GetInfo()
 			if err == nil {
@@ -239,8 +252,8 @@ func mustHTTPTestCert(t *testing.T) []byte {
 // Negative control: without the escaping, the raw newline is in the error.
 func TestVerifyErrorEscapesTheEntrysURL(t *testing.T) {
 	t.Run("a refetch with a trailing newline in api_url", func(t *testing.T) {
-		w := newTokenRefetchWorld(t, func(reported string) string { return reported + "\n" })
-		if got := clientConfig.Servers["tok"].APIURL; !strings.HasSuffix(got, "\n") {
+		w := newRefetchWorld(t, func(reported string) string { return reported + "\n" })
+		if got := clientConfig.Servers["srv"].APIURL; !strings.HasSuffix(got, "\n") {
 			t.Fatalf("api_url = %q: the trailing newline did not survive config.yaml; the test proves nothing", got)
 		}
 		_, err := w.refetch(t)

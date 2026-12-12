@@ -698,10 +698,8 @@ type ServerInfo struct {
 	Backend  string `json:"backend"`
 	// AuthMode is the server's auth.mode, so `shed server add` knows whether
 	// to bootstrap a credential over SSH. This server reports "open" or (behind
-	// a client certificate) "mtls". A 0.9.x server in token mode reports the
-	// legacy "secure" spelling, which the decode boundary normalizes to "token"
-	// (NormalizeAuthMode, applied in the CLI's GetInfo), so in-process
-	// consumers only ever see "open", "token", or "mtls".
+	// a client certificate) "mtls"; a client treats any other value as a
+	// server it does not support.
 	AuthMode string `json:"auth_mode,omitempty"`
 	// DefaultImage is the resolved default_image for the active backend
 	// (after ${shed.version} expansion / version synthesis at load). Exposed
@@ -1971,11 +1969,6 @@ const (
 // Auth modes for AuthConfig.Mode. A server config accepts open and mtls only.
 const (
 	AuthModeOpen = "open" // default: no enforcement, loopback only
-	// AuthModeToken is the removed bearer-token server mode ("secure" before
-	// its rename). A server config naming it fails to load. The constant stays
-	// for clients: a client entry records it for a 0.9.x token-mode server,
-	// and the CLI still bootstraps bearer tokens from such servers.
-	AuthModeToken = "token"
 	// AuthModeMTLS: the client credential is a short-lived certificate issued
 	// over the SSH bootstrap channel, with the SSH allowlist enforced, TLS-only
 	// serving and an https_port default — see AuthEnforced in server.go.

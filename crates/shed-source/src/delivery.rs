@@ -23,8 +23,10 @@
 //! * **One certificate per stream.** The stream and every answer it carries present the
 //!   certificate the stream was opened with: each stream has a transport of its own whose
 //!   identity is fixed when it opens. A `401` (on the stream or on an answer) marks the
-//!   credential refused and ends the stream; when the credential needs renewing
-//!   ([`StreamCredentials::needs_refresh`], checked on a timer) the stream is ended too.
+//!   credential refused and ends the stream. When the credential needs renewing
+//!   ([`StreamCredentials::needs_refresh`], checked on a timer) one renewal runs beside
+//!   the stream, which ends only once another certificate is armed or its own is no
+//!   longer held; a renewal that fails leaves it open.
 //!   Either way its pending requests die with it, as the contract says, and the next
 //!   stream opens with the new certificate. An answer is never re-sent on another
 //!   identity.
@@ -288,17 +290,26 @@ pub enum AnswerOutcome {
 /// The credential a server's stream and answers authenticate with.
 #[async_trait::async_trait]
 pub trait StreamCredentials: Send + Sync {
-    /// Make the credential ready for a new stream, minting when it must; the bearer
-    /// token to send, `""` for none.
-    async fn ready(&self) -> Result<String, String>;
+    /// Make the credential ready for a new stream, minting when it must (plan 047 U6:
+    /// a readiness call; the credential is the certificate it leaves armed).
+    async fn ready(&self) -> Result<(), String>;
     /// The client certificate [`Self::ready`] left armed, presented by the stream about
     /// to open and every answer on it; `None` presents none.
     fn certificate(&self) -> Option<Arc<CertifiedKey>>;
     /// The server refused the credential (a `401`): the next [`Self::ready`] mints.
     fn refused(&self);
     /// Whether the credential is due for renewal (its refresh window, or a refusal): an
-    /// open stream is ended so the next opens with a new one. Default: never.
+    /// open stream runs one renewal beside it, and ends only once another certificate
+    /// is armed ([`Self::certificate`] changed) or its own is no longer held. Default:
+    /// never.
     fn needs_refresh(&self) -> bool {
+        false
+    }
+    /// Whether a stream may open only with a certificate (an `mtls` server, plan 047
+    /// U1): such a credential is used only at a pinned https URL, and a stream that
+    /// finds none held after [`Self::ready`] ends before its connection is built.
+    /// Default: no (nothing is presented, by design).
+    fn requires_certificate(&self) -> bool {
         false
     }
 }
@@ -308,8 +319,8 @@ pub struct NoCredentials;
 
 #[async_trait::async_trait]
 impl StreamCredentials for NoCredentials {
-    async fn ready(&self) -> Result<String, String> {
-        Ok(String::new())
+    async fn ready(&self) -> Result<(), String> {
+        Ok(())
     }
     fn certificate(&self) -> Option<Arc<CertifiedKey>> {
         None
@@ -569,6 +580,10 @@ struct StreamEnd {
     admitted: bool,
     held: Duration,
     retry_after: Option<Duration>,
+    /// Ended because another certificate was adopted ([`ErrorClass::Rotated`] with a new
+    /// one armed): the reconnect starts from the floor. A stream whose certificate was
+    /// withdrawn with none adopted backs off as any failure does.
+    renewed: bool,
 }
 
 impl StreamEnd {
@@ -578,6 +593,7 @@ impl StreamEnd {
             admitted: false,
             held: Duration::ZERO,
             retry_after: None,
+            renewed: false,
         }
     }
     fn refused(class: ErrorClass) -> Self {
@@ -586,7 +602,18 @@ impl StreamEnd {
             admitted: false,
             held: Duration::ZERO,
             retry_after: None,
+            renewed: false,
         }
+    }
+}
+
+/// Whether two readings of the armed certificate are the same one (both none, or the
+/// same key).
+fn same_certificate(a: &Option<Arc<CertifiedKey>>, b: &Option<Arc<CertifiedKey>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }
 
@@ -641,42 +668,51 @@ enum Endpoint {
 }
 
 /// The transport a stream (and its answers) uses, presenting exactly `cert` on `https`
-/// (the stream's certificate, fixed for its life).
+/// (the stream's certificate, fixed for its life). With a certificate, a connection
+/// carries HTTP only after the pinned server asked for and received it (plan 047 U1,
+/// [`shed_core::tls::presenting_client_builder`]): the stream's GET and every answer's
+/// POST alike.
 fn transport(
     endpoint: &Endpoint,
     cert: Option<Arc<CertifiedKey>>,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10));
-    match endpoint {
-        Endpoint::Tls { pin } => {
-            let resolver = Arc::new(ClientCertResolver::new());
-            resolver.set(cert);
-            let cfg = shed_core::tls::pinned_client_config_with_client_auth(pin, resolver)
-                .map_err(|e| e.to_string())?;
-            builder = builder.use_preconfigured_tls(cfg);
+    let builder = match (endpoint, cert) {
+        (Endpoint::Tls { pin }, Some(cert)) => {
+            shed_core::tls::presenting_client_builder(pin, cert).map_err(|e| e.to_string())?
         }
-        Endpoint::Loopback { host, addrs } => {
+        (Endpoint::Tls { pin }, None) => {
+            let cfg = shed_core::tls::pinned_client_config_with_client_auth(
+                pin,
+                Arc::new(ClientCertResolver::new()),
+            )
+            .map_err(|e| e.to_string())?;
+            reqwest::Client::builder().use_preconfigured_tls(cfg)
+        }
+        (Endpoint::Loopback { host, addrs }, _) => {
             // Plaintext never goes through a proxy (one from the environment would see
             // the credentials), and a name is never looked up again.
-            builder = builder.no_proxy();
+            let builder = reqwest::Client::builder().no_proxy();
             if host.parse::<std::net::IpAddr>().is_err() && !host.starts_with('[') {
-                builder = builder.resolve_to_addrs(host, addrs);
+                builder.resolve_to_addrs(host, addrs)
+            } else {
+                builder
             }
         }
-    }
-    builder.build().map_err(|e| e.to_string())
+    };
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 /// One open stream: its id, the version the server gave it, its transport (and so its
-/// certificate), its bearer, and the signal an answer raises to end it (a `401`).
+/// certificate), and the signal an answer raises to end it (a `401`).
 #[derive(Clone)]
 struct OpenStream {
     id: String,
     version: u32,
     http: reqwest::Client,
-    bearer: String,
     end: Arc<watch::Sender<bool>>,
 }
 
@@ -780,15 +816,15 @@ impl DeliveryClient {
         if !machine::valid_id(&machine.id) || !machine::valid_name(&machine.name) {
             return Err("this machine's identity is not valid".into());
         }
+        let shown = shed_core::token::display_server_name(&target.name);
         let base_url = target.url.trim_end_matches('/').to_string();
-        let url = reqwest::Url::parse(&base_url)
-            .map_err(|_| format!("server {}: not a URL", target.name))?;
+        let url =
+            reqwest::Url::parse(&base_url).map_err(|_| format!("server {shown}: not a URL"))?;
         let pin = target.tls_fingerprint.as_str();
         let endpoint = match url.scheme() {
             "https" if pin.is_empty() => {
                 return Err(format!(
-                    "server {}: an https server needs a pinned certificate fingerprint",
-                    target.name
+                    "server {shown}: an https server needs a pinned certificate fingerprint"
                 ))
             }
             "https" => Endpoint::Tls {
@@ -796,8 +832,7 @@ impl DeliveryClient {
             },
             "http" if !pin.is_empty() => {
                 return Err(format!(
-                    "server {}: a pin is configured for a non-https URL; refusing to send unpinned plaintext",
-                    target.name
+                    "server {shown}: a pin is configured for a non-https URL; refusing to send unpinned plaintext"
                 ))
             }
             "http" => match loopback_addrs(&url, lookup) {
@@ -807,15 +842,22 @@ impl DeliveryClient {
                 },
                 None => {
                     return Err(format!(
-                        "server {}: plain http is used only on loopback (a server in open mode listens nowhere else); use its https URL",
-                        target.name
+                        "server {shown}: plain http is used only on loopback (a server in open mode listens nowhere else); use its https URL"
                     ))
                 }
             },
-            _ => return Err(format!("server {}: not an http(s) URL", target.name)),
+            _ => return Err(format!("server {shown}: not an http(s) URL")),
         };
+        // A certificate is presented only to a pinned https server (plan 047 U1, as the
+        // control path's client): a credential that needs one is refused anywhere else.
+        if creds.requires_certificate() && !matches!(endpoint, Endpoint::Tls { .. }) {
+            return Err(format!(
+                "server {shown}: an auth.mode: mtls entry needs a pinned https URL \
+                 (tls_cert_fingerprint); nothing is sent without one"
+            ));
+        }
         // Built once here so a bad pin is refused now, not at every stream.
-        transport(&endpoint, None).map_err(|e| format!("server {}: {e}", target.name))?;
+        transport(&endpoint, None).map_err(|e| format!("server {shown}: {e}"))?;
         Ok(DeliveryClient {
             server: target.name.clone(),
             target: target.clone(),
@@ -919,7 +961,7 @@ impl DeliveryClient {
                 last = None;
                 continue;
             }
-            if class == ErrorClass::Rotated {
+            if end.renewed {
                 // A renewal is not a failure: reconnect from the floor.
                 last = None;
             }
@@ -1042,15 +1084,9 @@ impl DeliveryClient {
         }
     }
 
-    fn with_machine(&self, req: reqwest::RequestBuilder, bearer: &str) -> reqwest::RequestBuilder {
-        let req = req
-            .header(HEADER_MACHINE_ID, self.machine.id.as_str())
-            .header(HEADER_MACHINE_NAME, percent_encode_name(&self.machine.name));
-        if bearer.is_empty() {
-            req
-        } else {
-            req.bearer_auth(bearer)
-        }
+    fn with_machine(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header(HEADER_MACHINE_ID, self.machine.id.as_str())
+            .header(HEADER_MACHINE_NAME, percent_encode_name(&self.machine.name))
     }
 
     /// One stream. While the server holds it admitted, a wake is answered by it (the
@@ -1064,15 +1100,20 @@ impl DeliveryClient {
         wake: &mut Option<watch::Receiver<u64>>,
     ) -> StreamEnd {
         let mut sd = shutdown.clone();
-        let bearer = tokio::select! {
+        tokio::select! {
             _ = sd.wait_for(|v| *v) => return StreamEnd::shutdown(),
-            b = self.creds.ready() => match b {
-                Ok(b) => b,
-                Err(_) => return StreamEnd::refused(ErrorClass::Credentials),
+            b = self.creds.ready() => if b.is_err() {
+                return StreamEnd::refused(ErrorClass::Credentials);
             },
-        };
-        // The stream's identity, fixed for its life and every answer on it.
-        let http = match transport(&self.endpoint, self.creds.certificate()) {
+        }
+        // The stream's identity, fixed for its life and every answer on it. A credential
+        // that needs a certificate and holds none (withdrawn since `ready`) opens no
+        // connection: the stream ends as a credential failure (plan 047 U1).
+        let cert = self.creds.certificate();
+        if cert.is_none() && self.creds.requires_certificate() {
+            return StreamEnd::refused(ErrorClass::Credentials);
+        }
+        let http = match transport(&self.endpoint, cert.clone()) {
             Ok(h) => h,
             Err(_) => return StreamEnd::refused(ErrorClass::Config),
         };
@@ -1082,7 +1123,6 @@ impl DeliveryClient {
             http.get(format!("{}{STREAM_PATH}", self.base_url))
                 .header(reqwest::header::ACCEPT, "text/event-stream")
                 .header(HEADER_VERSIONS, shed_provision::limits::VERSIONS_OFFERED),
-            &bearer,
         );
         let resp = tokio::select! {
             _ = sd.wait_for(|v| *v) => return StreamEnd::shutdown(),
@@ -1111,6 +1151,7 @@ impl DeliveryClient {
                 retry_after: (class == ErrorClass::RateLimited)
                     .then_some(retry_after)
                     .flatten(),
+                renewed: false,
             };
         }
         let stream_id = resp
@@ -1127,7 +1168,6 @@ impl DeliveryClient {
             id: stream_id,
             version: stream_version(resp.headers()),
             http,
-            bearer,
             end: Arc::new(end_tx),
         };
         set_state(status, StreamState::Connected, None);
@@ -1151,13 +1191,28 @@ impl DeliveryClient {
         // One silence deadline for the stream, moved only when body bytes arrive: the
         // refresh timer and finishing answers do not restart it.
         let mut silent_at = Instant::now() + self.timing.silence;
+        // A renewal due runs beside the stream, one at a time; the stream ends only once
+        // another certificate is armed, or once its own is no longer held (expired or
+        // withdrawn). A renewal that fails keeps the stream (review neon r2 1).
+        let mut renewal: Option<tokio::task::JoinHandle<()>> = None;
+        let mut renewed = false;
         let class = loop {
             tokio::select! {
                 _ = sd.wait_for(|v| *v) => break None,
                 _ = end_rx.wait_for(|v| *v) => break Some(ErrorClass::Unauthorized),
                 _ = refresh.tick() => {
-                    if self.creds.needs_refresh() {
+                    let now = self.creds.certificate();
+                    if !same_certificate(&now, &cert) {
+                        renewed = now.is_some();
                         break Some(ErrorClass::Rotated);
+                    }
+                    if self.creds.needs_refresh()
+                        && renewal.as_ref().is_none_or(|r| r.is_finished())
+                    {
+                        let creds = self.creds.clone();
+                        renewal = Some(tokio::spawn(async move {
+                            let _ = creds.ready().await;
+                        }));
                     }
                 }
                 Some(_) = answers.join_next(), if !answers.is_empty() => {}
@@ -1193,6 +1248,9 @@ impl DeliveryClient {
                 }
             }
         };
+        if let Some(r) = renewal {
+            r.abort();
+        }
         let held = opened.elapsed();
         // The stream is over: answers not yet on their way are dropped; those being
         // posted finish (each is bounded), unless this is a shutdown.
@@ -1212,6 +1270,7 @@ impl DeliveryClient {
             admitted: true,
             held,
             retry_after: None,
+            renewed,
         }
     }
 
@@ -1284,7 +1343,6 @@ impl DeliveryClient {
                 .header(HEADER_STREAM, open.id.as_str())
                 .timeout(self.timing.answer_timeout)
                 .body(body),
-            &open.bearer,
         );
         let unauthorized = || {
             self.creds.refused();

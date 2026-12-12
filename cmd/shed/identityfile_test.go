@@ -361,7 +361,7 @@ func TestRefreshUsesTheEntryIdentityFile(t *testing.T) {
 	m := newMTLSCredentialIssuer(t)
 	key := writeKey(t, t.TempDir(), "id work")
 	entry := config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222, APIURL: "https://localhost:18443",
-		TLSCertFingerprint: m.pin, IdentityFile: key}
+		TLSCertFingerprint: m.pin, IdentityFile: key, AuthMode: config.AuthModeMTLS}
 	putServerEntry(t, "srv", entry)
 
 	calls, identity := stubBootstrapIdentity(credentialForKey(t, m, keyFingerprint(t, key), testUser), nil)
@@ -506,32 +506,154 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
-// TestIdentityEntryRefusesAControlToken (P-a): a control token (only a
-// shed-server older than 0.10.0 issues one) names no key, so an entry with an
-// identity file never takes one, at the add or at a refresh; nothing is
-// written.
-func TestIdentityEntryRefusesAControlToken(t *testing.T) {
-	token := sdk.Credential{Bundle: sdk.Bundle{AuthMode: "token", Token: "tok", HTTPSPort: 443, Scope: "control"}}
+// bootstrapAnswer is a bootstrap answer as a server writes it: the fields
+// given (a key whose value is nil is left out) over an mtls-shaped base, as
+// raw JSON, so it can carry what sdk.Bundle has no field for.
+func bootstrapAnswer(t *testing.T, fields map[string]any) string {
+	t.Helper()
+	m := map[string]any{"auth_mode": "mtls", "https_port": 443, "tls_cert_fingerprint": "sha256:00",
+		"scope": "control", "expires_at": "2030-01-02T03:04:05Z"}
+	for k, v := range fields {
+		if v == nil {
+			delete(m, k)
+			continue
+		}
+		m[k] = v
+	}
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
 
-	cfgPath := testClientConfig(t)
-	withCleanAddFlags(t)
-	serverAddTrustTOFU, serverAddName = true, "srv"
-	key := writeKey(t, t.TempDir(), "id_work")
-	serverAddIdentityFile = key
-	hostKey, _ := testHostKey(t)
-	stubHostKeyScan(t, hostKey, nil)
-	stubBootstrapIdentity(token, nil)
-	asRefusal(t, runServerAdd(nil, []string{"shed.example.test"}), config.RefusedIssuedTokenForKey)
-	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
-		t.Errorf("config.yaml was written (err=%v)", err)
+// TestBootstrapRefusesABundleThatIsNotMTLS (plan 047): a bootstrap answer
+// whose bundle is not only a client certificate (no auth_mode, a bearer token
+// from a shed-server older than 0.10.0 under either name, an open server's
+// mode, or anything else, with or without a token; a token bundle that also
+// carries a certificate; an mtls bundle that also carries a token or a token
+// id) is refused at the add and at a refresh, with or without an identity
+// file, naming the mode and the version mismatch; nothing from it is written
+// or presented. The answer is real bundle JSON from a stubbed ssh, so the
+// refusal is the SDK's own decoding (*sdkbootstrap.BundleModeError), decided
+// before the credential's shape: a mode with no token gets the same words, not
+// the shape's. The negative controls are the subtests "a valid mtls bundle
+// (control)": a real mtls bundle from a test server, which the same add and
+// refresh take; and "an mtls bundle passes the mode check (control)": the same
+// stubbed ssh's mtls answer gets past the mode to the certificate.
+func TestBootstrapRefusesABundleThatIsNotMTLS(t *testing.T) {
+	const cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	cases := []struct {
+		shown  string         // what the refusal names
+		fields map[string]any // over the mtls base
+	}{
+		{"no auth_mode", map[string]any{"auth_mode": nil}},
+		{"no auth_mode", map[string]any{"auth_mode": nil, "token": "tok", "http_port": 8080}},
+		{"no auth_mode", map[string]any{"auth_mode": ""}},
+		{`auth_mode "token"`, map[string]any{"auth_mode": "token"}},
+		{`auth_mode "token"`, map[string]any{"auth_mode": "token", "token": "tok", "token_id": "id-1"}},
+		{`auth_mode "secure"`, map[string]any{"auth_mode": "secure"}},
+		{`auth_mode "secure"`, map[string]any{"auth_mode": "secure", "token": "tok"}},
+		{`auth_mode "open"`, map[string]any{"auth_mode": "open"}},
+		{`auth_mode "open"`, map[string]any{"auth_mode": "open", "token": "tok"}},
+		{`auth_mode "MTLS"`, map[string]any{"auth_mode": "MTLS", "client_cert": cert}},
+		{`auth_mode "MTLS2"`, map[string]any{"auth_mode": "MTLS2", "token": "tok"}},
+		{`auth_mode "token"`, map[string]any{"auth_mode": "token", "token": "tok", "client_cert": cert}},
+		{`auth_mode "secure"`, map[string]any{"auth_mode": "secure", "token": "tok", "client_cert": cert}},
+		{`auth_mode "mtls" with a bearer token`, map[string]any{"token": "tok", "client_cert": cert}},
+		{`auth_mode "mtls" with a bearer token`, map[string]any{"token_id": "id-1", "client_cert": cert}},
+		{`auth_mode "mtls" with a bearer token`, map[string]any{"token": "tok", "token_id": "id-1", "client_cert": cert}},
+		{`auth_mode "mtls" with a bearer token`, map[string]any{"token": " "}},
+		// Fields that do not fit an mtls bundle do not hide the refusal.
+		{`auth_mode "token"`, map[string]any{"auth_mode": "token", "client_cert": 123}},
+		{`auth_mode "token"`, map[string]any{"auth_mode": "token", "token": "tok", "https_port": "8443"}},
+	}
+	for _, tc := range cases {
+		for _, withKey := range []bool{false, true} {
+			answer := bootstrapAnswer(t, tc.fields)
+			t.Run(fmt.Sprintf("%s, identity file %v", answer, withKey), func(t *testing.T) {
+				want := "the server answered the bootstrap with a credential this client does not use (" +
+					tc.shown + "): the server and client versions do not match"
+
+				cfgPath := testClientConfig(t)
+				withCleanAddFlags(t)
+				serverAddTrustTOFU, serverAddName = true, "srv"
+				key := ""
+				if withKey {
+					key = writeKey(t, t.TempDir(), "id_work")
+					serverAddIdentityFile = key
+				}
+				hostKey, _ := testHostKey(t)
+				stubHostKeyScan(t, hostKey, nil)
+				runs := fakeBootstrapSSHAnswer(t, answer)
+				err := runServerAdd(nil, []string{"shed.example.test"})
+				var bm *sdkbootstrap.BundleModeError
+				if err == nil || !strings.Contains(err.Error(), want) || !errors.As(err, &bm) {
+					t.Fatalf("add = %v, want the bundle-mode refusal %q", err, want)
+				}
+				if got := runs(); got != 1 {
+					t.Errorf("ssh ran %d time(s), want 1", got)
+				}
+				if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+					t.Errorf("config.yaml was written (err=%v)", err)
+				}
+
+				entry := config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: "https://shed.example.test:8443",
+					TLSCertFingerprint: "sha256:00", AuthMode: config.AuthModeMTLS, IdentityFile: key}
+				putServerEntry(t, "srv", entry)
+				before := snapshotFiles(t, cfgPath)
+				_, err = controlCredentialRefresh(entry, "srv", "srv")()
+				if err == nil || !strings.Contains(err.Error(), want) || !errors.As(err, &bm) {
+					t.Errorf("refresh = %v, want the bundle-mode refusal", err)
+				}
+				before.assertUnchanged(t)
+			})
+		}
 	}
 
-	entry := config.ServerEntry{Host: "shed.example.test", SSHPort: 2222, APIURL: "https://shed.example.test:8443", IdentityFile: key}
-	putServerEntry(t, "srv", entry)
-	before := snapshotFiles(t, cfgPath)
-	_, err := controlCredentialRefresh(entry, "srv", "srv")()
-	asRefusal(t, err, config.RefusedIssuedTokenForKey)
-	before.assertUnchanged(t)
+	t.Run("an mtls bundle passes the mode check (control)", func(t *testing.T) {
+		testClientConfig(t)
+		withCleanAddFlags(t)
+		serverAddTrustTOFU, serverAddName = true, "srv"
+		hostKey, _ := testHostKey(t)
+		stubHostKeyScan(t, hostKey, nil)
+		fakeBootstrapSSHAnswer(t, bootstrapAnswer(t, map[string]any{"client_cert": cert}))
+		err := runServerAdd(nil, []string{"shed.example.test"})
+		var bm *sdkbootstrap.BundleModeError
+		var unusable *sdkbootstrap.UnusableCertificateError
+		if errors.As(err, &bm) || !errors.As(err, &unusable) {
+			t.Fatalf("add = %v, want past the mode, to the certificate (unusable here)", err)
+		}
+	})
+
+	for _, withKey := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a valid mtls bundle (control), identity file %v", withKey), func(t *testing.T) {
+			testClientConfig(t)
+			withCleanAddFlags(t)
+			serverAddTrustTOFU, serverAddName = true, "srv"
+			m := newMTLSServer(t)
+			bundle := mtlsCredentialFor(t, m)
+			if withKey {
+				key := writeKey(t, t.TempDir(), "id_work")
+				serverAddIdentityFile = key
+				bundle = credentialForKey(t, m, keyFingerprint(t, key), testUser)
+			}
+			hostKey, _ := testHostKey(t)
+			stubHostKeyScan(t, hostKey, nil)
+			stubBootstrapIdentity(bundle, nil)
+			host, _ := hostPort(t, m.srv.URL)
+			if err := runServerAdd(nil, []string{host}); err != nil {
+				t.Fatalf("add = %v, want the mtls bundle taken", err)
+			}
+			entry, ok := clientConfig.Servers["srv"]
+			if !ok || !entry.IsMTLS() {
+				t.Fatalf("no mtls entry srv after the add: %+v", clientConfig.Servers)
+			}
+			if _, err := controlCredentialRefresh(entry, "srv", "srv")(); err != nil {
+				t.Errorf("refresh = %v, want the mtls bundle taken", err)
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +883,114 @@ func TestSDKIdentityErrorIsTheTypedRefusal(t *testing.T) {
 	asIdentityRefusal(t, err, "srv", "does not exist")
 }
 
+// TestBundleModeErrorIsNeverClassified: a bundle in a mode this client does
+// not use comes back from the add and from the refetch as the bundle-mode
+// refusal itself, found by type, never classified by its words (neon 2, sol
+// 5). Its text shows the mode the server sent, and here that mode holds words
+// the classifier looks for: "connection refused" must not become an
+// unreachable server (whose fallback probes plain HTTP), and "key not
+// authorized" must not become a refused key. Negative control: an error that
+// is not the bundle-mode refusal, with the same words, is classified (the
+// fallback probes; the key refusal is returned), so the words do reach the
+// classifier. The bundle is real JSON from a stubbed ssh, so the refusal is
+// the SDK's own decoding's.
+func TestBundleModeErrorIsNeverClassified(t *testing.T) {
+	for _, words := range []string{"connection refused", "key not authorized"} {
+		answer := bootstrapAnswer(t, map[string]any{"auth_mode": words, "token": "tok"})
+		plainErr := fmt.Errorf("sdk/bootstrap: ssh exited 255: %s", words)
+		for _, tc := range []struct {
+			name    string
+			answer  string // the stubbed ssh's answer; "" stubs the bootstrap with err
+			err     error
+			control bool
+		}{
+			{"the bundle-mode refusal", answer, nil, false},
+			{"the same words in another error (control)", "", plainErr, true},
+		} {
+			stub := func(t *testing.T) {
+				if tc.answer != "" {
+					fakeBootstrapSSHAnswer(t, tc.answer)
+					return
+				}
+				stubBootstrapIdentity(sdk.Credential{}, tc.err)
+			}
+			t.Run(words+": add: "+tc.name, func(t *testing.T) {
+				cfgPath := testClientConfig(t)
+				withCleanAddFlags(t)
+				serverAddTrustTOFU, serverAddName = true, "srv"
+				stubHostKeyScan(t, "", errors.New("test: connection refused")) // nothing scanned
+				stub(t)
+				var probes atomic.Int32
+				probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { probes.Add(1) }))
+				t.Cleanup(probe.Close)
+				_, serverAddPort = hostPort(t, probe.URL)
+
+				var err error
+				_ = captureStderr(t, func() { err = runServerAdd(nil, []string{"127.0.0.1"}) })
+				_, isBundle := err.(*sdkbootstrap.BundleModeError)
+				if _, statErr := os.Stat(cfgPath); !os.IsNotExist(statErr) {
+					t.Errorf("config.yaml was written (err=%v)", statErr)
+				}
+				if !tc.control {
+					if !isBundle {
+						t.Fatalf("add = %v (%T), want the *sdkbootstrap.BundleModeError itself", err, err)
+					}
+					if got := probes.Load(); got != 0 {
+						t.Errorf("the HTTP fallback ran (%d probe(s))", got)
+					}
+					return
+				}
+				if isBundle {
+					t.Fatalf("control: add = %v, want a classified outcome", err)
+				}
+				switch words {
+				case "connection refused":
+					if probes.Load() == 0 {
+						t.Errorf("control: the HTTP fallback did not run (err %v)", err)
+					}
+				default:
+					if err == nil || !strings.Contains(err.Error(), "the server refused") {
+						t.Errorf("control: add = %v, want the refused-key error", err)
+					}
+				}
+			})
+
+			t.Run(words+": refetch: "+tc.name, func(t *testing.T) {
+				cfgPath := testClientConfig(t)
+				withCleanAddFlags(t)
+				hostKey, _ := testHostKey(t)
+				stubHostKeyScan(t, hostKey, nil)
+				putServerEntry(t, "srv", config.ServerEntry{Host: "127.0.0.1", SSHPort: 2222,
+					APIURL: "https://127.0.0.1:18443", TLSCertFingerprint: "sha256:00", AuthMode: config.AuthModeMTLS})
+				serverUpdateRefetch, serverUpdateTrustTOFU = true, true
+				stub(t)
+				before := snapshotFiles(t, cfgPath)
+
+				var err error
+				_ = captureStdout(t, func() { err = runServerUpdate(nil, []string{"srv"}) })
+				_, isBundle := err.(*sdkbootstrap.BundleModeError)
+				before.assertUnchanged(t)
+				if !tc.control {
+					if !isBundle {
+						t.Fatalf("refetch = %v (%T), want the *sdkbootstrap.BundleModeError itself", err, err)
+					}
+					return
+				}
+				if isBundle || err == nil {
+					t.Fatalf("control: refetch = %v, want a classified outcome", err)
+				}
+				want := "could not complete the SSH bootstrap" // unreachable
+				if words == "key not authorized" {
+					want = "the server refused"
+				}
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("control: refetch = %v, want %q", err, want)
+				}
+			})
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // shed server add --identity-file
 // ---------------------------------------------------------------------------
@@ -905,7 +1135,7 @@ func TestServerAddRefusesAnIdentityFileFirst(t *testing.T) {
 func TestServerUpdateIdentityFile(t *testing.T) {
 	cfgPath := testClientConfig(t)
 	withCleanAddFlags(t)
-	plain := config.ServerEntry{Host: "shed.example.test", HTTPPort: 8080, SSHPort: 2222}
+	plain := config.ServerEntry{Host: "shed.example.test", HTTPPort: 8080, SSHPort: 2222, AuthMode: config.AuthModeOpen}
 	putServerEntry(t, "plain", plain)
 	key := writeKey(t, t.TempDir(), "id work")
 

@@ -52,8 +52,10 @@ What the bootstrap returns decides the rest:
 | Server | Result |
 |---|---|
 | `auth.mode: mtls` | A client certificate + key, written `0600` under `~/.shed/creds/<name>/` and referenced by `client_cert_file` / `client_key_file` |
-| `auth.mode: open` | The server issues no credential, so the command falls back to the HTTP probe (`--port`, `--https-port`, `--secure`) to find the API endpoint |
-| `auth.mode: token` (a server older than v0.10.0) | A scoped, short-TTL control token, written as `control_token` + `control_token_expires_at` (never printed) |
+| `auth.mode: open` | The server issues no credential, so the command falls back to the HTTP probe (`--port`, `--https-port`, `--secure`) to find the API endpoint, and writes the entry with `auth_mode: open` |
+| `auth.mode: token` (a server older than v0.10.0) | Refused: the server and client versions do not match. This client enrols client certificates only; upgrade the server (v0.10.0 or later, `auth.mode: mtls`) |
+
+A stored entry has two usable states, `auth_mode: mtls` and `auth_mode: open`. An entry with no `auth_mode`, or with any other value (every entry from a server in the removed token mode, and every open entry written before v0.16), is refused with a message that names it and says the server and client versions do not match; nothing is dialled. Remove it and add it again (`shed server remove NAME`, then `shed server add HOST --name NAME`), or, for a server that runs `auth.mode: mtls`, `shed server update NAME --refetch`. Nothing switches an entry's mode on its own: `--refetch` against an mtls server writes `mtls` whatever the entry recorded, and an entry for an open server is removed and added again. See the [v0.15 to v0.16 upgrade guide](../upgrades/v0.15-to-v0.16.md#clients-hold-two-entry-modes-mtls-and-open).
 
 Against an mtls server your SSH key must be one the server accepts (a user's key wherever the server takes its users from: `auth.users`, `auth.ssh.github_users` / `authorized_keys` on a server with no user list, or an account service); a key that is not is a hard error, not a downgrade. ssh cannot say why a server refused every key it offered, so the error names each cause you can act on:
 
@@ -75,7 +77,7 @@ The add says who the entry is. Against an mtls server it prints the user the ent
   Set as default server
 ```
 
-A server with no user list issues a certificate for its one implicit user, shown as `User: (implicit)`. An `auth.mode: open` server issues no credential, and a server older than v0.10.0 in token mode issues a control token, which names no user: neither prints a `User:` line. With `--json` the result's `details` carry two members: `user`, the user name the entry records (omitted when it records none), and `user_implicit`, `true` when the entry's stored certificate is the implicit user's. The JSON never carries the text's `(implicit)` or `-`.
+A server with no user list issues a certificate for its one implicit user, shown as `User: (implicit)`. An `auth.mode: open` server issues no credential, which names no user: it prints no `User:` line. With `--json` the result's `details` carry two members: `user`, the user name the entry records (omitted when it records none), and `user_implicit`, `true` when the entry's stored certificate is the implicit user's. The JSON never carries the text's `(implicit)` or `-`.
 
 #### One SSH key per entry
 
@@ -88,7 +90,7 @@ shed server add shed.example.test --name work-admin --identity-file ~/.ssh/id_ad
 
 With `identity_file` set, three things hold, each checked at the points it names, not continuously (see the last limit below):
 
-1. **The entry's API identity is that key and no other, at each check.** The server writes the SSH key that a `_bootstrap` login proved into the certificate it issues. Every enrolment for the entry (at the add, at `--refetch`, at each renewal, and a tunnel daemon's) compares that key with the public key of the identity file, and accepts the certificate only when they are the same. When they differ, nothing is stored or used and the command fails: `the server issued a certificate for SSH key "SHA256:…", but entry "<name>" uses only its identity_file "<path>" … ssh authenticated with a different key than the entry's identity file`. A certificate is also adopted only while the entry still names the identity file the enrolment started from and the key learned from that file is still the one it used: if another `shed` command changed the entry's `identity_file`, or the key file was replaced, while ssh ran, nothing is stored or recorded and the command stops using what it held. A control token names no key, so such an entry never uses one: a server older than v0.10.0 that issues one is refused, and an entry that still holds one from before its `identity_file` was set is refused before any request (`entry "<name>" cannot be used: it holds a control token …`; run `shed server update <name> --refetch`). The same comparison is made each time a stored certificate is loaded for use: one made for another key (stored before the entry's `identity_file` was set or changed, or by another program) is never presented, and the entry enrols again with its identity file on its next use, under the same rules as any enrolment (the user it is held to included). So `--identity-file` without `--refetch` takes effect at the next command; `--refetch` enrols with the key at once. If the identity file cannot be read at any of these points, whether or not a certificate is stored, the command fails with its `identity_file` message, nothing is presented and nothing is sent; a long-running command (a tunnel) that meets it at a renewal stops using the certificate it held.
+1. **The entry's API identity is that key and no other, at each check.** The server writes the SSH key that a `_bootstrap` login proved into the certificate it issues. Every enrolment for the entry (at the add, at `--refetch`, at each renewal, and a tunnel daemon's) compares that key with the public key of the identity file, and accepts the certificate only when they are the same. When they differ, nothing is stored or used and the command fails: `the server issued a certificate for SSH key "SHA256:…", but entry "<name>" uses only its identity_file "<path>" … ssh authenticated with a different key than the entry's identity file`. A certificate is also adopted only while the entry still names the identity file the enrolment started from and the key learned from that file is still the one it used: if another `shed` command changed the entry's `identity_file`, or the key file was replaced, while ssh ran, nothing is stored or recorded and the command stops using what it held. The same comparison is made each time a stored certificate is loaded for use: one made for another key (stored before the entry's `identity_file` was set or changed, or by another program) is never presented, and the entry enrols again with its identity file on its next use, under the same rules as any enrolment (the user it is held to included). So `--identity-file` without `--refetch` takes effect at the next command; `--refetch` enrols with the key at once. If the identity file cannot be read at any of these points, whether or not a certificate is stored, the command fails with its `identity_file` message, nothing is presented and nothing is sent; a long-running command (a tunnel) that meets it at a renewal stops using the certificate it held.
 2. **The CLI's own ssh for the entry never rides a connection another key opened.** Every ssh the CLI runs for the entry carries `-o ControlMaster=no -o ControlPath=none`: the enrolment, `shed console`, `shed exec`, `shed attach`, `shed sync`. Options on the command line win over your ssh config, so a `ControlMaster auto` there cannot hand this ssh a connection your other key authenticated. The roost transport keeps a shared connection of its own, under its own `ControlPath`, keyed by the identity file and by the key in it (learned at each use), so a key replaced at the same path never reuses a connection the old key opened.
 3. **ssh offers that key first, and no key that is only in your agent.** Every ssh for the entry carries `-i <path> -o IdentitiesOnly=yes`.
 
@@ -111,7 +113,7 @@ The path is stored in `config.yaml` as `identity_file`, absolute, with a leading
 The host-key scan dials `<host>:<ssh-port>` directly. `ssh` does not: the bootstrap runs the real ssh client, which honors `~/.ssh/config` — `HostName`, `Port`, `ProxyJump`, `ProxyCommand`, `IdentityAgent`. A scan that cannot connect therefore proves nothing, and `server add` does not stop there. It warns, pins nothing, and runs the bootstrap anyway:
 
 - **ssh reaches the server.** Host-key verification is ssh's: `StrictHostKeyChecking=yes` against `~/.shed/known_hosts`, with the global `known_hosts` and every `ssh_config`-supplied host-key source disabled. Nothing is trusted that was not already pinned there, so an unpinned host is refused **by ssh**. If you reach a server through `~/.ssh/config`, pin its key yourself first — `ssh-keyscan -p <port> <hostname> >> ~/.shed/known_hosts` — and the add proceeds normally.
-- **ssh cannot reach it either.** There is no SSH evidence at all, so the command falls back to the HTTP probe, exactly as it did before first contact moved to SSH. It refuses to write an entry if that probe reports a mode that issues credentials (`mtls`, or an older server's token mode): those servers issue their credential over SSH and nowhere else, so an entry written here could never authenticate.
+- **ssh cannot reach it either.** There is no SSH evidence at all, so the command falls back to the HTTP probe, exactly as it did before first contact moved to SSH. It refuses to write an entry if that probe reports `mtls`: that server issues its credential over SSH and nowhere else, so an entry written here could never authenticate. A mode this client does not know (an older server's token mode, or one newer than this client) is refused as a version mismatch.
 
 **A `Host` alias is not a way to a second key.** The host you give `server add` is also the API address: the entry's `api_url` is built from it. A `Host` alias in `~/.ssh/config` whose `HostName` points elsewhere therefore enrols over SSH (ssh follows the alias) and then fails at the API, which is dialled at the alias's name. To give an entry its own key, add the server under its real name with `--identity-file` (see [One SSH key per entry](#one-ssh-key-per-entry)).
 
@@ -122,7 +124,7 @@ A host key this command pins is un-pinned again if any later step fails, so a re
 **Example:**
 
 ```bash
-shed server add localhost --name local                          # auth.mode: open on this machine, added over plain HTTP
+shed server add localhost --name local                          # auth.mode: open on this machine, added over plain HTTP; writes auth_mode: open
 shed server add vps.example.com --name vps --fingerprint SHA256:HtYK...j4Y
 shed server add shed.example.com --name work                    # mtls: everything comes from the SSH bootstrap
 shed server add build-box --ssh-port 12222 --name build-dev     # a server on a non-default SSH port
@@ -170,9 +172,12 @@ it): run `shed ssh-config --uninstall`, then `shed ssh-config --install`, and
 the pinned host key, re-bootstraps, and takes the new TLS pin from the bundle —
 which is the only way to re-pin an `auth.mode: mtls` server, whose HTTPS
 listener will not complete a handshake with an unenrolled client. It re-enrolls
-the entry's credential as a side effect, so a server that changed `auth.mode`
-lands on the right one. An `auth.mode: open` server (no bundle) still has its
-certificate read directly off its `api_url`.
+the entry's certificate as a side effect, and writes `auth_mode: mtls` whatever
+the entry recorded: an entry refused for its mode (no `auth_mode`, or `token`)
+is repaired, and an `open` entry whose server now runs mtls moves to it. An
+`auth.mode: open` server (no bundle) has its certificate read directly off
+the entry's https `api_url`, and no mode is written: an entry refused for its
+mode stays refused, and is removed and added again.
 
 An entry whose `api_url` is `https` with a port (for example one added with
 `--https-port`) keeps that endpoint across a `--refetch` while the server
@@ -265,9 +270,9 @@ The `ENDPOINT` is the control-plane URL the CLI actually uses (`https://…` for
 
 | `USER` | Meaning |
 |---|---|
-| a name (`pat`) | The user the entry records (`user` in `config.yaml`), whatever its stored certificate says: the only user the CLI acts as for it. An entry whose server went back to issuing control tokens (a server older than v0.10.0) keeps the user it recorded, and shows it: a certificate the server issues once it is upgraded again must name that user |
+| a name (`pat`) | The user the entry records (`user` in `config.yaml`), whatever its stored certificate says: the only user the CLI acts as for it. An entry whose server cannot issue a certificate for now keeps the user it recorded, and shows it: a certificate the server issues later must name that user |
 | `(implicit)` | The entry records no user, and its stored certificate is for the implicit user of a server with no user list |
-| `-` | No user to show. For a plain-HTTP entry (`auth.mode: open`) and for a control-token entry that records no user (a server older than v0.10.0 in token mode): these credentials name no user. For an mtls entry: no certificate on file yet, one that cannot be read, or one the CLI refuses. Also for a `user` in `config.yaml` that is not a valid user name (a hand edit; it is never printed), and for an entry whose row could not be read again |
+| `-` | No user to show. For an `auth_mode: open` entry: it holds no credential, so it names no user. For an mtls entry: no certificate on file yet, one that cannot be read, or one the CLI refuses. Also for a `user` in `config.yaml` that is not a valid user name (a hand edit; it is never printed), and for an entry whose row could not be read again |
 
 It never shows a name the entry does not record: an entry that records no user but holds a certificate for a named user shows `-`, with `STATUS` `refused`.
 

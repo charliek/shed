@@ -10,9 +10,11 @@ servers:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
     down:
         host: 127.0.0.1
         http_port: 8080
         ssh_port: 2222
+        auth_mode: open
 default_server: mock
 sheds: {}

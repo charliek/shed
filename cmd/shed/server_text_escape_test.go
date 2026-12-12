@@ -173,8 +173,8 @@ func TestServerListEscapesNames(t *testing.T) {
 	t.Cleanup(func() { jsonFlag = origJSON })
 	jsonFlag = false
 	port := freeClosedPort(t)
-	putServerEntry(t, "srv"+hostileOSC+"\nHost *", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222})
-	putServerEntry(t, "work", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222})
+	putServerEntry(t, "srv"+hostileOSC+"\nHost *", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222, AuthMode: config.AuthModeOpen})
+	putServerEntry(t, "work", config.ServerEntry{Host: "127.0.0.1", HTTPPort: port, SSHPort: 2222, AuthMode: config.AuthModeOpen})
 	out := listOutput(t)
 	if rawControl(out, "\nHost *") {
 		t.Errorf("raw server text reached the list: %q", out)

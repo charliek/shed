@@ -66,80 +66,80 @@ func TestServerEntryBaseURL(t *testing.T) {
 	}
 }
 
-// TestServerEntryNeedsEnrollment covers the discrimination the client's
-// credential-less recovery rests on: "no credential recorded" means "open
-// server, present nothing" for a plain-HTTP entry and "enroll over SSH" for a
-// TLS one.
-//
-// The entry that motivates it is the third case — a secure entry whose
-// credential fields were dropped by a pre-mtls client re-saving config.yaml.
-// Read as an open server it fails on every invocation, forever.
-func TestServerEntryNeedsEnrollment(t *testing.T) {
+// TestServerEntryMode is the one rule every client reads an entry by (plan
+// 047): mtls and open are the two usable modes, recorded case-insensitively;
+// an absent mode (a 0.9.x token entry, an open entry written before 0.16.0)
+// and every other value are refused, naming the value, with no entry name set
+// (the caller's). The transport never decides it.
+func TestServerEntryMode(t *testing.T) {
 	tests := []struct {
-		name  string
-		entry ServerEntry
-		want  bool
+		name     string
+		entry    ServerEntry
+		want     string
+		refused  bool
+		recorded string
 	}{
-		{
-			name:  "open server (plain http, no credential) never enrolls",
-			entry: ServerEntry{Host: "h", HTTPPort: 8080, SSHPort: 2222},
-			want:  false,
-		},
-		{
-			name: "token entry with a live token does not enroll",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, APIURL: "https://h:8443",
-				TLSCertFingerprint: "sha256:aa", ControlToken: "shed_ctl_x"},
-			want: false,
-		},
-		{
-			name: "secure entry stripped of every credential field enrolls",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, APIURL: "https://h:8443",
-				TLSCertFingerprint: "sha256:aa"},
-			want: true,
-		},
-		{
-			name:  "a TLS pin alone is enough to mean secure",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, TLSCertFingerprint: "sha256:aa"},
-			want:  true,
-		},
-		{
-			name:  "an https api_url alone is enough to mean secure",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, APIURL: "https://h:8443"},
-			want:  true,
-		},
-		{
-			name: "legacy static token (no expiry) is a credential, not an enrollment",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, APIURL: "https://h:8443",
-				ControlToken: "static-forever"},
-			want: false,
-		},
-		{
-			name: "mtls entry that lost its certificate paths enrolls",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, APIURL: "https://h:8443",
-				AuthMode: AuthModeMTLS},
-			want: true,
-		},
-		{
-			name: "mtls entry pointing at its certificate does not enroll",
-			entry: ServerEntry{Host: "h", SSHPort: 2222, APIURL: "https://h:8443",
-				AuthMode: AuthModeMTLS, ClientCertFile: "/c.pem", ClientKeyFile: "/c.key"},
-			want: false,
-		},
-		{
-			name:  "no ssh port: nothing to bootstrap over",
-			entry: ServerEntry{Host: "h", APIURL: "https://h:8443"},
-			want:  false,
-		},
-		{
-			name:  "no host: nothing to bootstrap over",
-			entry: ServerEntry{SSHPort: 2222, APIURL: "https://h:8443"},
-			want:  false,
-		},
+		{name: "mtls", entry: ServerEntry{AuthMode: "mtls"}, want: AuthModeMTLS},
+		{name: "MTLS (any case)", entry: ServerEntry{AuthMode: "MTLS"}, want: AuthModeMTLS},
+		{name: "open over plain http", entry: ServerEntry{Host: "h.example.test", HTTPPort: 8080, AuthMode: "open"}, want: AuthModeOpen},
+		{name: "open behind pinned TLS", entry: ServerEntry{APIURL: "https://h.example.test:8443", TLSCertFingerprint: "sha256:aa", AuthMode: "Open"}, want: AuthModeOpen},
+		{name: "absent over plain http (an open entry from before 0.16.0)", entry: ServerEntry{Host: "h.example.test", HTTPPort: 8080}, refused: true},
+		{name: "absent behind TLS (a 0.9.x token entry)", entry: ServerEntry{APIURL: "https://h.example.test:8443", TLSCertFingerprint: "sha256:aa"}, refused: true},
+		{name: "token", entry: ServerEntry{AuthMode: "token"}, refused: true, recorded: "token"},
+		{name: "secure", entry: ServerEntry{AuthMode: "secure"}, refused: true, recorded: "secure"},
+		{name: "unknown", entry: ServerEntry{AuthMode: "mtls2"}, refused: true, recorded: "mtls2"},
+		// ASCII-only case folding, as in the Rust core: Unicode lookalikes
+		// that strings.EqualFold folds onto a mode are refused.
+		{name: "mtls with a long s (U+017F)", entry: ServerEntry{AuthMode: "mtl\u017f"}, refused: true, recorded: "mtl\u017f"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.entry.NeedsEnrollment(); got != tt.want {
-				t.Errorf("NeedsEnrollment() = %v, want %v (entry %+v)", got, tt.want, tt.entry)
+			got, refusal := tt.entry.Mode()
+			if tt.refused {
+				if refusal == nil {
+					t.Fatalf("Mode() = %q, want a refusal", got)
+				}
+				if got != "" || refusal.Kind != RefusedAuthModeUnknown || refusal.AuthMode != tt.recorded || refusal.Entry != "" {
+					t.Errorf("Mode() = %q, %+v; want RefusedAuthModeUnknown recording %q", got, refusal, tt.recorded)
+				}
+				if tt.entry.IsMTLS() || tt.entry.IsOpen() {
+					t.Error("a refused entry reads as mtls or open")
+				}
+				return
+			}
+			if refusal != nil || got != tt.want {
+				t.Fatalf("Mode() = %q, %v; want %q", got, refusal, tt.want)
+			}
+			if tt.entry.IsMTLS() != (tt.want == AuthModeMTLS) || tt.entry.IsOpen() != (tt.want == AuthModeOpen) {
+				t.Errorf("IsMTLS/IsOpen disagree with Mode %q", got)
+			}
+		})
+	}
+}
+
+// TestMTLSTransportRefusal: an mtls entry's certificate is presented only over
+// pinned HTTPS; an open entry may use any transport.
+func TestMTLSTransportRefusal(t *testing.T) {
+	tests := []struct {
+		name    string
+		entry   ServerEntry
+		refused bool
+	}{
+		{"mtls over pinned https", ServerEntry{AuthMode: "mtls", APIURL: "https://h.example.test:8443", TLSCertFingerprint: "sha256:aa"}, false},
+		{"mtls over https with no pin", ServerEntry{AuthMode: "mtls", APIURL: "https://h.example.test:8443"}, true},
+		{"mtls with a pin over plain http", ServerEntry{AuthMode: "mtls", Host: "h.example.test", HTTPPort: 8080, TLSCertFingerprint: "sha256:aa"}, true},
+		{"mtls with neither", ServerEntry{AuthMode: "mtls", Host: "h.example.test", HTTPPort: 8080}, true},
+		{"open over plain http", ServerEntry{AuthMode: "open", Host: "h.example.test", HTTPPort: 8080}, false},
+		{"a refused mode is not this refusal", ServerEntry{Host: "h.example.test", HTTPPort: 8080}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.entry.MTLSTransportRefusal()
+			if (r != nil) != tt.refused {
+				t.Fatalf("MTLSTransportRefusal() = %v, want refused=%v", r, tt.refused)
+			}
+			if r != nil && r.Kind != RefusedMTLSUnpinned {
+				t.Errorf("kind = %v, want RefusedMTLSUnpinned", r.Kind)
 			}
 		})
 	}

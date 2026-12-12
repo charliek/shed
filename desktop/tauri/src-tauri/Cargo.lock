@@ -3577,6 +3577,8 @@ dependencies = [
  "shed-lane",
  "thiserror 1.0.69",
  "tokio",
+ "tower-layer",
+ "tower-service",
  "uuid",
 ]
 

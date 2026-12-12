@@ -2,26 +2,22 @@
 //!
 //! [`CredentialMinter`] bootstraps a scoped CREDENTIAL over a server's SSH `_bootstrap`
 //! channel (via [`crate::bootstrap`]), after a fast-fail `known_hosts` pin pre-check.
-//! [`CredentialSource`] is the `sdk.TokenProvider` analog: it caches the minted
+//! [`CredentialSource`] is the `sdk.ClientCertProvider` analog: it caches the minted
 //! credential and re-mints on demand (near expiry, or after a 401 via
 //! [`CredentialSource::invalidate`]) and proactively ([`CredentialSource::refresh`]). A
 //! host-key pin mismatch is **TERMINAL** — a possible MITM — so the source fails closed
 //! and never serves a credential for that server again.
 //!
-//! # Two credential shapes, one source (plan 001 D2/D5)
+//! # One credential shape (plan 047)
 //!
 //! Every mint is CSR-first: a fresh P-256 keypair is generated per attempt and its CSR
-//! rides the `_bootstrap` request line, so the SERVER decides which credential comes
-//! back. A `token`-mode server ignores the `csr=` argument and returns a bearer token
-//! exactly as it always did; an `mtls`-mode server signs it and returns a certificate.
-//! The client never has to know the mode in advance, which is what makes a server-side
-//! mode flip a non-event here — the very next mint simply returns the other shape.
+//! rides the `_bootstrap` request line; the server signs it and returns a client
+//! certificate. A bundle of any other shape is refused by the decoder
+//! ([`crate::bootstrap`]), so nothing else is ever adopted.
 //!
-//! In mtls state there is NO bearer to send: [`CredentialSource::token`] resolves to the
-//! empty string (the header guards then send no `Authorization`), and the
-//! credential is presented through the [`shed_core::tls::ClientCertResolver`] this source
-//! owns and writes on every rotation. The transports install that resolver ONCE at build
-//! time, so a rotation — and even a mode flip — never rebuilds a `reqwest::Client`.
+//! The credential is presented through the [`shed_core::tls::ClientCertResolver`] this
+//! source owns and writes on every rotation. The transports install that resolver ONCE
+//! at build time, so a rotation never rebuilds a `reqwest::Client`.
 //!
 //! **Concurrency note:** Go uses a `sync.Mutex` + a goroutine + a `chan struct{}`
 //! done-signal for single-flight. This port preserves the *behavioral* invariant —
@@ -58,6 +54,11 @@ pub const SCOPE_CONTROL: &str = "control";
 
 /// How long before expiry an on-demand token re-mints (`tokenRefreshWindow` = 2h).
 const TOKEN_REFRESH_WINDOW: Duration = Duration::from_secs(2 * 3600);
+
+/// How long a source waits, after a renewal that failed while the certificate it holds is
+/// still valid and not refused, before it tries another (Go `RenewalCooldown`): without
+/// it every call inside the refresh window ran the SSH bootstrap again.
+const RENEWAL_COOLDOWN: Duration = Duration::from_secs(60);
 /// Proactive-refresh delay before any token has been minted (`defaultRefreshDelay` = 1h).
 const DEFAULT_REFRESH_DELAY: Duration = Duration::from_secs(3600);
 const MIN_REFRESH_DELAY: Duration = Duration::from_secs(60);
@@ -93,37 +94,12 @@ impl std::fmt::Debug for MintedCertificate {
     }
 }
 
-/// What a mint returned — the SERVER's choice of credential shape, not the client's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MintedCredential {
-    Token(String),
-    Certificate(MintedCertificate),
-}
-
-/// A minted credential plus its expiry as unix seconds (`None` = non-expiring / the
+/// A minted certificate plus its expiry as unix seconds (`None` = non-expiring / the
 /// server returned none — Go's zero `time.Time`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Minted {
-    pub credential: MintedCredential,
+    pub certificate: MintedCertificate,
     pub expiry: Option<i64>,
-}
-
-impl Minted {
-    /// A bearer-token mint (the shape a `token`-mode server returns).
-    pub fn token(token: impl Into<String>, expiry: Option<i64>) -> Self {
-        Self {
-            credential: MintedCredential::Token(token.into()),
-            expiry,
-        }
-    }
-
-    /// The bearer token this mint carries, or `None` when it carried a certificate.
-    pub fn bearer(&self) -> Option<&str> {
-        match &self.credential {
-            MintedCredential::Token(t) => Some(t),
-            MintedCredential::Certificate(_) => None,
-        }
-    }
 }
 
 /// A mint failure. `message` is the human string a caller surfaces (e.g. into
@@ -182,9 +158,6 @@ impl std::fmt::Display for MinterError {
 /// impossible to accidentally adopt a relayed credential as the agent's own.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RelayedCredential {
-    /// `true` when the server issued a certificate rather than a bearer token.
-    pub is_mtls: bool,
-    pub token: String,
     pub client_cert: String,
     pub cert_serial: String,
     pub expiry: Option<i64>,
@@ -250,13 +223,8 @@ impl Minter for CredentialMinter {
     /// host key against the pin already in known_hosts, so this never trusts an unpinned
     /// server. Mirrors `credmint.go:Mint` (whose Go sibling is `sdk/bootstrap.RunCredential`).
     ///
-    /// The CSR is sent UNCONDITIONALLY, to every server, because the agent cannot know
-    /// the server's mode in advance and the mode can change under it. That is safe in all
-    /// three directions: a pre-mtls server only ever read request position 1 and ignores
-    /// the extra argument; a `token`-mode server accepts and then deliberately ignores
-    /// `csr=` for exactly that legacy parity; an `mtls`-mode server signs it. Generating
-    /// the keypair costs a P-256 keygen (microseconds) and buys a single code path that
-    /// never has to predict the answer.
+    /// The server signs the CSR and returns a certificate; a bundle of any other shape is
+    /// refused by the decoder before it gets here.
     async fn mint(&self, target: &ServerTarget, scope: &str) -> Result<Minted, MinterError> {
         // Pre-check the pin — NOT a safety latch (a missing pin is non-terminal
         // downstream), but it buys an actionable "run shed server add" error instead of
@@ -266,8 +234,8 @@ impl Minter for CredentialMinter {
 
         let keypair = ClientKeyPair::generate().map_err(|e| {
             MinterError::new(format!(
-                "generating a client key for \"{}\": {e}",
-                target.name
+                "generating a client key for {}: {e}",
+                display_server_name(&target.name)
             ))
         })?;
         let params = Params {
@@ -282,8 +250,8 @@ impl Minter for CredentialMinter {
             identity_file: target.identity_file.clone(),
         };
         match self.runner.run(&params).await {
-            Ok(bundle) if bundle.is_mtls() => Ok(Minted {
-                credential: MintedCredential::Certificate(MintedCertificate {
+            Ok(bundle) => Ok(Minted {
+                certificate: MintedCertificate {
                     cert_pem: bundle.client_cert,
                     // The certificate is paired with THIS attempt's key. A bundle whose
                     // certificate does not match it is refused when the source adopts it
@@ -291,18 +259,17 @@ impl Minter for CredentialMinter {
                     // armed and failing every later handshake with no explanation.
                     key_pkcs8_der: keypair.key_pkcs8_der().to_vec(),
                     serial: bundle.cert_serial,
-                }),
-                expiry: bundle.expires_at,
-            }),
-            Ok(bundle) => Ok(Minted {
-                credential: MintedCredential::Token(bundle.token),
+                },
                 expiry: bundle.expires_at,
             }),
             Err(e) => {
                 let terminal = e.is_host_key_mismatch();
-                // Go: fmt.Errorf("bootstrapping %s token for %q: %w", scope, name, err).
-                // Use an explicit quoted-name format (NOT {:?}) to byte-match Go's %q.
-                let msg = format!("bootstrapping {scope} token for \"{}\": {e}", target.name);
+                // Go: fmt.Errorf("bootstrapping %s token for %q: %w", scope, name, err),
+                // the name escaped (review sol PR3 4).
+                let msg = format!(
+                    "bootstrapping {scope} token for {}: {e}",
+                    shed_core::token::display_server_name(&target.name)
+                );
                 Err(if terminal {
                     MinterError::terminal(msg)
                 } else {
@@ -321,13 +288,21 @@ impl Minter for CredentialMinter {
     /// private key it does not have, and `bootstrap::validate` still enforces the one
     /// property that matters locally — that the value is a single standard-base64argv
     /// token that cannot inject an ssh option or split into a second request argument.
-    /// The SERVER does the real CSR validation, which is where it belongs.
+    /// The SERVER does the real CSR validation, which is where it belongs. An EMPTY CSR
+    /// is refused here, before any SSH: without one the server has nothing to sign
+    /// (plan 047 U4).
     async fn mint_relayed(
         &self,
         target: &ServerTarget,
         scope: &str,
         csr_base64: &str,
     ) -> Result<RelayedCredential, MinterError> {
+        if csr_base64.is_empty() {
+            return Err(MinterError::new(format!(
+                "bootstrapping {scope} credential for {}: no CSR to relay",
+                shed_core::token::display_server_name(&target.name)
+            )));
+        }
         known_hosts_pinned(&self.known_hosts_path, &target.ssh_host, target.ssh_port)
             .map_err(MinterError::new)?;
 
@@ -342,15 +317,16 @@ impl Minter for CredentialMinter {
         };
         match self.runner.run(&params).await {
             Ok(bundle) => Ok(RelayedCredential {
-                is_mtls: bundle.is_mtls(),
-                token: bundle.token,
                 client_cert: bundle.client_cert,
                 cert_serial: bundle.cert_serial,
                 expiry: bundle.expires_at,
             }),
             Err(e) => {
                 let terminal = e.is_host_key_mismatch();
-                let msg = format!("bootstrapping {scope} token for \"{}\": {e}", target.name);
+                let msg = format!(
+                    "bootstrapping {scope} token for {}: {e}",
+                    shed_core::token::display_server_name(&target.name)
+                );
                 Err(if terminal {
                     MinterError::terminal(msg)
                 } else {
@@ -401,61 +377,27 @@ fn normalize(host: &str, port: u16) -> String {
     }
 }
 
-/// The credential a source currently holds.
-///
-/// The two variants are what the two server modes issue; a source moves between them
-/// whenever the server's mode changes under it, with no coordination from any caller.
-enum Held {
-    Token(String),
-    Certificate {
-        /// The rustls signing identity written through to the transport's resolver.
-        certified: Arc<CertifiedKey>,
-        /// The PEM pair, kept so a rotation can be persisted verbatim.
-        cert_pem: String,
-        key_pem: String,
-        serial: String,
-    },
-}
-
-impl Held {
-    /// The `Authorization: Bearer` value, or `None` when the credential is a certificate.
-    ///
-    /// The mode gate is load-bearing, not tidiness: in mtls mode the server never reads
-    /// the header, so a client that kept sending a stale bearer alongside its certificate
-    /// would be shipping a live credential to an endpoint that ignores it — pure downside.
-    fn bearer(&self) -> Option<String> {
-        match self {
-            Held::Token(t) => Some(t.clone()),
-            Held::Certificate { .. } => None,
-        }
-    }
-
-    /// The identity to present at the next handshake, if any.
-    fn certified(&self) -> Option<Arc<CertifiedKey>> {
-        match self {
-            Held::Token(_) => None,
-            Held::Certificate { certified, .. } => Some(certified.clone()),
-        }
-    }
-
-    /// Does this credential have anything to present?
-    ///
-    /// An EMPTY token is not usable — the pre-mtls source keyed its cache on
-    /// `token != ""`, so a mint that reported success with nothing to send re-minted on
-    /// the next call rather than being cached forever. That behavior is preserved
-    /// exactly; a certificate is always usable (it was pair-verified before adoption).
-    fn usable(&self) -> bool {
-        match self {
-            Held::Token(t) => !t.is_empty(),
-            Held::Certificate { .. } => true,
-        }
-    }
+/// The certificate a source currently holds.
+struct Held {
+    /// The rustls signing identity written through to the transport's resolver.
+    certified: Arc<CertifiedKey>,
+    /// The PEM pair, kept so a rotation can be persisted verbatim.
+    cert_pem: String,
+    key_pem: String,
+    serial: String,
 }
 
 /// The mutable state of a [`CredentialSource`], guarded by a single mutex.
 struct SourceState {
     cred: Option<Held>,
     expiry: Option<i64>,
+    /// When the held certificate is due for renewal ([`refresh_at`], fixed when it was
+    /// armed); `None` with nothing held.
+    refresh_at: Option<i64>,
+    /// A renewal of the held certificate failed while it was still valid and not
+    /// refused: no other renewal starts until this instant (monotonic clock), while that
+    /// same certificate is held ([`RENEWAL_COOLDOWN`]).
+    cooldown: Option<(Instant, Arc<CertifiedKey>)>,
     /// The server REFUSED the held credential (a 401 or a TLS certificate
     /// alert) and no replacement has been minted yet. While set, `obtain`
     /// skips its cache short-circuit — every call attempts a mint — but the
@@ -492,12 +434,11 @@ struct SourceState {
     refusal_until: Option<Instant>,
 }
 
-/// The result a joined caller reads: `(bearer, expiry)` or why there is none. The bearer
-/// is `None` in mtls state — the credential is presented by the TLS resolver instead, and
-/// the distinction is what lets `token.get` refuse explicitly rather than hand back "".
+/// The result a joined caller reads: the held certificate's expiry, or why there is none.
+/// The certificate itself is presented by the TLS resolver.
 type MintOutcome = Result<MintOutcomeOk, ObtainError>;
-/// The success half of a [`MintOutcome`]: `(bearer, expiry)`.
-type MintOutcomeOk = (Option<String>, Option<i64>);
+/// The success half of a [`MintOutcome`]: the expiry.
+type MintOutcomeOk = Option<i64>;
 
 /// Why an obtain produced no credential: the message, and whether it is the refusal of
 /// a certificate the mint this call made or joined was issued ([`Self::refused`]).
@@ -579,7 +520,7 @@ enum MintStep {
     /// when the write succeeded.
     Establish {
         held: Held,
-        expiry: Option<i64>,
+        expiry: i64,
         name: String,
     },
 }
@@ -594,30 +535,36 @@ enum MintStep {
 /// server that looks broken. (Go's `sdk/bootstrap.RunCredential` runs the equivalent
 /// `matchesIssuedCert` check at the same point in its flow.)
 ///
-/// An empty TOKEN is deliberately not rejected here — see [`Held::usable`] for the
-/// pre-existing "cache nothing, re-mint next call" behavior it preserves.
-fn adopt(minted: Minted, server: &str) -> Result<(Held, Option<i64>), String> {
-    match minted.credential {
-        MintedCredential::Token(t) => Ok((Held::Token(t), minted.expiry)),
-        MintedCredential::Certificate(c) => {
-            let certified = certified_key_from_pem(&c.cert_pem, &c.key_pkcs8_der).map_err(|e| {
-                format!("client certificate issued for \"{server}\" is unusable: {e}")
-            })?;
-            Ok((
-                Held::Certificate {
-                    certified: Arc::new(certified),
-                    cert_pem: c.cert_pem,
-                    key_pem: pem_encode(PEM_LABEL_PRIVATE_KEY, &c.key_pkcs8_der),
-                    serial: c.serial,
-                },
-                minted.expiry,
-            ))
-        }
+/// The expiry held is the earlier of the bundle's and the leaf's own NotAfter (plan 047
+/// U1, Go `Ready`'s `stillValid`): a leaf whose validity cannot be read, or that has
+/// already expired at `now`, is refused, never armed.
+fn adopt(minted: Minted, server: &str, now: i64) -> Result<(Held, i64), String> {
+    let c = minted.certificate;
+    let shown = display_server_name(server);
+    let certified = certified_key_from_pem(&c.cert_pem, &c.key_pkcs8_der)
+        .map_err(|e| format!("client certificate issued for {shown} is unusable: {e}"))?;
+    let leaf = shed_core::certuser::cert_not_after_pem(&c.cert_pem).ok_or_else(|| {
+        format!("client certificate issued for {shown} is unusable: its validity cannot be read")
+    })?;
+    if now >= leaf {
+        return Err(format!(
+            "client certificate issued for {shown} is unusable: it has already expired"
+        ));
     }
+    let expiry = minted.expiry.map_or(leaf, |bundle| bundle.min(leaf));
+    Ok((
+        Held {
+            certified: Arc::new(certified),
+            cert_pem: c.cert_pem,
+            key_pem: pem_encode(PEM_LABEL_PRIVATE_KEY, &c.key_pkcs8_der),
+            serial: c.serial,
+        },
+        expiry,
+    ))
 }
 
 /// The held-user check of a certificate just minted or loaded (plan 037 §3.2.2): the user
-/// it names, or why it must not be used. A token has no user (`Ok(None)`).
+/// it names, or why it must not be used.
 ///
 /// Refused: a certificate whose user cannot be read, one that names no user, and one for a
 /// named user other than `held`. The refusal text is shed-core's
@@ -627,11 +574,8 @@ fn issued_user(
     held: &Held,
     held_user: Option<&str>,
     server: &str,
-) -> Result<Option<CertUser>, IssuedRefusal> {
-    let Held::Certificate { cert_pem, .. } = held else {
-        return Ok(None);
-    };
-    let user = cert_user_pem(cert_pem).map_err(|e| IssuedRefusal {
+) -> Result<CertUser, IssuedRefusal> {
+    let user = cert_user_pem(&held.cert_pem).map_err(|e| IssuedRefusal {
         message: format!(
             "client certificate issued for {} is unusable: {e}",
             display_server_name(server)
@@ -643,7 +587,7 @@ fn issued_user(
             message,
             held_user: true,
         }),
-        None => Ok(Some(user)),
+        None => Ok(user),
     }
 }
 
@@ -668,7 +612,7 @@ fn stored_user(cert_pem: &str, config_user: Option<&str>) -> Result<CertUser, St
     }
 }
 
-/// An `sdk.TokenProvider` backed by the SSH credential minter (mirror
+/// A certificate source backed by the SSH credential minter (mirror
 /// `credmint.go:credentialSource`). Construct via [`new_credential_source`]; hold it as
 /// `Arc<CredentialSource>` (the obtain methods spawn the mint task, which needs an owned
 /// clone).
@@ -842,6 +786,8 @@ fn build_credential_source(
     let mut state = SourceState {
         cred: None,
         expiry: None,
+        refresh_at: None,
+        cooldown: None,
         rejected: false,
         terminal_err: None,
         inflight: None,
@@ -859,17 +805,33 @@ fn build_credential_source(
                 if let (None, CertUser::Named(name)) = (&state.held_user, &user) {
                     state.held_user = Some(name.clone());
                 }
-                cert_resolver.set(Some(sc.certified.clone()));
-                state.expiry = sc.not_after_unix;
-                state.cred = Some(Held::Certificate {
-                    certified: sc.certified,
-                    cert_pem: sc.cert_pem,
-                    // The key PEM is not re-read into memory: nothing rewrites a
-                    // credential it merely loaded — the next rotation persists its own
-                    // freshly minted pair.
-                    key_pem: String::new(),
-                    serial: String::new(),
-                });
+                // Presented only while the leaf's own validity holds (plan 047 U1): an
+                // expired one, or one whose validity cannot be read, keeps its user held
+                // but is not armed, and the source mints.
+                match sc.not_after_unix {
+                    Some(not_after) if now_unix() < not_after => {
+                        cert_resolver.set(Some(sc.certified.clone()));
+                        state.expiry = Some(not_after);
+                        state.refresh_at = Some(refresh_at(not_after, &sc.cert_pem));
+                        state.cred = Some(Held {
+                            certified: sc.certified,
+                            cert_pem: sc.cert_pem,
+                            // The key PEM is not re-read into memory: nothing rewrites a
+                            // credential it merely loaded — the next rotation persists
+                            // its own freshly minted pair.
+                            key_pem: String::new(),
+                            serial: String::new(),
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        hydration_note = Some(format!(
+                            "server {}: the stored {scope} certificate was not used: its \
+                             validity cannot be read; a new one will be minted",
+                            display_server_name(&target.name)
+                        ));
+                    }
+                }
             }
             // Not presented: the source starts with no credential and mints (J3: the
             // app cannot run a refetch, so it re-mints where the CLI would refuse).
@@ -925,25 +887,43 @@ impl CredentialSource {
         self
     }
 
-    /// Whether the held credential is stale ([`stale`]) on this source's wall clock.
+    /// Whether the held credential is due for renewal ([`refresh_at`]) on this source's
+    /// wall clock.
     fn stale_now(&self, st: &SourceState) -> bool {
-        stale(st.expiry, (self.now_unix)())
+        st.refresh_at.is_some_and(|at| (self.now_unix)() >= at)
     }
 
-    /// While a held-user refusal stands (plan 037 A25: recorded, and no credential adopted
-    /// since), a held certificate past its expiry is not something to present: it is
-    /// dropped and withdrawn from the transport, so [`Self::holds_certificate`] answers
-    /// `false` and no handshake offers it. A request then has nothing to present and,
-    /// refused by the held-user rule, is not sent at all. The held USER is kept: only the
-    /// certificate goes. A certificate still valid is kept and presented as before, and
-    /// after any other failure an expired certificate stays as it was (the surviving
-    /// credential, as shed-core's provider keeps it). Caller holds the state lock.
+    /// Whether a failed renewal's cooldown still covers what is held: the same
+    /// certificate, still valid and not refused (Go `coolingDownLocked`). Caller holds
+    /// the state lock.
+    fn cooling_down(&self, st: &SourceState) -> bool {
+        match (&st.cooldown, &st.cred) {
+            (Some((until, cert)), Some(held)) => {
+                (self.now_mono)() < *until
+                    && Arc::ptr_eq(cert, &held.certified)
+                    && !st.rejected
+                    && !expired(st.expiry, (self.now_unix)())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the held certificate is served as it is: held, not refused, and not due
+    /// for renewal or inside a failed renewal's cooldown. Caller holds the state lock.
+    fn serves_held(&self, st: &SourceState) -> bool {
+        st.cred.is_some() && !st.rejected && (!self.stale_now(st) || self.cooling_down(st))
+    }
+
+    /// A held certificate past its expiry (the earlier of the bundle's and the leaf's
+    /// own) is not something to present, after any failure (plan 047 U1, Go `Ready`): it
+    /// is dropped and withdrawn from the transport, so [`Self::holds_certificate`] answers
+    /// `false` and no handshake offers it. A request then has nothing to present and is
+    /// not sent. The held USER is kept: only the certificate goes. A certificate still
+    /// valid is kept and presented as before. Caller holds the state lock.
     fn withdraw_expired_locked(&self, st: &mut SourceState) {
-        if st.refusal.is_some()
-            && matches!(st.cred, Some(Held::Certificate { .. }))
-            && expired(st.expiry, (self.now_unix)())
-        {
+        if st.cred.is_some() && expired(st.expiry, (self.now_unix)()) {
             st.cred = None;
+            st.refresh_at = None;
             self.cert_resolver.set(None);
         }
     }
@@ -974,14 +954,14 @@ impl CredentialSource {
     ///
     /// The transport takes it at build time and never looks at it again: every later
     /// credential change is a write THROUGH this handle, which is what keeps the
-    /// `reqwest::Client` immutable across rotations and mode flips (plan 001 D5). In token
-    /// state it resolves to `None` and rustls continues without client authentication,
+    /// `reqwest::Client` immutable across rotations (plan 001 D5). With nothing held it
+    /// resolves to `None` and rustls continues without client authentication,
     /// byte-identically to a config built with no resolver at all.
     pub fn cert_resolver(&self) -> Arc<ClientCertResolver> {
         self.cert_resolver.clone()
     }
 
-    /// The serial of the certificate currently held, or `None` in token state (and for a
+    /// The serial of the certificate currently held, or `None` with none held (and for a
     /// credential rehydrated from disk, whose serial was never recorded beside it).
     ///
     /// Opaque to the agent: it exists so a rotation is OBSERVABLE — logs and the rotation
@@ -989,58 +969,28 @@ impl CredentialSource {
     /// design, was never rebuilt and therefore looks unchanged from the outside.
     pub fn credential_serial(&self) -> Option<String> {
         match &self.state.lock().unwrap().cred {
-            Some(Held::Certificate { serial, .. }) if !serial.is_empty() => Some(serial.clone()),
+            Some(held) if !held.serial.is_empty() => Some(held.serial.clone()),
             _ => None,
         }
     }
 
-    /// The current bearer token, minting or re-minting as needed (implements the token
-    /// half of `sdk.TokenProvider`). Consumed by the bus provider bridge; cleared by
-    /// [`Self::invalidate`] after a 401. The `token.get` control path instead uses [`Self::force_token_with_expiry`]
-    /// (never a cached copy).
-    ///
-    /// In mtls state this returns the EMPTY string rather than an error: the caller's job
-    /// is to decide whether to send an `Authorization` header, and both bearer guards
-    /// already read "" as "send none". The mint still happens — which is the point, since
-    /// it is what arms the certificate the request will actually authenticate with.
-    pub async fn token(self: &Arc<Self>) -> Result<String, String> {
-        self.token_for_request().await.map_err(|e| e.message)
+    /// Make sure a usable certificate is held and armed on the transport's resolver,
+    /// minting or re-minting as needed (plan 047 U6: the readiness call a stream makes
+    /// before it is opened). Cleared by [`Self::invalidate`] after a 401.
+    pub async fn ready(self: &Arc<Self>) -> Result<(), String> {
+        self.ready_for_request().await.map_err(|e| e.message)
     }
 
-    /// [`Self::token`] for one request, with why it failed: [`ObtainError::refused`] is
+    /// [`Self::ready`] for one request, with why it failed: [`ObtainError::refused`] is
     /// set when the mint THIS call made or joined was refused (plan 037 §3.2.2), so the
     /// request explains a server's refusal with its own mint's refusal and never with one
     /// another request's mint produced. A credential served from the cache carries none.
-    pub async fn token_for_request(self: &Arc<Self>) -> Result<String, ObtainError> {
-        self.obtain(false)
-            .await
-            .map(|(bearer, _)| bearer.unwrap_or_default())
-    }
-
-    /// Drop any completed cached credential and mint fresh, while still coalescing callers
-    /// that overlap a single in-flight mint. The control path (`token.get`) uses this: a
-    /// restarted server silently invalidates control tokens, so a cached copy must never
-    /// be served (mirror `credmint.go:forceTokenWithExpiry`).
-    ///
-    /// Unlike [`Self::token`], a certificate is an ERROR here. This method's one caller
-    /// hands the result to a desktop app that asked for a bearer token; returning "" would
-    /// surface much later as an unexplained 401 against a server that is working exactly
-    /// as designed.
-    pub async fn force_token_with_expiry(
-        self: &Arc<Self>,
-    ) -> Result<(String, Option<i64>), String> {
-        match self.obtain(true).await.map_err(|e| e.message)? {
-            (Some(tok), expiry) => Ok((tok, expiry)),
-            (None, _) => Err(format!(
-                "server \"{}\" issues client certificates (auth.mode: mtls); \
-                 control-token minting is unavailable",
-                self.target.name
-            )),
-        }
+    pub async fn ready_for_request(self: &Arc<Self>) -> Result<(), ObtainError> {
+        self.obtain().await.map(|_| ())
     }
 
     /// Mark the held credential server-refused so the next obtain re-mints. Called after
-    /// a 401 or a classified TLS certificate alert (the bus `TokenProvider` bridge; mirror
+    /// a 401 or a classified TLS certificate alert (mirror
     /// Go `credentialSource.Invalidate` → `Reject`).
     ///
     /// Deliberately NON-destructive (whole-branch review finding 3): the credential stays
@@ -1055,22 +1005,6 @@ impl CredentialSource {
         self.state.lock().unwrap().rejected = true;
     }
 
-    /// The bearer still held after a failed re-mint, or `None` (no credential,
-    /// a certificate — which travels in the handshake, not a header — or the
-    /// terminal fail-closed state). Lets a caller keep presenting what the
-    /// server might still accept while the mint error surfaces (Go parity:
-    /// `credentialSource.Token` returns the surviving token WITH the error).
-    pub fn surviving_bearer(&self) -> Option<String> {
-        let st = self.state.lock().unwrap();
-        if st.terminal_err.is_some() {
-            return None; // fail closed — never present after a host-key pin mismatch
-        }
-        st.cred
-            .as_ref()
-            .and_then(Held::bearer)
-            .filter(|t| !t.is_empty())
-    }
-
     /// Whether a certificate identity is currently held (and therefore armed on
     /// the transport's resolver) — used by callers to pick the right log line
     /// when a re-mint fails, and to send nothing when a held-user refusal leaves
@@ -1080,10 +1014,10 @@ impl CredentialSource {
     pub fn holds_certificate(&self) -> bool {
         let mut st = self.state.lock().unwrap();
         self.withdraw_expired_locked(&mut st);
-        st.terminal_err.is_none() && matches!(st.cred, Some(Held::Certificate { .. }))
+        st.terminal_err.is_none() && st.cred.is_some()
     }
 
-    /// Whether [`Self::token`] would now start or join a mint instead of serving the held
+    /// Whether [`Self::ready`] would now start or join a mint instead of serving the held
     /// credential — the same test `obtain` makes: a mint is in flight, nothing usable is
     /// held, it is stale, or the server REFUSED it (the `rejected` flag, which stays set
     /// until a mint succeeds — so after a failed re-mint every call mints again). The
@@ -1099,46 +1033,61 @@ impl CredentialSource {
             return true;
         }
         self.withdraw_expired_locked(&mut st);
-        !matches!(&st.cred, Some(c) if c.usable() && !self.stale_now(&st) && !st.rejected)
-            && self.refusal_waiting(&st).is_none()
+        !self.serves_held(&st) && self.refusal_waiting(&st).is_none()
+    }
+
+    /// The certificate armed now, or `None`: one past its expiry is withdrawn first
+    /// ([`Self::withdraw_expired_locked`]), so a stream about to open never takes it.
+    pub fn armed_certificate(&self) -> Option<Arc<CertifiedKey>> {
+        let mut st = self.state.lock().unwrap();
+        self.withdraw_expired_locked(&mut st);
+        self.cert_resolver.current()
     }
 
     /// Proactively re-mint, best-effort (errors surface on the next obtain). Driven by
-    /// [`Self::refresh_loop`] so an idle server's token stays fresh.
+    /// [`Self::refresh_loop`] so an idle server's certificate stays fresh.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn refresh(self: &Arc<Self>) {
         let _ = self.obtain_refresh().await;
     }
 
     /// The shared body of the obtain variants (mirror `obtainTokenWithExpiry`). Fails
-    /// closed on the terminal error, then serves a fresh cached token or starts/joins a
-    /// single-flight mint. `force` skips the cache short-circuit and clears any completed
-    /// token so it is never served.
-    async fn obtain(self: &Arc<Self>, force: bool) -> Result<MintOutcomeOk, ObtainError> {
+    /// closed on the terminal error, then serves a fresh cached certificate or
+    /// starts/joins a single-flight mint.
+    async fn obtain(self: &Arc<Self>) -> Result<MintOutcomeOk, ObtainError> {
         let rx = {
             let mut st = self.state.lock().unwrap();
             if let Some(err) = &st.terminal_err {
                 return Err(ObtainError::plain(err.clone()));
             }
             self.withdraw_expired_locked(&mut st);
-            if force {
-                st.cred = None; // force a re-mint; never serve a completed cached credential
-            } else if let Some(c) = &st.cred {
-                // A rejected credential is disqualified from the cache
-                // short-circuit even when locally unexpired: the server
-                // refused it, so serving it as "fresh" would skip the re-mint
-                // forever (mirror Go EnsureFreshErr's !rejected condition).
-                if c.usable() && !self.stale_now(&st) && !st.rejected {
-                    return Ok((c.bearer(), st.expiry));
-                }
+            // A rejected credential is disqualified from the cache short-circuit even
+            // when locally unexpired: the server refused it, so serving it as "fresh"
+            // would skip the re-mint forever (mirror Go EnsureFreshErr's !rejected
+            // condition).
+            if self.serves_held(&st) {
+                return Ok(st.expiry);
             }
             self.obtain_locked(&mut st)?
         };
         // Await OFF the lock (Go releases s.mu before <-call.done).
-        wait_outcome(rx).await
+        let err = match wait_outcome(rx).await {
+            Ok(expiry) => return Ok(expiry),
+            Err(err) => err,
+        };
+        // A renewal ahead of expiry that failed keeps the certificate held while it is
+        // still valid, not rejected and not refused (Go `Ready`: only a rejected or
+        // expired certificate is dropped), so delivery stays up through a short outage
+        // of the mint. Re-checked under the lock: the state moved while the mint ran.
+        let mut st = self.state.lock().unwrap();
+        self.withdraw_expired_locked(&mut st);
+        if st.terminal_err.is_none() && !st.rejected && st.cred.is_some() && !err.refused {
+            return Ok(st.expiry);
+        }
+        Err(err)
     }
 
-    /// Always start/join a mint (no cache short-circuit and no completed-token clear) —
+    /// Always start/join a mint (no cache short-circuit) —
     /// the proactive-refresh path (mirror `credmint.go:refresh`, which calls
     /// `obtainLocked` directly). Shared by [`Self::refresh`] (tests) and
     /// [`Self::refresh_loop`] (the supervisor spawns the loop per secure server).
@@ -1149,9 +1098,15 @@ impl CredentialSource {
                 return Err(ObtainError::plain(err.clone()));
             }
             self.withdraw_expired_locked(&mut st);
+            if self.cooling_down(&st) {
+                return Ok(st.expiry);
+            }
             self.obtain_locked(&mut st)?
         };
-        wait_outcome(rx).await
+        let outcome = wait_outcome(rx).await;
+        // A certificate that expired while the mint ran is not left armed.
+        self.withdraw_expired_locked(&mut self.state.lock().unwrap());
+        outcome
     }
 
     /// Return the in-flight mint's receiver, starting one (spawned, off the lock) if none
@@ -1241,12 +1196,7 @@ impl CredentialSource {
                 outcome
             }
             MintStep::Establish { held, expiry, name } => {
-                let written = match &held {
-                    Held::Certificate {
-                        cert_pem, key_pem, ..
-                    } => self.write_store(cert_pem, key_pem).await,
-                    Held::Token(_) => Ok(()),
-                };
+                let written = self.write_store(&held.cert_pem, &held.key_pem).await;
                 let mut st = self.state.lock().unwrap();
                 match written {
                     Ok(()) => {
@@ -1309,17 +1259,22 @@ impl CredentialSource {
             return None;
         }
         let stored = store.load(&self.target.name).ok().flatten()?;
-        if stale(stored.not_after_unix, (self.now_unix)()) {
+        // Hydration's rule (plan 047 U1): a stored certificate whose leaf validity cannot
+        // be read is never adopted, and neither is one near or past it.
+        let not_after = stored.not_after_unix?;
+        if stale(Some(not_after), (self.now_unix)()) {
             return None;
         }
         let mut st = self.state.lock().unwrap();
         if st.terminal_err.is_some() {
             return None;
         }
-        if let Some(Held::Certificate { cert_pem, .. }) = &st.cred {
-            if *cert_pem == stored.cert_pem {
-                return None;
-            }
+        if st
+            .cred
+            .as_ref()
+            .is_some_and(|held| held.cert_pem == stored.cert_pem)
+        {
+            return None;
         }
         match stored_user(&stored.cert_pem, st.held_user.as_deref()) {
             Ok(CertUser::Named(name)) => {
@@ -1330,24 +1285,24 @@ impl CredentialSource {
             Ok(_) => {}
             Err(_) => return None,
         }
-        let held = Held::Certificate {
+        let held = Held {
             certified: stored.certified,
             cert_pem: stored.cert_pem,
             // Not re-read: nothing rewrites a credential it merely loaded.
             key_pem: String::new(),
             serial: String::new(),
         };
-        Some(self.arm_locked(&mut st, held, stored.not_after_unix))
+        Some(self.arm_locked(&mut st, held, not_after))
     }
 
-    /// Present (mtls) or withdraw (token) the identity and hold the credential. Caller
-    /// holds the state lock. Done BEFORE the mint returns, so a mode flip in either
-    /// direction lands on the transport atomically with the credential the caller is
-    /// about to use.
-    fn arm_locked(&self, st: &mut SourceState, held: Held, expiry: Option<i64>) -> MintOutcomeOk {
-        let bearer = held.bearer();
-        self.cert_resolver.set(held.certified());
-        st.expiry = expiry;
+    /// Present the identity and hold the credential. Caller holds the state lock. Done
+    /// BEFORE the mint returns, so the certificate lands on the transport atomically
+    /// with the credential the caller is about to use.
+    fn arm_locked(&self, st: &mut SourceState, held: Held, expiry: i64) -> MintOutcomeOk {
+        self.cert_resolver.set(Some(held.certified.clone()));
+        st.expiry = Some(expiry);
+        st.refresh_at = Some(refresh_at(expiry, &held.cert_pem));
+        st.cooldown = None;
         st.cred = Some(held);
         // A fresh credential has no rejection history, and ends a refusal episode: the next
         // refusal waits the floor.
@@ -1355,7 +1310,19 @@ impl CredentialSource {
         st.refusal = None;
         st.refusal_backoff = None;
         st.refusal_until = None;
-        (bearer, expiry)
+        Some(expiry)
+    }
+
+    /// A renewal failed (not a refusal): while what is held is still valid and not
+    /// refused, no other renewal starts for [`RENEWAL_COOLDOWN`] (Go `refreshGen`).
+    /// Caller holds the state lock.
+    fn start_cooldown_locked(&self, st: &mut SourceState) {
+        st.cooldown = match &st.cred {
+            Some(held) if !st.rejected && !expired(st.expiry, (self.now_unix)()) => {
+                Some(((self.now_mono)() + RENEWAL_COOLDOWN, held.certified.clone()))
+            }
+            _ => None,
+        };
     }
 
     /// Write a certificate to the store, when this source has one: under the store's
@@ -1391,7 +1358,9 @@ impl CredentialSource {
         let held_user = st.held_user.clone();
         let checked = result
             .map_err(MintFailure::Minter)
-            .and_then(|minted| adopt(minted, &self.target.name).map_err(MintFailure::Unusable))
+            .and_then(|minted| {
+                adopt(minted, &self.target.name, (self.now_unix)()).map_err(MintFailure::Unusable)
+            })
             .and_then(|(held, expiry)| {
                 issued_user(&held, held_user.as_deref(), &self.target.name)
                     .map(|user| (held, expiry, user))
@@ -1400,7 +1369,7 @@ impl CredentialSource {
         match checked {
             Ok((held, expiry, user)) => {
                 // The first named certificate is held only once it is stored.
-                if let (None, Some(CertUser::Named(name))) = (&st.held_user, &user) {
+                if let (None, CertUser::Named(name)) = (&st.held_user, &user) {
                     return MintStep::Establish {
                         held,
                         expiry,
@@ -1409,22 +1378,18 @@ impl CredentialSource {
                 }
                 // While a name is held, an implicit certificate is used but not stored:
                 // the stored named certificate stays what a restart reads.
-                let store_it =
-                    !(matches!(user, Some(CertUser::Implicit)) && st.held_user.is_some());
-                let write = match &held {
-                    Held::Certificate {
-                        cert_pem, key_pem, ..
-                    } if store_it && !key_pem.is_empty() => {
-                        Some((cert_pem.clone(), key_pem.clone()))
-                    }
-                    _ => None,
-                };
+                let store_it = !(matches!(user, CertUser::Implicit) && st.held_user.is_some());
+                let write = (store_it && !held.key_pem.is_empty())
+                    .then(|| (held.cert_pem.clone(), held.key_pem.clone()));
                 MintStep::Adopted {
                     outcome: Ok(self.arm_locked(st, held, expiry)),
                     write,
                 }
             }
-            Err(MintFailure::Unusable(msg)) => MintStep::Done(Err(ObtainError::plain(msg))),
+            Err(MintFailure::Unusable(msg)) => {
+                self.start_cooldown_locked(st);
+                MintStep::Done(Err(ObtainError::plain(msg)))
+            }
             Err(MintFailure::Refused(r)) => {
                 // Nothing is persisted and the held credential stays armed — but only
                 // after a positive check that it is still for the held user.
@@ -1448,10 +1413,10 @@ impl CredentialSource {
             }
             Err(MintFailure::Minter(e)) if e.is_host_key_mismatch() => {
                 // Go: fmt.Errorf("refusing to broker %q: SSH host key pin mismatch
-                // (possible MITM): %w", name, err). Explicit quoted-name (not {:?}).
+                // (possible MITM): %w", name, err), the name escaped (review sol PR3).
                 let msg = format!(
-                    "refusing to broker \"{}\": SSH host key pin mismatch (possible MITM): {}",
-                    self.target.name,
+                    "refusing to broker {}: SSH host key pin mismatch (possible MITM): {}",
+                    display_server_name(&self.target.name),
                     e.message()
                 );
                 st.terminal_err = Some(msg.clone());
@@ -1462,10 +1427,12 @@ impl CredentialSource {
                 // handshake or header ever presents them again.
                 st.cred = None;
                 st.expiry = None;
+                st.refresh_at = None;
                 self.cert_resolver.set(None);
                 MintStep::Done(Err(ObtainError::plain(msg)))
             }
             Err(MintFailure::Minter(e)) => {
+                self.start_cooldown_locked(st);
                 MintStep::Done(Err(ObtainError::plain(e.message().to_string())))
             }
         }
@@ -1474,26 +1441,27 @@ impl CredentialSource {
     /// After a refused replacement: keep the held certificate only when it is positively
     /// for the held user or the implicit user; otherwise withdraw it from the transport.
     /// Every certificate this source holds passed the same rule when it was adopted or
-    /// loaded, so in practice this keeps it; it is the check keeping it rests on. A token
-    /// has no user and is kept. Caller holds the state lock.
+    /// loaded, so in practice this keeps it; it is the check keeping it rests on. Caller
+    /// holds the state lock.
     fn keep_only_held(&self, st: &mut SourceState) {
-        let Some(held @ Held::Certificate { .. }) = &st.cred else {
+        let Some(held) = &st.cred else {
             return;
         };
         let keep = match issued_user(held, st.held_user.as_deref(), &self.target.name) {
-            Ok(Some(CertUser::Implicit)) => true,
-            Ok(Some(CertUser::Named(name))) => st.held_user.as_deref() == Some(name.as_str()),
+            Ok(CertUser::Implicit) => true,
+            Ok(CertUser::Named(name)) => st.held_user.as_deref() == Some(name.as_str()),
             _ => false,
         };
         if !keep {
             st.cred = None;
             st.expiry = None;
+            st.refresh_at = None;
             self.cert_resolver.set(None);
         }
     }
 
     /// Proactively re-mint at ~50% of the time until expiry (jittered), so an idle
-    /// server's token stays fresh. Stops when `cancel` resolves. Spawned per secure server
+    /// server's certificate stays fresh. Stops when `cancel` resolves. Spawned per secure server
     /// by whoever holds the source for a long-lived stream.
     pub async fn refresh_loop(self: Arc<Self>, mut cancel: watch::Receiver<bool>) {
         loop {
@@ -1516,8 +1484,8 @@ impl CredentialSource {
         }
     }
 
-    /// ~50% of the time until the cached token expires, jittered ±25%, clamped
-    /// `[MIN_REFRESH_DELAY, MAX_REFRESH_DELAY]`; `DEFAULT_REFRESH_DELAY` when no token has
+    /// ~50% of the time until the cached certificate expires, jittered ±25%, clamped
+    /// `[MIN_REFRESH_DELAY, MAX_REFRESH_DELAY]`; `DEFAULT_REFRESH_DELAY` when none has
     /// been minted yet (mirror `nextRefreshDelay`).
     fn next_refresh_delay(&self) -> Duration {
         let expiry = self.state.lock().unwrap().expiry;
@@ -1536,6 +1504,20 @@ fn stale(expiry: Option<i64>, now: i64) -> bool {
         None => false,
         Some(exp) => now >= exp - TOKEN_REFRESH_WINDOW.as_secs() as i64,
     }
+}
+
+/// When a certificate expiring at `expiry` is due for renewal: [`TOKEN_REFRESH_WINDOW`]
+/// before its expiry, or half the leaf's issued lifetime (notBefore to `expiry`) when
+/// that is shorter, so a certificate issued for less than the window is not renewed on
+/// every check (review neon r2 1). A leaf whose notBefore cannot be read takes the
+/// whole window.
+fn refresh_at(expiry: i64, cert_pem: &str) -> i64 {
+    let window = TOKEN_REFRESH_WINDOW.as_secs() as i64;
+    let window = match shed_core::certuser::cert_validity_pem(cert_pem) {
+        Some((not_before, _)) => window.min((expiry - not_before).max(0) / 2),
+        None => window,
+    };
+    expiry - window
 }
 
 /// Whether a credential with the given expiry has expired at `now` (unix seconds; a
@@ -1624,7 +1606,6 @@ pub mod tests {
         ServerTarget {
             name: name.to_string(),
             url: String::new(),
-            token: String::new(),
             tls_fingerprint: String::new(),
             ssh_host: host.to_string(),
             ssh_port: port,
@@ -1718,6 +1699,8 @@ pub mod tests {
     /// A cloneable stand-in for BootstrapError (which isn't Clone) for the fake's script.
     enum BootstrapErrorKind {
         Mismatch,
+        /// What the decoder makes of a token bundle.
+        TokenBundle,
     }
     impl FakeRunner {
         fn ok(bundle: Bundle) -> Arc<Self> {
@@ -1746,35 +1729,68 @@ pub mod tests {
                 Err(BootstrapErrorKind::Mismatch) => {
                     Err(BootstrapError::HostKeyMismatch("changed".into()))
                 }
+                Err(BootstrapErrorKind::TokenBundle) => Err(crate::bootstrap::decode_bundle(
+                    br#"{"auth_mode":"token","token":"tok","scope":"control"}"#,
+                    &p.scope,
+                )
+                .unwrap_err()),
             }
         }
     }
 
-    fn bundle(token: &str) -> Bundle {
+    /// Review sol PR3 4: a bundle refusal names the entry escaped on both mint paths: a
+    /// name with ESC and a line break cannot reach a terminal or start a log line.
+    #[tokio::test]
+    async fn a_bundle_refusal_names_the_entry_escaped() {
+        let (_d, path) = write_known_hosts(&format!("[box.example.test]:2222 {ED25519_KEY}\n"));
+        let named = target("s\u{1b}[2J\n", "box.example.test", 2222);
+        let want = format!(
+            "bootstrapping control token for \"s\\u{{1b}}[2J\\n\": sdk/bootstrap: {}",
+            shed_core::token::bundle_mode_refusal(Some("token"))
+        );
+        let token_bundle = || {
+            Arc::new(FakeRunner {
+                result: std::sync::Mutex::new(vec![Err(BootstrapErrorKind::TokenBundle)]),
+                calls: AtomicUsize::new(0),
+                last_params: std::sync::Mutex::new(None),
+            })
+        };
+        let m = CredentialMinter::with_runner(&path, token_bundle());
+        let err = m.mint(&named, SCOPE_CONTROL).await.unwrap_err();
+        assert_eq!(err.message(), want);
+        let m = CredentialMinter::with_runner(&path, token_bundle());
+        let err = m
+            .mint_relayed(&named, SCOPE_CONTROL, "QUJD")
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), want);
+    }
+
+    /// A decoded certificate bundle carrying `cert` (the decoder refuses every other
+    /// shape before a runner returns).
+    fn bundle(cert: &str) -> Bundle {
         Bundle {
-            auth_mode: String::new(),
-            http_port: 8080,
-            https_port: 0,
-            tls_cert_fingerprint: String::new(),
-            token: token.to_string(),
-            client_cert: String::new(),
+            http_port: 0,
+            https_port: 8443,
+            tls_cert_fingerprint: "sha256:00".into(),
+            client_cert: cert.to_string(),
             scope: String::new(),
-            token_id: "t1".into(),
-            cert_serial: String::new(),
+            cert_serial: "0a".into(),
             expires_at: Some(now_unix() + 3600),
         }
     }
 
     #[tokio::test]
-    async fn mint_success_passes_params_and_returns_token() {
+    async fn mint_success_passes_params_and_returns_the_certificate() {
         let (_d, path) = write_known_hosts(&format!("[mini3]:2222 {ED25519_KEY}\n"));
-        let runner = FakeRunner::ok(bundle("tok"));
+        let runner = FakeRunner::ok(bundle("PEM"));
         let m = CredentialMinter::with_runner(&path, runner.clone());
         let minted = m
             .mint(&target("s", "mini3", 2222), SCOPE_CREDENTIALS)
             .await
             .unwrap();
-        assert_eq!(minted.bearer(), Some("tok"));
+        assert_eq!(minted.certificate.cert_pem, "PEM");
+        assert_eq!(minted.certificate.serial, "0a");
         assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1835,8 +1851,32 @@ pub mod tests {
         }
     }
 
-    fn minted(token: &str) -> Minted {
-        Minted::token(token, Some(now_unix() + 24 * 3600))
+    /// A certificate mint labelled `label` (≤ 8 bytes): its serial is the label's bytes
+    /// in hex, so [`got`] reads the label back from the source. Valid a day.
+    fn minted(label: &str) -> Minted {
+        minted_cert(
+            &TestCa::new(),
+            label_serial(label),
+            Some(now_unix() + 24 * 3600),
+        )
+    }
+
+    fn label_serial(label: &str) -> u64 {
+        assert!(!label.is_empty() && label.len() <= 8, "{label}");
+        label.bytes().fold(0u64, |n, b| (n << 8) | u64::from(b))
+    }
+
+    /// Make `s` ready and read back the label of the certificate it holds ([`minted`]).
+    async fn got(s: &Arc<CredentialSource>) -> Result<String, String> {
+        s.ready().await?;
+        let serial = s.credential_serial().unwrap_or_default();
+        let n = u64::from_str_radix(&serial, 16).map_err(|e| format!("{serial}: {e}"))?;
+        let bytes: Vec<u8> = n
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|b| *b == 0)
+            .collect();
+        Ok(String::from_utf8(bytes).unwrap())
     }
 
     /// A monotonic clock a test moves by hand, for the refusal wait
@@ -1923,11 +1963,11 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert_eq!(s.token().await.unwrap(), "tok1");
-        assert_eq!(s.token().await.unwrap(), "tok1"); // served from cache
+        assert_eq!(got(&s).await.unwrap(), "tok1");
+        assert_eq!(got(&s).await.unwrap(), "tok1"); // served from cache
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1);
         s.invalidate();
-        assert_eq!(s.token().await.unwrap(), "tok2"); // re-mint
+        assert_eq!(got(&s).await.unwrap(), "tok2"); // re-mint
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
     }
 
@@ -1937,8 +1977,8 @@ pub mod tests {
     async fn credential_source_token_caches() {
         let fm = FakeMinter::new(vec![Ok(minted("tok1")), Ok(minted("tok2"))]);
         let s = new_credential_source(fm.clone(), target("s", "", 0), SCOPE_CONTROL);
-        assert_eq!(s.token().await.unwrap(), "tok1");
-        assert_eq!(s.token().await.unwrap(), "tok1"); // 2nd call served from cache
+        assert_eq!(got(&s).await.unwrap(), "tok1");
+        assert_eq!(got(&s).await.unwrap(), "tok1"); // 2nd call served from cache
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1, "cached → one mint");
     }
 
@@ -1946,36 +1986,35 @@ pub mod tests {
     async fn credential_source_invalidate_forces_remint() {
         let fm = FakeMinter::new(vec![Ok(minted("tok1")), Ok(minted("tok2"))]);
         let s = new_credential_source(fm.clone(), target("s", "", 0), SCOPE_CONTROL);
-        assert_eq!(s.token().await.unwrap(), "tok1");
+        assert_eq!(got(&s).await.unwrap(), "tok1");
         s.invalidate();
-        assert_eq!(s.token().await.unwrap(), "tok2"); // next token() re-mints
+        assert_eq!(got(&s).await.unwrap(), "tok2"); // next token() re-mints
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
     }
 
-    /// Whole-branch review finding 3, token half: a rejection whose
-    /// replacement mint FAILS keeps the surviving token presentable
-    /// (`surviving_bearer`) while `token()` surfaces the mint error, and the
+    /// Whole-branch review finding 3: a rejection whose replacement mint FAILS keeps
+    /// the surviving certificate held while `ready()` surfaces the mint error, and the
     /// next successful mint recovers. Counted in real MINT attempts.
     #[tokio::test]
-    async fn invalidate_keeps_token_presentable_when_remint_fails() {
+    async fn invalidate_keeps_the_survivor_when_remint_fails() {
         let fm = FakeMinter::new(vec![
             Ok(minted("tok1")),
             Err(false), // invalidate's forced re-mint fails
             Ok(minted("tok2")),
         ]);
         let s = new_credential_source(fm.clone(), target("s", "", 0), SCOPE_CONTROL);
-        assert_eq!(s.token().await.unwrap(), "tok1");
+        assert_eq!(got(&s).await.unwrap(), "tok1");
         s.invalidate();
-        let err = s.token().await.unwrap_err();
+        let err = s.ready().await.unwrap_err();
         assert!(err.contains("transient"), "mint error must surface: {err}");
         assert_eq!(
-            s.surviving_bearer().as_deref(),
-            Some("tok1"),
-            "the rejected-but-surviving token stays presentable"
+            s.credential_serial(),
+            Some(format!("{:x}", label_serial("tok1"))),
+            "the rejected-but-surviving certificate stays held"
         );
         // Recovery: the next call mints, clearing the rejection.
-        assert_eq!(s.token().await.unwrap(), "tok2");
-        assert_eq!(s.token().await.unwrap(), "tok2"); // cached again
+        assert_eq!(got(&s).await.unwrap(), "tok2");
+        assert_eq!(got(&s).await.unwrap(), "tok2"); // cached again
         assert_eq!(
             fm.calls.load(Ordering::SeqCst),
             3,
@@ -2000,7 +2039,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert_eq!(s.token().await.unwrap(), ""); // mtls state: bearer is empty
+        s.ready().await.unwrap(); // mtls state: bearer is empty
         assert!(s.cert_resolver().current().is_some(), "certificate armed");
 
         s.invalidate();
@@ -2009,9 +2048,8 @@ pub mod tests {
             "invalidate must not strip the transport of the surviving identity"
         );
         assert!(s.holds_certificate());
-        assert_eq!(s.surviving_bearer(), None, "a certificate is not a bearer");
 
-        let err = s.token().await.unwrap_err();
+        let err = s.ready().await.unwrap_err();
         assert!(err.contains("transient"), "mint error surfaces: {err}");
         assert!(
             s.cert_resolver().current().is_some(),
@@ -2030,10 +2068,10 @@ pub mod tests {
     async fn rejected_state_attempts_one_mint_per_obtain() {
         let fm = FakeMinter::new(vec![Ok(minted("tok1")), Err(false)]);
         let s = new_credential_source(fm.clone(), target("s", "", 0), SCOPE_CONTROL);
-        assert_eq!(s.token().await.unwrap(), "tok1");
+        assert_eq!(got(&s).await.unwrap(), "tok1");
         s.invalidate();
         for i in 0..3 {
-            let _ = s.token().await;
+            let _ = s.ready().await;
             assert_eq!(
                 fm.calls.load(Ordering::SeqCst),
                 2 + i,
@@ -2062,13 +2100,13 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert_eq!(s.token().await.unwrap(), "");
+        s.ready().await.unwrap();
         assert!(
             s.cert_resolver().current().is_some(),
             "armed before terminal"
         );
 
-        let err = s.token().await.unwrap_err();
+        let err = s.ready().await.unwrap_err();
         assert!(
             err.contains("possible MITM"),
             "terminal error surfaces: {err}"
@@ -2078,7 +2116,6 @@ pub mod tests {
             "the armed identity is withdrawn on terminal"
         );
         assert!(!s.holds_certificate());
-        assert_eq!(s.surviving_bearer(), None);
     }
 
     #[tokio::test]
@@ -2090,16 +2127,35 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert!(s.token().await.is_err());
-        assert!(s.token().await.is_err()); // persists, no re-mint
+        assert!(s.ready().await.is_err());
+        assert!(s.ready().await.is_err()); // persists, no re-mint
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Review sol PR3 (fix D repeat): the host-key-mismatch refusal names the entry
+    /// escaped: a name with ESC and a line break reaches no terminal and starts no line.
+    #[tokio::test]
+    async fn a_pin_mismatch_names_the_entry_escaped() {
+        let fm = FakeMinter::new(vec![Err(true)]);
+        let s = new_credential_source_with_store(
+            fm.clone(),
+            target("s\u{1b}[2J\n", "", 0),
+            SCOPE_CREDENTIALS,
+            None,
+        );
+        assert_eq!(
+            s.ready().await.unwrap_err(),
+            "refusing to broker \"s\\u{1b}[2J\\n\": SSH host key pin mismatch \
+             (possible MITM): mismatch"
+        );
     }
 
     #[tokio::test]
     async fn source_re_mints_near_expiry() {
         // Within the refresh window → the next obtain re-mints.
-        let near = Minted::token(
-            "near",
+        let near = minted_cert(
+            &TestCa::new(),
+            label_serial("near"),
             Some(now_unix() + (TOKEN_REFRESH_WINDOW.as_secs() as i64) / 2),
         );
         let fm = FakeMinter::new(vec![Ok(near), Ok(minted("fresh"))]);
@@ -2109,8 +2165,8 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert_eq!(s.token().await.unwrap(), "near");
-        assert_eq!(s.token().await.unwrap(), "fresh");
+        assert_eq!(got(&s).await.unwrap(), "near");
+        assert_eq!(got(&s).await.unwrap(), "fresh");
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
     }
 
@@ -2123,10 +2179,10 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert_eq!(s.token().await.unwrap(), "first");
+        assert_eq!(got(&s).await.unwrap(), "first");
         s.refresh().await; // proactive re-mint even though the cached token is valid
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(s.token().await.unwrap(), "second");
+        assert_eq!(got(&s).await.unwrap(), "second");
     }
 
     /// A `Minter` that holds every mint open on a barrier so overlap can be forced.
@@ -2159,7 +2215,7 @@ pub mod tests {
         let mut handles = Vec::new();
         for _ in 0..8 {
             let s = s.clone();
-            handles.push(tokio::spawn(async move { s.token().await }));
+            handles.push(tokio::spawn(async move { got(&s).await }));
         }
         // Let all 8 join the single in-flight mint, then release it.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2324,11 +2380,11 @@ pub mod tests {
         let kp = ClientKeyPair::generate().unwrap();
         let cert_pem = ca.issue_for(kp.key_pkcs8_der(), serial, expiry, user);
         Minted {
-            credential: MintedCredential::Certificate(MintedCertificate {
+            certificate: MintedCertificate {
                 cert_pem,
                 key_pkcs8_der: kp.key_pkcs8_der().to_vec(),
                 serial: format!("{serial:x}"),
-            }),
+            },
             expiry,
         }
     }
@@ -2339,10 +2395,9 @@ pub mod tests {
         (dir, store)
     }
 
-    /// The mtls happy path: the mint arms the transport's resolver, and the bearer is
-    /// EMPTY so no `Authorization` header is sent alongside the certificate.
+    /// The happy path: the mint arms the transport's resolver before `ready` returns.
     #[tokio::test]
-    async fn mtls_mint_arms_the_resolver_and_sends_no_bearer() {
+    async fn a_mint_arms_the_resolver() {
         let ca = TestCa::new();
         let fm = FakeMinter::new(vec![Ok(minted_cert(&ca, 0x0a, Some(now_unix() + 86_400)))]);
         let s = new_credential_source_with_store(
@@ -2353,19 +2408,15 @@ pub mod tests {
         );
 
         assert!(s.cert_resolver().current().is_none(), "nothing armed yet");
-        assert_eq!(
-            s.token().await.unwrap(),
-            "",
-            "an mtls credential has no bearer to send"
-        );
+        s.ready().await.unwrap();
         assert!(
             s.cert_resolver().current().is_some(),
             "the certificate must be armed before the caller's first request"
         );
         assert_eq!(s.credential_serial().as_deref(), Some("a"));
 
-        // The certificate is CACHED like a token: a second call re-serves it.
-        assert_eq!(s.token().await.unwrap(), "");
+        // The certificate is CACHED: a second call re-serves it.
+        s.ready().await.unwrap();
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1, "cached → one mint");
     }
 
@@ -2388,7 +2439,7 @@ pub mod tests {
         // The handle a transport would have been built with, captured ONCE.
         let installed = s.cert_resolver();
 
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         let first = installed.current().expect("serial A armed");
         assert_eq!(s.credential_serial().as_deref(), Some("a"));
 
@@ -2407,42 +2458,6 @@ pub mod tests {
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
     }
 
-    /// A mode flip in either direction is a pure credential-state change: token → mtls
-    /// arms a certificate, mtls → token WITHDRAWS it (so the next handshake stops
-    /// presenting a dead identity) and restores the bearer.
-    #[tokio::test]
-    async fn mode_flip_arms_and_withdraws_the_certificate() {
-        let ca = TestCa::new();
-        let fm = FakeMinter::new(vec![
-            Ok(minted("tok1")),
-            Ok(minted_cert(&ca, 0x0a, Some(now_unix() + 86_400))),
-            Ok(minted("tok2")),
-        ]);
-        let s = new_credential_source_with_store(
-            fm.clone(),
-            target("s", "", 0),
-            SCOPE_CREDENTIALS,
-            None,
-        );
-
-        assert_eq!(s.token().await.unwrap(), "tok1");
-        assert!(
-            s.cert_resolver().current().is_none(),
-            "token state: no cert"
-        );
-
-        s.refresh().await; // server flipped to mtls
-        assert_eq!(s.token().await.unwrap(), "");
-        assert!(s.cert_resolver().current().is_some());
-
-        s.refresh().await; // ...and back to token
-        assert_eq!(s.token().await.unwrap(), "tok2");
-        assert!(
-            s.cert_resolver().current().is_none(),
-            "a flip back to token must withdraw the certificate"
-        );
-    }
-
     /// A certificate that does not belong to the key this attempt generated is refused at
     /// adoption, never armed. Otherwise it would surface much later as an opaque handshake
     /// failure against a server that is working correctly.
@@ -2452,17 +2467,17 @@ pub mod tests {
         let stranger = ClientKeyPair::generate().unwrap();
         let mine = ClientKeyPair::generate().unwrap();
         let bad = Minted {
-            credential: MintedCredential::Certificate(MintedCertificate {
+            certificate: MintedCertificate {
                 cert_pem: ca.issue(stranger.key_pkcs8_der(), 0x0a, None),
                 key_pkcs8_der: mine.key_pkcs8_der().to_vec(),
                 serial: "a".into(),
-            }),
+            },
             expiry: None,
         };
         let fm = FakeMinter::new(vec![Ok(bad)]);
         let s = new_credential_source_with_store(fm, target("s", "", 0), SCOPE_CREDENTIALS, None);
 
-        let err = s.token().await.unwrap_err();
+        let err = s.ready().await.unwrap_err();
         assert!(err.contains("unusable"), "{err}");
         assert!(s.cert_resolver().current().is_none(), "nothing armed");
     }
@@ -2483,7 +2498,7 @@ pub mod tests {
             None,
         );
 
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert!(s.cert_resolver().current().is_some());
 
         s.invalidate();
@@ -2496,7 +2511,7 @@ pub mod tests {
             "the surviving certificate stays armed across invalidate"
         );
 
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert_eq!(s.credential_serial().as_deref(), Some("b"), "re-minted");
         assert_eq!(fm.calls.load(Ordering::SeqCst), 2);
     }
@@ -2516,12 +2531,12 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
-        first.token().await.unwrap();
+        first.ready().await.unwrap();
         let armed = first.cert_resolver().current().unwrap();
 
         // Restart: a brand-new source over the same store, with a minter that would PANIC
         // the assertion below if it were consulted.
-        let fm2 = FakeMinter::new(vec![Ok(minted("should-not-mint"))]);
+        let fm2 = FakeMinter::new(vec![Ok(minted("unused"))]);
         let second = new_credential_source_with_store(
             fm2.clone(),
             target("mini3", "", 0),
@@ -2536,11 +2551,7 @@ pub mod tests {
             rehydrated.cert, armed.cert,
             "the same leaf must come back off disk"
         );
-        assert_eq!(
-            second.token().await.unwrap(),
-            "",
-            "still an mtls credential (no bearer)"
-        );
+        second.ready().await.unwrap();
         assert_eq!(
             fm2.calls.load(Ordering::SeqCst),
             0,
@@ -2568,7 +2579,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         )
-        .token()
+        .ready()
         .await
         .unwrap();
 
@@ -2579,7 +2590,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store),
         );
-        second.token().await.unwrap();
+        second.ready().await.unwrap();
         assert_eq!(
             fm2.calls.load(Ordering::SeqCst),
             1,
@@ -2616,7 +2627,7 @@ pub mod tests {
             s.cert_resolver().current().is_none(),
             "a mismatched pair must not be armed"
         );
-        assert_eq!(s.token().await.unwrap(), "tok1");
+        assert_eq!(got(&s).await.unwrap(), "tok1");
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2630,7 +2641,7 @@ pub mod tests {
         let fm = FakeMinter::new(vec![Ok(minted_cert(&ca, 0x0a, None))]);
         // `new_credential_source` picks the store from the scope; assert the choice.
         let s = new_credential_source(fm, target("mini3", "", 0), SCOPE_CONTROL);
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert!(s.cert_resolver().current().is_some());
         assert!(
             !store.paths("mini3").0.exists(),
@@ -2678,12 +2689,12 @@ pub mod tests {
         let mut handles = Vec::new();
         for _ in 0..8 {
             let s = s.clone();
-            handles.push(tokio::spawn(async move { s.token().await }));
+            handles.push(tokio::spawn(async move { s.ready().await }));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         gm.release.add_permits(8);
         for h in handles {
-            assert_eq!(h.await.unwrap().unwrap(), "");
+            h.await.unwrap().unwrap();
         }
         assert_eq!(
             gm.calls.load(Ordering::SeqCst),
@@ -2704,28 +2715,13 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         );
-        assert!(s.token().await.is_err());
-        assert!(s.force_token_with_expiry().await.is_err());
+        assert!(s.ready().await.is_err());
+        assert!(s.ready().await.is_err());
         assert!(s.cert_resolver().current().is_none());
         assert_eq!(fm.calls.load(Ordering::SeqCst), 1, "never retried");
     }
 
-    /// `token.get` cannot express a certificate, so `force_token_with_expiry` refuses one
-    /// explicitly instead of handing back an empty string that would 401 much later. This
-    /// is the STALE-entry path (the recorded mode said token; the server had flipped).
-    #[tokio::test]
-    async fn force_token_refuses_a_certificate() {
-        let ca = TestCa::new();
-        let fm = FakeMinter::new(vec![Ok(minted_cert(&ca, 0x0a, None))]);
-        let s =
-            new_credential_source_with_store(fm, target("prod", "", 0), SCOPE_CREDENTIALS, None);
-        let err = s.force_token_with_expiry().await.unwrap_err();
-        assert!(err.contains("issues client certificates"), "{err}");
-        assert!(err.contains("prod"), "{err}");
-    }
-
-    /// The minter sends a CSR on EVERY mint — that is what makes a server-side mode flip a
-    /// non-event — and a token-mode server's answer is unaffected by it.
+    /// The minter sends a CSR on EVERY mint, made from a fresh key each time.
     #[tokio::test]
     async fn every_mint_carries_a_csr() {
         let (_d, path) = write_known_hosts(&format!("[mini3]:2222 {ED25519_KEY}\n"));
@@ -2735,7 +2731,7 @@ pub mod tests {
             .mint(&target("s", "mini3", 2222), SCOPE_CREDENTIALS)
             .await
             .unwrap();
-        assert_eq!(minted.bearer(), Some("tok"));
+        assert_eq!(minted.certificate.cert_pem, "tok");
 
         let seen = runner.last_params.lock().unwrap().clone().unwrap();
         assert!(!seen.csr.is_empty(), "a CSR must be submitted");
@@ -2757,12 +2753,7 @@ pub mod tests {
     #[tokio::test]
     async fn an_mtls_bundle_becomes_a_certificate_credential() {
         let (_d, path) = write_known_hosts(&format!("[mini3]:2222 {ED25519_KEY}\n"));
-        let mut b = bundle("");
-        b.auth_mode = "mtls".into();
-        b.https_port = 8443;
-        b.http_port = 0;
-        b.tls_cert_fingerprint = "sha256:abc".into();
-        b.client_cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into();
+        let mut b = bundle("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
         b.cert_serial = "0a1b".into();
         let runner = FakeRunner::ok(b);
         let m = CredentialMinter::with_runner(&path, runner.clone());
@@ -2771,10 +2762,7 @@ pub mod tests {
             .mint(&target("s", "mini3", 2222), SCOPE_CREDENTIALS)
             .await
             .unwrap();
-        assert_eq!(minted.bearer(), None);
-        let MintedCredential::Certificate(c) = &minted.credential else {
-            panic!("expected a certificate credential");
-        };
+        let c = &minted.certificate;
         assert_eq!(c.serial, "0a1b");
         // The key returned is the one whose CSR was submitted.
         let sent = runner.last_params.lock().unwrap().clone().unwrap();
@@ -2790,12 +2778,7 @@ pub mod tests {
     #[tokio::test]
     async fn mint_relayed_passes_the_csr_through() {
         let (_d, path) = write_known_hosts(&format!("[mini3]:2222 {ED25519_KEY}\n"));
-        let mut b = bundle("");
-        b.auth_mode = "mtls".into();
-        b.https_port = 8443;
-        b.http_port = 0;
-        b.tls_cert_fingerprint = "sha256:abc".into();
-        b.client_cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".into();
+        let mut b = bundle("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
         b.cert_serial = "0a1b".into();
         let runner = FakeRunner::ok(b);
         let m = CredentialMinter::with_runner(&path, runner.clone());
@@ -2804,28 +2787,43 @@ pub mod tests {
             .mint_relayed(&target("s", "mini3", 2222), SCOPE_CONTROL, "QUJDREVG==")
             .await
             .unwrap();
-        assert!(got.is_mtls);
         assert_eq!(got.cert_serial, "0a1b");
         let sent = runner.last_params.lock().unwrap().clone().unwrap();
         assert_eq!(sent.csr, "QUJDREVG==", "verbatim");
         assert_eq!(sent.scope, SCOPE_CONTROL);
         // The app's control mint relays through here: it sends the broker's kind too.
         assert_eq!(sent.client_kind, "broker");
+    }
 
-        // An EMPTY relayed CSR sends no `csr=` argument at all (the legacy request).
-        let runner2 = FakeRunner::ok(bundle("tok"));
-        let m2 = CredentialMinter::with_runner(&path, runner2.clone());
-        let got = m2
+    /// Plan 047 U4: an EMPTY relayed CSR is refused before any SSH — before the pin
+    /// check, so not even a missing known_hosts is read — and the runner never runs.
+    #[tokio::test]
+    async fn an_empty_relayed_csr_is_refused_before_ssh() {
+        let runner = FakeRunner::ok(bundle("PEM"));
+        let m = CredentialMinter::with_runner("/nonexistent/known_hosts", runner.clone());
+        let err = m
             .mint_relayed(&target("s", "mini3", 2222), SCOPE_CONTROL, "")
             .await
-            .unwrap();
-        assert!(!got.is_mtls);
-        assert_eq!(got.token, "tok");
-        let sent2 = runner2.last_params.lock().unwrap().clone().unwrap();
-        assert!(sent2.csr.is_empty());
-        assert!(!crate::bootstrap::ssh_args(&sent2)
-            .iter()
-            .any(|a| a.starts_with("csr=")));
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "bootstrapping control credential for \"s\": no CSR to relay"
+        );
+        assert!(!err.is_host_key_mismatch());
+        // Review O5: a hand-edited name is shown escaped.
+        let err = m
+            .mint_relayed(
+                &target("s\u{1b}[2J\n", "box.example.test", 2222),
+                SCOPE_CONTROL,
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.message(),
+            "bootstrapping control credential for \"s\\u{1b}[2J\\n\": no CSR to relay"
+        );
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 0, "nothing was run");
     }
 
     /// The entry's `identity_file` reaches ssh on both mint paths (plan 037 A8): the
@@ -2849,7 +2847,7 @@ pub mod tests {
 
         let runner = FakeRunner::ok(bundle("tok"));
         let m = CredentialMinter::with_runner(&path, runner.clone());
-        m.mint_relayed(&keyed, SCOPE_CONTROL, "").await.unwrap();
+        m.mint_relayed(&keyed, SCOPE_CONTROL, "QUJD").await.unwrap();
         let sent = runner.last_params.lock().unwrap().clone().unwrap();
         assert_eq!(sent.identity_file, "/home/pat/.ssh/id_work");
 
@@ -2929,13 +2927,13 @@ pub mod tests {
                 SCOPE_CREDENTIALS,
                 Some(store.clone()),
             ));
-            s.token().await.unwrap();
+            s.ready().await.unwrap();
             let armed = s.cert_resolver().current().unwrap();
             let before = stored(&store);
             assert!(before.0.is_some(), "pat's certificate was stored");
 
             s.invalidate(); // force the replacement mint
-            let err = s.token_for_request().await.unwrap_err();
+            let err = s.ready_for_request().await.unwrap_err();
             assert_eq!(
                 err,
                 ObtainError::held_user_refusal(want.to_string()),
@@ -2954,7 +2952,7 @@ pub mod tests {
             // The next mint, once the refusal's wait has passed, is pat's again: adopted
             // and stored.
             clock.advance(REFUSAL_BACKOFF_FLOOR);
-            s.token().await.unwrap();
+            s.ready().await.unwrap();
             assert_eq!(s.credential_serial().as_deref(), Some("c"));
             assert_ne!(stored(&store), before);
         }
@@ -2979,7 +2977,7 @@ pub mod tests {
                 SCOPE_CREDENTIALS,
                 Some(store.clone()),
             );
-            assert_eq!(s.token().await.unwrap_err(), NO_USER);
+            assert_eq!(s.ready().await.unwrap_err(), NO_USER);
             assert_eq!(stored(&store), (None, None));
             assert!(s.cert_resolver().current().is_none());
         }
@@ -3002,7 +3000,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
-        let err = s.token_for_request().await.unwrap_err();
+        let err = s.ready_for_request().await.unwrap_err();
         assert!(
             err.message.contains("cannot be read for its user"),
             "{err:?}"
@@ -3024,13 +3022,13 @@ pub mod tests {
             Ok(minted_cert_for(&ca, 0x0c, day(), &TestUser::Named("admin"))),
         ]);
         let s = new_credential_source_with_store(fm, held_target(""), SCOPE_CREDENTIALS, None);
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert_eq!(held_user_of(&s), None, "implicit sets no held user");
         s.refresh().await;
         assert_eq!(s.credential_serial().as_deref(), Some("b"));
         assert_eq!(held_user_of(&s).as_deref(), Some("pat"));
         s.invalidate();
-        assert_eq!(s.token().await.unwrap_err(), MISMATCH);
+        assert_eq!(s.ready().await.unwrap_err(), MISMATCH);
         assert_eq!(s.credential_serial().as_deref(), Some("b"));
     }
 
@@ -3061,7 +3059,7 @@ pub mod tests {
         assert_eq!(held_user_of(&s).as_deref(), Some("pat"));
         let before = stored(&store);
         s.invalidate();
-        assert_eq!(s.token().await.unwrap_err(), MISMATCH);
+        assert_eq!(s.ready().await.unwrap_err(), MISMATCH);
         assert_eq!(stored(&store), before);
     }
 
@@ -3100,7 +3098,7 @@ pub mod tests {
                 "{note}"
             );
             // It mints instead, and pat's new certificate replaces the stored one.
-            s.token().await.unwrap();
+            s.ready().await.unwrap();
             assert_eq!(fm.calls.load(Ordering::SeqCst), 1);
             assert_eq!(s.credential_serial().as_deref(), Some("b"));
         }
@@ -3118,7 +3116,7 @@ pub mod tests {
         );
         assert!(s.cert_resolver().current().is_some());
         assert_eq!(s.hydration_note(), None);
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert_eq!(
             fm.calls.load(Ordering::SeqCst),
             0,
@@ -3143,7 +3141,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
-        first.token().await.unwrap();
+        first.ready().await.unwrap();
         let pats = stored(&store);
         first.refresh().await;
         assert_eq!(
@@ -3172,7 +3170,7 @@ pub mod tests {
         );
         assert_eq!(held_user_of(&second).as_deref(), Some("pat"));
         second.invalidate();
-        assert_eq!(second.token().await.unwrap_err(), MISMATCH);
+        assert_eq!(second.ready().await.unwrap_err(), MISMATCH);
         assert_eq!(stored(&store), pats);
     }
 
@@ -3193,7 +3191,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert!(stored(&store).0.is_some());
     }
 
@@ -3207,12 +3205,12 @@ pub mod tests {
             Ok(minted_cert_for(&ca, 0x0b, day(), &TestUser::Named("admin"))),
         ]);
         let s = new_credential_source_with_store(fm, held_target(""), SCOPE_CREDENTIALS, None);
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         // pat's certificate is held, but the held user is now someone else (no path
         // here does this; the check must not assume it cannot happen).
         s.state.lock().unwrap().held_user = Some("bob".into());
         s.invalidate();
-        let err = s.token().await.unwrap_err();
+        let err = s.ready().await.unwrap_err();
         assert!(err.contains("for user \"admin\""), "{err}");
         assert!(s.cert_resolver().current().is_none(), "withdrawn");
         assert!(!s.holds_certificate());
@@ -3251,13 +3249,13 @@ pub mod tests {
         let (paused, resume) = pause_next_write(&s);
         let a = tokio::spawn({
             let s = s.clone();
-            async move { s.token().await }
+            async move { s.ready().await }
         });
         paused.notified().await; // A adopted the implicit certificate; its write waits
         s.invalidate();
         let b = tokio::spawn({
             let s = s.clone();
-            async move { s.token().await }
+            async move { s.ready().await }
         });
         for _ in 0..50 {
             tokio::task::yield_now().await;
@@ -3275,7 +3273,7 @@ pub mod tests {
 
         // pat's mint comes after A's write, so it is the one stored.
         s.invalidate();
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert_eq!(s.credential_serial().as_deref(), Some("b"));
         let restarted = new_credential_source_with_store(
             FakeMinter::new(vec![Ok(minted_cert_for(
@@ -3290,7 +3288,7 @@ pub mod tests {
         );
         assert_eq!(held_user_of(&restarted).as_deref(), Some("pat"));
         restarted.invalidate();
-        assert_eq!(restarted.token().await.unwrap_err(), MISMATCH);
+        assert_eq!(restarted.ready().await.unwrap_err(), MISMATCH);
     }
 
     /// A store whose root is a file: every write fails.
@@ -3316,7 +3314,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
-        let err = s.token_for_request().await.unwrap_err();
+        let err = s.ready_for_request().await.unwrap_err();
         assert!(err.refused, "{err:?}");
         assert!(!err.held_user, "not the held-user rule's refusal: {err:?}");
         assert!(
@@ -3339,7 +3337,7 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store),
         );
-        s.token_for_request().await.unwrap();
+        s.ready_for_request().await.unwrap();
         assert!(s.cert_resolver().current().is_some(), "armed");
         assert_eq!(s.credential_serial().as_deref(), Some("b"));
     }
@@ -3365,13 +3363,13 @@ pub mod tests {
                 SCOPE_CREDENTIALS,
                 Some(store.clone()),
             );
-            s.token().await.unwrap(); // pat's first certificate: stored, pat held
+            s.ready().await.unwrap(); // pat's first certificate: stored, pat held
             let pats = stored(&store);
             assert_eq!(held_user_of(&s).as_deref(), Some("pat"));
 
             store.fail_next_write_at(step);
             s.invalidate();
-            s.token().await.unwrap(); // the rotation: used, its write best-effort
+            s.ready().await.unwrap(); // the rotation: used, its write best-effort
             assert_eq!(s.credential_serial().as_deref(), Some("b"), "{step:?}");
             assert_eq!(stored(&store), pats, "{step:?}: the previous pair stays");
             let loaded = store
@@ -3399,7 +3397,7 @@ pub mod tests {
             assert_eq!(held_user_of(&restarted).as_deref(), Some("pat"), "{step:?}");
             assert!(restarted.cert_resolver().current().is_some(), "{step:?}");
             restarted.invalidate();
-            assert_eq!(restarted.token().await.unwrap_err(), MISMATCH, "{step:?}");
+            assert_eq!(restarted.ready().await.unwrap_err(), MISMATCH, "{step:?}");
             assert_eq!(stored(&store), pats, "{step:?}");
         }
     }
@@ -3423,7 +3421,7 @@ pub mod tests {
             let (paused, resume) = pause_next_write(&s);
             let t = tokio::spawn({
                 let s = s.clone();
-                async move { s.token_for_request().await }
+                async move { s.ready_for_request().await }
             });
             paused.notified().await;
             cancel.send(true).unwrap();
@@ -3465,14 +3463,14 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
-        s.token().await.unwrap();
+        s.ready().await.unwrap();
         assert!(s.holds_certificate(), "used");
         assert_eq!(stored(&store), (None, None), "not stored");
     }
 
     /// An EXPIRED stored certificate for pat still holds pat (expiry must not release the
-    /// identity hold): it is armed, a failed re-mint leaves it armed, and a certificate for
-    /// another user is still refused.
+    /// identity hold), but is never presented (plan 047 U1): it is not armed, a failed
+    /// re-mint arms nothing, and a certificate for another user is still refused.
     #[tokio::test]
     async fn an_expired_stored_certificate_still_holds_its_user() {
         let ca = TestCa::new();
@@ -3500,12 +3498,13 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             Some(store.clone()),
         );
+        // Read before anything else touches the source (a read withdraws an expired one).
+        assert!(s.cert_resolver().current().is_none(), "expired: not armed");
         assert_eq!(held_user_of(&s).as_deref(), Some("pat"));
         assert!(s.would_mint(), "stale, so it mints");
-        let armed = s.cert_resolver().current().expect("armed");
-        assert_eq!(s.token().await.unwrap_err(), "transient");
-        assert!(Arc::ptr_eq(&armed, &s.cert_resolver().current().unwrap()));
-        assert_eq!(s.token().await.unwrap_err(), MISMATCH);
+        assert_eq!(s.ready().await.unwrap_err(), "transient");
+        assert!(s.cert_resolver().current().is_none());
+        assert_eq!(s.ready().await.unwrap_err(), MISMATCH);
         assert_eq!(held_user_of(&s).as_deref(), Some("pat"));
         // Once the held-user refusal stands, the expired certificate is not presented
         // (plan 037 A25); the name stays held.
@@ -3545,11 +3544,11 @@ pub mod tests {
     async fn a_stale_held_certificate_mints_once_per_refusal_wait() {
         const N: usize = 10;
         let (fm, s, _clock) = refusing_source(Some(now_unix() + 60), &TestUser::Named("admin"));
-        s.token().await.unwrap(); // pat's, already stale
+        s.ready().await.unwrap(); // pat's, already stale
         let armed = s.cert_resolver().current().unwrap();
         assert_eq!(mints(&fm), 1);
         for i in 0..N {
-            let err = s.token_for_request().await.unwrap_err();
+            let err = s.ready_for_request().await.unwrap_err();
             assert_eq!(
                 err,
                 ObtainError::held_user_refusal(MISMATCH.to_string()),
@@ -3571,19 +3570,19 @@ pub mod tests {
     #[tokio::test]
     async fn the_refusal_wait_doubles_to_thirty_seconds() {
         let (fm, s, clock) = refusing_source(Some(now_unix() + 60), &TestUser::Named("admin"));
-        s.token().await.unwrap();
-        s.token_for_request().await.unwrap_err(); // the first refusal
+        s.ready().await.unwrap();
+        s.ready_for_request().await.unwrap_err(); // the first refusal
         assert_eq!(mints(&fm), 2);
         let ms = Duration::from_millis(1);
         let mut want = 2;
         for wait in [1, 2, 4, 8, 16, 30, 30, 30].map(Duration::from_secs) {
             clock.advance(wait - ms);
             assert!(!s.would_mint());
-            s.token_for_request().await.unwrap_err();
+            s.ready_for_request().await.unwrap_err();
             assert_eq!(mints(&fm), want, "{wait:?} not yet passed");
             clock.advance(ms);
             assert!(s.would_mint());
-            s.token_for_request().await.unwrap_err();
+            s.ready_for_request().await.unwrap_err();
             want += 1;
             assert_eq!(mints(&fm), want, "{wait:?} passed: one mint");
         }
@@ -3612,20 +3611,20 @@ pub mod tests {
             SCOPE_CREDENTIALS,
             None,
         ));
-        s.token().await.unwrap();
-        s.token().await.unwrap_err(); // refused: waits 1 s
+        s.ready().await.unwrap();
+        s.ready().await.unwrap_err(); // refused: waits 1 s
         clock.advance(Duration::from_secs(1));
-        s.token().await.unwrap_err(); // refused again: waits 2 s
+        s.ready().await.unwrap_err(); // refused again: waits 2 s
         clock.advance(Duration::from_secs(2));
-        s.token().await.unwrap(); // pat's again: adopted
+        s.ready().await.unwrap(); // pat's again: adopted
         assert_eq!(s.credential_serial().as_deref(), Some("d"));
-        s.token().await.unwrap_err(); // refused: the floor again, not 4 s
+        s.ready().await.unwrap_err(); // refused: the floor again, not 4 s
         assert_eq!(mints(&fm), 5);
         clock.advance(REFUSAL_BACKOFF_FLOOR - Duration::from_millis(1));
-        s.token().await.unwrap_err();
+        s.ready().await.unwrap_err();
         assert_eq!(mints(&fm), 5);
         clock.advance(Duration::from_millis(1));
-        s.token().await.unwrap_err();
+        s.ready().await.unwrap_err();
         assert_eq!(mints(&fm), 6);
     }
 
@@ -3638,23 +3637,25 @@ pub mod tests {
             (TestUser::Unbound, NO_USER),
         ] {
             let (fm, s, clock) = refusing_source(day(), &then);
-            s.token().await.unwrap();
+            s.ready().await.unwrap();
             let armed = s.cert_resolver().current().unwrap();
             s.invalidate();
             for _ in 0..5 {
-                let err = s.token_for_request().await.unwrap_err();
+                let err = s.ready_for_request().await.unwrap_err();
                 assert_eq!(err, ObtainError::held_user_refusal(want.to_string()));
                 assert!(Arc::ptr_eq(&armed, &s.cert_resolver().current().unwrap()));
             }
             assert_eq!(mints(&fm), 2, "one mint inside the first wait");
             clock.advance(REFUSAL_BACKOFF_FLOOR);
-            s.token_for_request().await.unwrap_err();
+            s.ready_for_request().await.unwrap_err();
             assert_eq!(mints(&fm), 3, "one more once it has passed");
         }
     }
 
     /// Every other failure keeps its behaviour: a minter that fails, and a certificate
-    /// whose user cannot be read, are tried again on every call, with no wait.
+    /// whose user cannot be read, are tried again on every call, with no wait. The held
+    /// certificate was refused by the server, so the failure is the answer (a renewal
+    /// ahead of expiry that fails keeps a valid one instead).
     #[tokio::test]
     async fn another_failure_starts_no_refusal_wait() {
         let ca = TestCa::new();
@@ -3673,9 +3674,10 @@ pub mod tests {
                 SCOPE_CREDENTIALS,
                 None,
             ));
-            s.token().await.unwrap();
+            s.ready().await.unwrap();
+            s.invalidate();
             for i in 0..5 {
-                let err = s.token_for_request().await.unwrap_err();
+                let err = s.ready_for_request().await.unwrap_err();
                 assert!(!err.held_user, "{err:?}");
                 assert!(s.would_mint());
                 assert_eq!(mints(&fm), 2 + i, "a mint on every call");
@@ -3692,13 +3694,13 @@ pub mod tests {
         const EXPIRY: i64 = 4_102_444_800;
         let refusal = || ObtainError::held_user_refusal(MISMATCH.to_string());
         let (fm, s, _mono, wall) = pat_then_admin(SCOPE_CREDENTIALS, EXPIRY);
-        s.token().await.unwrap(); // pat's
+        s.ready().await.unwrap(); // pat's
         let armed = s.cert_resolver().current().unwrap();
 
         // One second before it expires (inside its refresh window): refused, and pat's
         // certificate is still presented.
         wall.set(EXPIRY - 1);
-        assert_eq!(s.token_for_request().await.unwrap_err(), refusal());
+        assert_eq!(s.ready_for_request().await.unwrap_err(), refusal());
         assert_eq!(mints(&fm), 2);
         assert!(s.holds_certificate());
         assert!(Arc::ptr_eq(&armed, &s.cert_resolver().current().unwrap()));
@@ -3708,7 +3710,7 @@ pub mod tests {
         wall.set(EXPIRY + 1);
         assert!(!s.holds_certificate());
         assert!(s.cert_resolver().current().is_none());
-        assert_eq!(s.token_for_request().await.unwrap_err(), refusal());
+        assert_eq!(s.ready_for_request().await.unwrap_err(), refusal());
         assert!(!s.would_mint());
         assert_eq!(mints(&fm), 2, "no mint inside the wait");
         assert_eq!(
@@ -3716,5 +3718,227 @@ pub mod tests {
             Some("pat"),
             "the name stays held"
         );
+    }
+
+    /// A renewal ahead of expiry that fails keeps the certificate (review neon 5, Go
+    /// `Ready`): still valid, not rejected and not refused, it is held and presented, and
+    /// the call answers ready. No other renewal starts until the cooldown has passed
+    /// (review neon r2 1, Go `RenewalCooldown`): nothing is due meanwhile, whoever asks.
+    /// Once it has expired it is withdrawn and the failure is the answer.
+    #[tokio::test]
+    async fn a_failed_renewal_keeps_a_valid_certificate_until_it_expires() {
+        let ca = TestCa::new();
+        let expiry = now_unix() + 3_600; // inside the 2 h refresh window
+        let fm = FakeMinter::new(vec![Ok(minted_cert(&ca, 0x0a, Some(expiry))), Err(false)]);
+        let wall = WallClock::at(now_unix());
+        let mono = MonoClock::new();
+        let s = wall.on(mono.on(new_credential_source_with_store(
+            fm.clone(),
+            target("s", "", 0),
+            SCOPE_CREDENTIALS,
+            None,
+        )));
+        s.ready().await.unwrap();
+        let armed = s.cert_resolver().current().unwrap();
+        assert!(s.would_mint(), "inside its refresh window");
+        s.ready().await.unwrap();
+        assert_eq!(fm.calls.load(Ordering::SeqCst), 2, "the renewal was tried");
+        assert!(Arc::ptr_eq(&armed, &s.cert_resolver().current().unwrap()));
+
+        for _ in 0..5 {
+            assert!(!s.would_mint(), "inside the cooldown");
+            s.ready_for_request().await.unwrap();
+            s.refresh().await;
+        }
+        assert_eq!(
+            fm.calls.load(Ordering::SeqCst),
+            2,
+            "no renewal in the cooldown"
+        );
+        mono.advance(RENEWAL_COOLDOWN);
+        assert!(s.would_mint(), "the cooldown has passed");
+        s.ready().await.unwrap();
+        assert_eq!(fm.calls.load(Ordering::SeqCst), 3);
+        assert!(Arc::ptr_eq(&armed, &s.cert_resolver().current().unwrap()));
+
+        wall.set(expiry);
+        assert_eq!(s.ready().await.unwrap_err(), "transient");
+        assert!(s.cert_resolver().current().is_none(), "expired: withdrawn");
+        assert!(!s.holds_certificate());
+    }
+
+    /// After any failure, not only a held-user refusal (review sol 2): an expired
+    /// certificate is withdrawn before the next call, so nothing presents it.
+    #[tokio::test]
+    async fn an_expired_certificate_is_withdrawn_after_any_failure() {
+        let ca = TestCa::new();
+        let expiry = now_unix() + 86_400;
+        let fm = FakeMinter::new(vec![Ok(minted_cert(&ca, 0x0a, Some(expiry))), Err(false)]);
+        let wall = WallClock::at(now_unix());
+        let s = wall.on(new_credential_source_with_store(
+            fm.clone(),
+            target("s", "", 0),
+            SCOPE_CREDENTIALS,
+            None,
+        ));
+        s.ready().await.unwrap();
+        s.invalidate();
+        assert_eq!(s.ready().await.unwrap_err(), "transient");
+        assert!(s.holds_certificate(), "rejected but valid: the survivor");
+        wall.set(expiry + 1);
+        assert_eq!(s.ready().await.unwrap_err(), "transient");
+        assert!(!s.holds_certificate());
+        assert!(s.cert_resolver().current().is_none());
+    }
+
+    /// The leaf's own NotAfter bounds the expiry at adoption (review sol 2): a bundle
+    /// that claims a day while the leaf ends in an hour is held for the hour, and a
+    /// leaf already expired is refused, never armed.
+    #[tokio::test]
+    async fn the_leafs_own_expiry_is_checked_at_adoption() {
+        let ca = TestCa::new();
+        let now = now_unix();
+        let short = |serial: u64, leaf: i64| {
+            let mut m = minted_cert(&ca, serial, Some(leaf));
+            m.expiry = Some(now + 86_400);
+            m
+        };
+        let fm = FakeMinter::new(vec![Ok(short(0x0a, now + 3_600))]);
+        let s = new_credential_source_with_store(fm, target("s", "", 0), SCOPE_CREDENTIALS, None);
+        s.ready().await.unwrap();
+        assert_eq!(s.state.lock().unwrap().expiry, Some(now + 3_600));
+
+        let fm = FakeMinter::new(vec![Ok(short(0x0b, now - 60))]);
+        let s = new_credential_source_with_store(fm, target("s", "", 0), SCOPE_CREDENTIALS, None);
+        let err = s.ready().await.unwrap_err();
+        assert!(
+            err.ends_with("is unusable: it has already expired"),
+            "{err}"
+        );
+        assert!(s.cert_resolver().current().is_none());
+    }
+
+    /// Review neon r2 2: a stored certificate whose leaf validity cannot be read is not
+    /// armed at hydration, and the first mint does not adopt it from the store either:
+    /// the source mints.
+    #[tokio::test]
+    async fn a_stored_certificate_with_an_unreadable_validity_is_never_armed() {
+        let ca = TestCa::new();
+        let (_d, store) = tmp_store();
+        let kp = ClientKeyPair::generate().unwrap();
+        let pem = ca.issue(kp.key_pkcs8_der(), 0x0c, Some(4_102_444_800));
+        let mut der =
+            shed_core::csr::pem_decode(shed_core::csr::PEM_LABEL_CERTIFICATE, &pem).unwrap();
+        let at = der
+            .windows(15)
+            .position(|w| w == b"21000101000000Z")
+            .unwrap();
+        der[at + 14] = b'X'; // a GeneralizedTime with no zone: not read
+        let cert = pem_encode(shed_core::csr::PEM_LABEL_CERTIFICATE, &der);
+        let key = pem_encode(PEM_LABEL_PRIVATE_KEY, kp.key_pkcs8_der());
+        store.write("box.example.test", &cert, &key).unwrap();
+        assert_eq!(
+            store
+                .load("box.example.test")
+                .unwrap()
+                .unwrap()
+                .not_after_unix,
+            None
+        );
+
+        let fm = FakeMinter::new(vec![Ok(minted_cert(&ca, 0x0d, day()))]);
+        let s = new_credential_source_with_store(
+            fm.clone(),
+            ServerTarget {
+                user: String::new(),
+                ..target("box.example.test", "", 0)
+            },
+            SCOPE_CREDENTIALS,
+            Some(store.clone()),
+        );
+        assert!(
+            s.cert_resolver().current().is_none(),
+            "not armed at hydration"
+        );
+        s.ready().await.unwrap();
+        assert_eq!(fm.calls.load(Ordering::SeqCst), 1, "minted, not adopted");
+        assert_eq!(s.credential_serial().as_deref(), Some("d"));
+    }
+
+    /// Review neon r2 1: a certificate issued for less than the refresh window is due
+    /// at half its life, not at once (and so not renewed on every check).
+    #[tokio::test]
+    async fn a_short_lived_certificate_is_due_at_half_its_life() {
+        let ca = TestCa::new();
+        let now = now_unix();
+        let kp = ClientKeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::try_from(kp.key_pkcs8_der()).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        TestUser::Named(TEST_USER).push(&mut params);
+        params.not_before = (UNIX_EPOCH + Duration::from_secs(now as u64)).into();
+        params.not_after = (UNIX_EPOCH + Duration::from_secs(now as u64 + 3_600)).into();
+        let leaf = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
+        let minted = Minted {
+            certificate: MintedCertificate {
+                cert_pem: pem_encode(shed_core::csr::PEM_LABEL_CERTIFICATE, leaf.der()),
+                key_pkcs8_der: kp.key_pkcs8_der().to_vec(),
+                serial: "a".into(),
+            },
+            expiry: Some(now + 3_600),
+        };
+        let wall = WallClock::at(now);
+        let s = wall.on(new_credential_source_with_store(
+            FakeMinter::new(vec![Ok(minted)]),
+            target("s", "", 0),
+            SCOPE_CREDENTIALS,
+            None,
+        ));
+        s.ready().await.unwrap();
+        assert!(!s.would_mint(), "an hour's certificate, just issued");
+        wall.set(now + 1_799);
+        assert!(!s.would_mint());
+        wall.set(now + 1_800);
+        assert!(s.would_mint(), "half its life");
+    }
+
+    /// Review neon r2 5: a certificate that expires while a proactive renewal runs is
+    /// withdrawn when the renewal fails, not left armed until the next call.
+    #[tokio::test]
+    async fn a_certificate_that_expires_during_a_failed_renewal_is_withdrawn() {
+        struct ExpiresWhileMinting {
+            first: Minted,
+            wall: WallClock,
+            at: i64,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Minter for ExpiresWhileMinting {
+            async fn mint(&self, _t: &ServerTarget, _s: &str) -> Result<Minted, MinterError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(self.first.clone());
+                }
+                self.wall.set(self.at);
+                Err(MinterError::new("transient".into()))
+            }
+        }
+        let at = now_unix() + 86_400;
+        let wall = WallClock::at(now_unix());
+        let minter = Arc::new(ExpiresWhileMinting {
+            first: minted_cert(&TestCa::new(), 0x0a, Some(at)),
+            wall: wall.clone(),
+            at,
+            calls: AtomicUsize::new(0),
+        });
+        let s = wall.on(new_credential_source_with_store(
+            minter.clone(),
+            target("s", "", 0),
+            SCOPE_CREDENTIALS,
+            None,
+        ));
+        s.ready().await.unwrap();
+        wall.set(at - 60);
+        s.refresh().await;
+        assert_eq!(minter.calls.load(Ordering::SeqCst), 2);
+        assert!(s.cert_resolver().current().is_none(), "withdrawn");
     }
 }

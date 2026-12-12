@@ -1,108 +1,67 @@
-//! A [`shed_core::token::TokenMinter`] over this crate's control-token provider
-//! ([`crate::controltoken::ControlTokenProvider`]) (plan 039 §3.7, commit 2): what
-//! `shed-app`'s `EmbeddedTokenMinter` does over the broker today, here so that an
-//! embedder without the broker (plan 039 PR B) can hand shed-core's `Backend` a control
-//! minter.
+//! A [`shed_core::token::TokenMinter`] over this crate's control-credential provider
+//! ([`crate::controltoken::ControlTokenProvider`]) (plan 039 §3.7, commit 2): what an
+//! embedder hands shed-core's `Backend` as its control minter.
 //!
 //! Two different types share the name `ControlTokenProvider`: shed-core's (the FSM in
 //! front of a [`TokenMinter`], which generates the keypair and sends the CSR) and this
 //! crate's (which runs the SSH bootstrap). [`SourceTokenMinter`] sits between them: it
-//! relays shed-core's CSR verbatim and maps what the server issued onto shed-core's
-//! credential, refusing every shape that is not exactly one complete credential
-//! ([`credential_from_parts`]), so a bad mint sends nothing rather than a downgrade.
+//! relays shed-core's CSR verbatim and maps the issued certificate onto shed-core's,
+//! refusing every shape that is not exactly one complete certificate
+//! ([`credential_from_parts`]), so a bad mint sends nothing.
 
 use std::sync::Arc;
 
 use shed_core::http::ShedError;
-use shed_core::token::{
-    limits, AuthMode, CredentialRequest, MintedCertificate, MintedCredential, MintedToken,
-    TokenMinter,
-};
+use shed_core::token::{limits, CredentialRequest, MintedCertificate, TokenMinter};
 
-use crate::controltoken::{
-    ControlCredentialMinter, ControlTokenMinter, ControlTokenProvider, MintedControlCredential,
-};
+use crate::controltoken::{ControlCredentialMinter, ControlTokenProvider, MintedControlCredential};
 use crate::time::parse_rfc3339_to_unix;
 
-/// shed-core's [`TokenMinter`] over the control-token provider's two seams.
+/// shed-core's [`TokenMinter`] over the control-credential provider.
 pub struct SourceTokenMinter {
-    tokens: Arc<dyn ControlTokenMinter>,
     credentials: Arc<dyn ControlCredentialMinter>,
 }
 
 impl SourceTokenMinter {
-    /// Both seams from one provider (production).
+    /// Over the provider (production).
     pub fn new(provider: Arc<ControlTokenProvider>) -> Self {
-        Self::from_parts(
-            provider.clone() as Arc<dyn ControlTokenMinter>,
-            provider as Arc<dyn ControlCredentialMinter>,
-        )
+        Self::over(provider as Arc<dyn ControlCredentialMinter>)
     }
 
-    /// The two seams taken separately (tests drive either against a stand-in).
-    pub fn from_parts(
-        tokens: Arc<dyn ControlTokenMinter>,
-        credentials: Arc<dyn ControlCredentialMinter>,
-    ) -> Self {
-        SourceTokenMinter {
-            tokens,
-            credentials,
-        }
+    /// Over any control-credential minter (tests drive it against a stand-in).
+    pub fn over(credentials: Arc<dyn ControlCredentialMinter>) -> Self {
+        SourceTokenMinter { credentials }
     }
 }
 
 #[async_trait::async_trait]
 impl TokenMinter for SourceTokenMinter {
-    /// Static: the credential path is compiled in, so the provider always sends a CSR.
-    fn supports_mtls(&self) -> bool {
-        true
-    }
-
     /// Relays shed-core's CSR (the provider holds the private half; nothing here makes
-    /// a second keypair) and maps the issued credential.
+    /// a second keypair) and maps the issued certificate.
     async fn mint_credential(
         &self,
         server: &str,
         req: &CredentialRequest,
-    ) -> Result<MintedCredential, ShedError> {
+    ) -> Result<MintedCertificate, ShedError> {
         let minted = self
             .credentials
-            .mint_control_credential(server, req.csr_base64().unwrap_or_default())
+            .mint_control_credential(server, req.csr_base64())
             .await
             .map_err(ShedError::Config)?;
         credential_from_parts(minted, server)
     }
-
-    async fn mint(&self, server: &str) -> Result<MintedToken, ShedError> {
-        let minted = self
-            .tokens
-            .mint_control(server)
-            .await
-            .map_err(ShedError::Config)?;
-        // An absent or unparseable expiry is none: the provider caches until invalidated.
-        let expiry = minted
-            .expires_at
-            .as_deref()
-            .and_then(|e| parse_rfc3339_to_unix(e).ok().flatten())
-            .map(|s| s.max(0) as u64);
-        minted_token(minted.token, expiry, server)
-    }
 }
 
-/// The credential-shape rules (as `shed-app`'s `credential_shape`): sizes first, a
-/// present expiry must parse, the mode is matched exactly (absent, `token` and the
-/// legacy `secure` are token; `mtls` is a certificate; anything else is refused), and
-/// the chosen arm must be complete and exclusive.
+/// The certificate-shape rules: sizes first, a present expiry must parse, and the
+/// certificate must be there.
 pub fn credential_from_parts(
     m: MintedControlCredential,
     server: &str,
-) -> Result<MintedCredential, ShedError> {
+) -> Result<MintedCertificate, ShedError> {
     let refuse = |msg: String| Err(ShedError::Config(msg));
-    if m.token.len() > limits::MAX_TOKEN_BYTES {
-        return refuse(format!(
-            "the minter returned an oversized token for {server}; refusing"
-        ));
-    }
+    // The entry's name as the config holds it may carry control characters: shown
+    // escaped, in every refusal.
+    let server = shed_core::token::display_server_name(server);
     if m.client_cert.len() > limits::MAX_CLIENT_CERT_BYTES {
         return refuse(format!(
             "the minter returned an oversized certificate for {server}; refusing"
@@ -124,60 +83,12 @@ pub fn credential_from_parts(
             }
         },
     };
-    let mode = match m.auth_mode.as_str() {
-        "" | "token" | "secure" => AuthMode::Token,
-        "mtls" => AuthMode::Mtls,
-        other => {
-            return refuse(format!(
-                "the minter reported unknown auth mode {other:?} for {server}; \
-                 refusing to fall back to a bearer token"
-            ))
-        }
-    };
-    match mode {
-        AuthMode::Token => {
-            if !m.client_cert.is_empty() || !m.cert_serial.is_empty() {
-                return refuse(format!(
-                    "the minter returned a token AND certificate fields for {server}; \
-                     refusing an ambiguous credential"
-                ));
-            }
-            minted_token(m.token, expires_at_unix, server).map(MintedCredential::Token)
-        }
-        AuthMode::Mtls => {
-            if m.client_cert.is_empty() {
-                return refuse(format!(
-                    "the minter reported auth mode mtls but returned no certificate for {server}"
-                ));
-            }
-            if !m.token.is_empty() {
-                return refuse(format!(
-                    "the minter returned a certificate AND a token for {server}; \
-                     refusing an ambiguous credential"
-                ));
-            }
-            Ok(MintedCredential::Certificate(MintedCertificate {
-                cert_pem: m.client_cert,
-                serial: m.cert_serial,
-                expires_at_unix,
-            }))
-        }
+    if m.client_cert.is_empty() {
+        return refuse(format!("the minter returned no certificate for {server}"));
     }
-}
-
-/// A blank token is never a valid mint.
-fn minted_token(
-    token: String,
-    expires_at_unix: Option<u64>,
-    server: &str,
-) -> Result<MintedToken, ShedError> {
-    if token.is_empty() {
-        return Err(ShedError::Config(format!(
-            "the minter returned no token for {server}"
-        )));
-    }
-    Ok(MintedToken {
-        token,
+    Ok(MintedCertificate {
+        cert_pem: m.client_cert,
+        serial: m.cert_serial,
         expires_at_unix,
     })
 }
@@ -185,7 +96,6 @@ fn minted_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controltoken::MintedControlToken;
     use std::sync::Mutex;
 
     /// Records the CSR it was handed and answers with `answer`.
@@ -209,21 +119,8 @@ mod tests {
         }
     }
 
-    struct Tokens(Result<(String, Option<String>), String>);
-
-    #[async_trait::async_trait]
-    impl ControlTokenMinter for Tokens {
-        async fn mint_control(&self, _server: &str) -> Result<MintedControlToken, String> {
-            self.0
-                .clone()
-                .map(|(token, expires_at)| MintedControlToken { token, expires_at })
-        }
-    }
-
-    fn cred(mode: &str, token: &str, cert: &str, serial: &str) -> MintedControlCredential {
+    fn cred(cert: &str, serial: &str) -> MintedControlCredential {
         MintedControlCredential {
-            auth_mode: mode.into(),
-            token: token.into(),
             client_cert: cert.into(),
             cert_serial: serial.into(),
             expires_at: Some("2030-01-01T00:00:00Z".into()),
@@ -235,38 +132,20 @@ mod tests {
             seen: Mutex::new(Vec::new()),
             answer,
         });
-        (
-            SourceTokenMinter::from_parts(Arc::new(Tokens(Err("unused".into()))), creds.clone()),
-            creds,
-        )
+        (SourceTokenMinter::over(creds.clone()), creds)
     }
 
     #[tokio::test]
     async fn the_csr_is_relayed_verbatim_and_a_certificate_comes_back() {
-        let (m, creds) = minter(Ok(cred("mtls", "", "PEM", "0a")));
-        assert!(m.supports_mtls());
+        let (m, creds) = minter(Ok(cred("PEM", "0a")));
         let req = CredentialRequest::with_csr("Q1NS");
-        match m.mint_credential("prod", &req).await.unwrap() {
-            MintedCredential::Certificate(c) => {
-                assert_eq!((c.cert_pem.as_str(), c.serial.as_str()), ("PEM", "0a"));
-                assert_eq!(c.expires_at_unix, Some(1_893_456_000));
-            }
-            other => panic!("{other:?}"),
-        }
+        let c = m.mint_credential("prod", &req).await.unwrap();
+        assert_eq!((c.cert_pem.as_str(), c.serial.as_str()), ("PEM", "0a"));
+        assert_eq!(c.expires_at_unix, Some(1_893_456_000));
         assert_eq!(
             creds.seen.lock().unwrap().as_slice(),
             &[("prod".to_string(), "Q1NS".to_string())]
         );
-    }
-
-    #[tokio::test]
-    async fn a_token_answer_is_a_token() {
-        let (m, _) = minter(Ok(cred("token", "tok", "", "")));
-        let req = CredentialRequest::with_csr("Q1NS");
-        match m.mint_credential("prod", &req).await.unwrap() {
-            MintedCredential::Token(t) => assert_eq!(t.token, "tok"),
-            other => panic!("{other:?}"),
-        }
     }
 
     #[tokio::test]
@@ -276,24 +155,19 @@ mod tests {
                 Err("ssh: host key mismatch".to_string()),
                 "host key mismatch",
             ),
-            (Ok(cred("mtls", "", "", "")), "no certificate"),
-            (Ok(cred("mtls", "tok", "PEM", "")), "ambiguous"),
-            (Ok(cred("token", "tok", "", "0a")), "ambiguous"),
-            (Ok(cred("token", "", "", "")), "no token"),
-            (Ok(cred("quantum", "", "PEM", "")), "unknown auth mode"),
+            (Ok(cred("", "")), "no certificate"),
             (
-                Ok(cred(
-                    "token",
-                    &"t".repeat(limits::MAX_TOKEN_BYTES + 1),
-                    "",
-                    "",
-                )),
-                "oversized token",
+                Ok(cred(&"c".repeat(limits::MAX_CLIENT_CERT_BYTES + 1), "")),
+                "oversized certificate",
+            ),
+            (
+                Ok(cred("PEM", &"0".repeat(limits::MAX_CERT_SERIAL_BYTES + 1))),
+                "oversized certificate serial",
             ),
             (
                 Ok(MintedControlCredential {
                     expires_at: Some("next tuesday".into()),
-                    ..cred("mtls", "", "PEM", "")
+                    ..cred("PEM", "")
                 }),
                 "unparseable expiry",
             ),
@@ -308,37 +182,38 @@ mod tests {
         }
     }
 
+    /// Every refusal shows the entry's name escaped (review sol 7 / neon 8): a name
+    /// carrying an escape sequence or a newline never reaches a message raw.
     #[tokio::test]
-    async fn the_token_only_mint_parses_its_expiry_and_refuses_a_blank() {
-        let creds: Arc<dyn ControlCredentialMinter> = Arc::new(Creds {
-            seen: Mutex::new(Vec::new()),
-            answer: Err("unused".into()),
-        });
-        let m = SourceTokenMinter::from_parts(
-            Arc::new(Tokens(Ok((
-                "ctl".into(),
-                Some("2030-01-01T00:00:00Z".into()),
-            )))),
-            creds.clone(),
-        );
-        let t = m.mint("prod").await.unwrap();
-        assert_eq!(
-            (t.token.as_str(), t.expires_at_unix),
-            ("ctl", Some(1_893_456_000))
-        );
-        let m = SourceTokenMinter::from_parts(
-            Arc::new(Tokens(Ok(("ctl".into(), Some("garbage".into()))))),
-            creds.clone(),
-        );
-        assert_eq!(m.mint("prod").await.unwrap().expires_at_unix, None);
-        let m = SourceTokenMinter::from_parts(Arc::new(Tokens(Ok((String::new(), None)))), creds);
-        assert!(matches!(m.mint("prod").await, Err(ShedError::Config(_))));
+    async fn a_refusal_shows_the_name_escaped() {
+        let name = "pr\u{1b}[2J\nod";
+        let shapes = [
+            cred("", ""),
+            cred(&"c".repeat(limits::MAX_CLIENT_CERT_BYTES + 1), ""),
+            cred("PEM", &"0".repeat(limits::MAX_CERT_SERIAL_BYTES + 1)),
+            MintedControlCredential {
+                expires_at: Some("next tuesday".into()),
+                ..cred("PEM", "")
+            },
+        ];
+        for shape in shapes {
+            let (m, _) = minter(Ok(shape));
+            let req = CredentialRequest::with_csr("Q1NS");
+            match m.mint_credential(name, &req).await {
+                Err(ShedError::Config(msg)) => {
+                    assert!(!msg.contains('\u{1b}') && !msg.contains('\n'), "{msg:?}");
+                    assert!(msg.contains(r#""pr\u{1b}[2J\nod""#), "{msg:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Over the real provider, through this crate's discovery: an entry with no
-    /// `ssh_port` refuses before any mint, as shed-core's provider will see it.
+    /// `ssh_port`, and an `auth_mode: open` entry, refuse before any mint, as
+    /// shed-core's provider will see them.
     #[tokio::test]
-    async fn over_the_provider_an_entry_without_ssh_port_never_mints() {
+    async fn over_the_provider_a_refused_entry_never_mints() {
         use crate::minter::{Minted, Minter, MinterError};
         use crate::target::ServerTarget;
         struct Never;
@@ -347,12 +222,20 @@ mod tests {
             async fn mint(&self, _: &ServerTarget, _: &str) -> Result<Minted, MinterError> {
                 panic!("no mint")
             }
+            async fn mint_relayed(
+                &self,
+                _: &ServerTarget,
+                _: &str,
+                _: &str,
+            ) -> Result<crate::minter::RelayedCredential, MinterError> {
+                panic!("no mint")
+            }
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(
             &path,
-            "servers:\n    prod:\n        host: prod.example.test\n        api_url: https://prod.example.test:18443\n        tls_cert_fingerprint: sha256:00\n",
+            "servers:\n    prod:\n        host: prod.example.test\n        api_url: https://prod.example.test:18443\n        tls_cert_fingerprint: sha256:00\n        auth_mode: mtls\n    open:\n        host: 127.0.0.1\n        ssh_port: 2222\n        auth_mode: open\n",
         )
         .unwrap();
         let provider = Arc::new(ControlTokenProvider::new(
@@ -362,9 +245,11 @@ mod tests {
         ));
         let m = SourceTokenMinter::new(provider);
         let req = CredentialRequest::with_csr("Q1NS");
-        match m.mint_credential("prod", &req).await {
-            Err(ShedError::Config(msg)) => assert!(msg.contains("no ssh endpoint"), "{msg}"),
-            other => panic!("{other:?}"),
+        for (server, want) in [("prod", "no ssh endpoint"), ("open", "auth.mode: open")] {
+            match m.mint_credential(server, &req).await {
+                Err(ShedError::Config(msg)) => assert!(msg.contains(want), "{msg}"),
+                other => panic!("{other:?}"),
+            }
         }
     }
 }

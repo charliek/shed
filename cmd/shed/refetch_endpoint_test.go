@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/sdk"
@@ -365,11 +364,11 @@ func TestRefetchMoveLineEscapesTheEndpoint(t *testing.T) {
 	}
 }
 
-// TestAutomaticReEnrolmentKeepsTheAPIURL: a certificate renewal and a token
-// refresh re-stamp an existing entry from a fresh bundle that reports another
-// HTTPS port than the one the entry uses (an add's --https-port). Neither
-// rebuilds the api_url: it stays the operator's, on disk and in memory, and
-// the entry keeps working.
+// TestAutomaticReEnrolmentKeepsTheAPIURL: a certificate renewal re-stamps an
+// existing entry from a fresh bundle that reports another HTTPS port than the
+// one the entry uses (an add's --https-port). It does not rebuild the
+// api_url: it stays the operator's, on disk and in memory, and the entry
+// keeps working.
 func TestAutomaticReEnrolmentKeepsTheAPIURL(t *testing.T) {
 	t.Run("a certificate renewal", func(t *testing.T) {
 		cfgPath := testClientConfig(t)
@@ -395,40 +394,6 @@ func TestAutomaticReEnrolmentKeepsTheAPIURL(t *testing.T) {
 			}
 			if got.ClientCertExpiresAt.Equal(entry.ClientCertExpiresAt) {
 				t.Error("the renewal was not persisted; the test proves nothing")
-			}
-		}
-	})
-
-	t.Run("a token refresh", func(t *testing.T) {
-		cfgPath := testClientConfig(t)
-		_, host, port, pin := tokenServer(t, "tok", "shed_ctl_fresh")
-		entry := config.ServerEntry{
-			Host: host, SSHPort: 2222,
-			APIURL:                httpsURL(host, port),
-			TLSCertFingerprint:    pin,
-			AuthMode:              config.AuthModeToken,
-			ControlToken:          "shed_ctl_stale",
-			ControlTokenExpiresAt: time.Now().Add(-time.Hour),
-		}
-		putServerEntry(t, "tok", entry)
-
-		mints := stubBootstrap(func() sdk.Credential {
-			return tokenBundle("shed_ctl_fresh", pin, freeClosedPort(t), time.Now().Add(time.Hour))
-		})
-		e := clientConfig.Servers["tok"]
-		if _, err := NewAPIClientFromNamedEntry("tok", &e, DefaultTimeout).GetInfo(); err != nil {
-			t.Fatalf("GetInfo after the refresh: %v", err)
-		}
-		if got := mints.Load(); got != 1 {
-			t.Fatalf("mints = %d, want 1 (the refresh under test)", got)
-		}
-		for _, cfg := range loadedAndInMemory(t, cfgPath) {
-			got := cfg.Servers["tok"]
-			if got.APIURL != entry.APIURL {
-				t.Errorf("api_url = %q after a token refresh, want the entry's %q", got.APIURL, entry.APIURL)
-			}
-			if got.ControlToken != "shed_ctl_fresh" {
-				t.Errorf("token = %q: the refresh was not persisted; the test proves nothing", got.ControlToken)
 			}
 		}
 	})

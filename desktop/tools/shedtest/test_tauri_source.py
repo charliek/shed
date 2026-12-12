@@ -535,7 +535,7 @@ def test_moves_on_two_servers_at_once_and_a_second_press_lands_nowhere(tmp_path)
     cfg.write_text(CONFIG.read_text().replace(
         "default_server: mock",
         "    mock2:\n        host: 127.0.0.1\n        http_port: 8081\n"
-        "        ssh_port: 2222\ndefault_server: mock"))
+        "        ssh_port: 2222\n        auth_mode: open\ndefault_server: mock"))
     with _source_app(source={}, shed_config_path=cfg) as (client, mock, _i):
         client.wait_until(lambda: _not_bound(client), timeout=20, what="the stream not_bound")
         _open_view(client)
@@ -658,14 +658,27 @@ def test_hosts_auth_surfaces_the_config_mode():
     `learned` must be False everywhere: the hermetic mock is open (plain http), so
     nothing has been proven, and a surface that echoed the config into `learned`
     would be lying about the one thing it exists to report.
+
+    The legacy entry, with no `auth_mode` (plan 047 §2), is in no mode this client
+    uses: it is absent from `hosts.auth` (whose modes are `mtls` and `open` only),
+    and still listed, its refusal naming it as its client's per-host error row.
     """
     with _source_app(shed_config_path=MTLS_CONFIG) as (client, _mock, _info):
         hosts = {h["name"]: h for h in client.hosts_auth()}
-        assert set(hosts) == {"legacy", "mock"}
+        assert set(hosts) == {"mock"}, hosts
         assert hosts["mock"]["auth_mode"] == "mtls"
-        # ABSENT MEANS TOKEN — an entry written before certificates existed.
-        assert hosts["legacy"]["auth_mode"] == "token"
+        assert set(hosts["mock"]) == {"name", "auth_mode", "learned"}, hosts
         assert all(h["learned"] is False for h in hosts.values())
+        refusal = (
+            'server entry "legacy" records no auth mode this client can use (no auth_mode): '
+            "the server and client versions do not match. Remove it and add it again: "
+            "shed server remove legacy, then shed server add HOST --name legacy\n"
+            "or, for a server that runs auth.mode: mtls, shed server update legacy --refetch"
+        )
+        legacy = lambda: [e for e in client.sheds_host_errors() if e["server"] == "legacy"]
+        client.wait_until(lambda: legacy(), timeout=15, what="the legacy entry's error row")
+        row = legacy()[0]
+        assert refusal in row["detail"], row
 
 
 # ---------------------------------------------------------------------------
@@ -1065,7 +1078,7 @@ def test_a_server_added_while_the_app_runs_is_listed_and_actionable(tmp_path):
         cfg.write_text(base.replace(
             "default_server: mock",
             "    mock2:\n        host: 127.0.0.1\n        http_port: 8081\n"
-            "        ssh_port: 2222\ndefault_server: mock"))
+            "        ssh_port: 2222\n        auth_mode: open\ndefault_server: mock"))
         assert hosts() == ["mock", "mock2"]
         # Check reads the server as the config reads now, too.
         pv = client.call("delivery.preview", {"server": "mock2", "backend": "vz"})
@@ -1130,7 +1143,7 @@ def test_a_server_unreachable_from_the_start_has_a_row_and_a_tick(tmp_path):
     cfg.write_text(CONFIG.read_text().replace(
         "default_server: mock",
         "    mock2:\n        host: 127.0.0.1\n        http_port: 8081\n"
-        "        ssh_port: 2222\ndefault_server: mock"))
+        "        ssh_port: 2222\n        auth_mode: open\ndefault_server: mock"))
     with _source_app(source={}, shed_config_path=cfg, unreachable_hosts=("mock2",)) as (
             client, _mock, _i):
         _open_view(client)

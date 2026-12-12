@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/charliek/shed/internal/clienttoken"
@@ -82,7 +81,7 @@ type RunningShed struct {
 // to reach: presenting nothing would either dial an endpoint that demands a
 // credential (a wasted, doomed round trip) or, worse, invite a caller to add
 // a fallback path that mints one — which is exactly the SSH-borne enrollment
-// this package exists to never trigger. See stashedCredential.
+// this package exists to never trigger. See stashedSource.
 //
 // Every caller only ever checks this for non-nilness (listServer treats it
 // like any other per-server failure), so a plain sentinel is enough — no
@@ -125,7 +124,7 @@ type ShedInventory struct {
 
 // Inventory enumerates every RUNNING shed across servers, using ONLY each
 // server's already-stored credential (never minting or persisting one —
-// see stashedCredential) and never writing to config.yaml, and records which
+// see stashedSource) and never writing to config.yaml, and records which
 // servers answered at all.
 //
 // Every server is queried concurrently, each bounded independently by
@@ -144,7 +143,7 @@ type ShedInventory struct {
 // Inventory returns the moment ctx is done, with whatever results have arrived
 // by then — it does NOT wait for every worker to finish. That matters because a
 // worker can block before its own per-server timeout even exists:
-// stashedCredential's config.LoadClientCredentials reads two files
+// stashedSource's config.LoadClientCredentials reads two files
 // synchronously, with no context at all, so a ClientCertFile/ClientKeyFile
 // pointing at a FIFO with no writer, or a stalled network mount, blocks that
 // worker forever — no per-server timeout ever gets a chance to fire. Fanning
@@ -247,34 +246,26 @@ func listServer(ctx context.Context, name string, entry config.ServerEntry, time
 
 // fetchSheds performs the one bounded GET /api/sheds call for entry.
 func fetchSheds(ctx context.Context, entry config.ServerEntry, timeout time.Duration) (*config.ShedsResponse, error) {
-	cred, err := stashedCredential(&entry)
+	src, err := stashedSource(&entry)
 	if err != nil {
 		return nil, err // errNoStoredCredential, or the entry's refusal, unwrapped
 	}
-
-	// Refuse to send a credential over plaintext. entry.BaseURL() falls
-	// back to plain http:// whenever api_url is empty, but
-	// servertls.PinnedTransport's certificate pinning (and everything that
-	// depends on it — the Authorization header below, the client cert for
-	// mtls) is only ever consulted for an https:// URL; an http:// dial
-	// never even looks at it. An entry that has a stored fingerprint (and
-	// therefore a stored, real credential) but a missing or hand-edited
-	// plaintext api_url would otherwise ship that credential in the clear.
-	//
-	// This is THIS package's own guard, not a repo-wide fix:
-	// cmd/shed/client.go's newAPIClientWithSource has the identical gap and
-	// is out of scope here.
-	baseURL := entry.BaseURL()
-	if entry.TLSCertFingerprint != "" && !strings.HasPrefix(strings.ToLower(baseURL), "https://") {
-		return nil, fmt.Errorf("entry has a stored TLS fingerprint but base URL %q is not https; refusing to send its credential over plaintext", baseURL)
+	// The check every request makes before it is sent: an open entry's source
+	// lets it go out with nothing; an mtls entry's sends nothing without its
+	// stored certificate (plan 047 U1). This source never mints (no refresh),
+	// so a missing certificate is never a trigger to go get one.
+	cred, _, err := src.Ready()
+	if err != nil {
+		return nil, err
 	}
+	baseURL := entry.BaseURL()
 
-	// A fresh, refresh-less Source: CertificateFor reads cred back for the
-	// TLS handshake, but nothing here ever calls EnsureFresh, Refresh, or
-	// mints over SSH. See stashedCredential's doc for why "no usable
-	// credential" is a skip rather than a trigger to go get one.
-	src := clienttoken.New(cred, nil)
+	// An mtls entry's requests go only on a connection in which its
+	// certificate took part (servertls.PinnedMTLSTransport).
 	transport := servertls.PinnedTransport(entry.TLSCertFingerprint, src.CertificateFor)
+	if !src.IsOpen() {
+		transport = servertls.PinnedMTLSTransport(entry.TLSCertFingerprint, src.CertificateFor)
+	}
 	// No redirect is followed (servertls.RefuseRedirects): a 3xx is an
 	// unexpected status below, and the credential never reaches its Location.
 	client := &http.Client{Transport: transport, CheckRedirect: servertls.RefuseRedirects}
@@ -287,16 +278,9 @@ func fetchSheds(ctx context.Context, entry config.ServerEntry, timeout time.Dura
 		return nil, err
 	}
 	// Pin the credential onto the request the same way cmd/shed pinCredential
-	// does: the Authorization header for token mode, the context value
-	// CertificateFor reads for mtls mode. Both channels read the SAME
-	// captured cred, so a request never presents a header and a certificate
-	// from two different generations (moot here since this Source never
-	// advances a generation, but the shape is copied deliberately rather
-	// than re-derived).
+	// does: the context value CertificateFor reads at the handshake. No
+	// Authorization header is ever sent.
 	req = req.WithContext(clienttoken.WithPinned(req.Context(), cred))
-	if tok := cred.BearerToken(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -332,87 +316,71 @@ func fetchSheds(ctx context.Context, entry config.ServerEntry, timeout time.Dura
 	return &out, nil
 }
 
-// stashedCredential mirrors cmd/shed/client.go's entryCredential — read the
-// entry's ALREADY-STORED credential (a bearer token or, for an mtls entry,
-// the client certificate on disk) into a clienttoken.Credential — but never
-// mints one and never touches disk beyond the read.
+// stashedSource mirrors cmd/shed/client.go's entryCredential: it decides the
+// entry by its mode (config.ServerEntry.Mode) and returns the source a request
+// to it presents from, but it never mints and never touches disk beyond the
+// read of an mtls entry's stored certificate.
 //
-// It returns an error in exactly the case where entryCredential would need
-// an SSH-borne mint to get anything usable: an mtls entry with no loadable
-// certificate, or a secure (HTTPS) entry with no token recorded at all
-// (config.ServerEntry.NeedsEnrollment). Those are the shapes a real client
-// would enroll for — this package must never do that (a roost `list` call
-// has a 5s budget and no interactive prompt to ask permission with), so it
-// treats them as "unreachable" instead, exactly like a server that didn't
-// answer.
+//   - An OPEN entry gets clienttoken.None: nothing is presented, whatever its
+//     transport.
+//   - An MTLS entry gets a refresh-less source holding its stored
+//     certificate. Its control plane must be pinned HTTPS
+//     (config.RefusedMTLSUnpinned otherwise). An entry with no loadable
+//     certificate is a skip (errNoStoredCredential): a real client would
+//     enrol for it, and this package must never do that (a roost `list` call
+//     has a 5s budget and no interactive prompt to ask permission with), so it
+//     treats it as "unreachable" instead, exactly like a server that didn't
+//     answer.
+//   - Any other mode, absent included, is the entry's refusal
+//     (config.RefusedAuthModeUnknown), and nothing is sent.
 //
-// A legacy static token, a not-yet-expired bootstrap-minted token, and an
-// OPEN server (which needs no credential at all — the zero Credential is
-// perfectly usable there) all return a nil error. An expired stored token is
-// NOT specially detected here; the resulting request simply 401s and
-// listServer treats that like any other per-server failure — this package
-// has no reactive re-mint to fall back on by design.
-//
-// The error is errNoStoredCredential for every such skip, except an entry
-// the CLI refuses (below), whose *config.EntryRefusedError is returned as it
-// is, and an entry whose identity_file cannot be used, whose
-// *config.IdentityFileError is (noStoredCredential), so the caller can say why.
-func stashedCredential(entry *config.ServerEntry) (clienttoken.Credential, error) {
-	if entry.IsMTLS() {
-		if entry.ClientCertFile == "" || entry.ClientKeyFile == "" {
-			return clienttoken.Credential{}, noStoredCredential(entry)
-		}
-		// name="" — this call never persists, so there's nothing to
-		// serialize a write against; loadClientCert's own reasoning
-		// (cmd/shed/client.go) for locking under a name doesn't apply here.
-		// Unlocked, it can read a pair mid-write by the CLI: a mixed pair (one
-		// enrolment's certificate beside another's key) does not load, and a
-		// complete new pair beside the old row is checked against that row
-		// below, so neither is presented.
-		//
-		// LoadEntryCertificate is the same check the CLI makes: a stored
-		// certificate that names no user, or a user the entry does not
-		// record, is refused (the entry must be enrolled again) and is
-		// treated here like any entry this package cannot use — nothing is
-		// presented and nothing is sent — except that its refusal is kept.
-		// For an entry with an identity_file it also checks the certificate was
-		// made for that key (plan 037 P-a): one made for another key is a skip
-		// here, never presented; a key file that cannot be used now is the
-		// entry's refusal (its *config.IdentityFileError), kept like the others.
-		cert, err := config.LoadEntryCertificate("", entry)
-		if _, refused := config.AsEntryRefused(err); refused {
-			return clienttoken.Credential{}, err
-		}
-		if _, refused := config.NameIdentityFileError("", err); refused {
-			return clienttoken.Credential{}, err
-		}
-		if err != nil || cert == nil {
-			return clienttoken.Credential{}, errNoStoredCredential
-		}
-		return clienttoken.MTLSCredential(cert, entry.ClientCertExpiresAt), nil
+// A refusal (*config.EntryRefusedError) is returned as it is, and so is an
+// entry whose identity_file cannot be used (its *config.IdentityFileError,
+// noStoredCredential), so the caller can say why.
+func stashedSource(entry *config.ServerEntry) (*clienttoken.Source, error) {
+	mode, refused := entry.Mode()
+	if refused != nil {
+		return nil, refused
 	}
-	if entry.IdentityFile != "" && entry.ControlToken != "" {
-		// A control token names no SSH key, so an entry held to its identity
-		// file never presents one (plan 037 P-a), stored or newly issued: the
-		// entry's refusal, as the CLI's (config.StoredTokenRefusal).
-		return clienttoken.Credential{}, config.StoredTokenRefusal("", entry)
+	if mode == config.AuthModeOpen {
+		return clienttoken.None(), nil
 	}
-	if entry.ControlTokenExpiresAt.IsZero() {
-		// Either a legacy static token (has something to present, never
-		// re-minted) or an open server (needs nothing — entry.ControlToken
-		// is "" and TokenCredential("", zero).BearerToken() is correctly
-		// ""). NeedsEnrollment is what tells those apart from a secure entry
-		// stripped of its credential, which DOES need a mint and is
-		// therefore refused here.
-		if entry.NeedsEnrollment() {
-			return clienttoken.Credential{}, noStoredCredential(entry)
-		}
-		return clienttoken.TokenCredential(entry.ControlToken, time.Time{}), nil
+	if r := entry.MTLSTransportRefusal(); r != nil {
+		return nil, r
 	}
-	return clienttoken.TokenCredential(entry.ControlToken, entry.ControlTokenExpiresAt), nil
+	if entry.ClientCertFile == "" || entry.ClientKeyFile == "" {
+		return nil, noStoredCredential(entry)
+	}
+	// name="" — this call never persists, so there's nothing to serialize a
+	// write against; loadClientCert's own reasoning (cmd/shed/client.go) for
+	// locking under a name doesn't apply here. Unlocked, it can read a pair
+	// mid-write by the CLI: a mixed pair (one enrolment's certificate beside
+	// another's key) does not load, and a complete new pair beside the old
+	// row is checked against that row below, so neither is presented.
+	//
+	// LoadEntryCertificate is the same check the CLI makes: a stored
+	// certificate that names no user, or a user the entry does not record, is
+	// refused (the entry must be enrolled again) and is treated here like any
+	// entry this package cannot use — nothing is presented and nothing is
+	// sent — except that its refusal is kept. For an entry with an
+	// identity_file it also checks the certificate was made for that key (plan
+	// 037 P-a): one made for another key is a skip here, never presented; a
+	// key file that cannot be used now is the entry's refusal (its
+	// *config.IdentityFileError), kept like the others.
+	cert, err := config.LoadEntryCertificate("", entry)
+	if _, refused := config.AsEntryRefused(err); refused {
+		return nil, err
+	}
+	if _, refused := config.NameIdentityFileError("", err); refused {
+		return nil, err
+	}
+	if err != nil || cert == nil {
+		return nil, errNoStoredCredential
+	}
+	return clienttoken.New(clienttoken.MTLSCredential(cert, entry.ClientCertExpiresAt), nil), nil
 }
 
-// noStoredCredential is stashedCredential's skip of an entry with nothing
+// noStoredCredential is stashedSource's skip of an entry with nothing
 // stored to present (errNoStoredCredential), except that an entry whose
 // identity_file cannot be used now is that refusal (its
 // *config.IdentityFileError): the CLI refuses such an entry before it would

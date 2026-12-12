@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/sdk"
@@ -30,6 +31,16 @@ var bootstrapCredentialFn = bootstrapServerCredential
 // at its own time of use) comes back as the one typed refusal,
 // *config.IdentityFileError named for the entry, so a caller tells it apart by
 // its type, never by the words of a message that can hold a path.
+//
+// An unusable issued certificate (*sdkbootstrap.UnusableCertificateError)
+// comes back with entryKey, which the caller decides it against; every other
+// error comes back with "".
+//
+// A bundle in any mode but mtls (absent, a 0.9.x server's token, anything
+// else), or an mtls bundle that also carries a bearer token or token id, is
+// refused by the SDK's decoding as a version mismatch
+// (*sdkbootstrap.BundleModeError), before any caller reads it, and comes back
+// as it is: this client enrols client certificates only.
 func bootstrapEntryCredential(entry, host string, sshPort int, identityFile string) (res sdk.Credential, entryKey string, err error) {
 	if entryKey, err = config.IdentityFileKey(entry, identityFile); err != nil {
 		return sdk.Credential{}, "", err
@@ -38,7 +49,27 @@ func bootstrapEntryCredential(entry, host string, sshPort int, identityFile stri
 	if named, ok := config.NameIdentityFileError(entry, err); ok {
 		return sdk.Credential{}, "", named
 	}
-	return res, entryKey, err
+	var unusable *sdkbootstrap.UnusableCertificateError
+	if errors.As(err, &unusable) {
+		// An mtls bundle whose certificate cannot be used: the caller decides
+		// it as an unusable issuance, against the identity it enrolled with,
+		// so the key learned above goes with it (a client that still holds a
+		// certificate for that key keeps it).
+		return sdk.Credential{}, entryKey, err
+	}
+	if err != nil {
+		return sdk.Credential{}, "", err
+	}
+	return res, entryKey, nil
+}
+
+// asBundleModeError reports whether err is the SDK's refusal of a bundle this
+// client does not use (*sdkbootstrap.BundleModeError). Callers return it as it
+// is, by type, before any classification of the bootstrap's outcome: its text
+// shows the mode the server sent.
+func asBundleModeError(err error) bool {
+	var bm *sdkbootstrap.BundleModeError
+	return errors.As(err, &bm)
 }
 
 // bootstrapParams is the SDK request the CLI's bootstrap sends: the server's
@@ -62,10 +93,8 @@ func bootstrapParams(host string, sshPort int, identityFile, scope, clientKind s
 // timeout, and error classification so the CLI and the desktop app's broker
 // reach a server identically.
 //
-// RunCredential (not Run) is used unconditionally: it submits a CSR, which a
-// token-mode or pre-mtls server ignores and an mtls-mode server signs. The CLI
-// therefore never has to know a server's auth.mode in advance, and a server
-// whose mode changed since the entry was written still answers usefully.
+// RunCredential submits a CSR, which an mtls-mode server signs. A bundle in
+// another mode is refused by the SDK (*sdkbootstrap.BundleModeError).
 func bootstrapServerCredential(host string, sshPort int, identityFile, scope, clientKind string) (sdk.Credential, error) {
 	return sdkbootstrap.RunCredential(context.Background(), bootstrapParams(host, sshPort, identityFile, scope, clientKind))
 }

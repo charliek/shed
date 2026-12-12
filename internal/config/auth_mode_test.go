@@ -74,7 +74,7 @@ func TestAuthModeEnforcement(t *testing.T) {
 // an enforced mode by any predicate: validateAuth refuses it, and nothing
 // below that may quietly read it as either open-with-auth or mtls.
 func TestRemovedAuthModeIsNotEnforced(t *testing.T) {
-	for _, mode := range []string{AuthModeToken, "secure"} {
+	for _, mode := range []string{"token", "secure"} {
 		t.Run(mode, func(t *testing.T) {
 			c := &ServerConfig{HTTPPort: 8080, SSHPort: 2222, Auth: &AuthConfig{Mode: mode}}
 			if c.MTLSMode() || c.AuthEnforced() || c.HTTPAuthEnforced() {
@@ -246,30 +246,6 @@ func TestCrossFieldAuthValidation(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("validateAuth() error = %v, want substring %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-// TestNormalizeAuthModeClientBoundary pins the client half of the wire-compat
-// contract with servers older than this one: a 0.9.x token-mode server reports
-// "secure" on /api/info, and the CLI's decode must map it to the canonical
-// constant, or the HTTP-fallback guard in `shed server add` writes a
-// credential-less entry for it. Every other value passes through, so a future
-// mode is not eaten.
-func TestNormalizeAuthModeClientBoundary(t *testing.T) {
-	tests := []struct{ in, want string }{
-		{"secure", AuthModeToken},
-		{AuthModeToken, AuthModeToken},
-		{AuthModeOpen, AuthModeOpen},
-		{AuthModeMTLS, AuthModeMTLS},
-		{"", ""},
-		{"bogus", "bogus"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.in, func(t *testing.T) {
-			if got := NormalizeAuthMode(tt.in); got != tt.want {
-				t.Errorf("NormalizeAuthMode(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
 	}

@@ -160,7 +160,7 @@ func TestBuildHTTPSTLSConfig(t *testing.T) {
 	t.Run("a mode other than mtls has no client auth even with a CA", func(t *testing.T) {
 		// The removed token mode and open mode both leave MTLSMode false; pass a
 		// CA anyway: mode, not the argument, is what decides.
-		for _, mode := range []string{config.AuthModeOpen, config.AuthModeToken} {
+		for _, mode := range []string{config.AuthModeOpen, "token"} {
 			cfg := &config.ServerConfig{Auth: &config.AuthConfig{Mode: mode}}
 			got := buildHTTPSTLSConfig(cfg, serverCert, &ca, func(*x509.Certificate) bool { return true })
 

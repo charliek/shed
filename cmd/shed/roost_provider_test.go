@@ -399,7 +399,7 @@ func shedsHandler(t *testing.T, sheds ...config.Shed) http.HandlerFunc {
 }
 
 func openEntry(ts *httptest.Server) config.ServerEntry {
-	return config.ServerEntry{Host: "127.0.0.1", APIURL: ts.URL, SSHPort: 2222}
+	return config.ServerEntry{Host: "127.0.0.1", APIURL: ts.URL, SSHPort: 2222, AuthMode: config.AuthModeOpen}
 }
 
 func TestResolveTarget_UnconfiguredServerIsUnreachable(t *testing.T) {
@@ -450,7 +450,7 @@ func TestResolveTarget_ServerDidNotAnswer(t *testing.T) {
 	addr := ts.URL
 	ts.Close() // closed before use: connection refused, fast and deterministic
 
-	clientConfig.Servers["srv"] = config.ServerEntry{Host: "127.0.0.1", APIURL: addr, SSHPort: 2222}
+	clientConfig.Servers["srv"] = config.ServerEntry{Host: "127.0.0.1", APIURL: addr, SSHPort: 2222, AuthMode: config.AuthModeOpen}
 
 	_, _, row := resolveTarget(t.Context(), roostprovider.Token{Shed: "dev", Server: "srv"})
 	if row == nil || !strings.Contains(row.Subtitle, "did not answer") {

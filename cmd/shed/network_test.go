@@ -355,7 +355,7 @@ func runNetworkCmd(t *testing.T, f *networkFakeServer, run func() error) (string
 			}
 		}
 	})
-	clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{"fake": {Host: "127.0.0.1", APIURL: f.URL}}}
+	clientConfig = &config.ClientConfig{Servers: map[string]config.ServerEntry{"fake": {Host: "127.0.0.1", APIURL: f.URL, AuthMode: config.AuthModeOpen}}}
 	serverFlag = "fake"
 	var err error
 	out := captureStdout(t, func() { err = run() })
