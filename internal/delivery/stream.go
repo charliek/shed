@@ -15,6 +15,9 @@ type Pin interface {
 	// DeliveryBound returns user's bound machine; false when the user has
 	// none, or the server keeps no bindings.
 	DeliveryBound(user string) (SourceMachine, bool)
+	// DeliveryBinding returns user's bound machine's id and the binding's
+	// generation, read at one moment; false as for DeliveryBound.
+	DeliveryBinding(user string) (machineID string, generation uint64, ok bool)
 	// DeliveryStream returns user's open delivery stream: the bound
 	// machine's, registered at the binding's current generation and not
 	// ended. False when there is none.

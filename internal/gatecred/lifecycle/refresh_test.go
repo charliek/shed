@@ -56,7 +56,7 @@ func (re *refreshEnv) wire() {
 }
 
 // create is a delivery's metadata for the shed: alice's github, under the
-// directory origin.
+// directory origin, answered by the account service.
 // The push installs the CA in the guest (the github rule terminates).
 func (re *refreshEnv) create() {
 	re.t.Helper()
@@ -74,7 +74,7 @@ func (re *refreshEnv) createNamed(name string) {
 	metas := []gatecred.Meta{{Name: "github", Placeholder: "shedgate_" + strings.Repeat("g", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}
 	inc := gatecred.Incarnation{Name: name, CreatedAt: t0}
-	if err := re.m.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, metas); err != nil {
+	if err := re.m.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, gatecred.SourceService, metas); err != nil {
 		re.t.Fatal(err)
 	}
 	if name != re.sh.Name {
@@ -580,7 +580,7 @@ func TestRefreshDuringAProvision(t *testing.T) {
 	inc := Inc(re.sh)
 	st := re.m.Store()
 	unlock := re.host.Lock(re.sh.Name)
-	seq, err := st.Asking(inc, re.boot())
+	seq, err := st.Asking(inc, re.boot(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,7 +593,7 @@ func TestRefreshDuringAProvision(t *testing.T) {
 	if !st.Current(inc, seq) {
 		t.Fatal("the provision's request is stale")
 	}
-	loaded, _, err := st.ReplaceAndLoad(inc, owner, metas, seq, []gatecred.Value{{Name: "github", Value: sentinel}})
+	loaded, _, err := st.ReplaceAndLoad(inc, owner, "", metas, seq, []gatecred.Value{{Name: "github", Value: sentinel}})
 	if err != nil || !loaded {
 		t.Fatalf("the provision's answer: loaded %v, %v", loaded, err)
 	}

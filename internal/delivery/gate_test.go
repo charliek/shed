@@ -626,7 +626,7 @@ func TestValuesRequestSequence(t *testing.T) {
 		{Name: "github", Placeholder: delivery.NewPlaceholder(), Rules: []policy.CredentialRule{{Host: "api.git.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}},
 		{Name: "model", Placeholder: delivery.NewPlaceholder(), Rules: []policy.CredentialRule{{Host: "api.model.example.test", Header: "x-api-key", Scheme: policy.SchemeRaw}}},
 	}
-	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, metas); err != nil {
+	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas); err != nil {
 		t.Fatal(err)
 	}
 	only := func(name string) func(*delivery.Request) []byte {

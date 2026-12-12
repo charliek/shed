@@ -41,6 +41,11 @@ type ShedGate struct {
 	// withholds the shed's gate credentials (none carried), which counts
 	// only once the gate acknowledged it (lifecycle.Manager.Pushed).
 	Withheld bool
+	// Removal is the server's own bookkeeping, never sent: the source
+	// change whose removal of the values this state carries
+	// (gatecred.Gate.Removal), done once the gate acknowledged it
+	// (lifecycle.Manager.Pushed).
+	Removal uint64
 }
 
 // BuiltState is a set_state BuildSetState assembled.

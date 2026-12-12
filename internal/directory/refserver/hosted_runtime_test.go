@@ -161,6 +161,7 @@ func (emptyPin) DeliveryBound(string) (delivery.SourceMachine, bool) {
 }
 func (emptyPin) DeliveryStream(string) (delivery.Stream, bool) { return nil, false }
 func (emptyPin) DeliveryCurrent(string, string, uint64) bool   { return false }
+func (emptyPin) DeliveryBinding(string) (string, uint64, bool) { return "", 0, false }
 
 // TestHostedFirstDeliveriesShareOneToken: ten deliveries that start together
 // on a server with no delivery token make one token request between them,

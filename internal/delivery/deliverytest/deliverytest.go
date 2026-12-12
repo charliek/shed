@@ -125,6 +125,17 @@ func (s *Source) DeliveryBound(user string) (delivery.SourceMachine, bool) {
 	return Machine, s.modes[user] != Unbound
 }
 
+// DeliveryBinding implements delivery.Pin: the one machine, at generation
+// 1, while the user is bound.
+func (s *Source) DeliveryBinding(user string) (string, uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.modes[user] == Unbound {
+		return "", 0, false
+	}
+	return Machine.MachineID, 1, true
+}
+
 // DeliveryStream implements delivery.Pin.
 func (s *Source) DeliveryStream(user string) (delivery.Stream, bool) {
 	s.mu.Lock()

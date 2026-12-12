@@ -72,6 +72,7 @@ func (noMachine) DeliveryBound(string) (delivery.SourceMachine, bool) {
 }
 func (noMachine) DeliveryStream(string) (delivery.Stream, bool) { return nil, false }
 func (noMachine) DeliveryCurrent(string, string, uint64) bool   { return false }
+func (noMachine) DeliveryBinding(string) (string, uint64, bool) { return "", 0, false }
 
 // hostedValue is the value the stub gives name.
 func hostedValue(name string) string { return "fixture-hosted-value-0123456789-" + name }
@@ -141,7 +142,7 @@ func newHostedEnv(t *testing.T) *hostedEnv {
 		metas = append(metas, gatecred.Meta{Name: n, Placeholder: "shedgate_" + (n + strings.Repeat("a", 32))[:32],
 			Rules: []policy.CredentialRule{{Host: host, Header: "Authorization", Scheme: policy.SchemeBearer}}})
 	}
-	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, metas); err != nil {
+	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", metas); err != nil {
 		t.Fatal(err)
 	}
 	h := &hostedEnv{env: e, stub: &hostedStub{}}
@@ -402,7 +403,7 @@ func TestHostedReasonsLife(t *testing.T) {
 				}
 			case "replace":
 				owner, metas, _ := st.Credentials(inc)
-				if err := st.Replace(inc, owner, metas); err != nil {
+				if err := st.Replace(inc, owner, "", metas); err != nil {
 					t.Fatal(err)
 				}
 			case "answer":

@@ -48,7 +48,7 @@ func TestReplaceAndReadBack(t *testing.T) {
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	owner := Owner{User: "alice", Origin: "local"}
-	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	// A fresh store (a server restart) reads it back; values are unknown.
@@ -71,7 +71,7 @@ func TestReplaceAndReadBack(t *testing.T) {
 	// A bad credential is refused, naming nothing else.
 	bad := meta("github", "api.example.test")
 	bad.Placeholder = "short"
-	if err := s.Replace(inc, owner, []Meta{bad}); err == nil {
+	if err := s.Replace(inc, owner, "", []Meta{bad}); err == nil {
 		t.Fatal("a bad placeholder accepted")
 	}
 }
@@ -80,7 +80,7 @@ func TestLoadSequence(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	a, b := s.Begin(inc), s.Begin(inc)
@@ -132,7 +132,7 @@ func TestHeldAsksOnce(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	// After a server restart with the gate alive: the gate holds it, no
@@ -225,7 +225,7 @@ func TestCA(t *testing.T) {
 		t.Fatal("a fork has a CA")
 	}
 	// Clear (an owner change) keeps the CA, drops the credentials.
-	if err := s2.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s2.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s2.Clear(inc); err != nil {
@@ -384,7 +384,7 @@ func TestReadErrorNeverOverwrites(t *testing.T) {
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	owner := Owner{User: "alice", Origin: "local"}
 	good := NewStore(func(name string) string { return filepath.Join(root, name) })
-	if err := good.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := good.Replace(inc, owner, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(root, "box", FileName)
@@ -407,7 +407,7 @@ func TestReadErrorNeverOverwrites(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "box", KeyFileName)); err == nil {
 		t.Fatal("a key was written")
 	}
-	if err := s.Replace(inc, owner, nil); err == nil {
+	if err := s.Replace(inc, owner, "", nil); err == nil {
 		t.Fatal("Replace wrote over an unreadable file")
 	}
 	if err := s.Clear(inc); err == nil {
@@ -508,7 +508,7 @@ func TestUnpushedAndPushed(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	older := s.Begin(inc)
@@ -544,7 +544,7 @@ func TestClearFailsClosedInMemory(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(root, "box")
@@ -590,7 +590,7 @@ func TestOwedRequests(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "directory"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.Withheld()) != 0 {
@@ -627,7 +627,7 @@ func TestAskingIsSequenced(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	s.Boot(inc, false)
@@ -637,7 +637,7 @@ func TestAskingIsSequenced(t *testing.T) {
 	boot := s.BootOf(inc)
 
 	// Another boot: nothing changes.
-	if _, err := s.Asking(inc, boot+1); !errors.Is(err, ErrBootChanged) {
+	if _, err := s.Asking(inc, boot+1, "alice"); !errors.Is(err, ErrBootChanged) {
 		t.Fatalf("Asking for another boot: %v", err)
 	}
 	if st, _ := s.Snapshot(inc); !st.NotAsked {
@@ -647,7 +647,7 @@ func TestAskingIsSequenced(t *testing.T) {
 	// A provision's request, then a refresh begun and answered after it:
 	// the provision's late failure does not show, and its answer is no
 	// longer current (C6 round 2, item 2).
-	seq, err := s.Asking(inc, boot)
+	seq, err := s.Asking(inc, boot, "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -670,7 +670,7 @@ func TestAskingIsSequenced(t *testing.T) {
 	}
 
 	// A provision's request with nothing newer: its failure shows.
-	seq, err = s.Asking(inc, boot)
+	seq, err = s.Asking(inc, boot, "alice")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -680,7 +680,7 @@ func TestAskingIsSequenced(t *testing.T) {
 	}
 
 	// A boot since: its failure is stale.
-	seq, _ = s.Asking(inc, boot)
+	seq, _ = s.Asking(inc, boot, "alice")
 	s.Boot(inc, false)
 	s.Failed(inc, seq)
 	if st, _ := s.Snapshot(inc); st.Offline {
@@ -700,7 +700,7 @@ func TestAskingKeepsTheMarkUntilAsked(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	s.Boot(inc, false)
@@ -710,7 +710,7 @@ func TestAskingKeepsTheMarkUntilAsked(t *testing.T) {
 	boot := s.BootOf(inc)
 	restarted := func() *Store { return NewStore(func(string) string { return filepath.Join(root, "box") }) }
 
-	if _, err := s.Asking(inc, boot); err != nil {
+	if _, err := s.Asking(inc, boot, "alice"); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := s.Snapshot(inc); !st.NotAsked {
@@ -758,7 +758,7 @@ func TestAskingReadError(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "box", FileName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Asking(inc, s.BootOf(inc)); err == nil {
+	if _, err := s.Asking(inc, s.BootOf(inc), "alice"); err == nil {
 		t.Fatal("Asking over an unreadable record asked")
 	}
 }
@@ -772,7 +772,7 @@ func TestSetNotAskedWithAnUnreadableCA(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
-	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, Owner{User: "alice", Origin: "local"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.EnsureCA(inc); err != nil {
@@ -830,7 +830,7 @@ func TestReplaceDropsAValueWhoseBindingChanged(t *testing.T) {
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	owner := Owner{User: "alice", Origin: "local"}
-	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test"), meta("model", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "old.example.test"), meta("model", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if !s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}}) {
@@ -839,7 +839,7 @@ func TestReplaceDropsAValueWhoseBindingChanged(t *testing.T) {
 	// The same rules in another order, or the same credential again, keep it.
 	same := meta("github", "old.example.test")
 	same.Rules = append(same.Rules, policy.CredentialRule{Host: "two.example.test", Header: "Authorization", Scheme: policy.SchemeBearer})
-	if err := s.Replace(inc, owner, []Meta{same, meta("model", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{same, meta("model", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, v := s.Values(inc); len(v) != 1 || v[0].Name != "model" {
@@ -850,14 +850,14 @@ func TestReplaceDropsAValueWhoseBindingChanged(t *testing.T) {
 	}
 	reordered := same
 	reordered.Rules = []policy.CredentialRule{same.Rules[1], same.Rules[0]}
-	if err := s.Replace(inc, owner, []Meta{reordered, meta("model", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{reordered, meta("model", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if _, v := s.Values(inc); len(v) != 2 {
 		t.Fatalf("the same rules reordered dropped a value: %v", v)
 	}
 	// The same name, another host: its value goes, model's stays.
-	if err := s.Replace(inc, owner, []Meta{meta("github", "new.example.test"), meta("model", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "new.example.test"), meta("model", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	loaded, v := s.Values(inc)
@@ -874,19 +874,19 @@ func TestReplaceDropsAValueWhoseBindingChanged(t *testing.T) {
 
 // Branch review #1: a delivery's metadata and values are one change
 // (ReplaceAndLoad), and a push reads them as one (Gate): the new rules
-// with the new values. A stale request's values are not loaded (and the
-// metadata is written all the same, as Replace then Load did).
+// with the new values. A stale request changes nothing: neither its values
+// nor its metadata (H6b review, grok 3: nor the record's source).
 func TestReplaceAndLoadIsOneChange(t *testing.T) {
 	s, root := newTestStore(t)
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	owner := Owner{User: "alice", Origin: "local"}
-	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "old.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
 	seq := s.Begin(inc)
-	loaded, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	loaded, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
 	if err != nil || !loaded {
 		t.Fatalf("loaded %v err %v", loaded, err)
 	}
@@ -895,24 +895,24 @@ func TestReplaceAndLoadIsOneChange(t *testing.T) {
 		len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
 		t.Fatalf("gate %+v err %v", g, err)
 	}
-	// A stale request (seq already applied): the metadata changes, the
-	// values do not load, and the old value does not follow the rebind.
-	loaded, _, err = s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "third.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "late"}})
-	if err != nil || loaded {
+	// A stale request (seq already applied): ErrStale, and neither the
+	// metadata nor the values change.
+	loaded, _, err = s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "third.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "late"}})
+	if !errors.Is(err, ErrStale) || loaded {
 		t.Fatalf("a stale load: loaded %v err %v", loaded, err)
 	}
 	g, _ = s.Gate(inc)
-	if g.Credentials[0].Rules[0].Host != "third.example.test" || len(g.Values) != 0 {
+	if g.Credentials[0].Rules[0].Host != "new.example.test" || len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
 		t.Fatalf("gate after a stale load %+v", g)
 	}
 	// A record that cannot be written changes nothing.
 	s.SetWriteFault(func(string) error { return errors.New("disk full") })
-	if _, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "fourth.example.test")}, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}}); err == nil {
+	if _, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "fourth.example.test")}, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}}); err == nil {
 		t.Fatal("a failed write reported success")
 	}
 	s.SetWriteFault(nil)
 	g, _ = s.Gate(inc)
-	if g.Credentials[0].Rules[0].Host != "third.example.test" || len(g.Values) != 0 {
+	if g.Credentials[0].Rules[0].Host != "new.example.test" || len(g.Values) != 1 || g.Values[0].Value != sentinelValue+"new" {
 		t.Fatalf("gate after a failed write %+v", g)
 	}
 }
@@ -928,12 +928,12 @@ func TestReplaceMakesTheRequestsOutStale(t *testing.T) {
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	owner := Owner{User: "alice", Origin: "local"}
-	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	provision := s.Begin(inc)
 	refresh := s.Begin(inc)
-	loaded, applied, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")},
+	loaded, applied, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")},
 		provision, []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}})
 	if err != nil || !loaded || applied != refresh {
 		t.Fatalf("loaded %v applied %d (want %d) err %v", loaded, applied, refresh, err)
@@ -954,7 +954,7 @@ func TestReplaceMakesTheRequestsOutStale(t *testing.T) {
 	}
 	// A plain replace makes a request out stale as well.
 	later := s.Begin(inc)
-	if err := s.Replace(inc, owner, []Meta{meta("github", "api.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "api.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	if s.Current(inc, later) {
@@ -973,7 +973,7 @@ func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
 	mkdir(t, root, "box")
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	owner := Owner{User: "alice", Origin: "local"}
-	if err := s.Replace(inc, owner, []Meta{meta("github", "old.example.test")}); err != nil {
+	if err := s.Replace(inc, owner, "", []Meta{meta("github", "old.example.test")}); err != nil {
 		t.Fatal(err)
 	}
 	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
@@ -990,7 +990,7 @@ func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	loaded, _, err := s.ReplaceAndLoad(inc, owner, []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	loaded, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
 	if err != nil || !loaded {
 		t.Fatalf("loaded %v err %v", loaded, err)
 	}
@@ -1010,12 +1010,13 @@ func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
 	}
 }
 
-// TestOwnedAndNotAsked (plan 048 P-d, P-g): Owned lists the incarnations
-// read since start-up whose credentials were delivered under the origin
-// (and to the user, when one is named), each with its boot; one without
-// credentials, or under another origin, is not listed. NotAsked reads the
-// record's mark.
-func TestOwnedAndNotAsked(t *testing.T) {
+// TestUnloadAndNotAsked (plan 048 Z5, P-g): Unload takes from memory the
+// values of the incarnations read since start-up whose credentials were
+// delivered under the origin to the user, stopped ones included, each
+// listed with its boot, and writes the source to each record; one of
+// another user, under another origin or without credentials is left as it
+// was and not listed. NotAsked reads the record's mark.
+func TestUnloadAndNotAsked(t *testing.T) {
 	s, root := newTestStore(t)
 	inc := func(name string) Incarnation { return Incarnation{Name: name, CreatedAt: t0} }
 	for _, c := range []struct {
@@ -1024,16 +1025,20 @@ func TestOwnedAndNotAsked(t *testing.T) {
 		metas []Meta
 	}{
 		{"alice1", Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}},
+		{"alice2", Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}},
 		{"bob1", Owner{User: "bob", Origin: "directory"}, []Meta{meta("github", "api.example.test")}},
 		{"local1", Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}},
 		{"empty1", Owner{User: "alice", Origin: "directory"}, nil},
 	} {
 		mkdir(t, root, c.name)
-		if err := s.Replace(inc(c.name), c.owner, c.metas); err != nil {
+		if err := s.Replace(inc(c.name), c.owner, SourceService, c.metas); err != nil {
 			t.Fatal(err)
 		}
+		s.Boot(inc(c.name), false)
+		s.Load(inc(c.name), s.Begin(inc(c.name)), []Value{{Name: "github", Value: sentinelValue}})
 	}
-	s.Drop(inc("bob1"))
+	s.Drop(inc("alice2"))
+	out := s.Begin(inc("alice1"))
 	names := func(bs []Booted) []string {
 		var out []string
 		for _, b := range bs {
@@ -1042,11 +1047,24 @@ func TestOwnedAndNotAsked(t *testing.T) {
 		slices.Sort(out)
 		return out
 	}
-	if got := names(s.Owned("directory", "")); !slices.Equal(got, []string{"alice1@0", "bob1@1"}) {
-		t.Fatalf("Owned(directory) = %v", got)
+	machine := SourceMachine("m1")
+	got, errs := s.Unload("directory", "alice", machine)
+	if len(errs) != 0 || !slices.Equal(names(got), []string{"alice1@1", "alice2@2"}) {
+		t.Fatalf("Unload = %v, %v", names(got), errs)
 	}
-	if got := names(s.Owned("directory", "alice")); !slices.Equal(got, []string{"alice1@0"}) {
-		t.Fatalf("Owned(directory, alice) = %v", got)
+	st, _ := s.Snapshot(inc("alice1"))
+	if loaded, v := s.Values(inc("alice1")); !loaded || len(v) != 0 || !st.Offline || len(st.Held) != 0 || s.Current(inc("alice1"), out) {
+		t.Fatalf("alice1 after Unload: loaded %v values %d %+v; the request out current %v", loaded, len(v), st, s.Current(inc("alice1"), out))
+	}
+	for _, n := range []string{"alice1", "alice2"} {
+		if rec := readRecord(t, root, n); rec.Source != machine {
+			t.Fatalf("%s's record names %q, want %q", n, rec.Source, machine)
+		}
+	}
+	for _, n := range []string{"bob1", "local1"} {
+		if _, v := s.Values(inc(n)); len(v) != 1 || readRecord(t, root, n).Source != SourceService {
+			t.Fatalf("%s was unloaded too", n)
+		}
 	}
 	if s.NotAsked(inc("alice1")) {
 		t.Fatal("not asked before the mark")
@@ -1069,7 +1087,7 @@ func TestLive(t *testing.T) {
 	inc := func(name string) Incarnation { return Incarnation{Name: name, CreatedAt: t0} }
 	for _, name := range []string{"booted", "adopted", "open", "stopped"} {
 		mkdir(t, root, name)
-		if err := s.Replace(inc(name), Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		if err := s.Replace(inc(name), Owner{User: "alice", Origin: "directory"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1115,7 +1133,7 @@ func TestLateReadsAfterForgetLeaveNoEntry(t *testing.T) {
 	inc := Incarnation{Name: "box", CreatedAt: t0}
 	for _, i := range []Incarnation{keep, inc} {
 		mkdir(t, root, i.Name)
-		if err := s.Replace(i, Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}); err != nil {
+		if err := s.Replace(i, Owner{User: "alice", Origin: "directory"}, "", []Meta{meta("github", "api.example.test")}); err != nil {
 			t.Fatal(err)
 		}
 		s.Boot(i, false)
@@ -1155,5 +1173,296 @@ func TestLateReadsAfterForgetLeaveNoEntry(t *testing.T) {
 	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
 	if _, metas, err := s2.Credentials(keep); err != nil || len(metas) != 1 {
 		t.Fatalf("a record on disk read as %v, %v", metas, err)
+	}
+}
+
+// readRecord is name's record as it is on disk.
+func readRecord(t *testing.T, root, name string) record {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, name, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec record
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// TestRecordSource (plan 048 Z5, S0.8): a delivery's replace writes who
+// answered as the record's source, beside the version 1 members; an empty
+// set clears it with the owner; a record without the member (before
+// v0.17) is read and reads as a machine's.
+func TestRecordSource(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "directory"}
+	if err := s.Replace(inc, owner, SourceService, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(root, "box", FileName))
+	if rec := readRecord(t, root, "box"); rec.Source != SourceService || rec.Version != 1 || !bytes.Contains(raw, []byte(`"source": "service"`)) {
+		t.Fatalf("record %s", raw)
+	}
+	if _, _, err := s.ReplaceAndLoad(inc, owner, SourceMachine("m1"), []Meta{meta("github", "api.example.test")}, s.Begin(inc), nil); err != nil {
+		t.Fatal(err)
+	}
+	if rec := readRecord(t, root, "box"); rec.Source != "machine:m1" {
+		t.Fatalf("source %q after a machine's delivery", rec.Source)
+	}
+	if err := s.Replace(inc, owner, SourceService, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rec := readRecord(t, root, "box"); rec.Source != "" || rec.Owner != (Owner{}) {
+		t.Fatalf("an empty set left %+v", rec)
+	}
+	// A record written before v0.17: no source member.
+	old := `{"version":1,"name":"box","created_at":"` + t0.Format(time.RFC3339) + `","owner":{"user":"alice","origin":"directory"},"credentials":[` +
+		`{"name":"github","placeholder":"shedgate_githubaaaaaaaaaaaaaaaaaaaaaaaaaa","rules":[{"host":"api.example.test","header":"Authorization","scheme":"Bearer"}]}]}`
+	if err := os.WriteFile(filepath.Join(root, "box", FileName), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s2 := NewStore(func(n string) string { return filepath.Join(root, n) })
+	if _, metas, err := s2.Credentials(inc); err != nil || len(metas) != 1 {
+		t.Fatalf("a record without the member: %d credentials, %v", len(metas), err)
+	}
+	for _, c := range []struct {
+		recorded, current string
+		same              bool
+	}{
+		{"", SourceMachine("m1"), true},
+		{"", SourceService, false},
+		{SourceService, SourceService, true},
+		{SourceService, SourceMachine("m1"), false},
+		{SourceMachine("m1"), SourceMachine("m1"), true},
+		{SourceMachine("m1"), SourceMachine("m2"), false},
+		{SourceMachine("m1"), SourceService, false},
+	} {
+		if got := SameSource(c.recorded, c.current); got != c.same {
+			t.Errorf("SameSource(%q, %q) = %v", c.recorded, c.current, got)
+		}
+	}
+}
+
+// TestUnloadMakesAPersonsProvisionStale (plan 048 Z5): a provision's
+// request numbered for a person (Asking) is made stale by a change of their
+// source even when the shed holds no gate credentials yet (a first
+// delivery); another user's request out is not.
+func TestUnloadMakesAPersonsProvisionStale(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	mkdir(t, root, "other")
+	box := Incarnation{Name: "box", CreatedAt: t0}
+	other := Incarnation{Name: "other", CreatedAt: t0}
+	s.Boot(box, false)
+	s.Boot(other, false)
+	seq, err := s.Asking(box, s.BootOf(box), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobs, err := s.Asking(other, s.BootOf(other), "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, errs := s.Unload("directory", "alice", SourceService)
+	if len(got) != 0 || len(errs) != 0 {
+		t.Fatalf("Unload listed %v (%v): the shed holds no credentials", got, errs)
+	}
+	if s.Current(box, seq) {
+		t.Fatal("the person's provision request is still current after their source changed")
+	}
+	loaded, _, err := s.ReplaceAndLoad(box, Owner{User: "alice", Origin: "directory"}, SourceService, []Meta{meta("github", "api.example.test")}, seq,
+		[]Value{{Name: "github", Value: sentinelValue}})
+	if !errors.Is(err, ErrStale) || loaded {
+		t.Fatalf("the old source's answer loaded %v (%v)", loaded, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "box", FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the old source's answer wrote a record (%v)", err)
+	}
+	if !s.Current(other, bobs) {
+		t.Fatal("another user's request was made stale")
+	}
+}
+
+// TestUnloadAdopted (plan 048 Z5c): after a server restart, an incarnation
+// whose values are not known yet and whose record names another source
+// than its owner's now is unloaded (its record then names the current
+// one); the same source, a record without the member while a machine
+// answers, a local owner, an owner not compared (ok false) and values
+// already known change nothing.
+func TestUnloadAdopted(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		recorded string
+		origin   string
+		current  string
+		compare  bool
+		loaded   bool
+		unloaded bool
+		// pending: a source change's removal was not acknowledged before
+		// the server stopped (H6b review, grok 1).
+		pending bool
+	}{
+		{"service then bound", SourceService, "directory", SourceMachine("m1"), true, false, true, false},
+		{"machine then unbound", SourceMachine("m1"), "directory", SourceService, true, false, true, false},
+		{"another machine", SourceMachine("m1"), "directory", SourceMachine("m2"), true, false, true, false},
+		{"before v0.17, unbound", "", "directory", SourceService, true, false, true, false},
+		{"before v0.17, bound", "", "directory", SourceMachine("m1"), true, false, false, false},
+		{"the same", SourceService, "directory", SourceService, true, false, false, false},
+		{"a local owner", SourceMachine("m1"), "local", SourceService, true, false, false, false},
+		{"not compared", SourceService, "directory", "", false, false, false, false},
+		{"values known", SourceService, "directory", SourceMachine("m1"), true, true, false, false},
+		{"pending, the same", SourceMachine("m1"), "directory", SourceMachine("m1"), true, false, true, true},
+		{"pending, not compared", SourceService, "directory", "", false, false, true, true},
+		{"pending, a local owner", SourceMachine("m1"), "local", SourceService, true, false, true, true},
+		{"pending, values known", SourceMachine("m1"), "directory", SourceMachine("m1"), true, true, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, root := newTestStore(t)
+			mkdir(t, root, "box")
+			inc := Incarnation{Name: "box", CreatedAt: t0}
+			if err := s.Replace(inc, Owner{User: "alice", Origin: c.origin}, c.recorded, []Meta{meta("github", "api.example.test")}); err != nil {
+				t.Fatal(err)
+			}
+			if c.pending {
+				s.Unload(c.origin, "alice", c.recorded)
+			}
+			// A new server process: the values unknown.
+			s = NewStore(func(n string) string { return filepath.Join(root, n) })
+			if c.loaded {
+				s.Boot(inc, false)
+			}
+			var asked []string
+			current := func(user string) (string, bool) { asked = append(asked, user); return c.current, c.compare }
+			got, _, err := s.UnloadAdopted(inc, "directory", current)
+			if err != nil || got != c.unloaded {
+				t.Fatalf("UnloadAdopted = %v, %v; want %v", got, err, c.unloaded)
+			}
+			st, _ := s.Snapshot(inc)
+			rec := readRecord(t, root, "box")
+			if c.unloaded {
+				want, wantAsked := c.current, []string{"alice"}
+				if c.origin != "directory" {
+					wantAsked = nil
+				}
+				if c.pending && (!c.compare || c.origin != "directory") {
+					want = c.recorded
+				}
+				if !st.Loaded || !st.Offline || rec.Source != want || !rec.RemovalPending || !slices.Equal(asked, wantAsked) {
+					t.Fatalf("after: %+v, record source %q (want %q), pending %v, asked %v", st, rec.Source, want, rec.RemovalPending, asked)
+				}
+				return
+			}
+			if rec.Source != c.recorded || rec.RemovalPending != c.pending || (!c.loaded && st.Loaded) {
+				t.Fatalf("changed: %+v, record source %q", st, rec.Source)
+			}
+		})
+	}
+}
+
+// TestReplaceAndLoadRacingASourceChange (H6b review, grok 3): a provision's
+// answer from the account service, numbered before its person bound a
+// machine and replaced after the bind unloaded the shed, writes nothing:
+// the record still names the machine, its removal pending, with its
+// metadata as before, and no value is loaded.
+func TestReplaceAndLoadRacingASourceChange(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	box := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "directory"}
+	if err := s.Replace(box, owner, SourceService, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(box, false)
+	seq, err := s.Asking(box, s.BootOf(box), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, errs := s.Unload("directory", "alice", SourceMachine("m1")); len(got) != 1 || len(errs) != 0 {
+		t.Fatalf("Unload = %v, %v", got, errs)
+	}
+	loaded, _, err := s.ReplaceAndLoad(box, owner, SourceService, []Meta{meta("github", "new.example.test")}, seq,
+		[]Value{{Name: "github", Value: sentinelValue}})
+	if !errors.Is(err, ErrStale) || loaded {
+		t.Fatalf("the replaced source's answer: loaded %v, %v", loaded, err)
+	}
+	rec := readRecord(t, root, "box")
+	if rec.Source != SourceMachine("m1") || !rec.RemovalPending || len(rec.Credentials) != 1 || rec.Credentials[0].Rules[0].Host != "api.example.test" {
+		t.Fatalf("record after the replaced source's answer: %+v", rec)
+	}
+	if _, v := s.Values(box); len(v) != 0 {
+		t.Fatalf("%d values loaded", len(v))
+	}
+}
+
+// TestRemovalPending (H6b review, grok 1): Unload marks the record's removal
+// pending in the same write as its source. Only the acknowledgement of a
+// push built after that unload clears it (Removed with the Gate's Removal),
+// not one built before it, nor one built before a later unload; a close
+// at the gate clears it (RemovalClosed). A record read from disk with the
+// mark carries it into the first push built with its values known.
+func TestRemovalPending(t *testing.T) {
+	s, root := newTestStore(t)
+	mkdir(t, root, "box")
+	box := Incarnation{Name: "box", CreatedAt: t0}
+	owner := Owner{User: "alice", Origin: "directory"}
+	if err := s.Replace(box, owner, SourceService, []Meta{meta("github", "api.example.test")}); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(box, false)
+	s.Load(box, s.Begin(box), []Value{{Name: "github", Value: sentinelValue}})
+	before, _ := s.Gate(box)
+	if before.Removal != 0 {
+		t.Fatalf("a removal %d before any source change", before.Removal)
+	}
+	s.Unload("directory", "alice", SourceMachine("m1"))
+	if rec := readRecord(t, root, "box"); !rec.RemovalPending || rec.Source != SourceMachine("m1") {
+		t.Fatalf("record after Unload: %+v", rec)
+	}
+	first, _ := s.Gate(box)
+	if first.Removal == 0 || len(first.Values) != 0 || !first.Loaded {
+		t.Fatalf("the push built after Unload: %+v", first)
+	}
+	// A push built before the unload, acknowledged after it.
+	if err := s.Removed(box, before.Removal); err != nil || !readRecord(t, root, "box").RemovalPending {
+		t.Fatalf("the acknowledgement of a push built before the unload cleared it (%v)", err)
+	}
+	s.Unload("directory", "alice", SourceMachine("m2"))
+	if err := s.Removed(box, first.Removal); err != nil || !readRecord(t, root, "box").RemovalPending {
+		t.Fatalf("the acknowledgement of a push built before a later unload cleared it (%v)", err)
+	}
+	second, _ := s.Gate(box)
+	if err := s.Removed(box, second.Removal); err != nil {
+		t.Fatal(err)
+	}
+	if rec := readRecord(t, root, "box"); rec.RemovalPending || rec.Source != SourceMachine("m2") {
+		t.Fatalf("record after the acknowledgement: %+v", rec)
+	}
+	if st, _ := s.Snapshot(box); st.RemovalPending {
+		t.Fatal("the snapshot still reads the removal pending")
+	}
+
+	// A close at the gate clears it.
+	s.Unload("directory", "alice", SourceService)
+	if err := s.RemovalClosed(box); err != nil || readRecord(t, root, "box").RemovalPending {
+		t.Fatalf("RemovalClosed did not clear it (%v)", err)
+	}
+
+	// A new server reads the mark: its first push with values known
+	// carries it, and its acknowledgement clears it.
+	s.Unload("directory", "alice", SourceMachine("m1"))
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if st, _ := s2.Snapshot(box); !st.RemovalPending {
+		t.Fatal("a new server does not read the mark")
+	}
+	s2.Boot(box, false)
+	g, _ := s2.Gate(box)
+	if g.Removal == 0 {
+		t.Fatal("the new server's first push carries no removal")
+	}
+	if err := s2.Removed(box, g.Removal); err != nil || readRecord(t, root, "box").RemovalPending {
+		t.Fatalf("the new server's acknowledgement did not clear it (%v)", err)
 	}
 }

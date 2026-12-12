@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/charliek/shed/internal/gatecred"
 )
 
 // Who is asked (plan 040, section 3.2; plan 042, section 3.4). The Service
@@ -21,11 +23,15 @@ import (
 //	a directory server, remote backend   anyone else     the account service, and nothing else
 //	a directory server, other backends   anyone else     the machine they bound, else the account service
 //
-// The choice is made once per request, where Request calls source. There is
-// no fallback and no switch in flight: a binding cleared after the choice
-// leaves the request not_applicable (the machine source's own read finds
-// none), a bound machine that is not connected is source_offline, and a
-// binding made during a hosted call does not affect that call.
+// The choice is made once per request, where Request calls source, and for
+// a person made again once the request is numbered (plan 048 Z5): another
+// source then (a bind, a move or an unbind while it waited for its slot)
+// ends it not_applicable, nobody asked. There is no fallback and no switch
+// in flight: a binding cleared after the choice leaves the request
+// not_applicable (the machine source's own read finds none), a bound
+// machine that is not connected is source_offline, and a binding made
+// during a hosted call does not affect that call (its gate step is stale:
+// the change made it so).
 
 // The source policies of a user name (plan 042, section 3.1), as
 // SetSourcePolicy's function answers them (config.ServerConfig.SourcePolicy).
@@ -184,15 +190,69 @@ func (s *Service) Policy(user string) string {
 // PolicyServiceOrMachine the machine source when the user has a bound
 // machine at this moment, else the hosted source.
 func (s *Service) source(p Params) Source {
-	switch s.Policy(p.User) {
+	src, _ := s.choose(p.User)
+	return src
+}
+
+// sourceKey names the source a choice made (plan 048 Z5): the account
+// service, or a machine at one binding generation (a move away and back is
+// another), so a choice made again can be compared with it.
+type sourceKey struct {
+	hosted  bool
+	machine string
+	gen     uint64
+}
+
+// gatecred is the key as a gate record names its source
+// (gatecred.SourceService, gatecred.SourceMachine).
+func (k sourceKey) gatecred() string {
+	if k.hosted {
+		return gatecred.SourceService
+	}
+	return gatecred.SourceMachine(k.machine)
+}
+
+// GateSource is r as a gate record names its source (plan 048 Z5):
+// gatecred.SourceService for the account service, gatecred.SourceMachine
+// for a machine, "" for none.
+func (r *RecordSource) GateSource() string {
+	switch {
+	case r == nil:
+		return ""
+	case r.Kind == SourceKindService:
+		return gatecred.SourceService
+	case r.Kind == SourceKindMachine && r.MachineID != "":
+		return gatecred.SourceMachine(r.MachineID)
+	}
+	return ""
+}
+
+// choose is source with its key, from one read of the binding.
+func (s *Service) choose(user string) (Source, sourceKey) {
+	switch s.Policy(user) {
 	case PolicyMachine:
-		return machineSource{s: s}
+		id, gen, _ := s.pin.DeliveryBinding(user)
+		return machineSource{s: s}, sourceKey{machine: id, gen: gen}
 	case PolicyServiceOrMachine:
-		if _, bound := s.pin.DeliveryBound(p.User); bound {
-			return machineSource{s: s}
+		if id, gen, bound := s.pin.DeliveryBinding(user); bound {
+			return machineSource{s: s}, sourceKey{machine: id, gen: gen}
 		}
 	}
-	return hostedSource{s: s}
+	return hostedSource{s: s}, sourceKey{hosted: true}
+}
+
+// SourceOf is who answers a person's requests now, as a gate record names
+// it (gatecred.SourceService, or gatecred.SourceMachine with the bound
+// machine's id): for a directory user whose policy is not PolicyMachine;
+// false for a local user, whose source never changes hands this way (plan
+// 048 Z5). The gate-credential manager compares it with a record's source
+// at start-up.
+func (s *Service) SourceOf(user string) (string, bool) {
+	if s == nil || s.Origin(user) != OriginDirectory || s.Policy(user) == PolicyMachine {
+		return "", false
+	}
+	_, key := s.choose(user)
+	return key.gatecred(), true
 }
 
 // machineSource is the user's pinned machine, over the pin: today's

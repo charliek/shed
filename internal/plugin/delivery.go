@@ -250,6 +250,22 @@ func (r *Registry) DeliveryBound(user string) (delivery.SourceMachine, bool) {
 	return delivery.SourceMachine{MachineID: m.ID, MachineName: m.Name}, true
 }
 
+// DeliveryBinding returns user's bound machine's id and the binding's
+// generation (delivery.Pin), read at one moment: false when the user has no
+// binding or the registry has no source bindings.
+func (r *Registry) DeliveryBinding(user string) (string, uint64, bool) {
+	b := r.pin()
+	if b == nil {
+		return "", 0, false
+	}
+	// One read, as DeliveryBound's.
+	bd, _, ok := b.Bound(user)
+	if !ok {
+		return "", 0, false
+	}
+	return bd.MachineID(), bd.Generation, true
+}
+
 // DeliveryStream returns user's open delivery stream (delivery.Pin): the
 // registered one, while its machine at its generation is still the user's
 // binding and it has not ended.

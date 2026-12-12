@@ -49,7 +49,7 @@ func TestWireGateValues(t *testing.T) {
 	manager := func(t *testing.T) *lifecycle.Manager {
 		dir := t.TempDir()
 		store := gatecred.NewStore(func(string) string { return dir })
-		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 		}}); err != nil {
@@ -156,7 +156,7 @@ func TestWireBackend(t *testing.T) {
 	}}}
 	dir := t.TempDir()
 	store := gatecred.NewStore(func(string) string { return dir })
-	if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {
@@ -232,7 +232,7 @@ func TestRefreshBurstLoadsEveryShed(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 		}}); err != nil {

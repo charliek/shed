@@ -117,7 +117,7 @@ func TestProvisionOfflineIsNotNotAsked(t *testing.T) {
 		t.Fatalf("after a script key's start: github %q", got)
 	}
 
-	seq, err := e.m.Store().Asking(Inc(e.sh), e.boot())
+	seq, err := e.m.Store().Asking(Inc(e.sh), e.boot(), "alice")
 	if err != nil {
 		t.Fatal(err)
 	}

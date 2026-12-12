@@ -70,7 +70,7 @@ func TestAssignFailedHelperPushStopsTheShed(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The credential and its value, as a delivery leaves them.
-			if err := e.c.gcred.Store().Replace(inc, gatecred.Owner{Origin: delivery.OriginLocal}, []gatecred.Meta{{
+			if err := e.c.gcred.Store().Replace(inc, gatecred.Owner{Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 				Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 				Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 			}}); err != nil {
@@ -198,7 +198,7 @@ func TestFailedCreateForgetsItsGateValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	inc := incOf(h.(*vzMetaHandle).meta)
-	if err := c.gcred.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := c.gcred.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {

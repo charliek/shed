@@ -81,6 +81,7 @@ func (noPin) DeliveryBound(string) (delivery.SourceMachine, bool) {
 }
 func (noPin) DeliveryStream(string) (delivery.Stream, bool) { return nil, false }
 func (noPin) DeliveryCurrent(string, string, uint64) bool   { return false }
+func (noPin) DeliveryBinding(string) (string, uint64, bool) { return "", 0, false }
 
 // clientHosted is a Client as the hosted source's handle, with no memory.
 type clientHosted struct{ c *Client }

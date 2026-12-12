@@ -2,8 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -314,5 +317,75 @@ func TestCreateFailsWhenTheGateSeamFails(t *testing.T) {
 	}
 	if len(g.agent.Writes()) != 0 {
 		t.Fatal("stage 1 wrote after the failed seam")
+	}
+}
+
+// TestProvisionRecordsWhoAnswered (plan 048 S0.8, Z5): the record names the
+// source whose answer gave the metadata (here alice's bound machine), the
+// one the start-up compares with the owner's source then.
+func TestProvisionRecordsWhoAnswered(t *testing.T) {
+	g := newGateFixture(t, config.NetworkProfileGated, gateAnswer(false))
+	if err := g.provision(t); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(g.dir, gatecred.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if want := gatecred.SourceMachine(deliverytest.Machine.MachineID); rec.Source != want {
+		t.Fatalf("the record names %q, want %q", rec.Source, want)
+	}
+}
+
+// TestProvisionRacingASourceChange (H6b review, grok 3; re-review, sol
+// 5): a provision whose request is current when GateCredentials begins,
+// with its person's source changing (Unload, which takes no shed lock)
+// just before its replace, fails stale and writes nothing: the record
+// names the source now chosen with its removal pending, its metadata is
+// the earlier delivery's, and no value is loaded.
+func TestProvisionRacingASourceChange(t *testing.T) {
+	g := newGateFixture(t, config.NetworkProfileGated, gateAnswer(false))
+	if err := g.provision(t); err != nil {
+		t.Fatal(err)
+	}
+	g.src.Set("alice", deliverytest.Answer, gateAnswer(true))
+	raced := false
+	beforeGateReplace = func() {
+		raced = true
+		if got, errs := g.store.Unload(delivery.OriginLocal, "alice", gatecred.SourceService); len(got) != 1 || len(errs) != 0 {
+			t.Errorf("Unload = %v, %v", got, errs)
+		}
+	}
+	t.Cleanup(func() { beforeGateReplace = nil })
+	err := g.provision(t)
+	if !raced {
+		t.Fatal("the race was not run")
+	}
+	if !errors.Is(err, gatecred.ErrStale) {
+		t.Fatalf("the replaced source's provision = %v, want stale", err)
+	}
+	data, rerr := os.ReadFile(filepath.Join(g.dir, gatecred.FileName))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var rec struct {
+		Source         string          `json:"source"`
+		RemovalPending bool            `json:"removal_pending"`
+		Credentials    []gatecred.Meta `json:"credentials"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Source != gatecred.SourceService || !rec.RemovalPending || len(rec.Credentials) != 2 {
+		t.Fatalf("the record after the race: source %q, pending %v, %d credentials (want the earlier delivery's 2)", rec.Source, rec.RemovalPending, len(rec.Credentials))
+	}
+	if _, v := g.store.Values(g.inc()); len(v) != 0 {
+		t.Fatalf("%d values loaded from the replaced source", len(v))
 	}
 }

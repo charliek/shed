@@ -71,6 +71,16 @@ type Manager struct {
 	origin  func(user string) string
 	present func(user string) (present, known bool)
 	req     gatecred.Requester
+	// sourceOf is who answers a person now (SetSourceOf), for start-up's
+	// comparison with a record's source (adoptCheck).
+	sourceOf func(user string) (string, bool)
+
+	// hmu guards the source-change hand-offs (source_change.go): handOffs
+	// is the one worker per incarnation (by incKey), and closedFor the
+	// boot in which a hand-off closed the incarnation at its gate.
+	hmu       sync.Mutex
+	handOffs  map[string]*handOffWork
+	closedFor map[string]uint64
 
 	// retry are the waits before each retry of a request that got no
 	// answer (RetryDelays; tests shorten them); closeRetry the waits
@@ -717,6 +727,9 @@ func (m *Manager) Attach(sh *config.Shed) *control.ShedGate {
 		return nil
 	}
 	inc := Inc(sh)
+	// After a server restart, a record whose source is not its owner's now
+	// loses its values before this push reads them (plan 048 Z5).
+	m.adoptCheck(inc)
 	epoch := m.trustEpoch.Load()
 	// The metadata and the values in one read: a delivery's change
 	// (ReplaceAndLoad) between two reads would pair one's rules with the
@@ -737,13 +750,18 @@ func (m *Manager) Attach(sh *config.Shed) *control.ShedGate {
 		m.store.SetWithheld(inc, false)
 	}
 	g := &control.ShedGate{Credentials: gatecred.Credentials(metas), Withheld: withheld}
+	if withheld {
+		// It carries none of the credentials: acknowledged, the gate holds
+		// none of the values a source change took (Pushed).
+		g.Removal = snap.Removal
+	}
 	if len(metas) > 0 {
 		if snap.Loaded {
 			set := &gate.CredentialSet{Values: make([]gate.CredentialValue, 0, len(snap.Values))}
 			for _, v := range snap.Values {
 				set.Values = append(set.Values, gate.CredentialValue{Name: v.Name, Value: gate.Secret(v.Value)})
 			}
-			g.Values, g.Seq = set, snap.Seq
+			g.Values, g.Seq, g.Removal = set, snap.Seq, snap.Removal
 		} else {
 			g.Values = &gate.CredentialSet{Keep: true}
 		}
@@ -966,20 +984,32 @@ func (m *Manager) retryWithhold(inc gatecred.Incarnation) {
 // Pushed takes an acknowledged push that carried g, what Attach gave for
 // sh, with its values (not keep): when they are still the values applied,
 // they are held again (a push of them that failed before no longer
-// counts). One that withheld them (g.Withheld) makes them withheld from
-// now on. The backends call it once the gate applied such a state.
+// counts), and a source change's removal it carries is done
+// (Store.Removed). One that withheld them (g.Withheld) makes them withheld
+// from now on, and also does a removal it carries (it carried none of
+// them). The backends call it once the gate applied such a state.
 func (m *Manager) Pushed(sh *config.Shed, g *control.ShedGate) {
 	if m == nil || sh == nil || g == nil {
 		return
 	}
 	if g.Withheld {
 		m.store.WithheldAcked(Inc(sh))
+		m.removed(sh, g.Removal)
 		return
 	}
 	if g.Values == nil || g.Values.Keep {
 		return
 	}
 	m.store.Pushed(Inc(sh), g.Seq)
+	m.removed(sh, g.Removal)
+}
+
+// removed takes the gate's acknowledgement of a state built with removal
+// (Store.Removed): one with the values known, or one withholding them.
+func (m *Manager) removed(sh *config.Shed, removal uint64) {
+	if err := m.store.Removed(Inc(sh), removal); err != nil {
+		m.logf("Warning: shed %s: its gate took its state without the values of its owner's replaced source, but that could not be recorded (the next push records it): %v", sh.Name, err)
+	}
 }
 
 // Held takes the names the gate holds for sh after a push that asked it
