@@ -1,0 +1,1026 @@
+{
+  "craze-not-held-back": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.craze\",\"provider\":\"api-keys\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".craze/native/providers.toml\",\"mode\":\"0600\",\"content\":\"W2FudGhyb3BpY10KYXBpX2tleSA9ICJzay1hbnQtU0VOVElORUxhbnRocm9waWMwMDAxIgo=\",\"fingerprint\":\"y00eAIEKlqlC3omJF6twy6EN\"},{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[]}",
+    "preview": {
+      "items": [
+        {
+          "base": "home",
+          "fingerprint": "y00eAIEKlqlC3omJF6twy6EN",
+          "kind": "file",
+          "mode": "0600",
+          "name": "api-keys.craze",
+          "provider": "api-keys",
+          "size": 53,
+          "stage": 1,
+          "target": ".craze/native/providers.toml"
+        },
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  },
+  "custom-rule": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}],\"gate\":[{\"name\":\"example-api-key\",\"value\":\"ex-SENTINELexample-0005\",\"rules\":[{\"host\":\"api.example.test\",\"header\":\"x-key\",\"scheme\":\"basic\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "example-api-key",
+          "rules": [
+            {
+              "header": "x-key",
+              "host": "api.example.test",
+              "scheme": "basic"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  },
+  "custom-rule-over-preset": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}],\"gate\":[{\"name\":\"anthropic-api-key\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"rules\":[{\"host\":\"llm.example.test\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "anthropic-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "llm.example.test",
+              "scheme": "bearer"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  },
+  "everything": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"github\",\"provider\":\"github\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".config/gh/hosts.yml\",\"mode\":\"0600\",\"content\":\"Z2l0aHViLmNvbToKICAgIHVzZXJzOgogICAgICAgIGFkYS1leGFtcGxlOgogICAgICAgICAgICBvYXV0aF90b2tlbjogZ2hvX1NFTlRJTkVMdG9rZW4wMDAKICAgIGdpdF9wcm90b2NvbDogaHR0cHMKICAgIG9hdXRoX3Rva2VuOiBnaG9fU0VOVElORUx0b2tlbjAwMAogICAgdXNlcjogYWRhLWV4YW1wbGUK\",\"fingerprint\":\"XoLsr9gOeup_3lMHdxonr4mq\"},{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"},{\"name\":\"git-config\",\"provider\":\"git-config\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".config/git/config\",\"mode\":\"0600\",\"content\":\"IyBXcml0dGVuIGJ5IHNoZWQgZGVsaXZlcnk7IHJlcGxhY2VkIHdob2xlIGF0IGV2ZXJ5IGRlbGl2ZXJ5LgpbY3JlZGVudGlhbCAiaHR0cHM6Ly9naXRodWIuY29tIl0KCWhlbHBlciA9CgloZWxwZXIgPSAhZ2ggYXV0aCBnaXQtY3JlZGVudGlhbApbY3JlZGVudGlhbCAiaHR0cHM6Ly9naXN0LmdpdGh1Yi5jb20iXQoJaGVscGVyID0KCWhlbHBlciA9ICFnaCBhdXRoIGdpdC1jcmVkZW50aWFsCg==\",\"fingerprint\":\"XBnZzOkxzp1tLlvJ8v3DmA4Y\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.gate names MISSING_KEY, which no env file sets; nothing is bound at the gate for it\"},{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}],\"gate\":[{\"name\":\"github\",\"value\":\"gho_SENTINELtoken000\",\"rules\":[{\"host\":\"github.com\",\"header\":\"Authorization\",\"scheme\":\"basic\"},{\"host\":\"gist.github.com\",\"header\":\"Authorization\",\"scheme\":\"basic\"},{\"host\":\"api.github.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"},{\"host\":\"codeload.github.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"},{\"host\":\"uploads.github.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]},{\"name\":\"anthropic-api-key\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"rules\":[{\"host\":\"api.anthropic.com\",\"header\":\"x-api-key\",\"scheme\":\"raw\"}]},{\"name\":\"openai-api-key\",\"value\":\"sk-SENTINELopenai-0002\",\"rules\":[{\"host\":\"api.openai.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]},{\"name\":\"codex-api-key\",\"value\":\"sk-SENTINELcodex-0004\",\"rules\":[{\"host\":\"api.openai.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]},{\"name\":\"example-api-key\",\"value\":\"ex-SENTINELexample-0005\",\"rules\":[{\"host\":\"api.example.test\",\"header\":\"x-key\",\"scheme\":\"raw\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "github",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "github.com",
+              "scheme": "basic"
+            },
+            {
+              "header": "Authorization",
+              "host": "gist.github.com",
+              "scheme": "basic"
+            },
+            {
+              "header": "Authorization",
+              "host": "api.github.com",
+              "scheme": "bearer"
+            },
+            {
+              "header": "Authorization",
+              "host": "codeload.github.com",
+              "scheme": "bearer"
+            },
+            {
+              "header": "Authorization",
+              "host": "uploads.github.com",
+              "scheme": "bearer"
+            }
+          ]
+        },
+        {
+          "name": "anthropic-api-key",
+          "rules": [
+            {
+              "header": "x-api-key",
+              "host": "api.anthropic.com",
+              "scheme": "raw"
+            }
+          ]
+        },
+        {
+          "name": "openai-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "api.openai.com",
+              "scheme": "bearer"
+            }
+          ]
+        },
+        {
+          "name": "codex-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "api.openai.com",
+              "scheme": "bearer"
+            }
+          ]
+        },
+        {
+          "name": "example-api-key",
+          "rules": [
+            {
+              "header": "x-key",
+              "host": "api.example.test",
+              "scheme": "raw"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "base": "home",
+          "fingerprint": "XoLsr9gOeup_3lMHdxonr4mq",
+          "kind": "file",
+          "mode": "0600",
+          "name": "github",
+          "provider": "github",
+          "size": 174,
+          "stage": 1,
+          "target": ".config/gh/hosts.yml"
+        },
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        },
+        {
+          "base": "home",
+          "fingerprint": "XBnZzOkxzp1tLlvJ8v3DmA4Y",
+          "kind": "file",
+          "mode": "0600",
+          "name": "git-config",
+          "provider": "git-config",
+          "size": 223,
+          "stage": 1,
+          "target": ".config/git/config"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.gate names MISSING_KEY, which no env file sets; nothing is bound at the gate for it",
+          "provider": "api-keys"
+        },
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "github",
+          "ran": true,
+          "restricted": false
+        },
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": [
+      "gh auth token --hostname github.com",
+      "gh api user --hostname github.com --jq .login"
+    ]
+  },
+  "everything-preview": {
+    "preview": {
+      "gate": [
+        {
+          "name": "github",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "github.com",
+              "scheme": "basic"
+            },
+            {
+              "header": "Authorization",
+              "host": "gist.github.com",
+              "scheme": "basic"
+            },
+            {
+              "header": "Authorization",
+              "host": "api.github.com",
+              "scheme": "bearer"
+            },
+            {
+              "header": "Authorization",
+              "host": "codeload.github.com",
+              "scheme": "bearer"
+            },
+            {
+              "header": "Authorization",
+              "host": "uploads.github.com",
+              "scheme": "bearer"
+            }
+          ]
+        },
+        {
+          "name": "anthropic-api-key",
+          "rules": [
+            {
+              "header": "x-api-key",
+              "host": "api.anthropic.com",
+              "scheme": "raw"
+            }
+          ]
+        },
+        {
+          "name": "openai-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "api.openai.com",
+              "scheme": "bearer"
+            }
+          ]
+        },
+        {
+          "name": "codex-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "api.openai.com",
+              "scheme": "bearer"
+            }
+          ]
+        },
+        {
+          "name": "example-api-key",
+          "rules": [
+            {
+              "header": "x-key",
+              "host": "api.example.test",
+              "scheme": "raw"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "base": "home",
+          "fingerprint": "XoLsr9gOeup_3lMHdxonr4mq",
+          "kind": "file",
+          "mode": "0600",
+          "name": "github",
+          "provider": "github",
+          "size": 174,
+          "stage": 1,
+          "target": ".config/gh/hosts.yml"
+        },
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        },
+        {
+          "base": "home",
+          "fingerprint": "XBnZzOkxzp1tLlvJ8v3DmA4Y",
+          "kind": "file",
+          "mode": "0600",
+          "name": "git-config",
+          "provider": "git-config",
+          "size": 223,
+          "stage": 1,
+          "target": ".config/git/config"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.gate names MISSING_KEY, which no env file sets; nothing is bound at the gate for it",
+          "provider": "api-keys"
+        },
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "github",
+          "ran": true,
+          "restricted": false
+        },
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": [
+      "gh auth token --hostname github.com",
+      "gh api user --hostname github.com --jq .login"
+    ]
+  },
+  "github-at-gate": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"github\",\"provider\":\"github\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".config/gh/hosts.yml\",\"mode\":\"0600\",\"content\":\"Z2l0aHViLmNvbToKICAgIHVzZXJzOgogICAgICAgIGFkYS1leGFtcGxlOgogICAgICAgICAgICBvYXV0aF90b2tlbjogZ2hvX1NFTlRJTkVMdG9rZW4wMDAKICAgIGdpdF9wcm90b2NvbDogaHR0cHMKICAgIG9hdXRoX3Rva2VuOiBnaG9fU0VOVElORUx0b2tlbjAwMAogICAgdXNlcjogYWRhLWV4YW1wbGUK\",\"fingerprint\":\"XoLsr9gOeup_3lMHdxonr4mq\"},{\"name\":\"git-config\",\"provider\":\"git-config\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".config/git/config\",\"mode\":\"0600\",\"content\":\"IyBXcml0dGVuIGJ5IHNoZWQgZGVsaXZlcnk7IHJlcGxhY2VkIHdob2xlIGF0IGV2ZXJ5IGRlbGl2ZXJ5LgpbY3JlZGVudGlhbCAiaHR0cHM6Ly9naXRodWIuY29tIl0KCWhlbHBlciA9CgloZWxwZXIgPSAhZ2ggYXV0aCBnaXQtY3JlZGVudGlhbApbY3JlZGVudGlhbCAiaHR0cHM6Ly9naXN0LmdpdGh1Yi5jb20iXQoJaGVscGVyID0KCWhlbHBlciA9ICFnaCBhdXRoIGdpdC1jcmVkZW50aWFsCg==\",\"fingerprint\":\"XBnZzOkxzp1tLlvJ8v3DmA4Y\"}],\"problems\":[],\"gate\":[{\"name\":\"github\",\"value\":\"gho_SENTINELtoken000\",\"rules\":[{\"host\":\"github.com\",\"header\":\"Authorization\",\"scheme\":\"basic\"},{\"host\":\"gist.github.com\",\"header\":\"Authorization\",\"scheme\":\"basic\"},{\"host\":\"api.github.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"},{\"host\":\"codeload.github.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"},{\"host\":\"uploads.github.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "github",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "github.com",
+              "scheme": "basic"
+            },
+            {
+              "header": "Authorization",
+              "host": "gist.github.com",
+              "scheme": "basic"
+            },
+            {
+              "header": "Authorization",
+              "host": "api.github.com",
+              "scheme": "bearer"
+            },
+            {
+              "header": "Authorization",
+              "host": "codeload.github.com",
+              "scheme": "bearer"
+            },
+            {
+              "header": "Authorization",
+              "host": "uploads.github.com",
+              "scheme": "bearer"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "base": "home",
+          "fingerprint": "XoLsr9gOeup_3lMHdxonr4mq",
+          "kind": "file",
+          "mode": "0600",
+          "name": "github",
+          "provider": "github",
+          "size": 174,
+          "stage": 1,
+          "target": ".config/gh/hosts.yml"
+        },
+        {
+          "base": "home",
+          "fingerprint": "XBnZzOkxzp1tLlvJ8v3DmA4Y",
+          "kind": "file",
+          "mode": "0600",
+          "name": "git-config",
+          "provider": "git-config",
+          "size": 223,
+          "stage": 1,
+          "target": ".config/git/config"
+        }
+      ],
+      "problems": [],
+      "providers": [
+        {
+          "provider": "github",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": [
+      "gh auth token --hostname github.com",
+      "gh api user --hostname github.com --jq .login"
+    ]
+  },
+  "github-at-gate-no-login": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[],\"problems\":[{\"provider\":\"github\",\"code\":\"command_failed\",\"message\":\"gh api user failed\"}]}",
+    "preview": {
+      "items": [],
+      "problems": [
+        {
+          "code": "command_failed",
+          "message": "gh api user failed",
+          "provider": "github"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "github",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": [
+      "gh auth token --hostname github.com",
+      "gh api user --hostname github.com --jq .login"
+    ]
+  },
+  "github-at-gate-off": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"github\",\"provider\":\"github\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".config/gh/hosts.yml\",\"mode\":\"0600\",\"content\":\"Z2l0aHViLmNvbToKICAgIHVzZXJzOgogICAgICAgIGFkYS1leGFtcGxlOgogICAgICAgICAgICBvYXV0aF90b2tlbjogZ2hvX1NFTlRJTkVMdG9rZW4wMDAKICAgIGdpdF9wcm90b2NvbDogaHR0cHMKICAgIG9hdXRoX3Rva2VuOiBnaG9fU0VOVElORUx0b2tlbjAwMAogICAgdXNlcjogYWRhLWV4YW1wbGUK\",\"fingerprint\":\"XoLsr9gOeup_3lMHdxonr4mq\"},{\"name\":\"git-config\",\"provider\":\"git-config\",\"kind\":\"file\",\"stage\":1,\"base\":\"home\",\"path\":\".config/git/config\",\"mode\":\"0600\",\"content\":\"IyBXcml0dGVuIGJ5IHNoZWQgZGVsaXZlcnk7IHJlcGxhY2VkIHdob2xlIGF0IGV2ZXJ5IGRlbGl2ZXJ5LgpbY3JlZGVudGlhbCAiaHR0cHM6Ly9naXRodWIuY29tIl0KCWhlbHBlciA9CgloZWxwZXIgPSAhZ2ggYXV0aCBnaXQtY3JlZGVudGlhbApbY3JlZGVudGlhbCAiaHR0cHM6Ly9naXN0LmdpdGh1Yi5jb20iXQoJaGVscGVyID0KCWhlbHBlciA9ICFnaCBhdXRoIGdpdC1jcmVkZW50aWFsCg==\",\"fingerprint\":\"XBnZzOkxzp1tLlvJ8v3DmA4Y\"}],\"problems\":[]}",
+    "preview": {
+      "items": [
+        {
+          "base": "home",
+          "fingerprint": "XoLsr9gOeup_3lMHdxonr4mq",
+          "kind": "file",
+          "mode": "0600",
+          "name": "github",
+          "provider": "github",
+          "size": 174,
+          "stage": 1,
+          "target": ".config/gh/hosts.yml"
+        },
+        {
+          "base": "home",
+          "fingerprint": "XBnZzOkxzp1tLlvJ8v3DmA4Y",
+          "kind": "file",
+          "mode": "0600",
+          "name": "git-config",
+          "provider": "git-config",
+          "size": 223,
+          "stage": 1,
+          "target": ".config/git/config"
+        }
+      ],
+      "problems": [],
+      "providers": [
+        {
+          "provider": "github",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": [
+      "gh auth token --hostname github.com",
+      "gh api user --hostname github.com --jq .login"
+    ]
+  },
+  "missing-variable": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.gate names MISSING_KEY, which no env file sets; nothing is bound at the gate for it\"},{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}]}",
+    "preview": {
+      "items": [
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.gate names MISSING_KEY, which no env file sets; nothing is bound at the gate for it",
+          "provider": "api-keys"
+        },
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  },
+  "preset-anthropic": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}],\"gate\":[{\"name\":\"anthropic-api-key\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"rules\":[{\"host\":\"api.anthropic.com\",\"header\":\"x-api-key\",\"scheme\":\"raw\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "anthropic-api-key",
+          "rules": [
+            {
+              "header": "x-api-key",
+              "host": "api.anthropic.com",
+              "scheme": "raw"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  },
+  "preset-codex": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}],\"gate\":[{\"name\":\"codex-api-key\",\"value\":\"sk-SENTINELcodex-0004\",\"rules\":[{\"host\":\"api.openai.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "codex-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "api.openai.com",
+              "scheme": "bearer"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  },
+  "preset-openai": {
+    "answer": "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[{\"name\":\"api-keys.anthropic_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"ANTHROPIC_API_KEY\",\"value\":\"sk-ant-SENTINELanthropic0001\",\"fingerprint\":\"dO8jmT5PVlGbc5L8W10vv95z\"},{\"name\":\"api-keys.openai_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"OPENAI_API_KEY\",\"value\":\"sk-SENTINELopenai-0002\",\"fingerprint\":\"bZwp2bj-uAEHaQacg4Dmr7l4\"},{\"name\":\"api-keys.codex_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"CODEX_API_KEY\",\"value\":\"sk-SENTINELcodex-0004\",\"fingerprint\":\"X8EVJqniwJ33jN7fpEs-W9Nt\"},{\"name\":\"api-keys.example_api_key\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"EXAMPLE_API_KEY\",\"value\":\"ex-SENTINELexample-0005\",\"fingerprint\":\"X2-EllhD5Andhbi8puu4Zje6\"},{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"CSS3V8kB3gcZRH684IniCSd3\"}],\"problems\":[{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables\"}],\"gate\":[{\"name\":\"openai-api-key\",\"value\":\"sk-SENTINELopenai-0002\",\"rules\":[{\"host\":\"api.openai.com\",\"header\":\"Authorization\",\"scheme\":\"bearer\"}]}]}",
+    "preview": {
+      "gate": [
+        {
+          "name": "openai-api-key",
+          "rules": [
+            {
+              "header": "Authorization",
+              "host": "api.openai.com",
+              "scheme": "bearer"
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "fingerprint": "dO8jmT5PVlGbc5L8W10vv95z",
+          "kind": "env",
+          "name": "api-keys.anthropic_api_key",
+          "provider": "api-keys",
+          "size": 28,
+          "stage": 1,
+          "target": "ANTHROPIC_API_KEY"
+        },
+        {
+          "fingerprint": "bZwp2bj-uAEHaQacg4Dmr7l4",
+          "kind": "env",
+          "name": "api-keys.openai_api_key",
+          "provider": "api-keys",
+          "size": 22,
+          "stage": 1,
+          "target": "OPENAI_API_KEY"
+        },
+        {
+          "fingerprint": "X8EVJqniwJ33jN7fpEs-W9Nt",
+          "kind": "env",
+          "name": "api-keys.codex_api_key",
+          "provider": "api-keys",
+          "size": 21,
+          "stage": 1,
+          "target": "CODEX_API_KEY"
+        },
+        {
+          "fingerprint": "X2-EllhD5Andhbi8puu4Zje6",
+          "kind": "env",
+          "name": "api-keys.example_api_key",
+          "provider": "api-keys",
+          "size": 23,
+          "stage": 1,
+          "target": "EXAMPLE_API_KEY"
+        },
+        {
+          "fingerprint": "CSS3V8kB3gcZRH684IniCSd3",
+          "kind": "env",
+          "name": "api-keys.plain",
+          "provider": "api-keys",
+          "size": 14,
+          "stage": 1,
+          "target": "PLAIN"
+        }
+      ],
+      "problems": [
+        {
+          "code": "missing_input",
+          "message": "api-keys.craze was left out: keys are held at the gate; craze in the shed takes them from the variables",
+          "provider": "api-keys"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "api-keys",
+          "ran": true,
+          "restricted": false
+        }
+      ]
+    },
+    "ran": []
+  }
+}

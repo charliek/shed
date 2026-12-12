@@ -45,6 +45,7 @@ mod describe;
 pub mod api_keys;
 pub mod envsecrets;
 pub mod files;
+pub mod gate;
 pub mod github;
 pub mod plugin;
 mod render;
