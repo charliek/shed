@@ -6348,17 +6348,33 @@ except Exception:
             .collect()
     }
 
-    /// A bridge to `name` that spawns `ssh` and scratches inside the test's own
-    /// directory.
+    /// A bridge to `name`, made unique to this process and this call
+    /// (`<name>-<pid>-<n>`), that spawns `ssh` and scratches inside the test's
+    /// own directory.
     ///
     /// The scratch parent is short, and ours: roost length-checks the whole
     /// `<parent>/<leaf>/bridge.sock` against `sun_path`, and sweeping a shared
     /// /tmp would meet other tests' leftovers. The empty [`SshConfigPaths`] is
     /// the same isolation for the config — a developer's own `~/.ssh/config`
     /// must not reach the fake ssh.
+    ///
+    /// **The name is unique here, not at each caller.** roost's `open` sweeps
+    /// `/tmp` for every `roost-ssh-<host>-*` directory and refuses when one
+    /// from another process still answers ("another Roost is connected to
+    /// …"), or deletes it as stale while that process is still binding it. Two
+    /// runs of this suite at once — a gate's loop beside another — each held a
+    /// bridge to the same fixed name (`mini-late`), and one of them failed its
+    /// first `ensure` (item 12). The caller's word stays a prefix, so a message
+    /// that names the machine still contains it.
     fn faked_bridge(name: &str, ssh: PathBuf) -> SshBridge {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         SshBridge::new(
-            &entry(name),
+            &entry(&name),
             SshBridgeOptions {
                 ssh_bin: Some(ssh),
                 // NOT the per-test tempdir: on macOS that is
@@ -6394,8 +6410,9 @@ except Exception:
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("ssh.log");
         let ssh = write_fake_ssh(dir.path(), fake.socket_path(), &log);
-        // Per-run unique, so not even a `mini-bridge` alias on this box collides.
-        let bridge = faked_bridge(&format!("mini-bridge-{}", std::process::id()), ssh);
+        // Unique per run ([`faked_bridge`]), so not even a `mini-bridge` alias
+        // on this box collides.
+        let bridge = faked_bridge("mini-bridge", ssh);
 
         let first = bridge.ensure().await.expect("the tunnel establishes");
         let RoostEndpoint::Unix(first_socket) = first.clone() else {
@@ -6964,6 +6981,40 @@ except Exception:
         watcher.stop();
     }
 
+    /// **Another process's live bridge to the same name does not refuse a
+    /// faked bridge** (item 12). Stands up what a second run of this suite
+    /// leaves in `/tmp` — a `roost-ssh-<name>-<another pid>-0` directory whose
+    /// `bridge.sock` answers — and establishes a [`faked_bridge`] to that
+    /// name. roost refuses a host with such a directory ("another Roost is
+    /// connected to …"); the bridge's own name is unique to this process, so
+    /// it is never that host.
+    #[tokio::test]
+    async fn a_faked_bridge_is_not_refused_by_another_processs_bridge_to_its_name() {
+        let fake = FakeRoost::start().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("ssh.log");
+        let ssh = write_fake_ssh(dir.path(), fake.socket_path(), &log);
+        let name = "squatted";
+        // Another process's: a pid that is not ours, so roost probes it.
+        let other = std::process::id().wrapping_add(1);
+        let squat = ScratchDir(PathBuf::from(format!("/tmp/roost-ssh-{name}-{other}-0")));
+        let _ = std::fs::remove_dir_all(&squat.0);
+        std::fs::create_dir(&squat.0).expect("the other process's scratch directory");
+        let listener =
+            tokio::net::UnixListener::bind(squat.0.join("bridge.sock")).expect("its bridge socket");
+        let answering = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        let bridge = faked_bridge(name, ssh);
+        let ensured = bridge.ensure().await;
+        answering.abort();
+        bridge.shutdown().await;
+        ensured.expect("a faked bridge was refused for another process's bridge to its name");
+    }
+
     /// **A one-shot to a host with no session says so** (plan 030, #351),
     /// through a real [`SshTunnel`] whose far side refuses every connection the
     /// way a host with `roost-session` installed and not running does. The
@@ -6980,7 +7031,7 @@ except Exception:
         let ssh = write_fake_ssh(dir.path(), fake.socket_path(), &log);
         // The warm-up still succeeds: only the per-connection execs refuse.
         std::fs::write(no_session_marker(dir.path()), "").expect("the marker");
-        let bridge = faked_bridge(&format!("mini-oneshot-{}", std::process::id()), ssh);
+        let bridge = faked_bridge("mini-oneshot", ssh);
 
         let open = tab_open(&bridge, TabOpenParams::default())
             .await
