@@ -220,14 +220,18 @@ WORLD_CODE_FILES = ("control/codes",)
 # (internal/directory/refserver/deliveries.go DeliveryCallLine), and a token
 # request for the delivery scope as TOKEN_REQUEST_DELIVERY_SCOPE.
 DELIVERY_CALL = "delivery call"
+# Logged once for every call whose body is a request, just after the parse,
+# with its reason and its shed's id (refserver DeliveryRequestLine): how a
+# case matches the requests a shed caused.
+DELIVERY_REQUEST = "delivery request reason={reason} shed={shed}"
 TOKEN_REQUEST_DELIVERY_SCOPE = 'token request: scope="deliveries:request"'
 # A person's entry in deliveries.json that says the service has no source
 # for them (404 NO_SOURCE); a person missing from the file has none either.
 NO_SOURCE = "NO_SOURCE"
 # The modes of an entry (refserver ModeAnswer ... ModeBody) and the members
 # an entry may carry (refserver Delivery).
-DELIVERY_MODES = ("", "silent", "late", "status", "oversize", "truncated", "echo", "body")
-DELIVERY_MEMBERS = frozenset({"mode", "items", "problems", "status", "headers", "body", "text", "body_base64"})
+DELIVERY_MODES = ("", "silent", "late", "status", "oversize", "truncated", "echo", "echo_gate", "body")
+DELIVERY_MEMBERS = frozenset({"mode", "items", "problems", "gate", "status", "headers", "body", "text", "body_base64"})
 # The shed-server's line for each hosted request it sends
 # (internal/delivery/hosted.go hostedSource.Ask); the shed's name follows.
 ASKING_THE_SERVICE = "asking the account service"
@@ -888,10 +892,19 @@ def has_option(argv: Sequence[str], flag: str, value: str) -> bool:
 # ----------------------------------------------------------------------------
 
 
-def delivery_answer(items: Sequence[Mapping], problems: Sequence[Mapping] = ()) -> dict:
+def delivery_answer(items: Sequence[Mapping], problems: Sequence[Mapping] = (),
+                    gate: Optional[Sequence[Mapping]] = None) -> dict:
     """An entry answering 200 with these canned items and problems (the
-    service substitutes the request's id)."""
-    return {"items": [dict(i) for i in items], "problems": [dict(p) for p in problems]}
+    service substitutes the request's id), and, when `gate` is given, these
+    gate credentials (`{name, value, rules}`). The service answers in the
+    request's version: a version 3 create or provision of a gated shed
+    (firecracker, vz) carries the gate credentials beside the items, a
+    version 3 start or refresh carries them alone (`gate: []` when there are
+    none or the shed is on remote), and a version 2 answer never has them."""
+    d = {"items": [dict(i) for i in items], "problems": [dict(p) for p in problems]}
+    if gate is not None:
+        d["gate"] = [dict(c) for c in gate]
+    return d
 
 
 def delivery_status(status: int, code: Optional[str] = None, message: str = "error",
@@ -931,7 +944,7 @@ def delivery_problems(entry) -> list[str]:
     mode = entry.get("mode", "")
     if mode not in DELIVERY_MODES:
         problems.append(f"mode {mode!r} is not one of {DELIVERY_MODES}")
-    for k in ("items", "problems"):
+    for k in ("items", "problems", "gate"):
         if k in entry and not isinstance(entry[k], list):
             problems.append(f"{k} is not a list")
     if mode == "status" and not (isinstance(entry.get("status"), int) and 100 <= entry["status"] <= 599):
@@ -946,15 +959,18 @@ def delivery_problems(entry) -> list[str]:
 
 def may_be_accepted(entry) -> bool:
     """Whether the server could accept what this entry answers, and so have
-    the shed's agent write a bundle. Conservative: only NO_SOURCE (404),
-    silence, and a status or body mode whose status is 300 to 599 are sure
-    never to end in a 2xx. Everything else may: canned items and a late
-    answer; an echo, an oversize body, a truncated body (its status is 200)
-    and a fixture body, refused only by the server's own checks, which a
-    case may be testing; and a 1xx status, after which Go's server sends a
-    200 with the body."""
+    the shed's agent write a bundle (or its gate take a value). Conservative:
+    only NO_SOURCE (404), silence, and a status or body mode whose status is
+    300 to 599 are sure never to end in a 2xx. Everything else may: canned
+    items and a late answer; an echo, an oversize body, a truncated body
+    (its status is 200) and a fixture body, refused only by the server's own
+    checks, which a case may be testing; a 1xx status, after which Go's
+    server sends a 200 with the body; and any entry that holds a gate value,
+    whatever its mode."""
     if entry == NO_SOURCE:
         return False
+    if entry.get("gate"):
+        return True
     mode = entry.get("mode", "")
     if mode == "silent":
         return False
@@ -1030,7 +1046,9 @@ class DeliveriesControl:
         self.control, self._log, self.local = Path(control), log, local
 
     def set(self, entries: Mapping[str, object]) -> None:
-        """Serve `entries` (user name to entry) from the next call on."""
+        """Serve `entries` (user name to entry, an entry's `gate` its gate
+        credentials: `delivery_answer(..., gate=...)`) from the next call
+        on."""
         if self.local:
             risky = sorted(u for u, e in entries.items() if may_be_accepted(e))
             if risky:
@@ -1064,6 +1082,13 @@ class DeliveriesControl:
     def calls(self) -> int:
         """The POST /v1/deliveries the service has had."""
         return count_lines(self._log(), DELIVERY_CALL)
+
+    def requests(self, shed: str) -> list[str]:
+        """The reasons of the requests the service has parsed for the shed
+        with this id, in order (`DELIVERY_REQUEST`)."""
+        pattern = re.compile(re.escape(DELIVERY_REQUEST).replace(r"\{reason\}", "([a-z]+)").replace(
+            r"\{shed\}", re.escape(shed)) + "$")
+        return [m.group(1) for m in (pattern.search(ln) for ln in self._log().splitlines()) if m]
 
     def token_requests(self) -> int:
         """The token requests for the delivery scope it has had."""

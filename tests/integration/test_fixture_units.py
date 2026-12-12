@@ -5817,7 +5817,10 @@ def test_the_delivery_words_match_the_servers():
     dlv_go = (root / "internal" / "directory" / "refserver" / "deliveries.go").read_text()
     assert f'DeliveryCallLine = "{dfx.DELIVERY_CALL}"' in dlv_go
     assert 's.logf("%s", DeliveryCallLine)' in dlv_go
-    modes = re.findall(r'^\tMode[A-Za-z]+ = "([a-z]*)"$', dlv_go, re.MULTILINE)
+    request_line = dfx.DELIVERY_REQUEST.format(reason="%s", shed="%s")
+    assert f'DeliveryRequestLine = "{request_line}"' in dlv_go
+    assert "s.logf(DeliveryRequestLine, req.reason, req.shedID)" in dlv_go
+    modes = re.findall(r'^\tMode[A-Za-z]+ = "([a-z_]*)"$', dlv_go, re.MULTILINE)
     assert sorted(modes) == sorted(dfx.DELIVERY_MODES)
     m = re.search(r"^type Delivery struct \{\n(.*?)^\}", dlv_go, re.MULTILINE | re.DOTALL)
     assert m and set(re.findall(r'json:"([a-z_0-9]+)', m.group(1))) == dfx.DELIVERY_MEMBERS
@@ -5938,6 +5941,12 @@ def test_bindings_entry_refuses_what_is_not_a_version_2_record(text, match):
 def test_delivery_entries_and_the_document():
     items = [{"name": "k"}]
     assert dfx.delivery_answer(items, [{"code": "x"}]) == {"items": items, "problems": [{"code": "x"}]}
+    gate = [{"name": "example-model-key", "value": "v", "rules": [{"host": "api.example.test", "header": "x-api-key",
+                                                                    "scheme": "raw"}]}]
+    assert dfx.delivery_answer(items, gate=gate) == {"items": items, "problems": [], "gate": gate}
+    assert dfx.delivery_answer([], gate=[]) == {"items": [], "problems": [], "gate": []}
+    assert dfx.delivery_problems(dfx.delivery_answer(items, gate=gate)) == []
+    assert dfx.delivery_problems({"mode": "echo_gate"}) == []
     assert dfx.delivery_status(500, "INTERNAL", "boom") == {
         "mode": "status", "status": 500, "body": {"error": {"code": "INTERNAL", "message": "boom"}}}
     assert dfx.delivery_status(418, text="") == {"mode": "status", "status": 418, "text": ""}
@@ -5948,7 +5957,7 @@ def test_delivery_entries_and_the_document():
     doc = json.loads(dfx.deliveries_document({"ada": dfx.NO_SOURCE, "bob": {"mode": "silent"}}))
     assert doc == {"ada": "NO_SOURCE", "bob": {"mode": "silent"}}
     for bad in ("no_source", 3, {"mode": "loud"}, {"items": {}}, {"mode": "status"}, {"mode": "status", "status": 99},
-                {"extra": 1}, {"mode": "body", "body_base64": "!!"}):
+                {"extra": 1}, {"mode": "body", "body_base64": "!!"}, {"gate": {}}, {"gate": "x"}):
         assert dfx.delivery_problems(bad), bad
         with pytest.raises(ValueError, match="would refuse"):
             dfx.deliveries_document({"ada": bad})
@@ -5957,12 +5966,18 @@ def test_delivery_entries_and_the_document():
 def test_what_could_be_accepted():
     safe = [dfx.NO_SOURCE, {"mode": "silent"}, dfx.delivery_status(500, "INTERNAL"),
             dfx.delivery_status(404, "NO_SOURCE"), dfx.delivery_status(302, headers={"Location": "x"}),
-            dfx.delivery_status(599), dfx.delivery_body(b"{}", 422)]
+            dfx.delivery_status(599), dfx.delivery_body(b"{}", 422),
+            # An empty gate holds no value: the mode decides.
+            {**dfx.delivery_status(503, "UNAVAILABLE"), "gate": []}]
     risky = [dfx.delivery_answer([]), {"mode": "late"}, {"mode": "echo"}, {"mode": "oversize"},
              {"mode": "truncated", "items": [{"name": "k"}]}, dfx.delivery_body(b"{}"),
              {"mode": "body", "body_base64": ""}, dfx.delivery_status(200, text="{}"),
              {"mode": "status", "status": 200}, dfx.delivery_status(204), dfx.delivery_status(103),
-             dfx.delivery_status(100, text="{}"), dfx.delivery_body(b"{}", 101)]
+             dfx.delivery_status(100, text="{}"), dfx.delivery_body(b"{}", 101), {"mode": "echo_gate"},
+             # A gate value may be taken, whatever the mode around it.
+             dfx.delivery_answer([], gate=[{"name": "k"}]),
+             {**dfx.delivery_status(500, "INTERNAL"), "gate": [{"name": "k"}]},
+             {"mode": "silent", "gate": [{"name": "k"}]}]
     assert [dfx.may_be_accepted(e) for e in safe] == [False] * len(safe)
     assert [dfx.may_be_accepted(e) for e in risky] == [True] * len(risky)
 
@@ -5974,6 +5989,15 @@ def test_the_deliveries_control_files_and_the_local_guard(tmp_path):
            "2026/11/25 10:00:02 delivery call", "2026/11/25 10:00:02 deliveries refused: x"]
     local = dfx.DeliveriesControl(tmp_path, lambda: "\n".join(log), local=True)
     assert local.counts() == (2, 1)
+    log += ["2026/11/25 10:00:03 delivery request reason=refresh shed=q6c3",
+            "2026/11/25 10:00:04 delivery request reason=start shed=q6c3x",
+            "2026/11/25 10:00:05 delivery request reason=create shed=q6c3",
+            "2026/11/25 10:00:06 delivery call"]
+    assert local.requests("q6c3") == ["refresh", "create"]
+    assert local.requests("q6c3x") == ["start"]
+    assert local.requests("q6c") == []
+    with pytest.raises(ValueError, match="local harness"):
+        local.set({"ada": {**dfx.delivery_status(500, "INTERNAL"), "gate": [{"name": "k"}]}})
     with pytest.raises(ValueError, match="local harness"):
         local.set({"ada": dfx.NO_SOURCE, "bob": dfx.delivery_answer([])})
     assert not (tmp_path / "deliveries.json").exists(), "a refused set wrote the file"

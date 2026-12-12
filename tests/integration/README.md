@@ -1018,9 +1018,11 @@ instead of the service, until `shed source unbind` (plan 042); on the
 remote backend the service answers and nothing else can. The account service is the directory contract's
 reference server, told what to answer through its control directory
 (`fixtures/directory.py: DeliveriesControl`): `deliveries.json` (per person:
-canned items, `NO_SOURCE`, or a failure mode), `no-deliveries` (the servers
-that may not ask) and `outage`. It logs one `delivery call` line per call,
-which the cases count with its token-request lines.
+canned items and gate credentials, `NO_SOURCE`, or a failure mode),
+`no-deliveries` (the servers that may not ask) and `outage`. It logs one
+`delivery call` line per call, which the cases count with its token-request
+lines, and one `delivery request reason=<reason> shed=<id>` line per request
+it parses (`DeliveriesControl.requests`).
 
 The module has two halves, split by whether a case writes into a shed:
 

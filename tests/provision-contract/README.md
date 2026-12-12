@@ -69,11 +69,12 @@ These are Go tests, not a pytest suite:
   every reply of `v3/fixtures/hosted/replies/` at the server's hosted
   client and classifies it (the replies that need the server to send
   version 3 are listed as pending there until it does).
-- `go test ./internal/directory/refserver/` runs every hosted exchange
-  against the reference account service (`make directory-ref`), which can
-  also be told to send every call reply of `hosted/replies/` (its control
-  file `deliveries.json`). It reads `v2/`'s until the reference service
-  speaks version 3.
+- `go test ./internal/directory/refserver/` runs every hosted exchange of
+  `v3/` against the reference account service (`make directory-ref`), which
+  can also be told to send every call reply of `hosted/replies/` (its
+  control file `deliveries.json`). It takes requests of version 3 and, until
+  the server sends version 3, version 2, and answers in the request's
+  version.
 - `cargo test -p shed-provision` (in `crates/`) holds the Rust side to the
   same fixtures, rule for rule.
 - `UPDATE_CONTRACT=1 go test ./internal/delivery/ -run 'Manifest|Corpus'`
