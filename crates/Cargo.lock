@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "shed-app"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "shed-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "shed-craze"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "shed-desktop-core"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "shed-lane"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "shed-provision"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "shed-provision-providers"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "shed-roost"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "shed-source"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "shedctl"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
