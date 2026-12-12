@@ -358,6 +358,8 @@ type recoveryRequester struct {
 	sent []string
 }
 
+func (*recoveryRequester) Periodic(string, string) bool { return false }
+
 func (r *recoveryRequester) RequestValues(_ context.Context, q gatecred.ValuesRequest) error {
 	r.mu.Lock()
 	r.sent = append(r.sent, q.Reason)

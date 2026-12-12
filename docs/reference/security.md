@@ -1449,6 +1449,5 @@ Also not built yet (see the [Roadmap](../ROADMAP.md)):
   client is revoked as a whole.
 - **Running Firecracker under its `jailer`** (chroot, namespaces, privilege
   drop).
-- **Credentials at the gate** for the account service as a source, for
-  service clients, and for credential plugins; git over SSH, AWS signing and
+- **Credentials at the gate** for service clients and for credential plugins; git over SSH, AWS signing and
   query-parameter keys; a CA name-constraint and a rotation command.

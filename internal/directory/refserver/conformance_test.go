@@ -489,14 +489,17 @@ func (s *scenario) before(steps []map[string]json.RawMessage) {
 				if !s.hosted {
 					s.t.Fatalf("the set-up step %q is the provision contract's, not this one's", name)
 				}
+				if name == "sources.set" {
+					who, gate := s.sourcesSet(raw)
+					s.in.mu.Lock()
+					s.in.sources[who] = Delivery{Items: s.canned, Gate: gate}
+					s.in.mu.Unlock()
+					continue
+				}
 				var who string
 				mustDecode(s.t, raw, &who)
 				s.in.mu.Lock()
-				if name == "sources.set" {
-					s.in.sources[who] = Delivery{Items: s.canned}
-				} else {
-					s.in.denied[s.serverID(who)] = true
-				}
+				s.in.denied[s.serverID(who)] = true
 				s.in.mu.Unlock()
 			case "limits.exhaust":
 				var kind string

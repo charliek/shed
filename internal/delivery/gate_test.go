@@ -81,7 +81,7 @@ func TestSubstitution(t *testing.T) {
 		envItem("plain", "PLAIN", "nothing-here"),
 	}, nil, []map[string]any{gateCred("github", tok), gateCred("model", key)})
 	known := "shedgate_abcdefghijklmnopqrstuvwxyz234567"
-	a, r := delivery.JudgeAnswer(body, v3Request(), map[string]string{"github": known, "gone": "shedgate_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"})
+	a, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(map[string]string{"github": known, "gone": "shedgate_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}, true, false))
 	if r != nil {
 		t.Fatal(r)
 	}
@@ -99,7 +99,7 @@ func TestSubstitution(t *testing.T) {
 		t.Fatal("the gate member's values changed")
 	}
 	// A second judgement with no placeholders makes fresh, distinct ones.
-	b, r := delivery.JudgeAnswer(body, v3Request(), nil)
+	b, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false))
 	if r != nil {
 		t.Fatal(r)
 	}
@@ -216,7 +216,7 @@ func TestLeftoverEveryFormAndPlace(t *testing.T) {
 				continue // replaced by the substitution: no leftover (TestSubstitution)
 			}
 			t.Run(p.where+"/"+name, func(t *testing.T) {
-				_, r := delivery.JudgeAnswer(p.body(text), v3Request(), nil)
+				_, r := delivery.JudgeFor(p.body(text), v3Request(), delivery.JudgeForOptions(nil, true, false))
 				if r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != p.where {
 					t.Fatalf("got %v, want gate_value_in_item at %s", r, p.where)
 				}
@@ -258,7 +258,7 @@ func TestLeftoverEveryFormAndPlace(t *testing.T) {
 	}
 	for i, c := range narrow {
 		t.Run(fmt.Sprintf("%s/%d", c.where, i), func(t *testing.T) {
-			_, r := delivery.JudgeAnswer(gateBody(t, c.items, c.problems, []map[string]any{gateCred("leak", c.value)}), v3Request(), nil)
+			_, r := delivery.JudgeFor(gateBody(t, c.items, c.problems, []map[string]any{gateCred("leak", c.value)}), v3Request(), delivery.JudgeForOptions(nil, true, false))
 			if r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != c.where {
 				t.Fatalf("got %v, want gate_value_in_item at %s", r, c.where)
 			}
@@ -278,7 +278,7 @@ func TestLeftoverOrder(t *testing.T) {
 		fileItem("b", ".config/b", []byte(hex.EncodeToString([]byte(v)))),
 		envItem("c", "C", base64.StdEncoding.EncodeToString([]byte(v))),
 	}, nil, []map[string]any{gateCred("k", v)})
-	_, r := delivery.JudgeAnswer(body, v3Request(), nil)
+	_, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false))
 	if r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != "items[1].content" {
 		t.Fatalf("got %v", r)
 	}
@@ -291,14 +291,14 @@ func TestLeftoverOrder(t *testing.T) {
 		envItem("e", "E", hex.EncodeToString([]byte(a16))),
 		fileItem("big", ".config/big", []byte(strings.Repeat(a16, 409216/16))),
 	}, nil, []map[string]any{gateCred("a16", a16)})
-	if _, r := delivery.JudgeAnswer(body, v3Request(), nil); r == nil || r.Rule != delivery.RuleFileTooLarge || r.Where != "items[1].content" {
+	if _, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleFileTooLarge || r.Where != "items[1].content" {
 		t.Fatalf("size then leftover: got %v", r)
 	}
 	body = gateBody(t, []map[string]any{
 		fileItem("f", ".config/f", []byte(hex.EncodeToString([]byte(a16)))),
 		envItem("e", "E", strings.Repeat(a16, 3200/16)),
 	}, nil, []map[string]any{gateCred("a16", a16)})
-	if _, r := delivery.JudgeAnswer(body, v3Request(), nil); r == nil || r.Rule != delivery.RuleValueTooLong || r.Where != "items[1].value" {
+	if _, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleValueTooLong || r.Where != "items[1].value" {
 		t.Fatalf("value size then leftover: got %v", r)
 	}
 	// With the sizes in bounds, the same leftover is found.
@@ -306,7 +306,7 @@ func TestLeftoverOrder(t *testing.T) {
 		fileItem("f", ".config/f", []byte(hex.EncodeToString([]byte(a16)))),
 		envItem("e", "E", a16),
 	}, nil, []map[string]any{gateCred("a16", a16)})
-	if _, r := delivery.JudgeAnswer(body, v3Request(), nil); r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != "items[0].content" {
+	if _, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != "items[0].content" {
 		t.Fatalf("leftover: got %v", r)
 	}
 }
@@ -318,17 +318,17 @@ func TestGateRulesOnVersion2(t *testing.T) {
 	v2 := v3Request()
 	v2.Version = delivery.Version
 	withGate := strings.Replace(string(gateBody(t, nil, nil, []map[string]any{gateCred("k", "fixture-value-0123456789")})), `"version":3`, `"version":2`, 1)
-	if _, r := delivery.JudgeAnswer([]byte(withGate), v2, nil); r == nil || r.Rule != delivery.RuleUnknownMember {
+	if _, r := delivery.JudgeFor([]byte(withGate), v2, delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnknownMember {
 		t.Fatalf("gate on v2: %v", r)
 	}
-	if _, r := delivery.JudgeAnswer(gateBody(t, nil, nil, nil), v2, nil); r == nil || r.Rule != delivery.RuleUnsupportedVer {
+	if _, r := delivery.JudgeFor(gateBody(t, nil, nil, nil), v2, delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
 		t.Fatalf("version 3 to v2: %v", r)
 	}
 	plain := strings.Replace(string(gateBody(t, nil, nil, nil)), `"version":3`, `"version":2`, 1)
-	if _, r := delivery.JudgeAnswer([]byte(plain), v3Request(), nil); r == nil || r.Rule != delivery.RuleUnsupportedVer {
+	if _, r := delivery.JudgeFor([]byte(plain), v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
 		t.Fatalf("version 2 to v3: %v", r)
 	}
-	if a, r := delivery.JudgeAnswer([]byte(plain), v2, nil); r != nil || a.Gate != nil || a.Version != 2 {
+	if a, r := delivery.JudgeFor([]byte(plain), v2, delivery.JudgeForOptions(nil, true, false)); r != nil || a.Gate != nil || a.Version != 2 {
 		t.Fatalf("version 2 to v2: %v %+v", r, a)
 	}
 }
@@ -367,7 +367,7 @@ func newValuesFixture(t *testing.T, version int, answer func(*delivery.Request) 
 	return f
 }
 
-func valuesRequest(reason string, names []string, apply func(context.Context, []gatecred.Value) error) gatecred.ValuesRequest {
+func valuesRequest(reason string, names []string, apply func(context.Context, []gatecred.Value, []string, []string) error) gatecred.ValuesRequest {
 	return gatecred.ValuesRequest{
 		Shed: gatecred.Incarnation{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
 		ID:   "boxid", User: "alice", Origin: delivery.OriginLocal, Reason: reason, Seq: 1, Credentials: storedMetas(names...), Apply: apply,
@@ -442,8 +442,9 @@ func TestValuesRequestStartAndRefresh(t *testing.T) {
 			logs := captureLog(t)
 			f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
 			var got []gatecred.Value
-			err := f.req.RequestValues(context.Background(), valuesRequest(reason, []string{"github", "model"}, func(_ context.Context, v []gatecred.Value) error {
-				got = v
+			var reasons [][]string
+			err := f.req.RequestValues(context.Background(), valuesRequest(reason, []string{"github", "model"}, func(_ context.Context, v []gatecred.Value, absent, changed []string) error {
+				got, reasons = v, [][]string{absent, changed}
 				return nil
 			}))
 			if err != nil {
@@ -459,6 +460,9 @@ func TestValuesRequestStartAndRefresh(t *testing.T) {
 			}
 			if !slices.Equal(names, []string{"github", "model"}) || string(got[0].Value) != "ghp_FixtureTokenNotACredential0001" {
 				t.Fatalf("applied %v", names)
+			}
+			if reasons[0] != nil || reasons[1] != nil {
+				t.Fatalf("absent %v changed %v for an answer with every name, bound alike", reasons[0], reasons[1])
 			}
 			if strings.Contains(logs.String(), itemSentinel) || strings.Contains(logs.String(), "ghp_Fixture") {
 				t.Fatalf("the log holds an item body or a value: %q", logs.String())
@@ -478,17 +482,24 @@ func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
 	logs := captureLog(t)
 	f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
 	var got []gatecred.Value
-	r := valuesRequest(gatecred.ReasonRefresh, []string{"github", "model"}, func(_ context.Context, v []gatecred.Value) error {
-		got = v
+	var absent, changed []string
+	r := valuesRequest(gatecred.ReasonRefresh, []string{"github", "model", "gone"}, func(_ context.Context, v []gatecred.Value, a, c []string) error {
+		got, absent, changed = v, a, c
 		return nil
 	})
-	// The shed has github bound to its former host.
+	// The shed has github bound to its former host, and a credential the
+	// source no longer gives.
 	r.Credentials[0].Rules = []policy.CredentialRule{{Host: "old.git.example.test", Header: "Authorization", Scheme: "bearer"}}
+	r.Credentials[2].Rules = []policy.CredentialRule{{Host: "gone.example.test", Header: "Authorization", Scheme: "bearer"}}
 	if err := f.req.RequestValues(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0].Name != "model" {
 		t.Fatalf("applied %v, want model alone", got)
+	}
+	// The machine source's answer records the two reasons too (P-e).
+	if !slices.Equal(changed, []string{"github"}) || !slices.Equal(absent, []string{"gone"}) {
+		t.Fatalf("changed %v absent %v, want [github] and [gone]", changed, absent)
 	}
 	if !strings.Contains(logs.String(), "gate credential github to other rules") {
 		t.Fatalf("the log does not name the changed credential: %q", logs.String())
@@ -499,7 +510,7 @@ func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
 	// The same rules in another order, or a header in another case, are
 	// the same rules.
 	two := []policy.CredentialRule{{Host: "api.git.example.test", Header: "authorization", Scheme: "Bearer"}}
-	r = valuesRequest(gatecred.ReasonRefresh, []string{"github"}, func(_ context.Context, v []gatecred.Value) error {
+	r = valuesRequest(gatecred.ReasonRefresh, []string{"github"}, func(_ context.Context, v []gatecred.Value, _, _ []string) error {
 		got = v
 		return nil
 	})
@@ -513,10 +524,12 @@ func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
 	}
 }
 
-// TestValuesRequestOnlyToVersion3Machines: a version 2 stream, an offline
-// or unbound machine and the account service are sent nothing.
+// TestValuesRequestOnlyToVersion3Machines: a version 2 stream and an
+// offline or unbound machine are sent nothing; a directory user's request
+// goes to the account service, never to their machine (with no account
+// service reachable yet it is no answer, not ErrNoGateSource).
 func TestValuesRequestOnlyToVersion3Machines(t *testing.T) {
-	apply := func(context.Context, []gatecred.Value) error {
+	apply := func(context.Context, []gatecred.Value, []string, []string) error {
 		t.Error("applied")
 		return nil
 	}
@@ -541,8 +554,9 @@ func TestValuesRequestOnlyToVersion3Machines(t *testing.T) {
 		f.svc.SetOrigin(func(string) string { return delivery.OriginDirectory })
 		r := valuesRequest(gatecred.ReasonRefresh, []string{"github"}, apply)
 		r.Origin = delivery.OriginDirectory
-		if err := f.req.RequestValues(context.Background(), r); !errors.Is(err, delivery.ErrNoGateSource) {
-			t.Fatalf("err = %v", err)
+		err := f.req.RequestValues(context.Background(), r)
+		if err == nil || errors.Is(err, delivery.ErrNoGateSource) || errors.Is(err, gatecred.ErrStale) || !strings.Contains(err.Error(), "source_offline") {
+			t.Fatalf("err = %v, want no answer (source_offline)", err)
 		}
 		if n := len(f.src.Requests()); n != 0 {
 			t.Fatalf("%d requests", n)
@@ -555,7 +569,7 @@ func TestValuesRequestOnlyToVersion3Machines(t *testing.T) {
 // a refused answer apply nothing; Apply's own refusal (a stale answer) is
 // returned.
 func TestValuesRequestChecks(t *testing.T) {
-	apply := func(context.Context, []gatecred.Value) error {
+	apply := func(context.Context, []gatecred.Value, []string, []string) error {
 		t.Error("applied")
 		return nil
 	}
@@ -592,7 +606,7 @@ func TestValuesRequestChecks(t *testing.T) {
 	})
 	t.Run("stale", func(t *testing.T) {
 		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
-		err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, func(context.Context, []gatecred.Value) error {
+		err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, func(context.Context, []gatecred.Value, []string, []string) error {
 			return gatecred.ErrStale
 		}))
 		if !errors.Is(err, gatecred.ErrStale) {
@@ -612,7 +626,7 @@ func TestValuesRequestSequence(t *testing.T) {
 		{Name: "github", Placeholder: delivery.NewPlaceholder(), Rules: []policy.CredentialRule{{Host: "api.git.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}},
 		{Name: "model", Placeholder: delivery.NewPlaceholder(), Rules: []policy.CredentialRule{{Host: "api.model.example.test", Header: "x-api-key", Scheme: policy.SchemeRaw}}},
 	}
-	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, metas); err != nil {
+	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas); err != nil {
 		t.Fatal(err)
 	}
 	only := func(name string) func(*delivery.Request) []byte {
@@ -632,8 +646,8 @@ func TestValuesRequestSequence(t *testing.T) {
 		}
 	}
 	f := newValuesFixture(t, delivery.VersionGate, only("github"))
-	applyAt := func(seq uint64) func(context.Context, []gatecred.Value) error {
-		return func(_ context.Context, v []gatecred.Value) error {
+	applyAt := func(seq uint64) func(context.Context, []gatecred.Value, []string, []string) error {
+		return func(_ context.Context, v []gatecred.Value, _, _ []string) error {
 			if !store.Load(inc, seq, v) {
 				return gatecred.ErrStale
 			}

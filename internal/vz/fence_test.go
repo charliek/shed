@@ -2430,3 +2430,52 @@ func TestFenceAdoptionCutOffByTheServerStop(t *testing.T) {
 		t.Fatal("the helper or its record did not outlive the server's stop")
 	}
 }
+
+// TestFenceStartReportsAdoptionEnd (plan 048 S-2): start's channel is
+// closed once every adoption it began has ended, so the gate credentials'
+// refresh timer scans first after them: at once with no record; with one,
+// not while its adoption waits for the shed's lock, and by then the helper
+// is adopted.
+func TestFenceStartReportsAdoptionEnd(t *testing.T) {
+	waitClosed := func(t *testing.T, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("start's channel was not closed")
+		}
+	}
+	t.Run("no record", func(t *testing.T) {
+		e := newFenceEnv(t, nil)
+		waitClosed(t, e.f.start(e.ctx))
+	})
+	t.Run("one adoption", func(t *testing.T) {
+		root := t.TempDir()
+		procs := newFakeProcs()
+		helpers := newFakeHelpers(procs)
+		e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+		e1.addShed("box", config.NetworkProfileIsolated, fenceT0)
+		vfkit, err := e1.startShed("box")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e1.die()
+		e := newFenceEnvAt(t, root, nil, procs, helpers)
+		e.addShed("box", config.NetworkProfileIsolated, fenceT0)
+		e.setRunning("box", vfkit)
+		unlock := e.locks.Acquire("box")
+		ch := e.f.start(e.ctx)
+		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-ch:
+			unlock()
+			t.Fatal("start's channel was closed while an adoption waited")
+		default:
+		}
+		unlock()
+		waitClosed(t, ch)
+		if got := e.entryState("box", fenceT0); got != fenceLive {
+			t.Fatalf("the entry is %v when start's channel closed", got)
+		}
+	})
+}

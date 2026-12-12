@@ -1,0 +1,21 @@
+{
+  "name": "hosted-create-repo",
+  "description": "A create of a gated Firecracker shed with a repository, as a server sends it to the hosted source (section 3b); the request the hosted replies of a create name when no answer fixture is sent.",
+  "request": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "reason": "create",
+    "deadline": "2026-11-23T10:00:30Z",
+    "user": "ada",
+    "shed": {
+      "name": "widgets",
+      "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu",
+      "backend": "firecracker",
+      "repo": {
+        "url": "git@git.example.test:example/widgets.git",
+        "name": "example/widgets"
+      },
+      "project_dir": "/home/shed/widgets"
+    }
+  }
+}

@@ -293,20 +293,29 @@ func (s *Service) Request(ctx context.Context, p Params) (Result, error) {
 // is admitted for dispatch (its source chosen, the request valid, its
 // admission taken, and the source checked applicable again), just before
 // the source is asked: its error ends the request unsent (the admission
-// given back) and is returned. The source may still find the request not
-// applicable when it asks (an unbind in between): not_applicable, as
-// before dispatch.
+// given back) and is returned. Then a person's source is chosen again: one
+// other than the first (a bind, a move or an unbind meanwhile) ends the
+// request not_applicable, unsent (plan 048 Z5). The source may still find
+// the request not applicable when it asks (an unbind in between):
+// not_applicable, as before dispatch.
 func (s *Service) request(ctx context.Context, p Params, dispatch func(ctx context.Context) error) (Result, error) {
 	if p.ServiceClient || p.ScriptKey || p.FromSnapshot {
 		return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
 	}
-	src := s.source(p)
+	src, key := s.choose(p.User)
 	if !src.Applicable(p) {
 		return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
 	}
 	deadline := deadlineAfter(time.Now(), s.timeout)
+	// The hosted source speaks version 3 (the contract's section 3b): it has
+	// no negotiation. A machine source's request goes out in its stream's
+	// version (machineSource.Ask).
+	version := Version
+	if _, hosted := src.(hostedSource); hosted {
+		version = VersionGate
+	}
 	req := &Request{
-		Version:  Version,
+		Version:  version,
 		ID:       newRequestID(),
 		Reason:   p.Reason,
 		Deadline: FormatTime(deadline),
@@ -354,6 +363,21 @@ func (s *Service) request(ctx context.Context, p Params, dispatch func(ctx conte
 		}
 		if err := dispatch(ctx); err != nil {
 			return Result{}, err
+		}
+	}
+	// A person's source chosen again, once the request is numbered (plan
+	// 048 Z5): a request chosen for one source that waited for its slot
+	// across a bind, a move or an unbind would otherwise ask the source just
+	// replaced, numbered after the change had made every request out stale.
+	// Another source now (the service, or another machine or binding
+	// generation) ends it as an unbind in between does: nobody is asked, and
+	// its gate step is stale. A request numbered before the change is made
+	// stale by it (the gate-credential manager's SourceChanged). A local
+	// user's choice is the machine source's own, read again when it asks.
+	if s.Policy(p.User) != PolicyMachine {
+		if _, now := s.choose(p.User); now != key {
+			log.Printf("delivery: request for shed %q%s not sent: the user's credential source changed while it waited", p.Shed.Name, forUser(p.User))
+			return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
 		}
 	}
 	res, err := src.Ask(ctx, Asked{Params: p, Request: req, Line: line, Deadline: deadline})
@@ -484,21 +508,13 @@ func (s *Service) Claim(id string, a Answerer) (*Claim, error) {
 // request ended while its body was on its way (its stream ended, its
 // binding moved, its caller gave up): nothing is accepted then.
 //
-// A version 3 answer is judged with the shed's placeholders (Params), its
-// gate values replaced by them in the items; then, for a shed that is not
-// gated, the values are dropped, and for a start or refresh request
-// (ValuesRequester) every item and problem is dropped: only the gate
-// credentials go on.
+// The answer is judged by judgeFor, as the hosted source's is: a version 3
+// answer with the shed's placeholders (Params), its gate values replaced by
+// them in the items; then, for a shed that is not gated, the values are
+// dropped, and for a start or refresh request (ValuesRequester) every item
+// and problem is dropped: only the gate credentials go on.
 func (c *Claim) Judge(body []byte) (*Refusal, error) {
-	a, refusal := judgeAnswer(body, c.e.req, judgeOptions{placeholders: c.e.placeholders, noSubstitution: noSubstitution()})
-	if a != nil {
-		if !c.e.gated {
-			a.dropGateValues()
-		}
-		if c.e.valuesOnly {
-			a.Items, a.Problems = []Item{}, []Problem{}
-		}
-	}
+	a, refusal := judgeFor(body, c.e.req, judgeForOptions{placeholders: c.e.placeholders, gated: c.e.gated, valuesOnly: c.e.valuesOnly})
 	if refusal != nil {
 		if err := c.s.table.judge(c.e, judged{rule: refusal.Rule}); err != nil {
 			return nil, err

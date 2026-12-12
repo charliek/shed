@@ -1,0 +1,24 @@
+{
+  "name": "call-400-version",
+  "description": "A service that does not speak version 3 refuses the request 400 BAD_REQUEST (any service built before it learned version 3): source_refused, nothing written.",
+  "request": "hosted-create-repo",
+  "calls": [
+    {
+      "status": 400,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "body": {
+        "error": {
+          "code": "BAD_REQUEST",
+          "message": "fixed text"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "failed",
+    "reason": "source_refused"
+  }
+}

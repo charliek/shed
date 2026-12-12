@@ -1508,15 +1508,19 @@ func (f *fence) readUpstreams(ctx context.Context) ([]string, error) {
 // start is the VZ start hook (serve.go): it reads this server's records,
 // not the instance listing, and adopts each helper in the background,
 // concurrently, each bounded by adoptTimeout. It returns at once; with no
-// record it does nothing more.
-func (f *fence) start(ctx context.Context) {
+// record it does nothing more. The channel it returns is closed once every
+// adoption it began has ended (at once when it began none): the gate
+// credentials' refresh timer starts its first scan then (plan 048 S-2).
+func (f *fence) start(ctx context.Context) <-chan struct{} {
 	if f == nil {
-		return
+		done := make(chan struct{})
+		close(done)
+		return done
 	}
 	f.mu.Lock()
 	f.bg = ctx
 	f.mu.Unlock()
-	f.scan(ctx, true)
+	return f.scan(ctx, true)
 }
 
 // scan reads the records and adopts each one no entry holds. A record that
@@ -1526,8 +1530,14 @@ func (f *fence) start(ctx context.Context) {
 // record at once, before any lifecycle operation of this server; a later
 // one reads each record again under its shed's lifecycle lock before it
 // holds it, so a teardown that removed it meanwhile leaves nothing behind,
-// and one whose lock is busy stays blocked until the next scan.
-func (f *fence) scan(ctx context.Context, initial bool) {
+// and one whose lock is busy stays blocked until the next scan. The
+// channel it returns is closed once the adoptions it began have ended.
+func (f *fence) scan(ctx context.Context, initial bool) <-chan struct{} {
+	adopted := make(chan struct{})
+	var jobsWG sync.WaitGroup
+	defer func() {
+		go func() { jobsWG.Wait(); close(adopted) }()
+	}()
 	recs, bad, err := listFenceRecords(f.cfg.RecordsDir)
 	f.mu.Lock()
 	if err != nil {
@@ -1537,7 +1547,7 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 		f.listErr = err.Error()
 		f.mu.Unlock()
 		f.ensureLoop()
-		return
+		return adopted
 	}
 	f.listErr = ""
 	prev := f.unreadable
@@ -1628,8 +1638,10 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 	if len(jobs) > 0 {
 		f.logf("vz-net: adopting %d restricted shed(s)' network helpers in the background", len(jobs))
 	}
+	jobsWG.Add(len(jobs))
 	for _, j := range jobs {
 		go func() {
+			defer jobsWG.Done()
 			unlock := f.lock(j.name)
 			defer unlock()
 			f.mu.Lock()
@@ -1641,6 +1653,7 @@ func (f *fence) scan(ctx context.Context, initial bool) {
 		}()
 	}
 	f.ensureLoop()
+	return adopted
 }
 
 // adoptOne verifies an entry's helper (V13) and keeps it, pushing the

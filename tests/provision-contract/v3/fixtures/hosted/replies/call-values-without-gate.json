@@ -1,0 +1,19 @@
+{
+  "name": "call-values-without-gate",
+  "description": "A 200 to a refresh whose answer has an item and no gate member (accept/values-items-without-gate), as a service that does not know values requests answers: accepted under the answer rules, but not an answer to a values request. The server keeps what the gate holds.",
+  "request": "hosted-refresh",
+  "calls": [
+    {
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "answer": "accept/values-items-without-gate"
+    }
+  ],
+  "expect": {
+    "result": "accepted",
+    "gate": "kept"
+  }
+}

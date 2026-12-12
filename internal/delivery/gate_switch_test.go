@@ -21,11 +21,11 @@ func TestNoSubstitutionSwitchAbsentWithoutTheTag(t *testing.T) {
 		t.Fatalf("SetNoSubstitution = %v, want ErrNoGateTest", err)
 	}
 	const v = "fixture-value-0123456789"
-	a, r := delivery.JudgeAnswer(gateBody(t, []map[string]any{envItem("e", "E", v)}, nil, []map[string]any{gateCred("k", v)}), v3Request(), nil)
+	a, r := delivery.JudgeFor(gateBody(t, []map[string]any{envItem("e", "E", v)}, nil, []map[string]any{gateCred("k", v)}), v3Request(), delivery.JudgeForOptions(nil, true, false))
 	if r != nil || strings.Contains(a.Items[0].Value, v) {
 		t.Fatalf("the value was not replaced: %v", r)
 	}
-	if _, r := delivery.JudgeAnswer(gateBody(t, []map[string]any{envItem("e", "E", strings.ToUpper("x"+hexOf(v)))}, nil, []map[string]any{gateCred("k", v)}), v3Request(), nil); r == nil || r.Rule != delivery.RuleGateValueInItem {
+	if _, r := delivery.JudgeFor(gateBody(t, []map[string]any{envItem("e", "E", strings.ToUpper("x"+hexOf(v)))}, nil, []map[string]any{gateCred("k", v)}), v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleGateValueInItem {
 		t.Fatalf("a leftover was not refused: %v", r)
 	}
 }

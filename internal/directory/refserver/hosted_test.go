@@ -19,17 +19,18 @@ import (
 
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/delivery/refsource"
+	"github.com/charliek/shed/internal/gate/policy"
 )
 
-// The hosted source (the provision contract, version 2, section 3b), held
+// The hosted source (the provision contract, version 3, section 3b), held
 // to that contract's hosted fixtures: every exchange of hosted/exchanges
 // runs against the reference service in the directory contract's world, and
 // every call reply of hosted/replies the service can be told to send is
 // sent and compared. These tests may import shed packages (the judgement of
 // an answer is internal/delivery's); the service's own code imports none.
 
-// provisionDir is tests/provision-contract/v2 from this package's directory.
-const provisionDir = "../../../tests/provision-contract/v2"
+// provisionDir is tests/provision-contract/v3 from this package's directory.
+const provisionDir = "../../../tests/provision-contract/v3"
 
 func readProvision(t *testing.T, rel string) []byte {
 	t.Helper()
@@ -87,12 +88,44 @@ func (s *scenario) serverID(name string) string {
 	return ""
 }
 
-// judgeAnswer applies the response member answer: the 200's body, judged
-// under the answer rules against the request this step sent, is accepted.
-func (s *scenario) judgeAnswer(where string, want json.RawMessage, got []byte) {
-	var spec struct {
-		Result string `json:"result"`
+// sourcesSet reads a sources.set step: a user's name, or {"user", "gate"}
+// (the person's source also releases these gate credentials), with those
+// two members and no other.
+func (s *scenario) sourcesSet(raw json.RawMessage) (string, json.RawMessage) {
+	var who string
+	if json.Unmarshal(raw, &who) == nil {
+		return who, nil
 	}
+	var set struct {
+		User *string         `json:"user"`
+		Gate json.RawMessage `json:"gate"`
+	}
+	mustDecode(s.t, raw, &set)
+	if set.User == nil || *set.User == "" || len(set.Gate) == 0 || set.Gate[0] != '[' {
+		s.t.Fatalf("sources.set %s: not a user's name, nor {user, gate} with gate a list", raw)
+	}
+	return *set.User, set.Gate
+}
+
+// answerSpec is the response member answer: accepted, and optionally the
+// items ("some": at least one; "none": no item and no problem) and the
+// gate member (there, holding exactly these credentials by name, each with
+// this value and these rules in this order).
+type answerSpec struct {
+	Result string `json:"result"`
+	Items  string `json:"items"`
+	Gate   *[]struct {
+		Name  string                  `json:"name"`
+		Value string                  `json:"value"`
+		Rules []policy.CredentialRule `json:"rules"`
+	} `json:"gate"`
+}
+
+// judgeAnswer applies the response member answer: the 200's body, judged
+// under the answer rules against the request this step sent, is accepted,
+// and meets the spec's items and gate where they are given.
+func (s *scenario) judgeAnswer(where string, want json.RawMessage, got []byte) {
+	var spec answerSpec
 	mustDecode(s.t, want, &spec)
 	if spec.Result != "accepted" {
 		s.t.Fatalf("%s: answer.result %q: only accepted is in the language", where, spec.Result)
@@ -101,9 +134,58 @@ func (s *scenario) judgeAnswer(where string, want json.RawMessage, got []byte) {
 	if r != nil {
 		s.t.Fatalf("%s: the request this step sent is refused: %v", where, r)
 	}
-	if _, r := delivery.ParseAnswer(got, req); r != nil {
+	a, r := delivery.ParseAnswer(got, req)
+	if r != nil {
 		s.t.Errorf("%s: the answer is refused under %s: %v", where, r.Rule, r)
+		return
 	}
+	for _, msg := range answerMismatches(spec, a) {
+		s.t.Errorf("%s: %s", where, msg)
+	}
+}
+
+// answerMismatches is every way an accepted answer a misses spec; a spec
+// outside the language is a fault of the exchange.
+func answerMismatches(spec answerSpec, a *delivery.Answer) []string {
+	var out []string
+	switch spec.Items {
+	case "":
+	case "some":
+		if len(a.Items) == 0 {
+			out = append(out, "items: none, want some")
+		}
+	case "none":
+		if len(a.Items) != 0 || len(a.Problems) != 0 {
+			out = append(out, fmt.Sprintf("%d items and %d problems, want none of either", len(a.Items), len(a.Problems)))
+		}
+	default:
+		out = append(out, fmt.Sprintf("answer.items %q is not in the language (some, none)", spec.Items))
+	}
+	if spec.Gate == nil {
+		return out
+	}
+	if a.Gate == nil {
+		return append(out, "the answer has no gate member, want one")
+	}
+	got := map[string]delivery.GateCredential{}
+	for _, c := range a.Gate {
+		got[c.Name] = c
+	}
+	if len(got) != len(a.Gate) || len(a.Gate) != len(*spec.Gate) {
+		out = append(out, fmt.Sprintf("gate holds %d credentials, want %d", len(a.Gate), len(*spec.Gate)))
+	}
+	for _, w := range *spec.Gate {
+		c, ok := got[w.Name]
+		switch {
+		case !ok:
+			out = append(out, fmt.Sprintf("gate: no credential %q", w.Name))
+		case string(c.Value) != w.Value:
+			out = append(out, fmt.Sprintf("gate: %q has another value", w.Name)) // never the values
+		case !reflect.DeepEqual(c.Rules, w.Rules):
+			out = append(out, fmt.Sprintf("gate: %q has rules %+v, want %+v", w.Name, c.Rules, w.Rules))
+		}
+	}
+	return out
 }
 
 // TestHostedExchanges runs every hosted exchange against the reference
@@ -145,6 +227,9 @@ type hostedReplyFixture struct {
 		Result string `json:"result"`
 		Reason string `json:"reason"`
 		Rule   string `json:"rule"`
+		// Gate is what follows at the gate on a values request (the
+		// server's to do; the service only sends the reply).
+		Gate string `json:"gate"`
 	} `json:"expect"`
 }
 
@@ -165,6 +250,11 @@ func deliveryFor(t *testing.T, reply hostedReply) Delivery {
 		return Delivery{Mode: ModeTruncated}
 	case reply.Generate == "echo_bearer":
 		return Delivery{Mode: ModeEcho}
+	case reply.Generate == "echo_bearer_gate":
+		return Delivery{Mode: ModeEchoGate}
+	case reply.Generate != "":
+		t.Fatalf("generate %q is not one this harness knows", reply.Generate)
+		return Delivery{}
 	case reply.Answer != "":
 		f, err := refsource.LoadAnswerFixture(filepath.Join(provisionDir, "fixtures", "answers", filepath.FromSlash(reply.Answer)+".json"))
 		if err != nil {
@@ -187,7 +277,8 @@ func deliveryFor(t *testing.T, reply hostedReply) Delivery {
 // status, the headers the fixture names, and its body (an answer judged
 // under the answer rules as the fixture expects; an oversize body of 6 MiB
 // and one byte; a truncated body that ends early; an echo that holds the
-// bearer; silence until the client gives up).
+// bearer, as an item's value or as a gate credential's; silence until the
+// client gives up).
 func TestHostedRepliesTheServiceSends(t *testing.T) {
 	h := newHarness(t)
 	n := 0
@@ -290,6 +381,16 @@ func runReply(t *testing.T, h *harness, f hostedReplyFixture, reply hostedReply,
 		if _, r := delivery.ParseAnswer(got, req); r != nil {
 			t.Fatalf("the echo is not otherwise a valid answer: %v", r)
 		}
+	case reply.Generate == "echo_bearer_gate":
+		a, r := delivery.ParseAnswer(got, req)
+		if r != nil {
+			t.Fatalf("the echo is not otherwise a valid answer: %v", r)
+		}
+		want := []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}
+		if len(a.Items) != 0 || len(a.Gate) != 1 || a.Gate[0].Name != "echo" || string(a.Gate[0].Value) != tok ||
+			!reflect.DeepEqual(a.Gate[0].Rules, want) {
+			t.Fatalf("not one item-less gate credential echo holding the bearer: %d items, %d gate credentials", len(a.Items), len(a.Gate))
+		}
 	case reply.Text != nil:
 		if string(got) != *reply.Text {
 			t.Fatalf("body %q, want %q", got, *reply.Text)
@@ -339,9 +440,12 @@ func TestDeliveriesControlFile(t *testing.T) {
 	if denied, err := c.DeliveriesDenied("srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"); err != nil || denied {
 		t.Fatalf("no no-deliveries: denied %v, err %v (every server may ask by default)", denied, err)
 	}
-	write("deliveries.json", `{"ada":{"items":[]},"linus":"NO_SOURCE","turing":{"mode":"status","status":503,"body":{"error":{"code":"UNAVAILABLE","message":"x"}}}}`)
-	if d, found, err := c.Delivery("ada"); err != nil || !found || d.Mode != ModeAnswer {
+	write("deliveries.json", `{"ada":{"items":[],"gate":[{"name":"k","value":"v","rules":[]}]},"linus":"NO_SOURCE","turing":{"mode":"status","status":503,"body":{"error":{"code":"UNAVAILABLE","message":"x"}}},"grace":{"mode":"echo_gate"}}`)
+	if d, found, err := c.Delivery("ada"); err != nil || !found || d.Mode != ModeAnswer || !strings.HasPrefix(string(d.Gate), `[{"name":"k"`) {
 		t.Fatalf("ada: %+v %v %v", d, found, err)
+	}
+	if d, found, err := c.Delivery("grace"); err != nil || !found || d.Mode != ModeEchoGate {
+		t.Fatalf("grace: %+v %v %v", d, found, err)
 	}
 	if _, found, err := c.Delivery("linus"); err != nil || found {
 		t.Fatalf("linus (NO_SOURCE): found %v, err %v", found, err)
@@ -359,6 +463,8 @@ func TestDeliveriesControlFile(t *testing.T) {
 		`{"ada":"nothing"}`,
 		`{"ada":{"mode":"status"}}`,
 		`{"ada":{"items":[]},"ada":{"items":[]}}`,
+		`{"ada":{"gate":{}}}`,
+		`{"ada":{"gate":"x"}}`,
 	} {
 		write("deliveries.json", bad)
 		if _, _, err := c.Delivery("ada"); err == nil {
@@ -371,28 +477,38 @@ func TestDeliveriesControlFile(t *testing.T) {
 // refuses for a missing or wrongly typed member, or an unknown one, is a
 // bad request to the reference service too; every request fixture is
 // taken, but the implicit user's (a server never sends a hosted source an
-// empty user, section 3b).
+// empty user, section 3b) and a version 2 one (the service takes version 3
+// only).
 func TestDeliveryRequestParseAgreesOnMembers(t *testing.T) {
-	var rf struct {
-		Request json.RawMessage `json:"request"`
-	}
+	var base string
 	for _, rel := range provisionFiles(t, "fixtures/requests") {
+		var rf struct {
+			Request json.RawMessage `json:"request"`
+		}
 		if err := json.Unmarshal(readProvision(t, rel), &rf); err != nil {
 			t.Fatal(err)
 		}
 		var u struct {
-			User string `json:"user"`
+			Version int    `json:"version"`
+			User    string `json:"user"`
 		}
 		_ = json.Unmarshal(rf.Request, &u)
 		_, err := parseDeliveryRequest(rf.Request)
 		switch {
+		case u.Version != 3 && err == nil:
+			t.Errorf("%s: a request of version %d is taken", rel, u.Version)
+		case u.Version != 3:
 		case u.User == "" && err == nil:
 			t.Errorf("%s: an empty user (never sent to a hosted source) is taken", rel)
 		case u.User != "" && err != nil:
 			t.Errorf("%s: refused: %v", rel, err)
+		case u.User != "":
+			base = string(rf.Request)
 		}
 	}
-	base := string(rf.Request)
+	if base == "" {
+		t.Fatal("no request fixture of version 3 with a user")
+	}
 	cases := map[string]string{
 		"shed empty":          `"shed":{}`,
 		"shed no name":        `"shed":{"id":"q6c3","backend":"vz"}`,
@@ -453,7 +569,7 @@ func TestDeliveryRequestParseAgreesOnMembers(t *testing.T) {
 		}
 	}
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(rf.Request, &top); err != nil {
+	if err := json.Unmarshal([]byte(base), &top); err != nil {
 		t.Fatal(err)
 	}
 	for _, m := range []string{"version", "id", "reason", "deadline", "user", "shed"} {
@@ -518,7 +634,7 @@ func TestDeliveryDeadlineAfterTheBody(t *testing.T) {
 				}
 				return start
 			}
-			body := `{"version":2,"id":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","reason":"create","deadline":"` +
+			body := `{"version":3,"id":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","reason":"create","deadline":"` +
 				start.Add(30*time.Second).UTC().Format(time.RFC3339) +
 				`","user":"ada","shed":{"name":"widgets","id":"q6c3","backend":"vz"}}`
 			req := httptest.NewRequest(http.MethodPost, pathDeliveries, strings.NewReader(body))
@@ -558,5 +674,157 @@ func TestDeliveryCallIsLogged(t *testing.T) {
 	s.directory("Bearer " + s.signBearer(s.bearerParts(srvA)))
 	if n := count(); n != 1 {
 		t.Fatalf("a directory request logged a delivery call line: %q", logged)
+	}
+}
+
+// postDelivery sends one request of version, reason and backend for ada's
+// shed q6c3, on the world's clock, and returns the reply.
+func postDelivery(t *testing.T, s *scenario, tok string, version int, reason, backend string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := fmt.Sprintf(`{"version":%d,"id":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","reason":%q,"deadline":%q,"user":"ada","shed":{"name":"widgets","id":"q6c3","backend":%q}}`,
+		version, reason, s.clock.Add(30*time.Second).UTC().Format(time.RFC3339), backend)
+	req := httptest.NewRequest(http.MethodPost, pathDeliveries, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	s.srv.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestHostedAnswerByVersion: the service takes version 3 only and answers
+// in it; a request of any other version, version 2 included, is 400. A
+// create or provision carries the person's gate credentials beside the
+// items for a gated shed (firecracker, vz) and has no gate member
+// otherwise; a start or refresh has no item, no problem and a gate member
+// always ([] with no credential, or for a shed that is not gated). Every
+// 200 is an answer the contract's parser accepts.
+func TestHostedAnswerByVersion(t *testing.T) {
+	h := newHarness(t)
+	var ex exchange
+	ex.Name = "answer-by-version"
+	s := h.newScenario(t, &ex)
+	s.hosted = true
+	tok := s.accessToken(json.RawMessage(`{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["deliveries:request"]}`))
+	items := cannedItems(t)
+	gate := json.RawMessage(`[{"name":"example-model-key","value":"sk-fixture-hosted-model-key-not-a-key-01","rules":[{"host":"api.model.example.test","header":"x-api-key","scheme":"raw"}]}]`)
+	const (
+		absent = "absent"
+		empty  = "[]"
+		canned = "canned"
+	)
+	for _, c := range []struct {
+		version int
+		reason  string
+		backend string
+		gate    json.RawMessage
+		items   bool   // the canned items (else none)
+		want    string // the gate member: absent, empty or canned
+	}{
+		{3, "create", "firecracker", gate, true, canned},
+		{3, "provision", "vz", gate, true, canned},
+		{3, "create", "firecracker", nil, true, absent},
+		{3, "provision", "firecracker", json.RawMessage(` [ ] `), true, absent},
+		{3, "create", "remote", gate, true, absent},
+		{3, "start", "firecracker", gate, false, canned},
+		{3, "refresh", "vz", gate, false, canned},
+		{3, "refresh", "firecracker", nil, false, empty},
+		{3, "start", "vz", json.RawMessage(`[]`), false, empty},
+		{3, "refresh", "remote", gate, false, empty},
+	} {
+		t.Run(fmt.Sprintf("v%d-%s-%s-%s", c.version, c.reason, c.backend, c.want), func(t *testing.T) {
+			s.in.mu.Lock()
+			s.in.sources["ada"] = Delivery{Items: items, Gate: c.gate}
+			s.in.mu.Unlock()
+			rec := postDelivery(t, s, tok, c.version, c.reason, c.backend)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatal(err)
+			}
+			if v := string(doc["version"]); v != fmt.Sprint(c.version) {
+				t.Errorf("version %s, want %d", v, c.version)
+			}
+			g, there := doc["gate"]
+			switch {
+			case c.want == absent && there:
+				t.Errorf("a gate member: %s", g)
+			case c.want != absent && !there:
+				t.Errorf("no gate member, want %s", c.want)
+			case c.want == empty && string(g) != "[]":
+				t.Errorf("gate %s, want []", g)
+			case c.want == canned && !bytes.Equal(g, c.gate):
+				t.Errorf("gate %s, want the person's", g)
+			}
+			if gotItems := string(doc["items"]) != "[]"; gotItems != c.items {
+				t.Errorf("items %s, want the canned ones: %v", doc["items"], c.items)
+			}
+			req, r := delivery.ParseRequest([]byte(fmt.Sprintf(`{"version":%d,"id":"0f1e2d3c4b5a69788796a5b4c3d2e1f0","reason":%q,"deadline":%q,"user":"ada","shed":{"name":"widgets","id":"q6c3","backend":%q}}`,
+				c.version, c.reason, s.clock.Add(30*time.Second).UTC().Format(time.RFC3339), c.backend)))
+			if r != nil {
+				t.Fatal(r)
+			}
+			if _, r := delivery.ParseAnswer(rec.Body.Bytes(), req); r != nil {
+				t.Errorf("the answer is refused under %s: %v", r.Rule, r)
+			}
+		})
+	}
+	for _, v := range []int{1, 2, 4} {
+		for _, reason := range []string{"create", "refresh"} {
+			if rec := postDelivery(t, s, tok, v, reason, "firecracker"); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"BAD_REQUEST"`) {
+				t.Errorf("version %d %s: %d %s, want 400 BAD_REQUEST", v, reason, rec.Code, rec.Body)
+			}
+		}
+	}
+}
+
+// TestDeliveryRequestIsLogged: a call whose body is a request logs
+// DeliveryRequestLine once with its reason and shed id, after the parse
+// (and before the deadline is judged, so a late request is counted too); a
+// call refused before its body is parsed logs none.
+func TestDeliveryRequestIsLogged(t *testing.T) {
+	h := newHarness(t)
+	var ex exchange
+	ex.Name = "request-logged"
+	s := h.newScenario(t, &ex)
+	s.hosted = true
+	var logged []string
+	s.srv.logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	requests := func() []string {
+		var out []string
+		for _, l := range logged {
+			if strings.HasPrefix(l, "delivery request ") {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	tok := s.accessToken(json.RawMessage(`{"client_id":"srv_0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","scope":["deliveries:request"]}`))
+	s.in.sources["ada"] = Delivery{Items: cannedItems(t)}
+
+	postDelivery(t, s, tok, 3, "refresh", "firecracker")
+	postDelivery(t, s, tok, 3, "create", "vz")
+	delete(s.in.sources, "ada")
+	postDelivery(t, s, tok, 3, "start", "remote") // 404 NO_SOURCE: parsed, so logged
+	want := []string{
+		"delivery request reason=refresh shed=q6c3",
+		"delivery request reason=create shed=q6c3",
+		"delivery request reason=start shed=q6c3",
+	}
+	if got := requests(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("logged %q, want %q", got, want)
+	}
+	// Refused before the parse: no token, and a body that is no request.
+	if rec := s.post(pathDeliveries, "application/json", "{}"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no token: %d", rec.Code)
+	}
+	for _, v := range []int{1, 2} {
+		if rec := postDelivery(t, s, tok, v, "create", "firecracker"); rec.Code != http.StatusBadRequest {
+			t.Fatalf("version %d: %d", v, rec.Code)
+		}
+	}
+	if got := requests(); len(got) != len(want) {
+		t.Fatalf("a call refused before its parse logged a request: %q", got[len(want):])
 	}
 }

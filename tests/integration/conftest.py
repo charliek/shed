@@ -37,6 +37,7 @@ import pytest
 from fixtures.identity import (
     itest_source,
     skip_reason_under_directory_source,
+    skip_reason_unless_directory_source,
     skip_unless_users_source_ready,
     users_environment,
 )
@@ -432,7 +433,11 @@ def shed_server_dev(request):
 # the server with `python -m fixtures.identity render-directory`'s auth block
 # and the reference server with its users.json: no backend is reconfigured or
 # asked for SHED_ITEST_USERS, and a case marked
-# `not_under_directory_source(reason)` skips before any fixture runs.
+# `not_under_directory_source(reason)` skips before any fixture runs. A case
+# marked `directory_source_only(reason)` runs only there: without
+# SHED_ITEST_SOURCE=directory, SHED_ITEST_DIRECTORY_CONTROL and
+# SHED_ITEST_DIRECTORY_LOG it skips before any fixture runs, naming each one
+# unset.
 
 
 def skip_vz_off_macos() -> None:
@@ -479,7 +484,8 @@ def pytest_runtest_setup(item):
     `local_vm_only` skips on [remote] (a module-scoped shed fixture would
     otherwise create a billed VM first). `shed_server` does the same for its
     own parameter. A case marked `not_under_directory_source(reason)` skips
-    under the directory source."""
+    under the directory source, and one marked `directory_source_only(reason)`
+    skips anywhere else."""
     marker = item.get_closest_marker("real_guest")
     if marker is not None and REMOTE_HERMETIC:
         callspec = getattr(item, "callspec", None)
@@ -492,6 +498,11 @@ def pytest_runtest_setup(item):
     marker = item.get_closest_marker("not_under_directory_source")
     if marker is not None:
         why = skip_reason_under_directory_source(marker.args[0] if marker.args else "not supported")
+        if why:
+            pytest.skip(why)
+    marker = item.get_closest_marker("directory_source_only")
+    if marker is not None:
+        why = skip_reason_unless_directory_source(marker.args[0] if marker.args else "the account service")
         if why:
             pytest.skip(why)
     callspec = getattr(item, "callspec", None)

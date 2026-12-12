@@ -56,7 +56,7 @@ func TestWireGateCredentials(t *testing.T) {
 	sh := &config.Shed{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), User: "alice",
 		NetworkProfile: config.NetworkProfileGated, Status: config.StatusRunning}
 	inc := gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt}
-	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {
@@ -96,7 +96,7 @@ func TestWireGateCredentialsWithholdsUntilTheListIsTrusted(t *testing.T) {
 	sh := &config.Shed{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), User: "alice",
 		NetworkProfile: config.NetworkProfileGated, Status: config.StatusRunning}
 	inc := gatecred.Incarnation{Name: sh.Name, CreatedAt: sh.CreatedAt}
-	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {
@@ -196,7 +196,7 @@ func TestTrustedPublicationPushesWithheldAgain(t *testing.T) {
 	store := gatecred.NewStore(func(string) string { return dir })
 	sh := &config.Shed{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), User: "alice",
 		NetworkProfile: config.NetworkProfileGated, Status: config.StatusRunning, IPAddress: "172.30.0.5"}
-	if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+	if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {

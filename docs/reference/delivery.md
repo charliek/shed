@@ -188,7 +188,7 @@ It does not cover:
 
 ## Gate credentials
 
-A machine source may mark a credential **add at the gate**. Its value then never enters the shed: the shed holds a placeholder, and the [gate](network.md#terminated-hosts) writes the value into requests to the hosts the credential names ([the guide](../guides/credentials-at-the-gate.md) shows how to set it up). This needs [provision contract v3](provision-contract.md#version-3), which a machine source speaks beside v2. The account service, as a hosted source, speaks v2 and marks none yet, and a [credential plugin](credential-plugins.md#gate-credentials) cannot.
+A machine source may mark a credential **add at the gate**. Its value then never enters the shed: the shed holds a placeholder, and the [gate](network.md#terminated-hosts) writes the value into requests to the hosts the credential names ([the guide](../guides/credentials-at-the-gate.md) shows how to set it up). This needs [provision contract v3](provision-contract.md#version-3), which a machine source speaks beside v2 and the account service, as the hosted source, speaks ([the guide](../guides/credentials-from-the-account-service.md#credentials-at-the-gate)). A [credential plugin](credential-plugins.md#gate-credentials) cannot mark one.
 
 **What the source sends.** An answer on a v3 request may carry a top-level `gate` member: a list of `{name, value, rules}`, where each rule is `{host, header, scheme, username?}` (`scheme` is `bearer`, `basic` or `raw`). The source still puts the real value in its items, wherever the tool expects it (`hosts.yml`, an environment variable, craze's `providers.toml`). It does not write the placeholder.
 
@@ -212,7 +212,7 @@ A source answering a **v2** request must never send a value marked for the gate:
 
 ### Values after a start or a restart
 
-Values are in memory only, so a stop, a start or a restart can leave the gate without them. In that case the server sends a request with the reason `start` (at a start) or `refresh` (after a restart of the server or the gate) to the shed user's **machine source**, and only when its stream is v3. A source never gets one on v2, and the hosted source gets none.
+Values are in memory only, so a stop, a start or a restart can leave the gate without them. In that case the server sends a request with the reason `start` (at a start) or `refresh` (after a restart of the server or the gate) to the shed user's **machine source**, and only when its stream is v3. A source never gets one on v2. The hosted source gets them too, on version 3 requests, and on a timer ([below](#the-account-service-as-the-source)).
 
 | Event | What the server does |
 |---|---|
@@ -221,7 +221,7 @@ Values are in memory only, so a stop, a start or a restart can leave the gate wi
 | `shed start` by a script key or a service client | Asks for nothing: no person's source answers for them. The credentials show `missing (not asked for)`, also after a server restart, until `shed provision` or a person's start |
 | Restart of `shed-server` | The gate keeps what it holds. The server asks (`refresh`) once, only if a credential's value is missing at the gate |
 | Restart of the gate alone | The server pushes its state again from memory; the values resume. On VZ the shed's network helper replays what it holds |
-| An answer that does not come | The credential shows `missing (source offline)`. The server asks again after 30 seconds, 2 minutes and 10 minutes while the shed runs, then waits for the next start or provision |
+| An answer that does not come at a start | The credential shows `missing (source offline)`. The server asks again after 30 seconds, 2 minutes and 10 minutes while the shed runs, then waits for the next start or provision |
 | The user list from the account service is not trusted | The values are withheld from the gate, never cleared; the credential shows `missing (withheld...)`. They are pushed again when the list is trusted |
 | `shed assign`, a change of the shed's origin, or the user's removal from a trusted list | The values are cleared. A failed clear closes the shed at its gate rather than leave the old user's values swapping |
 
@@ -229,6 +229,22 @@ Values are in memory only, so a stop, a start or a restart can leave the gate wi
 - Before the values are applied the server checks again, under the shed's lock, that the shed's user and origin are unchanged and that it is the same incarnation. An answer is applied only if its request is newer than the last one applied, and it **replaces the whole set**: a credential the person stopped marking loses its value.
 - It never holds a start. It runs after the lifecycle lock, within the contract's deadline.
 - Requests for values use **at most half** of a user's request slots, so they never keep an explicit `shed provision` out, and wait for a slot within their deadline.
+
+### The account service as the source
+
+For a person the account service answers (a server with `auth.directory` and a gate, Firecracker or VZ), the same requests go to the service as a [hosted request](provision-contract.md#version-3) of version 3, and the server also sends `refresh` for each running gated shed every `delivery.refresh_interval` (10 minutes by default, from 1 minute to 1 hour, `0` the default; the timer cannot be turned off). Each shed's next request is due between 0.75 and 1.25 times the interval, and the server sends at most 8 a second (480 a minute), under the service's own limit of 600 a minute for start and refresh. One server therefore keeps the interval for up to 4,800 running gated sheds of people at 10 minutes (480 x 10) and 480 at 1 minute; past that the interval stretches, and one log line an hour says how many wait. A person who bound a machine is not on the timer, and a local user never is.
+
+| The service | The credential |
+|---|---|
+| answers with it | `held`; the answer replaces the whole set at the gate |
+| answers without it | `missing (not in the source's last answer, or the answer said nothing for this person; restore it there, then shed provision)` (the API's reason `not_in_answer`) |
+| binds it to other hosts or headers | `missing (the source binds it to other hosts or headers than the shed has; shed provision takes the new binding)` (the API's reason `binding_changed`) |
+| cannot be reached at a refresh | the gate keeps what it holds (`held`) |
+| cannot be reached at a start | `missing (source offline)`, retried |
+| has nothing for the person (an empty gate set, the server not allowed to ask for them, the scope refused) | every value removed |
+| answers without a `gate` member (a service older than version 3) | no answer: nothing changes, values kept |
+
+`shed source use`, **Answer from here** and `shed source unbind` take the replaced source's values away: the server drops them before the command returns, and the gate stops using them as soon as it takes the shed's new state. `shed network show` reads `missing (source offline)` until the new source answers, and the server then asks the new source. See [Credentials from the account service](../guides/credentials-from-the-account-service.md#credentials-at-the-gate).
 
 ## Where a shed's user came from
 
@@ -254,6 +270,7 @@ A shed created before delivery has no record (state `none`). `shed provision` on
 | Key | Default | Meaning |
 |---|---|---|
 | `delivery.timeout` | `30s` | How long a delivery waits for the answer of a connected source (1 s to 10 m). A bound source that is not connected is not waited for. |
+| `delivery.refresh_interval` | `10m` | How often the account service is asked again for a running gated shed's [gate credentials](#the-account-service-as-the-source) (1 m to 1 h; `0` is the default; no way off). Only a server with `auth.directory` and a gate asks, and only for a person the service answers. |
 | `audit.enabled` | on in `mtls` mode | The [audit log](configuration.md#audit-log) records the delivery and lifecycle events behind the activity feed. `false` turns the default off. |
 
 A create can wait up to `delivery.timeout` when the bound source is connected and slow.

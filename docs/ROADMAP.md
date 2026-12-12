@@ -52,7 +52,7 @@ the order changes, so a plan or a page that names "step 4" stays right.
 | 2 | Restricted modes on VZ | 044 | Released in v0.15.0 |
 | 3 | Credentials at the gate, from the desktop app | 045 | Released in v0.15.0 |
 | 8 | Rules from the account service | 047 | Built, release pending |
-| 7 | Credentials at the gate, from the account service | | Not designed |
+| 7 | Credentials at the gate, from the account service | 048 | Built, release pending |
 | 4 | Service clients at the account service | 046 | Planned. Deferred on 2026-12-10 |
 | 5 | `isolated` means the same on a cloud machine | | Decided, not planned |
 | 6 | People sign in at the account service | | Designed, decisions recorded |
@@ -124,8 +124,8 @@ What later steps build on:
 
 - **Provision contract v3** sits beside v2, and a server and a source agree
   on the version with each request. A machine source speaks v3. The hosted
-  source still speaks v2, and a v3 source leaves gate items out when it
-  answers a v2 request. Step 7 moves the hosted source to v3.
+  source speaks v3 as well (step 7), and a v3 source leaves gate items out
+  when it answers a v2 request.
 - **The real value is held in the server's memory and the gate**, never on
   disk and never in the guest. After a restart the server asks the source
   again. Step 7 fills the same store from the account service.
@@ -165,7 +165,12 @@ gate, as one on the desktop can after step 3. On a linked Firecracker or VZ
 server it reaches the gate and never the guest. The gate, the placeholder and
 the server's store of values are step 3's. This step adds the account service
 as a second place the values come from. The hosted source moves to
-provision contract v3 here, and v2 is deleted.
+provision contract v3 here; v2's deletion lands in the next change.
+
+Built: the account service marks a credential for the gate, the server asks
+again at each start and on a timer (`delivery.refresh_interval`), and a bind
+or an unbind moves the values with the source. See
+[Credentials from the account service](guides/credentials-from-the-account-service.md#credentials-at-the-gate).
 
 Also to look at in this step's discovery:
 
@@ -214,6 +219,9 @@ to a year, and the service acts on the server's word.
 - Removed: `auth.clients` on a remote-backend server, the leftovers of token
   mode, and the server's own enforcement of client limits for cloud sheds. A
   Firecracker or VZ server keeps `auth.clients`, linked or not.
+- Direction for a service client's credentials: the account service holds a
+  service client's credentials as a set of their own, set by an operator,
+  released only to the gate and never to a guest; designed after step 4.
 
 Done when:
 

@@ -329,6 +329,28 @@ def skip_reason_under_directory_source(why: str, environ: Mapping[str, str] = os
     return f"skipped under the directory source (SHED_ITEST_SOURCE=directory): {why}"
 
 
+# What a case marked `directory_source_only(reason)` needs (conftest): the
+# run's server takes its users from the reference account service the run
+# started, whose control directory and standard-error file are named.
+DIRECTORY_SOURCE_VARS = ("SHED_ITEST_DIRECTORY_CONTROL", "SHED_ITEST_DIRECTORY_LOG")
+
+
+def directory_source_missing(environ: Mapping[str, str] = os.environ) -> list[str]:
+    """What is unset for the directory source's cases, each as the variable
+    (and value) to set; empty when nothing is."""
+    missing = [] if itest_source(environ) == "directory" else ["SHED_ITEST_SOURCE=directory"]
+    return missing + [v for v in DIRECTORY_SOURCE_VARS if not environ.get(v, "").strip()]
+
+
+def skip_reason_unless_directory_source(why: str, environ: Mapping[str, str] = os.environ) -> Optional[str]:
+    """The reason a case marked `directory_source_only(why)` does not run,
+    naming each variable that is missing, or None when it can run."""
+    missing = directory_source_missing(environ)
+    if not missing:
+        return None
+    return f"needs the directory source ({why}): set {', '.join(missing)} (tests/integration/README.md)"
+
+
 def skip_unless_users_source_ready(backend: str, server_name: str, source: str) -> None:
     """The gate of a users case on a server the run started (no
     reconfiguring): under the config source the server must have been

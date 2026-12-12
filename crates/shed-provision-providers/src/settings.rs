@@ -212,20 +212,10 @@ impl GateEntry {
     /// The gate rule the entry names: its own, or its variable's preset.
     pub fn rule(&self) -> Option<GateRule> {
         match (&self.host, &self.header, self.scheme) {
-            (Some(host), Some(header), Some(scheme)) => Some(GateRule {
-                host: host.clone(),
-                header: header.clone(),
-                scheme,
-                username: None,
-            }),
-            (None, None, None) => GATE_PRESETS.iter().find(|(v, ..)| *v == self.variable).map(
-                |(_, host, header, scheme)| GateRule {
-                    host: (*host).to_string(),
-                    header: (*header).to_string(),
-                    scheme: *scheme,
-                    username: None,
-                },
-            ),
+            (Some(host), Some(header), Some(scheme)) => {
+                Some(crate::gate::custom_rule(host, header, scheme))
+            }
+            (None, None, None) => crate::gate::preset_rule(&self.variable),
             _ => None,
         }
     }

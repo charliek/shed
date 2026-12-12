@@ -305,6 +305,11 @@ const (
 	// MinDeliveryTimeout and MaxDeliveryTimeout bound a set delivery.timeout.
 	MinDeliveryTimeout = time.Second
 	MaxDeliveryTimeout = 10 * time.Minute
+	// DefaultDeliveryRefreshInterval is delivery.refresh_interval when
+	// unset; Min... and Max... bound a set one.
+	DefaultDeliveryRefreshInterval = 10 * time.Minute
+	MinDeliveryRefreshInterval     = time.Minute
+	MaxDeliveryRefreshInterval     = time.Hour
 )
 
 // DeliveryTimeout is delivery.timeout, or its default when unset: how long
@@ -316,15 +321,29 @@ func (c *ServerConfig) DeliveryTimeout() time.Duration {
 	return DefaultDeliveryTimeout
 }
 
+// DeliveryRefreshInterval is delivery.refresh_interval, or its default when
+// unset: how often a running gated shed's gate credentials are asked for
+// again from the account service (plan 048 D3).
+func (c *ServerConfig) DeliveryRefreshInterval() time.Duration {
+	if c.Delivery != nil && c.Delivery.RefreshInterval > 0 {
+		return c.Delivery.RefreshInterval.Duration()
+	}
+	return DefaultDeliveryRefreshInterval
+}
+
 // validateDelivery checks the optional delivery block: a set timeout is
-// within [MinDeliveryTimeout, MaxDeliveryTimeout]. Zero means "use the
-// default". Shared by Validate and ValidateNoHostCoupling.
+// within [MinDeliveryTimeout, MaxDeliveryTimeout], a set refresh interval
+// within [MinDeliveryRefreshInterval, MaxDeliveryRefreshInterval]. Zero
+// means "use the default". Shared by Validate and ValidateNoHostCoupling.
 func (c *ServerConfig) validateDelivery() error {
 	if c.Delivery == nil {
 		return nil
 	}
 	if d := c.Delivery.Timeout.Duration(); d != 0 && (d < MinDeliveryTimeout || d > MaxDeliveryTimeout) {
 		return fmt.Errorf("invalid delivery.timeout: %s (must be from %s to %s)", d, MinDeliveryTimeout, MaxDeliveryTimeout)
+	}
+	if d := c.Delivery.RefreshInterval.Duration(); d != 0 && (d < MinDeliveryRefreshInterval || d > MaxDeliveryRefreshInterval) {
+		return fmt.Errorf("invalid delivery.refresh_interval: %s (must be from %s to %s)", d, MinDeliveryRefreshInterval, MaxDeliveryRefreshInterval)
 	}
 	return nil
 }

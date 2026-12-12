@@ -73,7 +73,7 @@ const (
 	pathEnroll    = "/v1/servers/enroll"
 	pathDirectory = "/v1/directory"
 	// pathDeliveries is the provision contract's hosted source (its
-	// version 2, section 3b).
+	// version 3, section 3b).
 	pathDeliveries = "/v1/deliveries"
 	// The compute contract's routes are every path under
 	// pathComputePrefix (compute.go).

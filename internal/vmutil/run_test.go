@@ -345,6 +345,7 @@ func (noPin) DeliveryBound(string) (delivery.SourceMachine, bool) {
 }
 func (noPin) DeliveryStream(string) (delivery.Stream, bool) { return nil, false }
 func (noPin) DeliveryCurrent(string, string, uint64) bool   { return false }
+func (noPin) DeliveryBinding(string) (string, uint64, bool) { return "", 0, false }
 
 // bundleWithValue is the bundle of an accepted answer: one env item
 // holding value.

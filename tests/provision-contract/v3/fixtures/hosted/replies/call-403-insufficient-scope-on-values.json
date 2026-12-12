@@ -1,0 +1,24 @@
+{
+  "name": "call-403-insufficient-scope-on-values",
+  "description": "403 INSUFFICIENT_SCOPE to a start (the grant was removed after the token was issued): not_applicable, nothing for this person. On a values request the server applies an empty set: every value of the shed's gate credentials is removed.",
+  "request": "hosted-start",
+  "calls": [
+    {
+      "status": 403,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "body": {
+        "error": {
+          "code": "INSUFFICIENT_SCOPE",
+          "message": "fixed text"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "not_applicable",
+    "gate": "cleared"
+  }
+}

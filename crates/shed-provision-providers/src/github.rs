@@ -15,8 +15,8 @@
 use std::fmt;
 
 use shed_provision::{
-    format_time, limits::MAX_FILE_BYTES, Base, Command, Context, Contribution, Draft,
-    GateCredential, GateRule, GateScheme, GitSection, Mode, ProblemCode, Protected, Reader,
+    format_time, limits::MAX_FILE_BYTES, Base, Command, Context, Contribution, Draft, GitSection,
+    Mode, ProblemCode, Protected, Reader,
 };
 
 use crate::common::{desktop_provider, file_draft, gathered, one_line, run, Redacted};
@@ -61,40 +61,14 @@ desktop_provider!(
 /// The gate credential the token is bound as.
 pub const GATE_NAME: &str = "github";
 
-/// Where the gate may send the token (A3): `github.com` and
-/// `gist.github.com` by `basic` (no username: the gate keeps the one git
-/// sends), `api.github.com`, `codeload.github.com` and `uploads.github.com`
-/// by `bearer`, each in `Authorization`.
-pub fn gate_rules() -> Vec<GateRule> {
-    [
-        ("github.com", GateScheme::Basic),
-        ("gist.github.com", GateScheme::Basic),
-        ("api.github.com", GateScheme::Bearer),
-        ("codeload.github.com", GateScheme::Bearer),
-        ("uploads.github.com", GateScheme::Bearer),
-    ]
-    .into_iter()
-    .map(|(host, scheme)| GateRule {
-        host: host.to_string(),
-        header: "Authorization".to_string(),
-        scheme,
-        username: None,
-    })
-    .collect()
-}
+/// The GitHub gate rules: [`crate::gate::github_rules`].
+pub use crate::gate::github_rules as gate_rules;
 
 /// With `at_gate` on, the token `build` delivered (and only then) is bound at
 /// the gate. It is protected whether or not (see [`gather`]).
 fn bind(settings: &GithubSettings, inputs: &Inputs, c: &mut Contribution) {
     if settings.at_gate {
-        c.protected.add(inputs.token.clone());
-    }
-    if settings.at_gate && !c.items.is_empty() {
-        c.gate.push(GateCredential {
-            name: GATE_NAME.to_string(),
-            value: inputs.token.clone(),
-            rules: gate_rules(),
-        });
+        crate::gate::bind_github_token(&inputs.token, c);
     }
 }
 

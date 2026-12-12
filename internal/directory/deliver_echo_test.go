@@ -19,7 +19,7 @@ import (
 // a server sends for it (id 0123456789abcdef0123456789abcdef).
 func fixtureRequestLine(t *testing.T) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(providedV2, "fixtures", "requests", "create-repo.json"))
+	raw, err := os.ReadFile(filepath.Join(provided, "fixtures", "requests", "create-repo.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestDeliveryEchoInDecodedContent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := echoService(t, func(w http.ResponseWriter, bearer, assertion string) {
 				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, `{"version":2,"id":%q,"items":[%s],"problems":[]}`, id, tc.item(bearer, assertion))
+				fmt.Fprintf(w, `{"version":3,"id":%q,"items":[%s],"problems":[]}`, id, tc.item(bearer, assertion))
 			})
 			st, body, _ := c.Deliver(context.Background(), fixtureRequestLine(t))
 			if st != delivery.HostedEchoed || body != nil {
@@ -104,7 +104,7 @@ func TestDeliveryEchoInDecodedContent(t *testing.T) {
 	// The same answer with other content is an answer.
 	c := echoService(t, func(w http.ResponseWriter, _, _ string) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"version":2,"id":%q,"items":[%s],"problems":[]}`, id, file("nothing presented"))
+		fmt.Fprintf(w, `{"version":3,"id":%q,"items":[%s],"problems":[]}`, id, file("nothing presented"))
 	})
 	if st, body, _ := c.Deliver(context.Background(), fixtureRequestLine(t)); st != delivery.HostedAnswer || body == nil {
 		t.Fatalf("a clean answer = %s", st)

@@ -1,0 +1,53 @@
+{
+  "name": "values-items-and-gate",
+  "description": "An answer to a refresh (a values request) with an item, a problem and gate credentials: accepted. The server then takes only its gate member and drops the item and the problem unread (section 1).",
+  "request": "hosted-refresh",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "example-api-key",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_API_KEY",
+        "value": "fixture-value-not-a-key",
+        "fingerprint": "api-fp-1"
+      }
+    ],
+    "problems": [
+      {
+        "provider": "github",
+        "code": "signed_out",
+        "message": "gh is not signed in"
+      }
+    ],
+    "gate": [
+      {
+        "name": "forge-token",
+        "value": "ghp_FixtureHostedTokenNotACredential01",
+        "rules": [
+          {
+            "host": "api.git.example.test",
+            "header": "Authorization",
+            "scheme": "bearer"
+          }
+        ]
+      },
+      {
+        "name": "example-model-key",
+        "value": "sk-fixture-hosted-model-key-not-a-key-01",
+        "rules": [
+          {
+            "host": "api.model.example.test",
+            "header": "x-api-key",
+            "scheme": "raw"
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}

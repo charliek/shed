@@ -49,7 +49,7 @@ func TestWireGateValues(t *testing.T) {
 	manager := func(t *testing.T) *lifecycle.Manager {
 		dir := t.TempDir()
 		store := gatecred.NewStore(func(string) string { return dir })
-		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 		}}); err != nil {
@@ -156,7 +156,7 @@ func TestWireBackend(t *testing.T) {
 	}}}
 	dir := t.TempDir()
 	store := gatecred.NewStore(func(string) string { return dir })
-	if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {
@@ -232,7 +232,7 @@ func TestRefreshBurstLoadsEveryShed(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+		if err := store.Replace(lifecycle.Inc(sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 		}}); err != nil {
@@ -266,5 +266,41 @@ func TestRefreshBurstLoadsEveryShed(t *testing.T) {
 	}
 	if got := len(src.Requests()); got != n {
 		t.Fatalf("%d requests at the source, want %d (one per shed)", got, n)
+	}
+}
+
+// TestStartGateRefresh (plan 048 P-i, rule 1): only a server linked to an
+// account service with a gate backend starts the refresh timer; a
+// standalone server, and a backend without a gate (nil manager), start
+// none.
+func TestStartGateRefresh(t *testing.T) {
+	newManager := func(cfg *config.ServerConfig) *lifecycle.Manager {
+		dir := t.TempDir()
+		m := lifecycle.New(gatecred.NewStore(func(string) string { return dir }), cfg, netrules.Static(cfg), nopGateHost{}, nil)
+		t.Cleanup(m.Close)
+		return m
+	}
+	never := make(chan struct{})
+	standalone := &config.ServerConfig{}
+	linked := &config.ServerConfig{Auth: &config.AuthConfig{Directory: &config.DirectoryConfig{URL: "https://accounts.example.test"}}}
+	for _, c := range []struct {
+		name    string
+		cfg     *config.ServerConfig
+		manager bool
+		want    bool
+	}{
+		{"a standalone server", standalone, true, false},
+		{"a backend without a gate", linked, false, false},
+		{"a linked server with a gate", linked, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var m *lifecycle.Manager
+			if c.manager {
+				m = newManager(c.cfg)
+			}
+			if got := startGateRefresh(c.cfg, m, never); got != c.want {
+				t.Errorf("startGateRefresh = %v, want %v", got, c.want)
+			}
+		})
 	}
 }

@@ -326,15 +326,21 @@ def write_command(path: str) -> str:
     """Replace path with standard input, whole: a new temporary file beside
     it (refused if anything is there, so no link is followed), mode 0600,
     renamed over it. Refused (exit 3, ISDIR) when path is a directory or a
-    link to one, which `mv` would move the file into. Prints WROTE."""
+    link to one, which `mv` would move the file into. Prints WROTE. Only
+    once this write has made the temporary file (empty, exclusively) does a
+    trap remove it on any exit that did not rename it (a failed write,
+    chmod or mv, a signal): what it holds is never left beside the file,
+    and a file already there, which it did not make, is left as it was."""
     d, name = os.path.split(os.path.normpath(path))
     tmp = os.path.join(d, f".{name}.{secrets.token_hex(6)}.tmp")
     q = shlex.quote
-    return (f"set -eu; umask 077; t={q(tmp)}; "
-            f"(set -C; cat > \"$t\") || {{ rm -f -- \"$t\"; exit 1; }}; "
+    return (f"set -eu; umask 077; t={q(tmp)}; trap 'exit 1' HUP INT TERM; "
+            f"(set -C; : > \"$t\"); "
+            f"trap 'rm -f -- \"$t\"' EXIT; "
+            f"cat > \"$t\"; "
             f"chmod 600 \"$t\"; "
-            f"if [ -d {q(path)} ]; then rm -f -- \"$t\"; echo ISDIR; exit 3; fi; "
-            f"mv -f -- \"$t\" {q(path)}; echo WROTE")
+            f"if [ -d {q(path)} ]; then echo ISDIR; exit 3; fi; "
+            f"mv -f -- \"$t\" {q(path)}; trap - EXIT; echo WROTE")
 
 
 def remove_command(path: str) -> str:

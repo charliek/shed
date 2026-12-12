@@ -112,7 +112,7 @@ func gcredAssignable(t *testing.T, c *Client, cfg *config.FirecrackerConfig) *Me
 		t.Fatal(err)
 	}
 	inc := incOf(meta)
-	if err := c.gcred.Store().Replace(inc, gatecred.Owner{Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := c.gcred.Store().Replace(inc, gatecred.Owner{Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {
@@ -249,7 +249,7 @@ func TestStartMarkPrecedesPublication(t *testing.T) {
 	}
 	inc := incOf(meta)
 	store := c.gcred.Store()
-	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := store.Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {
@@ -328,7 +328,7 @@ func TestFailedCreateForgetsItsGateValues(t *testing.T) {
 		t.Fatal(err)
 	}
 	inc := incOf(h.(*fcMetaHandle).meta)
-	if err := c.gcred.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := c.gcred.Store().Replace(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("a", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}},
 	}}); err != nil {

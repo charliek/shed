@@ -50,11 +50,13 @@ type Host interface {
 // pushed to its gate (the CA made and installed when a host is
 // terminated), so the clone can use it; for any other shed only the
 // metadata is kept (placeholder_only), the values having been dropped when
-// the answer was judged. Its error ends the run before stage 1 is written
+// the answer was judged. from is the source that answered (the record's
+// form: the account service, or the machine), which the shed's gate record
+// keeps (plan 048 Z5). Its error ends the run before stage 1 is written
 // (ErrGateCredentials). A Host that is not a GateHost keeps none: the
 // values are dropped and the items keep their placeholders.
 type GateHost interface {
-	GateCredentials(ctx context.Context, user, origin string, b *Bundle) error
+	GateCredentials(ctx context.Context, user, origin string, from *RecordSource, b *Bundle) error
 }
 
 // GateAsker is a GateHost that keeps, for its gate credentials' status,
@@ -269,7 +271,7 @@ func (r *Run) execute(ctx context.Context) (*Record, error) {
 				// their values before stage 1 writes and before the clone.
 				// The values never outlive this seam.
 				if gh, ok := r.Host.(GateHost); ok {
-					if err := gh.GateCredentials(ctx, p.User, p.Origin, bundle); err != nil {
+					if err := gh.GateCredentials(ctx, p.User, p.Origin, res.Source, bundle); err != nil {
 						bundle.DropGateValues()
 						return fmt.Errorf("%w: %w", ErrGateCredentials, err)
 					}

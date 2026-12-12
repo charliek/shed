@@ -1,0 +1,19 @@
+{
+  "name": "call-gate-on-values-request-with-items",
+  "description": "A 200 to a refresh whose answer carries an item and a problem beside its gate credentials (accept/values-items-and-gate): accepted; the server drops the item and the problem unread and applies the gate credentials' values.",
+  "request": "hosted-refresh",
+  "calls": [
+    {
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "answer": "accept/values-items-and-gate"
+    }
+  ],
+  "expect": {
+    "result": "accepted",
+    "gate": "applied"
+  }
+}

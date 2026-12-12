@@ -509,6 +509,10 @@ func gateCredentialStateWords(c config.ShedGateCredential) string {
 			return "missing (withheld from the gate: the shed's user could not be checked against the user list)"
 		case config.GateCredentialReasonNotAsked:
 			return "missing (not asked for: the shed was started by a script key or a service client; shed provision, or a start with a person's key, asks)"
+		case config.GateCredentialReasonNotInAnswer:
+			return "missing (not in the source's last answer, or the answer said nothing for this person; restore it there, then shed provision)"
+		case config.GateCredentialReasonBindingChanged:
+			return "missing (the source binds it to other hosts or headers than the shed has; shed provision takes the new binding)"
 		}
 		return "missing"
 	case config.GateCredentialPlaceholderOnly:

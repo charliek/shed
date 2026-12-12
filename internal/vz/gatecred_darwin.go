@@ -141,17 +141,22 @@ func (c *Client) GateCredentialLines(sh *config.Shed) []config.ShedGateCredentia
 }
 
 // ensureTermination is a delivery's seam (orchestrator.LocalShed): the
-// shed's lock is held.
-func (c *Client) ensureTermination(name string) func(ctx context.Context) error {
-	return func(ctx context.Context) error {
+// shed's lock is held. loaded is the shed's metadata as the run's step read
+// it: when the record cannot be read again and the delivery took a value
+// away (removes), that shed is closed at its gate (plan 048 Z6).
+func (c *Client) ensureTermination(name string, loaded *Metadata) func(ctx context.Context, removes bool) error {
+	return func(ctx context.Context, removes bool) error {
 		meta, err := LoadMetadata(c.cfg.InstanceDir, name)
 		if err != nil {
+			if removes {
+				return c.gcred.RemovalNotPushed(ctx, fenceShedOf(loaded), err)
+			}
 			return err
 		}
 		if meta.Status != config.StatusRunning {
 			return fmt.Errorf("%w: %s", config.ErrShedNotRunningSentinel, name)
 		}
-		return c.gcred.EnsureTermination(ctx, c.currentOf(meta))
+		return c.gcred.EnsureTermination(ctx, c.currentOf(meta), removes)
 	}
 }
 

@@ -1,0 +1,21 @@
+{
+  "name": "hosted-refresh",
+  "description": "A values request: a running gated shed with gate credentials, whose user's source is the hosted source, asked again at the server's interval, after a restart or after its user's source changed (section 1). Only the answer's gate member is taken.",
+  "request": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "reason": "refresh",
+    "deadline": "2026-11-23T10:00:30Z",
+    "user": "ada",
+    "shed": {
+      "name": "widgets",
+      "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu",
+      "backend": "firecracker",
+      "repo": {
+        "url": "git@git.example.test:example/widgets.git",
+        "name": "example/widgets"
+      },
+      "project_dir": "/home/shed/widgets"
+    }
+  }
+}

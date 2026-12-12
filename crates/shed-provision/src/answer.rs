@@ -326,6 +326,19 @@ impl Answer {
     /// its kind only, content as padded standard base64; `gate` only in a
     /// v3 answer that has gate credentials.
     pub fn to_json(&self) -> Vec<u8> {
+        self.encode(false)
+    }
+
+    /// The values encoding (plan 048, Z3): [`Answer::to_json`]'s bytes with
+    /// `gate` always written, `[]` when there are no gate credentials. An
+    /// answer to a hosted values request is encoded with it, so a `200`
+    /// without the member is never an answer that released nothing.
+    pub fn to_json_values(&self) -> Vec<u8> {
+        self.encode(true)
+    }
+
+    /// The wire form; `gate_always` writes `gate` even when it is empty.
+    fn encode(&self, gate_always: bool) -> Vec<u8> {
         let mut out = String::with_capacity(
             256 + self
                 .items
@@ -358,7 +371,7 @@ impl Answer {
             out.push('}');
         }
         out.push(']');
-        if self.version >= VERSION_3 && !self.gate.is_empty() {
+        if gate_always || (self.version >= VERSION_3 && !self.gate.is_empty()) {
             out.push_str(",\"gate\":[");
             for (i, c) in self.gate.iter().enumerate() {
                 if i > 0 {

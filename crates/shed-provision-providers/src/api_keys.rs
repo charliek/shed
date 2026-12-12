@@ -11,8 +11,10 @@
 //!
 //! On a machine, each `[[api-keys.gate]]` entry binds its variable's value
 //! (its first in the env files) at the shed's gate as the gate credential
-//! named by [`gate_credential_name`] (plan 045): on a v3 request the server
-//! puts a placeholder wherever the value is (the env item, craze's file); on
+//! named by [`gate_credential_name`](crate::settings::gate_credential_name)
+//! (plan 045), through [`crate::gate::bind_env_value`]: on a v3 request the
+//! server puts a placeholder wherever the value is (the env item, craze's
+//! file); on
 //! a v2 request every item holding it is left out (the builder sees to it).
 //! A variable in none of the env files binds nothing and is a
 //! `missing_input` problem. `build`, which an account service shares, binds
@@ -36,12 +38,11 @@ use std::fmt;
 
 use shed_provision::{
     check_value, check_variable, limits::MAX_ENV_FILE_BYTES, limits::MAX_FILE_BYTES, valid_name,
-    Base, Context, Contribution, GateCredential, Mode, ProblemCode, ProblemDraft, Protected,
-    Reader, Rule,
+    Base, Context, Contribution, Mode, ProblemCode, ProblemDraft, Protected, Reader, Rule,
 };
 
 use crate::common::{desktop_provider, env_draft, file_draft, read_setting_file, Redacted};
-use crate::settings::{gate_credential_name, ApiKeysSettings};
+use crate::settings::ApiKeysSettings;
 use crate::Gathered;
 
 /// The provider's name.
@@ -119,26 +120,16 @@ pub const CRAZE_HELD_BACK: &str = "api-keys.craze was left out: keys are held at
 /// holds.
 fn bind(settings: &ApiKeysSettings, inputs: &Inputs, c: &mut Contribution) {
     for e in &settings.gate {
-        let (Some(name), Some(rule)) = (gate_credential_name(&e.variable), e.rule()) else {
-            // The settings walk lets neither through.
+        let Some(rule) = e.rule() else {
+            // The settings walk lets none through.
             continue;
         };
-        match inputs.env.iter().find(|i| i.variable == e.variable) {
-            Some(i) => c.gate.push(GateCredential {
-                name,
-                value: i.value.clone(),
-                rules: vec![rule],
-            }),
-            None => {
-                c.problems.push(ProblemDraft::new(
-                    ProblemCode::MissingInput,
-                    format!(
-                        "api-keys.gate names {}, which no env file sets; nothing is bound at the gate for it",
-                        e.variable
-                    ),
-                ))
-            }
-        }
+        let value = inputs
+            .env
+            .iter()
+            .find(|i| i.variable == e.variable)
+            .map(|i| i.value.as_str());
+        crate::gate::bind_env_value(&e.variable, value, rule, c);
     }
     let craze = c.items.iter().position(|d| d.name == CRAZE_ITEM);
     if let (false, Some(i)) = (settings.gate.is_empty(), craze) {

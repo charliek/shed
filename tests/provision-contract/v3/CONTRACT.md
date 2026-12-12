@@ -6,17 +6,18 @@ environment variables the shed should hold: an SSH key, a token, an API
 key. The source answers with **items**; the server checks them against the
 rules below and writes them into the shed. This document is what a server
 and a source may rely on, and what anyone implementing either side must do.
-It is complete by itself, except for the hosted source, which speaks
-version 2 (section 3b).
+It is complete by itself, except that a hosted source is reached with a
+bearer token obtained as the directory contract's section 2 describes.
 
 **Contract number: 3.** Every request and every answer carries
 `"version": 3`. Version 3 is version 2 with one addition: an answer may
 carry **gate credentials** (section 2, "Gate credentials"), values that a
 gated shed's network gate holds and adds to the shed's requests, while the
-shed itself holds only placeholders. Version 3 is spoken on the machine
-transport only, beside version 2 (`v2/`), which stays in force: a machine
-source and a server agree on the version when the stream opens (section
-3a, "The version"). A breaking change is a new version. Unlike some
+shed itself holds only placeholders. A hosted source speaks version 3
+alone (section 3b). On the machine transport version 3 is spoken beside
+version 2 (`v2/`), which stays in force there: a machine source and a
+server agree on the version when the stream opens (section 3a, "The
+version"). A breaking change is a new version. Unlike some
 contracts, this one has no optional growth: an unknown member refuses a
 document (Conventions), so a new member is a new version.
 
@@ -27,7 +28,7 @@ documents (sections 1 and 2 do not depend on the transport):
   machines (the shed desktop app, or the reference source in this
   repository) that holds a stream open to the server and answers on it;
 - a **hosted source** (section 3b): the account service the server learns
-  its users from, which answers one HTTPS call per request, in version 2.
+  its users from, which answers one HTTPS call per request.
 
 The server never asks anyone but the shed's own user's source, and only
 when that user created the shed or ran `shed provision` on it, or, for its
@@ -143,18 +144,41 @@ provision`, `start` is a shed's start and `refresh` is a delivery to a
 running shed made for any other cause. A source accepts all four and may
 use the reason to decide what it sends.
 
-shed-server sends `start` and `refresh` in version 3 only, on a version 3
-stream (section 3a), for a shed whose network mode is gated and that holds
-gate credentials, and only to ask for their values again, which it keeps in
-memory alone: `start` when the shed starts, `refresh` when the server or
-the shed's gate restarted while the shed ran. A server judges their
-answers by this whole contract, then takes only the `gate` member: it
-drops the items and problems unread, writes nothing into the shed, takes
-the values of only the credentials the shed already has (a new name waits
-for the next `create` or `provision`), and changes no record (section 4).
-An accepted answer replaces the values of the whole set, so a credential
-absent from it has no value until the next. A hosted source and a version
-2 stream are sent neither.
+shed-server sends `start` and `refresh` in version 3 only, for a shed
+whose network mode is gated and that holds gate credentials, and only to
+ask for their values again, which it keeps in memory alone. They are
+**values requests**, and go to the shed's user's source: a machine on a
+version 3 stream (section 3a) or the hosted source (section 3b); a version
+2 stream is sent neither. `start` is sent when the shed starts. `refresh`
+is sent when the server or the shed's gate restarted while the shed ran;
+when the user's source changed (a machine bound in the hosted source's
+place, the binding moved to another machine, or a machine unbound so that
+the hosted source answers again); and, for a shed whose source is the
+hosted source, at an interval the server sets.
+
+**When the user's source changes**, the server first removes the values
+the replaced source gave, then asks the source now chosen. Every request
+that belonged to the replaced source becomes stale at the change: one sent
+to it, or waiting to be sent to it, is never sent to anyone else, and an
+answer from it that arrives after the change is not applied. A `create`
+or `provision` that chose the replaced source and has not been sent yet
+asks nobody.
+
+A server judges the answers to values requests by this whole contract,
+then takes only the `gate` member: it drops the items and problems
+unread, writes nothing into the shed, and changes no record (section 4).
+It takes a value only for a credential the shed already has, of the same
+name and **with the same binding**: the same rules, as a set (each rule's
+`host`, `header` and `scheme` compared without regard to case, its
+`username` exactly). A new name waits for the next `create` or
+`provision`; a name whose binding the answer changed is not taken and has
+no value until `shed provision` takes the new binding. An accepted answer
+that carries a `gate` member replaces the values of the whole set, so a
+credential absent from it has no value until the next. An answer with no
+`gate` member is read by its source's transport: on the machine transport
+an absent `gate` is an empty one (section 2), while from the hosted source
+it is not an answer to a values request at all, and the values the gate
+holds are kept (section 3b, "Values requests").
 
 The server's own name is not in the request: a machine source knows which
 server it is connected to, and a hosted source knows it from the token
@@ -355,9 +379,11 @@ whole set.** It replaces the gate credentials the shed had: a credential
 missing from it is gone (its value no longer swapped), and such an answer
 with no gate credentials (an empty `gate`, no `gate` member, or a version 2
 answer) leaves the shed none. A `start` or `refresh` answer changes no
-name and no placeholder: it gives values to the names the shed has, and a
-name absent from it keeps its name and placeholder without a value
-(section 1).
+name and no placeholder: it gives values to the names the shed has, each
+with the binding the shed holds, and a name absent from it, or whose
+binding it changed, keeps its name and placeholder without a value
+(section 1). The hosted source's answer to one always carries `gate`
+(section 3b).
 
 ### Substitution and the leftover rule
 
@@ -472,7 +498,7 @@ the whole document at once, the first in the text deciding.
 | Rule | Status | Broken when |
 |---|---|---|
 | `body_too_large` | 413 | the body is over 6 MiB |
-| `echoes_credential` | 422 | a hosted source's reply holds the bearer token or the assertion the server presented (version 2's section 3b; never answered on the machine transport) |
+| `echoes_credential` | 422 | a hosted source's reply holds the bearer token or the assertion the server presented, in any member, a gate credential's `value` included (section 3b; never answered on the machine transport) |
 | `not_json` | 400 | the body is not a document (Conventions) |
 | `duplicate_member` | 422 | an object names a member twice |
 | `null_value` | 422 | a value is `null` |
@@ -738,20 +764,151 @@ dropped by the server, never written.
 
 ## 3b. The hosted source
 
-A hosted source (the account service a server learns its users from)
-speaks **version 2 only**: its token, its call, the replies a server
-classifies and their fixtures are version 2's section 3b and
-`v2/fixtures/hosted/`, unchanged. A server sends it `create` and
-`provision` requests of version 2 and judges its answers by version 2, so
-a hosted source sends no gate credentials, and is sent no `start` and no
-`refresh`. `v3/` has no hosted fixtures.
+A hosted source is the account service a server learns its users from
+(the directory contract, version 1). The server reaches it with the
+enrolment it already holds for the directory, and makes **one call per
+request**, of this version: a `create` or `provision`, and the values
+requests of section 1. Who is asked, a machine or the service, is the
+server's business (section 4 records which, for a `create` or
+`provision`).
+
+### The token
+
+The server gets a token exactly as the directory contract's section 2
+describes, by a **separate** token request that sends
+`scope=deliveries:request`. Its `200` has the directory contract's shape
+with `"scope":"deliveries:request"`, and the token's `scp` claim holds that
+scope; the server checks the body's `scope` (it must be present and hold
+`deliveries:request`) and treats the token itself as opaque. The delivery
+scope is not listed in the service's metadata: a server learns whether
+delivery is offered by asking. A token request with no `scope` is answered
+`directory:read` alone, as before.
+
+| Token request answers | Meaning for the server |
+|---|---|
+| `200` with the scope | proceed to the call |
+| `400 invalid_scope` | the service does not offer delivery, or does not let this server ask: `not_applicable` |
+| `400` or `401 invalid_client` | `source_refused` |
+| `429`, `5xx`, a transport failure | `source_offline` |
+| anything else, or a `200` without the scope | `source_refused` |
+
+### The call
+
+```
+POST <issuer>/v1/deliveries
+Content-Type: application/json
+Authorization: Bearer <the delivery token>
+
+<the request>
+```
+
+The body is the request document (section 1), at most 64 KiB, written
+compactly. Its `user` is never empty. The service knows the server from
+the token. Where a source's rules name a server, they name it as the
+service knows it: the name it was enrolled under.
+
+| Status | Body | Meaning for the server |
+|---|---|---|
+| `200` | the answer (section 2), at most 6 MiB, with `Cache-Control: no-store` | judged under the answer rules; its `id` must be the request's |
+| `404` with code `NO_SOURCE` | error object | no source for this person on this server: `not_applicable`, with no warning |
+| `403` with code `INSUFFICIENT_SCOPE` | error object | this server may not ask (the grant was removed after the token was issued): `not_applicable`; the token is forgotten |
+| `401` | as the directory contract's | forget the token, get a new one, and send the call once more; a second `401` is `source_refused` |
+| `410` with code `DEADLINE_PASSED`, or with no error object that parses | error object, or none | `source_timeout` |
+| `429 RATE_LIMITED`, `503 UNAVAILABLE`, any `5xx` | error object, `Retry-After` on a `429` | `source_offline`; no retry within the request |
+| `400 BAD_REQUEST`, `413 PAYLOAD_TOO_LARGE`, any `3xx`; a `404` or a `403` with any other code or with no error object that parses (`403 SERVER_DISABLED` among them); a `410` with any other code; and every status not listed | any | `source_refused` |
+
+- **Errors** are the directory contract's `/v1` shape,
+  `{"error":{"code":"<CODE>","message":"<text>"}}`, with upper-case codes.
+  A server compares `code` only, and never keeps or shows `message`. An
+  error body it cannot parse has no code: a row that names a code does
+  not apply to it, so a `404` or a `403` without a parsed code is
+  `source_refused`, never `not_applicable`; the `410` row says itself what
+  it takes.
+- **A `200`** is read to at most 6 MiB and one byte: more is
+  `answer_refused`, rule `body_too_large`. A body that holds the token or
+  the assertion the server presented, anywhere in it (an item, a problem,
+  a gate credential's `value`), is `answer_refused`, rule
+  `echoes_credential`, before it is parsed. Otherwise the body is judged as
+  an answer posted on the machine transport would be, against the request
+  sent; a refusal is `answer_refused` with the rule broken. A reply that
+  ends before its body is complete is `source_disconnected`.
+- **One deadline.** The request's `deadline` covers everything: waiting
+  for a slot, the token request, the one retry after a `401`, the call and
+  reading the reply. The service answers by the deadline or with `410`; it
+  compares the deadline with its own clock and applies no leeway. The
+  server stops waiting at the deadline, discards anything later, and
+  takes it as `source_timeout`.
+- **One attempt.** The server makes one call per request, apart from the
+  single new sign-in after a `401`. Nothing is retried in the background:
+  `shed provision` asks again, and a values request that got no answer is
+  followed by a new request (below).
+- **A refused answer cannot be reported back.** On the machine transport a
+  refusal is the answer to the post; here the answer was the reply, so the
+  service learns nothing of what the server did with it.
+- `not_applicable` (section 4) here covers: the service has no source for
+  this person on this server, and the service does not let this server
+  ask. On a values request it means nothing for this person (below).
+
+A `400 BAD_REQUEST` is `source_refused` whatever its cause, a service
+that refuses a request of this version included
+(`hosted/replies/call-400-version`): nothing is delivered.
+
+### Values requests
+
+The server sends the hosted source the values requests of section 1
+(`start` and `refresh`) for a running gated shed with gate credentials
+whose user's source it is: when the shed starts; after the server or the
+shed's gate restarted; when the user's source changed to the hosted
+source; and at an interval the server sets.
+
+- **The answer** has `items: []`, `problems: []` and a `gate` member that
+  holds every gate credential the source releases for that shed at that
+  moment, each with its current value. **`gate` is always written**, `[]`
+  when the source releases none: a person the source knows who has no
+  credential to release for this shed is answered `200` with `"gate": []`,
+  not `404`. A source may send items and problems too; the server drops
+  them unread (section 1).
+- **Complete or nothing.** The set the answer must hold is fixed apart
+  from the build, from one snapshot of what the source stores for the
+  person: the gate credentials of every credential that is marked to be
+  held at the gate, can be read, is in the request's scope, has not
+  expired, and is released to this server for this shed. The built `gate`
+  must hold exactly those names. When it does not, whatever the cause (a
+  value that could not be read, the time ran out, two credentials that
+  collide, a binding the builder refuses, the builder's final guard, a
+  problem list cut at its limit), the source answers a `5xx` and nothing
+  else: never a `200` that lacks one of them, since a credential missing
+  from a `200` reads as one removed. A credential that is not marked, is
+  out of the request's scope, has expired or is not released is not in
+  that set: it is simply absent from the `200`, and so leaves the gate.
+- **A source change.** When the user's source changes away from the
+  hosted source, or to it, the work of the replaced source becomes stale
+  (section 1): an answer from the replaced source to a request sent before
+  the change is not applied, and the server removes the values that source
+  gave before it asks the source now chosen.
+- **What the server does with the reply** (the tables above give the
+  outcome; this is what follows at the gate):
+
+| Reply to a values request | At the gate |
+|---|---|
+| `200`, an accepted answer with `gate` | its values replace the shed's (section 1), each only for a credential the shed has with the same binding: a credential absent from it has no value until the next answer, and one whose binding it changed has none until `shed provision` |
+| `200`, an accepted answer without `gate` | none: not an answer to a values request (a source that does not know them answers so). The values the gate holds are kept, and the request has failed |
+| `not_applicable`: a `404` with code `NO_SOURCE`, a `403` with code `INSUFFICIENT_SCOPE`, the token request's `400 invalid_scope` | nothing for this person: the server applies an empty set, and every value of the shed's gate credentials is removed |
+| every other reply (`source_offline`, `source_timeout`, `source_disconnected`, `source_refused`, `answer_refused`; among them a `403 SERVER_DISABLED`, and a `403` or `404` without a parsed code) | no answer: the values the gate holds are kept, and the server asks again later |
+
+A server may remember the two refusals that withdraw this server's grant
+(a `403 INSUFFICIENT_SCOPE` and the token request's `invalid_scope`) for a
+while, to ask less often, and treat a values request in that while as
+that refusal: nothing for this person. A `404 NO_SOURCE` is one person's
+answer; it is not remembered, and never stands for another request.
+
+A values request changes no record (section 4), whatever its reply.
 
 ## 4. The record
 
 The server keeps, per shed, a record of its delivery. It holds no content
-and no value. The record is version 2's, member for member; version 3 adds
-only rule names (`bad_rule`, below). A `start` or `refresh` request
-changes no record. The shed document the API returns carries it (a person sees
+and no value. A `start` or `refresh` request changes no record. The shed
+document the API returns carries it (a person sees
 their own shed's whole record; an admin looking at another user's shed
 sees its `state` alone).
 
@@ -958,6 +1115,9 @@ last two are the record's own.
 | Rule username | 255 bytes |
 | Placeholder | 41 bytes: `shedgate_` and 32 characters |
 | `X-Shed-Delivery-Versions` | one line of at most 64 bytes, at most 16 numbers |
+| Hosted source: the request body | 64 KiB |
+| Hosted source: a reply read | 6 MiB and one byte |
+| Hosted source: calls per request | one, and one more after a `401` |
 
 ## The fixtures
 
@@ -972,8 +1132,7 @@ are answers it refuses, each under one rule (a refuse fixture breaks exactly
 one, but for the few that break two to show which is judged first:
 `gate-across-*` and `gate-substitution-before-leftover`). Every rule but `body_too_large` and `echoes_credential` has at least
 one; an oversize body is generated by a test, not stored, and an echoed
-credential exists only on the hosted transport (version 2's
-`hosted/replies/`). Each file is:
+credential exists only on the hosted transport (`hosted/replies/`). Each file is:
 
 ```json
 {
@@ -1026,7 +1185,11 @@ credential exists only on the hosted transport (version 2's
 a server sends for it. They are of version 3 but for `v2-create-repo`, a
 version 2 request: the answers judged against it (`gate-on-v2-request`,
 `version-3-to-v2-request`, `version-2-to-v2-request`) show that an answer
-is judged by its request's version.
+is judged by its request's version. `hosted-create-repo`, `hosted-start`
+and `hosted-refresh` are requests a server sends the hosted source for a
+gated Firecracker shed: the hosted replies name them, and the accept
+fixtures `values-items-and-gate` and `values-items-without-gate` answer
+`hosted-refresh`.
 
 ### Records
 
@@ -1067,3 +1230,136 @@ written `at_ms` milliseconds after the response (a harness may scale the
 times down); then the server ends the stream. `expect.requests` are the
 requests a source reads from it, in order. After the end, a source answers
 none of them that it has not answered already.
+
+### Hosted exchanges
+
+`hosted/exchanges/*.json` are what a hosted source answers: each file is
+one scenario, run against a fresh copy of the directory contract's world
+(version 1, its `fixtures/world.json` and `fixtures/test-keys/`), in that
+contract's exchange language (its section "Exchanges", its placeholders
+and set-up steps), with these additions and no others:
+
+- set-up steps:
+  - `{"sources.set": "<user>"}`: the person has a source on the service
+    that answers this server with at least one item for a `create` or
+    `provision`, and releases no gate credential (a world user has no
+    source until then, and a name that is not a world user never has
+    one);
+  - `{"sources.set": {"user": "<user>", "gate": [<gate credentials>]}}`:
+    the same, and the source also releases exactly these gate credentials
+    (section 2's `{name, value, rules}`) to this server on every request
+    for that person whose shed's `backend` is `firecracker` or `vz` (the
+    gate exchanges' sheds are all `firecracker`): a `create` or
+    `provision` answer carries them beside its items, and a values
+    request's answer carries them alone (section 3b, "Values requests").
+    A request does not say whether its shed is gated; the server drops
+    the values for a shed that is not (section 2). A shed on the `remote`
+    backend has no gate, and a service may deliver the same credentials
+    to it as plain items. The object has these two members and no other;
+  - a later `sources.set` for the same person replaces the earlier one,
+    its gate credentials included;
+  - `{"deliveries.deny": "<server name>"}`: the service no longer lets
+    that server ask for deliveries;
+  - `{"limits.exhaust": "deliveries"}`: the delivery limit, for the
+    scenario's server, as the directory limit is;
+- the placeholder `{{delivery_token}}`, in the `200` body of a token
+  request that asked for `deliveries:request`, member `access_token`: the
+  `{{access_token}}` rule with `scp` = `["deliveries:request"]`; bound for
+  later requests (`Authorization: Bearer {{delivery_token}}`);
+- `request.body_bytes`, instead of `body`: the body is that many bytes, a
+  JSON object `{"pad":"aaa…"}` padded to the length;
+- `response.answer`, instead of `body`, on a `200` of `POST
+  /v1/deliveries` only: `{"result": "accepted"}`, and optionally:
+  - `items`: `"some"`, the answer has at least one item; or `"none"`, its
+    `items` and its `problems` are both empty lists (the answer to a
+    values request);
+  - `gate`: a list of gate credentials. The answer has a `gate` member
+    that holds exactly these, by name in any order, each with this `value`
+    and these `rules` in this order; `[]` is a `gate` member that is there
+    and empty.
+
+  The body is not compared byte for byte, since a source's fingerprints
+  are its own: it is judged under section 2's rules against the request
+  this step sent (so its `id` must be that request's), must be accepted,
+  and must meet `items` and `gate` where they are given.
+
+A set-up step makes a state true; it is not the service's own way of
+storing a source. A service that builds gate credentials from credentials
+it stores, marked to be held at the gate, stores ones that build to
+exactly the step's: to make that possible, every gate credential in these
+fixtures has one rule with no `username`, and a name that is the gate name
+of an environment variable (the variable lower-cased, each `_` written
+`-`: `EXAMPLE_MODEL_KEY` is `example-model-key`).
+
+Every request body of `POST /v1/deliveries` in them is a request of this
+version for the world's clock (its `deadline` after the clock, unless the
+scenario is about a passed deadline), but in the scenarios about a body
+the service refuses (`deliveries-bad-request`, `deliveries-old-version`
+and the others whose `400` or `413` says so). `deliveries-create-gate`,
+`deliveries-provision-gate`, `deliveries-start-values`,
+`deliveries-refresh-values`, `deliveries-refresh-absent` and
+`deliveries-refresh-none-marked` show the gate credentials and the values
+requests.
+
+### Hosted replies
+
+`hosted/replies/*.json` are replies a server must classify: what each
+token answer and call answer means for a request, the rows of section
+3b's tables, and the replies a service should never send but a server
+must survive. Each file is:
+
+```json
+{
+  "name": "<file name without .json>",
+  "description": "<what it shows>",
+  "request": "create-repo",
+  "token": { "status": 400, "headers": { }, "body": { } },
+  "calls": [ { "status": 200, "headers": { }, "answer": "accept/typical" } ],
+  "expect": { "result": "failed", "reason": "answer_refused", "rule": "id_mismatch" }
+}
+```
+
+- `request` names the request fixture sent (`requests/<request>.json`).
+- `token` (optional) is the token request's reply. Absent, it is a
+  granted delivery token: `200`, `{"access_token":"<an opaque
+  string>","token_type":"bearer","expires_in":600,"scope":"deliveries:request"}`,
+  whose `access_token` a harness makes a valid gate value too (16 to
+  1,024 bytes of `[A-Za-z0-9._~+/=-]`, never holding `shedgate_`), so that
+  `echo_bearer_gate` (below) is an otherwise valid answer.
+- `calls` (optional) are the replies to the call, in order: a second only
+  after a `401`, to the call sent again after a new token. Absent, the
+  token reply ends the request.
+- A reply is `{status, headers, <body>}` with `headers` sent as given (a
+  string each) and at most one body form: `body`, a JSON value sent as
+  JSON; `text`, sent byte for byte as its UTF-8; or, on a call: `answer`,
+  `"accept/<name>"` or `"refuse/<name>"`, that answer fixture's body (its
+  `fill` applied, the fixtures' request id replaced by the request's; the
+  fixture answers the same request fixture); or, on a call's `200`,
+  `generate`, one of `oversize` (a JSON body of 6 MiB and
+  one byte), `truncated` (the `Content-Length` of a valid answer, half of
+  it sent, then the connection closed), `echo_bearer` (a valid answer
+  with one env item whose value is the bearer token presented) and
+  `echo_bearer_gate` (a valid answer with no item and one gate credential,
+  named `echo`, whose value is the bearer token presented and whose one
+  rule is `{"host": "api.example.test", "header": "Authorization",
+  "scheme": "bearer"}`). Two replies have no status: `{"silent": true}`
+  (nothing before the deadline) and `{"unreachable": true}` (the
+  connection is refused).
+- `expect.result` is `accepted`, `not_applicable` or `failed`; `failed`
+  names the failure `reason` (section 4) and, for `answer_refused`, the
+  `rule`. Every refuse fixture of `answers/refuse/`, as a call's `200`
+  body, is `answer_refused` with its rule; `call-refuse-fixture` shows one.
+- `expect.result` is how the reply is classified by section 3b's
+  tables, the answer rules included; for a values request, `expect.gate`
+  then says what follows at the gate.
+- `expect.gate` is there exactly when the request is a values request
+  (`start` or `refresh`): what the server does at the gate (section 3b,
+  "Values requests"). `applied`: the answer's `gate` member replaces the
+  values; `cleared`: nothing for this person, every value is removed;
+  `kept`: no answer, the values the gate holds stay. A `not_applicable`
+  result is `cleared` and a `failed` one `kept`; an `accepted` one is
+  `applied`, or `kept` when the answer has no `gate` member. `accepted`
+  with `kept` (`call-values-without-gate`) is a `200` whose body the
+  answer rules accept but that is not an answer to a values request: the
+  request has failed and nothing of it is applied, as for `failed`.
+- No other member is part of this language.

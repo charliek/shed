@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -830,10 +831,113 @@ type countHosted struct{ n atomic.Int64 }
 func (c *countHosted) Deliver(_ context.Context, request []byte) (delivery.HostedStatus, []byte) {
 	c.n.Add(1)
 	req, _ := delivery.ParseRequest(request)
-	return delivery.HostedAnswer, []byte(`{"version":2,"id":"` + req.ID + `","items":[],"problems":[]}`)
+	return delivery.HostedAnswer, deliverytest.EmptyAnswerTo(req)
 }
 
 func (c *countHosted) NotDelivering() bool { return false }
+
+// remoteGateValue is the value of the gate credential gateHosted answers.
+const remoteGateValue = "sk-fixture-remote-model-key-not-a-key-01"
+
+// gateHosted is an account service that answers every request in version 3
+// with an env item that carries a gate credential's value, and that
+// credential; it keeps each request.
+type gateHosted struct {
+	mu   sync.Mutex
+	reqs []*delivery.Request
+}
+
+func (g *gateHosted) Deliver(_ context.Context, request []byte) (delivery.HostedStatus, []byte) {
+	req, refusal := delivery.ParseRequest(request)
+	if refusal != nil {
+		return delivery.HostedRefused, nil
+	}
+	g.mu.Lock()
+	g.reqs = append(g.reqs, req)
+	g.mu.Unlock()
+	return delivery.HostedAnswer, deliverytest.GateAnswerOf(req.ID, nil,
+		[]deliverytest.EnvItem{{Name: "model-key", Provider: "api-keys", Variable: "EXAMPLE_MODEL_KEY", Value: remoteGateValue}}, nil,
+		[]deliverytest.GateCred{{Name: "example-model-key", Value: remoteGateValue, Rules: []deliverytest.GateRule{{Host: "api.model.example.test", Header: "x-api-key", Scheme: "raw"}}}})
+}
+
+func (*gateHosted) NotDelivering() bool { return false }
+
+func (g *gateHosted) requests() []*delivery.Request {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]*delivery.Request(nil), g.reqs...)
+}
+
+// TestRemoteGateCredentialIsAPlaceholder (plan 048, Q1, B7's server half): a
+// cloud shed has no gate, so the server sets neither Gated nor Placeholders
+// for it. An answer from the account service (asked in version 3) that does
+// carry a gate credential is accepted: the credential's value is replaced
+// by a placeholder in the item that held it, never written to the shed, and
+// stage 1 says the credentials are placeholders only.
+func TestRemoteGateCredentialIsAPlaceholder(t *testing.T) {
+	e, g, _ := deliveryEnv(t)
+	hosted := &gateHosted{}
+	e.b.deliverySvc.SetOrigin(func(string) string { return delivery.OriginDirectory })
+	e.b.deliverySvc.SetHosted(hosted)
+	e.createWithRepo("box")
+	if got := e.settled("box"); got.Status != config.StatusRunning {
+		t.Fatalf("settled %q (%q)", got.Status, got.StatusReason)
+	}
+	var mu sync.Mutex
+	var lines []string
+	ctx := backend.ContextWithProgress(ctxT(t), func(ev backend.ProgressEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Message != "" {
+			lines = append(lines, ev.Message)
+		}
+	})
+	if _, err := e.b.ProvisionShed(ctx, "box"); err != nil {
+		t.Fatal(err)
+	}
+	reqs := hosted.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("%d requests to the account service, want the create's and the provision's", len(reqs))
+	}
+	for _, req := range reqs {
+		if req.Version != delivery.VersionGate || req.Shed.Backend != delivery.BackendRemote {
+			t.Fatalf("a request of version %d for backend %q, want version %d for %q", req.Version, req.Shed.Backend, delivery.VersionGate, delivery.BackendRemote)
+		}
+	}
+	rec := e.storedRecord("box").Delivery
+	if rec.Last == nil || rec.Last.Outcome != delivery.OutcomeAccepted || rec.Steps.Stage1.State != delivery.StepDone ||
+		rec.Last.Source == nil || rec.Last.Source.Kind != delivery.SourceKindService {
+		t.Fatalf("the provision's delivery = %+v (stage 1 %+v)", rec.Last, rec.Steps.Stage1)
+	}
+	if g.agent.Wrote(remoteGateValue) {
+		t.Fatal("the gate credential's value was written to a cloud shed")
+	}
+	writes := g.agent.Writes()
+	if len(writes) == 0 {
+		t.Fatal("nothing was written: the test proves nothing")
+	}
+	found := 0
+	for _, w := range writes {
+		for _, env := range w.Env {
+			if env.Variable != "EXAMPLE_MODEL_KEY" {
+				continue
+			}
+			found++
+			if !strings.HasPrefix(env.Value, "shedgate_") {
+				t.Fatalf("EXAMPLE_MODEL_KEY was written as %d bytes that are not a placeholder", len(env.Value))
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("EXAMPLE_MODEL_KEY was never written: the test proves nothing")
+	}
+	const want = "1 gate credentials are placeholders only: this backend has no gate to hold their values"
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(lines, want) {
+		t.Fatalf("status lines %q, want %q", lines, want)
+	}
+}
 
 // TestRemoteCreateStoppedDuringBootAsksNothing: a directory user's create
 // takes its delivery's admission with the job, so a stop while the cloud is

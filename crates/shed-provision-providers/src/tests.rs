@@ -630,7 +630,9 @@ fn preview_has_no_values_and_disabled_providers_do_not_run() {
     assert_eq!(a, b);
 }
 
+mod gate_fns;
 mod golden;
+mod golden_gate;
 
 /// A host that holds the inputs itself (an account service) builds each
 /// provider's contribution with `build` and hands it over as a `Prepared`,

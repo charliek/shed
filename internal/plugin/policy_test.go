@@ -3,7 +3,10 @@ package plugin
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -298,5 +301,213 @@ func doneClosed(done <-chan struct{}) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// sourceChange is one call of the registry's source-change hook, with what
+// the hook saw while it ran.
+type sourceChange struct {
+	user, machine string
+	// bound is the user's binding as the hook read it ("" none); gateHeld:
+	// the user's gate was held (the hook runs inside Move or UnbindIf, so
+	// before a route answers).
+	bound    string
+	gateHeld bool
+}
+
+// watchSourceChanges records every call of reg's source-change hook.
+func watchSourceChanges(reg *Registry, b *fake.Bindings) func() []sourceChange {
+	var mu sync.Mutex
+	var calls []sourceChange
+	reg.SetSourceChanged(func(user, machineID string) {
+		c := sourceChange{user: user, machine: machineID}
+		if bd, ok := b.Get(user); ok {
+			c.bound = bd.MachineID()
+		}
+		g := reg.gate(user)
+		select {
+		case g.sem <- struct{}{}:
+			<-g.sem
+		default:
+			c.gateHeld = true
+		}
+		mu.Lock()
+		calls = append(calls, c)
+		mu.Unlock()
+	})
+	return func() []sourceChange {
+		mu.Lock()
+		defer mu.Unlock()
+		out := calls
+		calls = nil
+		return out
+	}
+}
+
+// TestPinSourceChangedHook (plan 048 A10, Z5): a person's bind from the
+// account service, a move between machines and an unbind each tell the
+// hook once, under the person's gate, with the store already changed, and
+// before Move or UnbindIf returns; a move to the machine already bound, a
+// refused move (unknown machine, a failed store write), an unbind naming
+// another machine and one with no binding tell nobody, and neither does a
+// local user's move or unbind, nor a remote-backend person's refusal.
+func TestPinSourceChangedHook(t *testing.T) {
+	ctx := context.Background()
+	t.Run(delivery.PolicyServiceOrMachine, func(t *testing.T) {
+		reg, b := policyPinned(t, delivery.PolicyServiceOrMachine)
+		calls := watchSourceChanges(reg, b)
+		for _, n := range []int{1, 2} {
+			if _, err := reg.SubscribeDelivery(ctx, "alice", mach(n), ""); err != ErrSourceIsService {
+				t.Fatal(err)
+			}
+		}
+		expect := func(what string, want ...sourceChange) {
+			t.Helper()
+			got := calls()
+			if len(got) != len(want) {
+				t.Fatalf("%s: the hook was called %d times (%+v), want %d", what, len(got), got, len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s: call %+v, want %+v", what, got[i], want[i])
+				}
+			}
+		}
+		m1, m2 := mach(1).ID, mach(2).ID
+		if _, err := reg.Move(ctx, "alice", m1, "user alice"); err != nil {
+			t.Fatal(err)
+		}
+		expect("a bind from the account service", sourceChange{"alice", m1, m1, true})
+		if mv, err := reg.Move(ctx, "alice", m1, "user alice"); err != nil || mv.Moved {
+			t.Fatalf("a move to the bound machine = %+v, %v", mv, err)
+		}
+		expect("a move to the machine already bound")
+		if _, err := reg.Move(ctx, "alice", mach(9).ID, "user alice"); !errors.Is(err, source.ErrUnknownMachine) {
+			t.Fatalf("a move to an unknown machine = %v", err)
+		}
+		expect("a move to an unknown machine")
+		b.FailWrites(errors.New("disk full"))
+		if _, err := reg.Move(ctx, "alice", m2, "user alice"); err == nil {
+			t.Fatal("a move whose store write failed succeeded")
+		}
+		b.FailWrites(nil)
+		expect("a move whose store write failed")
+		if _, err := reg.Move(ctx, "alice", m2, "user alice"); err != nil {
+			t.Fatal(err)
+		}
+		expect("a move between machines", sourceChange{"alice", m2, m2, true})
+		if _, err := reg.UnbindIf(ctx, "alice", m1, "user alice"); err != ErrSourceMoved {
+			t.Fatalf("an unbind naming another machine = %v", err)
+		}
+		expect("an unbind naming another machine")
+		if res, err := reg.UnbindIf(ctx, "alice", m2, "user alice"); err != nil || !res.Unbound {
+			t.Fatalf("the unbind = %+v, %v", res, err)
+		}
+		expect("an unbind", sourceChange{"alice", "", "", true})
+		if res, err := reg.Unbind(ctx, "alice", "user alice"); err != nil || res.Unbound {
+			t.Fatalf("an unbind with no binding = %+v, %v", res, err)
+		}
+		expect("an unbind with no binding")
+	})
+	t.Run(delivery.PolicyMachine, func(t *testing.T) {
+		reg, b := policyPinned(t, delivery.PolicyMachine)
+		calls := watchSourceChanges(reg, b)
+		sub(t, reg, uk("alice", "ssh-agent"), mach(1))
+		if _, err := reg.Subscribe(ctx, uk("alice", "x"), mach(2)); err == nil {
+			t.Fatal("set-up")
+		}
+		if _, err := reg.Move(ctx, "alice", mach(2).ID, "user alice"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.Unbind(ctx, "alice", "user alice"); err != nil {
+			t.Fatal(err)
+		}
+		if got := calls(); len(got) != 0 {
+			t.Fatalf("a local user's move and unbind called the hook: %+v", got)
+		}
+	})
+	t.Run(delivery.PolicyService, func(t *testing.T) {
+		reg, b := policyPinned(t, delivery.PolicyService)
+		calls := watchSourceChanges(reg, b)
+		if _, err := reg.Move(ctx, "alice", mach(1).ID, "admin root"); err != ErrSourceIsService {
+			t.Fatalf("Move = %v", err)
+		}
+		if _, err := reg.UnbindIf(ctx, "alice", "", "admin root"); err != ErrSourceIsService {
+			t.Fatalf("UnbindIf = %v", err)
+		}
+		if got := calls(); len(got) != 0 {
+			t.Fatalf("a refused move called the hook: %+v", got)
+		}
+	})
+}
+
+// TestDeliveryConnectedHook (plan 048 P1 review, CodeRabbit 1): the bound
+// machine's delivery stream of version 3 tells the hook once, under the
+// person's gate, with the stream already registered; a refused stream (a
+// person whose source is the account service), a duplicate and a stream of
+// version 2 tell nobody.
+func TestDeliveryConnectedHook(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := policyPinned(t, delivery.PolicyServiceOrMachine)
+	var mu sync.Mutex
+	var calls []string
+	reg.SetDeliveryConnected(func(user string) {
+		_, registered := reg.DeliveryStream(user)
+		g := reg.gate(user)
+		held := false
+		select {
+		case g.sem <- struct{}{}:
+			<-g.sem
+		default:
+			held = true
+		}
+		mu.Lock()
+		calls = append(calls, fmt.Sprintf("%s registered=%v gate=%v", user, registered, held))
+		mu.Unlock()
+	})
+	var stream *DeliveryStream
+	for _, step := range []struct {
+		name string
+		do   func() error
+		want []string
+	}{
+		{"refused: the account service answers", func() error {
+			if _, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate); err != ErrSourceIsService {
+				return fmt.Errorf("subscribe = %v", err)
+			}
+			return nil
+		}, nil},
+		{"version 3, bound", func() error {
+			if _, err := reg.Move(ctx, "alice", mach(1).ID, "user alice"); err != nil {
+				return err
+			}
+			var err error
+			stream, err = reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate)
+			return err
+		}, []string{"alice registered=true gate=true"}},
+		{"a duplicate", func() error {
+			if _, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate); !errors.Is(err, ErrDuplicateStream) {
+				return fmt.Errorf("subscribe = %v", err)
+			}
+			return nil
+		}, nil},
+		{"version 2", func() error {
+			reg.UnregisterDelivery(stream)
+			_, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.Version)
+			return err
+		}, nil},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			if err := step.do(); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			got := calls
+			calls = nil
+			mu.Unlock()
+			if !slices.Equal(got, step.want) {
+				t.Fatalf("the hook was told %q, want %q", got, step.want)
+			}
+		})
 	}
 }

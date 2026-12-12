@@ -91,6 +91,15 @@ func (p *fakePin) DeliveryBound(user string) (SourceMachine, bool) {
 	return SourceMachine{MachineID: testMachine, MachineName: "ada-laptop"}, p.bound[user]
 }
 
+func (p *fakePin) DeliveryBinding(user string) (string, uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.bound[user] {
+		return "", 0, false
+	}
+	return testMachine, p.gen, true
+}
+
 func (p *fakePin) DeliveryStream(user string) (Stream, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()

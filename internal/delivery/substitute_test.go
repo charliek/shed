@@ -86,7 +86,7 @@ func TestOverlappingOccurrencesRefused(t *testing.T) {
 		for _, it := range subItems(c.text) {
 			for k, gate := range c.gate {
 				t.Run(fmt.Sprintf("%s %s order %d", c.name, it.place, k), func(t *testing.T) {
-					a, r := JudgeAnswer(subBody(t, it.items, gate...), subReq(), nil)
+					a, r := JudgeFor(subBody(t, it.items, gate...), subReq(), JudgeForOptions(nil, true, false))
 					if r == nil {
 						t.Fatalf("accepted; the guest gets %q%q", a.Items[0].Content, a.Items[0].Value)
 					}
@@ -114,7 +114,7 @@ func TestPlaceholderReading(t *testing.T) {
 			v2 := strings.Repeat("B", 20-len(fixed)) + fixed
 			for _, it := range subItems(v2[:20-len(fixed)] + v1) {
 				for k, gate := range [][]map[string]any{{subCred("one", v1), subCred("two", v2)}, {subCred("two", v2), subCred("one", v1)}} {
-					_, r := JudgeAnswer(subBody(t, it.items, gate...), subReq(), known)
+					_, r := JudgeFor(subBody(t, it.items, gate...), subReq(), JudgeForOptions(known, true, false))
 					if r == nil || r.Rule != RuleGateValueInItem || r.Where != it.place {
 						t.Errorf("%s in %s, order %d: %v, want gate_value_in_item at %s", v2, it.place, k, r, it.place)
 					}
@@ -129,13 +129,13 @@ func TestPlaceholderReading(t *testing.T) {
 		for _, it := range subItems("AAAAAAAAAAAAAAAA" + tail) {
 			body := subBody(t, it.items, subCred("two", "q"+tail), subCred("one", "AAAAAAAAAAAAAAAA"))
 			for i := 0; i < 200; i++ {
-				if _, r := JudgeAnswer(body, subReq(), nil); r != nil {
+				if _, r := JudgeFor(body, subReq(), JudgeForOptions(nil, true, false)); r != nil {
 					t.Fatalf("%s, judgement %d: %v", it.place, i, r)
 				}
 			}
 			for _, q := range []string{"q", "z"} {
 				p := "shedgate_" + strings.Repeat("b", 31) + q
-				if _, r := JudgeAnswer(body, subReq(), map[string]string{"one": p}); r != nil {
+				if _, r := JudgeFor(body, subReq(), JudgeForOptions(map[string]string{"one": p}, true, false)); r != nil {
 					t.Fatalf("%s, placeholder ending %s: %v", it.place, q, r)
 				}
 			}
@@ -145,7 +145,7 @@ func TestPlaceholderReading(t *testing.T) {
 		known := "shedgate_" + strings.Repeat("abcdefgh", 4)
 		vA, vB := "Fixture+A/Value=00000000", known[9:28]
 		for _, gate := range [][]map[string]any{{subCred("a", vA), subCred("b", vB)}, {subCred("b", vB), subCred("a", vA)}} {
-			a, r := JudgeAnswer(subBody(t, []map[string]any{subEnv("x " + vA)}, gate...), subReq(), map[string]string{"a": known})
+			a, r := JudgeFor(subBody(t, []map[string]any{subEnv("x " + vA)}, gate...), subReq(), JudgeForOptions(map[string]string{"a": known}, true, false))
 			if r != nil || a.Items[0].Value != "x "+known {
 				t.Fatalf("got %v, value %q", r, a.Items[0].Value)
 			}
@@ -173,7 +173,7 @@ func TestContentReadAsSent(t *testing.T) {
 		// The base64 of the content as the bytes scan reads it after the
 		// substitution: the first value as shedgate_ and one 0x00.
 		v2 := base64.StdEncoding.EncodeToString([]byte("ABCDEFGHIJKLshedgate_\x00MNOPQRST"))
-		a, r := JudgeAnswer(subBody(t, []map[string]any{subFile("ABCDEFGHIJKL" + v1 + "MNOPQRST")}, subCred("one", v1), subCred("two", v2)), subReq(), known)
+		a, r := JudgeFor(subBody(t, []map[string]any{subFile("ABCDEFGHIJKL" + v1 + "MNOPQRST")}, subCred("one", v1), subCred("two", v2)), subReq(), JudgeForOptions(known, true, false))
 		if r != nil {
 			t.Fatalf("refused: %v", r)
 		}
@@ -191,7 +191,7 @@ func TestContentReadAsSent(t *testing.T) {
 			if !strings.Contains(base64.StdEncoding.EncodeToString([]byte(text)), v2) {
 				t.Fatalf("length %d: the content as sent does not hold the value", l)
 			}
-			_, r := JudgeAnswer(subBody(t, []map[string]any{subFile(text)}, subCred("one", v1), subCred("two", v2)), subReq(), known)
+			_, r := JudgeFor(subBody(t, []map[string]any{subFile(text)}, subCred("one", v1), subCred("two", v2)), subReq(), JudgeForOptions(known, true, false))
 			if r == nil || r.Rule != RuleGateValueInItem || r.Where != "items[0].content" {
 				t.Errorf("length %d: %v, want gate_value_in_item at items[0].content", l, r)
 			}
@@ -306,7 +306,7 @@ func TestFormsFoundAtEveryAlignment(t *testing.T) {
 				"pct": pctMixed(blob), "json": jsonU(blob),
 			} {
 				for _, it := range subItems("x=" + enc) {
-					if _, r := JudgeAnswer(subBody(t, it.items, subCred("k", v)), subReq(), nil); r == nil || r.Rule != RuleGateValueInItem || r.Where != it.place {
+					if _, r := JudgeFor(subBody(t, it.items, subCred("k", v)), subReq(), JudgeForOptions(nil, true, false)); r == nil || r.Rule != RuleGateValueInItem || r.Where != it.place {
 						t.Errorf("pre %d post %d %s in %s: %v", pre, post, name, it.place, r)
 					}
 				}
