@@ -307,15 +307,8 @@ func (s *Service) request(ctx context.Context, p Params, dispatch func(ctx conte
 		return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
 	}
 	deadline := deadlineAfter(time.Now(), s.timeout)
-	// The hosted source speaks version 3 (the contract's section 3b): it has
-	// no negotiation. A machine source's request goes out in its stream's
-	// version (machineSource.Ask).
-	version := Version
-	if _, hosted := src.(hostedSource); hosted {
-		version = VersionGate
-	}
 	req := &Request{
-		Version:  version,
+		Version:  Version,
 		ID:       newRequestID(),
 		Reason:   p.Reason,
 		Deadline: FormatTime(deadline),

@@ -465,36 +465,29 @@ func TestDeliveryConnectedHook(t *testing.T) {
 		calls = append(calls, fmt.Sprintf("%s registered=%v gate=%v", user, registered, held))
 		mu.Unlock()
 	})
-	var stream *DeliveryStream
 	for _, step := range []struct {
 		name string
 		do   func() error
 		want []string
 	}{
 		{"refused: the account service answers", func() error {
-			if _, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate); err != ErrSourceIsService {
+			if _, err := reg.SubscribeDelivery(ctx, "alice", mach(1), ""); err != ErrSourceIsService {
 				return fmt.Errorf("subscribe = %v", err)
 			}
 			return nil
 		}, nil},
-		{"version 3, bound", func() error {
+		{"bound", func() error {
 			if _, err := reg.Move(ctx, "alice", mach(1).ID, "user alice"); err != nil {
 				return err
 			}
-			var err error
-			stream, err = reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate)
+			_, err := reg.SubscribeDelivery(ctx, "alice", mach(1), "")
 			return err
 		}, []string{"alice registered=true gate=true"}},
 		{"a duplicate", func() error {
-			if _, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate); !errors.Is(err, ErrDuplicateStream) {
+			if _, err := reg.SubscribeDelivery(ctx, "alice", mach(1), ""); !errors.Is(err, ErrDuplicateStream) {
 				return fmt.Errorf("subscribe = %v", err)
 			}
 			return nil
-		}, nil},
-		{"version 2", func() error {
-			reg.UnregisterDelivery(stream)
-			_, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.Version)
-			return err
 		}, nil},
 	} {
 		t.Run(step.name, func(t *testing.T) {

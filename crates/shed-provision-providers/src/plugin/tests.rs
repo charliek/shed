@@ -19,7 +19,7 @@ const NOW: i64 = 1_795_428_000;
 
 fn request(extra: &str, user: &str) -> Request {
     let body = format!(
-        "{{\"version\":2,\"id\":\"0123456789abcdef0123456789abcdef\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"{user}\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3\",\"backend\":\"firecracker\"{extra}}}}}"
+        "{{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"{user}\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3\",\"backend\":\"firecracker\"{extra}}}}}"
     );
     parse_request(body.as_bytes()).unwrap()
 }

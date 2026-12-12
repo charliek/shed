@@ -55,7 +55,6 @@ func paritySources() []func() *paritySource {
 		func() *paritySource {
 			pin := newFakePin()
 			st := pin.connect(parityUser)
-			st.version = VersionGate
 			return &paritySource{name: "machine", origin: OriginLocal, svc: NewService(pin, time.Minute), st: st}
 		},
 		func() *paritySource {
@@ -114,8 +113,8 @@ func (ps *paritySource) ask(t *testing.T, p Params, valuesOnly bool, body func(i
 		ps.hosted.mu.Lock()
 		versions := ps.hosted.versions
 		ps.hosted.mu.Unlock()
-		if len(versions) != 1 || versions[0] != VersionGate {
-			t.Fatalf("the account service was sent requests of versions %v, want one of version %d", versions, VersionGate)
+		if len(versions) != 1 || versions[0] != Version {
+			t.Fatalf("the account service was sent requests of versions %v, want one of version %d", versions, Version)
 		}
 	}
 	return res
@@ -125,7 +124,7 @@ func (ps *paritySource) ask(t *testing.T, p Params, valuesOnly bool, body func(i
 // ValuesRequester.RequestValues builds it.
 func (ps *paritySource) askValues(p Params) (Result, error) {
 	deadline := deadlineAfter(time.Now(), ps.svc.timeout)
-	req := &Request{Version: VersionGate, ID: newRequestID(), Reason: p.Reason, Deadline: FormatTime(deadline), User: p.User, Shed: p.Shed}
+	req := &Request{Version: Version, ID: newRequestID(), Reason: p.Reason, Deadline: FormatTime(deadline), User: p.User, Shed: p.Shed}
 	line, err := req.Marshal()
 	if err != nil {
 		return Result{}, err

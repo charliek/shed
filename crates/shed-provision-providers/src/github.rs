@@ -7,9 +7,8 @@
 //!
 //! With `[github] at_gate = true` the machine also binds the token at the
 //! shed's gate as the gate credential [`GATE_NAME`], with [`gate_rules`]
-//! (plan 045, A3): on a v3 request the server puts a placeholder in
-//! `hosts.yml` and the gate swaps it back on requests to those hosts; on a
-//! v2 request `hosts.yml` is left out (the builder sees to it). `build`,
+//! (plan 045, A3): the server puts a placeholder in `hosts.yml` and the
+//! gate swaps it back on requests to those hosts. `build`,
 //! which an account service shares, binds nothing.
 
 use std::fmt;

@@ -2,9 +2,9 @@
 //! tests: plain HTTP/1.1 on 127.0.0.1, one connection per request (`Connection: close`).
 //! A stream is held until the test ends it; what is written on it is what the test
 //! pushes. Every stream opened and every answer posted is recorded, with the versions
-//! header each carried. As a v3 server ([`Fake::speak_v3`]) it gives a stream whose
-//! `GET` names `3` the `X-Shed-Delivery-Version: 3` echo (P-B); by default it is a v2
-//! server, which echoes nothing (as an older server, or a stripped header, does).
+//! header each carried. It gives a stream whose `GET` names `3` the
+//! `X-Shed-Delivery-Version: 3` echo (P-B), as a v0.15 or later server does; as a server
+//! older than v0.15 ([`Fake::speak_old`]) it echoes nothing.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -27,7 +27,7 @@ pub struct StreamRec {
     pub at: std::time::Instant,
     /// Each `X-Shed-Delivery-Versions` line the `GET` carried.
     pub versions: Vec<String>,
-    /// Whether the `200` carried the v3 echo.
+    /// Whether the `200` carried the version echo.
     pub echoed: bool,
 }
 
@@ -61,8 +61,8 @@ struct State {
     posts: Vec<PostRec>,
     live: Option<mpsc::UnboundedSender<Option<String>>>,
     counter: u64,
-    /// Behave as a v3 server: echo the version to a `GET` naming 3.
-    v3: bool,
+    /// Behave as a server older than v0.15: no echo.
+    old: bool,
     /// Connections accepted (TCP, before any TLS handshake).
     accepts: u64,
 }
@@ -160,11 +160,11 @@ impl Fake {
             .push_back(scripted(status, body, headers));
     }
 
-    /// From now on, as a v3 server (`true`): a stream whose `GET` carries exactly one
-    /// well-formed `X-Shed-Delivery-Versions` naming 3 gets `X-Shed-Delivery-Version: 3`
-    /// on its `200`. As a v2 server (`false`, the default) no stream gets it.
-    pub fn speak_v3(&self, on: bool) {
-        self.state.lock().unwrap().v3 = on;
+    /// From now on, as a server older than v0.15 (`true`): no stream gets
+    /// `X-Shed-Delivery-Version: 3` on its `200`. By default (`false`) a stream whose `GET`
+    /// carries exactly one well-formed `X-Shed-Delivery-Versions` naming 3 gets it.
+    pub fn speak_old(&self, on: bool) {
+        self.state.lock().unwrap().old = on;
     }
 
     /// The next answer post is answered with `status` and `body`.
@@ -272,7 +272,7 @@ impl Head {
     }
 }
 
-/// Whether a v3 server gives a stream v3 (P-B): exactly one line, a comma list of 1 to
+/// Whether a v0.15 or later server gives a stream version 3 (P-B): exactly one line, a comma list of 1 to
 /// 16 numbers of 1 to 3 digits (no leading zero), no spaces, none twice, at most 64
 /// bytes, naming 3.
 fn names_v3(lines: &[String]) -> bool {
@@ -347,12 +347,12 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let bump = || changed.send_modify(|n| *n += 1);
     if head.method == "GET" && head.path == super::STREAM_PATH {
-        let (scripted, v3) = {
+        let (scripted, old) = {
             let mut st = state.lock().unwrap();
-            (st.stream_script.pop_front(), st.v3)
+            (st.stream_script.pop_front(), st.old)
         };
         let versions = head.lines(super::HEADER_VERSIONS);
-        let echoed = v3 && names_v3(&versions) && scripted.is_none();
+        let echoed = !old && names_v3(&versions) && scripted.is_none();
         let rec = |id: Option<String>| StreamRec {
             id,
             machine_id: head.header(super::HEADER_MACHINE_ID),

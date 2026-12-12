@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use shed_provision::testing::FakeReader;
 use shed_provision::Request;
 
-use super::{key, v3, widgets, ANTHROPIC, HOME, NOW, OPENAI, TOKEN};
+use super::{key, widgets, ANTHROPIC, HOME, NOW, OPENAI, TOKEN};
 use crate::Settings;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/golden-gate-v3.json");
@@ -105,7 +105,7 @@ fn case(
 fn cases() -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     let o = &mut out;
-    let req = v3(widgets());
+    let req = widgets();
 
     // github with at_gate on: the token bound, hosts.yml kept for the
     // placeholder; off, the token written as before.

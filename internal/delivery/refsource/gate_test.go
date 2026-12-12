@@ -3,25 +3,13 @@ package refsource
 import (
 	"encoding/base64"
 	"encoding/json"
-	"path/filepath"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/charliek/shed/internal/delivery"
 )
-
-// v3 is the version 3 contract, from this package's directory.
-var v3 = filepath.Join("..", "..", "..", "tests", "provision-contract", "v3")
-
-func transcriptV3(t *testing.T, name string) *Transcript {
-	t.Helper()
-	tr, err := LoadTranscript(filepath.Join(v3, "fixtures", "stream", name+".json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tr
-}
 
 const (
 	testToken = "ghp_FixtureTokenNotACredential0001"
@@ -65,32 +53,41 @@ func decodeAnswer(t *testing.T, body []byte) answerDoc {
 	return d
 }
 
-// TestVersionsHeader: the source asks for 2,3 by default, sends no header
-// with none, a list as given, and the header twice when told to.
+// TestVersionsHeader: the source always names 2,3, once, and closes a 200
+// that does not say version 3 without answering (a server older than the
+// contract), reporting it refused.
 func TestVersionsHeader(t *testing.T) {
-	cases := []struct {
-		versions string
-		twice    bool
-		want     []string
-	}{
-		{"", false, []string{"2,3"}},
-		{"none", false, nil},
-		{"2, 3", false, []string{"2, 3"}},
-		{"2,3", true, []string{"2,3", "2,3"}},
+	fake, srv := newFake(t, transcript(t, "request-event"), false)
+	var ev events
+	s := newSource(t, srv, Config{Silent: true}, &ev)
+	if err := runStream(t, s); err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range cases {
-		t.Run(c.versions, func(t *testing.T) {
-			fake, srv := newFake(t, transcript(t, "request-event"), false)
-			var ev events
-			s := newSource(t, srv, Config{Silent: true, Versions: c.versions, VersionsTwice: c.twice}, &ev)
-			if err := runStream(t, s); err != nil {
-				t.Fatal(err)
+	fake.mu.Lock()
+	got := fake.streamHeaders.Values(delivery.HeaderVersions)
+	fake.mu.Unlock()
+	if !slices.Equal(got, []string{VersionsOffered}) || VersionsOffered != "2,3" {
+		t.Errorf("sent %q, want [2,3]", got)
+	}
+	for _, v := range []string{"", "2", "03", "2,3", "4"} {
+		t.Run("200 with version "+v, func(t *testing.T) {
+			tr := transcript(t, "request-event")
+			if v == "" {
+				delete(tr.Response.Headers, delivery.HeaderVersion)
+			} else {
+				tr.Response.Headers[delivery.HeaderVersion] = v
 			}
-			fake.mu.Lock()
-			got := fake.streamHeaders.Values(delivery.HeaderVersions)
-			fake.mu.Unlock()
-			if !slices.Equal(got, c.want) {
-				t.Errorf("sent %q, want %q", got, c.want)
+			fake, srv := newFake(t, tr, false)
+			var ev events
+			s := newSource(t, srv, Config{}, &ev)
+			if err := runStream(t, s); !errors.Is(err, errNotVersion3) {
+				t.Fatalf("err = %v, want errNotVersion3", err)
+			}
+			if p := fake.received(); len(p) != 0 {
+				t.Errorf("answered %d times on a stream that is not version 3", len(p))
+			}
+			if len(ev.of("request")) != 0 || len(ev.of("stream")) != 0 || len(ev.of("refused")) != 1 {
+				t.Errorf("events %v", ev.list)
 			}
 		})
 	}
@@ -101,7 +98,7 @@ func TestVersionsHeader(t *testing.T) {
 // built-in gate credentials at the mapped hosts and the desktop's
 // hosts.yml and git config, and the server accepts the answers.
 func TestGateCredentialsOnVersion3(t *testing.T) {
-	tr := transcriptV3(t, "version-3-negotiated")
+	tr := transcript(t, "version-3-negotiated")
 	fake, srv := newFake(t, tr, true)
 	var ev events
 	s := newSource(t, srv, gateConfig(), &ev)
@@ -111,11 +108,11 @@ func TestGateCredentialsOnVersion3(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if st := ev.of("stream"); len(st) != 1 || st[0].Version != delivery.VersionGate {
+	if st := ev.of("stream"); len(st) != 1 || st[0].Version != delivery.Version {
 		t.Fatalf("stream events %+v", st)
 	}
 	for _, r := range ev.of("request") {
-		if r.Version != delivery.VersionGate {
+		if r.Version != delivery.Version {
 			t.Errorf("request %s reported as version %d", r.ID, r.Version)
 		}
 	}
@@ -165,49 +162,8 @@ func TestGateCredentialsOnVersion3(t *testing.T) {
 	}
 }
 
-// TestVersion2LeavesOutGateItems (P1(b)): on a version 2 stream the source
-// answers version 2, sends no gate member and no item that holds a gate
-// value (a missing_input problem for each instead), and no value at all.
-func TestVersion2LeavesOutGateItems(t *testing.T) {
-	tr := transcript(t, "request-event")
-	fake, srv := newFake(t, tr, true)
-	var ev events
-	s := newSource(t, srv, gateConfig(), &ev)
-	done := make(chan error, 1)
-	go func() { done <- runStream(t, s) }()
-	fake.waitPosts(t, 1)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if st := ev.of("stream"); len(st) != 1 || st[0].Version != delivery.Version {
-		t.Fatalf("stream events %+v", st)
-	}
-	p := fake.received()[0]
-	if p.status != 204 {
-		t.Fatalf("%d %s %s", p.status, p.code, p.rule)
-	}
-	if strings.Contains(string(p.body), testToken) || strings.Contains(string(p.body), testKey) ||
-		strings.Contains(string(p.body), base64.StdEncoding.EncodeToString([]byte(testToken))[:20]) {
-		t.Fatalf("a gate value went out on version 2")
-	}
-	d := decodeAnswer(t, p.body)
-	if d.Version != 2 || d.Gate != nil || len(d.Items) != 1 || d.Items[0]["name"] != "git-config" {
-		t.Fatalf("answer %+v", d)
-	}
-	var providers []string
-	for _, pr := range d.Problems {
-		if pr["code"] != "missing_input" {
-			t.Errorf("problem %v", pr)
-		}
-		providers = append(providers, pr["provider"])
-	}
-	if !slices.Equal(providers, []string{"github", "api-keys"}) {
-		t.Errorf("problems for %v", providers)
-	}
-}
-
-// TestCannedGate: the canned file's gate member goes out as written on
-// version 3, and on version 2 the items holding its values are left out.
+// TestCannedGate: the canned file's gate member goes out as written, with
+// every item.
 func TestCannedGate(t *testing.T) {
 	canned, err := ParseCanned([]byte(`{"items":[{"name":"k","provider":"api-keys","kind":"env","variable":"EXAMPLE_KEY","value":"` + testKey + `","fingerprint":"f"},` +
 		`{"name":"plain","provider":"files","kind":"env","variable":"PLAIN","value":"x","fingerprint":"f"}],` +
@@ -215,31 +171,20 @@ func TestCannedGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct {
-		name       string
-		transcript *Transcript
-		version    int
-		items      int
-	}{
-		{"version 3", transcriptV3(t, "version-3-negotiated"), 3, 2},
-		{"version 2", transcript(t, "request-event"), 2, 1},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			fake, srv := newFake(t, c.transcript, true)
-			var ev events
-			s := newSource(t, srv, Config{Canned: canned}, &ev)
-			done := make(chan error, 1)
-			go func() { done <- runStream(t, s) }()
-			fake.waitPosts(t, len(c.transcript.Expect.Requests))
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			p := fake.received()[0]
-			d := decodeAnswer(t, p.body)
-			if p.status != 204 || d.Version != c.version || len(d.Items) != c.items || (c.version == 3) != (len(d.Gate) == 1) {
-				t.Fatalf("version %d: %d %s, answer %+v", c.version, p.status, p.rule, d)
-			}
-		})
+	tr := transcript(t, "version-3-negotiated")
+	fake, srv := newFake(t, tr, true)
+	var ev events
+	s := newSource(t, srv, Config{Canned: canned}, &ev)
+	done := make(chan error, 1)
+	go func() { done <- runStream(t, s) }()
+	fake.waitPosts(t, len(tr.Expect.Requests))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	p := fake.received()[0]
+	d := decodeAnswer(t, p.body)
+	if p.status != 204 || d.Version != 3 || len(d.Items) != 2 || len(d.Gate) != 1 {
+		t.Fatalf("%d %s, answer %+v", p.status, p.rule, d)
 	}
 }
 
@@ -249,24 +194,16 @@ func TestMisbehaviours(t *testing.T) {
 	cases := []struct {
 		name       string
 		transcript string
-		v3         bool
 		cfg        func(*Config)
 		posts      int
 		rule       string
 	}{
-		{"gate on v2", "request-event", false, func(c *Config) { c.GateOnV2 = true }, 1, "unknown_member"},
-		{"version 3 to a v2 request", "request-event", false, func(c *Config) { c.AnswerVersion = "3" }, 1, "unsupported_version"},
-		{"version 2 to a v3 request", "version-3-negotiated", true, func(c *Config) { c.AnswerVersion = "2" }, 2, "unsupported_version"},
-		{"create only", "version-3-negotiated", true, func(c *Config) { c.AnswerReasons = []string{"create"} }, 1, ""},
+		{"version 2 to a v3 request", "version-3-negotiated", func(c *Config) { c.AnswerVersion = "2" }, 2, "unsupported_version"},
+		{"create only", "version-3-negotiated", func(c *Config) { c.AnswerReasons = []string{"create"} }, 1, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var tr *Transcript
-			if c.v3 {
-				tr = transcriptV3(t, c.transcript)
-			} else {
-				tr = transcript(t, c.transcript)
-			}
+			tr := transcript(t, c.transcript)
 			fake, srv := newFake(t, tr, true)
 			cfg := gateConfig()
 			c.cfg(&cfg)

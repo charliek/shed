@@ -217,7 +217,26 @@ export function whereKind(r: WhereRow): WhereKind {
 }
 
 /** This machine's stream to a server, in words. */
+/** A stream the server and this app could not agree a delivery version on
+ *  (`version_unsupported`): a server older than v0.15 (its stream did not confirm
+ *  version 3), or one that no longer speaks this app's version (a 426). The class does
+ *  not say which, so the words name the side to upgrade in each case. */
+const VERSION_REASON =
+  "the server and this app share no delivery version (upgrade the shed server if it is older than v0.15; otherwise upgrade this app)";
+/** The version words on this machine's own row (its stream). */
+export const VERSION_UNSUPPORTED_TEXT = `not connected: ${VERSION_REASON}`;
+/** The version words on any other row: this machine could not answer there. */
+export const VERSION_UNSUPPORTED_ELSEWHERE = `this machine cannot answer here: ${VERSION_REASON}`;
+
+/** Whether this machine's stream last ended for want of a common delivery version and
+ *  has not connected since (nor been stopped). Whatever the row's kind (a 426 can come
+ *  before any binding, and settles the stream in the `service` state), it is said. */
+export function versionRefused(state: string | null | undefined, lastError?: string | null): boolean {
+  return lastError === "version_unsupported" && state !== "connected" && state !== "stopped";
+}
+
 export function streamText(state: string | null | undefined, lastError?: string | null): string {
+  if (versionRefused(state, lastError)) return VERSION_UNSUPPORTED_TEXT;
   switch (state) {
     case "connected":
       return "connected";
@@ -318,6 +337,17 @@ export function whereView(
       break;
     default:
       who = r.unreachable ? "This server cannot be reached" : "Who answers here is not known";
+  }
+  // Z13: where this machine's stream found no common delivery version, every row says
+  // which side to upgrade (this machine's own says it through `streamText`). Where
+  // nobody answers, or the server is older than sources or not known, the line's other
+  // words would mislead (this machine cannot be the first to connect), so it replaces
+  // them; where another machine or the account service answers it is added, since
+  // "Answer from here" would bind a machine that cannot answer.
+  if (kind !== "this_machine" && !o.moving && versionRefused(r.stream, r.stream_error)) {
+    detail = detail && (kind === "other_machine" || kind === "service")
+      ? `${detail} · ${VERSION_UNSUPPORTED_ELSEWHERE}`
+      : VERSION_UNSUPPORTED_ELSEWHERE.charAt(0).toUpperCase() + VERSION_UNSUPPORTED_ELSEWHERE.slice(1);
   }
   // The pause is this machine's, and holds whoever answers there now.
   if (r.paused && kind !== "nobody") {
@@ -1599,7 +1629,7 @@ export type CheckResult = {
   /** What was checked, in words. */
   about: string;
   items: CheckItem[];
-  /** What is held at the gate instead of delivered (delivery v3), each in words:
+  /** What is held at the gate instead of delivered, each in words:
    *  the credential's name and the hosts it may be used on. Never a value. */
   held: string[];
   problems: string[];
@@ -1607,8 +1637,8 @@ export type CheckResult = {
   leftOut: string[];
   /** Plugins not run (a Check with no server): each in words. */
   notRun: string[];
-  /** Which delivery version the Check was built in, and what that means, in words
-   *  (empty for a Check of everything, which has no server). */
+  /** What the Check's delivery version means, in words (empty for a Check of
+   *  everything, which has no server). */
   version: string;
   /** Where to read why a plugin failed: each failed plugin's log on this machine, in
    *  words (never what it printed). */
@@ -1674,9 +1704,7 @@ export function checkResult(
     .map((p) => `The plugin ${p.name}'s log on this machine: ${p.log}`);
   const version = o.version === 3
     ? "Built as this server is sent it (delivery v3): values kept at the gate reach the shed as placeholders."
-    : o.version === 2
-      ? "Built as this server is sent it (delivery v2, no gate): items holding a value kept at the gate are left out."
-      : "";
+    : "";
   return { about, items, held, problems, leftOut, notRun, logs, version };
 }
 

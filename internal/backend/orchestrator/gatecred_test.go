@@ -109,7 +109,6 @@ func newGateFixture(t *testing.T, profile string, answer func(*delivery.Request)
 	g.src = deliverytest.NewSource()
 	g.svc = delivery.NewService(g.src, 10*time.Second)
 	g.src.Attach(g.svc)
-	g.src.SetVersion("alice", delivery.VersionGate)
 	g.src.Set("alice", deliverytest.Answer, answer)
 	sh := running()
 	sh.User = "alice"

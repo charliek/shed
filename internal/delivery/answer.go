@@ -42,7 +42,7 @@ type Answer struct {
 	ID       string
 	Items    []Item
 	Problems []Problem
-	// Gate is a version 3 answer's gate member, each credential with the
+	// Gate is the answer's gate member, each credential with the
 	// placeholder the server gave it (nil when the answer has none; an
 	// empty list when it is []).
 	Gate []GateCredential
@@ -210,16 +210,15 @@ var (
 )
 
 // ParseAnswer decodes body as an answer to req and applies every rule of
-// the contract of req's version, in the contract's order. It returns the
-// answer, or the first rule broken. One bad item refuses the whole answer.
+// the contract, in the contract's order. It returns the answer, or the
+// first rule broken. One bad item refuses the whole answer.
 //
-// The answer is judged against its request: its version (an answer to a
-// version 2 request is judged as version 2, whatever it claims), its id,
-// and the shed's project directory, which places every base: project item
-// at an absolute path, so that the target rules (refused, duplicate and
-// nested targets) see where each file really lands, across both bases.
+// The answer is judged against its request: its id, and the shed's project
+// directory, which places every base: project item at an absolute path, so
+// that the target rules (refused, duplicate and nested targets) see where
+// each file really lands, across both bases.
 //
-// A version 3 answer's gate credentials are each given a fresh placeholder
+// An answer's gate credentials are each given a fresh placeholder
 // (judgeFor gives the shed's own), every value is replaced by its
 // placeholder in the items, and an answer that still carries one anywhere
 // is refused (gate_value_in_item). It is for readers that parse only: the
@@ -311,7 +310,6 @@ func parseAnswer(body []byte, req *Request) (*Answer, *node, *Refusal) {
 	if req != nil {
 		requestID, projectDir = req.ID, req.Shed.ProjectDir
 	}
-	version := versionOf(req)
 	// The placement below is lexical, so it holds only for a canonical
 	// absolute directory. ParseRequest checks that; a request built in
 	// code (the server's own) is checked here, never trusted.
@@ -321,25 +319,20 @@ func parseAnswer(body []byte, req *Request) (*Answer, *node, *Refusal) {
 	if len(body) > MaxBodyBytes {
 		return nil, nil, refuse(RuleBodyTooLarge, "")
 	}
-	// The refusals' locations use the request's version's vocabulary: a
-	// version 3 name in an answer to a version 2 request is written *.
-	root, r := parseDocumentIn(body, knownNamesFor(version))
+	// The refusals' locations use an answer's vocabulary (its gate
+	// member's names too).
+	root, r := parseDocumentIn(body, knownAnswerNames)
 	if r != nil {
 		return nil, nil, r
 	}
-	// The top level. The gate member is version 3's: unknown on a version 2
-	// request.
-	allowed := answerMembers
-	if version == VersionGate {
-		allowed = gateAnswerMembers
-	}
-	if r := checkMembers(root, "", allowed, answerMembers); r != nil {
+	// The top level; gate is optional.
+	if r := checkMembers(root, "", gateAnswerMembers, answerMembers); r != nil {
 		return nil, nil, r
 	}
-	if r := checkTypes(root, "", allowed, answerKinds); r != nil {
+	if r := checkTypes(root, "", gateAnswerMembers, answerKinds); r != nil {
 		return nil, nil, r
 	}
-	if root.get("version").text != strconv.Itoa(version) {
+	if root.get("version").text != strconv.Itoa(Version) {
 		return nil, nil, refuse(RuleUnsupportedVer, "version")
 	}
 	id := root.get("id").text
@@ -361,7 +354,7 @@ func parseAnswer(body []byte, req *Request) (*Answer, *node, *Refusal) {
 		return nil, nil, refuse(RuleGateTooManyCredentials, "gate")
 	}
 
-	a := &Answer{Version: version, ID: id, Items: []Item{}, Problems: []Problem{}}
+	a := &Answer{Version: Version, ID: id, Items: []Item{}, Problems: []Problem{}}
 	for i, n := range itemNodes {
 		it, r := parseItem(n, index("items", i), projectDir)
 		if r != nil {

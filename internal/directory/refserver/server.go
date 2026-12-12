@@ -2,7 +2,7 @@
 // the directory contract (tests/directory-contract/v1/CONTRACT.md): the
 // enrolment, token and directory endpoints, held to every recorded exchange
 // of the contract by this package's tests. It is also a hosted source of
-// the provision contract (tests/provision-contract/v2/CONTRACT.md, section
+// the provision contract (tests/provision-contract/v3/CONTRACT.md, section
 // 3b): the delivery scope and POST /v1/deliveries, held to every hosted
 // exchange of that contract, answering from canned items or sending any
 // reply a server must classify (deliveries.go). And it is a compute

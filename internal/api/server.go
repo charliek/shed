@@ -95,6 +95,9 @@ type Server struct {
 	// missingID logs a credential-bus request with no valid machine headers
 	// once per caller (a released broker retries every few seconds).
 	missingID missingIDLog
+	// oldDesktop logs a delivery stream refused for its version once per
+	// user and machine (an old shed app retries every few seconds).
+	oldDesktop oldDesktopLog
 
 	// busNow, when set (by tests only, before any stream opens), is the clock
 	// a directory server's credential-bus stream checks its caller's

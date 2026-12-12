@@ -978,7 +978,7 @@ per-user admission limit (8 admissions that write its store, then one every
 
 At create and at `shed provision`, shed-server asks the shed user's credential
 source for a bundle of files and environment values and writes it in two
-stages around the clone (plan 039; `tests/provision-contract/v2/CONTRACT.md`).
+stages around the clone (plan 039; `tests/provision-contract/v3/CONTRACT.md`).
 `test_delivery.py` plays alice's machine with the contract's reference source
 (`make provision-ref`), a subprocess in a throwaway HOME with a throwaway
 credentials certificate, on loopback to the server under test (an `ssh -L`
@@ -1529,7 +1529,7 @@ server restart until her `shed provision`, sent once the source holds a new
 stream); each gated shed's gate audit swept just before the shed is deleted
 (on `[vz]` it goes with the shed), and required;
 O2's open, isolated and none sheds (placeholders, the notice); criterion 10 (a
-`--versions none` source: no gate credential, `missing_input`); P6 and
+stream with no versions header: `426`, no machine remembered); P6 and
 criterion 11 (the server on a copy of its config with an `env_file` sentinel:
 an admin's open shed's clone records it, the positive control; the admin's
 gated shed with `--repo shed-ref/fake`, HTTPS to `github.com`, clones through

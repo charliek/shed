@@ -17,13 +17,11 @@ import (
 )
 
 // The hosted fixtures (CONTRACT.md, "Hosted exchanges" and "Hosted
-// replies"), each version's, held to their closed languages here. The
-// exchanges run against the reference account service in
-// internal/directory/refserver, which runs version 3's (it speaks version
-// 3 only); version 2's are held to their language here alone. A server's
-// classification of the replies, through
-// its hosted client and this package's hosted source, is
-// internal/directory's TestHostedRepliesClassified (version 3's).
+// replies"), held to their closed languages here. The exchanges run
+// against the reference account service in internal/directory/refserver.
+// A server's classification of the replies, through its hosted client and
+// this package's hosted source, is internal/directory's
+// TestHostedRepliesClassified.
 
 // hostedReply is one reply of a hosted/replies fixture.
 type hostedReply struct {
@@ -47,18 +45,14 @@ type hostedReplyFixture struct {
 		Result string `json:"result"`
 		Reason string `json:"reason"`
 		Rule   string `json:"rule"`
-		// Gate (version 3) is what a values request's reply does at the
-		// gate: applied, cleared or kept.
+		// Gate is what a values request's reply does at the gate: applied,
+		// cleared or kept.
 		Gate string `json:"gate"`
 	} `json:"expect"`
 }
 
-// replyGenerators are the generated 200 bodies of each version's reply
-// language.
-var replyGenerators = map[int][]string{
-	delivery.Version:     {"oversize", "truncated", "echo_bearer"},
-	delivery.VersionGate: {"oversize", "truncated", "echo_bearer", "echo_bearer_gate"},
-}
+// replyGenerators are the generated 200 bodies of the reply language.
+var replyGenerators = []string{"oversize", "truncated", "echo_bearer", "echo_bearer_gate"}
 
 // isValuesFixture reports whether a request fixture's reason is start or
 // refresh: a request for gate credentials' values alone.
@@ -80,7 +74,7 @@ func isValuesFixture(t *testing.T, name string) bool {
 // checkReply holds one reply to the language: a status, or exactly one of
 // silent and unreachable; at most one body form; answer and generate only
 // on a call's 200 (answer on any call status, as call-created shows).
-func checkReply(t *testing.T, version int, rel, where string, r *hostedReply, call bool) {
+func checkReply(t *testing.T, rel, where string, r *hostedReply, call bool) {
 	t.Helper()
 	if r.Silent || r.Unreachable {
 		if r.Status != nil || r.Headers != nil || r.Body != nil || r.Text != nil || r.Answer != "" || r.Generate != "" || (r.Silent && r.Unreachable) {
@@ -104,7 +98,7 @@ func checkReply(t *testing.T, version int, rel, where string, r *hostedReply, ca
 	if (r.Answer != "" || r.Generate != "") && !call {
 		t.Errorf("%s %s: answer and generate are a call's", rel, where)
 	}
-	if r.Generate != "" && (*r.Status != 200 || !slices.Contains(replyGenerators[version], r.Generate)) {
+	if r.Generate != "" && (*r.Status != 200 || !slices.Contains(replyGenerators, r.Generate)) {
 		t.Errorf("%s %s: generate %q on %d", rel, where, r.Generate, *r.Status)
 	}
 	if r.Answer != "" {
@@ -119,18 +113,14 @@ func checkReply(t *testing.T, version int, rel, where string, r *hostedReply, ca
 	}
 }
 
-// TestHostedReplyFixtures holds every hosted/replies fixture of each
-// version to its closed language: a request fixture that exists, a token
+// TestHostedReplyFixtures holds every hosted/replies fixture to its closed
+// language: a request fixture that exists, a token
 // reply and calls in the reply language, a second call only after a 401,
 // and an expectation that names a result, a failure reason the record knows
-// and, exactly for answer_refused, an answer rule; on version 3, and
-// exactly for a values request, what happens at the gate, as the result
+// and, exactly for answer_refused, an answer rule; and, exactly for a
+// values request, what happens at the gate, as the result
 // allows.
 func TestHostedReplyFixtures(t *testing.T) {
-	eachVersion(t, checkHostedReplyFixtures)
-}
-
-func checkHostedReplyFixtures(t *testing.T, version int) {
 	for _, rel := range jsonFiles(t, "fixtures/hosted/replies") {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			var f hostedReplyFixture
@@ -142,13 +132,13 @@ func checkHostedReplyFixtures(t *testing.T, version int) {
 				t.Fatalf("request %q: %v", f.Request, err)
 			}
 			if f.Token != nil {
-				checkReply(t, version, rel, "token", f.Token, false)
+				checkReply(t, rel, "token", f.Token, false)
 			}
 			if len(f.Calls) > 2 {
 				t.Fatalf("%d calls: one, and one more after a 401", len(f.Calls))
 			}
 			for i := range f.Calls {
-				checkReply(t, version, rel, "call", &f.Calls[i], true)
+				checkReply(t, rel, "call", &f.Calls[i], true)
 				if i == 1 && (f.Calls[0].Status == nil || *f.Calls[0].Status != 401) {
 					t.Errorf("a second call after a first that is not a 401")
 				}
@@ -178,9 +168,6 @@ func checkHostedReplyFixtures(t *testing.T, version int) {
 			}
 			values := isValuesFixture(t, f.Request)
 			switch {
-			case version == delivery.Version && e.Gate != "":
-				t.Errorf("expect.gate is not a member of version 2's replies")
-			case version == delivery.Version:
 			case values != (e.Gate != ""):
 				t.Errorf("expect.gate %q for a request that is a values request: %v", e.Gate, values)
 			case e.Gate == "":
@@ -198,10 +185,6 @@ func checkHostedReplyFixtures(t *testing.T, version int) {
 // under its rule), so the two folders cannot drift apart; and an accepted
 // answer to a values request is applied exactly when it has a gate member.
 func TestHostedReplyAnswersAreJudged(t *testing.T) {
-	eachVersion(t, func(t *testing.T, _ int) { checkHostedReplyAnswers(t) })
-}
-
-func checkHostedReplyAnswers(t *testing.T) {
 	n := 0
 	for _, rel := range jsonFiles(t, "fixtures/hosted/replies") {
 		var f hostedReplyFixture
@@ -250,12 +233,9 @@ var (
 	hostedRequestMembers  = []string{"method", "path", "headers", "body", "body_bytes"}
 	hostedResponseMembers = []string{"status", "headers", "body", "text", "answer"}
 	hostedSetUpSteps      = []string{"users.remove", "users.set_admin", "servers.disable", "clock.set", "lookups.fail", "limits.exhaust", "sources.set", "deliveries.deny"}
-	// hostedAnswerMembers are a response answer's members, by version:
-	// version 3 adds what the answer holds (items, gate).
-	hostedAnswerMembers = map[int][]string{
-		delivery.Version:     {"result"},
-		delivery.VersionGate: {"result", "items", "gate"},
-	}
+	// hostedAnswerMembers are a response answer's members: its result and
+	// what it holds (items, gate).
+	hostedAnswerMembers = []string{"result", "items", "gate"}
 )
 
 func membersIn(t *testing.T, where string, raw json.RawMessage, allowed []string) map[string]json.RawMessage {
@@ -273,7 +253,7 @@ func membersIn(t *testing.T, where string, raw json.RawMessage, allowed []string
 }
 
 // oldVersionExchange is the one exchange whose body is of another version
-// than its folder's.
+// than the contract's.
 const oldVersionExchange = "deliveries-old-version"
 
 // gateVariableRx is an env item's variable (CONTRACT.md, section 2).
@@ -323,18 +303,13 @@ func sameGate(t *testing.T, a, b json.RawMessage) bool {
 	return reflect.DeepEqual(canon(a), canon(b))
 }
 
-// TestHostedExchangeFixtures holds every hosted/exchanges fixture of each
-// version to its closed language (members, set-up steps, a response's
-// answer), and checks every request body sent to /v1/deliveries that the
-// service should answer is a request of this version. On version 3 it also
-// holds the gate credentials a sources.set step stores, and an answer's
+// TestHostedExchangeFixtures holds every hosted/exchanges fixture to its
+// closed language (members, set-up steps, a response's answer), and checks
+// every request body sent to /v1/deliveries that the service should answer
+// is a request of version 3. It also holds the gate credentials a sources.set step stores, and an answer's
 // expected gate to the person's stored source; a values request's answer
 // names its items (none) and its gate, which it always has.
 func TestHostedExchangeFixtures(t *testing.T) {
-	eachVersion(t, checkHostedExchangeFixtures)
-}
-
-func checkHostedExchangeFixtures(t *testing.T, version int) {
 	for _, rel := range jsonFiles(t, "fixtures/hosted/exchanges") {
 		t.Run(filepath.Base(rel), func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join(contract, filepath.FromSlash(rel)))
@@ -381,10 +356,6 @@ func checkHostedExchangeFixtures(t *testing.T, version int) {
 								stored[user] = json.RawMessage(`[]`)
 								continue
 							}
-							if version == delivery.Version {
-								t.Errorf("sources.set %s: version 2's takes a user name only", v)
-								continue
-							}
 							src := membersIn(t, rel+" sources.set", v, []string{"user", "gate"})
 							if json.Unmarshal(src["user"], &user) != nil || user == "" || src["gate"] == nil {
 								t.Errorf("sources.set %s: a user and a gate", v)
@@ -402,15 +373,15 @@ func checkHostedExchangeFixtures(t *testing.T, version int) {
 				if path != "/v1/deliveries" {
 					continue
 				}
-				// Every body sent to the service carries this version, the
+				// Every body sent to the service carries version 3, the
 				// refused bodies included, but deliveries-old-version's,
 				// whose point is an older one.
 				var sent struct {
 					Version *json.RawMessage `json:"version"`
 				}
 				if req["body"] != nil && json.Unmarshal(req["body"], &sent) == nil && name != oldVersionExchange {
-					if sent.Version == nil || string(*sent.Version) != strconv.Itoa(version) {
-						t.Errorf("a body sent to /v1/deliveries is not of version %d", version)
+					if sent.Version == nil || string(*sent.Version) != strconv.Itoa(delivery.Version) {
+						t.Errorf("a body sent to /v1/deliveries is not of version %d", delivery.Version)
 					}
 				}
 				spec, ok := resp["answer"]
@@ -424,14 +395,11 @@ func checkHostedExchangeFixtures(t *testing.T, version int) {
 				if refusal != nil {
 					t.Fatalf("the request judged against is refused: %v", refusal)
 				}
-				if r.Version != version {
-					t.Errorf("the request judged against is of version %d", r.Version)
-				}
 				for _, g := range pending {
 					checkStoredGate(t, rel+" sources.set", g, r)
 				}
 				pending = nil
-				a := membersIn(t, rel+" answer", spec, hostedAnswerMembers[version])
+				a := membersIn(t, rel+" answer", spec, hostedAnswerMembers)
 				if !bytes.Equal(a["result"], []byte(`"accepted"`)) {
 					t.Errorf("answer.result %s: only accepted is in the language", a["result"])
 				}
@@ -440,7 +408,7 @@ func checkHostedExchangeFixtures(t *testing.T, version int) {
 				if a["items"] != nil && (json.Unmarshal(a["items"], &items) != nil || (items != "some" && items != "none")) {
 					t.Errorf("answer.items %s: some or none", a["items"])
 				}
-				if version == delivery.VersionGate && values && (items != "none" || a["gate"] == nil) {
+				if values && (items != "none" || a["gate"] == nil) {
 					t.Errorf("a values request's answer names no items and its gate: items %q, gate %s", items, a["gate"])
 				}
 				if items == "none" && !values {

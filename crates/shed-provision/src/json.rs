@@ -408,10 +408,10 @@ impl Parser<'_> {
     }
 }
 
-/// The member names every version of the contract defines, in every
-/// document. A refusal's location names only these (and, in a v3 answer,
-/// [`V3_ANSWER_NAMES`]): any other name is a source's own text, which could
-/// be anything, so it is written `*`.
+/// The member names the contract defines in every document. A refusal's
+/// location names only these (and, in an answer, [`ANSWER_NAMES`]): any
+/// other name is a source's own text, which could be anything, so it is
+/// written `*`.
 const KNOWN_NAMES: &[&str] = &[
     // answer, item, problem
     "version",
@@ -463,26 +463,25 @@ const KNOWN_NAMES: &[&str] = &[
     "written_at",
 ];
 
-/// The names only a v3 answer defines: its gate credentials and their
-/// rules. Anywhere else (a v2 answer, a request, a record) one is a source's
-/// own text and is written `*`, as v2 writes it.
-const V3_ANSWER_NAMES: &[&str] = &["gate", "rules", "host", "header", "scheme", "username"];
+/// The names only an answer defines: its gate credentials and their rules.
+/// Anywhere else (a request, a record) one is a source's own text and is
+/// written `*`.
+const ANSWER_NAMES: &[&str] = &["gate", "rules", "host", "header", "scheme", "username"];
 
 /// The names a refusal's location may carry: the vocabulary is the
-/// document's and its version's, so a v2 refusal reads exactly as v2 wrote
-/// it.
+/// document's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Names {
-    /// Every document but a v3 answer: [`KNOWN_NAMES`].
+    /// Every document but an answer: [`KNOWN_NAMES`].
     Base,
-    /// A v3 answer: [`KNOWN_NAMES`] and [`V3_ANSWER_NAMES`].
-    V3Answer,
+    /// An answer: [`KNOWN_NAMES`] and [`ANSWER_NAMES`].
+    Answer,
 }
 
 impl Names {
     /// Whether `name` is one this vocabulary defines.
     fn knows(self, name: &str) -> bool {
-        KNOWN_NAMES.contains(&name) || (self == Names::V3Answer && V3_ANSWER_NAMES.contains(&name))
+        KNOWN_NAMES.contains(&name) || (self == Names::Answer && ANSWER_NAMES.contains(&name))
     }
 }
 

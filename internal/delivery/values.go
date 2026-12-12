@@ -15,9 +15,8 @@ import (
 // Start and refresh requests (plan 045 G10, P2, P12, A1; plan 048 L3): a
 // gated shed's gate credentials' values live in the server's memory only,
 // so its start and a restart of the server or its gate ask the shed's
-// user's source for them again: a machine source whose stream negotiated
-// version 3, or the account service (the hosted source; a version 2
-// stream carries no gate credentials). The answer is judged by the whole
+// user's source for them again: a machine source on its stream, or the
+// account service (the hosted source). The answer is judged by the whole
 // contract; its items and problems are dropped as it is judged, before
 // anything could write or log them, and only its gate member goes on,
 // filtered to the credentials the shed has, each with the rules the shed
@@ -33,9 +32,9 @@ import (
 // shutdown is stale (A14): nothing is applied, and it is not a failure.
 
 // ErrNoGateSource is a start or refresh request with nobody to ask: the
-// user's source is a machine whose stream is not connected or did not
-// negotiate version 3. The values stay missing.
-var ErrNoGateSource = errors.New("the user's source cannot send gate credentials (no machine source on a version 3 stream)")
+// user's source is a machine whose stream is not connected. The values
+// stay missing.
+var ErrNoGateSource = errors.New("the user's source cannot send gate credentials (its machine is not connected)")
 
 // errNoGateMember is a hosted answer to a values request that has no gate
 // member (Z3): a source that does not know values requests answers so. It
@@ -107,7 +106,7 @@ func (v *ValuesRequester) RequestValues(ctx context.Context, r gatecred.ValuesRe
 	_, hosted := src.(hostedSource)
 	switch src.(type) {
 	case machineSource:
-		if st, connected := s.pin.DeliveryStream(r.User); !connected || streamVersion(st) != VersionGate {
+		if _, connected := s.pin.DeliveryStream(r.User); !connected {
 			return ErrNoGateSource
 		}
 	case hostedSource:
@@ -130,7 +129,7 @@ func (v *ValuesRequester) RequestValues(ctx context.Context, r gatecred.ValuesRe
 	}
 	deadline := deadlineAfter(time.Now(), s.timeout)
 	req := &Request{
-		Version:  VersionGate,
+		Version:  Version,
 		ID:       newRequestID(),
 		Reason:   reason,
 		Deadline: FormatTime(deadline),
@@ -211,15 +210,8 @@ func (v *ValuesRequester) RequestValues(ctx context.Context, r gatecred.ValuesRe
 	}
 	b := res.Bundle
 	res.Bundle = nil
-	// The stream may have been replaced by a version 2 one between the
-	// check above and the send: a version 2 answer carries no gate member
-	// and must not clear the values.
-	if b.answer == nil || b.answer.Version != VersionGate {
-		b.DropGateValues()
-		if hosted {
-			return fmt.Errorf("delivery %s request for shed %q: the account service's answer is not of version %d", reason, r.Shed.Name, VersionGate)
-		}
-		return ErrNoGateSource
+	if b == nil || b.answer == nil {
+		return fmt.Errorf("delivery %s request for shed %q: accepted with no answer", reason, r.Shed.Name)
 	}
 	if hosted && !b.answer.GatePresent {
 		b.DropGateValues()

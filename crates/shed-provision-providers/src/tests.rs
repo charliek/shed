@@ -108,7 +108,7 @@ only = { repos = ["example/widgets"] }
 
 fn request(extra: &str) -> Request {
     let body = format!(
-        "{{\"version\":2,\"id\":\"0123456789abcdef0123456789abcdef\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3\",\"backend\":\"remote\"{extra}}}}}"
+        "{{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3\",\"backend\":\"remote\"{extra}}}}}"
     );
     parse_request(body.as_bytes()).unwrap()
 }
@@ -810,27 +810,19 @@ header = "Authorization"
 scheme = "bearer"
 "#;
 
-fn v3(mut r: Request) -> Request {
-    r.version = 3;
-    r
-}
-
 fn holds_any_value(bytes: &[u8]) -> bool {
     [TOKEN, ANTHROPIC, OPENAI]
         .iter()
         .any(|v| shed_provision::gate::holds_value(bytes, v.as_bytes()))
 }
 
-/// P1(b) through the providers: the same settings answered as v3 (the
-/// credentials in `gate`, the items kept for the server to put placeholders
-/// in) and as v2, as an older server or a stripped header asks (every item
-/// holding a gate value left out, each with a `missing_input` problem, and
-/// the answer's bytes holding no value in any form).
+/// P1(b) through the providers: the credentials in `gate`, the items kept
+/// for the server to put placeholders in.
 #[test]
-fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
+fn gate_settings_bind() {
     let r = gate_home();
-    let b3 = build_with(GATE_SETTINGS, &r, &v3(widgets()));
-    let gate: Vec<(&str, &str, Vec<&str>)> = b3
+    let b = build_with(GATE_SETTINGS, &r, &widgets());
+    let gate: Vec<(&str, &str, Vec<&str>)> = b
         .answer
         .gate
         .iter()
@@ -860,7 +852,7 @@ fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
             ("openai-api-key", OPENAI, vec!["api.example.test"]),
         ]
     );
-    let names: Vec<&str> = b3.answer.items.iter().map(|i| i.name.as_str()).collect();
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(
         names,
         vec![
@@ -873,66 +865,32 @@ fn gate_settings_bind_on_v3_and_leave_items_out_on_v2() {
     );
     // craze's file is held back while any gate entry is set (C4 r6 item 2).
     assert_eq!(
-        problems(&b3),
+        problems(&b),
         vec![("api-keys".to_string(), ProblemCode::MissingInput)]
     );
     assert_eq!(
-        b3.answer.problems[0].message,
+        b.answer.problems[0].message,
         crate::api_keys::CRAZE_HELD_BACK
     );
-    no_sentinel_outside_items(&b3);
-    let text = String::from_utf8(b3.answer.to_json()).unwrap();
+    no_sentinel_outside_items(&b);
+    let text = String::from_utf8(b.answer.to_json()).unwrap();
     assert!(text.starts_with("{\"version\":3,") && text.contains("\"gate\":["));
 
-    // The same settings, a v2 request: nothing that holds a value goes.
-    let b2 = build_with(GATE_SETTINGS, &r, &widgets());
-    assert_eq!(b2.answer.version, 2);
-    assert!(b2.answer.gate.is_empty());
-    assert!(
-        !holds_any_value(&b2.answer.to_json()),
-        "a gate value in a v2 answer"
-    );
-    let names: Vec<&str> = b2.answer.items.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names, vec!["api-keys.plain", GIT_CONFIG_NAME]);
-    assert_eq!(
-        problems(&b2),
-        vec![
-            ("github".to_string(), ProblemCode::MissingInput),
-            ("api-keys".to_string(), ProblemCode::MissingInput),
-            ("api-keys".to_string(), ProblemCode::MissingInput),
-            ("api-keys".to_string(), ProblemCode::MissingInput),
-        ]
-    );
-    let words: Vec<&str> = b2
-        .answer
-        .problems
-        .iter()
-        .map(|p| p.message.as_str())
-        .collect();
-    assert!(words[0].starts_with("github was left out"), "{words:?}");
-    assert_eq!(words[3], crate::api_keys::CRAZE_HELD_BACK, "{words:?}");
-    no_sentinel_outside_items(&b2);
-    assert!(!holds_any_value(
-        serde_json::to_string(&b2.preview).unwrap().as_bytes()
-    ));
-
-    // Off, the token is delivered as before, on either version.
+    // Off, the token is delivered as before.
     let off = GATE_SETTINGS.replace("at_gate = true", "at_gate = false");
-    for req in [widgets(), v3(widgets())] {
-        let b = build_with(&off, &r, &req);
-        assert!(b.answer.items.iter().any(|i| i.name == "github"));
-        assert!(b.answer.gate.iter().all(|c| c.name != "github"));
-    }
+    let b = build_with(&off, &r, &widgets());
+    assert!(b.answer.items.iter().any(|i| i.name == "github"));
+    assert!(b.answer.gate.iter().all(|c| c.name != "github"));
 }
 
 /// F10: the preview (what a Check shows) lists what is held at the gate, by
-/// name and where each may go, beside the delivered items; on v2 (no gate) it
-/// lists none; and no value is in it.
+/// name and where each may go, beside the delivered items; and no value is
+/// in it.
 #[test]
 fn the_preview_names_what_is_held_at_the_gate() {
     let r = gate_home();
-    let b3 = build_with(GATE_SETTINGS, &r, &v3(widgets()));
-    let shown: Vec<_> = b3
+    let b = build_with(GATE_SETTINGS, &r, &widgets());
+    let shown: Vec<_> = b
         .preview
         .gate
         .iter()
@@ -956,14 +914,8 @@ fn the_preview_names_what_is_held_at_the_gate() {
         "{shown:?}"
     );
     assert!(!holds_any_value(
-        serde_json::to_string(&b3.preview).unwrap().as_bytes()
+        serde_json::to_string(&b.preview).unwrap().as_bytes()
     ));
-    // v2 has no gate: none is listed (the items are left out instead).
-    let b2 = build_with(GATE_SETTINGS, &r, &widgets());
-    assert!(b2.preview.gate.is_empty());
-    assert!(!serde_json::to_string(&b2.preview)
-        .unwrap()
-        .contains("\"gate\""));
     // The preview with no request lists them too, and holds no value.
     let s = Settings::parse(GATE_SETTINGS).unwrap();
     let p = crate::preview(&s, NOW, &r, &key());
@@ -1000,7 +952,7 @@ fn the_preview_names_what_is_held_at_the_gate() {
     let p = crate::preview(&s, NOW, &same, &key());
     let names: Vec<&str> = p.gate.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(names, vec!["github"], "{names:?}");
-    let b = build_with(GATE_SETTINGS, &same, &v3(widgets()));
+    let b = build_with(GATE_SETTINGS, &same, &widgets());
     let built: Vec<&str> = b.preview.gate.iter().map(|g| g.name.as_str()).collect();
     assert_eq!(built, names);
 }
@@ -1011,14 +963,14 @@ fn source_holds(bytes: &[u8], value: &str) -> bool {
 }
 
 /// R0: a gate variable bound from no line holds craze's file back (it
-/// could hold the value), with a fixed problem, on v3 and v2; the entries
-/// that are bound still are.
+/// could hold the value), with a fixed problem; the entries that are bound
+/// still are.
 #[test]
 fn an_unbound_gate_variable_holds_crazes_file_back() {
     let settings = format!("{GATE_SETTINGS}{MISSING_ENTRY}");
     let r = gate_home();
-    let b3 = build_with(&settings, &r, &v3(widgets()));
-    let names: Vec<&str> = b3.answer.items.iter().map(|i| i.name.as_str()).collect();
+    let b = build_with(&settings, &r, &widgets());
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(
         names,
         vec![
@@ -1029,8 +981,8 @@ fn an_unbound_gate_variable_holds_crazes_file_back() {
             GIT_CONFIG_NAME
         ]
     );
-    assert_eq!(b3.answer.gate.len(), 3);
-    let words: Vec<&str> = b3
+    assert_eq!(b.answer.gate.len(), 3);
+    let words: Vec<&str> = b
         .answer
         .problems
         .iter()
@@ -1038,18 +990,13 @@ fn an_unbound_gate_variable_holds_crazes_file_back() {
         .collect();
     assert!(words[0].contains("MISSING_KEY"), "{words:?}");
     assert_eq!(words[1], crate::api_keys::CRAZE_HELD_BACK);
-    let b2 = build_with(&settings, &r, &widgets());
-    let names: Vec<&str> = b2.answer.items.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names, vec!["api-keys.plain", GIT_CONFIG_NAME]);
-    assert!(!holds_any_value(&b2.answer.to_json()));
-    assert!(!source_holds(&b2.answer.to_json(), ANTHROPIC));
 }
 
 /// R0, review item 1 (probe t3): a key written `export VAR=...` (a line the
 /// env rules refuse) is bound from no line, but it was read: it is
 /// protected, craze's file (which holds it) is held back, and an item from
-/// another provider holding it is left out. On v3 and v2 the answer's
-/// bytes hold the key in no form the source searches for.
+/// another provider holding it is left out. The answer's bytes hold the
+/// key in no form the source searches for.
 #[test]
 fn a_marked_key_on_a_refused_line_is_never_sent() {
     let key = "sk-ant-SENTINELexported0003";
@@ -1082,38 +1029,32 @@ to = ".config/app/conf"
 from = "~/.config/app/other"
 to = ".config/app/other"
 "#;
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(settings, &r, &req);
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["api-keys.plain", "files..config-app-other"],
-            "v{}",
-            req.version
-        );
-        assert!(b.answer.gate.is_empty());
-        let json = b.answer.to_json();
-        assert!(!source_holds(&json, key), "v{}", req.version);
-        assert!(!String::from_utf8(json).unwrap().contains("SENTINEL"));
-        let words: Vec<&str> = b
-            .answer
-            .problems
-            .iter()
-            .map(|p| p.message.as_str())
-            .collect();
-        assert!(
-            words.contains(&crate::api_keys::CRAZE_HELD_BACK),
-            "{words:?}"
-        );
-    }
+    let req = widgets();
+    let b = build_with(settings, &r, &req);
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["api-keys.plain", "files..config-app-other"]);
+    assert!(b.answer.gate.is_empty());
+    let json = b.answer.to_json();
+    assert!(!source_holds(&json, key));
+    assert!(!String::from_utf8(json).unwrap().contains("SENTINEL"));
+    let words: Vec<&str> = b
+        .answer
+        .problems
+        .iter()
+        .map(|p| p.message.as_str())
+        .collect();
+    assert!(
+        words.contains(&crate::api_keys::CRAZE_HELD_BACK),
+        "{words:?}"
+    );
 }
 
 /// R0, C4 r6 item 1: an env file that api-keys refuses for binding (one
 /// others can read, one with a byte that is not UTF-8, one too large to
 /// bind from but small enough for `files` to copy) still protects its
 /// marked values: a `files` entry copying it, and one copying another file
-/// holding the key, are left out, on v3 and v2, and neither answer holds
-/// the key in any form the source searches for.
+/// holding the key, are left out, and the answer holds the key in no form
+/// the source searches for.
 #[test]
 fn a_rejected_env_file_still_protects_its_marked_values() {
     let key = "sk-ant-SENTINELrejected0004";
@@ -1161,33 +1102,27 @@ to = ".config/app/other"
             .file("~/.config/shed/keys.env", bytes, mode)
             .file("~/.config/app/conf", format!("token: \"{key}\"\n"), 0o600)
             .file("~/.config/app/other", "nothing to hide\n", 0o600);
-        for req in [v3(widgets()), widgets()] {
-            let b = build_with(settings, &r, &req);
-            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-            assert_eq!(
-                names,
-                vec!["files..config-app-other"],
-                "{what} v{}",
-                req.version
-            );
-            assert!(b.answer.gate.is_empty(), "{what}");
-            let json = b.answer.to_json();
-            assert!(!source_holds(&json, key), "{what} v{}", req.version);
-            assert!(
-                !String::from_utf8_lossy(&json).contains("SENTINEL"),
-                "{what}"
-            );
-            let words: Vec<&str> = b
-                .answer
-                .problems
-                .iter()
-                .map(|p| p.message.as_str())
-                .collect();
-            assert!(
-                words.iter().any(|w| w.contains(problem)),
-                "{what} {words:?}"
-            );
-        }
+        let req = widgets();
+        let b = build_with(settings, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["files..config-app-other"], "{what}");
+        assert!(b.answer.gate.is_empty(), "{what}");
+        let json = b.answer.to_json();
+        assert!(!source_holds(&json, key), "{what}");
+        assert!(
+            !String::from_utf8_lossy(&json).contains("SENTINEL"),
+            "{what}"
+        );
+        let words: Vec<&str> = b
+            .answer
+            .problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect();
+        assert!(
+            words.iter().any(|w| w.contains(problem)),
+            "{what} {words:?}"
+        );
     }
 }
 
@@ -1219,21 +1154,20 @@ to = ".config/keys-copy"
 from = "~/.config/app/other"
 to = ".config/app/other"
 "#;
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(settings, &r, &req);
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["files..config-app-other"], "v{}", req.version);
-        let json = b.answer.to_json();
-        assert!(!source_holds(&json, head) && !source_holds(&json, tail));
-        assert!(!String::from_utf8_lossy(&json).contains("SENTINEL"));
-    }
+    let req = widgets();
+    let b = build_with(settings, &r, &req);
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["files..config-app-other"]);
+    let json = b.answer.to_json();
+    assert!(!source_holds(&json, head) && !source_holds(&json, tail));
+    assert!(!String::from_utf8_lossy(&json).contains("SENTINEL"));
 }
 
 /// R0, C4 r6 item 2: with any `[[api-keys.gate]]` entry set, craze's file
 /// is held back with a fixed problem, also when the variable is bound: the
 /// file is opaque to the source and here holds a key (a rotated or a
-/// separate one) no env file accounts for. On v3 and v2 that key is in no
-/// item; with no entry the file goes as before.
+/// separate one) no env file accounts for. That key is in no item; with no
+/// entry the file goes as before.
 #[test]
 fn crazes_file_is_held_back_while_any_gate_entry_is_set() {
     let other = "sk-ant-SENTINELrotated00006";
@@ -1242,28 +1176,19 @@ fn crazes_file_is_held_back_while_any_gate_entry_is_set() {
         format!("[providers.anthropic]\napi_key = \"{other}\"\n"),
         0o600,
     );
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(GATE_SETTINGS, &r, &req);
-        assert!(
-            b.answer.items.iter().all(|i| i.name != "api-keys.craze"),
-            "v{}",
-            req.version
-        );
-        assert!(
-            !source_holds(&b.answer.to_json(), other),
-            "v{}",
-            req.version
-        );
-        let held: Vec<_> = b
-            .answer
-            .problems
-            .iter()
-            .filter(|p| p.message == crate::api_keys::CRAZE_HELD_BACK)
-            .collect();
-        assert_eq!(held.len(), 1, "v{}", req.version);
-        assert_eq!(held[0].code, ProblemCode::MissingInput);
-    }
-    let b = build_with(GATE_SETTINGS, &r, &v3(widgets()));
+    let req = widgets();
+    let b = build_with(GATE_SETTINGS, &r, &req);
+    assert!(b.answer.items.iter().all(|i| i.name != "api-keys.craze"));
+    assert!(!source_holds(&b.answer.to_json(), other));
+    let held: Vec<_> = b
+        .answer
+        .problems
+        .iter()
+        .filter(|p| p.message == crate::api_keys::CRAZE_HELD_BACK)
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].code, ProblemCode::MissingInput);
+    let b = build_with(GATE_SETTINGS, &r, &widgets());
     assert_eq!(b.answer.gate.len(), 3);
     // No entry: craze's file goes, as before plan 045.
     let plain = r#"
@@ -1277,8 +1202,8 @@ env_files = ["~/.config/shed/keys.env"]
 
 /// R0, review item 1: with `at_gate` on, the token is protected from the
 /// moment `gh auth token` printed it, though `gh api user` then failed and
-/// nothing was bound: another provider's item holding it stays out, on v3
-/// and v2. With `at_gate` off, that item goes.
+/// nothing was bound: another provider's item holding it stays out. With
+/// `at_gate` off, that item goes.
 #[test]
 fn a_token_read_before_a_failed_login_is_still_protected() {
     let r = FakeReader::new(HOME)
@@ -1316,19 +1241,14 @@ enabled = true
 from = "~/.config/gh/hosts.yml"
 to = ".config/gh-copy/hosts.yml"
 "#;
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(settings, &r, &req);
-        assert!(b.answer.items.is_empty(), "v{}", req.version);
-        assert!(b.answer.gate.is_empty());
-        assert!(
-            !source_holds(&b.answer.to_json(), TOKEN),
-            "v{}",
-            req.version
-        );
-        no_sentinel_outside_items(&b);
-    }
+    let req = widgets();
+    let b = build_with(settings, &r, &req);
+    assert!(b.answer.items.is_empty());
+    assert!(b.answer.gate.is_empty());
+    assert!(!source_holds(&b.answer.to_json(), TOKEN));
+    no_sentinel_outside_items(&b);
     let off = settings.replace("at_gate = true", "at_gate = false");
-    let b = build_with(&off, &r, &v3(widgets()));
+    let b = build_with(&off, &r, &widgets());
     let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["files..config-gh-copy-hosts.yml"]);
 }
@@ -1368,20 +1288,14 @@ enabled = true
 from = "~/.config/app/conf"
 to = ".config/app/conf"
 "#;
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(settings, &r, &req);
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["api-keys.plain", "files..config-app-conf"],
-            "v{}",
-            req.version
-        );
-        assert!(b.answer.gate.is_empty());
-        assert!(b.answer.problems[0]
-            .message
-            .starts_with("gate credential anthropic-api-key was not sent"));
-    }
+    let req = widgets();
+    let b = build_with(settings, &r, &req);
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["api-keys.plain", "files..config-app-conf"]);
+    assert!(b.answer.gate.is_empty());
+    assert!(b.answer.problems[0]
+        .message
+        .starts_with("gate credential anthropic-api-key was not sent"));
 }
 
 /// A value the gate cannot carry (here, with a space and a quote) is not
@@ -1389,7 +1303,7 @@ to = ".config/app/conf"
 #[test]
 fn a_value_the_gate_cannot_carry_is_not_delivered() {
     let settings = "[api-keys]\nenabled = true\ncraze_providers = false\nenv_files = [\"~/.config/shed/keys.env\"]\n[[api-keys.gate]]\nvariable = \"EXAMPLE_API_KEY\"\nhost = \"api.example.test\"\nheader = \"Authorization\"\nscheme = \"bearer\"\n";
-    let b = build_with(settings, &home(), &v3(widgets()));
+    let b = build_with(settings, &home(), &widgets());
     assert!(b.answer.gate.is_empty());
     let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["api-keys.other_key"]);
@@ -1528,8 +1442,8 @@ fn gate_settings_are_refused_where_wrong() {
 /// protects them though its `only` leaves the delivery out. api-keys and
 /// github are limited to `acme/*`, the shed is `example/widgets`, and an
 /// unrestricted `files` entry copies the env file and gh's `hosts.yml`:
-/// neither copy goes, on v3 or v2, and no answer holds the key or the token
-/// in any form the source searches for. The other file still goes, and
+/// neither copy goes, and no answer holds the key or the token in any form
+/// the source searches for. The other file still goes, and
 /// with no gate entry the copy goes as before.
 #[test]
 fn a_provider_its_only_leaves_out_still_protects_its_marked_values() {
@@ -1578,32 +1492,31 @@ to = ".config/gh-copy/hosts.yml"
 from = "~/.config/app/other"
 to = ".config/app/other"
 "#;
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(settings, &r, &req);
-        let ran: Vec<(&str, bool)> = b
-            .preview
-            .providers
-            .iter()
-            .map(|p| (p.provider.as_str(), p.ran))
-            .collect();
-        assert_eq!(
-            ran,
-            vec![("github", false), ("api-keys", false), ("files", true)]
-        );
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["files..config-app-other"], "v{}", req.version);
-        assert!(b.answer.gate.is_empty(), "v{}", req.version);
-        let json = b.answer.to_json();
-        for v in [ANTHROPIC, TOKEN] {
-            assert!(!source_holds(&json, v), "v{}", req.version);
-        }
-        no_sentinel_outside_items(&b);
+    let req = widgets();
+    let b = build_with(settings, &r, &req);
+    let ran: Vec<(&str, bool)> = b
+        .preview
+        .providers
+        .iter()
+        .map(|p| (p.provider.as_str(), p.ran))
+        .collect();
+    assert_eq!(
+        ran,
+        vec![("github", false), ("api-keys", false), ("files", true)]
+    );
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["files..config-app-other"]);
+    assert!(b.answer.gate.is_empty());
+    let json = b.answer.to_json();
+    for v in [ANTHROPIC, TOKEN] {
+        assert!(!source_holds(&json, v));
     }
+    no_sentinel_outside_items(&b);
     // Nothing marked: the copies go, as before plan 045.
     let unmarked = settings
         .replace("at_gate = true", "at_gate = false")
         .replace("[[api-keys.gate]]\nvariable = \"ANTHROPIC_API_KEY\"\n", "");
-    let b = build_with(&unmarked, &r, &v3(widgets()));
+    let b = build_with(&unmarked, &r, &widgets());
     let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(
         names,
@@ -1661,10 +1574,10 @@ impl shed_provision::Reader for Rewritten {
 }
 
 /// Branch review item 3(b): the env file is rotated between api-keys' read
-/// and `files`' read in one assembly. Both see the first bytes: on v3 the
-/// key bound at the gate is the old one and the copy holds that one (for
-/// the server to put its placeholder in), never the new key; on v2 the copy
-/// is left out. No answer holds the new key in any form. The same holds when
+/// and `files`' read in one assembly. Both see the first bytes: the key
+/// bound at the gate is the old one and the copy holds that one (for the
+/// server to put its placeholder in), never the new key. No answer holds
+/// the new key in any form. The same holds when
 /// `files` copies it through a link (branch re-review: aliases), since a
 /// link and its target are one file.
 #[test]
@@ -1690,12 +1603,8 @@ to = ".config/keys-copy"
         "from = \"~/.config/shed/keys.env\"",
         "from = \"~/dotfiles/keys.env\"",
     );
-    for (settings, req) in [
-        (settings, v3(widgets())),
-        (settings, widgets()),
-        (through_link.as_str(), v3(widgets())),
-        (through_link.as_str(), widgets()),
-    ] {
+    for settings in [settings, through_link.as_str()] {
+        let req = widgets();
         let r = Rewritten {
             inner: FakeReader::new(HOME),
             path: std::path::PathBuf::from(format!("{HOME}/.config/shed/keys.env")),
@@ -1707,31 +1616,20 @@ to = ".config/keys-copy"
         };
         let s = Settings::parse(settings).unwrap();
         let b = build_answer(&s, &req, "work", NOW, None, &r, &key()).unwrap();
-        assert_eq!(
-            r.reads.get(),
-            1,
-            "v{}: the file was read again",
-            req.version
-        );
+        assert_eq!(r.reads.get(), 1, "the file was read again");
         let json = b.answer.to_json();
-        assert!(!source_holds(&json, new), "v{}", req.version);
+        assert!(!source_holds(&json, new));
         let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        if req.version == 3 {
-            let gate: Vec<&str> = b.answer.gate.iter().map(|c| c.value.as_str()).collect();
-            assert_eq!(gate, vec![old]);
-            assert_eq!(
-                names,
-                vec!["api-keys.anthropic_api_key", "files..config-keys-copy"]
-            );
-            let ItemBody::File(f) = &b.answer.items[1].body else {
-                panic!()
-            };
-            assert_eq!(f.content, body(old));
-        } else {
-            assert!(b.answer.gate.is_empty());
-            assert!(names.is_empty(), "{names:?}");
-            assert!(!source_holds(&json, old));
-        }
+        let gate: Vec<&str> = b.answer.gate.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(gate, vec![old]);
+        assert_eq!(
+            names,
+            vec!["api-keys.anthropic_api_key", "files..config-keys-copy"]
+        );
+        let ItemBody::File(f) = &b.answer.items[1].body else {
+            panic!()
+        };
+        assert_eq!(f.content, body(old));
         no_sentinel_outside_items(&b);
     }
 }
@@ -1739,8 +1637,8 @@ to = ".config/keys-copy"
 /// Branch review (neon 3): a marked key written in a shape dotenv readers
 /// take (a byte order mark on line 1, an inline comment, a trailing `;`,
 /// quotes) is protected as the bare key. A `files` copy of the env file, and
-/// of another file holding the bare key, are left out, on v3 and v2, and no
-/// answer holds a key in any form the source searches for.
+/// of another file holding the bare key, are left out, and no answer holds
+/// a key in any form the source searches for.
 #[test]
 fn a_marked_key_in_any_dotenv_shape_is_protected() {
     let k1 = "sk-ant-SENTINELbom-shape-0001";
@@ -1787,21 +1685,15 @@ to = ".config/app/other"
             0o600,
         )
         .file("~/.config/app/other", "nothing to hide\n", 0o600);
-    for req in [v3(widgets()), widgets()] {
-        let b = build_with(settings, &r, &req);
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["api-keys.plain", "files..config-app-other"],
-            "v{}",
-            req.version
-        );
-        let json = b.answer.to_json();
-        for k in [k1, k2, k3] {
-            assert!(!source_holds(&json, k), "v{}: {k}", req.version);
-        }
-        no_sentinel_outside_items(&b);
+    let req = widgets();
+    let b = build_with(settings, &r, &req);
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["api-keys.plain", "files..config-app-other"]);
+    let json = b.answer.to_json();
+    for k in [k1, k2, k3] {
+        assert!(!source_holds(&json, k), "{k}");
     }
+    no_sentinel_outside_items(&b);
 }
 
 /// A reader over [`FakeReader`] that takes `sleep` over one file or one
@@ -1845,7 +1737,7 @@ impl shed_provision::Reader for Slowed {
 /// out while it does, so api-keys starts too late. The token is also a key
 /// api-keys marks for the gate: api-keys still reads its env file past the
 /// budget (a bounded local read) and protects it, so github's item holding
-/// it is left out, on v3 and v2.
+/// it is left out.
 #[test]
 fn a_provider_too_late_to_start_still_protects_what_it_marks() {
     use std::time::{Duration, Instant};
@@ -1864,35 +1756,30 @@ header = "x-key"
 scheme = "raw"
 "#;
     let s = Settings::parse(settings).unwrap();
-    for req in [v3(widgets()), widgets()] {
-        let r = Slowed {
-            inner: home().file(
-                "~/.config/shed/keys.env",
-                format!("GH_SHARED_TOKEN={TOKEN}\n"),
-                0o600,
-            ),
-            path: None,
-            arg: Some("api"),
-            sleep: Duration::from_millis(300),
-        };
-        let budget = Instant::now() + Duration::from_millis(100);
-        let b = build_answer(&s, &req, "work", NOW, Some(budget), &r, &key()).unwrap();
-        let ran: Vec<(&str, bool)> = b
-            .preview
-            .providers
-            .iter()
-            .map(|p| (p.provider.as_str(), p.ran))
-            .collect();
-        assert_eq!(ran, vec![("github", true), ("api-keys", false)]);
-        assert!(b.answer.items.iter().all(|i| i.name != "github"));
-        assert!(b.answer.gate.is_empty());
-        assert!(
-            !source_holds(&b.answer.to_json(), TOKEN),
-            "v{}",
-            req.version
-        );
-        no_sentinel_outside_items(&b);
-    }
+    let req = widgets();
+    let r = Slowed {
+        inner: home().file(
+            "~/.config/shed/keys.env",
+            format!("GH_SHARED_TOKEN={TOKEN}\n"),
+            0o600,
+        ),
+        path: None,
+        arg: Some("api"),
+        sleep: Duration::from_millis(300),
+    };
+    let budget = Instant::now() + Duration::from_millis(100);
+    let b = build_answer(&s, &req, "work", NOW, Some(budget), &r, &key()).unwrap();
+    let ran: Vec<(&str, bool)> = b
+        .preview
+        .providers
+        .iter()
+        .map(|p| (p.provider.as_str(), p.ran))
+        .collect();
+    assert_eq!(ran, vec![("github", true), ("api-keys", false)]);
+    assert!(b.answer.items.iter().all(|i| i.name != "github"));
+    assert!(b.answer.gate.is_empty());
+    assert!(!source_holds(&b.answer.to_json(), TOKEN));
+    no_sentinel_outside_items(&b);
 }
 
 /// Branch review (neon 5): ssh-key delivers its key, and the budget runs out
@@ -1925,28 +1812,27 @@ at_gate = true
         let budget = Instant::now() + Duration::from_millis(100);
         build_answer(&s, req, "work", NOW, Some(budget), &r, &key()).unwrap()
     };
-    for req in [v3(widgets()), widgets()] {
-        let b = run(settings, &req);
-        assert!(b.answer.items.is_empty(), "v{}", req.version);
-        assert!(b.answer.gate.is_empty());
-        assert!(
-            b.answer.problems.iter().any(|p| p.provider == "github"
-                && p.code == ProblemCode::TimedOut
-                && p.message == shed_provision::UNREAD_PROBLEM),
-            "{:?}",
-            b.answer.problems
-        );
-        let off = settings.replace("at_gate = true", "at_gate = false");
-        let b = run(&off, &req);
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["ssh-key", "ssh-key.pub"], "v{}", req.version);
-    }
+    let req = widgets();
+    let b = run(settings, &req);
+    assert!(b.answer.items.is_empty());
+    assert!(b.answer.gate.is_empty());
+    assert!(
+        b.answer.problems.iter().any(|p| p.provider == "github"
+            && p.code == ProblemCode::TimedOut
+            && p.message == shed_provision::UNREAD_PROBLEM),
+        "{:?}",
+        b.answer.problems
+    );
+    let off = settings.replace("at_gate = true", "at_gate = false");
+    let b = run(&off, &req);
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ssh-key", "ssh-key.pub"]);
 }
 
 /// Branch re-review (4/5): with `at_gate` on and no `gh` to read the token,
 /// the token cannot be kept out of other items, so no item goes (fail
-/// closed), whether github is asked (no `only`) or left out by its `only`,
-/// on v3 and v2. A `gh` that answers it is signed out is an answer: the
+/// closed), whether github is asked (no `only`) or left out by its `only`.
+/// A `gh` that answers it is signed out is an answer: the
 /// other items go, and a copy of `hosts.yml` still holding a token stays out.
 #[test]
 fn github_protection_that_cannot_be_established_fails_closed() {
@@ -1973,20 +1859,19 @@ to = ".config/app/other"
         .file("~/.config/gh/hosts.yml", hosts.clone(), 0o600)
         .file("~/.config/app/other", "nothing to hide\n", 0o600);
     for s in [settings, excluded.as_str()] {
-        for req in [v3(widgets()), widgets()] {
-            let b = build_with(s, &no_gh, &req);
-            assert!(b.answer.items.is_empty(), "v{}", req.version);
-            assert!(b.answer.gate.is_empty());
-            assert!(
-                b.answer.problems.iter().any(|p| p.provider == "github"
-                    && p.code == ProblemCode::Unreadable
-                    && p.message == shed_provision::UNREAD_PROBLEM),
-                "{:?}",
-                b.answer.problems
-            );
-            assert!(!source_holds(&b.answer.to_json(), TOKEN));
-            no_sentinel_outside_items(&b);
-        }
+        let req = widgets();
+        let b = build_with(s, &no_gh, &req);
+        assert!(b.answer.items.is_empty());
+        assert!(b.answer.gate.is_empty());
+        assert!(
+            b.answer.problems.iter().any(|p| p.provider == "github"
+                && p.code == ProblemCode::Unreadable
+                && p.message == shed_provision::UNREAD_PROBLEM),
+            "{:?}",
+            b.answer.problems
+        );
+        assert!(!source_holds(&b.answer.to_json(), TOKEN));
+        no_sentinel_outside_items(&b);
     }
     // Signed out: gh says so, and that is an answer.
     let signed_out = FakeReader::new(HOME)
@@ -1994,12 +1879,11 @@ to = ".config/app/other"
         .file("~/.config/gh/hosts.yml", hosts, 0o600)
         .file("~/.config/app/other", "nothing to hide\n", 0o600);
     for s in [settings, excluded.as_str()] {
-        for req in [v3(widgets()), widgets()] {
-            let b = build_with(s, &signed_out, &req);
-            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-            assert_eq!(names, vec!["files..config-app-other"], "v{}", req.version);
-            assert!(!source_holds(&b.answer.to_json(), TOKEN));
-        }
+        let req = widgets();
+        let b = build_with(s, &signed_out, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["files..config-app-other"]);
+        assert!(!source_holds(&b.answer.to_json(), TOKEN));
     }
 }
 
@@ -2007,7 +1891,7 @@ to = ".config/app/other"
 /// holds is protected, not only the one `gh auth token` gives: a second
 /// account's and another host's. A copy of `hosts.yml`, and another file
 /// holding the second token, stay out, whether github is asked or left out
-/// by its `only`, on v3 and v2.
+/// by its `only`.
 #[test]
 fn every_token_in_hosts_yml_is_protected() {
     let second = "gho_SENTINELsecond-account01";
@@ -2041,23 +1925,20 @@ to = ".config/app/other"
         "at_gate = true\n[github.only]\nrepos = [\"acme/*\"]\n",
     );
     for (s, asked) in [(settings, true), (excluded.as_str(), false)] {
-        for req in [v3(widgets()), widgets()] {
-            let b = build_with(s, &r, &req);
-            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-            let want = if asked && req.version == 3 {
-                vec!["github", "files..config-app-other", GIT_CONFIG_NAME]
-            } else if asked {
-                vec!["files..config-app-other", GIT_CONFIG_NAME]
-            } else {
-                vec!["files..config-app-other"]
-            };
-            assert_eq!(names, want, "asked {asked} v{}", req.version);
-            let json = b.answer.to_json();
-            for t in [second, enterprise] {
-                assert!(!source_holds(&json, t), "asked {asked} v{}", req.version);
-            }
-            no_sentinel_outside_items(&b);
+        let req = widgets();
+        let b = build_with(s, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        let want = if asked {
+            vec!["github", "files..config-app-other", GIT_CONFIG_NAME]
+        } else {
+            vec!["files..config-app-other"]
+        };
+        assert_eq!(names, want, "asked {asked}");
+        let json = b.answer.to_json();
+        for t in [second, enterprise] {
+            assert!(!source_holds(&json, t), "asked {asked}");
         }
+        no_sentinel_outside_items(&b);
     }
 }
 
@@ -2088,40 +1969,39 @@ at_gate = true
         ".login",
     ];
     let s = Settings::parse(settings).unwrap();
-    for req in [v3(widgets()), widgets()] {
-        let r = Slowed {
-            inner: home().command_error(&user, RunError::TimedOut),
-            path: None,
-            arg: Some("api"),
-            sleep: Duration::from_millis(300),
-        };
-        let budget = Instant::now() + Duration::from_millis(100);
-        let b = build_answer(&s, &req, "work", NOW, Some(budget), &r, &key()).unwrap();
-        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["ssh-key", "ssh-key.pub"], "v{}", req.version);
-        assert!(b.answer.gate.is_empty());
-        assert_eq!(
-            problems(&b),
-            vec![("github".to_string(), ProblemCode::TimedOut)],
-            "{:?}",
-            b.answer.problems
-        );
-        assert!(b
-            .answer
-            .problems
-            .iter()
-            .all(|p| p.message != shed_provision::UNREAD_PROBLEM));
-        assert!(!source_holds(&b.answer.to_json(), TOKEN));
-        no_sentinel_outside_items(&b);
-    }
+    let req = widgets();
+    let r = Slowed {
+        inner: home().command_error(&user, RunError::TimedOut),
+        path: None,
+        arg: Some("api"),
+        sleep: Duration::from_millis(300),
+    };
+    let budget = Instant::now() + Duration::from_millis(100);
+    let b = build_answer(&s, &req, "work", NOW, Some(budget), &r, &key()).unwrap();
+    let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, vec!["ssh-key", "ssh-key.pub"]);
+    assert!(b.answer.gate.is_empty());
+    assert_eq!(
+        problems(&b),
+        vec![("github".to_string(), ProblemCode::TimedOut)],
+        "{:?}",
+        b.answer.problems
+    );
+    assert!(b
+        .answer
+        .problems
+        .iter()
+        .all(|p| p.message != shed_provision::UNREAD_PROBLEM));
+    assert!(!source_holds(&b.answer.to_json(), TOKEN));
+    no_sentinel_outside_items(&b);
 }
 
 /// Round 4, R6: gh's `hosts.yml` is found where gh finds it
 /// (`GH_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gh`, else `~/.config/gh`), in
 /// the environment gh would run in; and any `files` entry copying a file
 /// named `hosts.yml` has its tokens protected too. Each case's other token
-/// stays out of the answer, through a copy of another file holding it, on
-/// v3 and v2, whether github is asked or left out by its `only`.
+/// stays out of the answer, through a copy of another file holding it,
+/// whether github is asked or left out by its `only`.
 #[test]
 fn hosts_yml_is_found_where_gh_keeps_it_and_where_files_copies_it() {
     let other = "gho_SENTINELmoved-config-01";
@@ -2169,18 +2049,14 @@ to = ".config/app/other"
     );
     for r in &readers {
         for s in [&plain, &excluded] {
-            for req in [v3(widgets()), widgets()] {
-                let b = build_with(s, r, &req);
-                assert!(
-                    b.answer
-                        .items
-                        .iter()
-                        .all(|i| i.name != "files..config-app-conf"),
-                    "v{}",
-                    req.version
-                );
-                assert!(!source_holds(&b.answer.to_json(), other));
-            }
+            let req = widgets();
+            let b = build_with(s, r, &req);
+            assert!(b
+                .answer
+                .items
+                .iter()
+                .all(|i| i.name != "files..config-app-conf"));
+            assert!(!source_holds(&b.answer.to_json(), other));
         }
     }
     // A `files` entry copying a file named hosts.yml, wherever it is.
@@ -2193,22 +2069,20 @@ to = ".config/app/other"
         "at_gate = true\n[github.only]\nrepos = [\"acme/*\"]\n",
     );
     for s in [&copying, &copying_excluded] {
-        for req in [v3(widgets()), widgets()] {
-            let b = build_with(s, &r, &req);
-            let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
-            assert!(
-                names.contains(&"files..config-app-other")
-                    && !names.contains(&"files..config-app-conf")
-                    && !names.contains(&"files..config-gh-backup-hosts.yml"),
-                "v{}: {names:?}",
-                req.version
-            );
-            assert!(!source_holds(&b.answer.to_json(), other));
-        }
+        let req = widgets();
+        let b = build_with(s, &r, &req);
+        let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();
+        assert!(
+            names.contains(&"files..config-app-other")
+                && !names.contains(&"files..config-app-conf")
+                && !names.contains(&"files..config-gh-backup-hosts.yml"),
+            "{names:?}"
+        );
+        assert!(!source_holds(&b.answer.to_json(), other));
     }
     // Without at_gate, nothing of this holds anything back.
     let off = copying.replace("at_gate = true", "at_gate = false");
-    let b = build_with(&off, &r, &v3(widgets()));
+    let b = build_with(&off, &r, &widgets());
     assert!(b
         .answer
         .items

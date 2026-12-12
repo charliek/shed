@@ -22,14 +22,13 @@ carry no value, that a request whose stream ended is never answered (no replay o
 next stream), and that `delivery.set` round-trips. `shed.provision`, `shed.delivery`
 and `activity.server_list` run against the session app's mock.
 
-Contract v3 (plan 045): the stream's GET names the versions the app speaks; a v3
-request on a stream whose `200` echoed `3` is answered in v3, with the credentials
-`delivery.toml` binds at the gate (`[github] at_gate`, `[[api-keys.gate]]`) in its
-`gate`; a v2 request (an older server, or a v3 server's), and a v3 request on a stream
-whose echo was stripped, carry no gate value anywhere, the items holding one left out
-with a problem each (each answer labelled with its request's version). While any
-`[[api-keys.gate]]` entry is set, craze's `providers.toml` is held back with a fixed
-problem.
+Contract v3 (plans 045, 048): the stream's GET offers version 3 alone; on a stream
+whose `200` echoed `3` (a v0.15 or later server: the mock by default) a request is
+answered in version 3, with the credentials `delivery.toml` binds at the gate
+(`[github] at_gate`, `[[api-keys.gate]]`) in its `gate`. A stream whose `200` echoed
+nothing (a server older than v0.15) is closed at once with nothing answered, and the
+Credentials view says which side to upgrade. While any `[[api-keys.gate]]` entry is
+set, craze's `providers.toml` is held back with a fixed problem.
 """
 
 from __future__ import annotations
@@ -209,7 +208,7 @@ def test_a_request_is_answered_with_every_providers_items(settings):
     ans = c.mock.await_delivery_answer(req["id"], timeout=30)
     assert ans["stream"] == stream["id"]
     assert ans["machine_id"] == c.machine_id
-    assert ans["body"]["version"] == 2 and ans["body"]["id"] == req["id"]
+    assert ans["body"]["version"] == 3 and ans["body"]["id"] == req["id"]
     assert ans["body"]["problems"] == [], ans["body"]["problems"]
     items = _items(ans)
     want = {
@@ -254,7 +253,7 @@ def test_a_request_is_answered_with_every_providers_items(settings):
                                                          "ENVSECRETS_PASSPHRASE"}
 
 
-# ---- contract v3: the versions header, and the gate (plan 045) ----
+# ---- the version header, and the gate (plans 045, 048) ----
 
 GATE_ENTRY = """[[api-keys.gate]]
 variable = "EXAMPLE_API_KEY"
@@ -280,34 +279,16 @@ def _holds(ans: dict, value: str) -> bool:
     return any(value in _content(i) for i in ans["body"]["items"] if i["kind"] == "file")
 
 
-def _reconnect(c: Ctx, *, v3: bool) -> dict:
-    """The mock as a v3 server (or not), and the app's next stream on it."""
-    n = len(c.mock.delivery_streams())
-    c.mock.delivery_v3 = v3
-    c.mock.end_delivery_stream()
-    c.mock.live_delivery_stream(timeout=30, after=n)
-    return c.mock.delivery_streams()[-1]
-
-
-@pytest.fixture
-def v3_mock(settings):
-    """The private mock as a v3 server for one cell, and back to v2 after it."""
+def test_a_request_sends_the_gate(settings):
+    """On a stream the server confirmed (the GET offered `3`; the mock, as a v0.15 or
+    v0.16 server, echoed it) a request's answer is in version 3 and holds the bound
+    credentials in `gate` with their rules (the items keep the values: the server puts
+    the placeholders in)."""
     c = settings
-    yield c, _reconnect(c, v3=True)
-    _reconnect(c, v3=False)
-
-
-def test_a_v3_request_sends_the_gate_and_a_v2_one_never_does(v3_mock):
-    """On a v3 stream (the GET named `2,3`; the mock echoed `3`) a v3 request's answer
-    is v3 and holds the bound credentials in `gate` with their rules (the items keep
-    the values: the server puts the placeholders in). A v2 request on that same stream
-    is answered in v2: no `gate`, no item holding a bound value, a problem for each."""
-    c, opened = v3_mock
     _gate_settings(c)
-    assert opened["versions"] == ["2,3"] and opened["version"] == 3, opened
-    c.client.wait_until(lambda: _server(c.client).get("version") == 3, timeout=10,
-                        what="the stream's version shown as 3")
-    req = c.mock.push_delivery_request(repo="example/widgets", version=3)
+    opened = c.mock.delivery_streams()[-1]
+    assert opened["versions"] == ["3"] and opened["version"] == 3, opened
+    req = c.mock.push_delivery_request(repo="example/widgets")
     ans = c.mock.await_delivery_answer(req["id"], timeout=30)
     assert ans["versions"] == [], "an answer carries no versions header"
     body = ans["body"]
@@ -332,95 +313,38 @@ def test_a_v3_request_sends_the_gate_and_a_v2_one_never_does(v3_mock):
     for s in SENTINELS:
         assert s not in shown, s
 
-    # The same stream, a v2 request: answered in v2, and no bound value goes.
-    req2 = c.mock.push_delivery_request(repo="example/widgets", version=2)
-    ans2 = c.mock.await_delivery_answer(req2["id"], timeout=30)
-    body2 = ans2["body"]
-    assert body2["version"] == 2 and "gate" not in body2, body2.keys()
-    for value in (GH_TOKEN, ENV_KEY):
-        assert not _holds(ans2, value), value
-    items2 = _items(ans2)
-    assert "github" not in items2 and "api-keys.example_api_key" not in items2, sorted(items2)
-    assert "ssh-key" in items2, "what holds no bound value goes"
-    assert "api-keys.craze" not in items2, sorted(items2)
-    left_out = [(p["provider"], p["code"]) for p in body2["problems"]]
-    assert ("github", "missing_input") in left_out, left_out
-    assert ("api-keys", "missing_input") in left_out, left_out
 
-
-def test_check_names_what_is_held_at_the_gate_on_v3_and_nothing_on_v2(settings):
-    """F10: on a v3 stream a Check lists each credential held at the gate by name and the
-    hosts its rule binds, with no value; on a v2 stream (an older server) the block is
-    absent, and the items holding a bound value are left out instead."""
+def test_check_names_what_is_held_at_the_gate(settings):
+    """F10: a Check lists each credential held at the gate by name and the hosts its
+    rule binds, with no value."""
     # The Check helpers are the Credentials view's own (imported here, not at the top,
     # because that module imports this one).
-    from test_tauri_provisioning import _run, _view
+    from test_tauri_provisioning import _run
     c = settings
     _gate_settings(c)
     cl = c.client
-    assert c.mock.delivery_streams()[-1]["version"] == 2
-    _view(cl)
-    # A v2 stream: no block, and the items holding a bound value are left out.
+    _credentials_view(cl)
     pv = _run(cl, backend="vz", repo="example/widgets")
-    assert pv["error"] is None and "delivery v2" in pv["version"], pv
-    assert pv["held"] == [] and "Held at the gate" not in pv["rendered"], pv
-    assert "api.example.test" not in pv["rendered"], pv["rendered"]
+    assert pv["error"] is None, pv
+    assert "delivery v3" in pv["version"], pv["version"]
+    held = {h.split(":")[0]: h for h in pv["held"]}
+    assert set(held) == {"github", "example-api-key"}, pv["held"]
+    assert held["example-api-key"] == "example-api-key: on api.example.test", held
+    assert "github.com" in held["github"] and "api.github.com" in held["github"], held
+    assert "Held at the gate, not delivered (2)" in pv["rendered"], pv["rendered"]
+    assert "api.example.test" in pv["rendered"]
+    shown = pv["rendered"] + json.dumps(cl.credentials_dump())
     for s in SENTINELS:
-        assert s not in pv["rendered"], s
-    # The same Check on a v3 stream.
-    try:
-        opened = _reconnect(c, v3=True)
-        assert opened["version"] == 3, opened
-        cl.wait_until(lambda: _server(cl).get("version") == 3, timeout=15, what="a v3 stream")
-        pv = _run(cl, backend="vz", repo="example/widgets")
-        assert pv["error"] is None, pv
-        assert "delivery v3" in pv["version"], pv["version"]
-        held = {h.split(":")[0]: h for h in pv["held"]}
-        assert set(held) == {"github", "example-api-key"}, pv["held"]
-        assert held["example-api-key"] == "example-api-key: on api.example.test", held
-        assert "github.com" in held["github"] and "api.github.com" in held["github"], held
-        assert "Held at the gate, not delivered (2)" in pv["rendered"], pv["rendered"]
-        assert "api.example.test" in pv["rendered"]
-        shown = pv["rendered"] + json.dumps(cl.credentials_dump())
-        for s in SENTINELS:
-            assert s not in shown, s
-    finally:
-        _reconnect(c, v3=False)
+        assert s not in shown, s
 
 
-def test_a_v2_server_gets_no_gate_value(settings):
-    """A server that echoes nothing (an older one) sends v2 requests: with the same
-    settings the answer is v2 and holds no bound value in any item."""
-    c = settings
-    _gate_settings(c)
-    opened = c.mock.delivery_streams()[-1]
-    assert opened["versions"] == ["2,3"] and opened["version"] == 2, opened
-    req = c.mock.push_delivery_request(repo="example/widgets")
-    ans = c.mock.await_delivery_answer(req["id"], timeout=30)
-    assert ans["body"]["version"] == 2 and "gate" not in ans["body"]
-    for value in (GH_TOKEN, ENV_KEY):
-        assert not _holds(ans, value), value
-    assert {"github", "api-keys.example_api_key"}.isdisjoint(_items(ans))
-
-
-def test_a_stripped_echo_sends_no_gate_value(settings):
-    """CONTRACT.md §3a: a source takes a stream as v3 only when its `200` echoed `3`.
-    A v3 request on a stream whose echo never arrived (stripped in transit) keeps its
-    label (the answer is v3) but sends no gate credential's value: no `gate`, no item
-    holding a bound value, and a `missing_input` problem for each left out."""
-    c = settings
-    _gate_settings(c)
-    assert c.mock.delivery_streams()[-1]["version"] == 2
-    req = c.mock.push_delivery_request(repo="example/widgets", version=3)
-    ans = c.mock.await_delivery_answer(req["id"], timeout=30)
-    body = ans["body"]
-    assert body["version"] == 3 and "gate" not in body, body.keys()
-    for value in (GH_TOKEN, ENV_KEY):
-        assert not _holds(ans, value), value
-    assert {"github", "api-keys.example_api_key"}.isdisjoint(_items(ans))
-    left_out = [(p["provider"], p["code"]) for p in body["problems"]]
-    assert ("github", "missing_input") in left_out, left_out
-    assert ("api-keys", "missing_input") in left_out, left_out
+def _credentials_view(cl: TauriClient) -> None:
+    """The Credentials view, once the frontend has reported (a navigate before then is
+    refused `frontend_not_ready`)."""
+    from test_tauri_provisioning import _view
+    cl.wait_until(lambda: cl.current_pane() is not None, timeout=30,
+                  what="the frontend reported")
+    _view(cl)
 
 
 def test_delivery_recent_lists_the_answers_with_no_value(settings):
@@ -682,6 +606,97 @@ def _alive(pid: int) -> bool:
     except OSError:
         return True
     return not stat.rsplit(") ", 1)[1].startswith("Z")
+
+
+# ---- the delivery version (P-b, Z13): late in the module (before only the quit),
+# since each leaves the app's backoff high (a stream held under a minute doubles the
+# next wait) ----
+
+
+def _where_row(cl: TauriClient) -> dict:
+    from test_tauri_provisioning import _cred
+    rows = (_cred(cl).get("where") or {}).get("rows") or []
+    return next((r for r in rows if r.get("host") == SERVER), None) or {}
+
+
+def test_a_426_before_any_binding_says_which_side_to_upgrade(settings):
+    """Z13 (sol [4]): a server newer than this app refuses its stream 426 before any
+    machine is bound there. The Where row is nobody's, and says this machine cannot
+    answer and which side to upgrade, not that the first machine to connect answers.
+    Once the refusals stop, the stream connects (and the mock binds this machine, as a
+    server binds the first to connect)."""
+    c = settings
+    cl = c.client
+    c.mock.arm_source_unbound()
+    n = len(c.mock.delivery_attempts())
+    c.mock.refuse_delivery_stream(426, "DELIVERY_VERSION_UNSUPPORTED",
+                                  "this server speaks delivery version 3 only", times=4)
+    c.mock.end_delivery_stream()
+    cl.wait_until(lambda: len(c.mock.delivery_attempts()) > n
+                  and _server(cl).get("last_error") == "version_unsupported", timeout=45,
+                  what="the stream refused 426")
+    assert c.mock.source_bound() is None, "a refused stream binds nothing"
+    _credentials_view(cl)
+    cl.wait_until(lambda: "share no delivery version" in (_where_row(cl).get("detail") or ""),
+                  timeout=15, what="the nobody row's version words")
+    row = _where_row(cl)
+    assert (row["kind"], row["who"]) == ("nobody", "Nobody answers here"), row
+    assert row["detail"].startswith("This machine cannot answer here: "), row
+    assert "upgrade the shed server if it is older than v0.15; otherwise upgrade this app" \
+        in row["detail"], row
+    assert "first of your machines" not in row["detail"], row
+    # Each refusal can double the wait up to the 30 s cap, whatever the app entered with:
+    # the three left and the connect take at most 4 x 30 s.
+    cl.wait_until(lambda: _server(cl).get("state") == "connected", timeout=150,
+                  what="the stream connected once the refusals stopped")
+
+
+def test_a_server_older_than_v0_15_is_answered_nothing(settings):
+    """P-b, Z13: a server that echoes nothing (older than v0.15) gets its stream closed
+    at once: nothing on it is answered, the stream reads `version_unsupported`, and the
+    Credentials view says which side to upgrade (not the generic offline words). Once
+    the server confirms the version again, the next stream is answered.
+
+    The mock names this machine as its source from here on (as a server whose first
+    stream bound it), so the Where row is this machine's and shows its stream."""
+    from test_tauri_provisioning import _cred
+    c = settings
+    cl = c.client
+    c.mock.arm_source(machine_id=c.machine_id, machine_name="this machine")
+    n = len(c.mock.delivery_streams())
+    answers = len(c.mock.delivery_answers())
+    c.mock.delivery_v3 = False
+    try:
+        c.mock.end_delivery_stream()
+        # The app's backoff may stand at its 30 s ceiling (an earlier cell's stream was
+        # held under a minute), so each wait for a new stream allows for it.
+        cl.wait_until(lambda: len(c.mock.delivery_streams()) > n, timeout=60,
+                      what="a stream given no echo")
+        opened = c.mock.delivery_streams()[n]
+        assert opened["versions"] == ["3"] and opened["version"] == 2, opened
+        cl.wait_until(lambda: _server(cl).get("last_error") == "version_unsupported"
+                      and _server(cl).get("state") == "offline", timeout=15,
+                      what="the stream closed as version_unsupported")
+        _credentials_view(cl)
+
+        def mock_row():
+            rows = (_cred(cl).get("where") or {}).get("rows") or []
+            return next((r for r in rows if r.get("host") == SERVER), None) or {}
+
+        cl.wait_until(lambda: "share no delivery version" in (mock_row().get("detail") or ""),
+                      timeout=15, what=f"the Where row's version words: {mock_row()}")
+        detail = mock_row()["detail"]
+        assert "upgrade the shed server if it is older than v0.15" in detail, detail
+        assert "otherwise upgrade this app" in detail, detail
+        assert "version unsupported" not in detail, detail
+        assert len(c.mock.delivery_answers()) == answers, "nothing was answered"
+    finally:
+        c.mock.delivery_v3 = True
+    cl.wait_until(lambda: _server(cl).get("state") == "connected", timeout=75,
+                  what="the stream connected again")
+    req = c.mock.push_delivery_request(repo="example/widgets")
+    ans = c.mock.await_delivery_answer(req["id"], timeout=30)
+    assert ans["body"]["version"] == 3
 
 
 def test_a_quit_during_a_slow_command_leaves_no_child(settings):

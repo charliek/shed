@@ -458,7 +458,7 @@ type answeringHosted struct{}
 
 func (answeringHosted) Deliver(_ context.Context, request []byte) (delivery.HostedStatus, []byte) {
 	req, _ := delivery.ParseRequest(request)
-	return delivery.HostedAnswer, []byte(`{"version":2,"id":"` + req.ID + `","items":[{"name":"e","provider":"p","kind":"env","variable":"E","value":"v","fingerprint":"f"}],"problems":[]}`)
+	return delivery.HostedAnswer, []byte(`{"version":3,"id":"` + req.ID + `","items":[{"name":"e","provider":"p","kind":"env","variable":"E","value":"v","fingerprint":"f"}],"problems":[]}`)
 }
 
 func (answeringHosted) NotDelivering() bool { return false }
