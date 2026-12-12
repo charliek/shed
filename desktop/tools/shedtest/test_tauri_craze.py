@@ -48,6 +48,7 @@ touched — no rig's `PATH`, `HOME` or `CRAZE_HOME` reaches them.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import platform
@@ -56,13 +57,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 import ui
-from client import ShedError, TauriClient, scaled_timeout
+from client import ShedError, TauriClient, Timeout, scaled_timeout
 from fake_roost import SESSION_PROTOCOL, FakeRoost
 from mockserver import MockShedServer
 
@@ -380,6 +382,80 @@ def _teardown_under(prefix: str) -> list[int]:
     return _processes_under(prefix)
 
 
+class _Stderr:
+    """A fake host's standard error, drained into lines by a thread of its own
+    (so the host never blocks on a full pipe) for [`_fake_host_op`]'s barrier."""
+
+    def __init__(self, stream):
+        self._lines: list[str] = []
+        self._closed = False
+        self._cond = threading.Condition()
+        threading.Thread(target=self._drain, args=(stream,), daemon=True).start()
+
+    def _drain(self, stream) -> None:
+        for raw in iter(stream.readline, b""):
+            with self._cond:
+                self._lines.append(raw.decode(errors="replace").rstrip("\n"))
+                self._cond.notify_all()
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def wait_for(self, needle: str, timeout: float) -> bool:
+        """Whether a line holding `needle` came within `timeout`."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while not any(needle in line for line in self._lines):
+                left = deadline - time.monotonic()
+                if self._closed or left <= 0:
+                    return False
+                self._cond.wait(left)
+            return True
+
+    def lines(self) -> list[str]:
+        with self._cond:
+            return list(self._lines)
+
+
+#: Each fake host's drained standard error, by process.
+_STDERR: dict[int, _Stderr] = {}
+_BARRIERS = itertools.count(1)
+
+
+def _fake_host_process(argv: list[str], env: dict[str, str], cwd: Path) -> subprocess.Popen:
+    """A `craze-fake-host`, its stdin the ops channel and its stderr drained;
+    returns once its ready line is in."""
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, cwd=str(cwd))
+    _STDERR[proc.pid] = _Stderr(proc.stderr)
+    line = proc.stdout.readline()
+    assert line, f"craze-fake-host exited before its ready line: {_STDERR[proc.pid].lines()}"
+    return proc
+
+
+def _fake_host_op(proc: subprocess.Popen, op: dict) -> None:
+    """Run one op on a fake host, returning only once the host has RUN it.
+
+    The host reads its ops from stdin on a goroutine of its own, apart from the
+    hub's connections, so a write alone is no order: a host starved of CPU (a
+    shared CI runner) has the op and the next prompt runnable at once when it is
+    scheduled again, and the prompt can win — `hang_next` then hangs nothing and
+    the turn ends at once (the stop-race cell's CI failure). So every op is
+    followed by a barrier: a name the host does not know, which it answers on
+    stderr only after the op before it has returned. `quit` ends the host and
+    has no barrier."""
+    proc.stdin.write((json.dumps(op) + "\n").encode())
+    if op.get("name") != "quit":
+        mark = f"shedtest-barrier-{next(_BARRIERS)}"
+        proc.stdin.write((json.dumps({"name": mark}) + "\n").encode())
+    proc.stdin.flush()
+    if op.get("name") == "quit":
+        return
+    said = _STDERR[proc.pid]
+    assert said.wait_for(f'"{mark}"', scaled_timeout(WAIT)), \
+        f"the fake host never ran {op.get('name')!r}: {said.lines()[-5:]}"
+
+
 class CrazeEnv:
     """One craze namespace: a HOME, a `CRAZE_HOME`, a short 0700 runtime dir
     under /tmp, a `PATH` directory, and the binaries COPIED into a private
@@ -528,19 +604,15 @@ class CrazeEnv:
     def fake_host(self, host_id: str, session_id: str) -> subprocess.Popen:
         """A `craze-fake-host` listed in this namespace's registry, its stdin the
         ops channel; returns once its ready line (registry entry written) is in."""
-        proc = subprocess.Popen(
+        proc = _fake_host_process(
             [str(self.real / "craze-fake-host"), "--registry", str(self.home),
              "--host-id", host_id, "--session-id", session_id],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=self.env(), cwd=str(self.root))
+            env=self.env(), cwd=self.root)
         self.fake_hosts.append(proc)
-        line = proc.stdout.readline()
-        assert line, "craze-fake-host exited before its ready line"
         return proc
 
     def op(self, proc: subprocess.Popen, op: dict) -> None:
-        proc.stdin.write((json.dumps(op) + "\n").encode())
-        proc.stdin.flush()
+        _fake_host_op(proc, op)
 
     def bridge(self) -> "Bridge":
         """A `craze bridge --hub` of this namespace's own (its hub, born by the
@@ -1163,7 +1235,7 @@ def test_stop_ends_the_session_and_its_row(app, created):
     assert refused.code == "lane_ended", refused
 
 
-def test_a_lane_outlives_its_stopping_row_and_ends_visibly(app, rig):
+def test_a_lane_outlives_its_stopping_row_and_ends_visibly(app, rig, request):
     """**A craze lane outlives its row by a grace, then ends VISIBLY** (plan 032
     §3.1, the Stop freeze; §7 W1 e2e 1). A fake host's turn is running, and
     `mark_stopping` makes the hub drop its row on its next round — ahead of
@@ -1179,14 +1251,22 @@ def test_a_lane_outlives_its_stopping_row_and_ends_visibly(app, rig):
     or the grace running out (`session_gone`); `session_closed` itself is
     `test_stop_ends_the_session_and_its_row`'s, through a real `craze serve`."""
     host = rig.fake_host(RACE_HOST, RACE_SESSION)
+    # Every fake host has the same provider session, so a racing host left
+    # listed by a failure here would make the fold cell's tab claimed twice
+    # (and never folded): it quits whatever becomes of this cell.
+    request.addfinalizer(lambda: _quit_fake_host(host))
     app.wait_until(lambda: _row(app, RACE_HOST) is not None, timeout=WAIT,
                    what="the racing fake host's row")
     _ready(app, RACE_HOST)
     _panel(app, RACE_HOST)
     rig.op(host, {"name": "hang_next"})
     _lane(app, "lane.send", RACE_HOST, text="the last turn")
-    app.wait_until(lambda: _messages(app, RACE_HOST)["activity"] == "working", timeout=WAIT,
-                   what="the last turn to be running")
+    try:
+        app.wait_until(lambda: _messages(app, RACE_HOST)["activity"] == "working",
+                       timeout=WAIT, what="the last turn to be running")
+    except Timeout as e:
+        # An "echo:" reply in it is a turn that ran to its end: the hang missed it.
+        raise AssertionError(f"the last turn never ran: {_messages(app, RACE_HOST)}") from e
 
     rig.op(host, {"name": "mark_stopping"})
     app.wait_until(lambda: _row(app, RACE_HOST) is None, timeout=WAIT,
@@ -1218,6 +1298,72 @@ def test_a_lane_outlives_its_stopping_row_and_ends_visibly(app, rig):
     assert panel["stale"] == view["stale"], panel
     _shot(app, "craze-lane-ended.png")
     _unmount(app)
+
+
+def _quit_fake_host(host: subprocess.Popen) -> None:
+    """`quit` a fake host that still runs (a cell that failed before its own),
+    killed if it does not exit."""
+    if host.poll() is not None:
+        return
+    try:
+        _fake_host_op(host, {"name": "quit"})
+        host.wait(timeout=10)
+    except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
+        host.kill()
+        host.wait()
+
+
+def test_a_fake_host_op_returns_only_once_the_host_ran_it(bins):
+    """**CONTROL for the op barrier** ([`_fake_host_op`]): an op written to a
+    STOPPED fake host (a starved one, as on a loaded CI runner) has not run, so
+    the harness must not go on as if it had — the call returns only after the
+    host is let run again. Without the barrier the write alone returns at once,
+    and the stop-race cell's prompt could overtake its `hang_next`."""
+    root = Path(tempfile.mkdtemp(prefix="shco-", dir="/tmp")).resolve()
+    proc = _fake_host_process(
+        [str(bins / "craze-fake-host"), "--socket", str(root / "h.sock")],
+        env={"PATH": "/usr/bin:/bin", "HOME": str(root)}, cwd=root)
+    returned = threading.Event()
+    flushed = threading.Event()
+    failed: list[BaseException] = []
+
+    class _FlushSignal:
+        """The host's stdin, signalling once the op is flushed to the pipe, so
+        the negative check below starts only after the write it must not trust."""
+
+        def __init__(self, stream):
+            self._stream = stream
+
+        def write(self, data: bytes) -> int:
+            return self._stream.write(data)
+
+        def flush(self) -> None:
+            self._stream.flush()
+            flushed.set()
+
+    proc.stdin = _FlushSignal(proc.stdin)
+
+    def run() -> None:
+        try:
+            _fake_host_op(proc, {"name": "hang_next"})
+            returned.set()
+        except BaseException as e:  # noqa: BLE001 - reported by the cell
+            failed.append(e)
+
+    try:
+        os.kill(proc.pid, signal.SIGSTOP)
+        try:
+            threading.Thread(target=run, daemon=True).start()
+            assert flushed.wait(scaled_timeout(WAIT)), f"the op was never written: {failed}"
+            # A bounded NEGATIVE check, begun after the write: nothing can make
+            # it return while the host is stopped.
+            assert not returned.wait(1.0), "an op returned while the fake host was stopped"
+        finally:
+            os.kill(proc.pid, signal.SIGCONT)
+        assert returned.wait(scaled_timeout(WAIT)), f"the op never returned: {failed}"
+    finally:
+        _quit_fake_host(proc)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
