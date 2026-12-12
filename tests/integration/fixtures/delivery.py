@@ -530,16 +530,29 @@ SCAN_DONE = "ITEST-SCAN-DONE"
 SCAN_MISSING_ROOT = 3
 SCAN_FIND_FAILED = 4
 SCAN_GREP_FAILED = 5
+SCAN_BAD_INPUT = 6
 
 # Run as root on the server's host: `bash -c SCAN_SCRIPT _ <max KiB>
-# <needle count> <needle>... <root>...`. find's errors fail the scan unless
+# <root>...`, the needles on standard input (`scan_input`: their count, then
+# one per line), never in an argument or a file: grep reads them through a
+# pipe (`-f <(...)`, printf being bash's builtin), so no process listing,
+# sudo log or temporary file holds one. Bash 3.2 suffices (no mapfile, no
+# associative arrays), as on a Mac. find's errors fail the scan unless
 # every one is a path that vanished; each batch of files is grepped at once,
 # and when grep reports an error (exit 2 or more, never 1, which is "no
 # match") each file of the batch is grepped alone: one that no longer exists
 # is skipped, any other error fails the scan.
 SCAN_SCRIPT = r"""set -u
-kib=$1; n=$2; shift 2
-pats=(); for ((i = 0; i < n; i++)); do pats+=(-e "$1"); shift; done
+kib=$1; shift
+IFS= read -r n || { echo "the needles did not arrive" >&2; exit 6; }
+needles=()
+while IFS= read -r x || [ -n "$x" ]; do needles+=("$x"); done
+case $n in ''|*[!0-9]*) echo "the needles' count is not a number" >&2; exit 6;; esac
+if [ "$n" -lt 1 ] || [ "${#needles[@]}" -ne "$n" ]; then
+  echo "the needles did not arrive whole (${#needles[@]} of $n)" >&2; exit 6
+fi
+for x in "${needles[@]}"; do [ -n "$x" ] || { echo "an empty needle" >&2; exit 6; }; done
+pats() { printf '%s\n' "${needles[@]}"; }
 roots=("$@")
 for r in "${roots[@]}"; do
   [ -d "$r" ] || { echo "a scan root is missing: $r" >&2; exit 3; }
@@ -552,14 +565,14 @@ if [ "$frc" -ne 0 ] && { [ ! -s "$work/find.err" ] || grep -qv 'No such file or 
   echo "find failed (exit $frc):" >&2; head -n 20 "$work/find.err" >&2; exit 4
 fi
 grep_batch() {
-  out=$(grep -lF "${pats[@]}" -- "$@" 2>/dev/null)
+  out=$(grep -lF -f <(pats) -- "$@" 2>/dev/null)
   rc=$?
   if [ "$rc" -le 1 ]; then
     [ -n "$out" ] && printf '%s\n' "$out"
     return 0
   fi
   for f in "$@"; do
-    grep -qF "${pats[@]}" -- "$f" 2>"$work/grep.err"
+    grep -qF -f <(pats) -- "$f" 2>"$work/grep.err"
     case $? in
       0) printf '%s
 ' "$f" ;;
@@ -587,18 +600,31 @@ echo ITEST-SCAN-DONE
 """
 
 
-def remote_scan_command(roots: Sequence[str], needles: Sequence[str], *, max_bytes: int = MAX_SCAN_BYTES) -> str:
-    """The shell command (run on the server's host, over ssh) that prints
-    each file under `roots` holding a needle, chosen as `scan_tree` chooses
-    them, then `SCAN_DONE`. It runs SCAN_SCRIPT as root (`sudo -n`) and
-    fails (SCAN_MISSING_ROOT, SCAN_FIND_FAILED, SCAN_GREP_FAILED, with the
-    reason on stderr) rather than report a sweep it could not finish; as in
-    `scan_tree`, only a path that vanished mid-scan is skipped."""
-    if not roots or not needles:
-        raise ValueError("a scan needs roots and needles")
+def remote_scan_command(roots: Sequence[str], *, max_bytes: int = MAX_SCAN_BYTES) -> str:
+    """The shell command (run on the server's host, over ssh, with
+    `scan_input(needles)` on its standard input) that prints each file
+    under `roots` holding a needle, chosen as `scan_tree` chooses them,
+    then `SCAN_DONE`. It runs SCAN_SCRIPT as root (`sudo -n`) and fails
+    (SCAN_MISSING_ROOT, SCAN_FIND_FAILED, SCAN_GREP_FAILED, SCAN_BAD_INPUT,
+    with the reason on stderr) rather than report a sweep it could not
+    finish; as in `scan_tree`, only a path that vanished mid-scan is
+    skipped. No needle is in the command."""
+    if not roots:
+        raise ValueError("a scan needs roots")
     kib = max(1, max_bytes // 1024)
-    args = [str(kib), str(len(needles)), *needles, *roots]
+    args = [str(kib), *roots]
     return "sudo -n bash -c " + shlex.quote(SCAN_SCRIPT) + " _ " + " ".join(shlex.quote(a) for a in args)
+
+
+def scan_input(needles: Sequence[str]) -> str:
+    """remote_scan_command's standard input: the needles' count, then one
+    needle per line (none may be empty or hold a line break)."""
+    if not needles:
+        raise ValueError("a scan needs needles")
+    for n in needles:
+        if not n or "\n" in n or "\r" in n:
+            raise ValueError("a needle is empty or holds a line break")
+    return f"{len(needles)}\n" + "".join(f"{n}\n" for n in needles)
 
 
 def parse_remote_scan(stdout: str) -> list[str]:
@@ -677,10 +703,10 @@ def server_files(backend: str, *, ssh_host: Optional[str] = None,
     raise ValueError(f"backend {backend!r}: expected vz, fc or remote")
 
 
-def _ssh(host: str, command: str, timeout: float = 120) -> subprocess.CompletedProcess:
+def _ssh(host: str, command: str, timeout: float = 120, input: Optional[str] = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, command],
-        capture_output=True, text=True, errors="replace", timeout=timeout,
+        capture_output=True, text=True, errors="replace", timeout=timeout, input=input,
     )
 
 
@@ -765,7 +791,7 @@ def scan_state_dirs(files: ServerFiles, needles: Sequence[str]) -> list[str]:
     `needles` (see `scan_tree`)."""
     if files.ssh_host is None:
         return sorted({p for p, _ in scan_tree(files.state_dirs, needles)})
-    r = _ssh(files.ssh_host, remote_scan_command(files.state_dirs, needles), timeout=600)
+    r = _ssh(files.ssh_host, remote_scan_command(files.state_dirs), timeout=600, input=scan_input(needles))
     if r.returncode != 0:
         raise ScanError(f"the sweep of {files.ssh_host}:{','.join(files.state_dirs)} did not finish (exit "
                         f"{r.returncode}): {r.stderr.strip()[-800:]!r}"

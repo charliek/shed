@@ -5,8 +5,10 @@ scripts' new pure parts. Runs in `make test-integration-units` (CI)."""
 from __future__ import annotations
 
 import base64
+import json
 import os
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -1447,3 +1449,596 @@ def test_vz_switcher_raises_when_the_server_never_answers():
         sw.wait_ready("new", timeout=5, sleep=sleep, now=lambda: clock[0], probe=lambda: False)
     answers = iter([False, False, True])
     sw.wait_ready("new", timeout=5, sleep=sleep, now=lambda: clock[0], probe=lambda: next(answers))
+
+
+# --- plan 048 §5.3: the account service as the source (the hosted cases) ------------------------------
+
+from fixtures import directory as DFX  # noqa: E402
+
+
+class FakeSsh:
+    """The run's ssh to the server's host, faked: every command recorded
+    with its standard input, then run here with bash (so the commands the
+    control builds are exercised as they would be on the host)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Optional[str]]] = []
+
+    def __call__(self, command: str, *, input: Optional[str] = None, timeout: float = 60):
+        self.calls.append((command, input))
+        return subprocess.run(["bash", "-c", command], input=input, capture_output=True, text=True, timeout=timeout)
+
+    def commands(self) -> str:
+        return "\n".join(c for c, _ in self.calls)
+
+
+def _service_dir(tmp_path: Path) -> tuple[Path, Path]:
+    """A control directory (0700) and a log beside it, as fixtures.pubrules
+    makes them."""
+    root = tmp_path / "svc"
+    control = root / "control"
+    control.mkdir(parents=True)
+    control.chmod(0o700)
+    log = root / "service.err"
+    log.write_text("")
+    return control, log
+
+
+def test_hosted_answer_is_an_entry_the_service_takes():
+    v = GC.new_values()
+    entry = GC.hosted_answer(v)
+    assert DFX.delivery_problems(entry) == [] and DFX.may_be_accepted(entry)
+    gate = {c["name"]: c for c in entry["gate"]}
+    assert set(gate) == set(GC.CREDENTIALS)
+    assert gate[GC.GITHUB]["value"] == v[GC.GITHUB] and gate[GC.MODEL]["value"] == v[GC.MODEL]
+    # Every rule's host is one the gatecred rule set allows and the fake serves.
+    hosts = {r["host"] for c in entry["gate"] for r in c["rules"]}
+    assert hosts <= set(GC.TEST_HOSTS) and GC.MODEL_HOST in hosts and GC.API_HOST in hosts
+    basic = [r for r in gate[GC.GITHUB]["rules"] if r["scheme"] == "basic"]
+    assert {r["host"] for r in basic} == {GC.GIT_HOST, "gist.github.example.test"}
+    assert all(r["username"] == GC.LOGIN for r in basic)
+    assert gate[GC.MODEL]["rules"] == [{"host": GC.MODEL_HOST, "header": "x-api-key", "scheme": "raw"}]
+    items = {i["name"]: i for i in entry["items"]}
+    assert set(items) == {"github", "git-config", "api-keys.anthropic_api_key"}
+    hosts_yml = base64.b64decode(items["github"]["content"]).decode()
+    assert items["github"]["path"] == ".config/gh/hosts.yml" and v[GC.GITHUB] in hosts_yml
+    assert hosts_yml.startswith(f"{GC.GIT_HOST}:\n") and f"user: {GC.LOGIN}" in hosts_yml
+    assert GC.GIT_HOST in base64.b64decode(items["git-config"]["content"]).decode()
+    assert items["api-keys.anthropic_api_key"]["variable"] == GC.MODEL_VAR
+    assert items["api-keys.anthropic_api_key"]["value"] == v[GC.MODEL]
+    assert all(i["fingerprint"].startswith("ref-") and len(i["fingerprint"]) == 28 for i in entry["items"])
+    # A name left out leaves its items and its gate credential out; none is gate: [].
+    only = GC.hosted_answer(v, (GC.MODEL,))
+    assert [c["name"] for c in only["gate"]] == [GC.MODEL] and len(only["items"]) == 1
+    assert v[GC.GITHUB] not in json.dumps(only)
+    none = GC.hosted_answer(v, ())
+    assert none == {"items": [], "problems": [], "gate": []} and DFX.delivery_problems(none) == []
+    changed = GC.hosted_answer(v, rules={GC.CHANGED_CREDENTIAL: GC.changed_github_rules()})
+    assert DFX.delivery_problems(changed) == []
+    gh = next(c for c in changed["gate"] if c["name"] == GC.CHANGED_CREDENTIAL)
+    new = [r for r in gh["rules"] if r["host"] == GC.CHANGED_HOST]
+    assert new == [{"host": GC.CHANGED_HOST, "header": "Authorization", "scheme": "basic", "username": GC.LOGIN}]
+    assert GC.CHANGED_HOST in GC.TEST_HOSTS and GC.CHANGED_HOST not in hosts
+    assert gh["rules"][:-1] == gate[GC.GITHUB]["rules"]
+    with pytest.raises(ValueError):
+        GC.hosted_answer(v, ("nope",))
+
+
+def test_parse_duration_and_the_refresh_interval():
+    assert GC.parse_duration("1m") == 60 and GC.parse_duration("1m30s") == 90 and GC.parse_duration("2h") == 7200
+    # Every spelling of one minute the server takes (sol #9: `ms` read as
+    # `m` and a stray `s` refused the first two).
+    for one_minute in ("60000ms", "1m0ms", "1m0s", "60s", "60000000us", "60000000\u00b5s", "60000000000ns"):
+        assert GC.parse_duration(one_minute) == pytest.approx(60), one_minute
+        assert GC.refresh_interval(f"delivery: {{refresh_interval: {one_minute}}}\n") == pytest.approx(60)
+    assert GC.parse_duration("90s") == 90 and GC.parse_duration("2m") == 120 and GC.parse_duration("1h") == 3600
+    assert GC.parse_duration("0") == 0
+    for bad in ("", "m", "1x", "-1m", "1 m", "60"):
+        assert GC.parse_duration(bad) is None, bad
+    assert GC.refresh_interval("state_dir: /x\n") == GC.REFRESH_DEFAULT_S
+    assert GC.refresh_interval("delivery: {refresh_interval: 0s}\n") == GC.REFRESH_DEFAULT_S
+    assert GC.refresh_interval("delivery: {refresh_interval: 1m}\n") == 60
+    assert GC.refresh_interval("delivery: {timeout: 30s}\n") == GC.REFRESH_DEFAULT_S
+    for bad in ("30s", "61m", "soon"):
+        with pytest.raises(ValueError):
+            GC.refresh_interval(f"delivery: {{refresh_interval: {bad}}}\n")
+
+
+def test_server_config_refresh(tmp_path, capsys):
+    ca = tmp_path / "ca.pem"
+    ca.write_text(PEM)
+    assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443", "--refresh", "1m"]) == 0
+    out = capsys.readouterr().out
+    doc = yaml.safe_load(out)
+    assert doc["delivery"] == {"refresh_interval": "1m"} and GC.refresh_interval(out) == 60
+    assert GC.config_problems(out, PEM, GC.Upstream("192.0.2.10", 47443, "/x")) == []
+    assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443"]) == 0
+    assert "delivery" not in yaml.safe_load(capsys.readouterr().out)
+    for bad in ("30s", "2h", "x"):
+        assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443", "--refresh", bad]) == 1
+
+
+def test_hosted_config_problems():
+    good = yaml.safe_dump({"auth": {"directory": {"url": "http://127.0.0.1:47000"}},
+                           "delivery": {"refresh_interval": "1m"}})
+    assert GC.hosted_config_problems(good) == []
+    assert any("auth.directory" in p for p in GC.hosted_config_problems("auth: {users: {}}\n"))
+    assert any("auth.directory" in p for p in GC.hosted_config_problems("state_dir: /x\n"))
+    assert any("refresh_interval" in p for p in GC.hosted_config_problems(
+        yaml.safe_dump({"auth": {"directory": {"url": "http://127.0.0.1:1"}}, "delivery": {"refresh_interval": "5s"}})))
+
+
+def test_mapped_env_command(capsys, monkeypatch):
+    for k in list(os.environ):
+        if k.startswith("SHED_GATECRED_"):
+            monkeypatch.delenv(k)
+    assert GC.main(["mapped-env", "--backend", "fc"]) == 1
+    for k, v in _fc_env().items():
+        monkeypatch.setenv(k, v)
+    capsys.readouterr()
+    assert GC.main(["mapped-env", "--backend", "fc"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "export SHED_GATED_SERVER=third-dev" in lines and f"export SHED_GATED_RULES={GC.RULE_SET}" in lines
+    assert all(ln.startswith("export SHED_GATED_") or ln.startswith("export SHED_NETPOL_") for ln in lines)
+
+
+def test_requested_controls_and_hosted_problems():
+    assert GC.requested_controls({}) == frozenset()
+    assert GC.requested_controls({"SHED_GATECRED_NEGATIVE_CONTROL": " hosted-substitution ,substitution"}) == {
+        "hosted-substitution", "substitution"}
+    t = GC.target_from_env("fc", _fc_env(SHED_GATECRED_NEGATIVE_CONTROL="hosted-substitution"))
+    assert t.controls == {"hosted-substitution"}
+    assert GC.hosted_problems("fc", _fc_env(SHED_ITEST_SOURCE="directory", SHED_ITEST_DIRECTORY_CONTROL="/c",
+                                            SHED_ITEST_DIRECTORY_LOG="/l")) == []
+    got = GC.hosted_problems("fc", _fc_env())
+    assert len(got) == 1 and all(v in got[0] for v in ("SHED_ITEST_SOURCE=directory", "SHED_ITEST_DIRECTORY_CONTROL",
+                                                        "SHED_ITEST_DIRECTORY_LOG"))
+    got = GC.hosted_problems("vz", {"SHED_ITEST_SOURCE": "directory", "SHED_ITEST_DIRECTORY_LOG": "/l"})
+    assert len(got) == 2 and "SHED_GATECRED_VZ_SERVER" in got[0] and got[1].endswith("SHED_ITEST_DIRECTORY_CONTROL")
+
+
+def test_directory_source_only_names_what_is_missing():
+    why = ident.skip_reason_unless_directory_source("x", {})
+    assert why.startswith("needs the directory source (x): set SHED_ITEST_SOURCE=directory, "
+                          "SHED_ITEST_DIRECTORY_CONTROL, SHED_ITEST_DIRECTORY_LOG")
+    why = ident.skip_reason_unless_directory_source("x", {"SHED_ITEST_SOURCE": "directory",
+                                                          "SHED_ITEST_DIRECTORY_LOG": "/l"})
+    assert why.endswith("set SHED_ITEST_DIRECTORY_CONTROL (tests/integration/README.md)")
+    assert ident.skip_reason_unless_directory_source("x", {"SHED_ITEST_SOURCE": "config",
+                                                           "SHED_ITEST_DIRECTORY_CONTROL": "/c",
+                                                           "SHED_ITEST_DIRECTORY_LOG": "/l"}).endswith(
+        "set SHED_ITEST_SOURCE=directory (tests/integration/README.md)")
+    assert ident.skip_reason_unless_directory_source("x", {"SHED_ITEST_SOURCE": "directory",
+                                                           "SHED_ITEST_DIRECTORY_CONTROL": "/c",
+                                                           "SHED_ITEST_DIRECTORY_LOG": "/l"}) is None
+
+
+class _Marker:
+    def __init__(self, name: str, *args) -> None:
+        self.name, self.args = name, args
+
+
+class _Item:
+    def __init__(self, *markers: _Marker) -> None:
+        self.markers = {m.name: m for m in markers}
+
+    def get_closest_marker(self, name: str):
+        return self.markers.get(name)
+
+
+def test_the_marker_skips_before_any_fixture_naming_the_variables(monkeypatch):
+    import conftest
+
+    pyproject = (Path(__file__).parent / "pyproject.toml").read_text()
+    assert '"directory_source_only(reason):' in pyproject and "--strict-markers" in pyproject
+    for k in ("SHED_ITEST_SOURCE", "SHED_ITEST_DIRECTORY_CONTROL", "SHED_ITEST_DIRECTORY_LOG"):
+        monkeypatch.delenv(k, raising=False)
+    item = _Item(_Marker("directory_source_only", "the service"))
+    with pytest.raises(pytest.skip.Exception) as e:
+        conftest.pytest_runtest_setup(item)
+    assert "needs the directory source (the service)" in str(e.value) and "SHED_ITEST_DIRECTORY_LOG" in str(e.value)
+    monkeypatch.setenv("SHED_ITEST_SOURCE", "directory")
+    monkeypatch.setenv("SHED_ITEST_DIRECTORY_CONTROL", "/c")
+    monkeypatch.setenv("SHED_ITEST_DIRECTORY_LOG", "/l")
+    conftest.pytest_runtest_setup(item)  # runs: no skip
+    conftest.pytest_runtest_setup(_Item())  # unmarked: no skip either way
+
+
+def test_private_dir_problem():
+    assert GC.private_dir_problem("drwx------ 2 u u 4096 Dec 12 10:00 /c", "/c") is None
+    assert GC.private_dir_problem("drwx------. 2 u u 4096 Dec 12 10:00 /c", "/c") is None
+    assert GC.private_dir_problem("drwx------@ 2 u staff 64 Dec 12 10:00 /c", "/c") is None
+    for line, why in (("drwxr-x--- 2 u u 4096 x /c", "0700"), ("drwx---r-x 2 u u 1 x /c", "0700"),
+                      ("drwx------+ 2 u u 1 x /c", "access list"), ("lrwxrwxrwx 1 u u 9 x /c -> /s", "link"),
+                      ("-rw------- 1 u u 9 x /c", "not a directory"), ("", "could not be listed")):
+        assert why in GC.private_dir_problem(line, "/c"), line
+
+
+def test_hosted_control_placement(tmp_path):
+    control, log = _service_dir(tmp_path)
+    swept = [str(tmp_path / "state"), str(tmp_path / "firecracker")]
+    ctl = GC.HostedControl(FakeSsh(), str(control), str(log))
+    assert ctl.placement_problem(swept) is None
+    control.chmod(0o750)
+    assert "0700" in ctl.placement_problem(swept)
+    control.chmod(0o700)
+    assert "overlaps" in ctl.placement_problem(swept + [str(tmp_path / "svc")])
+    assert "overlaps" in ctl.placement_problem([str(control / "deeper")])
+    # A link to the control directory, and a path through a linked parent
+    # that resolves into a swept directory.
+    link = tmp_path / "link"
+    link.symlink_to(control)
+    assert "symbolic link" in GC.HostedControl(FakeSsh(), str(link), str(log)).placement_problem(swept)
+    state = tmp_path / "state"
+    (state / "inner" / "control").mkdir(parents=True)
+    (state / "inner" / "control").chmod(0o700)
+    (tmp_path / "parent").symlink_to(state / "inner")
+    via = GC.HostedControl(FakeSsh(), str(tmp_path / "parent" / "control"), str(log))
+    assert "overlaps the swept directory" in via.placement_problem(swept)
+    assert "is not a readable file" in GC.HostedControl(FakeSsh(), str(control), str(tmp_path / "nolog")
+                                                         ).placement_problem(swept)
+    assert "cannot be read" in GC.HostedControl(FakeSsh(), str(tmp_path / "missing"), str(log)).placement_problem(swept)
+    for bad in ("relative/control", "/c\n/d"):
+        with pytest.raises(ValueError):
+            GC.HostedControl(FakeSsh(), bad, str(log))
+
+
+def test_hosted_control_writes_whole_and_keeps_every_other_entry(tmp_path):
+    control, log = _service_dir(tmp_path)
+    ssh = FakeSsh()
+    ctl = GC.HostedControl(ssh, str(control), str(log))
+    v = GC.new_values()
+    assert ctl.deliveries() == {}
+    ctl.put("bob", DFX.NO_SOURCE)
+    ctl.put(ident.ALICE, GC.hosted_answer(v))
+    path = control / "deliveries.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    doc = json.loads(path.read_text())
+    assert doc["bob"] == DFX.NO_SOURCE and doc[ident.ALICE]["gate"][0]["value"] == v[GC.GITHUB]
+    assert ctl.deliveries() == doc
+    # Every write went through a temporary file renamed over the file:
+    # none is left, and no value was ever in a command (only on stdin).
+    assert sorted(p.name for p in control.iterdir()) == ["deliveries.json"]
+    for name in GC.CREDENTIALS:
+        assert v[name] not in ssh.commands()
+    assert any(v[GC.GITHUB] in (i or "") for _, i in ssh.calls)
+    writes = [c for c, _ in ssh.calls if "WROTE" in c]
+    assert writes and all("set -C" in c and "mv -f" in c and ".deliveries.json." in c for c in writes)
+    ctl.drop(ident.ALICE)
+    assert json.loads(path.read_text()) == {"bob": DFX.NO_SOURCE}
+    ctl.drop(ident.ALICE)  # nothing to drop: nothing written
+    ctl.drop("bob")
+    assert not path.exists()
+    ctl.outage(True)
+    assert (control / "outage").read_bytes() == b"" and stat.S_IMODE((control / "outage").stat().st_mode) == 0o600
+    ctl.outage(False)
+    assert not (control / "outage").exists()
+    ctl.deny(["srv_" + "0" * 32])
+    assert (control / "no-deliveries").read_text() == "srv_" + "0" * 32 + "\n"
+    ctl.deny([])
+    assert not (control / "no-deliveries").exists()
+    # An entry the reference service would refuse is never written.
+    with pytest.raises(ValueError):
+        ctl.put(ident.ALICE, {"mode": "nope"})
+    assert not path.exists()
+
+
+def test_hosted_control_write_is_atomic(tmp_path):
+    """A reader of deliveries.json while it is written again and again
+    never reads half of it: each write is a new file renamed over it."""
+    import threading
+
+    control, log = _service_dir(tmp_path)
+    ctl = GC.HostedControl(FakeSsh(), str(control), str(log))
+    v = GC.new_values()
+    ctl.put(ident.ALICE, GC.hosted_answer(v))
+    big = DFX.delivery_answer([{"name": f"k{i}", "pad": "x" * 4096} for i in range(256)])
+    path = control / "deliveries.json"
+    torn: list[int] = []
+    stop = threading.Event()
+
+    def read() -> None:
+        while not stop.is_set():
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                torn.append(-1)
+                continue
+            try:
+                json.loads(data)
+            except ValueError:
+                torn.append(len(data))
+
+    t = threading.Thread(target=read)
+    t.start()
+    try:
+        for n in range(20):
+            ctl.put("bob", big if n % 2 else DFX.NO_SOURCE)
+    finally:
+        stop.set()
+        t.join()
+    assert torn == [], f"the reader saw {len(torn)} partial or missing files"
+
+
+def test_hosted_control_matches_requests_by_shed_id_only(tmp_path):
+    control, log = _service_dir(tmp_path)
+    log.write_text("\n".join([
+        "2026/12/12 10:00:00 delivery call",
+        "2026/12/12 10:00:00 delivery request reason=create shed=abc123",
+        "2026/12/12 10:00:01 delivery request reason=create shed=abc1234",
+        "2026/12/12 10:00:02 delivery request reason=refresh shed=abc123",
+        "2026/12/12 10:00:03 delivery request reason=start shed=xabc123",
+        "2026/12/12 10:00:04 deliveries refused: shed=abc123",
+        "2026/12/12 10:00:05 delivery request reason=refresh shed=abc123 extra",
+    ]) + "\n")
+    ctl = GC.HostedControl(FakeSsh(), str(control), str(log))
+    assert ctl.requests("abc123") == ["create", "refresh"]
+    assert ctl.requests("abc1234") == ["create"]
+    assert ctl.requests("abc12") == []
+    assert DFX.request_reasons(log.read_text(), "xabc123") == ["start"]
+    for bad in ("ABC", "a.b", "", "a b"):
+        with pytest.raises(ValueError):
+            ctl.requests(bad)
+    with pytest.raises(AssertionError, match="cannot|reading"):
+        GC.HostedControl(FakeSsh(), str(control), str(tmp_path / "gone.err")).requests("abc123")
+
+
+def test_the_hosted_control_is_invalid_not_skipped_without_its_variables(monkeypatch, tmp_path):
+    """A16: requested with nothing set up (no backend, no directory
+    source), the hosted negative control fails NEGATIVE CONTROL: INVALID,
+    writes its verdict, and never skips; not requested, it skips."""
+    import test_gate_credentials as TGC
+
+    verdict = tmp_path / "verdict.json"
+    monkeypatch.setenv("SHED_GATECRED_CONTROL_VERDICT", str(verdict))
+    a = TGC.Attempt("fc", error="; ".join(GC.hosted_problems("fc", {})), configured=False)
+    monkeypatch.setattr(TGC, "HOSTED_CONTROL_REQUESTED", True)
+    with pytest.raises(pytest.fail.Exception) as e:
+        TGC.test_zzz_negative_control_hosted_substitution(a)
+    first = str(e.value).splitlines()[0]
+    assert first == GC.INVALID
+    rec = json.loads(verdict.read_text())
+    assert rec["control"] == "hosted-substitution" and rec["leak_shown"] is False
+    assert "SHED_ITEST_DIRECTORY_CONTROL" in rec["problems"][0] and "not set up here" in rec["problems"][0]
+    monkeypatch.setattr(TGC, "HOSTED_CONTROL_REQUESTED", False)
+    with pytest.raises(pytest.skip.Exception):
+        TGC.test_zzz_negative_control_hosted_substitution(a)
+    # The module runs when only the hosted control is asked for.
+    assert GC.requested_controls({"SHED_GATECRED_NEGATIVE_CONTROL": "hosted-substitution"})
+    assert GC.control_verdict(0, 2, control="hosted-substitution") == (
+        GC.LEAK_SHOWN, {"control": "hosted-substitution", "leak_shown": True, "baseline_hits": 0,
+                        "control_hits": 2, "problems": []})
+
+
+
+# --- sol's review of H8 part A ---------------------------------------------------------------
+
+
+def test_host_counts_take_the_needles_on_stdin_only(tmp_path):
+    """sol #1: the sweeps' counts on the server's host carry no needle in
+    the command (ssh, sudo, bash or grep arguments) and write no file."""
+    v = GC.new_values()
+    needles = [v[GC.GITHUB], v[GC.MODEL], "ab\"c'd$e"]
+    a, b, gone = tmp_path / "a.log", tmp_path / "b.log", tmp_path / "gone.log"
+    a.write_text(f"x\n{v[GC.GITHUB]} here\nno\n{v[GC.MODEL]}\n")
+    b.write_text("nothing\n")
+    files = [str(a), str(b), str(gone)]
+    cmd = GC.count_command(files, sudo=False)
+    assert not any(n in cmd for n in needles) and "mktemp" not in cmd
+    assert GC.count_command(files).startswith("sudo -n bash -c ")
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    env = {**os.environ, "TMPDIR": str(tmpdir)}
+    r = subprocess.run(["bash", "-c", cmd], input=GC.count_input(needles), capture_output=True, text=True,
+                       timeout=30, env=env)
+    assert r.returncode == 0, r.stderr
+    assert GC.parse_counts(r.stdout, files) == {str(a): 2, str(b): 0, str(gone): None}
+    assert list(tmpdir.iterdir()) == []  # no file held the needles
+    assert GC.parse_counts("COUNT 1 x\n", ["x"]) is None
+    r = subprocess.run(["bash", "-c", cmd], input="", capture_output=True, text=True, timeout=30)
+    assert r.returncode == 6 and GC.parse_counts(r.stdout, files) is None
+    for bad in ([], [""], ["a\nb"]):
+        with pytest.raises(ValueError):
+            GC.count_input(bad)
+
+
+def test_the_state_dir_sweep_sends_its_needles_on_stdin(monkeypatch):
+    """sol #1: scan_state_dirs over ssh: the needles are the command's
+    standard input, never in the command."""
+    from fixtures import delivery as dl
+
+    v = GC.new_values()
+    seen = {}
+
+    def fake_ssh(host, command, timeout=120, input=None):
+        seen.update(host=host, command=command, input=input)
+        return subprocess.CompletedProcess([], 0, f"/s/x\n{dl.SCAN_DONE}\n", "")
+
+    monkeypatch.setattr(dl, "_ssh", fake_ssh)
+    got = dl.scan_state_dirs(dl.ServerFiles("/s/audit", ("/s",), "fc-host.example.test"), list(v.values()))
+    assert got == ["/s/x"]
+    assert not any(x in seen["command"] for x in v.values())
+    assert seen["input"] == dl.scan_input(list(v.values()))
+
+
+def _service_config(url: str = "http://127.0.0.1:47011") -> str:
+    return yaml.safe_dump({"auth": {"directory": {"url": url}}, "delivery": {"refresh_interval": "1m"}})
+
+
+def _listener(pid: int = 4242, control: str = "/srv/svc/control", listen: str = "127.0.0.1:47011",
+              exe: str = "/opt/x/shed-directory-ref") -> dict:
+    return {"pid": pid, "exe": exe, "argv": [exe, "--control", control, "--listen", listen]}
+
+
+def test_the_named_service_must_be_the_servers():
+    """sol #2: the control directory and log named are the service at the
+    server's auth.directory.url (by its process, control directory and pid
+    file), or nothing is written."""
+    ok = (_service_config(), "/srv/svc/control", "/srv/svc/service.err", [_listener()], 4242)
+    assert GC.hosted_service_problem(*ok) is None
+    cases = [
+        ((_service_config("http://127.0.0.1:47012"),) + ok[1:], "not '127.0.0.1:47012'"),  # another port
+        (("auth: {users: {}}\n",) + ok[1:], "auth.directory.url"),
+        ((_service_config("https://accounts.example.test"),) + ok[1:], "auth.directory.url"),
+        ((ok[0], "/srv/other/control", "/srv/other/service.err", [_listener()], 4242), "serves the control"),
+        ((ok[0], "/srv/svc/ctl", "/srv/svc/service.err", [_listener()], 4242), "<dir>/control"),
+        ((ok[0], ok[1], "/srv/other/service.err", [_listener()], 4242), "standard error"),
+        ((ok[0], ok[1], ok[2], [_listener(listen="127.0.0.1:47099")], 4242), "listens on"),
+        ((ok[0], ok[1], ok[2], [_listener(exe="/usr/bin/python3")], 4242), "not shed-directory-ref"),
+        ((ok[0], ok[1], ok[2], [_listener(), _listener(pid=7)], 4242), "2 processes"),
+        ((ok[0], ok[1], ok[2], [], 4242), "0 processes"),
+        ((ok[0], ok[1], ok[2], None, 4242), "could not be read"),
+        ((ok[0], ok[1], ok[2], [_listener()], 999), "pid file"),
+        ((ok[0], ok[1], ok[2], [_listener()], None), "pid file"),
+    ]
+    for args, want in cases:
+        got = GC.hosted_service_problem(*args)
+        assert got is not None and want in got, (args, got)
+    # Refused from the config alone, before the host is asked anything.
+    assert "auth.directory.url" in GC.verify_hosted_service("auth: {users: {}}\n", ok[1], ok[2], "fc-host.example.test")
+
+
+def test_a_write_cut_short_leaves_no_temporary_file(tmp_path):
+    """sol #3: a failed rename (an `mv` that fails) removes the temporary
+    file that held the values, and prints no WROTE."""
+    from fixtures import pubrules as PR
+
+    control, log = _service_dir(tmp_path)
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "mv").write_text("#!/bin/sh\necho 'mv: cannot move' >&2\nexit 1\n")
+    (shim / "mv").chmod(0o755)
+    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+    v = GC.new_values()
+    r = subprocess.run(["bash", "-c", PR.write_command(str(control / "deliveries.json"))],
+                       input=json.dumps(GC.hosted_answer(v)), capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode != 0 and "WROTE" not in r.stdout
+    assert sorted(p.name for p in control.iterdir()) == []
+
+
+def test_the_teardown_removes_leftover_temporary_files(tmp_path):
+    """sol #3: a temporary file a write left (as a killed write would)
+    is removed by the teardown's sweep of the control directory; the
+    files themselves and anything else are kept."""
+    control, log = _service_dir(tmp_path)
+    ctl = GC.HostedControl(FakeSsh(), str(control), str(log))
+    ctl.put(ident.ALICE, DFX.NO_SOURCE)
+    left = [control / ".deliveries.json.0123456789ab.tmp", control / ".outage.0a0b0c0d0e0f.tmp"]
+    for f in left:
+        f.write_text("held a value")
+    (control / "users.json").write_text("{}")
+    assert sorted(ctl.remove_leftovers()) == sorted(f.name for f in left)
+    assert sorted(p.name for p in control.iterdir()) == ["deliveries.json", "users.json"]
+    assert ctl.remove_leftovers() == []
+
+
+def test_the_changed_binding_request_and_what_the_fake_received():
+    """sol #4: the request on the new rule goes to the changed host with
+    the rule's user and github's placeholder (never a value), and only
+    what the fake received after the mark counts."""
+    argv = GC.changed_argv("t1")
+    script = argv[2]
+    assert f'-u "{GC.LOGIN}:$tok"' in script and f"https://{GC.CHANGED_HOST}/" in script
+    assert "STEP changed" in script and "FLOW-DONE" in script and "__" not in script
+    with pytest.raises(ValueError):
+        GC.changed_argv("Bad Tag")
+    entries = [{"host": GC.CHANGED_HOST, "kind": "basic", "outcome": "ok", "value": "old"},
+               {"host": GC.GIT_HOST, "kind": "basic", "outcome": "ok", "value": "new"},
+               {"host": "GitHub.com", "kind": "basic", "outcome": "placeholder", "value": "ph"}]
+    assert GC.received_since(entries, 1, GC.CHANGED_HOST) == [("basic", "placeholder", "ph")]
+    assert GC.received_since(entries, 0, GC.CHANGED_HOST)[0] == ("basic", "ok", "old")
+
+
+class _FakeHosted:
+    """Enough of HostedSut for the hosted cases' helpers: a states script
+    (one per show) and the fake's requests per flow."""
+
+    def __init__(self, states=None, routes=None) -> None:
+        self.states, self.routes, self.reqs, self.shows = list(states or []), list(routes or []), [], 0
+
+    def show(self, name):
+        self.shows += 1
+        st = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        return {"gate_credentials": [{"name": n, "state": st[0], "reason": st[1]} for n in GC.CREDENTIALS]}
+
+    def flow(self, name, full=True):
+        r = self.routes.pop(0) if len(self.routes) > 1 else self.routes[0]
+        self.reqs += [{"route": k, "outcome": o} for k, os_ in r.items() for o in os_]
+
+    def upstream(self, which):
+        return list(self.reqs)
+
+
+def test_states_now_does_not_wait_for_a_late_store():
+    """sol #6 (r2): right after a bind or unbind route answers, one read of
+    the API must show missing (source_offline) for both credentials, with
+    no retry: a store cleared 0.5 s after the route answered fails."""
+    import test_gate_credentials as TGC
+
+    class Clock:
+        """A store cleared `late` seconds after the route answered (t0)."""
+
+        def __init__(self, late: float) -> None:
+            self.t0, self.late, self.shows = time.monotonic(), late, 0
+
+        def show(self, name):
+            self.shows += 1
+            st = ("missing", "source_offline") if time.monotonic() - self.t0 >= self.late else ("held", "")
+            return {"gate_credentials": [{"name": n, "state": st[0], "reason": st[1]} for n in GC.CREDENTIALS]}
+
+    now = Clock(0.0)
+    TGC._states_now(now, "g", "missing", "source_offline", "bind")
+    assert now.shows == 1
+    late = Clock(0.5)
+    with pytest.raises(pytest.fail.Exception, match="right after the route answered"):
+        TGC._states_now(late, "g", "missing", "source_offline", "bind")
+    assert late.shows == 1
+    one = _FakeHosted([("missing", "source_offline")])
+    one.show = lambda name: {"gate_credentials": [{"name": GC.GITHUB, "state": "missing", "reason": "source_offline"},
+                                                  {"name": GC.MODEL, "state": "held", "reason": ""}]}
+    with pytest.raises(pytest.fail.Exception):
+        TGC._states_now(one, "g", "missing", "source_offline", "unbind")
+
+
+def test_wait_placeholders_needs_every_route():
+    """sol #5: the model call must show the placeholder too: a model key
+    still swapped (`ok`) while the API shows the placeholder fails."""
+    import test_gate_credentials as TGC
+
+    both = _FakeHosted(routes=[{"api": ["placeholder"], "model": ["placeholder"]}])
+    TGC._wait_placeholders(both, "g", "x", routes=("api", "model"), timeout=0)
+    for bad in ({"api": ["placeholder"], "model": ["ok"]}, {"api": ["placeholder"], "model": []},
+                {"api": ["placeholder", "ok"], "model": ["placeholder"]}):
+        with pytest.raises(pytest.fail.Exception, match="not the placeholder on every one"):
+            TGC._wait_placeholders(_FakeHosted(routes=[bad]), "g", "x", routes=("api", "model"), timeout=0)
+
+
+
+def test_a_failed_tick_is_read_from_the_servers_own_lines():
+    """sol r2 #2: a failed refresh tick of one shed, from the server's log
+    (the formats of internal/delivery/hosted.go, values.go and
+    internal/gatecred/lifecycle/lifecycle.go): the refresh request asked,
+    its no answer (source_offline), and the lifecycle's line; by name, and
+    only for refresh."""
+    g = "itest-gch-ab12cd34"
+    log = "\n".join([
+        '2026/12/12 10:00:00 delivery: request r1 (start) for shed "itest-gch-ab12cd34" for user "itest-alice": '
+        'asking the account service, deadline 2026-12-12T10:00:30Z',
+        '2026/12/12 10:00:01 delivery: request r1 for shed "itest-gch-ab12cd34" for user "itest-alice": no answer '
+        '(source_offline)',
+        '2026/12/12 10:01:00 delivery: request r2 (refresh) for shed "itest-gch-ab12cd34" for user "itest-alice": '
+        'asking the account service, deadline 2026-12-12T10:01:30Z',
+        '2026/12/12 10:01:00 delivery: request r3 (refresh) for shed "x-itest-gch-ab12cd34" for user "itest-alice": '
+        'asking the account service, deadline 2026-12-12T10:01:30Z',
+        '2026/12/12 10:01:01 delivery: request r3 for shed "x-itest-gch-ab12cd34" for user "itest-alice": no answer '
+        '(source_offline)',
+        '2026/12/12 10:01:01 shed x-itest-gch-ab12cd34: the refresh request for its gate credentials got no answer',
+    ])
+    assert GC.failed_refresh_ticks(log, g) == ([], 0)  # a start's failure and another shed's tick do not count
+    log += ('\n2026/12/12 10:01:01 delivery: request r2 for shed "itest-gch-ab12cd34" for user "itest-alice": '
+            'no answer (source_offline)\n'
+            '2026/12/12 10:01:01 shed itest-gch-ab12cd34: the refresh request for its gate credentials got no answer\n')
+    assert GC.failed_refresh_ticks(log, g) == (["r2"], 1)
+    timeout = log.replace("r2 for shed \"itest-gch-ab12cd34\" for user \"itest-alice\": no answer (source_offline)",
+                          "r2 for shed \"itest-gch-ab12cd34\" for user \"itest-alice\": no answer (source_timeout)")
+    assert GC.failed_refresh_ticks(timeout, g) == ([], 1)

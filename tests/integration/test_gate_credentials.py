@@ -94,8 +94,31 @@ Cases:
    the list has no user and holds no value; an admin assigns it to alice,
    whose `shed network show` holds none and whose next request carries the
    placeholder.
+8. Plan 048 §5.3 (the plan's section 7): the account service as alice's
+   source, run only under the directory source (marker
+   `directory_source_only`: SHED_ITEST_SOURCE=directory,
+   SHED_ITEST_DIRECTORY_CONTROL and SHED_ITEST_DIRECTORY_LOG, the reference
+   service's control directory and log on the server's host; the server a
+   gatetest build with `delivery.refresh_interval: 1m`). Its own fixture
+   (`hosted_sut`, Z11) binds no machine of alice's and starts none: her
+   entry in the service's `deliveries.json` carries the run's synthetic
+   values (`GC.hosted_answer`), written whole into the private control
+   directory (0700, outside every swept directory) and removed at the end;
+   each request is matched to its shed by the shed's id in the service's
+   log, and the record names the service as the source. Cases: the flow,
+   the sweeps, a restart, the timer's ticks (a shed never stopped is asked
+   again, an open one is not), a credential deleted at the service, nothing
+   for this person (`gate: []`, NO_SOURCE), a changed binding, the service
+   unreachable, an open shed, a bind and an unbind (the only case that
+   binds a machine), the end sweep, and the hosted negative control
+   (`SHED_GATECRED_NEGATIVE_CONTROL=hosted-substitution`, INVALID without
+   the directory source's variables, never a skip). The timer cases skip
+   when the interval is above 2m. Setup: tests/integration/README.md,
+   "The account service as the source".
 
     uv run pytest -v -rA test_gate_credentials.py
+    # the hosted cases, under the directory source:
+    uv run pytest -v -rA test_gate_credentials.py -k "hosted and fc"
 """
 
 from __future__ import annotations
@@ -129,11 +152,13 @@ import test_network_gated as TNG  # the [fc] suite's identity checks, launcher a
 import test_network_gated_vz as TNV  # the [vz] suite's
 
 CONFIGURED = GC.configured()
-# M12's control, when requested, is judged even with nothing configured
-# (that is NEGATIVE CONTROL: INVALID, never a skip), so the module runs.
-CONTROL_REQUESTED = "substitution" in {c.strip() for c in
-                                       os.environ.get("SHED_GATECRED_NEGATIVE_CONTROL", "").split(",")}
-pytestmark = pytest.mark.skipif(not CONFIGURED and not CONTROL_REQUESTED, reason=(
+# A negative control, when requested, is judged even with nothing
+# configured (that is NEGATIVE CONTROL: INVALID, never a skip), so the
+# module runs: M12's (substitution) and the hosted one (hosted-substitution).
+CONTROLS_REQUESTED = GC.requested_controls()
+CONTROL_REQUESTED = "substitution" in CONTROLS_REQUESTED
+HOSTED_CONTROL_REQUESTED = "hosted-substitution" in CONTROLS_REQUESTED
+pytestmark = pytest.mark.skipif(not CONFIGURED and not CONTROLS_REQUESTED, reason=(
     "credentials at the gate run against a gatetest server of their own: set the SHED_GATECRED_FC_* or "
     "SHED_GATECRED_VZ_* variables (python -m fixtures.gatecred variables; fixtures/gatecred.py)"))
 
@@ -281,20 +306,10 @@ class Sut:
                     continue
                 out[f] = sum(1 for line in data.splitlines() if any(b in line for b in bs))
             return out
-        script = ('set -u; t=$(mktemp) || exit 4; trap \'rm -f "$t"\' EXIT; cat > "$t"; '
-                  'for f in "$@"; do if [ -f "$f" ]; then c=$(grep -acFf "$t" -- "$f"); rc=$?; '
-                  'if [ "$rc" -le 1 ]; then echo "COUNT ${c:-0} $f"; else echo "UNREADABLE $f"; fi; '
-                  'else echo "ABSENT $f"; fi; done; echo COUNT-DONE')
-        r = self.host("sudo -n bash -c " + shlex.quote(script) + " _ " + " ".join(shlex.quote(f) for f in files),
-                      input="\n".join(needles) + "\n")
-        if "COUNT-DONE" not in r.stdout.splitlines():
+        r = self.host(GC.count_command(files), input=GC.count_input(needles))
+        got = GC.parse_counts(r.stdout, files)
+        if got is None:
             pytest.fail(f"the host count did not finish (exit {r.returncode}): {r.stderr.strip()[-300:]}")
-        got: dict[str, Optional[int]] = {f: None for f in files}
-        for line in r.stdout.splitlines():
-            tag, _, rest = line.partition(" ")
-            if tag == "COUNT":
-                n, _, f = rest.partition(" ")
-                got[f] = int(n)
         return got
 
     # -- values ----------------------------------------------------------------
@@ -407,11 +422,11 @@ class Sut:
         return json.loads(r.stdout or "{}")
 
     def wait_states(self, name: str, state: str, reason: Optional[str] = None,
-                    timeout: float = STATE_TIMEOUT, who=None) -> dict:
+                    timeout: float = STATE_TIMEOUT, who=None, names: Sequence[str] = GC.CREDENTIALS) -> dict:
         deadline = time.monotonic() + timeout
         while True:
             got = GC.gate_states(self.show(name, who=who))
-            problem = GC.states_problem(got, state, reason)
+            problem = GC.states_problem(got, state, reason, names)
             if problem is None:
                 return got
             if time.monotonic() > deadline:
@@ -872,7 +887,12 @@ def gated(sut):
 
 
 def test_flow_through_the_gate(sut, gated):
-    s = sut
+    _check_flow(sut, gated)
+
+
+def _check_flow(s: Sut, gated: str) -> None:
+    """The roadmap's flow in a gated shed whose credentials are held, the
+    fake's positive controls, the network log and the guest search."""
     start = len(s.upstream("requests"))
     f = s.flow(gated)
     bad = f.ok(full=True)
@@ -1153,7 +1173,12 @@ def test_not_gated_gets_placeholders_and_the_notice(sut, mode):
     """O2 (criterion 7) in every mode that is not gated. Both backends
     offer all three (config.NetworkModes; the VZ fence), so a mode the
     server does not list, or an /api/info that cannot be read, fails."""
-    s = sut
+    _check_not_gated(sut, mode)
+
+
+def _check_not_gated(s: Sut, mode: str) -> None:
+    """A shed of mode (not gated) gets placeholders and the notice, holds
+    no value, and is deleted."""
     info = s.run.server.info(timeout=15)
     if not isinstance(info, dict):
         pytest.fail(f"{s.run.server.name}'s /api/info cannot be read: {info!r}")
@@ -1590,4 +1615,617 @@ def test_zzz_negative_control_substitution(sut_attempt):
         except JUDGED as e:
             problems.append(f"the verdict file {verdict_file} could not be written: {type(e).__name__}: {e}")
             first, record = GC.control_verdict(base_hits, ctl_hits, problems)
+    pytest.fail(first + "\n" + json.dumps(record, indent=2), pytrace=False)
+
+
+# --- 8. the account service as the source (plan 048 §5.3) ----------------------------------------
+#
+# The plan calls this section 7; this module's 7 is P6's. alice is a person
+# of the reference account service the run started on the server's host
+# (SHED_ITEST_SOURCE=directory, SHED_ITEST_DIRECTORY_CONTROL and _LOG: paths
+# on that host, reached over the run's ssh on [fc]), and the service answers
+# for her: no machine of hers is bound or started (Z11), except in
+# test_hosted_bind_and_unbind, which binds one and unbinds it. Her entry in
+# deliveries.json carries the run's synthetic values (GC.hosted_answer), is
+# written whole into the private control directory (checked 0700 and outside
+# every swept directory first) and removed at the end. Every request is
+# matched to its shed by the shed's id in the service's log line, and the
+# answering source is the record's `last.source`. The reasons asserted are
+# the tokens of GET /api/sheds/{name}/network.
+
+HOSTED = pytest.mark.directory_source_only(
+    "the account service as alice's source: its reference service on the server's host")
+# The timer cases skip above this interval (the server under test runs 1m).
+TIMER_MAX_S = 120.0
+# The hand-off's first retry is 30 s after the bind; a little more for the
+# machine's stream.
+HANDOFF_WAIT = 75
+# A start chain's retries come 30 s and 2 min after the start.
+START_RETRY_WAIT = 180
+
+
+@dataclass
+class HostedSut(Sut):
+    """Sut with the account service as alice's source: its control on the
+    server's host, the server's refresh interval, and the ids of the sheds
+    made (requests are matched by id)."""
+
+    control: Optional[GC.HostedControl] = None
+    interval: float = GC.REFRESH_DEFAULT_S
+    ids: dict = field(default_factory=dict)
+
+    def shed_id(self, name: str, who=None) -> str:
+        if name not in self.ids:
+            status, body = (who or self.alice).api().request("GET", f"/api/sheds/{name}")
+            sid = body.get("id") if status == 200 and isinstance(body, dict) else None
+            if not isinstance(sid, str) or not GC.SHED_ID_RE.fullmatch(sid):
+                pytest.fail(f"GET /api/sheds/{name}: {status}, id {sid!r}: no permanent id to match requests by")
+            self.ids[name] = sid
+        return self.ids[name]
+
+    def reasons(self, name: str) -> list[str]:
+        """The reasons of the account service's requests for name, by id."""
+        return self.control.requests(self.shed_id(name))
+
+    def serve(self, names: Sequence[str] = GC.CREDENTIALS, rules: Optional[dict] = None) -> None:
+        """alice's entry: the run's values for names (items and gate)."""
+        self.control.put(ALICE, GC.hosted_answer(self.values, names, rules=rules))
+
+    def show(self, name: str, who=None) -> dict:
+        """GET /api/sheds/{name}/network (the reason tokens, not the CLI's
+        words)."""
+        status, body = (who or self.alice).api().request("GET", f"/api/sheds/{name}/network")
+        if status != 200 or not isinstance(body, dict):
+            pytest.fail(f"GET /api/sheds/{name}/network: {status} {self.safe(json.dumps(body))[:300]}")
+        return body
+
+    @property
+    def tick_window(self) -> float:
+        """A tick is due within interval x 1.25 of the last; 30 s more."""
+        return self.interval * 1.25 + 30
+
+    def changed_request(self, name: str):
+        """One request on the changed binding's rule from name
+        (GC.CHANGED_SCRIPT): its HTTP code in steps["changed"]."""
+        r = self.cli("exec", name, "--", *GC.changed_argv(uuid.uuid4().hex[:10]), timeout=120)
+        f = GC.parse_flow(r.stdout, redact_values=self.needles())
+        if not f.done:
+            pytest.fail(f"the request on the new rule in {name} exited {r.returncode}: {self.safe(r.stderr)[-600:]}")
+        return f
+
+    def log_size(self) -> int:
+        """The server's log's size now, in bytes (a mark for log_since)."""
+        path = shlex.quote(self.server_log())
+        r = self.host(("sudo -n " if self.fc else "") + f"wc -c < {path}", timeout=30)
+        if r.returncode != 0 or not r.stdout.strip().isdigit():
+            pytest.fail(f"cannot measure the server's log {self.server_log()}: {r.stderr.strip()[-300:]}")
+        return int(r.stdout.strip())
+
+    def log_since(self, offset: int) -> str:
+        """The server's log past offset (the whole log when it is now
+        shorter: rotated)."""
+        size = self.log_size()
+        start = offset + 1 if size >= offset else 1
+        path = shlex.quote(self.server_log())
+        r = self.host(("sudo -n " if self.fc else "") + f"tail -c +{int(start)} -- {path}", timeout=60)
+        if r.returncode != 0:
+            pytest.fail(f"cannot read the server's log {self.server_log()}: {r.stderr.strip()[-300:]}")
+        return r.stdout
+
+    def require_timer(self) -> None:
+        if self.interval > TIMER_MAX_S:
+            pytest.skip(f"the server's delivery.refresh_interval is {self.interval:.0f} s: the timer cases need "
+                        f"2m or less (python -m fixtures.gatecred server-config --refresh 1m)")
+
+    def wait_reason(self, name: str, reason: str, since: int, timeout: float, what: str) -> list[str]:
+        """Until the service has a request with reason for name past the
+        first since; its requests since then."""
+        deadline = time.monotonic() + timeout
+        while True:
+            got = self.reasons(name)[since:]
+            if reason in got:
+                return got
+            if time.monotonic() > deadline:
+                pytest.fail(f"{what}: no reason={reason} request for {name} within {timeout:.0f} s (the service "
+                            f"logged {got})")
+            time.sleep(3)
+
+
+def _hosted_cleanup(s: HostedSut) -> None:
+    """The outage file gone, alice's entry removed, and any temporary file
+    a write cut short left in the control directory removed: each tried
+    whatever the others did (a failure raised after all three)."""
+    errors = []
+    for step in (lambda: s.control.outage(False), lambda: s.control.drop(ALICE), s.control.remove_leftovers):
+        try:
+            step()
+        except JUDGED as e:
+            errors.append(f"{type(e).__name__}: {e}")
+    if errors:
+        raise AssertionError("cleaning the account service's control directory: " + "; ".join(errors))
+
+
+@pytest.fixture(scope="module", params=BACKENDS)
+def hosted_sut_attempt(request, tmp_path_factory):
+    """The backend's hosted run, set up once per module; never raises from
+    its setup (the hosted control judges the error). Not configured: the
+    backend's variables or the directory source's are unset."""
+    from fixtures.busclient import describe_sources, service_answers, sources
+
+    backend = request.param
+    why = _unavailable(backend) or "; ".join(GC.hosted_problems(backend)) or None
+    if why:
+        yield Attempt(backend, error=why, configured=False)
+        return
+    with ExitStack() as stack:
+        s = None
+        try:
+            try:
+                t = GC.target_from_env(backend)
+            except ValueError as e:
+                pytest.fail(f"the settings are refused: {e}")
+            work = tmp_path_factory.mktemp(f"gatecred-hosted-{backend}")
+            work.chmod(0o700)
+            run = _fc_run(t) if backend == "fc" else _vz_run(t)
+            s = HostedSut(backend=backend, target=t, run=run, work=work)
+            _check_setup(s)
+            text = s.server_config_text()
+            problems = GC.hosted_config_problems(text)
+            if problems:
+                pytest.fail("the server's config is not the hosted cases': " + "; ".join(problems))
+            s.interval = GC.refresh_interval(text)
+            try:
+                s.control = GC.HostedControl(s.host, os.environ["SHED_ITEST_DIRECTORY_CONTROL"].strip(),
+                                             os.environ["SHED_ITEST_DIRECTORY_LOG"].strip())
+            except ValueError as e:
+                pytest.fail(str(e))
+            # Before anything is written there: the named service is the one
+            # the server is linked to (its auth.directory.url), by its
+            # process, control directory and pid file.
+            problem = GC.verify_hosted_service(text, s.control.control, s.control.log_path, s.ssh_host)
+            if problem:
+                pytest.fail(f"the account service named is not the server's, so nothing is written: {problem}")
+            # Private, and outside every directory the sweeps read (and the
+            # fake's).
+            problem = s.control.placement_problem(s.state_dirs() + [s.up.dir])
+            if problem:
+                pytest.fail(f"the account service's control directory cannot hold the run's values: {problem}")
+            s.set_values(GC.new_values())
+            s.users = stack.enter_context(users_environment(backend, run.server, reconfigure=False, image=t.image,
+                                                            source="directory"))
+            view = sources(s.alice.api())
+            if not service_answers(view):
+                pytest.fail(f"alice is not answered by the account service ({describe_sources(view)}): run the "
+                            f"hosted cases on their own (-k hosted), and unbind a machine an earlier run left "
+                            f"bound (`shed source unbind` as alice)")
+            stack.callback(_hosted_cleanup, s)
+            stack.callback(_teardown, s)
+            s.control.outage(False)
+            s.serve()
+        except JUDGED as e:
+            msg = s.safe(str(e)) if s is not None else str(e)
+            yield Attempt(backend, error=f"{type(e).__name__}: {msg[:1500]}")
+            return
+        yield Attempt(backend, sut=s)
+
+
+@pytest.fixture(scope="module")
+def hosted_sut(hosted_sut_attempt):
+    a = hosted_sut_attempt
+    if not a.configured:
+        pytest.skip(a.error)
+    if a.sut is None:
+        pytest.fail(f"the [{a.backend}] hosted run could not be set up: {a.error}", pytrace=False)
+    return a.sut
+
+
+def _answered_by_the_service(s: HostedSut, name: str, reason: str) -> dict:
+    """name's delivery record says the account service answered its last
+    request (reason), and the service logged a request with that reason for
+    its id."""
+    rec = s.wait_delivery(name, ("stage1",))
+    last = rec.get("last") or {}
+    if (last.get("reason"), last.get("source")) != (reason, GC.HOSTED_SOURCE):
+        pytest.fail(f"{name}'s last delivery is reason {last.get('reason')!r} from {last.get('source')!r}, not "
+                    f"{reason} from the account service {GC.HOSTED_SOURCE}")
+    got = s.reasons(name)
+    if reason not in got:
+        pytest.fail(f"the account service logged no reason={reason} request for {name} (id {s.shed_id(name)}): {got}")
+    return rec
+
+
+@pytest.fixture(scope="module")
+def hosted_gated(hosted_sut):
+    """alice's gated shed, answered by the service, both credentials held."""
+    s = hosted_sut
+    name = f"itest-gch-{uuid.uuid4().hex[:8]}"
+    s.serve()
+    s.create(name, "gated")
+    if s.fc:
+        _check_gate_user(s, running=True)
+    s.wait_states(name, "held")
+    _answered_by_the_service(s, name, "create")
+    return name
+
+
+def _start_stop(s: HostedSut, name: str, what: str) -> None:
+    for verb in ("stop", "start"):
+        r = s.cli(verb, name, timeout=CREATE_TIMEOUT)
+        if r.returncode != 0:
+            pytest.fail(f"alice: shed {verb} {name} ({what}): exit {r.returncode}: {s.safe(r.stderr)[-600:]}")
+
+
+def _provision_held(s: HostedSut, name: str) -> None:
+    """alice's `shed provision`, answered by the service: both held."""
+    n = len(s.reasons(name))
+    r = s.cli("provision", name, timeout=CREATE_TIMEOUT)
+    if r.returncode != 0:
+        pytest.fail(f"alice: shed provision {name}: exit {r.returncode}: {s.safe(r.stdout + r.stderr)[-800:]}")
+    s.wait_states(name, "held")
+    if "provision" not in s.reasons(name)[n:]:
+        pytest.fail(f"the provision of {name} asked the account service {s.reasons(name)[n:]}, not provision")
+
+
+def _route_outcomes(s: HostedSut, name: str, routes: Sequence[str]) -> dict[str, list[str]]:
+    """One request per route from name (the full flow when the model or
+    git is asked for, else the API request alone): how the fake judged
+    each route's requests past a mark taken just before."""
+    start = len(s.upstream("requests"))
+    s.flow(name, full=bool(set(routes) - {"api"}))
+    reqs = s.upstream("requests")
+    return {r: GC.outcomes_since(reqs, start, route=r) for r in routes}
+
+
+def _wait_placeholders(s: HostedSut, name: str, what: str, routes: Sequence[str] = ("api",),
+                       timeout: float = 30) -> None:
+    """Until the fake sees the placeholder, and nothing else, on every one
+    of routes from name. The store drops the values before the route or
+    the tick answers and the gate's push follows in the background, so the
+    gate may still send the old value (the fake judges it `ok`, or `wrong`
+    once it accepts only another source's) for a moment: past timeout,
+    anything but the placeholder on any route fails."""
+    deadline = time.monotonic() + timeout
+    while True:
+        got = _route_outcomes(s, name, routes)
+        if all(v and set(v) == {"placeholder"} for v in got.values()):
+            return
+        if time.monotonic() > deadline:
+            pytest.fail(f"{what}: the fake judged the requests from {name} {got}, not the placeholder on every one "
+                        f"of {list(routes)}, {timeout:.0f} s on (ok or wrong: a value is still at the gate)")
+        time.sleep(5)
+
+
+def _states_now(s: HostedSut, name: str, state: str, reason: str, what: str) -> None:
+    """One read of GET /api/sheds/{name}/network, made right after a bind
+    or unbind route has answered, with no retry: both credentials must
+    read state (reason) then (Z5: the store is cleared before the route
+    answers)."""
+    problem = GC.states_problem(GC.gate_states(s.show(name)), state, reason)
+    if problem is not None:
+        pytest.fail(f"{what}: right after the route answered, {name}'s credentials: {problem} (the store must be "
+                    f"cleared before the route answers)")
+
+
+@HOSTED
+def test_hosted_flow_through_the_gate(hosted_sut, hosted_gated):
+    s = hosted_sut
+    _check_flow(s, hosted_gated)
+    got = s.reasons(hosted_gated)
+    if got[:1] != ["create"]:
+        pytest.fail(f"the account service's requests for {hosted_gated} are {got}: the first is not its create")
+
+
+@HOSTED
+def test_hosted_host_sweeps(hosted_sut, hosted_gated):
+    problems = sweep_problems(hosted_sut)
+    assert not problems, "; ".join(problems)
+
+
+@HOSTED
+def test_hosted_server_restart_keeps_values(hosted_sut, hosted_gated):
+    """A restart with the gate alive keeps the values, with no `start`
+    request in the window (a tick may come: its first is due within one
+    interval of the restart); a stop and start asks with `start` once."""
+    s, g = hosted_sut, hosted_gated
+    if s.fc:
+        TNG.require_launcher(s.run)
+    s.wait_states(g, "held")
+    before = s.gate_pid(g)
+    n = len(s.reasons(g))
+    s.restart_server()
+    if s.gate_pid(g) != before:
+        pytest.fail("the restarted server replaced the gate (the case is a restart with the gate alive)")
+    s.wait_states(g, "held")
+    api_ok(s, g)
+    got = s.reasons(g)[n:]
+    if "start" in got:
+        pytest.fail(f"a server restart with the gate alive asked the account service {got}: no start")
+    n = len(s.reasons(g))
+    _start_stop(s, g, "the stop and start")
+    s.wait_states(g, "held")
+    got = s.reasons(g)[n:]
+    if got.count("start") != 1:
+        pytest.fail(f"a stop and start asked the account service {got}: want one start")
+    api_ok(s, g)
+
+
+@HOSTED
+def test_hosted_refresh_ticks(hosted_sut):
+    """A gated shed created here and never stopped is asked again (A5);
+    an open shed is not."""
+    s = hosted_sut
+    s.require_timer()
+    gated, opened = f"itest-gch-tick-{uuid.uuid4().hex[:6]}", f"itest-gch-open-{uuid.uuid4().hex[:6]}"
+    try:
+        s.serve()
+        s.create(gated, "gated")
+        s.wait_states(gated, "held")
+        made = time.monotonic()
+        s.create(opened, "open")
+        opened_at = time.monotonic()
+        s.wait_reason(gated, "refresh", 0, 2 * s.interval + 30 - (time.monotonic() - made),
+                      "a gated shed never stopped")
+        rest = s.tick_window - (time.monotonic() - opened_at)
+        if rest > 0:
+            time.sleep(rest)
+        if "refresh" in s.reasons(opened):
+            pytest.fail(f"the open shed {opened} was asked again: {s.reasons(opened)}")
+        api_ok(s, gated)
+    finally:
+        for name in (gated, opened):
+            if name in s.sheds:
+                s.delete(name)
+
+
+@HOSTED
+def test_hosted_deleted_at_the_service(hosted_sut, hosted_gated):
+    """github gone from the service's answer: the next tick leaves it
+    `missing (not_in_answer)` and the fake sees its placeholder, the model
+    key still held; restored, `shed provision` loads it."""
+    s, g = hosted_sut, hosted_gated
+    s.require_timer()
+    s.wait_states(g, "held")
+    try:
+        s.serve(names=(GC.MODEL,))
+        s.wait_states(g, "missing", "not_in_answer", timeout=s.tick_window, names=(GC.GITHUB,))
+        s.wait_states(g, "held", names=(GC.MODEL,))
+        api_ok(s, g, outcome="placeholder")
+    finally:
+        s.serve()
+    _provision_held(s, g)
+    api_ok(s, g)
+
+
+@HOSTED
+def test_hosted_nothing_for_this_person(hosted_sut, hosted_gated):
+    """A3: (a) the last marked credential gone (`gate: []`) and (b) the
+    server unticked (alice NO_SOURCE: 404, as the service answers an
+    unticked server): each time the next tick leaves every credential
+    `missing (not_in_answer)` and the fake sees the placeholder for both,
+    on the API and on the model call; restored, `shed provision` loads
+    them."""
+    from fixtures.directory import NO_SOURCE
+
+    s, g = hosted_sut, hosted_gated
+    s.require_timer()
+    for what, serve in (("gate: []", lambda: s.serve(names=())),
+                        ("NO_SOURCE", lambda: s.control.put(ALICE, NO_SOURCE))):
+        s.wait_states(g, "held")
+        try:
+            serve()
+            s.wait_states(g, "missing", "not_in_answer", timeout=s.tick_window)
+            _wait_placeholders(s, g, f"{what}: both credentials cleared", routes=("api", "model"))
+        finally:
+            s.serve()
+        _provision_held(s, g)
+        api_ok(s, g)
+        print(f"{what}: cleared, then loaded by shed provision")
+
+
+@HOSTED
+def test_hosted_binding_changed(hosted_sut, hosted_gated):
+    """github's binding changed at the service (a basic rule on github.com
+    added: a host the fake serves and judges; a rule on the model key could
+    not be, the fake reading x-api-key on its model hosts only): the next
+    tick leaves it `missing (binding_changed)`, the model key still held;
+    `shed provision` takes the new binding (its hosts name github.com), and
+    a request on the new rule, as git sends it, reaches the fake with the
+    real value, judged on what the fake received after that request only.
+    Back to the old binding at the end, by provision too."""
+    s, g = hosted_sut, hosted_gated
+    s.require_timer()
+    s.wait_states(g, "held")
+    try:
+        s.serve(rules={GC.CHANGED_CREDENTIAL: GC.changed_github_rules()})
+        s.wait_states(g, "missing", "binding_changed", timeout=s.tick_window, names=(GC.CHANGED_CREDENTIAL,))
+        s.wait_states(g, "held", names=(GC.MODEL,))
+        _provision_held(s, g)
+        hosts = next((c.get("hosts") or [] for c in s.show(g).get("gate_credentials") or []
+                      if c.get("name") == GC.CHANGED_CREDENTIAL), [])
+        if GC.CHANGED_HOST not in hosts:
+            pytest.fail(f"after the provision {GC.CHANGED_CREDENTIAL}'s hosts are {hosts}: the new binding was "
+                        f"not taken")
+        mark = len(s.upstream("received"))
+        f = s.changed_request(g)
+        got = GC.received_since(s.upstream("received"), mark, GC.CHANGED_HOST)
+        real = s.values[GC.CHANGED_CREDENTIAL]
+        if not any(k == "basic" and o == "ok" and v == real for k, o, v in got):
+            pytest.fail(f"the request on the new rule (HTTP {f.steps.get('changed')}) reached the fake at "
+                        f"{GC.CHANGED_HOST} as {[(k, o) for k, o, _ in got]}, not basic ok with the real value: "
+                        f"the gate does not hold the new binding")
+        api_ok(s, g)
+    finally:
+        s.serve()
+    _provision_held(s, g)
+
+
+@HOSTED
+def test_hosted_service_unreachable(hosted_sut, hosted_gated):
+    """The service's outage, on the shed as it runs (its gate unchanged): a
+    `refresh` tick fails, as the server's own log shows (the request asked,
+    its `no answer (source_offline)` and the lifecycle's `got no answer`,
+    for this shed: written whether the call reached the service or the
+    token it needed could not be renewed, so at any token age; the
+    service's log would miss a tick whose token renewal failed), the values
+    stay (the fake still gets the real one), and once the outage ends a
+    `refresh` for the same shed id reaches the service within interval x
+    1.25 + 30 s of its end (A6: a tick follows a failed tick).
+    Then a stop and start under a second outage reads `missing
+    (source_offline)` and the fake sees the placeholder; that outage over,
+    a `refresh` comes within the same window of its end and the values
+    are held again (the start chain's retry). The outage also stops the
+    user list's pulls: the list's trust (fixtures.pubrules auth-block, 5m)
+    must outlast each outage, which is at most a few minutes."""
+    s, g = hosted_sut, hosted_gated
+    s.require_timer()
+    s.wait_states(g, "held")
+    pid = s.gate_pid(g)
+    offset = s.log_size()
+    s.control.outage(True)
+    try:
+        # The server's own lines for a tick of this shed that failed: they
+        # are written whether its call reached the service or its token's
+        # renewal failed first (a tick then never reaches the service's
+        # log), so they hold whatever the token's age.
+        deadline = time.monotonic() + s.tick_window
+        while True:
+            ids, failed = GC.failed_refresh_ticks(s.log_since(offset), g)
+            if ids and failed:
+                break
+            if time.monotonic() > deadline:
+                pytest.fail(f"no failed refresh tick of {g} in the server's log within {s.tick_window:.0f} s of the "
+                            f"outage (refresh requests with no answer (source_offline): {ids}; the lifecycle's "
+                            f"'got no answer' lines: {failed})")
+            time.sleep(3)
+        s.wait_states(g, "held")
+        api_ok(s, g)
+        if s.gate_pid(g) != pid:
+            pytest.fail(f"{g}'s gate changed during the outage: the failed tick was not on the same incarnation")
+    finally:
+        s.control.outage(False)
+    ended = time.monotonic()
+    n = len(s.reasons(g))
+    s.wait_reason(g, "refresh", n, max(1.0, ended + s.tick_window - time.monotonic()),
+                  "a tick after the failed one, on the same shed (A6)")
+    s.wait_states(g, "held")
+    api_ok(s, g)
+
+    s.control.outage(True)
+    try:
+        _start_stop(s, g, "under the outage")
+        s.wait_states(g, "missing", "source_offline")
+        api_ok(s, g, outcome="placeholder")
+    finally:
+        s.control.outage(False)
+    ended = time.monotonic()
+    n = len(s.reasons(g))
+    s.wait_reason(g, "refresh", n, max(1.0, ended + s.tick_window - time.monotonic()),
+                  "a tick after the outage ended")
+    s.wait_states(g, "held", timeout=max(1.0, ended + START_RETRY_WAIT - time.monotonic()))
+    api_ok(s, g)
+
+
+@HOSTED
+def test_hosted_not_gated_gets_placeholders(hosted_sut):
+    """An open shed answered by the service: placeholders only, the
+    notice, no value in the guest."""
+    _check_not_gated(hosted_sut, "open")
+
+
+@HOSTED
+def test_hosted_bind_and_unbind(hosted_sut, hosted_gated):
+    """A10: a bind from the service to alice's machine (the reference
+    source, with other values) takes the service's values off at once: the
+    API reads `missing (source_offline)` for both as soon as the bind
+    answers (no polling), and the fake sees the placeholder while the
+    machine is not running; started, the machine's values are held within
+    the hand-off's 30 s retry, and the service is not asked for two
+    intervals. An unbind (the service in an outage, so the moment between
+    is seen) takes the machine's values off at once, read the same way; the
+    service answers a `refresh` within 45 s once the outage ends, and its
+    values are held. Only the gate's side and the new source's `held` are
+    waited for."""
+    from fixtures.busclient import ensure_service
+
+    s, g = hosted_sut, hosted_gated
+    s.require_timer()
+    s.wait_states(g, "held")
+    service_values, machine_values = dict(s.values), GC.new_values()
+    try:
+        with GC.alice_source(s.users, s.ssh_host, str(s.work / f"machine-{uuid.uuid4().hex[:6]}"), machine_values,
+                             tag="gc-hosted",
+                             after_bind=lambda: _states_now(s, g, "missing", "source_offline", "the bind")) as setup:
+            s.set_values(machine_values)
+            _wait_placeholders(s, g, "after the bind", routes=("api", "model"))
+            n = len(s.reasons(g))
+            src = setup.start(gate=True, label="hosted-machine")
+            try:
+                s.wait_states(g, "held", timeout=HANDOFF_WAIT)
+                api_ok(s, g)
+                print(f"the machine was asked {GC.request_reasons(src.events, g)}")
+                time.sleep(2 * s.interval)
+                if "refresh" in s.reasons(g)[n:]:
+                    pytest.fail(f"the account service was asked {s.reasons(g)[n:]} while alice's machine was bound")
+                s.set_values(service_values)
+                s.control.outage(True)
+                try:
+                    n = len(s.reasons(g))
+                    unbound = time.monotonic()
+                    ensure_service(s.alice.api())
+                    _states_now(s, g, "missing", "source_offline", "the unbind")
+                    _wait_placeholders(s, g, "after the unbind", routes=("api", "model"))
+                finally:
+                    s.control.outage(False)
+                s.wait_reason(g, "refresh", n, max(5.0, 45 - (time.monotonic() - unbound)),
+                              "the unbind's request to the service")
+                s.wait_states(g, "held", timeout=START_RETRY_WAIT)
+                api_ok(s, g)
+            finally:
+                src.stop()
+    finally:
+        s.set_values(service_values)
+
+
+@HOSTED
+def test_hosted_zz_host_sweeps_at_the_end(hosted_sut):
+    problems = sweep_problems(hosted_sut)
+    assert not problems, "; ".join(problems)
+
+
+def test_zzz_negative_control_hosted_substitution(hosted_sut_attempt):
+    """M12's negative control with the account service as alice's source
+    (plan 048 §5.3, A16): the same payload as the passing run (a gated
+    shed's full flow works, the search finds no value and each placeholder
+    at its delivery path), then a gated shed on the server restarted with
+    network.gate.test.no_substitution: each value raw, as literal bytes, at
+    that same path. Requested by SHED_GATECRED_NEGATIVE_CONTROL=
+    hosted-substitution, it never skips or passes: without the backend's or
+    the directory source's variables, or with any step failing, it is
+    NEGATIVE CONTROL: INVALID."""
+    if not HOSTED_CONTROL_REQUESTED:
+        pytest.skip("SHED_GATECRED_NEGATIVE_CONTROL does not name hosted-substitution")
+    a = hosted_sut_attempt
+    problems: list[str] = []
+    base_hits = ctl_hits = None
+    verdict_file = None
+    try:
+        if a.sut is None:
+            problems.append(f"the [{a.backend}] hosted run: "
+                            f"{'not set up here' if not a.configured else 'its setup failed'}: {a.error}")
+        else:
+            verdict_file = a.sut.target.control_verdict
+            a.sut.serve()
+            base_hits, ctl_hits = _control_legs(a.sut, problems)
+    except JUDGED as e:
+        safe = a.sut.safe if a.sut is not None else (lambda x: x)
+        problems.append(f"the control stopped: {type(e).__name__}: {safe(str(e))[:300]}")
+    if verdict_file is None and a.sut is None:
+        verdict_file = os.environ.get("SHED_GATECRED_CONTROL_VERDICT", "").strip() or None
+    first, record = GC.control_verdict(base_hits, ctl_hits, problems, control="hosted-substitution")
+    if verdict_file:
+        try:
+            _write_verdict(verdict_file, record)
+        except JUDGED as e:
+            problems.append(f"the verdict file {verdict_file} could not be written: {type(e).__name__}: {e}")
+            first, record = GC.control_verdict(base_hits, ctl_hits, problems, control="hosted-substitution")
     pytest.fail(first + "\n" + json.dumps(record, indent=2), pytrace=False)

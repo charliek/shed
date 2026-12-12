@@ -5664,16 +5664,28 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
     (shim / "sudo").write_text('#!/bin/sh\n[ "$1" = "-n" ] && shift\nexec "$@"\n')
     (shim / "sudo").chmod(0o755)
     env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
-    cmd = dlv.remote_scan_command([str(root)], dlv.sentinel_forms(s), max_bytes=4096)
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+    forms = dlv.sentinel_forms(s)
+    cmd = dlv.remote_scan_command([str(root)], max_bytes=4096)
+    # No needle is in the command (the ssh command line, sudo's and bash's
+    # arguments): they go on standard input.
+    assert not any(n in cmd for n in forms + [s])
+    feed = dlv.scan_input(forms)
+    r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
     found = sorted(Path(p).relative_to(root).as_posix() for p in dlv.parse_remote_scan(r.stdout))
     assert found == ["audit.jsonl", "instances/a/meta.json"], (r.stdout, r.stderr)
-    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root)], ["absent-needle"])],
+    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root)])], input=dlv.scan_input(["absent-needle"]),
                        capture_output=True, text=True, env=env, timeout=60)
     assert dlv.parse_remote_scan(r.stdout) == []
-    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root), str(tmp_path / "missing")], [s])],
-                       capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root), str(tmp_path / "missing")])],
+                       input=dlv.scan_input([s]), capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == dlv.SCAN_MISSING_ROOT and "missing" in r.stderr
+    # Needles that did not arrive whole fail the scan, never scan for less.
+    for bad in ("", "2\n" + s + "\n", "x\n" + s + "\n", "1\n\n"):
+        r = subprocess.run(["bash", "-c", cmd], input=bad, capture_output=True, text=True, env=env, timeout=60)
+        assert r.returncode == dlv.SCAN_BAD_INPUT and dlv.SCAN_DONE not in r.stdout, (bad, r.returncode, r.stderr)
+    for bad in ([], [""], ["a\nb"]):
+        with pytest.raises(ValueError):
+            dlv.scan_input(bad)
 
     # A file that vanishes between find and grep is skipped (a grep shim
     # removes it first); one that cannot be read fails the scan (grep's exit 2
@@ -5684,7 +5696,7 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
                                f'exec {real_grep} "$@"\n')
     (shim / "grep").chmod(0o755)
     (root / "instances" / "a" / "vanish").write_text(s)
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == 0, r.stderr
     assert sorted(Path(p).name for p in dlv.parse_remote_scan(r.stdout)) == ["audit.jsonl", "meta.json"]
     (shim / "grep").unlink()
@@ -5693,7 +5705,7 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
     unreadable = root / "instances" / "a" / "clean.json"
     unreadable.chmod(0)
     try:
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
         assert r.returncode == dlv.SCAN_GREP_FAILED and str(unreadable) in r.stderr, (r.returncode, r.stderr)
         assert dlv.SCAN_DONE not in r.stdout
     finally:
@@ -5701,14 +5713,14 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
     locked = root / "instances" / "a"
     locked.chmod(0)
     try:
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
         assert r.returncode == dlv.SCAN_FIND_FAILED and "find failed" in r.stderr, (r.returncode, r.stderr)
     finally:
         locked.chmod(0o700)
     with pytest.raises(AssertionError, match="did not finish"):
         dlv.parse_remote_scan("partial output")
     with pytest.raises(ValueError):
-        dlv.remote_scan_command([], [s])
+        dlv.remote_scan_command([])
 
 
 def test_delivery_audit_events_skip_torn_lines():

@@ -1030,6 +1030,15 @@ def count_lines(log: str, line: str) -> int:
     return sum(1 for ln in log.splitlines() if line in ln)
 
 
+def request_reasons(log: str, shed: str) -> list[str]:
+    """The reasons of the requests the reference service logged for the shed
+    with this id (`DELIVERY_REQUEST`), in order: the id must be the line's
+    whole `shed=` value, so one id never matches another it begins."""
+    pattern = re.compile(re.escape(DELIVERY_REQUEST).replace(r"\{reason\}", "([a-z]+)").replace(
+        r"\{shed\}", re.escape(shed)) + "$")
+    return [m.group(1) for m in (pattern.search(ln) for ln in log.splitlines()) if m]
+
+
 class DeliveriesControl:
     """The reference server's delivery controls in its control directory:
     `deliveries.json` (each person's source), `no-deliveries` (the servers
@@ -1086,9 +1095,7 @@ class DeliveriesControl:
     def requests(self, shed: str) -> list[str]:
         """The reasons of the requests the service has parsed for the shed
         with this id, in order (`DELIVERY_REQUEST`)."""
-        pattern = re.compile(re.escape(DELIVERY_REQUEST).replace(r"\{reason\}", "([a-z]+)").replace(
-            r"\{shed\}", re.escape(shed)) + "$")
-        return [m.group(1) for m in (pattern.search(ln) for ln in self._log().splitlines()) if m]
+        return request_reasons(self._log(), shed)
 
     def token_requests(self) -> int:
         """The token requests for the delivery scope it has had."""
