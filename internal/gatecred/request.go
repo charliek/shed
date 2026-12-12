@@ -74,6 +74,11 @@ type ValuesRequest struct {
 // the server's stop cancels.
 type Requester interface {
 	RequestValues(ctx context.Context, r ValuesRequest) error
+	// Periodic reports whether a running gated shed of user (with the
+	// recorded origin) is asked again on the refresh timer (plan 048 D3):
+	// only a person the account service answers. A local user and a
+	// person bound to a machine are not.
+	Periodic(user, origin string) bool
 }
 
 // NopRequester asks nothing (the default until delivery sends start and
@@ -82,6 +87,9 @@ type NopRequester struct{}
 
 // RequestValues does nothing.
 func (NopRequester) RequestValues(context.Context, ValuesRequest) error { return nil }
+
+// Periodic is false: nobody is asked on the timer.
+func (NopRequester) Periodic(string, string) bool { return false }
 
 // RequestTimeout bounds one background request when the Requester sets no
 // deadline of its own.

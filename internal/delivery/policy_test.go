@@ -287,3 +287,32 @@ func TestUnbindBeforeTheChoiceReachesTheService(t *testing.T) {
 	default:
 	}
 }
+
+// TestValuesRequesterPeriodic (plan 048 D3): on the refresh timer exactly
+// while the account service answers the person: not a local user, not a
+// person bound to a machine, not a shed recorded under another origin.
+func TestValuesRequesterPeriodic(t *testing.T) {
+	for _, tc := range []struct {
+		policy, origin string
+		bound          bool
+		want           bool
+	}{
+		{PolicyMachine, OriginDirectory, false, false},
+		{PolicyServiceOrMachine, OriginDirectory, false, true},
+		{PolicyServiceOrMachine, OriginDirectory, true, false},
+		{PolicyService, OriginDirectory, true, true},
+		{PolicyService, OriginLocal, false, false},
+	} {
+		pin := newFakePin()
+		if tc.bound {
+			pin.connect("ada")
+		}
+		v := NewValuesRequester(policyService(pin, tc.policy, &countingHosted{}), nil)
+		if got := v.Periodic("ada", tc.origin); got != tc.want {
+			t.Errorf("policy %s, origin %s, bound %v: Periodic = %v, want %v", tc.policy, tc.origin, tc.bound, got, tc.want)
+		}
+	}
+	if (&ValuesRequester{}).Periodic("ada", OriginDirectory) {
+		t.Error("a requester with no service is on the timer")
+	}
+}

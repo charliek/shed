@@ -73,6 +73,11 @@ type LocalShed struct {
 	// then EnsureTermination (a Load after it reaches the gate only at the
 	// next push). nil on a backend without a gate.
 	EnsureTermination func(ctx context.Context) error
+	// GateBusy counts the run's request for the shed's gate credentials'
+	// values as in flight (lifecycle.Manager.Busy) until done is called:
+	// the refresh timer sends no tick for the shed meanwhile (plan 048
+	// A6). nil on a backend without a gate.
+	GateBusy func() (done func())
 }
 
 // LocalBackend is what a delivery run needs of a Firecracker or VZ backend.
@@ -207,7 +212,13 @@ func (r *LocalRun) Run(ctx context.Context) (*config.Shed, error) {
 		Host:        h,
 		Report:      backend.DeliveryProgress(ctx),
 	}
+	// A run that ends after its request was numbered and never settled
+	// (its shed stopped meanwhile, the source found it not applicable, or
+	// a panic a caller recovers) lowers its count here: a create's run has
+	// no Release (S-1).
+	defer h.settleBusy()
 	_, err := run.Execute(ctx)
+	h.settleBusy()
 	if errors.Is(err, delivery.ErrShedPending) {
 		err = fmt.Errorf("%w: %s", config.ErrProvisionBusySentinel, r.name)
 	}
@@ -276,6 +287,9 @@ type localHost struct {
 	// askSeq is the run's request's number for the gate credentials'
 	// values (gatecred.Store.Asking; 0: none asked).
 	askSeq uint64
+	// busyDone lowers the in-flight count GateAsking raised (nil: none
+	// raised); GateSettled or the run's end calls it, whichever is first.
+	busyDone func()
 	// cur is the shed as the step in hand read it; last is the record this
 	// run last saw persisted (loaded at its start, or saved by it).
 	cur  *LocalShed
@@ -406,7 +420,8 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, b 
 // answer applies only while nothing newer was. A record that cannot be read
 // ends the run, before anything is asked, with that error. The shed's
 // not_asked mark stays until the request is answered or definitely gets
-// none (GateSettled).
+// none (GateSettled). From then until GateSettled or the run's end the
+// request counts as in flight (GateBusy).
 func (h *localHost) GateAsking(ctx context.Context) error {
 	if h.cur.GateCredentials == nil {
 		return nil
@@ -423,8 +438,22 @@ func (h *localHost) GateAsking(ctx context.Context) error {
 			return fmt.Errorf("the shed's gate credentials' state could not be read before asking for them: %w", err)
 		}
 		h.askSeq = seq
+		// Under the shed's lock, as a tick checks it: no tick is numbered
+		// between this request's number and its answer (plan 048 A6).
+		if h.cur.GateBusy != nil {
+			h.settleBusy()
+			h.busyDone = h.cur.GateBusy()
+		}
 		return nil
 	})
+}
+
+// settleBusy lowers the count GateAsking raised, once.
+func (h *localHost) settleBusy() {
+	if h.busyDone != nil {
+		h.busyDone()
+		h.busyDone = nil
+	}
 }
 
 // GateSettled is the run's request (GateAsking) answered or definitely not
@@ -432,9 +461,11 @@ func (h *localHost) GateAsking(ctx context.Context) error {
 // is cleared and written (gatecred.Store.Asked), and when no answer came
 // its gate credentials report source_offline until an answer is applied,
 // unless a newer request was made or applied since the run's was admitted
-// (gatecred.Store.Failed). A clear that cannot be saved is the step's
-// error: the mark stays.
+// (gatecred.Store.Failed). The request no longer counts as in flight
+// (GateBusy). A clear that cannot be saved is the step's error: the mark
+// stays.
 func (h *localHost) GateSettled(_ context.Context, outcome delivery.Outcome) error {
+	h.settleBusy()
 	if h.cur.GateCredentials == nil || !isGated(h.cur) || h.askSeq == 0 {
 		return nil
 	}

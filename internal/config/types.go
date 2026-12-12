@@ -2237,6 +2237,11 @@ type DeliveryConfig struct {
 	// source (default 30s, from 1s to 10m). A source that is bound but not
 	// connected is not waited for.
 	Timeout Duration `yaml:"timeout,omitempty"`
+	// RefreshInterval is how often a running gated shed's gate
+	// credentials are asked for again from the account service (default
+	// 10m, from 1m to 60m); zero is the default, and it cannot be turned
+	// off. Only a server with auth.directory and a gate asks.
+	RefreshInterval Duration `yaml:"refresh_interval,omitempty"`
 }
 
 // AuditExecArgvFull is audit.exec_argv's one non-default value.

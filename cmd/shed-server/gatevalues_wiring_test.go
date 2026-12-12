@@ -268,3 +268,28 @@ func TestRefreshBurstLoadsEveryShed(t *testing.T) {
 		t.Fatalf("%d requests at the source, want %d (one per shed)", got, n)
 	}
 }
+
+// TestStartGateRefresh (plan 048 P-i, rule 1): only a server linked to an
+// account service with a gate backend starts the refresh timer; a
+// standalone server, and a backend without a gate (nil manager), start
+// none.
+func TestStartGateRefresh(t *testing.T) {
+	newManager := func(cfg *config.ServerConfig) *lifecycle.Manager {
+		dir := t.TempDir()
+		m := lifecycle.New(gatecred.NewStore(func(string) string { return dir }), cfg, netrules.Static(cfg), nopGateHost{}, nil)
+		t.Cleanup(m.Close)
+		return m
+	}
+	never := make(chan struct{})
+	standalone := &config.ServerConfig{}
+	linked := &config.ServerConfig{Auth: &config.AuthConfig{Directory: &config.DirectoryConfig{URL: "https://accounts.example.test"}}}
+	if startGateRefresh(standalone, newManager(standalone), never) {
+		t.Error("a standalone server started the refresh timer")
+	}
+	if startGateRefresh(linked, nil, never) {
+		t.Error("a backend without a gate started the refresh timer")
+	}
+	if !startGateRefresh(linked, newManager(linked), never) {
+		t.Error("a linked server with a gate did not start the refresh timer")
+	}
+}

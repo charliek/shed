@@ -171,7 +171,7 @@ func (h *hostedEnv) restart() {
 func (h *hostedEnv) ask(reply func(*delivery.Request) (delivery.HostedStatus, []byte)) {
 	h.t.Helper()
 	h.stub.set(reply)
-	h.m.request(Inc(h.sh), h.boot(), gatecred.ReasonRefresh)
+	h.m.request(Inc(h.sh), h.boot(), gatecred.ReasonRefresh, h.m.Busy(Inc(h.sh)))
 	h.m.Wait()
 }
 
@@ -301,7 +301,7 @@ func TestHostedEndedIsStale(t *testing.T) {
 			h.stub.in = make(chan struct{}, 1)
 			h.stub.set(nil)
 			pushes, _ := h.host.counts()
-			h.m.request(Inc(h.sh), h.boot(), gatecred.ReasonRefresh)
+			h.m.request(Inc(h.sh), h.boot(), gatecred.ReasonRefresh, h.m.Busy(Inc(h.sh)))
 			<-h.stub.in
 			if end == "shutdown" {
 				h.svc.Close()
@@ -478,7 +478,7 @@ func TestHostedEndedWhileApplyWaitsIsStale(t *testing.T) {
 				return answer(req)
 			})
 			pushes, closes := h.host.counts()
-			h.m.request(Inc(h.sh), h.boot(), gatecred.ReasonRefresh)
+			h.m.request(Inc(h.sh), h.boot(), gatecred.ReasonRefresh, h.m.Busy(Inc(h.sh)))
 			select {
 			case <-waiting:
 			case <-time.After(5 * time.Second):
@@ -563,7 +563,7 @@ func TestDeadlineWhileApplyWaitsIsFailed(t *testing.T) {
 			}
 			e.host.mu.Unlock()
 			pushes, closes := e.host.counts()
-			e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonRefresh)
+			e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonRefresh, e.m.Busy(Inc(e.sh)))
 			select {
 			case <-second:
 			case <-time.After(5 * time.Second):

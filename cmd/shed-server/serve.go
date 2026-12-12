@@ -200,6 +200,21 @@ func wireGateValues(m *lifecycle.Manager, svc *delivery.Service, shed func(name 
 	m.SetRequester(delivery.NewValuesRequester(svc, shed))
 }
 
+// startGateRefresh starts the backend's gate-credential refresh timer
+// (plan 048 D3, P-d) on a server linked to an account service
+// (auth.directory) whose backend has a gate: every
+// delivery.refresh_interval each running gated shed of a person the
+// service answers is asked for its values again. Its first scan waits
+// for adopted (the start-up adoption's end). A standalone server, and the
+// remote backend, start none. It reports whether it started one.
+func startGateRefresh(cfg *config.ServerConfig, m *lifecycle.Manager, adopted <-chan struct{}) bool {
+	if m == nil || !cfg.DirectoryConfigured() {
+		return false
+	}
+	m.StartRefresh(cfg.DeliveryRefreshInterval(), adopted)
+	return true
+}
+
 // applyDeliveryTestSwitch reads network.gate.test.no_substitution once, at
 // start-up (plan 045 P-F, M12): a gatetest build's negative control, which
 // makes the delivery judge skip the substitution of gate values and the
@@ -373,6 +388,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// metadata and starts their presence check (Firecracker only; nil
 	// otherwise). It runs before the resume walk and the listeners.
 	var startNetPolicy func(context.Context)
+	// adopted is closed once the backend's adoption of its running sheds
+	// at start-up has completed (VZ adopts its helpers in the background;
+	// nil: done when startNetPolicy returns). The gate credentials'
+	// refresh timer scans first after it.
+	var adopted <-chan struct{}
 	// waitBackendReady blocks until the backend's first complete list of
 	// its machines (remote only; nil otherwise), or until it finds a reason
 	// the server must not run: past backendReadyTimeout the server starts
@@ -425,7 +445,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// Restricted VZ sheds' network helpers are adopted from their
 		// records in the background (plan 044 V15): the hook returns at
 		// once, and does nothing when no restricted shed was launched.
-		startNetPolicy = func(ctx context.Context) { vzClient.StartNetworkFence(ctx, vzFenceBuild()) }
+		startNetPolicy = func(ctx context.Context) { adopted = vzClient.StartNetworkFence(ctx, vzFenceBuild()) }
 
 	case config.BackendRemote:
 		var session service.Session
@@ -622,6 +642,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// source_offline, never a machine.
 		deliveryService.SetHosted(dirUsers)
 	}
+	startGateRefresh(cfg, gateCreds, adopted)
 	switch names := cfg.UserNames(); {
 	case dirUsers != nil:
 		for _, line := range directoryStartupLines(cfg, dirUsers, time.Now()) {

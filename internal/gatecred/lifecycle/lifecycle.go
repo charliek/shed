@@ -106,6 +106,21 @@ type Manager struct {
 	// those asked for again meanwhile.
 	revalBusy  map[string]bool
 	revalAgain map[string]bool
+	// flights counts, per incarnation (incKey), the requests for its
+	// values in flight (Busy): a start, adoption or trust-return chain
+	// for its whole life, retries and waits included; a provision's
+	// request from its dispatch to its answer; a tick's one request. A
+	// tick is not sent while it is above zero (plan 048 A6, P-g).
+	flights map[string]int
+	// refreshing: StartRefresh started the refresh loop. now and jitter
+	// are the loop's clock and its random spread (jitter(d) is in [0, d));
+	// tests replace them.
+	refreshing bool
+	now        func() time.Time
+	jitter     func(d time.Duration) time.Duration
+	// heldWait, when set (tests), runs in Held's goroutine before it takes
+	// the shed's lock.
+	heldWait func()
 	// trustEpoch counts ListPublished's calls, each before its scan: a writer
 	// that records an incarnation withheld or owed reads it before its
 	// owner check and after the record, and when it moved, the scan may
@@ -173,7 +188,8 @@ func New(store *gatecred.Store, cfg *config.ServerConfig, rules netrules.Catalog
 		retry: RetryDelays, closeRetry: CloseRetryDelays, withholdRetry: WithholdRetryDelay, requestTimeout: gatecred.RequestTimeout,
 		drain: closeDrainTimeout, done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		closeBusy: map[string]bool{}, closeAgain: map[string]*config.Shed{},
-		revalBusy: map[string]bool{}, revalAgain: map[string]bool{}}
+		revalBusy: map[string]bool{}, revalAgain: map[string]bool{},
+		flights: map[string]int{}, now: time.Now, jitter: uniform}
 }
 
 // Close stops the manager's work (the server is stopping); the backend
@@ -885,9 +901,14 @@ func (m *Manager) revalidateOnce(inc gatecred.Incarnation) {
 	// whether its request is sent or owed, never sends one this took too.
 	reason, owed := m.store.TakeOwed(inc)
 	boot := m.store.BootOf(inc)
+	// In flight from here, under the lock (plan 048 Z8).
+	var done func()
+	if owed {
+		done = m.Busy(inc)
+	}
 	unlock()
 	if owed {
-		m.request(inc, boot, reason)
+		m.request(inc, boot, reason, done)
 	}
 }
 
@@ -963,15 +984,53 @@ func (m *Manager) Pushed(sh *config.Shed, g *control.ShedGate) {
 
 // Held takes the names the gate holds for sh after a push that asked it
 // to keep (plan 045 G10): when one of sh's credentials is missing and no
-// request is out, a refresh request is sent in the background.
+// request is out, a refresh request is sent in the background. Held only
+// records the names and decides (HeldAt, which asks once a boot): it runs
+// within a push (Firecracker: under the gate supervisor's mutex), so it
+// never takes the shed's lock, which is taken before that mutex. Its
+// goroutine (heldRequest) makes the request.
 func (m *Manager) Held(sh *config.Shed, names []string) {
 	if m == nil || !gated(sh) {
 		return
 	}
 	inc := Inc(sh)
-	if ask, boot := m.store.HeldAt(inc, names); ask {
-		m.request(inc, boot, gatecred.ReasonRefresh)
+	ask, boot := m.store.HeldAt(inc, names)
+	if !ask || !m.track() {
+		return
 	}
+	go func() {
+		defer m.wg.Done()
+		m.heldRequest(inc, boot)
+	}()
+}
+
+// heldRequest is Held's request, as AfterStart's: under the shed's lock,
+// with no other lock held, Held's decision is made again (the manager not
+// closing, the shed running gated in the same boot, no request in flight
+// for it, and a credential still missing: Store.StillMissing), and the
+// request counts as in flight (Busy) from that decision, before the lock
+// is released, so a tick that takes the lock after it sends nothing (plan
+// 048 Z8). A tick or a chain that took the lock first is seen here: in
+// flight, or its answer applied; nothing is sent then.
+func (m *Manager) heldRequest(inc gatecred.Incarnation, boot uint64) {
+	if m.heldWait != nil {
+		m.heldWait()
+	}
+	unlock := m.host.Lock(inc.Name)
+	if m.closing() || m.store.BootOf(inc) != boot || m.inFlight(inc) || !m.store.StillMissing(inc, boot) {
+		unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, closeTimeout)
+	defer cancel()
+	cur, err := m.host.Current(ctx, inc)
+	if err != nil || cur == nil || !gated(cur.Shed) {
+		unlock()
+		return
+	}
+	done := m.Busy(inc)
+	unlock()
+	m.request(inc, boot, gatecred.ReasonRefresh, done)
 }
 
 // StartMark records, with sh's metadata, whether the start made with ctx
@@ -1153,6 +1212,12 @@ func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation, boot
 			m.logf("Warning: shed %s: %v", inc.Name, err)
 		}
 	}
+	// In flight from here, under the lock: a tick that takes the lock
+	// once it is released sends nothing (plan 048 Z8).
+	var done func()
+	if len(metas) > 0 && loads {
+		done = m.Busy(inc)
+	}
 	unlock()
 	if len(metas) == 0 {
 		return
@@ -1161,7 +1226,7 @@ func (m *Manager) AfterStart(ctx context.Context, inc gatecred.Incarnation, boot
 		backend.StatusWarning(ctx, startLoadsNoValues)
 		return
 	}
-	m.request(inc, boot, gatecred.ReasonStart)
+	m.request(inc, boot, gatecred.ReasonStart, done)
 }
 
 // startLoadsNoValues is the warning of a start that asks for no values.
@@ -1182,16 +1247,23 @@ func startLoadsValues(ctx context.Context) bool {
 // request that gets no answer, or whose values the gate did not take, is
 // retried after each of the manager's retry waits while the shed runs and
 // nothing newer was asked or applied (Store.Pending), never once the
-// manager is closed (and none is started then).
-func (m *Manager) request(inc gatecred.Incarnation, boot uint64, reason string) {
+// manager is closed (and none is started then). The chain counts as in
+// flight (Busy) to its end: done is the count its caller raised under the
+// shed's lock, in the same hold as its decision to ask (AfterStart,
+// revalidateOnce, heldRequest), so a tick that takes the lock after that
+// decision sends nothing (plan 048 Z8). done is lowered when the chain
+// ends, or at once when none starts.
+func (m *Manager) request(inc gatecred.Incarnation, boot uint64, reason string, done func()) {
 	if !m.track() {
+		done()
 		return
 	}
 	go func() {
 		defer m.wg.Done()
+		defer done()
 		var prev uint64
 		for attempt := 0; ; attempt++ {
-			seq, ok := m.requestOnce(inc, boot, reason, prev)
+			seq, ok := m.requestOnce(inc, boot, reason, prev, false)
 			if ok || seq == 0 || attempt >= len(m.retry) {
 				return
 			}
@@ -1219,7 +1291,14 @@ func (m *Manager) request(inc gatecred.Incarnation, boot uint64, reason string) 
 // request waits for its slot: it is checked again at its final dispatch,
 // and before its queued line is written (ValuesRequest.Live), and dropped
 // unsent (stale) once its boot moved or a newer request was made.
-func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason string, prev uint64) (uint64, bool) {
+//
+// periodic is a tick of the refresh loop (plan 048 P-g, A7): one request,
+// no retry, and under the shed's lock it is not sent when the shed is
+// marked not_asked, a request for its values is in flight (Busy), its user
+// is not on the timer (Requester.Periodic), or its user cannot be checked
+// (the account service's list not trusted): then nothing is owed. It
+// counts as in flight itself while it is out, and stays periodic in apply.
+func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason string, prev uint64, periodic bool) (uint64, bool) {
 	m.mu.Lock()
 	req := m.req
 	m.mu.Unlock()
@@ -1232,7 +1311,9 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 	}
 	if m.store.BootOf(inc) != boot {
 		unlock()
-		m.logf("shed %s: stopped or started again since its %s request for its gate credentials was asked for: not sent", inc.Name, reason)
+		if !periodic {
+			m.logf("shed %s: stopped or started again since its %s request for its gate credentials was asked for: not sent", inc.Name, reason)
+		}
 		return 0, false
 	}
 	cur, err := m.host.Current(ctx, inc)
@@ -1240,9 +1321,18 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 		unlock()
 		return 0, false
 	}
+	if periodic && !m.tickDue(req, inc, cur) {
+		unlock()
+		return 0, false
+	}
 	epoch := m.trustEpoch.Load()
 	owner, metas, withheld := m.checkedCredentials(cur.Shed)
 	if withheld {
+		if periodic {
+			// A tick owes nothing: the shed's next tick asks (A7).
+			unlock()
+			return 0, false
+		}
 		// Sent once the user can be checked again (ListPublished).
 		m.store.Owe(inc, reason)
 		m.withheldAfter(inc, epoch)
@@ -1250,6 +1340,10 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 	if len(metas) == 0 || cur.Origin != owner.Origin {
 		unlock()
 		return 0, false
+	}
+	if periodic {
+		done := m.Busy(inc)
+		defer done()
 	}
 	seq := m.store.Begin(inc)
 	id, resetGen := cur.ID, cur.ResetGen
@@ -1264,7 +1358,7 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 			return !m.closing() && m.store.BootOf(inc) == boot && m.store.Pending(inc, seq)
 		},
 		Apply: func(ctx context.Context, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
-			return m.apply(ctx, inc, id, resetGen, boot, seq, reason, values, notInAnswer, bindingChanged)
+			return m.apply(ctx, inc, id, resetGen, boot, seq, reason, periodic, values, notInAnswer, bindingChanged)
 		},
 	}
 	if err := req.RequestValues(ctx, r); err != nil {
@@ -1295,9 +1389,10 @@ var errNotPushed = errors.New("the values were loaded but not pushed to the gate
 // never once the manager is closing (stale, nothing loaded or pushed). An
 // answer that arrives while its user cannot be checked (the account
 // service's list not trusted) is not loaded: the request, reason, still
-// the one due, is owed and sent again once the user can be (ListPublished).
-// The push has its own deadline, which the server's stop does not cancel:
-// a push cut off halfway would leave the gate's state unknown (on
+// the one due, is owed and sent again once the user can be (ListPublished);
+// a tick's (periodic) is owed nothing (plan 048 Z8). The push has its own
+// deadline, which the server's stop does not cancel: a push cut off
+// halfway would leave the gate's state unknown (on
 // Firecracker, the gate is then stopped). An answer for a boot other than
 // the shed's now (boot) is dropped: its values cleared, nothing loaded or
 // pushed. So is one whose request ended before the shed's lock was taken
@@ -1311,7 +1406,7 @@ var errNotPushed = errors.New("the values were loaded but not pushed to the gate
 // the shed is closed at its gate, so the value never stays usable there
 // through a later outage (plan 048 Z6). One that only adds or replaces
 // values keeps the failed push's not_pushed.
-func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, boot, seq uint64, reason string, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
+func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, boot, seq uint64, reason string, periodic bool, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
 	unlock := m.host.Lock(inc.Name)
 	defer unlock()
 	if m.closing() {
@@ -1352,8 +1447,9 @@ func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string
 	if withheld {
 		// The list stopped being trusted while the request was out: the
 		// answer is not loaded, and the request (still the one due) is
-		// owed, sent again once the user can be checked (ListPublished).
-		if m.store.Pending(inc, seq) {
+		// owed, sent again once the user can be checked (ListPublished);
+		// a tick's is not (Z8): the shed's next tick asks.
+		if !periodic && m.store.Pending(inc, seq) {
 			m.store.Owe(inc, reason)
 			m.withheldAfter(inc, epoch)
 		}

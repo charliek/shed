@@ -128,6 +128,13 @@ type entry struct {
 	// for one (a provision's request, a start's request, an answer) carries
 	// it and is dropped once it moved (BootOf).
 	boot uint64
+	// live: inc runs at its gate, as far as this server has seen: a boot
+	// began (Boot), or a push for it was built (Gate: a running gated
+	// shed adopted at start-up) and it has not stopped since; a stop
+	// (Drop) ends it (stopped), and only a new boot begins it again, so a
+	// push built for a shed that has just stopped does not. The refresh
+	// timer lists only these (Live).
+	live, stopped bool
 }
 
 // NewStore returns a store whose sheds' files live in dir(name) (the
@@ -231,6 +238,21 @@ func (s *Store) writeLocked(e *entry, rec record) error {
 	return nil
 }
 
+// lookLocked is entryLocked for a read: an incarnation with no entry in
+// memory and no record of its own on disk (never delivered to, or deleted:
+// its instance directory removed and Forget called while a request was
+// still out) is answered from a blank entry that is not kept, so a late
+// read leaves nothing behind (H6 review, grok 2). Only the writers make
+// entries. The caller holds s.mu.
+func (s *Store) lookLocked(inc Incarnation) (*entry, error) {
+	if _, ok := s.sheds[inc.key()]; !ok {
+		if _, ok, err := s.readRecordLocked(inc); err == nil && !ok {
+			return &entry{inc: inc, read: true}, nil
+		}
+	}
+	return s.entryLocked(inc)
+}
+
 // readRecordLocked reads inc's record alone, not its CA (ok false: none,
 // or another incarnation's). The caller holds s.mu.
 func (s *Store) readRecordLocked(inc Incarnation) (rec record, ok bool, err error) {
@@ -296,7 +318,7 @@ func writeFileAtomic(path string, data []byte) error {
 func (s *Store) Credentials(inc Incarnation) (Owner, []Meta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, err := s.entryLocked(inc)
+	e, err := s.lookLocked(inc)
 	return e.rec.Owner, cloneMetas(e.rec.Credentials), err
 }
 
@@ -564,7 +586,7 @@ func (s *Store) Pushed(inc Incarnation, seq uint64) {
 func (s *Store) Failed(inc Incarnation, seq uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, _ := s.entryLocked(inc)
+	e, _ := s.lookLocked(inc)
 	if seq > e.applied && seq == e.next {
 		e.offline = true
 	}
@@ -577,7 +599,7 @@ func (s *Store) Failed(inc Incarnation, seq uint64) {
 func (s *Store) Current(inc Incarnation, seq uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, _ := s.entryLocked(inc)
+	e, _ := s.lookLocked(inc)
 	return seq != 0 && seq > e.applied && seq <= e.next
 }
 
@@ -644,7 +666,7 @@ func (s *Store) BootOf(inc Incarnation) uint64 {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, _ := s.entryLocked(inc)
+	e, _ := s.lookLocked(inc)
 	return e.boot
 }
 
@@ -720,6 +742,7 @@ func (s *Store) Boot(inc Incarnation, asking bool) {
 	e, _ := s.entryLocked(inc)
 	dropLocked(e)
 	e.asked = asking
+	e.live, e.stopped = true, false
 }
 
 // Drop forgets inc's values and boot state (its stop: the gate no longer
@@ -733,6 +756,7 @@ func (s *Store) Drop(inc Incarnation) {
 
 func dropLocked(e *entry) {
 	e.boot++
+	e.live, e.stopped = false, true
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
 	e.withheld, e.withholding, e.owed = false, false, ""
 	e.installed, e.installFailed = "", false
@@ -788,7 +812,7 @@ func (s *Store) EnsureCA(inc Incarnation) (changed bool, err error) {
 func (s *Store) CA(inc Incarnation) (cert string, key Secret, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, _ := s.entryLocked(inc)
+	e, _ := s.lookLocked(inc)
 	if e.ca == nil {
 		return "", "", false
 	}
@@ -815,7 +839,10 @@ type Gate struct {
 func (s *Store) Gate(inc Incarnation) (Gate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, err := s.entryLocked(inc)
+	e, err := s.lookLocked(inc)
+	if !e.stopped {
+		e.live = true
+	}
 	g := Gate{Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), Loaded: e.loaded, Seq: e.applied}
 	if e.loaded {
 		g.Values = slices.Clone(e.values)
@@ -835,7 +862,7 @@ func (s *Store) Values(inc Incarnation) (loaded bool, values []Value) {
 func (s *Store) Loaded(inc Incarnation) (loaded bool, values []Value, seq uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, _ := s.entryLocked(inc)
+	e, _ := s.lookLocked(inc)
 	if !e.loaded {
 		return false, nil, e.applied
 	}
@@ -871,6 +898,26 @@ func (s *Store) HeldAt(inc Incarnation, names []string) (bool, uint64) {
 		}
 	}
 	return false, e.boot
+}
+
+// StillMissing is HeldAt's decision made again for boot (Held's request,
+// under the shed's lock): inc is in that boot, its values are still
+// unknown (no answer applied since), it is not marked not_asked, and a
+// credential of its metadata is not among the names its gate last
+// reported held. It makes no entry.
+func (s *Store) StillMissing(inc Incarnation, boot uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil || e.boot != boot || e.loaded || e.rec.NotAsked {
+		return false
+	}
+	for _, m := range e.rec.Credentials {
+		if !slices.Contains(e.gateHeld, m.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // SetNotAsked records, with inc's metadata, whether its last start asked
@@ -1010,6 +1057,55 @@ func (s *Store) Recheck(origin string) []Incarnation {
 	return out
 }
 
+// Booted is an incarnation with its boot (BootOf) when it was listed.
+type Booted struct {
+	Inc  Incarnation
+	Boot uint64
+}
+
+// Owned lists the incarnations whose credentials were delivered under
+// origin (their owner's recorded origin) and that hold some, each with its
+// boot; user, when not "", keeps only that user's. It sees only the
+// incarnations the store has read since the server started (a running
+// gated shed is read by its first push); it does not know which run.
+func (s *Store) Owned(origin, user string) []Booted {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Booted
+	for _, e := range s.sheds {
+		o := e.rec.Owner
+		if o.Origin == origin && (user == "" || o.User == user) && len(e.rec.Credentials) > 0 {
+			out = append(out, Booted{Inc: e.inc, Boot: e.boot})
+		}
+	}
+	return out
+}
+
+// Live lists the incarnations running at their gate (see entry.live) whose
+// credentials were delivered under origin and that hold some, each with
+// its boot: the refresh timer's list. A stopped shed and one that never
+// had a gate (an open shed) are not listed.
+func (s *Store) Live(origin string) []Booted {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Booted
+	for _, e := range s.sheds {
+		if e.live && e.rec.Owner.Origin == origin && len(e.rec.Credentials) > 0 {
+			out = append(out, Booted{Inc: e.inc, Boot: e.boot})
+		}
+	}
+	return out
+}
+
+// NotAsked reports inc's not_asked mark (SetNotAsked): its last start asked
+// for no values, and no refresh asks for them.
+func (s *Store) NotAsked(inc Incarnation) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, _ := s.lookLocked(inc)
+	return e.rec.NotAsked
+}
+
 // WithheldState reports whether the gate acknowledged a push that withheld
 // inc's gate credentials (withheld), whether one that withholds them is
 // built and not acknowledged (withholding), and whether a request is owed
@@ -1044,7 +1140,7 @@ func (s *Store) SetInstallFailed(inc Incarnation) {
 func (s *Store) Installed(inc Incarnation) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, _ := s.entryLocked(inc)
+	e, _ := s.lookLocked(inc)
 	return e.installed
 }
 
@@ -1078,7 +1174,7 @@ type State struct {
 func (s *Store) Snapshot(inc Incarnation) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e, err := s.entryLocked(inc)
+	e, err := s.lookLocked(inc)
 	st := State{
 		Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), HasCA: e.ca != nil,
 		Loaded: e.loaded, Offline: e.offline, InstallFailed: e.installFailed, Installed: e.installed != "",

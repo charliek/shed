@@ -57,6 +57,19 @@ func NewValuesRequester(svc *Service, shed func(name string) (RequestShed, error
 	return &ValuesRequester{svc: svc, shed: shed}
 }
 
+// Periodic reports whether user's running gated sheds are asked again on
+// the refresh timer (gatecred.Requester; plan 048 D3): when the account
+// service answers them now, by their policy and binding. A local user and
+// a person bound to a machine are not on the timer.
+func (v *ValuesRequester) Periodic(user, origin string) bool {
+	s := v.svc
+	if s == nil || origin != OriginDirectory || s.Policy(user) == PolicyMachine {
+		return false
+	}
+	_, hosted := s.source(Params{User: user, Origin: origin}).(hostedSource)
+	return hosted
+}
+
 // RequestValues sends r's request and, when its answer is accepted, hands
 // its gate values for r's credentials (valuesFor), and the names it gave
 // none or bound otherwise, to r.Apply (which checks the shed again under

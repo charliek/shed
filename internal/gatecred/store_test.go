@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1006,5 +1007,153 @@ func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the parked reader never read")
+	}
+}
+
+// TestOwnedAndNotAsked (plan 048 P-d, P-g): Owned lists the incarnations
+// read since start-up whose credentials were delivered under the origin
+// (and to the user, when one is named), each with its boot; one without
+// credentials, or under another origin, is not listed. NotAsked reads the
+// record's mark.
+func TestOwnedAndNotAsked(t *testing.T) {
+	s, root := newTestStore(t)
+	inc := func(name string) Incarnation { return Incarnation{Name: name, CreatedAt: t0} }
+	for _, c := range []struct {
+		name  string
+		owner Owner
+		metas []Meta
+	}{
+		{"alice1", Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}},
+		{"bob1", Owner{User: "bob", Origin: "directory"}, []Meta{meta("github", "api.example.test")}},
+		{"local1", Owner{User: "alice", Origin: "local"}, []Meta{meta("github", "api.example.test")}},
+		{"empty1", Owner{User: "alice", Origin: "directory"}, nil},
+	} {
+		mkdir(t, root, c.name)
+		if err := s.Replace(inc(c.name), c.owner, c.metas); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Drop(inc("bob1"))
+	names := func(bs []Booted) []string {
+		var out []string
+		for _, b := range bs {
+			out = append(out, fmt.Sprintf("%s@%d", b.Inc.Name, b.Boot))
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := names(s.Owned("directory", "")); !slices.Equal(got, []string{"alice1@0", "bob1@1"}) {
+		t.Fatalf("Owned(directory) = %v", got)
+	}
+	if got := names(s.Owned("directory", "alice")); !slices.Equal(got, []string{"alice1@0"}) {
+		t.Fatalf("Owned(directory, alice) = %v", got)
+	}
+	if s.NotAsked(inc("alice1")) {
+		t.Fatal("not asked before the mark")
+	}
+	if err := s.SetNotAsked(inc("alice1"), true); err != nil {
+		t.Fatal(err)
+	}
+	if !s.NotAsked(inc("alice1")) {
+		t.Fatal("the mark is not read")
+	}
+}
+
+// TestLive (plan 048 P-d, sol's H6 review 2): the refresh timer's list is
+// the incarnations running at their gate: a boot begun (Boot), or a push
+// built (Gate, a running shed adopted at start-up), and not stopped since;
+// a stop removes it and a push built after the stop does not bring it
+// back; a shed never booted or pushed (an open one) is never listed.
+func TestLive(t *testing.T) {
+	s, root := newTestStore(t)
+	inc := func(name string) Incarnation { return Incarnation{Name: name, CreatedAt: t0} }
+	for _, name := range []string{"booted", "adopted", "open", "stopped"} {
+		mkdir(t, root, name)
+		if err := s.Replace(inc(name), Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Boot(inc("booted"), false)
+	if _, err := s.Gate(inc("adopted")); err != nil {
+		t.Fatal(err)
+	}
+	s.Boot(inc("stopped"), false)
+	s.Drop(inc("stopped"))
+	if _, err := s.Gate(inc("stopped")); err != nil {
+		t.Fatal(err)
+	}
+	names := func() []string {
+		var out []string
+		for _, b := range s.Live("directory") {
+			out = append(out, b.Inc.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := names(); !slices.Equal(got, []string{"adopted", "booted"}) {
+		t.Fatalf("Live = %v", got)
+	}
+	if len(s.Live("local")) != 0 {
+		t.Fatal("listed under another origin")
+	}
+	s.Boot(inc("stopped"), false)
+	s.Drop(inc("adopted"))
+	if got := names(); !slices.Equal(got, []string{"booted", "stopped"}) {
+		t.Fatalf("after a start and a stop: Live = %v", got)
+	}
+}
+
+// TestLateReadsAfterForgetLeaveNoEntry (H6 review, grok 2): a request in
+// flight when its shed is deleted (the instance directory removed, then
+// Forget) reaches the store afterwards without the shed's lock: its Live
+// check (BootOf, Pending), its failure (Failed) and any other read. None
+// of them makes an entry again; a read of a shed with a record on disk
+// still reads it.
+func TestLateReadsAfterForgetLeaveNoEntry(t *testing.T) {
+	s, root := newTestStore(t)
+	keep := Incarnation{Name: "keep", CreatedAt: t0}
+	inc := Incarnation{Name: "box", CreatedAt: t0}
+	for _, i := range []Incarnation{keep, inc} {
+		mkdir(t, root, i.Name)
+		if err := s.Replace(i, Owner{User: "alice", Origin: "directory"}, []Meta{meta("github", "api.example.test")}); err != nil {
+			t.Fatal(err)
+		}
+		s.Boot(i, false)
+	}
+	boot := s.BootOf(inc)
+	seq := s.Begin(inc) // the request in flight
+	if err := os.RemoveAll(filepath.Join(root, inc.Name)); err != nil {
+		t.Fatal(err)
+	}
+	s.Forget(inc)
+	entries := func() int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.sheds)
+	}
+	before := entries()
+	// The request's Live, then its failure, then every other read.
+	if s.BootOf(inc) == boot && s.Pending(inc, seq) {
+		t.Fatal("a deleted shed's request is still live")
+	}
+	s.Failed(inc, seq)
+	s.Current(inc, seq)
+	_, _, _ = s.Credentials(inc)
+	_, _, _ = s.CA(inc)
+	_, _ = s.Gate(inc)
+	_, _, _ = s.Loaded(inc)
+	s.NotAsked(inc)
+	s.Installed(inc)
+	_, _ = s.Snapshot(inc)
+	if n := entries(); n != before {
+		t.Fatalf("%d entries after the late reads, %d before", n, before)
+	}
+	if len(s.Live("directory")) != 1 {
+		t.Fatal("the deleted shed is listed")
+	}
+	// A shed with a record (a server restart: nothing in memory) is read.
+	s2 := NewStore(func(name string) string { return filepath.Join(root, name) })
+	if _, metas, err := s2.Credentials(keep); err != nil || len(metas) != 1 {
+		t.Fatalf("a record on disk read as %v, %v", metas, err)
 	}
 }

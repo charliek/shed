@@ -25,3 +25,33 @@ func TestDeliveryTimeout(t *testing.T) {
 		}
 	}
 }
+
+// TestDeliveryRefreshInterval (plan 048 P-i): delivery.refresh_interval
+// defaults to 10 min (zero too), takes a set value, and is refused outside
+// 1 min to 1 h, with its bounds in the error.
+func TestDeliveryRefreshInterval(t *testing.T) {
+	if got := (&ServerConfig{}).DeliveryRefreshInterval(); got != 10*time.Minute {
+		t.Fatalf("default = %s", got)
+	}
+	for _, tc := range []struct {
+		d  time.Duration
+		ok bool
+	}{{0, true}, {time.Minute, true}, {25 * time.Minute, true}, {time.Hour, true},
+		{59 * time.Second, false}, {-time.Minute, false}, {time.Hour + time.Second, false}} {
+		c := &ServerConfig{Delivery: &DeliveryConfig{RefreshInterval: Duration(tc.d)}}
+		err := c.validateDelivery()
+		if (err == nil) != tc.ok {
+			t.Errorf("delivery.refresh_interval %s: %v, want ok %v", tc.d, err, tc.ok)
+		}
+		if !tc.ok && (err == nil || err.Error() != "invalid delivery.refresh_interval: "+tc.d.String()+" (must be from 1m0s to 1h0m0s)") {
+			t.Errorf("delivery.refresh_interval %s: error %v", tc.d, err)
+		}
+		want := tc.d
+		if tc.d == 0 {
+			want = 10 * time.Minute
+		}
+		if tc.ok && c.DeliveryRefreshInterval() != want {
+			t.Errorf("DeliveryRefreshInterval() = %s, want %s", c.DeliveryRefreshInterval(), want)
+		}
+	}
+}

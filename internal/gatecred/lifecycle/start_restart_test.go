@@ -261,7 +261,7 @@ func TestRequestForAnEarlierBoot(t *testing.T) {
 	if err := e.m.Prepare(e.sh, false); err != nil {
 		t.Fatal(err)
 	}
-	e.m.request(Inc(e.sh), boot, gatecred.ReasonRefresh)
+	e.m.request(Inc(e.sh), boot, gatecred.ReasonRefresh, e.m.Busy(Inc(e.sh)))
 	e.m.Wait()
 	if got := e.req.reasons(); len(got) != 0 {
 		t.Fatalf("requests %v for an earlier boot", got)
@@ -269,7 +269,7 @@ func TestRequestForAnEarlierBoot(t *testing.T) {
 
 	// An answer out across a stop and a start.
 	e.req.hold = true
-	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonRefresh)
+	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonRefresh, e.m.Busy(Inc(e.sh)))
 	e.m.Wait()
 	if len(e.req.reqs) != 1 {
 		t.Fatalf("requests %v", e.req.reasons())

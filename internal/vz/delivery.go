@@ -12,6 +12,7 @@ import (
 	"github.com/charliek/shed/internal/backend/orchestrator"
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
+	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/vmutil"
 )
 
@@ -125,5 +126,6 @@ func (c *Client) LoadShed(ctx context.Context, name string, mintID bool) (*orche
 		},
 		GateCredentials:   c.gcred.Store(),
 		EnsureTermination: c.ensureTermination(name),
+		GateBusy:          func() func() { return c.gcred.Busy(lifecycle.Inc(shed)) },
 	}, nil
 }

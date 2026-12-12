@@ -85,6 +85,9 @@ type fakeHost struct {
 	beforeAttach func()
 	// onLock, when set, runs at each Lock before the lock is taken.
 	onLock func()
+	// onUnlock, when set, runs once, at the next unlock, after the lock
+	// is released (then it is cleared).
+	onUnlock func()
 	// onCurrent, when set, is given each Current's context.
 	onCurrent func(ctx context.Context)
 }
@@ -97,7 +100,16 @@ func (h *fakeHost) Lock(string) func() {
 		onLock()
 	}
 	h.locks.Lock()
-	return h.locks.Unlock
+	return func() {
+		h.locks.Unlock()
+		h.mu.Lock()
+		after := h.onUnlock
+		h.onUnlock = nil
+		h.mu.Unlock()
+		if after != nil {
+			after()
+		}
+	}
 }
 func (h *fakeHost) Current(ctx context.Context, inc gatecred.Incarnation) (*Current, error) {
 	h.mu.Lock()
@@ -177,6 +189,14 @@ type fakeRequester struct {
 	beforeSend func()
 	// sent counts the requests that passed their final dispatch.
 	sent int
+	// periodic is Periodic's answer.
+	periodic bool
+}
+
+func (r *fakeRequester) Periodic(string, string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.periodic
 }
 
 func (r *fakeRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
@@ -1131,6 +1151,8 @@ func TestCloseCancelsInFlight(t *testing.T) {
 
 type blockingRequester struct{ started chan struct{} }
 
+func (blockingRequester) Periodic(string, string) bool { return false }
+
 func (r blockingRequester) RequestValues(ctx context.Context, _ gatecred.ValuesRequest) error {
 	close(r.started)
 	<-ctx.Done()
@@ -1169,7 +1191,7 @@ func TestFailedPushIsNotHeld(t *testing.T) {
 	e.req.mu.Lock()
 	e.req.hold = false
 	e.req.mu.Unlock()
-	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonStart)
+	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonStart, e.m.Busy(Inc(e.sh)))
 	e.m.Wait()
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
 		t.Fatalf("after the retry github %q", got)
@@ -1831,6 +1853,8 @@ type gatedRequester struct {
 	errs    []error
 }
 
+func (*gatedRequester) Periodic(string, string) bool { return false }
+
 func (r *gatedRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
 	r.mu.Lock()
 	r.reasons = append(r.reasons, req.Reason)
@@ -2253,6 +2277,8 @@ type parkedRequester struct {
 	end       chan func(gatecred.ValuesRequest) error
 	sent      atomic.Int32 // requests dispatched (past their last Live check)
 }
+
+func (*parkedRequester) Periodic(string, string) bool { return false }
 
 func (r *parkedRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
 	if r.afterSend && req.Live != nil && !req.Live() {
