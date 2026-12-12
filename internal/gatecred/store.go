@@ -107,6 +107,13 @@ type entry struct {
 	// acknowledged yet (Withholding): until it is (WithheldAcked), the gate
 	// may still hold them.
 	withholding bool
+	// notInAnswer and bindingChanged are the reasons the last applied
+	// values answer (LoadAnswer) gives its credentials without a value
+	// (plan 048 P-e, A15): absent from it, or bound by it to other rules
+	// than the shed has. In memory only; replaced by every load, and
+	// cleared by a stop or a new boot (dropLocked), Clear and a
+	// delivery's replace (replaceLocked).
+	notInAnswer, bindingChanged []string
 	// owed is the request (gatecred.ReasonStart or ReasonRefresh) that was
 	// not sent because the gate credentials were withheld ("" none): it is
 	// sent once they no longer are (lifecycle's ListPublished).
@@ -373,6 +380,7 @@ func (s *Store) replaceLocked(e *entry, owner Owner, metas []Meta) error {
 		return err
 	}
 	e.values = keepBound(e.values, prev, metas)
+	e.notInAnswer, e.bindingChanged = nil, nil
 	return nil
 }
 
@@ -412,6 +420,7 @@ func (s *Store) Clear(inc Incarnation) error {
 	e, err := s.entryLocked(inc)
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
 	e.withheld, e.withholding, e.owed = false, false, ""
+	e.notInAnswer, e.bindingChanged = nil, nil
 	e.applied = e.next
 	if err != nil {
 		return err
@@ -455,15 +464,46 @@ func (s *Store) Begin(inc Incarnation) uint64 {
 // P12): only if seq is newer than the last applied, and then it replaces
 // the whole set (an empty one clears), filtered to the metadata's names.
 // It reports whether it applied. It does not push: a delivery loads before
-// it calls EnsureTermination, which pushes what is loaded.
+// it calls EnsureTermination, which pushes what is loaded. It is LoadAnswer
+// with no reasons.
 func (s *Store) Load(inc Incarnation, seq uint64, values []Value) bool {
+	applied, _ := s.LoadAnswer(inc, seq, values, nil, nil)
+	return applied
+}
+
+// LoadAnswer is Load for a values answer (plan 048 P-e): it also replaces
+// the credentials' reasons, notInAnswer and bindingChanged (each kept for
+// a name of the metadata only), and reports whether the load took away a
+// value the gate may hold (removes, Z6): a name of the metadata left with
+// no value that, before it, had one, or whose values were not known, or
+// whose last push failed (unpushed). The caller pushes; when removes and
+// the push fails, it closes the shed at its gate.
+func (s *Store) LoadAnswer(inc Incarnation, seq uint64, values []Value, notInAnswer, bindingChanged []string) (applied, removes bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, _ := s.entryLocked(inc)
-	return loadLocked(e, seq, values)
+	mayHold := func(name string) bool { return !e.loaded || e.unpushed || hasValue(e.values, name) }
+	var held []string
+	for _, m := range e.rec.Credentials {
+		if mayHold(m.Name) {
+			held = append(held, m.Name)
+		}
+	}
+	if !loadLocked(e, seq, values) {
+		return false, false
+	}
+	e.notInAnswer = namesOf(notInAnswer, e.rec.Credentials)
+	e.bindingChanged = namesOf(bindingChanged, e.rec.Credentials)
+	for _, name := range held {
+		if !hasValue(e.values, name) {
+			removes = true
+		}
+	}
+	return true, removes
 }
 
-// loadLocked is Load's change. The caller holds s.mu.
+// loadLocked is Load's change: the values, and no reasons (a values
+// answer's LoadAnswer sets its own after it). The caller holds s.mu.
 func loadLocked(e *entry, seq uint64, values []Value) bool {
 	if seq == 0 || seq <= e.applied || seq > e.next {
 		return false
@@ -472,7 +512,25 @@ func loadLocked(e *entry, seq uint64, values []Value) bool {
 	e.loaded = true
 	e.values = filterValues(values, e.rec.Credentials)
 	e.gateHeld, e.asked, e.offline, e.unpushed, e.owed = nil, false, false, false, ""
+	e.notInAnswer, e.bindingChanged = nil, nil
 	return true
+}
+
+// hasValue reports whether values hold one for name.
+func hasValue(values []Value, name string) bool {
+	return slices.ContainsFunc(values, func(v Value) bool { return v.Name == name })
+}
+
+// namesOf are the names of metas that names holds, in metas' order (nil
+// when none).
+func namesOf(names []string, metas []Meta) []string {
+	var out []string
+	for _, m := range metas {
+		if slices.Contains(names, m.Name) {
+			out = append(out, m.Name)
+		}
+	}
+	return out
 }
 
 // Unpushed records that the push carrying the values the request numbered
@@ -678,6 +736,7 @@ func dropLocked(e *entry) {
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, false, false
 	e.withheld, e.withholding, e.owed = false, false, ""
 	e.installed, e.installFailed = "", false
+	e.notInAnswer, e.bindingChanged = nil, nil
 	e.applied = e.next
 }
 
@@ -1010,6 +1069,9 @@ type State struct {
 	Offline       bool
 	InstallFailed bool
 	Installed     bool
+	// NotInAnswer and BindingChanged are the names the last applied values
+	// answer gave no value, and bound to other rules (Store.LoadAnswer).
+	NotInAnswer, BindingChanged []string
 }
 
 // Snapshot returns inc's state.
@@ -1021,6 +1083,7 @@ func (s *Store) Snapshot(inc Incarnation) (State, error) {
 		Owner: e.rec.Owner, Credentials: cloneMetas(e.rec.Credentials), HasCA: e.ca != nil,
 		Loaded: e.loaded, Offline: e.offline, InstallFailed: e.installFailed, Installed: e.installed != "",
 		Unpushed: e.unpushed, Withheld: e.withheld, NotAsked: e.rec.NotAsked,
+		NotInAnswer: slices.Clone(e.notInAnswer), BindingChanged: slices.Clone(e.bindingChanged),
 	}
 	if e.loaded && !e.unpushed {
 		for _, v := range e.values {

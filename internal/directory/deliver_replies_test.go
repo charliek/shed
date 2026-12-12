@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,6 +20,8 @@ import (
 
 	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/delivery/refsource"
+	"github.com/charliek/shed/internal/gate/policy"
+	"github.com/charliek/shed/internal/gatecred"
 )
 
 // The server's half of the provision contract's hosted replies
@@ -341,5 +345,131 @@ func TestHostedRepliesClassified(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no hosted reply fixture")
+	}
+}
+
+// valuesCredentials are the gate credentials a values request asks for:
+// those of accept/values-items-and-gate, with its rules.
+var valuesCredentials = []gatecred.Meta{
+	{Name: "forge-token", Rules: []policy.CredentialRule{{Host: "api.git.example.test", Header: "Authorization", Scheme: "bearer"}}},
+	{Name: "example-model-key", Rules: []policy.CredentialRule{{Host: "api.model.example.test", Header: "x-api-key", Scheme: "raw"}}},
+}
+
+// TestHostedValuesRepliesAtTheGate plays the replies to a values request
+// (start or refresh) through the client, the hosted source and the values
+// requester, and holds what follows at the gate to the fixture's
+// expect.gate (section 3b, "Values requests"): applied (the answer's gate
+// values handed to Apply), cleared (Apply with no value, every name
+// absent) or kept (no answer: an error that is not stale, and no Apply).
+// The replies with no body of the request's (statuses, an unreachable or
+// silent service, the token request's refusals) are played to a values
+// request too, their expect.gate read from their result: not_applicable
+// is cleared and failed is kept.
+func TestHostedValuesRepliesAtTheGate(t *testing.T) {
+	dir := filepath.Join(provided, "fixtures", "hosted", "replies")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	played := map[string]int{}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f hostedReplyFixture
+		if err := json.Unmarshal(raw, &f); err != nil {
+			t.Fatalf("%s: %v", e.Name(), err)
+		}
+		gate := f.Expect.Gate
+		if gate == "" {
+			bodied := false
+			for _, c := range f.Calls {
+				bodied = bodied || c.Answer != "" || c.Generate != ""
+			}
+			switch {
+			case bodied:
+				continue
+			case f.Expect.Result == "not_applicable":
+				gate = "cleared"
+			case f.Expect.Result == "failed":
+				gate = "kept"
+			default:
+				continue
+			}
+		}
+		played[gate]++
+		t.Run(f.Name, func(t *testing.T) {
+			t.Parallel()
+			svc := &replyService{t: t, f: f}
+			srv := httptest.NewServer(svc)
+			t.Cleanup(srv.Close)
+			paths := map[string]bool{}
+			timeout := 10 * time.Second
+			if f.Token != nil && f.Token.Unreachable {
+				paths["/oauth2/token"] = true
+			}
+			for _, c := range f.Calls {
+				if c.Unreachable {
+					paths["/v1/deliveries"] = true
+				}
+				if c.Silent {
+					timeout = time.Second
+				}
+			}
+			c, err := NewClient(ClientConfig{
+				Enrolment: worldEnrolment(t, srv.URL), AllowPlainHTTP: true,
+				baseTransport: &unreachable{paths: paths, next: http.DefaultTransport},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds := delivery.NewService(noPin{}, timeout)
+			ds.SetOrigin(func(string) string { return delivery.OriginDirectory })
+			ds.SetHosted(clientHosted{c})
+			p := requestParams(t, f.Request)
+			reason := gatecred.ReasonRefresh
+			if p.Reason == delivery.ReasonStart {
+				reason = gatecred.ReasonStart
+			}
+			r := delivery.NewValuesRequester(ds, func(string) (delivery.RequestShed, error) { return p.Shed, nil })
+			type applied struct {
+				values          []gatecred.Value
+				absent, changed []string
+			}
+			var got []applied
+			err = r.RequestValues(context.Background(), gatecred.ValuesRequest{
+				Shed: gatecred.Incarnation{Name: p.Shed.Name, CreatedAt: time.Date(2026, 11, 23, 10, 0, 0, 0, time.UTC)},
+				ID:   p.Shed.ID, User: p.User, Origin: delivery.OriginDirectory, Reason: reason, Seq: 1,
+				Credentials: valuesCredentials,
+				Apply: func(_ context.Context, v []gatecred.Value, absent, changed []string) error {
+					got = append(got, applied{v, absent, changed})
+					return nil
+				},
+			})
+			names := []string{"forge-token", "example-model-key"}
+			switch gate {
+			case "applied":
+				if err != nil || len(got) != 1 || len(got[0].values) != 2 || got[0].absent != nil || got[0].changed != nil {
+					t.Fatalf("applied: err %v, Apply %+v", err, got)
+				}
+			case "cleared":
+				if err != nil || len(got) != 1 || len(got[0].values) != 0 || !slices.Equal(got[0].absent, names) {
+					t.Fatalf("cleared: err %v, Apply %+v", err, got)
+				}
+			case "kept":
+				if err == nil || errors.Is(err, gatecred.ErrStale) || len(got) != 0 {
+					t.Fatalf("kept: err %v, Apply %+v", err, got)
+				}
+			default:
+				t.Fatalf("expect.gate %q", gate)
+			}
+		})
+	}
+	if played["applied"] == 0 || played["cleared"] < 4 || played["kept"] < 5 {
+		t.Fatalf("played %v: too few replies to a values request", played)
 	}
 }

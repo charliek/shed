@@ -5,15 +5,16 @@ import (
 	"time"
 )
 
-// The reasons of a request for values only (plan 045 G10): contract v2
-// names them, and this plan sends them.
+// The reasons of a request for values only (plan 045 G10): the provision
+// contract names them, and the server sends them.
 const (
 	ReasonStart   = "start"
 	ReasonRefresh = "refresh"
 )
 
-// ValuesRequest asks a shed's user's machine source for the values of the
-// shed's gate credentials, for a start or a refresh (plan 045 G10, P12).
+// ValuesRequest asks a shed's user's source (a machine on a version 3
+// stream, or the account service) for the values of the shed's gate
+// credentials, for a start or a refresh (plan 045 G10, P12; plan 048 L3).
 // Only the answer's gate member is taken; its items are never written.
 type ValuesRequest struct {
 	Shed Incarnation
@@ -45,7 +46,13 @@ type ValuesRequest struct {
 	// lock it checks the shed again (the same incarnation, id, reset
 	// generation and boot, running, a person's, the origin unchanged and
 	// the owner the metadata's), loads them if Seq is still the newest (an answer
-	// replaces the whole set) and pushes the shed's state to its gate. A
+	// replaces the whole set) and pushes the shed's state to its gate.
+	// notInAnswer are the names of Credentials the answer gave no value
+	// (every name, for an answer with nothing for this person), and
+	// bindingChanged those it bound to other rules than the shed has (no
+	// value taken): the store keeps both as the credentials' reasons
+	// (Store.LoadAnswer). An answer that takes away a value the gate may
+	// hold, and whose push fails, closes the shed at its gate. A
 	// stale answer, or one that arrives once the server is stopping, is
 	// ErrStale; nothing is applied then. Another error after the load is
 	// a failed push: the values stay loaded, are not reported held
@@ -53,7 +60,7 @@ type ValuesRequest struct {
 	// request stays due, so it is retried; RequestValues returns that
 	// error (as it is, or wrapped with %w). The push has a deadline of its
 	// own that ctx's cancellation does not cut short.
-	Apply func(ctx context.Context, values []Value) error
+	Apply func(ctx context.Context, values []Value, notInAnswer, bindingChanged []string) error
 }
 
 // Requester sends ValuesRequests: the delivery service's start and refresh

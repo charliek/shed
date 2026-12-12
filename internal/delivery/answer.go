@@ -46,6 +46,12 @@ type Answer struct {
 	// placeholder the server gave it (nil when the answer has none; an
 	// empty list when it is []).
 	Gate []GateCredential
+	// GatePresent says the answer has a gate member at all, [] included
+	// (set by judgeAnswer). Only the hosted values branch reads it (Z3):
+	// from the account service, a 200 without the member is no answer to
+	// a values request, and the values the gate holds are kept. A
+	// machine's empty set is an omitted member, so its branch does not.
+	GatePresent bool
 }
 
 // Item is one thing to write into the shed: a file, or an env variable.
@@ -278,6 +284,7 @@ func judgeAnswer(body []byte, req *Request, o judgeOptions) (*Answer, *Refusal) 
 	if gate == nil {
 		return a, nil
 	}
+	a.GatePresent = true
 	if a.Gate, r = parseGate(gate.elems); r != nil {
 		return nil, r
 	}

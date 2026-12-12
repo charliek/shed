@@ -83,10 +83,29 @@ type fakeHost struct {
 	// beforeAttach, when set, runs at the start of each push, before the
 	// push's Attach.
 	beforeAttach func()
+	// onLock, when set, runs at each Lock before the lock is taken.
+	onLock func()
+	// onCurrent, when set, is given each Current's context.
+	onCurrent func(ctx context.Context)
 }
 
-func (h *fakeHost) Lock(string) func() { h.locks.Lock(); return h.locks.Unlock }
-func (h *fakeHost) Current(_ context.Context, inc gatecred.Incarnation) (*Current, error) {
+func (h *fakeHost) Lock(string) func() {
+	h.mu.Lock()
+	onLock := h.onLock
+	h.mu.Unlock()
+	if onLock != nil {
+		onLock()
+	}
+	h.locks.Lock()
+	return h.locks.Unlock
+}
+func (h *fakeHost) Current(ctx context.Context, inc gatecred.Incarnation) (*Current, error) {
+	h.mu.Lock()
+	onCurrent := h.onCurrent
+	h.mu.Unlock()
+	if onCurrent != nil {
+		onCurrent(ctx)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.curFails > 0 {
@@ -184,7 +203,7 @@ func (r *fakeRequester) RequestValues(ctx context.Context, req gatecred.ValuesRe
 	if hold {
 		return nil
 	}
-	return req.Apply(ctx, values)
+	return req.Apply(ctx, values, nil, nil)
 }
 
 func (r *fakeRequester) reasons() []string {
@@ -514,7 +533,7 @@ func TestBootAfterStopNeverKeeps(t *testing.T) {
 			if e.agent.count() != installs+1 {
 				t.Fatalf("the install did not run again: %d", e.agent.count())
 			}
-			if err := e.req.reqs[0].Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}); err != nil {
+			if err := e.req.reqs[0].Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
@@ -682,18 +701,18 @@ func TestStaleAnswers(t *testing.T) {
 	}
 	// A reset since the request.
 	e.host.cur.ResetGen++
-	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("across a reset: %v", err)
 	}
 	e.host.cur.ResetGen--
 	// A stop since the request.
 	e.m.Drop(Inc(e.sh))
-	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("across a stop: %v", err)
 	}
 	// Another incarnation now.
 	e.host.cur = &Current{Shed: &config.Shed{Name: "box", CreatedAt: t0.Add(time.Hour), User: "alice", NetworkProfile: config.NetworkProfileGated}, ID: "id2"}
-	if err := first.Apply(ctx, nil); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(ctx, nil, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("another incarnation: %v", err)
 	}
 }
@@ -1134,7 +1153,7 @@ func TestFailedPushIsNotHeld(t *testing.T) {
 	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
-	if err := first.Apply(context.Background(), e.req.values); err == nil {
+	if err := first.Apply(context.Background(), e.req.values, nil, nil); err == nil {
 		t.Fatal("a failed push applied without error")
 	}
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonNotPushed {
@@ -1394,7 +1413,7 @@ func TestNoWorkAfterClose(t *testing.T) {
 	first := e.req.reqs[0]
 	e.m.Close()
 	p0, _ := e.host.counts()
-	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("Apply after Close = %v, want ErrStale", err)
 	}
 	if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 0 {
@@ -1507,7 +1526,7 @@ func TestPushedClearsNotPushed(t *testing.T) {
 	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
-	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}); err == nil {
+	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); err == nil {
 		t.Fatal("a failed push applied without error")
 	}
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonNotPushed {
@@ -1821,7 +1840,7 @@ func (r *gatedRequester) RequestValues(ctx context.Context, req gatecred.ValuesR
 	if rel != nil {
 		<-rel
 	}
-	err := req.Apply(ctx, r.values)
+	err := req.Apply(ctx, r.values, nil, nil)
 	r.mu.Lock()
 	r.errs = append(r.errs, err)
 	r.mu.Unlock()
@@ -2308,7 +2327,7 @@ func TestRefreshNeverUndoesAProvision(t *testing.T) {
 				pr.end <- func(gatecred.ValuesRequest) error { return errors.New("source offline") }
 			default:
 				pr.end <- func(r gatecred.ValuesRequest) error {
-					err := r.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel + "old"}})
+					err := r.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel + "old"}}, nil, nil)
 					if !errors.Is(err, gatecred.ErrStale) {
 						t.Errorf("the old request's answer: %v, want stale", err)
 					}

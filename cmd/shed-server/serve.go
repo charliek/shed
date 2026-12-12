@@ -188,10 +188,11 @@ func wireGateCredentials(m *lifecycle.Manager, origin func(user string) string, 
 }
 
 // wireGateValues gives the backend's gate-credential manager its start and
-// refresh requests (plan 045 G10, P12, C3): the delivery service asks the
-// shed's user's machine source, on a version 3 stream only, for the
-// values; shed reads a shed's request member by its name. Without it the
-// manager asks nobody and the values stay missing.
+// refresh requests (plan 045 G10, P12, C3; plan 048 L3): the delivery
+// service asks the shed's user's source for the values, a machine on a
+// version 3 stream or the account service; shed reads a shed's request
+// member by its name. Without it the manager asks nobody and the values
+// stay missing.
 func wireGateValues(m *lifecycle.Manager, svc *delivery.Service, shed func(name string) (delivery.RequestShed, error)) {
 	if m == nil {
 		return

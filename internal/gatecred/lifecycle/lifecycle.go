@@ -83,11 +83,15 @@ type Manager struct {
 	// withholdRetry is the wait before a withholding that neither a push
 	// nor a close got to the gate is tried again (WithholdRetryDelay).
 	withholdRetry time.Duration
-	drain         time.Duration
-	done          chan struct{}
-	ctx           context.Context
-	cancel        context.CancelFunc
-	closeOnce     sync.Once
+	// requestTimeout bounds one start or refresh request, its answer's
+	// wait for the shed's lock included (gatecred.RequestTimeout; tests
+	// shorten it).
+	requestTimeout time.Duration
+	drain          time.Duration
+	done           chan struct{}
+	ctx            context.Context
+	cancel         context.CancelFunc
+	closeOnce      sync.Once
 	// closed (under mu, set by Close before it waits): no work is started
 	// from then on, so wg.Add never runs while Close waits.
 	closed bool
@@ -166,8 +170,8 @@ func New(store *gatecred.Store, cfg *config.ServerConfig, rules netrules.Catalog
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{store: store, cfg: cfg, rules: rules, host: host, logf: logf, req: gatecred.NopRequester{},
-		retry: RetryDelays, closeRetry: CloseRetryDelays, withholdRetry: WithholdRetryDelay, drain: closeDrainTimeout,
-		done: make(chan struct{}), ctx: ctx, cancel: cancel,
+		retry: RetryDelays, closeRetry: CloseRetryDelays, withholdRetry: WithholdRetryDelay, requestTimeout: gatecred.RequestTimeout,
+		drain: closeDrainTimeout, done: make(chan struct{}), ctx: ctx, cancel: cancel,
 		closeBusy: map[string]bool{}, closeAgain: map[string]*config.Shed{},
 		revalBusy: map[string]bool{}, revalAgain: map[string]bool{}}
 }
@@ -651,18 +655,19 @@ func (m *Manager) closeShed(ctx context.Context, sh *config.Shed) error {
 	return m.host.Close(cctx, sh)
 }
 
-// pushOrClose pushes sh's state (its gate credentials cleared) and, when
-// the gate does not take it, takes sh from its gate (Host.Close, with a
-// deadline of its own). Under sh's lock.
+// pushOrClose pushes sh's state (gate credentials or values taken from
+// it: an owner change cleared them, or a values answer removed some) and,
+// when the gate does not take it, takes sh from its gate (Host.Close, with
+// a deadline of its own). Under sh's lock.
 func (m *Manager) pushOrClose(ctx context.Context, sh *config.Shed) error {
 	perr := m.push(ctx, sh)
 	if perr == nil {
 		return nil
 	}
 	if cerr := m.closeShed(ctx, sh); cerr != nil {
-		return fmt.Errorf("the gate did not take the shed's state without its old user's gate credentials (%v), and the shed could not be closed at its gate: %w", perr, cerr)
+		return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%v), and the shed could not be closed at its gate: %w", perr, cerr)
 	}
-	return fmt.Errorf("the gate did not take the shed's state without its old user's gate credentials (%v); the shed is closed at its gate (see the server log)", perr)
+	return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%v); the shed is closed at its gate (see the server log)", perr)
 }
 
 // ClearOwner removes sh's gate credentials and values for an owner change
@@ -1218,7 +1223,7 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 	m.mu.Lock()
 	req := m.req
 	m.mu.Unlock()
-	ctx, cancel := context.WithTimeout(m.ctx, gatecred.RequestTimeout)
+	ctx, cancel := context.WithTimeout(m.ctx, m.requestTimeout)
 	defer cancel()
 	unlock := m.host.Lock(inc.Name)
 	if m.closing() || (prev != 0 && !m.store.Pending(inc, prev)) {
@@ -1258,8 +1263,8 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 		Live: func() bool {
 			return !m.closing() && m.store.BootOf(inc) == boot && m.store.Pending(inc, seq)
 		},
-		Apply: func(ctx context.Context, values []gatecred.Value) error {
-			return m.apply(ctx, inc, id, resetGen, boot, seq, reason, values)
+		Apply: func(ctx context.Context, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
+			return m.apply(ctx, inc, id, resetGen, boot, seq, reason, values, notInAnswer, bindingChanged)
 		},
 	}
 	if err := req.RequestValues(ctx, r); err != nil {
@@ -1295,8 +1300,18 @@ var errNotPushed = errors.New("the values were loaded but not pushed to the gate
 // a push cut off halfway would leave the gate's state unknown (on
 // Firecracker, the gate is then stopped). An answer for a boot other than
 // the shed's now (boot) is dropped: its values cleared, nothing loaded or
-// pushed.
-func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, boot, seq uint64, reason string, values []gatecred.Value) error {
+// pushed. So is one whose request ended before the shed's lock was taken
+// (ctx): when a stop or delete of the shed or the delivery service's
+// shutdown ended it (the hosted source's watch, its cause) the answer is
+// stale (plan 048 A14); when its deadline passed, the request failed (an
+// error: Failed marks it, and its retries go on). notInAnswer and
+// bindingChanged are loaded with the values as the credentials' reasons (Store.LoadAnswer). An answer that takes away a
+// value the gate may hold (a name absent, a binding changed, an empty set)
+// is pushed as a clear is (pushOrClose): when the gate does not take it,
+// the shed is closed at its gate, so the value never stays usable there
+// through a later outage (plan 048 Z6). One that only adds or replaces
+// values keeps the failed push's not_pushed.
+func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, boot, seq uint64, reason string, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
 	unlock := m.host.Lock(inc.Name)
 	defer unlock()
 	if m.closing() {
@@ -1306,6 +1321,22 @@ func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string
 		clear(values)
 		m.logf("shed %s: the answer to its %s request for its gate credentials came for an earlier boot: dropped", inc.Name, reason)
 		return gatecred.ErrStale
+	}
+	if err := ctx.Err(); err != nil {
+		// The request ended while its answer waited for the shed's lock.
+		// Nothing is loaded or pushed; only the push below is detached
+		// from the request's cancellation.
+		clear(values)
+		if cause := context.Cause(ctx); errors.Is(cause, delivery.ErrShedEnded) || errors.Is(cause, delivery.ErrServiceClosed) {
+			// A stop or delete of the shed (one that failed leaves its
+			// boot as it was) or the delivery service's shutdown (plan
+			// 048 A14): stale, never a failure.
+			m.logf("shed %s: the %s request for its gate credentials ended while its answer waited to be applied: dropped", inc.Name, reason)
+			return gatecred.ErrStale
+		}
+		// Its deadline (or another end that is not the shed's or the
+		// service's): the request failed, and is retried while it is due.
+		return fmt.Errorf("the answer came, but the request ended before it could be applied: %w", err)
 	}
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 	defer cancel()
@@ -1331,8 +1362,19 @@ func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string
 	if len(metas) == 0 || cur.Origin != owner.Origin {
 		return gatecred.ErrStale
 	}
-	if !m.store.Load(inc, seq, values) {
+	loaded, removes := m.store.LoadAnswer(inc, seq, values, notInAnswer, bindingChanged)
+	if !loaded {
 		return gatecred.ErrStale
+	}
+	if removes {
+		if err := m.pushOrClose(pctx, cur.Shed); err != nil {
+			// Not at the gate as loaded: the shed is closed at its gate
+			// (or the error says it could not be), and the values are not
+			// reported held.
+			m.store.Unpushed(inc, seq)
+			return fmt.Errorf("%w: %w", errNotPushed, err)
+		}
+		return nil
 	}
 	if err := m.host.Push(pctx, cur.Shed); err != nil {
 		// Loaded but maybe not at the gate: not reported held, and the
@@ -1431,6 +1473,14 @@ func (m *Manager) Lines(sh *config.Shed) []config.ShedGateCredential {
 				line.Reason = config.GateCredentialReasonNotPushed
 			case st.NotAsked:
 				line.Reason = config.GateCredentialReasonNotAsked
+			case slices.Contains(st.BindingChanged, c.Name):
+				// The last answer bound it to other rules: no value is
+				// taken until shed provision takes the new binding.
+				line.Reason = config.GateCredentialReasonBindingChanged
+			case slices.Contains(st.NotInAnswer, c.Name):
+				// The last answer had no value for it; a request that got
+				// no answer since does not bring one back.
+				line.Reason = config.GateCredentialReasonNotInAnswer
 			case st.Offline:
 				// A later request got no answer: the current cause.
 				line.Reason = config.GateCredentialReasonSourceOffline

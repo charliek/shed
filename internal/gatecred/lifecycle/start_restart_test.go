@@ -280,7 +280,7 @@ func TestRequestForAnEarlierBoot(t *testing.T) {
 	}
 	pushes, _ := e.host.counts()
 	values := []gatecred.Value{{Name: "github", Value: sentinel}}
-	if err := e.req.reqs[0].Apply(context.Background(), values); !errors.Is(err, gatecred.ErrStale) {
+	if err := e.req.reqs[0].Apply(context.Background(), values, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("an answer for an earlier boot: %v", err)
 	}
 	if values[0].Value != "" {
