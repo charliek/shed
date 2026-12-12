@@ -442,6 +442,12 @@ func TestGuestOpenedChannelsAreRefused(t *testing.T) {
 	if _, err := link.connection(testCtx(t)); err != nil {
 		t.Fatal(err)
 	}
+	// The client's side of the handshake can finish before the server's:
+	// the server registers the connection, which OpenChannel asks, only
+	// once its own side returns.
+	eventually(t, 3*time.Second, "the server registers the login", func() bool {
+		return f.srv.Logins() == 1
+	})
 
 	types := []string{
 		"forwarded-tcpip",
