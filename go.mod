@@ -1,6 +1,6 @@
 module github.com/charliek/shed
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be

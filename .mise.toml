@@ -1,5 +1,5 @@
 [tools]
-go = "1.27"
+go = "1.27.5"
 golangci-lint = "2.15.0"
 # Release tooling, for running a goreleaser snapshot LOCALLY before trusting CI
 # (`make snapshot-server`). goreleaser is pinned to the exact version the

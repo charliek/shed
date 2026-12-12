@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # check-tool-pins.sh: the linter and goreleaser versions must be the same
 # everywhere they are pinned: .mise.toml (local runs), ci.yml (every pull
-# request) and publish-images.yaml (the release). The release job lints and
+# request) and publish-images.yaml (the release). Go has one source of truth,
+# go.mod's `go` line: every workflow reads it (go-version-file), and
+# .mise.toml must name the same version. The release job lints and
 # builds with its own pins, on a tag, where a failure costs a version: v0.10.0
 # was tagged with CI green and stopped at the release job's lint step, whose
 # golangci-lint was older than CI's and could not read the Go version.
@@ -52,8 +54,20 @@ check() { # TOOL ACTION
 check golangci-lint golangci/golangci-lint-action
 check goreleaser goreleaser/goreleaser-action
 
+# Go: go.mod's `go` line is the toolchain every workflow uses (setup-go's
+# go-version-file); .mise.toml pins the same, and no workflow names a version
+# of its own.
+go_line() { awk '$1 == "go" { print $2; exit }' "$1"; }
+go_want="$(go_line go.mod)"
+if [ "$(mise_pin go)" != "$go_want" ]; then
+	note ".mise.toml pins go $(mise_pin go), but go.mod says go $go_want"
+fi
+if grep -nE '^[[:space:]]*go-version:' .github/workflows/*.yml .github/workflows/*.yaml >&2; then
+	note "a workflow names its own go-version; use go-version-file: go.mod"
+fi
+
 if [ "$fail" -ne 0 ]; then
-	echo "check-tool-pins: move every pin together (.mise.toml, ci.yml, publish-images.yaml)" >&2
+	echo "check-tool-pins: move every pin together (go.mod, .mise.toml, ci.yml, publish-images.yaml)" >&2
 	exit 1
 fi
-echo "tool pins OK: golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"
+echo "tool pins OK: go $go_want, golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"
