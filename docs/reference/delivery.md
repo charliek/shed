@@ -206,7 +206,7 @@ A machine source may mark a credential **add at the gate**. Its value then never
 
 ### The delivery version
 
-Version 3 is the only version. A machine source opens its stream with `X-Shed-Delivery-Versions: 2,3`, or any one well-formed header that names `3`. The server answers `200` with `X-Shed-Delivery-Version: 3` and sends version 3 requests on that stream. Any other `GET` (no header, a malformed or repeated one, a list without `3`) is refused before the stream opens, `426` with the code `DELIVERY_VERSION_UNSUPPORTED` and the message "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later". Nothing of the machine is remembered, so a refused desktop binds nothing.
+Version 3 is the only version. A machine source opens its stream with `X-Shed-Delivery-Versions: 3`, which is what the app sends, or any one well-formed header that names `3` (a source that also spoke version 2 sent `2,3`; the server takes either). The server answers `200` with `X-Shed-Delivery-Version: 3` and sends version 3 requests on that stream. Any other `GET` (no header, a malformed or repeated one, a list without `3`) is refused before the stream opens, `426` with the code `DELIVERY_VERSION_UNSUPPORTED` and the message "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later". Nothing of the machine is remembered, so a refused desktop binds nothing.
 
 A source closes a stream whose `200` does not carry `X-Shed-Delivery-Version: 3`, which is a server older than v0.15. The desktop app then shows [the version words](../desktop/credentials.md#where) and delivers nothing there.
 

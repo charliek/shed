@@ -122,10 +122,10 @@ rules. `paths` and `methods` rules use the same termination. See
 
 What later steps build on:
 
-- **Provision contract v3** sits beside v2, and a server and a source agree
-  on the version with each request. A machine source speaks v3. The hosted
-  source speaks v3 as well (step 7), and a v3 source leaves gate items out
-  when it answers a v2 request.
+- **Provision contract v3** is the only delivery version. A machine source
+  speaks it, and so does the hosted source (step 7). A server or a desktop
+  older than v0.15 has no fallback: the desktop says the two share no
+  delivery version.
 - **The real value is held in the server's memory and the gate**, never on
   disk and never in the guest. After a restart the server asks the source
   again. Step 7 fills the same store from the account service.
@@ -165,7 +165,7 @@ gate, as one on the desktop can after step 3. On a linked Firecracker or VZ
 server it reaches the gate and never the guest. The gate, the placeholder and
 the server's store of values are step 3's. This step adds the account service
 as a second place the values come from. The hosted source moves to
-provision contract v3 here; v2's deletion lands in the next change.
+provision contract v3 here, and v2 is deleted: version 3 is the only one.
 
 Built: the account service marks a credential for the gate, the server asks
 again at each start and on a timer (`delivery.refresh_interval`), and a bind

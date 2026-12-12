@@ -362,7 +362,13 @@ func (s *Source) RunStream(ctx context.Context) error {
 		s.report(Event{Kind: "refused", Error: err.Error()})
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	// The request is cancelled before its body is closed, on every return:
+	// a stream refused below (a server older than v0.15 holds it open) is
+	// never read to its end, whatever the client's transport does on close.
+	defer func() {
+		cancel()
+		_ = resp.Body.Close()
+	}()
 	if isRedirect(resp.StatusCode) {
 		// Before anything of the response is read.
 		s.report(Event{Kind: "refused", Status: resp.StatusCode, Error: errRedirect})

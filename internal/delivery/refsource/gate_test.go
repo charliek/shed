@@ -4,9 +4,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charliek/shed/internal/delivery"
 )
@@ -91,6 +94,69 @@ func TestVersionsHeader(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRefusedStreamHeldOpen: a 200 the source refuses, from a server that
+// holds the stream open as a server older than v0.15 does, returns
+// promptly: for a 200 that is not version 3, and for one whose stream id
+// is not an id. The request is cancelled before its body is closed, so
+// this holds for a client whose transport drains a body on close as well
+// as for net/http's own, which closes an unread body without draining it.
+func TestRefusedStreamHeldOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]string)
+		want error
+	}{
+		{"version 2", func(h map[string]string) { h[delivery.HeaderVersion] = "2" }, errNotVersion3},
+		{"no version", func(h map[string]string) { delete(h, delivery.HeaderVersion) }, errNotVersion3},
+		{"bad stream id", func(h map[string]string) { h[delivery.HeaderStream] = "not-an-id" }, errBadStream},
+	} {
+		for _, transport := range []struct {
+			name string
+			rt   http.RoundTripper
+		}{
+			{"net/http", nil},
+			{"draining transport", drainOnClose{http.DefaultTransport}},
+		} {
+			t.Run(tc.name+", "+transport.name, func(t *testing.T) {
+				tr := transcript(t, "request-event")
+				tc.edit(tr.Response.Headers)
+				_, srv := newFake(t, tr, true)
+				var ev events
+				s := newSource(t, srv, Config{Client: &http.Client{Transport: transport.rt}}, &ev)
+				done := make(chan error, 1)
+				go func() { done <- runStream(t, s) }()
+				select {
+				case err := <-done:
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("err = %v, want %v", err, tc.want)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("RunStream still open 2 s after refusing a held stream")
+				}
+			})
+		}
+	}
+}
+
+// drainOnClose is a transport whose response bodies read to their end
+// when closed, as a caller's wrapping transport may.
+type drainOnClose struct{ base http.RoundTripper }
+
+func (d drainOnClose) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := d.base.RoundTrip(req)
+	if err == nil {
+		resp.Body = drainingBody{resp.Body}
+	}
+	return resp, err
+}
+
+type drainingBody struct{ io.ReadCloser }
+
+func (b drainingBody) Close() error {
+	_, _ = io.Copy(io.Discard, b.ReadCloser)
+	return b.ReadCloser.Close()
 }
 
 // TestGateCredentialsOnVersion3: on a version 3 stream the source reports
