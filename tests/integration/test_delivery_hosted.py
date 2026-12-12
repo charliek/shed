@@ -1076,8 +1076,8 @@ def test_each_refuse_fixture_as_a_200_is_refused_and_writes_nothing(hosted, main
     alice = h.alice
     name = main_shed.get()
     everything = os.environ.get("SHED_DELIVERY_REFUSE_ALL", "").strip() == "1"
-    fixtures = dl.select_refuse_fixtures(dl.load_refuse_fixtures(dl.HOSTED_REFUSE_DIR), everything=everything)
-    assert fixtures, f"no live-runnable refuse fixture under {dl.HOSTED_REFUSE_DIR}: the case would prove nothing"
+    fixtures = dl.select_refuse_fixtures(dl.load_refuse_fixtures(dl.REFUSE_DIR), everything=everything)
+    assert fixtures, f"no live-runnable refuse fixture under {dl.REFUSE_DIR}: the case would prove nothing"
     # Each body as the fixture language renders it (answer, answer_text,
     # answer_base64, fill; raw bytes kept), by the reference source itself.
     bodies = {f.name: dl.render_answer_fixture(f.path) for f in fixtures}

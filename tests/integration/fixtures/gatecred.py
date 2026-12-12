@@ -329,23 +329,19 @@ def host_map_arg(m: Mapping[str, str] = HOST_MAP) -> str:
     return ",".join(f"{k}={v}" for k, v in m.items())
 
 
-def gate_flags(token_file: str, model_key_file: str, *, versions: Optional[str] = None,
+def gate_flags(token_file: str, model_key_file: str, *,
                login: str = LOGIN, model_variable: str = MODEL_VAR,
                host_map: Mapping[str, str] = HOST_MAP) -> list[str]:
     """The reference source's flags (plan 045 C3 P-E) for the suite's two
     gate credentials, appended to `delivery.refsource_argv`'s: the GitHub
     token (`github`, with hosts.yml and the git config) and the model key
-    (`anthropic-api-key`), every host mapped to the fake's names. `versions`
-    is `--versions` (None: the source's default, 2 and 3; `none`: no header,
-    a v2-only source)."""
+    (`anthropic-api-key`), every host mapped to the fake's names."""
     for p in (token_file, model_key_file):
         if not os.path.isabs(p):
             raise ValueError(f"{p!r} is not an absolute path")
     argv = ["--gate-github-token-file", token_file, "--gate-github-login", login,
             "--gate-model-key-file", model_key_file, "--gate-model-variable", model_variable,
             "--gate-host-map", host_map_arg(host_map)]
-    if versions is not None:
-        argv += ["--versions", versions]
     return argv
 
 
@@ -1053,7 +1049,7 @@ class SourceSetup:
     model_key_file: str
     n: int = 0
 
-    def start(self, *, gate: bool = True, versions: Optional[str] = None, label: str = "source",
+    def start(self, *, gate: bool = True, label: str = "source",
               wait: bool = True, host_map: Mapping[str, str] = HOST_MAP):
         """The reference source as alice's delivery machine, answering an
         empty canned answer plus (gate=True) this suite's two gate
@@ -1070,9 +1066,7 @@ class SourceSetup:
         items.chmod(0o600)
         argv = dl.refsource_argv(dl.ref_source_binary(), self.ident, items_file=str(items))
         if gate:
-            argv += gate_flags(self.token_file, self.model_key_file, versions=versions, host_map=host_map)
-        elif versions is not None:
-            argv += ["--versions", versions]
+            argv += gate_flags(self.token_file, self.model_key_file, host_map=host_map)
         src = dl.RefSource(argv, Path(self.work), label=lbl)
         if wait:
             try:
