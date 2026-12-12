@@ -57,9 +57,9 @@ func TestProvisionBusyFromDispatchToAnswer(t *testing.T) {
 	g.f.gateBusy = b.gateBusy
 	atSeam := -1
 	ensure := g.f.ensure
-	g.f.ensure = func(ctx context.Context) error {
+	g.f.ensure = func(ctx context.Context, removes bool) error {
 		atSeam, _ = b.counts()
-		return ensure(ctx)
+		return ensure(ctx, removes)
 	}
 	if err := g.provision(t); err != nil {
 		t.Fatal(err)

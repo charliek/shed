@@ -125,7 +125,7 @@ func (c *Client) LoadShed(ctx context.Context, name string, mintID bool) (*orche
 			return meta.SaveDurable(c.cfg.InstanceDir)
 		},
 		GateCredentials:   c.gcred.Store(),
-		EnsureTermination: c.ensureTermination(name),
+		EnsureTermination: c.ensureTermination(name, meta),
 		GateBusy:          func() func() { return c.gcred.Busy(lifecycle.Inc(shed)) },
 	}, nil
 }

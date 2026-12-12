@@ -61,7 +61,7 @@ func (re *refreshEnv) wire() {
 func (re *refreshEnv) create() {
 	re.t.Helper()
 	re.createNamed(re.sh.Name)
-	if err := re.m.EnsureTermination(context.Background(), re.cur()); err != nil {
+	if err := re.m.EnsureTermination(context.Background(), re.cur(), false); err != nil {
 		re.t.Fatal(err)
 	}
 }
@@ -593,7 +593,7 @@ func TestRefreshDuringAProvision(t *testing.T) {
 	if !st.Current(inc, seq) {
 		t.Fatal("the provision's request is stale")
 	}
-	loaded, _, err := st.ReplaceAndLoad(inc, owner, "", metas, seq, []gatecred.Value{{Name: "github", Value: sentinel}})
+	loaded, _, _, err := st.ReplaceAndLoad(inc, owner, "", metas, seq, []gatecred.Value{{Name: "github", Value: sentinel}})
 	if err != nil || !loaded {
 		t.Fatalf("the provision's answer: loaded %v, %v", loaded, err)
 	}

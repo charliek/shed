@@ -161,6 +161,12 @@ type entry struct {
 	// it carries it (Gate), and only its acknowledgement clears the mark
 	// (Removed), never that of a push built before it.
 	removal uint64
+	// unloadedAt is next at the latest unload (unloadLocked), and answered
+	// the number of the latest request whose answer was applied (loadLocked
+	// only: a stale, unsent or failed request never moves it): an answer
+	// applied since the unload is one from the source now chosen
+	// (AnsweredSinceUnload).
+	unloadedAt, answered uint64
 	// unwritten: a Clear emptied the record in memory, or a source change
 	// marked its removal pending (Unload), but could not write it, so the
 	// file may still name the old owner and credentials, or no removal
@@ -408,29 +414,47 @@ func (s *Store) Replace(inc Incarnation, owner Owner, source string, metas []Met
 // whether the values were applied (Load). As Replace, it makes every other
 // request out stale, so the values applied are then numbered applied (the
 // newest handed out, seq or later): the number Unpushed and Pushed take
-// for them.
-func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, source string, metas []Meta, seq uint64, values []Value) (loaded bool, applied uint64, err error) {
+// for them. removes reports whether the change took away a value the gate
+// may hold (plan 048 Z6, as LoadAnswer's): a credential of the metadata
+// replaced that may have one at the gate (its values not known, its last
+// push failed, a source change's removal of them still pending, or a value
+// held) and that is gone, bound to other rules now, or left with no value.
+// A removal pending stays pending (replaceLocked). The caller pushes; when removes and the
+// push fails, it closes the shed at its gate.
+func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, source string, metas []Meta, seq uint64, values []Value) (loaded bool, applied uint64, removes bool, err error) {
 	if err := CheckMetas(metas); err != nil {
-		return false, 0, err
+		return false, 0, false, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.entryLocked(inc)
 	if err != nil {
-		return false, 0, err
+		return false, 0, false, err
 	}
 	if seq == 0 || seq <= e.applied || seq > e.next {
-		return false, e.applied, fmt.Errorf("gate credentials of %s: %w", inc.Name, ErrStale)
+		return false, e.applied, false, fmt.Errorf("gate credentials of %s: %w", inc.Name, ErrStale)
+	}
+	var held []Meta
+	for _, m := range e.rec.Credentials {
+		if !e.loaded || e.unpushed || e.rec.RemovalPending || hasValue(e.values, m.Name) {
+			held = append(held, m)
+		}
 	}
 	if err := s.replaceLocked(e, owner, source, metas); err != nil {
-		return false, 0, err
+		return false, 0, false, err
 	}
 	if s.replaced != nil {
 		s.replaced()
 	}
 	loaded = loadLocked(e, seq, values)
 	staleLocked(e)
-	return loaded, e.applied, nil
+	for _, prev := range held {
+		i := slices.IndexFunc(metas, func(m Meta) bool { return m.Name == prev.Name })
+		if i < 0 || !sameBinding(prev, metas[i]) || !hasValue(e.values, prev.Name) {
+			removes = true
+		}
+	}
+	return loaded, e.applied, removes, nil
 }
 
 // staleLocked makes every request handed out so far stale (applied moves
@@ -451,7 +475,10 @@ func (s *Store) replaceLocked(e *entry, owner Owner, source string, metas []Meta
 	prev := e.rec.Credentials
 	rec.Owner, rec.Credentials, rec.NotAsked, rec.Source = owner, cloneMetas(metas), false, source
 	if len(metas) == 0 {
-		rec.Owner, rec.Credentials, rec.Source, rec.RemovalPending = Owner{}, nil, "", false
+		// A removal pending stays (plan 048 P1 review): only the gate's
+		// acknowledgement of a push built after it (Removed) or a close
+		// (RemovalClosed) clears it.
+		rec.Owner, rec.Credentials, rec.Source = Owner{}, nil, ""
 	}
 	if err := s.writeLocked(e, rec); err != nil {
 		return err
@@ -506,9 +533,10 @@ func (s *Store) Clear(inc Incarnation) error {
 		return nil
 	}
 	rec := e.rec
-	rec.Owner, rec.Credentials, rec.NotAsked, rec.Source, rec.RemovalPending = Owner{}, nil, false, "", false
+	// A removal pending stays (see replaceLocked).
+	rec.Owner, rec.Credentials, rec.NotAsked, rec.Source = Owner{}, nil, false, ""
 	if err := s.writeLocked(e, rec); err != nil {
-		e.rec.Owner, e.rec.Credentials, e.rec.NotAsked, e.rec.Source, e.rec.RemovalPending, e.unwritten = Owner{}, nil, false, "", false, true
+		e.rec.Owner, e.rec.Credentials, e.rec.NotAsked, e.rec.Source, e.unwritten = Owner{}, nil, false, "", true
 		return err
 	}
 	return nil
@@ -585,7 +613,7 @@ func loadLocked(e *entry, seq uint64, values []Value) bool {
 	if seq == 0 || seq <= e.applied || seq > e.next {
 		return false
 	}
-	e.applied = seq
+	e.applied, e.answered = seq, seq
 	e.loaded = true
 	e.values = filterValues(values, e.rec.Credentials)
 	e.gateHeld, e.asked, e.offline, e.unpushed, e.owed = nil, false, false, false, ""
@@ -740,6 +768,16 @@ func (s *Store) Pending(inc Incarnation, seq uint64) bool {
 		return false
 	}
 	return seq > e.applied || e.unpushed
+}
+
+// AnsweredSinceUnload reports whether an answer to a request for inc's
+// values numbered after its latest source change's unload (Unload,
+// UnloadAdopted) was applied: one from the source now chosen.
+func (s *Store) AnsweredSinceUnload(inc Incarnation) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	return e != nil && e.answered > e.unloadedAt
 }
 
 // keepBound keeps, of the values held for the credentials prev, the first
@@ -1166,11 +1204,13 @@ func (s *Store) Unload(origin, user, source string) (out []Booted, errs []error)
 
 // UnloadAdopted is start-up's comparison (plan 048 Z5): an incarnation
 // whose values are not known yet (a running gated shed adopted after a
-// server restart, before any answer) and that holds credentials is
-// unloaded, as Unload does, when its record's removal is still pending
+// server restart, before any answer) is unloaded, as Unload does, when its
+// record's removal is still pending (whether or not it holds credentials
+// now: a delivery since may have emptied them)
 // (the server stopped after a source change unloaded it and before its
-// gate acknowledged that: H6b review, grok 1), or, delivered under origin,
-// when its record's source is not its owner's source now (current; ok
+// gate acknowledged that: H6b review, grok 1), or, holding credentials
+// delivered under origin, when its record's source is not its owner's
+// source now (current; ok
 // false: not to compare). A pending record keeps its source unless the
 // owner's is known. It reports whether it unloaded, with inc's boot.
 // current is called under the store's lock and must not take it.
@@ -1178,7 +1218,7 @@ func (s *Store) UnloadAdopted(inc Incarnation, origin string, current func(user 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, err := s.lookLocked(inc)
-	if err != nil || e.loaded || len(e.rec.Credentials) == 0 {
+	if err != nil || e.loaded || (len(e.rec.Credentials) == 0 && !e.rec.RemovalPending) {
 		return false, e.boot, err
 	}
 	var now string
@@ -1200,8 +1240,11 @@ func (s *Store) UnloadAdopted(inc Incarnation, origin string, current func(user 
 // unloadLocked takes e's values for a source change: none and known (a
 // push sends the empty set, never keep), offline until the source now
 // chosen answers, no reason per credential, and every request out stale
-// (an answer from the source replaced is never applied). When e holds
-// credentials, its record names source and its removal is pending
+// (an answer from the source replaced is never applied), and an answer to
+// a request numbered from now on is the source now chosen's (unloadedAt).
+// When e
+// holds credentials, or a removal is pending already, its record names
+// source and its removal is pending
 // (RemovalPending), under a new removal for the pushes built from now on:
 // in memory at once, and on disk in one write. A write that fails is
 // returned, and changes nothing of that: the record in memory keeps the
@@ -1211,8 +1254,8 @@ func (s *Store) UnloadAdopted(inc Incarnation, origin string, current func(user 
 func (s *Store) unloadLocked(e *entry, source string) error {
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, true, false
 	e.notInAnswer, e.bindingChanged, e.askedFor = nil, nil, ""
-	e.applied = e.next
-	if len(e.rec.Credentials) == 0 {
+	e.applied, e.unloadedAt = e.next, e.next
+	if len(e.rec.Credentials) == 0 && !e.rec.RemovalPending {
 		return nil
 	}
 	e.removal++

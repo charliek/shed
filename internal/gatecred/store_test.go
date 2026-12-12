@@ -886,7 +886,7 @@ func TestReplaceAndLoadIsOneChange(t *testing.T) {
 	}
 	s.Load(inc, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}})
 	seq := s.Begin(inc)
-	loaded, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	loaded, _, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
 	if err != nil || !loaded {
 		t.Fatalf("loaded %v err %v", loaded, err)
 	}
@@ -897,7 +897,7 @@ func TestReplaceAndLoadIsOneChange(t *testing.T) {
 	}
 	// A stale request (seq already applied): ErrStale, and neither the
 	// metadata nor the values change.
-	loaded, _, err = s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "third.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "late"}})
+	loaded, _, _, err = s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "third.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "late"}})
 	if !errors.Is(err, ErrStale) || loaded {
 		t.Fatalf("a stale load: loaded %v err %v", loaded, err)
 	}
@@ -907,7 +907,7 @@ func TestReplaceAndLoadIsOneChange(t *testing.T) {
 	}
 	// A record that cannot be written changes nothing.
 	s.SetWriteFault(func(string) error { return errors.New("disk full") })
-	if _, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "fourth.example.test")}, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}}); err == nil {
+	if _, _, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "fourth.example.test")}, s.Begin(inc), []Value{{Name: "github", Value: sentinelValue}}); err == nil {
 		t.Fatal("a failed write reported success")
 	}
 	s.SetWriteFault(nil)
@@ -933,7 +933,7 @@ func TestReplaceMakesTheRequestsOutStale(t *testing.T) {
 	}
 	provision := s.Begin(inc)
 	refresh := s.Begin(inc)
-	loaded, applied, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")},
+	loaded, applied, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "api.example.test"), meta("model", "model.example.test")},
 		provision, []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}})
 	if err != nil || !loaded || applied != refresh {
 		t.Fatalf("loaded %v applied %d (want %d) err %v", loaded, applied, refresh, err)
@@ -990,7 +990,7 @@ func TestReplaceAndLoadReaderParkedAcrossTheTransaction(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	loaded, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
+	loaded, _, _, err := s.ReplaceAndLoad(inc, owner, "", []Meta{meta("github", "new.example.test")}, seq, []Value{{Name: "github", Value: sentinelValue + "new"}})
 	if err != nil || !loaded {
 		t.Fatalf("loaded %v err %v", loaded, err)
 	}
@@ -1206,7 +1206,7 @@ func TestRecordSource(t *testing.T) {
 	if rec := readRecord(t, root, "box"); rec.Source != SourceService || rec.Version != 1 || !bytes.Contains(raw, []byte(`"source": "service"`)) {
 		t.Fatalf("record %s", raw)
 	}
-	if _, _, err := s.ReplaceAndLoad(inc, owner, SourceMachine("m1"), []Meta{meta("github", "api.example.test")}, s.Begin(inc), nil); err != nil {
+	if _, _, _, err := s.ReplaceAndLoad(inc, owner, SourceMachine("m1"), []Meta{meta("github", "api.example.test")}, s.Begin(inc), nil); err != nil {
 		t.Fatal(err)
 	}
 	if rec := readRecord(t, root, "box"); rec.Source != "machine:m1" {
@@ -1273,7 +1273,7 @@ func TestUnloadMakesAPersonsProvisionStale(t *testing.T) {
 	if s.Current(box, seq) {
 		t.Fatal("the person's provision request is still current after their source changed")
 	}
-	loaded, _, err := s.ReplaceAndLoad(box, Owner{User: "alice", Origin: "directory"}, SourceService, []Meta{meta("github", "api.example.test")}, seq,
+	loaded, _, _, err := s.ReplaceAndLoad(box, Owner{User: "alice", Origin: "directory"}, SourceService, []Meta{meta("github", "api.example.test")}, seq,
 		[]Value{{Name: "github", Value: sentinelValue}})
 	if !errors.Is(err, ErrStale) || loaded {
 		t.Fatalf("the old source's answer loaded %v (%v)", loaded, err)
@@ -1383,7 +1383,7 @@ func TestReplaceAndLoadRacingASourceChange(t *testing.T) {
 	if got, errs := s.Unload("directory", "alice", SourceMachine("m1")); len(got) != 1 || len(errs) != 0 {
 		t.Fatalf("Unload = %v, %v", got, errs)
 	}
-	loaded, _, err := s.ReplaceAndLoad(box, owner, SourceService, []Meta{meta("github", "new.example.test")}, seq,
+	loaded, _, _, err := s.ReplaceAndLoad(box, owner, SourceService, []Meta{meta("github", "new.example.test")}, seq,
 		[]Value{{Name: "github", Value: sentinelValue}})
 	if !errors.Is(err, ErrStale) || loaded {
 		t.Fatalf("the replaced source's answer: loaded %v, %v", loaded, err)
@@ -1464,5 +1464,59 @@ func TestRemovalPending(t *testing.T) {
 	}
 	if err := s2.Removed(box, g.Removal); err != nil || readRecord(t, root, "box").RemovalPending {
 		t.Fatalf("the new server's acknowledgement did not clear it (%v)", err)
+	}
+}
+
+// TestReplaceAndLoadReportsARemoval (plan 048 P1 review, Z6): a delivery's
+// replace reports removes when it takes away a value the gate may hold (a
+// credential gone, its value left out, its binding changed, or any of the
+// credentials replaced while their values are not known or their last push
+// failed), and not when it only keeps, replaces or adds values.
+func TestReplaceAndLoadReportsARemoval(t *testing.T) {
+	gh, model := meta("github", "api.example.test"), meta("model", "model.example.test")
+	both := []Value{{Name: "github", Value: sentinelValue}, {Name: "model", Value: sentinelValue + "m"}}
+	for _, tc := range []struct {
+		name string
+		// unknown: the values are not known (a server restart); unpushed:
+		// the last push of them failed.
+		unknown, unpushed bool
+		metas             []Meta
+		values            []Value
+		want              bool
+	}{
+		{name: "the same", metas: []Meta{gh, model}, values: both},
+		{name: "a value replaced", metas: []Meta{gh, model}, values: []Value{{Name: "github", Value: sentinelValue + "new"}, both[1]}},
+		{name: "one added", metas: []Meta{gh, model, meta("other", "other.example.test")}, values: append(slices.Clone(both), Value{Name: "other", Value: sentinelValue + "o"})},
+		{name: "a credential gone", metas: []Meta{gh}, values: both[:1], want: true},
+		{name: "none left", want: true},
+		{name: "a value left out", metas: []Meta{gh, model}, values: both[:1], want: true},
+		{name: "a binding changed", metas: []Meta{gh, meta("model", "elsewhere.example.test")}, values: both, want: true},
+		{name: "values unknown", unknown: true, metas: []Meta{gh, model}, values: both, want: false},
+		{name: "values unknown, one gone", unknown: true, metas: []Meta{gh}, values: both[:1], want: true},
+		{name: "last push failed, one gone", unpushed: true, metas: []Meta{gh}, values: both[:1], want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, root := newTestStore(t)
+			mkdir(t, root, "box")
+			inc := Incarnation{Name: "box", CreatedAt: t0}
+			owner := Owner{User: "alice", Origin: "local"}
+			if err := s.Replace(inc, owner, "", []Meta{gh, model}); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.unknown {
+				seq := s.Begin(inc)
+				s.Load(inc, seq, both)
+				if tc.unpushed {
+					s.Unpushed(inc, seq)
+				}
+			}
+			_, _, removes, err := s.ReplaceAndLoad(inc, owner, "", tc.metas, s.Begin(inc), tc.values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if removes != tc.want {
+				t.Fatalf("removes %v, want %v", removes, tc.want)
+			}
+		})
 	}
 }

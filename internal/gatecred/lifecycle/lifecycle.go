@@ -608,7 +608,9 @@ func (m *Manager) closeRun(sh *config.Shed, inc gatecred.Incarnation) {
 }
 
 // closeOnce1 is one try of closeLater, under the shed's lock: whether it
-// is done. last: a record that cannot be read closes sh at its gate.
+// is done. last: a record that cannot be read closes sh at its gate. A
+// shed a hand-off closed at its gate in this boot is not pushed (its
+// credentials are still cleared when the owner check fails).
 func (m *Manager) closeOnce1(sh *config.Shed, inc gatecred.Incarnation, last bool) bool {
 	unlock := m.host.Lock(inc.Name)
 	defer unlock()
@@ -624,6 +626,9 @@ func (m *Manager) closeOnce1(sh *config.Shed, inc gatecred.Incarnation, last boo
 		if cur == nil || !gated(cur.Shed) {
 			return true
 		}
+		// A hand-off closed it at its gate in this boot: the gate holds
+		// nothing of it, and a push would put it back (handOffClosed).
+		closed := m.handOffClosed(inc)
 		// The owner check again, on the current record under its lock: a
 		// push built from an older record (Attach's) found the mismatch,
 		// which may be that record's alone (an assign since). Cleared only
@@ -631,6 +636,9 @@ func (m *Manager) closeOnce1(sh *config.Shed, inc gatecred.Incarnation, last boo
 		// and gives the gate the current record (branch re-review G2).
 		owner, metas, rerr := m.store.Credentials(inc)
 		if rerr == nil && len(metas) > 0 && m.ownerOK(cur.Shed, owner) != ownerChanged {
+			if closed {
+				return true
+			}
 			if err := m.push(ctx, cur.Shed); err != nil {
 				m.logf("Warning: shed %s: its gate credentials were left out of a push built from an older record of it; the push of its current record failed: %v", inc.Name, err)
 			}
@@ -642,6 +650,9 @@ func (m *Manager) closeOnce1(sh *config.Shed, inc gatecred.Incarnation, last boo
 			} else {
 				m.logf("gate credentials of %s cleared: its user or the user's origin changed", inc.Name)
 			}
+		}
+		if closed {
+			return true
 		}
 		if err := m.pushOrClose(ctx, cur.Shed); err != nil {
 			m.logf("ERROR: shed %s: %v", inc.Name, err)
@@ -765,6 +776,11 @@ func (m *Manager) Attach(sh *config.Shed) *control.ShedGate {
 		} else {
 			g.Values = &gate.CredentialSet{Keep: true}
 		}
+	} else if snap.Removal != 0 {
+		// None now, with a source change's removal still pending (a
+		// delivery emptied the credentials since): an empty set, so the
+		// gate's acknowledgement of this state is the removal's (Pushed).
+		g.Values, g.Seq, g.Removal = &gate.CredentialSet{}, snap.Seq, snap.Removal
 	}
 	if cert, key, ok := m.store.CA(inc); ok && m.terminates(sh, metas) {
 		g.CA = &gate.CAMaterial{Cert: cert, Key: gate.Secret(key)}
@@ -858,10 +874,13 @@ func (m *Manager) revalidate(inc gatecred.Incarnation) {
 	}()
 }
 
-// revalidateOnce is one revalidate, under inc's lock.
+// revalidateOnce is one revalidate, under inc's lock. A shed a hand-off
+// closed at its gate in this boot is left as it is (handOffClosed): its
+// gate holds nothing of it, a push would put it back, and a request owed
+// stays owed.
 func (m *Manager) revalidateOnce(inc gatecred.Incarnation) {
 	unlock := m.host.Lock(inc.Name)
-	if m.closing() {
+	if m.closing() || m.handOffClosed(inc) {
 		unlock()
 		return
 	}
@@ -902,7 +921,7 @@ func (m *Manager) revalidateOnce(inc gatecred.Incarnation) {
 		unlock()
 		return
 	}
-	if err := m.EnsureTermination(ctx, cur); err != nil {
+	if err := m.EnsureTermination(ctx, cur, false); err != nil {
 		m.logf("Warning: shed %s: its gate credentials, withheld while the account service's user list was not trusted, were not all pushed again: %v", inc.Name, err)
 		if errors.Is(err, errStateNotPushed) {
 			// The gate holds what it held: still withheld, so status
@@ -1037,7 +1056,8 @@ func (m *Manager) Held(sh *config.Shed, names []string) {
 // heldRequest is Held's request, as AfterStart's: under the shed's lock,
 // with no other lock held, Held's decision is made again (the manager not
 // closing, the shed running gated in the same boot, no request in flight
-// for it, and a credential still missing: Store.StillMissing), and the
+// for it, not closed at its gate by a hand-off in that boot, and a
+// credential still missing: Store.StillMissing), and the
 // request counts as in flight (Busy) from that decision, before the lock
 // is released, so a tick that takes the lock after it sends nothing (plan
 // 048 Z8). A tick or a chain that took the lock first is seen here: in
@@ -1047,7 +1067,7 @@ func (m *Manager) heldRequest(inc gatecred.Incarnation, boot uint64) {
 		m.heldWait()
 	}
 	unlock := m.host.Lock(inc.Name)
-	if m.closing() || m.store.BootOf(inc) != boot || m.inFlight(inc) || !m.store.StillMissing(inc, boot) {
+	if m.closing() || m.store.BootOf(inc) != boot || m.inFlight(inc) || m.closedIn(inc, boot) || !m.store.StillMissing(inc, boot) {
 		unlock()
 		return
 	}
@@ -1166,25 +1186,56 @@ func (m *Manager) PrepareGuest(ctx context.Context, cur *Current) error {
 // do not push): when the policy now terminates, the CA is made if needed;
 // the shed's state is pushed to its gate (its credentials, the values
 // loaded and the CA with it) and the CA installed in the guest. An error
-// fails the delivery's stage (at create, the create).
-func (m *Manager) EnsureTermination(ctx context.Context, cur *Current) error {
+// fails the delivery's stage (at create, the create). removes: the
+// delivery took away a value the gate may hold (Store.ReplaceAndLoad);
+// when its state does not reach the gate, the shed is closed at its gate
+// (RemovalNotPushed, plan 048 Z6). A push the gate took puts the shed back
+// at its gate with its whole state, so a hand-off's close of this boot no
+// longer holds (a person's provision may reopen the shed).
+func (m *Manager) EnsureTermination(ctx context.Context, cur *Current, removes bool) error {
 	if m == nil || cur == nil || !gated(cur.Shed) {
 		return nil
 	}
 	sh := cur.Shed
+	notPushed := func(err error) error {
+		if removes {
+			return m.RemovalNotPushed(ctx, sh, err)
+		}
+		return err
+	}
 	_, metas := m.credentials(sh)
 	if m.terminates(sh, metas) {
 		if _, err := m.store.EnsureCA(Inc(sh)); err != nil {
-			return err
+			return notPushed(err)
 		}
 	}
 	if err := m.push(ctx, sh); err != nil {
-		return fmt.Errorf("%w: %w", errStateNotPushed, err)
+		return notPushed(fmt.Errorf("%w: %w", errStateNotPushed, err))
 	}
+	m.reopened(Inc(sh))
 	if !m.terminates(sh, metas) {
 		return nil
 	}
 	return m.install(ctx, cur)
+}
+
+// RemovalNotPushed is a delivery's state that took away a value the gate
+// may hold (a credential gone, a value removed, a binding changed) not
+// reaching sh's gate (cause; plan 048 Z6, as apply's pushOrClose): sh is
+// closed at its gate, so the value never stays usable there. Its error
+// wraps cause and says the shed was closed, or, when the close was refused
+// too, wraps that as well: the delivery fails either way (fail closed).
+// Under sh's lock. A nil manager returns cause.
+func (m *Manager) RemovalNotPushed(ctx context.Context, sh *config.Shed, cause error) error {
+	if m == nil {
+		return cause
+	}
+	if cerr := m.closeShed(ctx, sh); cerr != nil {
+		m.logf("ERROR: shed %s: a delivery took gate credentials or their values away, and the gate took neither that state (%v) nor the shed's close (%v)", sh.Name, cause, cerr)
+		return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%w), and the shed could not be closed at its gate: %w", cause, cerr)
+	}
+	m.logf("ERROR: shed %s: a delivery took gate credentials or their values away, and the gate did not take that state (%v): closed at its gate", sh.Name, cause)
+	return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%w); the shed is closed at its gate", cause)
 }
 
 // errStateNotPushed marks EnsureTermination's failure to push the shed's
@@ -1445,6 +1496,14 @@ func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string
 	if m.store.BootOf(inc) != boot {
 		clear(values)
 		m.logf("shed %s: the answer to its %s request for its gate credentials came for an earlier boot: dropped", inc.Name, reason)
+		return gatecred.ErrStale
+	}
+	if m.closedIn(inc, boot) {
+		// A hand-off closed the shed at its gate since the request was
+		// sent: its push would put the shed back (only a start, or a
+		// person's provision, does).
+		clear(values)
+		m.logf("shed %s: the answer to its %s request for its gate credentials came after the shed was closed at its gate: dropped", inc.Name, reason)
 		return gatecred.ErrStale
 	}
 	if err := ctx.Err(); err != nil {

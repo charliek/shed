@@ -357,7 +357,7 @@ func TestOpenShedDoesNoNewWork(t *testing.T) {
 	if g := e.m.Attach(e.sh); g != nil {
 		t.Fatalf("an open shed's push carries %+v", g)
 	}
-	if err := e.m.EnsureTermination(context.Background(), e.cur()); err != nil {
+	if err := e.m.EnsureTermination(context.Background(), e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	if e.agent.count() != 0 || len(e.req.reasons()) != 0 || e.host.pushes != 0 || len(e.files()) != 0 {
@@ -421,7 +421,7 @@ func TestCredentialLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.replace("github", "model")
-	if err := e.m.EnsureTermination(ctx, e.cur()); err != nil {
+	if err := e.m.EnsureTermination(ctx, e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	if e.host.pushes != 1 || e.agent.count() != 1 {
@@ -583,7 +583,7 @@ func TestEnsureTerminationAfterLoadPushesValues(t *testing.T) {
 	if p, _ := e.host.counts(); p != 0 {
 		t.Fatal("Load pushed")
 	}
-	if err := e.m.EnsureTermination(ctx, e.cur()); err != nil {
+	if err := e.m.EnsureTermination(ctx, e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	v := e.host.last.Values
@@ -1695,7 +1695,7 @@ func TestCallerCancelNeverReachesAPush(t *testing.T) {
 	e.replace("github")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := e.m.EnsureTermination(ctx, e.cur()); err != nil {
+	if err := e.m.EnsureTermination(ctx, e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.m.ClearOwner(ctx, e.sh); err != nil {
@@ -2337,7 +2337,7 @@ func TestRefreshNeverUndoesAProvision(t *testing.T) {
 				Rules: []policy.CredentialRule{{Host: "model.example.test", Header: "x-api-key", Scheme: policy.SchemeRaw}}}
 			_, metas, _ := e.m.Store().Credentials(inc)
 			metas = append(metas, model)
-			if loaded, _, err := e.m.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas, seq,
+			if loaded, _, _, err := e.m.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas, seq,
 				[]gatecred.Value{{Name: "github", Value: sentinel}, {Name: "model", Value: sentinel + "m"}}); err != nil || !loaded {
 				t.Fatalf("the provision: loaded %v err %v", loaded, err)
 			}

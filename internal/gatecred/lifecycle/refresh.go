@@ -81,10 +81,12 @@ func (m *Manager) inFlight(inc gatecred.Incarnation) bool {
 
 // tickDue is a tick's checks before the owner check, in order, under the
 // shed's lock (P-g): the shed is not marked not_asked, no request for its
-// values is in flight, and its recorded owner is on the timer (req's
-// Periodic, with the shed's recorded origin).
+// values is in flight, a hand-off did not close it at its gate in this
+// boot (handOffClosed: its answer's push would put it back), and its
+// recorded owner is on the timer (req's Periodic, with the shed's recorded
+// origin).
 func (m *Manager) tickDue(req gatecred.Requester, inc gatecred.Incarnation, cur *Current) bool {
-	if m.store.NotAsked(inc) || m.inFlight(inc) {
+	if m.store.NotAsked(inc) || m.inFlight(inc) || m.handOffClosed(inc) {
 		return false
 	}
 	owner, _, err := m.store.Credentials(inc)

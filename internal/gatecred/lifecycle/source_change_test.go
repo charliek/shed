@@ -738,7 +738,7 @@ func TestUnloadWriteFailureKeepsTheMark(t *testing.T) {
 		t.Fatalf("set-up: the failed write wrote %q", re.recordSource())
 	}
 	_, metas, _ := old.Store().Credentials(inc)
-	if loaded, _, err := old.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, machine1, metas,
+	if loaded, _, _, err := old.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, machine1, metas,
 		old.Store().Begin(inc), []gatecred.Value{{Name: "github", Value: sentinel + "new"}}); err != nil || !loaded {
 		t.Fatalf("the new source's delivery: %v, %v", loaded, err)
 	}
@@ -841,5 +841,336 @@ func TestHandOffWithheldPushDeliversTheRemoval(t *testing.T) {
 	}
 	if re.pending() || re.workers() != 0 || len(re.requests()) != 0 {
 		t.Fatalf("pending %v, workers %d, requests %d", re.pending(), re.workers(), len(re.requests()))
+	}
+}
+
+// TestHandOffLeavesAProvisionInFlight (plan 048 P1 review): a provision
+// numbered after the source change (its gate step in flight, Busy) while
+// the hand-off worker waits for the shed's lock: the worker delivers the
+// removal and waits while the provision is in flight; the provision's
+// answer applies (a second request's answer would have made it stale),
+// and the worker then asks nothing: the provision's request is the one
+// request to the source now chosen.
+func TestHandOffLeavesAProvisionInFlight(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Millisecond}
+	tries := re.countTries()
+	re.host.locks.Lock()
+	re.m.SourceChanged("alice", machine1)
+	// The provision's GateAsking, under the shed's lock, after the unload.
+	seq, err := re.m.Store().Asking(inc, re.boot(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := re.m.Busy(inc)
+	re.host.locks.Unlock()
+	<-tries
+	<-tries
+	if re.pending() {
+		t.Fatal("the removal was not delivered")
+	}
+	// The provision's gate step, under the shed's lock: its answer applies.
+	re.host.locks.Lock()
+	owner, metas, err := re.m.Store().Credentials(inc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, _, err := re.m.Store().ReplaceAndLoad(inc, owner, machine1, metas, seq, []gatecred.Value{{Name: "github", Value: sentinel + "new"}})
+	done()
+	re.host.locks.Unlock()
+	if err != nil || !loaded {
+		t.Fatalf("the provision's answer: loaded %v, err %v", loaded, err)
+	}
+	re.m.Wait()
+	if n := len(re.requests()); n != 0 {
+		t.Fatalf("the hand-off sent %d request(s) beside the provision's", n)
+	}
+}
+
+// TestHandOffAfterAProvisionThatAskedNobody (plan 048 P1 re-review, sol
+// 1): a provision numbered after the source change whose request is then
+// found not applicable (Service.request's choice again) and never sent:
+// nothing was applied since the unload, so once it is no longer in flight
+// the hand-off asks the source now chosen, exactly once.
+func TestHandOffAfterAProvisionThatAskedNobody(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Millisecond}
+	re.req.hold = true
+	tries := re.countTries()
+	re.host.locks.Lock()
+	re.m.SourceChanged("alice", machine1)
+	if _, err := re.m.Store().Asking(inc, re.boot(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	done := re.m.Busy(inc)
+	re.host.locks.Unlock()
+	<-tries
+	<-tries
+	if n := len(re.requests()); n != 0 {
+		t.Fatalf("%d request(s) while the provision is in flight", n)
+	}
+	// Not applicable: the run ends with nothing asked and nothing applied.
+	done()
+	re.m.Wait()
+	reqs := re.requests()
+	if len(reqs) != 1 || reqs[0].Reason != gatecred.ReasonRefresh {
+		t.Fatalf("requests %+v, want the hand-off's one refresh", reqs)
+	}
+}
+
+// countTries is told each Current the shed's host reads (a hand-off try
+// begins with one).
+func (re *refreshEnv) countTries() <-chan struct{} {
+	tries := make(chan struct{}, 64)
+	re.host.mu.Lock()
+	re.host.onCurrent = func(context.Context) {
+		select {
+		case tries <- struct{}{}:
+		default:
+		}
+	}
+	re.host.mu.Unlock()
+	return tries
+}
+
+// TestHandOffAsksPastAStaleRequestInFlight (plan 048 P1 review): a request
+// in flight (Busy) that was numbered before the source change is stale (its
+// answer, from the source replaced, is never applied), so it answers
+// nothing: the hand-off waits for it to end, then asks the source now
+// chosen, once.
+func TestHandOffAsksPastAStaleRequestInFlight(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Millisecond}
+	re.req.hold = true
+	// A start's chain, numbered and in flight before the change.
+	done := re.m.Busy(inc)
+	old := re.m.Store().Begin(inc)
+	tried := make(chan struct{}, 1)
+	re.host.mu.Lock()
+	re.host.onCurrent = func(context.Context) {
+		select {
+		case tried <- struct{}{}:
+		default:
+		}
+	}
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	// The worker's tries while the stale request is in flight ask nothing.
+	<-tried
+	<-tried
+	if n := len(re.requests()); n != 0 {
+		t.Fatalf("%d request(s) while the stale one is in flight", n)
+	}
+	done()
+	re.m.Wait()
+	reqs := re.requests()
+	if len(reqs) != 1 || reqs[0].Seq <= old {
+		t.Fatalf("requests %+v, want one numbered after the stale %d", reqs, old)
+	}
+}
+
+// TestHandOffAndAStartBetweenBusyAndBegin (plan 048 P1 review, grok 2): a
+// start's chain that raised Busy and released the shed's lock before the
+// source change, and numbers its request only after it: the hand-off asks
+// nothing, so exactly one request goes out, the start's, numbered after
+// the unload (to the source now chosen), and its answer applies.
+func TestHandOffAndAStartBetweenBusyAndBegin(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Millisecond}
+	boot := re.boot()
+	tries := make(chan struct{}, 8)
+	re.host.mu.Lock()
+	re.host.onCurrent = func(context.Context) {
+		select {
+		case tries <- struct{}{}:
+		default:
+		}
+	}
+	re.host.mu.Unlock()
+	done := re.m.Busy(inc)
+	re.m.SourceChanged("alice", machine1)
+	// The worker's first try is over once its second begins (it waits for
+	// the start); a worker that asked at its first try has none.
+	<-tries
+	select {
+	case <-tries:
+	case <-time.After(2 * time.Second):
+	}
+	re.m.request(inc, boot, gatecred.ReasonStart, done)
+	re.m.Wait()
+	reqs := re.requests()
+	if len(reqs) != 1 || reqs[0].Reason != gatecred.ReasonStart {
+		t.Fatalf("requests %+v, want the start's alone", reqs)
+	}
+	if _, v := re.m.Store().Values(inc); len(v) != 1 || lineState(re.m.Lines(re.sh), "github") != config.GateCredentialHeld {
+		t.Fatalf("the start's answer was not applied: %v, github %q", v, lineState(re.m.Lines(re.sh), "github"))
+	}
+}
+
+// TestHandOffCloseHoldsAgainstTheOtherAskers (plan 048 P1 review): a shed
+// a hand-off closed at its gate (the push refused, the close taken) is not
+// put back by a tick, nor by the answer to a request numbered before the
+// close, nor a publication of the list with a request owed: nothing is
+// sent or pushed. A person's provision whose push the gate takes puts it
+// back (EnsureTermination), and so does a new boot (a start), whose
+// request is sent.
+func TestHandOffCloseHoldsAgainstTheOtherAskers(t *testing.T) {
+	for _, reopen := range []string{"start", "provision"} {
+		t.Run(reopen, func(t *testing.T) {
+			re := newHandOffEnv(t)
+			inc := Inc(re.sh)
+			re.host.mu.Lock()
+			re.host.pushErr = errors.New("gate refused")
+			re.host.mu.Unlock()
+			re.host.locks.Lock()
+			re.m.SourceChanged("alice", machine1)
+			// A request numbered after the change and before the close.
+			early := re.m.Store().Begin(inc)
+			re.host.locks.Unlock()
+			re.m.Wait()
+			pushes, closes := re.host.counts()
+			if closes != 1 || len(re.requests()) != 0 {
+				t.Fatalf("set-up: closes %d, requests %d", closes, len(re.requests()))
+			}
+			re.host.mu.Lock()
+			re.host.pushErr = nil
+			re.host.mu.Unlock()
+			if seq := re.tickNow(); seq != 0 || len(re.requests()) != 0 {
+				t.Fatalf("a tick after the close: seq %d, %d requests", seq, len(re.requests()))
+			}
+			if err := re.m.apply(context.Background(), inc, "id1", 0, re.boot(), early, gatecred.ReasonRefresh, false,
+				[]gatecred.Value{{Name: "github", Value: sentinel + "new"}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
+				t.Fatalf("an answer after the close = %v, want stale", err)
+			}
+			// An owed request, at a publication of the list: neither sent
+			// nor pushed (it stays owed).
+			re.m.Store().Owe(inc, gatecred.ReasonRefresh)
+			re.m.ListPublished()
+			re.m.Wait()
+			if n := len(re.requests()); n != 0 {
+				t.Fatalf("an owed request after the close: %d sent", n)
+			}
+			if p, _ := re.host.counts(); p != pushes {
+				t.Fatalf("%d push(es) after the close", p-pushes)
+			}
+			switch reopen {
+			case "start":
+				re.m.Drop(inc)
+				if err := re.m.Prepare(re.sh, false); err != nil {
+					t.Fatal(err)
+				}
+				re.m.AfterStart(context.Background(), inc, re.boot())
+				re.m.Wait()
+				if n := len(re.requests()); n != 1 {
+					t.Fatalf("the start sent %d request(s), want 1", n)
+				}
+			case "provision":
+				if err := re.m.EnsureTermination(context.Background(), re.cur(), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := len(re.requests())
+			if seq := re.tickNow(); seq == 0 || len(re.requests()) != before+1 {
+				t.Fatalf("a tick after the %s: seq %d, %d new request(s)", reopen, seq, len(re.requests())-before)
+			}
+		})
+	}
+}
+
+// TestProvisionDuringAPendingRemoval (plan 048 P1 review, grok 1): a
+// hand-off worker in its retry wait (the gate refused its push and its
+// close), then a provision whose answer has no gate credentials and whose
+// push the gate refuses too: the provision clears nothing of the mark (on
+// disk or in memory) and, its replace taking away what the gate may still
+// hold, tries to close the shed (refused: its error); the worker then
+// pushes the shed's state without the values, and only the gate's
+// acknowledgement of it clears the mark.
+func TestProvisionDuringAPendingRemoval(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Millisecond}
+	tried := make(chan struct{}, 1)
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr = errors.New("gate refused"), errors.New("close refused")
+	re.host.onCurrent = func(context.Context) {
+		select {
+		case tried <- struct{}{}:
+		default:
+		}
+	}
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	<-tried
+	// The provision's step, under the shed's lock.
+	re.host.locks.Lock()
+	_, closes := re.host.counts()
+	st := re.m.Store()
+	seq, err := st.Asking(inc, re.boot(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, applied, removes, err := st.ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, machine1, nil, seq, nil)
+	if err != nil || !removes {
+		t.Fatalf("the provision's replace: removes %v, err %v", removes, err)
+	}
+	if err := re.m.EnsureTermination(context.Background(), re.cur(), removes); err == nil {
+		t.Fatal("the provision's refused push and close reported success")
+	}
+	st.Unpushed(inc, applied)
+	if _, c := re.host.counts(); c != closes+1 {
+		t.Fatalf("the provision closed %d time(s), want 1", c-closes)
+	}
+	data, err := os.ReadFile(filepath.Join(re.root, re.sh.Name, gatecred.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		RemovalPending bool `json:"removal_pending"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if !re.pending() || !rec.RemovalPending {
+		t.Fatalf("after the provision: pending %v in memory, %v on disk", re.pending(), rec.RemovalPending)
+	}
+	// The gate takes pushes again; the worker delivers the removal.
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr, re.host.onCurrent = nil, nil, nil
+	pushes := re.host.pushes
+	re.host.mu.Unlock()
+	re.host.locks.Unlock()
+	re.m.Wait()
+	re.host.mu.Lock()
+	last, p := re.host.last, re.host.pushes
+	re.host.mu.Unlock()
+	if re.pending() || p == pushes || last == nil || last.Values == nil || last.Values.Keep || len(last.Values.Values) != 0 {
+		t.Fatalf("after the worker: pending %v, %d push(es), last %+v", re.pending(), p-pushes, last)
+	}
+}
+
+// TestCloseLaterLeavesAHandOffClose (plan 048 P1 re-review, sol 2): a
+// closeLater (an owner check's push) queued during a hand-off whose push
+// the gate refuses and whose close it takes: once it runs, the shed is
+// closed at its gate already, and it neither pushes nor closes it again.
+func TestCloseLaterLeavesAHandOffClose(t *testing.T) {
+	re := newHandOffEnv(t)
+	var once sync.Once
+	re.host.mu.Lock()
+	// The worker's push fails; any later one would be taken.
+	re.host.pushFailN, re.host.pushFailErr = 1, errors.New("gate refused")
+	re.host.onCurrent = func(context.Context) {
+		// In the worker's try, under the shed's lock.
+		once.Do(func() { re.m.closeLater(re.sh) })
+	}
+	pushes, closes := re.host.pushes, re.host.closes
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	re.m.Wait()
+	if p, c := re.host.counts(); p != pushes+1 || c != closes+1 {
+		t.Fatalf("%d push(es) and %d close(s), want the hand-off's one failed push and one close", p-pushes, c-closes)
 	}
 }

@@ -71,8 +71,12 @@ type LocalShed struct {
 	// holds then, and Store.Load does not push, so the order is:
 	// GateCredentials.Replace, then Begin and Load of the answer's values,
 	// then EnsureTermination (a Load after it reaches the gate only at the
-	// next push). nil on a backend without a gate.
-	EnsureTermination func(ctx context.Context) error
+	// next push). removes: the replace took away a value the gate may hold
+	// (Store.ReplaceAndLoad); when the state does not reach the gate (the
+	// shed's record unreadable included), the shed is closed at its gate
+	// (lifecycle.Manager.RemovalNotPushed, plan 048 Z6) and the error says
+	// so. nil on a backend without a gate.
+	EnsureTermination func(ctx context.Context, removes bool) error
 	// GateBusy counts the run's request for the shed's gate credentials'
 	// values as in flight (lifecycle.Manager.Busy) until done is called:
 	// the refresh timer sends no tick for the shed meanwhile (plan 048
@@ -355,12 +359,19 @@ func (h *localHost) Agent() delivery.Agent { return h.cur.Writer }
 // from the dispatch, GateAsking), and the shed's state is pushed to its
 // gate (EnsureTermination: the CA made and installed when a host is
 // terminated), so the clone can use the gate; a failed push is recorded
-// (Unpushed) and fails the step. An answer whose request is no longer
+// (Unpushed) and fails the step; when the replace took away a value the
+// gate may hold (a credential gone, a value removed, a binding changed),
+// the shed is closed at its gate then, and a close refused too is the
+// step's error (plan 048 Z6). An answer whose request is no longer
 // current (a refresh applied while it was out, or its owner's source
 // changed: gatecred.Store.Current), checked in the same hold of the
 // store's lock as the replace, replaces nothing, the record's source
 // included, and pushes nothing: its values are dropped and the step fails
-// with gatecred.ErrStale. For any other shed nothing else is kept: the
+// with gatecred.ErrStale. That check is made for every answer to a gated
+// shed's numbered request, one with no gate credentials for a shed that
+// has none included, before stage 1 writes anything: an answer from a
+// source replaced while it was out writes nothing, its items included
+// (contract section 1). For any other shed nothing else is kept: the
 // values were dropped when the answer was judged, and the metadata shows
 // each credential as a placeholder only. The record keeps from, the
 // source that answered (plan 048 Z5).
@@ -375,10 +386,14 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, fr
 	if err != nil {
 		return err
 	}
+	gated := isGated(h.cur)
 	if len(metas) == 0 && len(prior) == 0 {
+		if gated && h.askSeq != 0 && !store.Current(inc, h.askSeq) {
+			log.Printf("delivery: shed %s: its owner's source changed while this delivery's request was out: this answer is dropped", h.name)
+			return fmt.Errorf("the source changed while the request was out: %w", gatecred.ErrStale)
+		}
 		return nil
 	}
-	gated := isGated(h.cur)
 	var seq uint64
 	if gated {
 		seq = h.askSeq
@@ -404,7 +419,7 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, fr
 	if beforeGateReplace != nil {
 		beforeGateReplace()
 	}
-	_, applied, err := store.ReplaceAndLoad(inc, owner, source, metas, seq, b.GateValues())
+	_, applied, removes, err := store.ReplaceAndLoad(inc, owner, source, metas, seq, b.GateValues())
 	if errors.Is(err, gatecred.ErrStale) {
 		log.Printf("delivery: shed %s: a newer answer for its gate credentials was applied, or its owner's source changed, while this delivery's request was out: this answer's gate credentials are dropped", h.name)
 		return fmt.Errorf("a newer answer was applied, or the source changed, while the request was out: %w", err)
@@ -415,7 +430,7 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, fr
 	if h.cur.EnsureTermination == nil {
 		return nil
 	}
-	if err := h.cur.EnsureTermination(ctx); err != nil {
+	if err := h.cur.EnsureTermination(ctx, removes); err != nil {
 		store.Unpushed(inc, applied)
 		return err
 	}

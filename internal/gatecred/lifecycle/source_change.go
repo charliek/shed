@@ -205,9 +205,16 @@ func (m *Manager) handOffDelay(attempt int) time.Duration {
 //     refused closes the shed at its gate: closed, it is over (no request:
 //     its next start asks); a close refused too is retried, as is a mark
 //     still set after the push (a newer change, or its write failed);
-//   - the removal delivered (by this try's push or another's): one refresh
-//     chain to the source now chosen, unless inc is marked not_asked, in
-//     flight (Busy) from this hold of the lock (plan 048 Z8).
+//   - the removal delivered (by this try's push or another's), inc not
+//     marked not_asked: while a request for its values is in flight (a
+//     provision's, a start's, a tick's, one the unload made stale) the try
+//     is made again after a wait, as its outcome decides; once none is,
+//     the work is over when an answer to a request numbered since the
+//     unload was applied (Store.AnsweredSinceUnload: the source now
+//     chosen's; a stale, unsent or failed one does not count), and
+//     otherwise one refresh chain to the source now chosen starts, with its
+//     own retries, in flight (Busy) from this hold of the lock (plan 048
+//     Z8; P1 reviews).
 func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try handOffTry, seen uint64) {
 	unlock := m.host.Lock(inc.Name)
 	m.hmu.Lock()
@@ -247,7 +254,7 @@ func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try han
 			m.markClosed(inc, boot)
 			m.removalClosed(inc)
 			unlock()
-			m.logf("ERROR: shed %s: its owner's source changed, and the gate did not take its state without the replaced source's values (%v): closed at its gate; its next start asks", inc.Name, perr)
+			m.logf("ERROR: shed %s: its owner's source changed, and the gate did not take its state without the replaced source's values (%v): closed at its gate; its next start, or a provision by its person, asks", inc.Name, perr)
 			return handOffEnded, seen
 		}
 		if m.store.RemovalPending(inc) {
@@ -255,7 +262,15 @@ func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try han
 			return handOffRetry, seen
 		}
 	}
-	if m.store.NotAsked(inc) {
+	switch {
+	case m.store.NotAsked(inc):
+		unlock()
+		return handOffEnded, seen
+	case m.inFlight(inc):
+		// Its outcome decides: looked at again once it has ended.
+		unlock()
+		return handOffRetry, seen
+	case m.store.AnsweredSinceUnload(inc):
 		unlock()
 		return handOffEnded, seen
 	}
@@ -266,8 +281,9 @@ func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try han
 }
 
 // markClosed records that a hand-off closed inc at its gate in boot: until
-// its boot moves, no hand-off pushes it again (a push would put the shed
-// back at its gate: on Firecracker the gate adds it again).
+// its boot moves, or a person's delivery pushes it (reopened), nothing
+// else pushes it again or asks for it (handOffClosed: a push would put the
+// shed back at its gate; on Firecracker the gate adds it again).
 func (m *Manager) markClosed(inc gatecred.Incarnation, boot uint64) {
 	m.hmu.Lock()
 	defer m.hmu.Unlock()
@@ -288,6 +304,23 @@ func (m *Manager) closedIn(inc gatecred.Incarnation, boot uint64) bool {
 		delete(m.closedFor, key)
 	}
 	return ok && b == boot
+}
+
+// handOffClosed reports whether a hand-off closed inc at its gate in its
+// boot now (closedIn): until a new boot (a start) or a person's delivery
+// pushes it (EnsureTermination, reopened), no other asker (a tick, Held's
+// request, an owed request, an answer to one) pushes it or asks for it.
+// Under inc's lock.
+func (m *Manager) handOffClosed(inc gatecred.Incarnation) bool {
+	return m.closedIn(inc, m.store.BootOf(inc))
+}
+
+// reopened forgets a hand-off's close of inc: a delivery's push put it
+// back at its gate with its whole state (EnsureTermination).
+func (m *Manager) reopened(inc gatecred.Incarnation) {
+	m.hmu.Lock()
+	defer m.hmu.Unlock()
+	delete(m.closedFor, incKey(inc))
 }
 
 // removalClosed records that inc was closed at its gate after a source

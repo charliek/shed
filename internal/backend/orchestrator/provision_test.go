@@ -44,7 +44,7 @@ type fakeLocal struct {
 	// gcred and ensure are the shed's gate-credential store and stage-1
 	// seam (nil: a backend without a gate).
 	gcred  *gatecred.Store
-	ensure func(ctx context.Context) error
+	ensure func(ctx context.Context, removes bool) error
 	// gateBusy, when set, is the shed's GateBusy.
 	gateBusy func() (done func())
 }
