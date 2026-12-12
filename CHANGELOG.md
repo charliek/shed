@@ -19,6 +19,43 @@ All notable changes to this project will be documented in this file.
   archived charliek/shed-desktop repo.
 -->
 
+## v0.16.0 — 2026-12-12
+
+**Ships:** server, desktop
+
+A server that takes its users from an account service now enforces the network rules its organization publishes there: rule sets and settings for people, under a revision the server states and never goes below. The clients drop the last of the bearer-token mode: a stored server entry is `mtls` or `open`. A standalone server's API and CLI output is unchanged.
+
+**Upgrade note.** **Upgrade every server linked to an account service before its organization publishes rules**: while a document is published, the service withholds the people from a server that does not state rules version 1. Rename `auth.token_ttl` to `auth.cert_ttl` in `server.yaml` before upgrading (the old key fails config load). A client entry with no `auth_mode` or with `token` is refused by the new CLI and desktop: run `shed server update NAME --refetch` for an mtls server, or remove and re-add an open server's entry. The Go `sdk` module is mtls-only (an API break). See the [v0.15 → v0.16 upgrade guide](docs/upgrades/v0.15-to-v0.16.md).
+
+### Rules from the account service (plan 047, #529, #530)
+
+- **The directory contract's "Rules, version 1"**: the directory answer gains a `rules` member (rule sets, settings for people and per server, a revision), and each pull carries three request headers stating the rules version the server enforces and the revisions it has accepted and put in force. The contract's corpus (`tests/directory-contract/v1/`) holds the valid and invalid documents both sides test against; the in-tree reference server serves them.
+- **Enforcement**: a person's shed is held to the published settings at create, start, assign and just before launch (modes, rule sets, a per-server override); a disallowed mode or set is `403`. A change re-pushes running gated sheds under a generation (Firecracker gate, VZ helper, remote backend); a VZ helper that cannot apply it is quarantined. Running sheds outside the new settings are listed (`shed list -vv`, `outside_settings`), never stopped for you.
+- **Never below the kept copy**: the server keeps the accepted rules in `users.json` and refuses an answer with an absent or lower revision (`rules_refused:revision`); a refused first document leaves `rules-refused.json`, and people's launches answer `503 NETWORK_SETTINGS_UNKNOWN` until a good one arrives. `shed users status` shows the revision in force.
+- **Audit mode** (`network.gate.audit`) never applies to a person's shed.
+- **API and CLI**: `shed network rules`, a shed's network view and the desktop show each set's origin (`built_in`, operator, organization), the people's settings and the revision; a standalone server's output is byte-equal to v0.15 (goldens under `internal/api/testdata` and `cmd/shed/testdata`).
+
+### Clients: two entry modes (plan 047, #531)
+
+- **`mtls` or `open`**: the CLI, the desktop and the shared Rust core no longer speak bearer tokens. An entry with no `auth_mode` or any other value is refused before anything is dialled; only `shed server update NAME --refetch` (mtls) or remove-and-add (open) changes an entry's mode.
+- **An mtls entry never sends a request without a certificate**: the CLI, the roost provider, tunnels and the desktop require pinned HTTPS and a usable certificate first, and fail locally otherwise. A certificate the server refused is never presented again and is kept refused until it expires; a valid certificate is kept when its renewal fails; a leaf within 10 s of expiry is not offered.
+- **Bootstrap bundles** are read strictly and are usable only when `mtls`.
+- **The `sdk` module**: `AuthModeToken`, `Bundle.Token`, `WithToken`, `TokenProvider` and `bootstrap.Run` are removed (`bootstrap.RunWithCSR` replaces the last); `ErrClientCertificateRefused` is new; a client holding certificates ignores `HTTPS_PROXY`.
+
+### Fixes from v0.15.0 (#527)
+
+- The built-in `github` rule set also allows `gist.github.com`, `codeload.github.com` and `uploads.github.com`.
+- The deb's postinst creates the `shed-gate` user before restarting the server, so an upgraded Firecracker host serves gated creates without `shed-server setup` (packaged defaults).
+- `auth.token_ttl` is renamed `auth.cert_ttl`.
+- The gate's resolver refuses an upstream reply for another class; a gated Firecracker shed whose VM exits on its own leaves the gate at once; a gate call no longer loses an answer queued before the channel closed; the VZ helper keeps a hello its child sent before exiting.
+- A failed delivery's log line names the item; the desktop's credential Check lists what a delivery would hold at the gate (names and hosts, no values).
+- `update-version.sh` checks that `cargo` runs before it writes anything.
+
+### Tests and docs
+
+- New: `tests/integration/test_published_rules.py` (`make test-integration-published`, FC and VZ), the open-entry case in `test_harness_selfcheck.py`, and the [Rules from the account service](docs/guides/rules-from-the-account-service.md) guide; the Network reference, the user-directory guide and the [v0.15 → v0.16 upgrade guide](docs/upgrades/v0.15-to-v0.16.md) are updated.
+- The desktop harness waits for a fake host to run each operation before returning (a macOS CI race).
+
 ## v0.15.0 — 2026-12-08
 
 **Ships:** server, desktop
