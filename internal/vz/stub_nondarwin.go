@@ -48,8 +48,12 @@ func (c *Client) RequestShedOf(string) (delivery.RequestShed, error) {
 // ResumeRunningInstances is a no-op for the stub client.
 func (c *Client) ResumeRunningInstances(_ context.Context) {}
 
-// StartNetworkFence is a no-op for the stub client.
-func (c *Client) StartNetworkFence(_ context.Context, _ string) {}
+// StartNetworkFence is a no-op for the stub client: its channel is closed.
+func (c *Client) StartNetworkFence(_ context.Context, _ string) <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}
 
 // VZBackend is a stub for non-darwin builds.
 type VZBackend struct{}

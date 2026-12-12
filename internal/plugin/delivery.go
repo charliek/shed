@@ -153,7 +153,37 @@ func (r *Registry) SubscribeDeliveryVersion(ctx context.Context, user string, m 
 	if deliveryAdmittedHook != nil {
 		deliveryAdmittedHook(user, m)
 	}
-	return r.registerDelivery(user, m, serial, version, gen, func() bool { return b.Current(user, m.ID, gen) })
+	s, err := r.registerDelivery(user, m, serial, version, gen, func() bool { return b.Current(user, m.ID, gen) })
+	if err == nil && version == delivery.VersionGate {
+		r.tellDeliveryConnected(user)
+	}
+	return s, err
+}
+
+// SetDeliveryConnected sets who is told that user's bound machine
+// registered a delivery stream of version 3 (delivery.VersionGate), one
+// that carries gate credentials (plan 048 P1 review, CodeRabbit 1): the
+// requests for gate-credential values that found no stream are asked again
+// (lifecycle.Manager.SourceConnected). f is called under the user's gate,
+// once the stream is registered and before SubscribeDeliveryVersion
+// returns: it must not take the user's gate or block on a source. A stream
+// of version 2 and a refused one tell nobody. shed-server calls it once at
+// start-up; nil (the default) tells nobody.
+func (r *Registry) SetDeliveryConnected(f func(user string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deliveryConnected = f
+}
+
+// tellDeliveryConnected runs the SetDeliveryConnected function, outside
+// r.mu.
+func (r *Registry) tellDeliveryConnected(user string) {
+	r.mu.Lock()
+	f := r.deliveryConnected
+	r.mu.Unlock()
+	if f != nil {
+		f(user)
+	}
 }
 
 // holdsDeliveryCurrent reports whether user's delivery stream is held by
@@ -248,6 +278,22 @@ func (r *Registry) DeliveryBound(user string) (delivery.SourceMachine, bool) {
 		return delivery.SourceMachine{}, false
 	}
 	return delivery.SourceMachine{MachineID: m.ID, MachineName: m.Name}, true
+}
+
+// DeliveryBinding returns user's bound machine's id and the binding's
+// generation (delivery.Pin), read at one moment: false when the user has no
+// binding or the registry has no source bindings.
+func (r *Registry) DeliveryBinding(user string) (string, uint64, bool) {
+	b := r.pin()
+	if b == nil {
+		return "", 0, false
+	}
+	// One read, as DeliveryBound's.
+	bd, _, ok := b.Bound(user)
+	if !ok {
+		return "", 0, false
+	}
+	return bd.MachineID(), bd.Generation, true
 }
 
 // DeliveryStream returns user's open delivery stream (delivery.Pin): the

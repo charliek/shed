@@ -1,6 +1,6 @@
 # The provision contract
 
-The provision contract is what shed-server and a person's credential source promise each other: the request the server sends, the answer a source returns, the rules every item must meet, the transport, and the record the server keeps. It is a versioned folder in this repository, and that folder is the **source of truth**: `tests/provision-contract/v2/` for the hosted source and every machine source, and `tests/provision-contract/v3/` beside it for machine sources that mark a [gate credential](delivery.md#gate-credentials). This page is a pointer and a summary, not a copy.
+The provision contract is what shed-server and a person's credential source promise each other: the request the server sends, the answer a source returns, the rules every item must meet, the transport, and the record the server keeps. It is a versioned folder in this repository, and that folder is the **source of truth**: `tests/provision-contract/v2/` for a machine source that marks nothing, and `tests/provision-contract/v3/` beside it for the hosted source and every machine source that marks a [gate credential](delivery.md#gate-credentials). This page is a pointer and a summary, not a copy.
 
 | File | Holds |
 |---|---|
@@ -11,7 +11,7 @@ The provision contract is what shed-server and a person's credential source prom
 ## Rules for changing it
 
 - A file changes only by a reviewed pull request. A changed fixture is a contract change.
-- A breaking change is a new version: version 2 replaced version 1. Version 3 does not replace version 2 yet: the two sit side by side, because the account service speaks only v2 and a mixed fleet has to keep working. The contract has no optional growth within a version: an unknown member refuses a document.
+- A breaking change is a new version: version 2 replaced version 1. Version 3 does not replace version 2 here: the two sit side by side, so a mixed fleet keeps working. The contract has no optional growth within a version: an unknown member refuses a document.
 - `UPDATE_CONTRACT=1 go test ./internal/delivery/ -run Manifest` rewrites the manifest after an intended change.
 
 ## A second implementation
@@ -34,7 +34,7 @@ Every request and answer carries `"version": 2`. Version 2 adds the hosted sourc
 
 ## Version 3
 
-Version 3 is version 2 for **machine sources** with one addition and a few rules. The hosted source stays on v2 (section 3b of v2), and a v2 machine source keeps working, with no gate credentials. Every v3 request and answer carries `"version": 3`.
+Version 3 is version 2 with one addition and a few rules. The hosted source speaks v3 (section 3b of v3: its `create`, `provision`, `start` and `refresh` requests), and a v2 machine source keeps working, with no gate credentials. Every v3 request and answer carries `"version": 3`.
 
 | Change | What it is |
 |---|---|
@@ -65,7 +65,7 @@ A placeholder is read as `shedgate_` followed by one byte that is in no value, s
 
 **A v2 request.** A source that speaks v3 and receives a v2 request (an older server) must leave out every item and problem that holds a value it would have marked for the gate, in any view or form the leftover rule names, and report a `missing_input` problem in its place. It never sends such a value on v2.
 
-**The fixtures.** `v3/fixtures/` has `answers/` (accept and refuse), `requests/`, `records/` and `stream/` (transcripts, with the negotiation and the version of each request). There is no `hosted/` folder: the hosted source is v2. An answer fixture may carry `placeholders`, the placeholders the shed already has; its verdict never depends on which.
+**The fixtures.** `v3/fixtures/` has `answers/` (accept and refuse), `requests/`, `records/` and `stream/` (transcripts, with the negotiation and the version of each request). `hosted/` has the hosted source's exchanges and replies. An answer fixture may carry `placeholders`, the placeholders the shed already has; its verdict never depends on which.
 
 ## The two transports
 

@@ -282,6 +282,16 @@ const (
 	// refresh after it, a server restart included); shed provision, or a
 	// start with a person's key, asks.
 	GateCredentialReasonNotAsked = "not_asked"
+	// GateCredentialReasonNotInAnswer: the last answer to a start or
+	// refresh request had no value for it (the source no longer releases
+	// it, or has nothing for this person); it stays missing until an
+	// answer has one.
+	GateCredentialReasonNotInAnswer = "not_in_answer"
+	// GateCredentialReasonBindingChanged: the last answer to a start or
+	// refresh request binds it to other hosts or headers than the shed
+	// has, so its value is not taken; shed provision takes the new
+	// binding.
+	GateCredentialReasonBindingChanged = "binding_changed"
 )
 
 // ShedGateCredential is one gate credential in a shed's network status.

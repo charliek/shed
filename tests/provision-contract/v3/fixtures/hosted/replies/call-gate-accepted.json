@@ -1,0 +1,18 @@
+{
+  "name": "call-gate-accepted",
+  "description": "A 200 whose answer carries gate credentials and the items that hold their values (accept/gate-typical): accepted; the server replaces each value in the items with the shed's placeholder.",
+  "request": "create-repo",
+  "calls": [
+    {
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "answer": "accept/gate-typical"
+    }
+  ],
+  "expect": {
+    "result": "accepted"
+  }
+}

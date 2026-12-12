@@ -83,10 +83,41 @@ type fakeHost struct {
 	// beforeAttach, when set, runs at the start of each push, before the
 	// push's Attach.
 	beforeAttach func()
+	// onLock, when set, runs at each Lock before the lock is taken.
+	onLock func()
+	// onUnlock, when set, runs once, at the next unlock, after the lock
+	// is released (then it is cleared).
+	onUnlock func()
+	// onCurrent, when set, is given each Current's context.
+	onCurrent func(ctx context.Context)
 }
 
-func (h *fakeHost) Lock(string) func() { h.locks.Lock(); return h.locks.Unlock }
-func (h *fakeHost) Current(_ context.Context, inc gatecred.Incarnation) (*Current, error) {
+func (h *fakeHost) Lock(string) func() {
+	h.mu.Lock()
+	onLock := h.onLock
+	h.mu.Unlock()
+	if onLock != nil {
+		onLock()
+	}
+	h.locks.Lock()
+	return func() {
+		h.locks.Unlock()
+		h.mu.Lock()
+		after := h.onUnlock
+		h.onUnlock = nil
+		h.mu.Unlock()
+		if after != nil {
+			after()
+		}
+	}
+}
+func (h *fakeHost) Current(ctx context.Context, inc gatecred.Incarnation) (*Current, error) {
+	h.mu.Lock()
+	onCurrent := h.onCurrent
+	h.mu.Unlock()
+	if onCurrent != nil {
+		onCurrent(ctx)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.curFails > 0 {
@@ -158,6 +189,14 @@ type fakeRequester struct {
 	beforeSend func()
 	// sent counts the requests that passed their final dispatch.
 	sent int
+	// periodic is Periodic's answer.
+	periodic bool
+}
+
+func (r *fakeRequester) Periodic(string, string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.periodic
 }
 
 func (r *fakeRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
@@ -184,7 +223,7 @@ func (r *fakeRequester) RequestValues(ctx context.Context, req gatecred.ValuesRe
 	if hold {
 		return nil
 	}
-	return req.Apply(ctx, values)
+	return req.Apply(ctx, values, nil, nil)
 }
 
 func (r *fakeRequester) reasons() []string {
@@ -269,7 +308,7 @@ func (e *env) replace(names ...string) {
 		metas = append(metas, gatecred.Meta{Name: n, Placeholder: "shedgate_" + (n + strings.Repeat("a", 32))[:32],
 			Rules: []policy.CredentialRule{{Host: host, Header: "Authorization", Scheme: policy.SchemeBearer}}})
 	}
-	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, metas); err != nil {
+	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas); err != nil {
 		e.t.Fatal(err)
 	}
 }
@@ -318,7 +357,7 @@ func TestOpenShedDoesNoNewWork(t *testing.T) {
 	if g := e.m.Attach(e.sh); g != nil {
 		t.Fatalf("an open shed's push carries %+v", g)
 	}
-	if err := e.m.EnsureTermination(context.Background(), e.cur()); err != nil {
+	if err := e.m.EnsureTermination(context.Background(), e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	if e.agent.count() != 0 || len(e.req.reasons()) != 0 || e.host.pushes != 0 || len(e.files()) != 0 {
@@ -382,7 +421,7 @@ func TestCredentialLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.replace("github", "model")
-	if err := e.m.EnsureTermination(ctx, e.cur()); err != nil {
+	if err := e.m.EnsureTermination(ctx, e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	if e.host.pushes != 1 || e.agent.count() != 1 {
@@ -514,7 +553,7 @@ func TestBootAfterStopNeverKeeps(t *testing.T) {
 			if e.agent.count() != installs+1 {
 				t.Fatalf("the install did not run again: %d", e.agent.count())
 			}
-			if err := e.req.reqs[0].Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}); err != nil {
+			if err := e.req.reqs[0].Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
@@ -544,7 +583,7 @@ func TestEnsureTerminationAfterLoadPushesValues(t *testing.T) {
 	if p, _ := e.host.counts(); p != 0 {
 		t.Fatal("Load pushed")
 	}
-	if err := e.m.EnsureTermination(ctx, e.cur()); err != nil {
+	if err := e.m.EnsureTermination(ctx, e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	v := e.host.last.Values
@@ -682,18 +721,18 @@ func TestStaleAnswers(t *testing.T) {
 	}
 	// A reset since the request.
 	e.host.cur.ResetGen++
-	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("across a reset: %v", err)
 	}
 	e.host.cur.ResetGen--
 	// A stop since the request.
 	e.m.Drop(Inc(e.sh))
-	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(ctx, []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("across a stop: %v", err)
 	}
 	// Another incarnation now.
 	e.host.cur = &Current{Shed: &config.Shed{Name: "box", CreatedAt: t0.Add(time.Hour), User: "alice", NetworkProfile: config.NetworkProfileGated}, ID: "id2"}
-	if err := first.Apply(ctx, nil); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(ctx, nil, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("another incarnation: %v", err)
 	}
 }
@@ -741,7 +780,7 @@ func TestOwnerChangeClears(t *testing.T) {
 	t.Run("removed from the list", func(t *testing.T) {
 		e := newEnv(t, config.NetworkProfileGated, "apis")
 		e.org = delivery.OriginDirectory
-		if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+		if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("b", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 			t.Fatal(err)
@@ -828,7 +867,7 @@ func TestOwnerChangeFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := setup(t)
 			if tc.name == "found at a push: removed from the list" {
-				if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+				if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 					Name: "github", Placeholder: "shedgate_" + strings.Repeat("b", 32),
 					Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 					t.Fatal(err)
@@ -880,7 +919,7 @@ func TestLineStatesMixedHosts(t *testing.T) {
 		bearer("api.example.test"), bearer("model.example.test"), bearer("codeload.example.test"),
 		bearer("uploads.example.test"), bearer("gist.example.test")}},
 		{Name: "other", Placeholder: "shedgate_" + strings.Repeat("e", 32), Rules: []policy.CredentialRule{bearer("elsewhere.example.test")}}}
-	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, metas); err != nil {
+	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas); err != nil {
 		t.Fatal(err)
 	}
 	e.m.Store().Drop(Inc(e.sh))
@@ -907,7 +946,7 @@ func TestTwoShedsKeepTheirOwn(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(e.root, "other"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.m.Store().Replace(Inc(other), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := e.m.Store().Replace(Inc(other), gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "model", Placeholder: "shedgate_" + strings.Repeat("c", 32),
 		Rules: []policy.CredentialRule{{Host: "model.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 		t.Fatal(err)
@@ -966,7 +1005,7 @@ func TestOwnerCheckedAtTheFirstPushAfterARestart(t *testing.T) {
 		e := newEnv(t, config.NetworkProfileGated, "apis")
 		e.org = delivery.OriginDirectory
 		e.host.cur.Origin = delivery.OriginDirectory
-		if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+		if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("b", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 			t.Fatal(err)
@@ -1004,7 +1043,7 @@ func TestImplicitUser(t *testing.T) {
 			e := newEnv(t, config.NetworkProfileGated, "apis")
 			tc.cfg(e.m.cfg)
 			e.sh.User = ""
-			if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{Origin: delivery.OriginLocal}, []gatecred.Meta{{
+			if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 				Name: "github", Placeholder: "shedgate_" + strings.Repeat("c", 32),
 				Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 				t.Fatal(err)
@@ -1112,6 +1151,8 @@ func TestCloseCancelsInFlight(t *testing.T) {
 
 type blockingRequester struct{ started chan struct{} }
 
+func (blockingRequester) Periodic(string, string) bool { return false }
+
 func (r blockingRequester) RequestValues(ctx context.Context, _ gatecred.ValuesRequest) error {
 	close(r.started)
 	<-ctx.Done()
@@ -1134,7 +1175,7 @@ func TestFailedPushIsNotHeld(t *testing.T) {
 	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
-	if err := first.Apply(context.Background(), e.req.values); err == nil {
+	if err := first.Apply(context.Background(), e.req.values, nil, nil); err == nil {
 		t.Fatal("a failed push applied without error")
 	}
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonNotPushed {
@@ -1150,7 +1191,7 @@ func TestFailedPushIsNotHeld(t *testing.T) {
 	e.req.mu.Lock()
 	e.req.hold = false
 	e.req.mu.Unlock()
-	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonStart)
+	e.m.request(Inc(e.sh), e.boot(), gatecred.ReasonStart, e.m.Busy(Inc(e.sh)))
 	e.m.Wait()
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialHeld {
 		t.Fatalf("after the retry github %q", got)
@@ -1283,7 +1324,7 @@ func TestUntrustedListWithholds(t *testing.T) {
 	e.org = delivery.OriginDirectory
 	directoryMeta := func() {
 		t.Helper()
-		if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+		if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 			Name: "github", Placeholder: "shedgate_" + strings.Repeat("b", 32),
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 			t.Fatal(err)
@@ -1394,7 +1435,7 @@ func TestNoWorkAfterClose(t *testing.T) {
 	first := e.req.reqs[0]
 	e.m.Close()
 	p0, _ := e.host.counts()
-	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}); !errors.Is(err, gatecred.ErrStale) {
+	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); !errors.Is(err, gatecred.ErrStale) {
 		t.Fatalf("Apply after Close = %v, want ErrStale", err)
 	}
 	if loaded, v := e.m.Store().Values(Inc(e.sh)); !loaded || len(v) != 0 {
@@ -1507,7 +1548,7 @@ func TestPushedClearsNotPushed(t *testing.T) {
 	e.m.AfterStart(context.Background(), Inc(e.sh), e.boot())
 	e.m.Wait()
 	first := e.req.reqs[0]
-	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}); err == nil {
+	if err := first.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel}}, nil, nil); err == nil {
 		t.Fatal("a failed push applied without error")
 	}
 	if got := lineState(e.m.Lines(e.sh), "github"); got != config.GateCredentialMissing+"/"+config.GateCredentialReasonNotPushed {
@@ -1548,7 +1589,7 @@ func (e *env) replaceDirectory() {
 	e.host.mu.Lock()
 	e.host.cur.Origin = delivery.OriginDirectory
 	e.host.mu.Unlock()
-	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, []gatecred.Meta{{
+	if err := e.m.Store().Replace(Inc(e.sh), gatecred.Owner{User: "alice", Origin: delivery.OriginDirectory}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("b", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 		e.t.Fatal(err)
@@ -1654,7 +1695,7 @@ func TestCallerCancelNeverReachesAPush(t *testing.T) {
 	e.replace("github")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := e.m.EnsureTermination(ctx, e.cur()); err != nil {
+	if err := e.m.EnsureTermination(ctx, e.cur(), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.m.ClearOwner(ctx, e.sh); err != nil {
@@ -1812,6 +1853,8 @@ type gatedRequester struct {
 	errs    []error
 }
 
+func (*gatedRequester) Periodic(string, string) bool { return false }
+
 func (r *gatedRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
 	r.mu.Lock()
 	r.reasons = append(r.reasons, req.Reason)
@@ -1821,7 +1864,7 @@ func (r *gatedRequester) RequestValues(ctx context.Context, req gatecred.ValuesR
 	if rel != nil {
 		<-rel
 	}
-	err := req.Apply(ctx, r.values)
+	err := req.Apply(ctx, r.values, nil, nil)
 	r.mu.Lock()
 	r.errs = append(r.errs, err)
 	r.mu.Unlock()
@@ -1937,7 +1980,7 @@ func TestListPublishedNeverWaitsOnTheStore(t *testing.T) {
 	stall.Store(true)
 	written := make(chan error, 1)
 	go func() {
-		written <- store.Replace(gatecred.Incarnation{Name: "box", CreatedAt: t0}, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, nil)
+		written <- store.Replace(gatecred.Incarnation{Name: "box", CreatedAt: t0}, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", nil)
 	}()
 	<-entered // a write holds the store's lock, stalled
 	done := make(chan struct{})
@@ -2235,6 +2278,8 @@ type parkedRequester struct {
 	sent      atomic.Int32 // requests dispatched (past their last Live check)
 }
 
+func (*parkedRequester) Periodic(string, string) bool { return false }
+
 func (r *parkedRequester) RequestValues(ctx context.Context, req gatecred.ValuesRequest) error {
 	if r.afterSend && req.Live != nil && !req.Live() {
 		return fmt.Errorf("not sent: %w", gatecred.ErrStale)
@@ -2271,7 +2316,7 @@ func TestRefreshNeverUndoesAProvision(t *testing.T) {
 			// A provision's request is dispatched first (numbered 1); the
 			// refresh is asked while it is out (numbered 2).
 			unlock := e.host.Lock(e.sh.Name)
-			seq, err := e.m.Store().Asking(inc, e.boot())
+			seq, err := e.m.Store().Asking(inc, e.boot(), "alice")
 			unlock()
 			if err != nil {
 				t.Fatal(err)
@@ -2292,7 +2337,7 @@ func TestRefreshNeverUndoesAProvision(t *testing.T) {
 				Rules: []policy.CredentialRule{{Host: "model.example.test", Header: "x-api-key", Scheme: policy.SchemeRaw}}}
 			_, metas, _ := e.m.Store().Credentials(inc)
 			metas = append(metas, model)
-			if loaded, _, err := e.m.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, metas, seq,
+			if loaded, _, _, err := e.m.Store().ReplaceAndLoad(inc, gatecred.Owner{User: "alice", Origin: delivery.OriginLocal}, "", metas, seq,
 				[]gatecred.Value{{Name: "github", Value: sentinel}, {Name: "model", Value: sentinel + "m"}}); err != nil || !loaded {
 				t.Fatalf("the provision: loaded %v err %v", loaded, err)
 			}
@@ -2308,7 +2353,7 @@ func TestRefreshNeverUndoesAProvision(t *testing.T) {
 				pr.end <- func(gatecred.ValuesRequest) error { return errors.New("source offline") }
 			default:
 				pr.end <- func(r gatecred.ValuesRequest) error {
-					err := r.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel + "old"}})
+					err := r.Apply(context.Background(), []gatecred.Value{{Name: "github", Value: sentinel + "old"}}, nil, nil)
 					if !errors.Is(err, gatecred.ErrStale) {
 						t.Errorf("the old request's answer: %v, want stale", err)
 					}
@@ -2341,7 +2386,7 @@ func TestStaleRecordNeverClearsTheNewOwnersCredentials(t *testing.T) {
 	e := newEnv(t, config.NetworkProfileGated, "apis")
 	e.sh.User = "bob" // the current record: assigned to bob
 	inc := Inc(e.sh)
-	if err := e.m.Store().Replace(inc, gatecred.Owner{User: "bob", Origin: delivery.OriginLocal}, []gatecred.Meta{{
+	if err := e.m.Store().Replace(inc, gatecred.Owner{User: "bob", Origin: delivery.OriginLocal}, "", []gatecred.Meta{{
 		Name: "github", Placeholder: "shedgate_" + strings.Repeat("c", 32),
 		Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: policy.SchemeBearer}}}}); err != nil {
 		t.Fatal(err)

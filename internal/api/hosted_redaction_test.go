@@ -349,7 +349,7 @@ func TestHostedDeliveryRedaction(t *testing.T) {
 	}
 
 	// A refused answer: the same values beside a refused target.
-	refused, _ := json.Marshal(map[string]any{"version": 2, "id": "0123456789abcdef0123456789abcdef", "problems": []any{},
+	refused, _ := json.Marshal(map[string]any{"version": 3, "id": "0123456789abcdef0123456789abcdef", "problems": []any{},
 		"items": hostedItems(map[string]any{"name": "bad", "provider": "files", "kind": "file", "stage": 1, "base": "home", "path": ".ssh/authorized_keys",
 			"mode": "0600", "content": base64.StdEncoding.EncodeToString([]byte(hostedFileSentinel)), "fingerprint": "fp-4"})})
 	hs.deliver(t, map[string]any{"mode": "body", "body_base64": base64.StdEncoding.EncodeToString(refused)})

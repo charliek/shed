@@ -121,12 +121,12 @@ tests they would have run, not the whole session.
 | `SHED_GATED_REPORT` | _unset_ | `test_network_gated.py`: a file every probe's row (case, expected, exit, tripwire hits, control, result) is appended to, as JSON lines. |
 | `SHED_VZGATED_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_RULES`, `_IMAGE` | _unset_ (the module skips) | `test_network_gated_vz.py` (the `[vz]` bypass suite, plan 044): a scratch VZ server of its own on the Mac, run as this user with `HOME` under the private root: its `~/.shed/config.yaml` entry, the private root (a scratch directory: the account's home, `/`, `/tmp`, `/Users`, `/opt/homebrew` and the real `~/.shed`, `~/.config/shed` and `~/.ssh` are refused), its pid file, binary, config, `state_dir`, `vz.socket_dir`, loopback ports, log file, the gated shed's rule set(s) (`bypass`) and image alias (`full` for the guest cases). Every path must lie under the private root. With any unset, or off darwin, every case skips. See [The `[vz]` bypass suite](#the-vz-bypass-suite-test_network_gated_vzpy). |
 | `SHED_VZGATED_BINARY2`, `_CONTROL_BINARY`, `_NEGATIVE_CONTROL`, `_WILDCARD_RULES`, `_BUILTIN_RULES`, `_CONTROL_VERDICT`, `_REPORT`, `_TRIPWIRE_PORT` (47320), `_HOSTS`, `_RAW_ADDRESS`, `_ALLOW_TARGET`, `_A8_CONNECTS` (2000) | _unset_ (their cases skip) | `test_network_gated_vz.py`: a second build of the branch (the different-build restart); a `-tags vznet_negctl` build and `admit`/`wildcard` (the negative controls, which always FAIL); the wildcard set; the built-in sets; the verdict and report files; the tripwires' first port; probe hosts and raw address as `SHED_GATED_HOSTS`/`_RAW_ADDRESS`; `ip:port` of a TCP listener inside `network.allow_cidrs` (the `allow_cidrs` case and the A8 count); the A8 connect count. `fixtures/vzgated.py` has the full table. |
-| `SHED_GATECRED_FC_*` (`_SERVER`, `_HOST`, `_LOG_PATH`, `_SERVER_CONFIG`, `_PRIVATE_ROOT`, `_SERVER_PIDFILE`, `_TABLE`, `_GATEWAY`, `_BRIDGE`, `_SSH_PORT`, `_HTTPS_PORT`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`; `_LAUNCHER`, which a configured `[fc]` run's restart cases FAIL without), `SHED_GATECRED_VZ_*` (`_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`), `SHED_GATECRED_NEGATIVE_CONTROL`, `SHED_GATECRED_CONTROL_VERDICT` | _unset_ (the backend's cases skip) | `test_gate_credentials.py` (credentials at the gate, plan 045): a `gatetest` build as the gated suites' own server, each variable standing for the gated suite's `SHED_GATED_<X>`/`SHED_NETPOL_<X>` (`[fc]`) or `SHED_VZGATED_<X>` (`[vz]`) and checked by that suite's code; the fake upstream's `address:port` and directory on the server's host; `substitution` runs M12's negative control (always FAILS). See [Credentials at the gate](#credentials-at-the-gate-test_gate_credentialspy). |
+| `SHED_GATECRED_FC_*` (`_SERVER`, `_HOST`, `_LOG_PATH`, `_SERVER_CONFIG`, `_PRIVATE_ROOT`, `_SERVER_PIDFILE`, `_TABLE`, `_GATEWAY`, `_BRIDGE`, `_SSH_PORT`, `_HTTPS_PORT`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`; `_LAUNCHER`, which a configured `[fc]` run's restart cases FAIL without), `SHED_GATECRED_VZ_*` (`_SERVER`, `_PRIVATE_ROOT`, `_PIDFILE`, `_BINARY`, `_CONFIG`, `_STATE_DIR`, `_SOCKET_DIR`, `_HTTPS_PORT`, `_SSH_PORT`, `_LOG_PATH`, `_IMAGE`, `_UPSTREAM`, `_UPSTREAM_DIR`), `SHED_GATECRED_NEGATIVE_CONTROL`, `SHED_GATECRED_CONTROL_VERDICT` | _unset_ (the backend's cases skip) | `test_gate_credentials.py` (credentials at the gate, plan 045): a `gatetest` build as the gated suites' own server, each variable standing for the gated suite's `SHED_GATED_<X>`/`SHED_NETPOL_<X>` (`[fc]`) or `SHED_VZGATED_<X>` (`[vz]`) and checked by that suite's code; the fake upstream's `address:port` and directory on the server's host; `substitution` runs M12's negative control and `hosted-substitution` its hosted twin (plan 048; each always FAILS). See [Credentials at the gate](#credentials-at-the-gate-test_gate_credentialspy) and [The account service as the source](#the-account-service-as-the-source-test_gate_credentialspy-hosted). |
 | `SHED_PUBRULES_CONTROL` | _unset_ (the module skips) | `test_published_rules.py` (rules from the account service, plan 047): the reference account service's control directory on the server's host, named `<dir>/control` (an absolute path, `<dir>` not a shared directory); its standard output, standard error and pid file are `<dir>/service.out`, `service.err` and `service.pid`. On `[fc]` it lies outside the server's state, socket and instance directories; on `[vz]` under the scratch root and outside them. See [Rules from the account service](#rules-from-the-account-service-test_published_rulespy). |
 | `SHED_PUBRULES_ISSUER` | _unset_ (the module skips) | `test_published_rules.py`: the reference service's loopback URL, `http://127.0.0.1:<port>` (a high port), as it prints it; the server's `auth.directory.url` must name it (checked with the server's identity). |
 | `SHED_PUBRULES_SERVER_NAME` | _unset_ (the module skips) | `test_published_rules.py`: the name the service knows the server by (its enrolment code's name; letters, digits, `.`, `_`, `-`). |
-| `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` writes its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases skip. |
-| `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines. Unset, the writing hosted-delivery cases skip. |
+| `SHED_ITEST_DIRECTORY_CONTROL` | _unset_                                    | The control directory of the reference account service the run started (`shed-directory-ref --control`), under `SHED_ITEST_SOURCE=directory`. `test_delivery_hosted.py` and `test_gate_credentials.py`'s hosted cases write its `deliveries.json` (and `outage`) there. Unset, the writing hosted-delivery cases and the hosted gate cases skip. |
+| `SHED_ITEST_DIRECTORY_LOG` | _unset_                                        | The file that reference server's standard error goes to: `test_delivery_hosted.py` counts its `delivery call` and token-request lines; `test_gate_credentials.py`'s hosted cases read its `delivery request` lines. Unset, the writing hosted-delivery cases and the hosted gate cases skip. |
 | `SHED_ITEST_SERVER_RESTART` | _unset_                                       | A shell command that restarts the shed-server under test with the same directory config, state and ports (the standard `dev-server-restart-fc` uploads the committed config instead), for `test_delivery_hosted.py`'s plan 042 case 6 (a person's chosen machine across a restart) under `SHED_ITEST_SOURCE=directory`. Unset, that case skips. |
 | `SHED_HOSTED_V011_SHED` | _unset_                                           | A shed `itest-alice` made on a v0.11 server binary before the server was upgraded to this build (same state): `test_delivery_hosted.py`'s case 8 lists it and delivers to it. Unset, that case skips. |
 | `SHED_VZ_DEV_AUDIT_LOG`, `SHED_VZ_DEV_STATE_DIRS`, `SHED_FC_DEV_AUDIT_LOG`, `SHED_FC_DEV_STATE_DIRS`, `SHED_REMOTE_AUDIT_LOG`, `SHED_REMOTE_STATE_DIRS`, `SHED_REMOTE_DEV_DIR` | the dev servers' own | Where `test_delivery.py`'s sentinel sweep reads each dev server's audit log and state directories (comma lists). Defaults: the Mac dev server's directory above `vz.instance_dir` and its `state_dir`; `/var/lib/shed-dev/firecracker/audit.jsonl`, its directory and the `state` directory beside it (on `SHED_FC_HOST`); `~/.shed/dev-remote/remote` and `state`. |
@@ -1018,9 +1018,11 @@ instead of the service, until `shed source unbind` (plan 042); on the
 remote backend the service answers and nothing else can. The account service is the directory contract's
 reference server, told what to answer through its control directory
 (`fixtures/directory.py: DeliveriesControl`): `deliveries.json` (per person:
-canned items, `NO_SOURCE`, or a failure mode), `no-deliveries` (the servers
-that may not ask) and `outage`. It logs one `delivery call` line per call,
-which the cases count with its token-request lines.
+canned items and gate credentials, `NO_SOURCE`, or a failure mode),
+`no-deliveries` (the servers that may not ask) and `outage`. It logs one
+`delivery call` line per call, which the cases count with its token-request
+lines, and one `delivery request reason=<reason> shed=<id>` line per request
+it parses (`DeliveriesControl.requests`).
 
 The module has two halves, split by whether a case writes into a shed:
 
@@ -1604,6 +1606,138 @@ the scratch server's own directory under the private root (its running
 binary's), the binaries are hashed before the stop and after the copy, and
 `measure_vz_sheds.py` refuses two builds with one digest. Both print a
 table; only those criteria fail the run.
+
+## The account service as the source (`test_gate_credentials.py`, hosted)
+
+Plan 048's live cases: the same gate credentials, answered for alice by an
+account service (the provision contract v3's `gate` member) instead of a
+machine of hers. They are the `hosted` cases of `test_gate_credentials.py`,
+marked `directory_source_only`: they run only with
+`SHED_ITEST_SOURCE=directory`, `SHED_ITEST_DIRECTORY_CONTROL` and
+`SHED_ITEST_DIRECTORY_LOG` set, and skip otherwise, naming each one unset.
+The service is the in-tree reference account service, on the server's own
+host on loopback, set up as for [Rules from the account
+service](#rules-from-the-account-service-test_published_rulespy)
+(`fixtures/pubrules.py`), on the same server plan 045's cases use (above): a
+`gatetest` build with the fake upstream and the `gatecred` rule set, whose
+users now come from the service.
+
+The run writes alice's entry in the service's `deliveries.json` (the run's
+synthetic values, in the shape the reference service's own sources answer)
+and removes it at the end, keeping every other entry; it writes the
+`outage` file for the unreachable case and removes it. Each write is a whole
+file renamed into place, over the run's ssh on `[fc]` (the values on its
+standard input, never in a command) and on this Mac on `[vz]`. Before
+anything is written, the control directory, resolved on the host, must be
+mode 0700, not a link, and outside every directory the sweeps read (the
+server's state directories and the fake's), and the log a readable file.
+Requests are matched to a shed by its permanent id (`GET /api/sheds/{name}`,
+`id`) in the service's `delivery request reason=<reason> shed=<id>` lines,
+and the reasons asserted are the tokens of `GET /api/sheds/{name}/network`.
+No case binds a machine of alice's or starts one, except
+`test_hosted_bind_and_unbind`, which binds one, starts it, and unbinds it;
+the module refuses to start while alice has a machine bound.
+
+The server's config needs `delivery.refresh_interval: 1m` (`server-config
+--refresh 1m`): the timer cases (ticks, deleted, nothing for this person,
+binding changed, unreachable, bind and unbind) read the interval from the
+config and skip above 2m. The outage also stops the user list's pulls: the
+list's trust (`auth-block --trust`, 5m by default) is shorter than the
+15 minutes a failed pull puts the server's next one out, so the outage
+cases pull the list again (`shed users refresh` as the developer's entry,
+a local admin) as each outage ends.
+
+Setup, from `tests/integration`, after plan 045's setup above. Every
+command that takes `--backend` names the backend; the two sets below differ
+only there and in where they run.
+
+`[fc]`, from the dev machine (`fixtures.pubrules` works over ssh on
+`SHED_GATED_HOST`), with plan 045's `SHED_GATECRED_FC_*` exported:
+
+```sh
+eval "$(uv run python -m fixtures.gatecred mapped-env --backend fc)"   # the gated suite's variables
+make -C ../.. directory-ref                 # then copy bin/test/shed-directory-ref to the server's host
+uv run python -m fixtures.identity keys     # the itest keys, in the same SHED_ITEST_USERS_DIR
+export SHED_PUBRULES_CONTROL=<dir>/control SHED_PUBRULES_ISSUER=http://127.0.0.1:<port> \
+    SHED_PUBRULES_SERVER_NAME=<name>
+uv run python -m fixtures.pubrules start --backend fc --binary /path/on/the/host/shed-directory-ref
+uv run python -m fixtures.pubrules auth-block --admin-key-file <the CLI entry's public key>
+uv run python -m fixtures.gatecred server-config --ca <upstream dir>/ca.pem \
+    --upstream <host address>:<port> --gate-user <gate user> --refresh 1m
+# the auth block in place of the server's (the CLI entry is the local admin), the printed
+# network block merged into its network and its delivery block added; restart the server
+# with SHED_GATECRED_FC_LAUNCHER, as plan 045's cases do
+uv run python -m fixtures.pubrules enrol --backend fc     # a one-time code; then users refresh
+```
+
+`[vz]`, on the Mac mini as the scratch user with the scratch `HOME` (the
+service runs on this Mac), with plan 045's `SHED_GATECRED_VZ_*` exported:
+
+```sh
+eval "$(uv run python -m fixtures.gatecred mapped-env --backend vz)"   # the gated suite's variables
+make -C ../.. directory-ref                 # bin/test/shed-directory-ref, built on this Mac
+uv run python -m fixtures.identity keys     # the itest keys, in the same SHED_ITEST_USERS_DIR
+export SHED_PUBRULES_CONTROL=<dir>/control SHED_PUBRULES_ISSUER=http://127.0.0.1:<port> \
+    SHED_PUBRULES_SERVER_NAME=<name>        # <dir> under the scratch root
+uv run python -m fixtures.pubrules start --backend vz --binary <repo>/bin/test/shed-directory-ref
+uv run python -m fixtures.pubrules auth-block --admin-key-file <the CLI entry's public key>
+uv run python -m fixtures.gatecred server-config --ca <upstream dir>/ca.pem \
+    --upstream <Mac address>:<port> --refresh 1m
+# the auth block in place of the scratch server's, the printed network block merged into its
+# network and its delivery block added; restart the scratch server (its verified stop and start)
+uv run python -m fixtures.pubrules enrol --backend vz     # a one-time code; then users refresh
+```
+
+Before anything is written into the control directory, the run checks that
+the service it names is the one the server is linked to: the server's
+`auth.directory.url` is `http://127.0.0.1:<port>`, the one process on that
+port is `shed-directory-ref` serving `SHED_ITEST_DIRECTORY_CONTROL` on that
+address, its pid file (`<dir>/service.pid`) names that process, and
+`SHED_ITEST_DIRECTORY_LOG` is its `<dir>/service.err`. A write cut short
+leaves no temporary file (each removes its own), and the module's teardown
+removes any it finds. The host sweeps pass every value they look for on
+standard input, never in a command line or a file.
+
+`<dir>` is the service's directory: its control directory `<dir>/control`
+and its standard error `<dir>/service.err`, both outside the server's state
+directories and the fake's. Then the cases, from the dev machine for `[fc]`
+and on the Mac mini for `[vz]`, with plan 045's `SHED_GATECRED_*` exported:
+
+```sh
+# [fc]
+SHED_ITEST_SOURCE=directory SHED_ITEST_DIRECTORY_CONTROL=<dir>/control \
+    SHED_ITEST_DIRECTORY_LOG=<dir>/service.err \
+    uv run pytest -v -rA test_gate_credentials.py -k "hosted and fc"
+# [vz]
+SHED_ITEST_SOURCE=directory SHED_ITEST_DIRECTORY_CONTROL=<dir>/control \
+    SHED_ITEST_DIRECTORY_LOG=<dir>/service.err \
+    uv run pytest -v -rA test_gate_credentials.py -k "hosted and vz"
+# the hosted negative control (always FAILS: NEGATIVE CONTROL: LEAK SHOWN or INVALID)
+SHED_GATECRED_NEGATIVE_CONTROL=hosted-substitution SHED_ITEST_SOURCE=directory \
+    SHED_ITEST_DIRECTORY_CONTROL=<dir>/control SHED_ITEST_DIRECTORY_LOG=<dir>/service.err \
+    uv run pytest -v -rA test_gate_credentials.py -k "negative_control_hosted and fc"   # or vz
+```
+
+Cases: the flow through the gate (the first request is the create's, and
+the record names the service as the source); the host sweeps; a server
+restart with the gate alive (no `start` request, the gate's pid kept) and a
+stop and start (one `start`); the timer's ticks (a gated shed created and
+never stopped is asked with `refresh` within two intervals, an open shed is
+not); a credential deleted at the service (`missing (not_in_answer)` at the
+next tick, the fake sees the placeholder, `shed provision` loads it again);
+nothing for this person (`gate: []`, then alice `NO_SOURCE`, the 404 of a
+server the service does not deliver to: each clears every value); a changed
+binding (a rule added to the model key: `missing (binding_changed)`, then
+`shed provision` takes it; the fake's model route reads `x-api-key` only,
+so the header itself is not moved); the service unreachable (the values
+kept through ticks, a stop and start reads `missing (source_offline)`, the
+start chain's retry and a tick follow the outage's end); an open shed
+(placeholders, the notice); a bind to alice's machine and an unbind (the
+values off the gate at once each time, the machine's held within its 30 s
+retry, the service not asked while bound, asked with `refresh` within 45 s
+of the unbind); the end sweep; and the hosted negative control, which
+without the backend's or the directory source's variables is `NEGATIVE
+CONTROL: INVALID`, never a skip.
 
 ## Rules from the account service (`test_published_rules.py`)
 

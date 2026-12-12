@@ -2,8 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +18,9 @@ import (
 	"github.com/charliek/shed/internal/delivery/deliverytest"
 	"github.com/charliek/shed/internal/gate/policy"
 	"github.com/charliek/shed/internal/gatecred"
+	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/lockmap"
+	"github.com/charliek/shed/internal/netrules"
 )
 
 // Stage 1's gate seam (plan 045 C3): an accepted answer's gate credentials
@@ -89,8 +94,10 @@ type gateFixture struct {
 	log   *eventLog
 	// ensureErr, when set, fails the seam.
 	ensureErr error
-	// atEnsure is the store's values when the seam ran.
+	// atEnsure is the store's values when the seam ran; removes is what
+	// each run of the seam was told.
 	atEnsure []gatecred.Value
+	removes  []bool
 }
 
 func newGateFixture(t *testing.T, profile string, answer func(*delivery.Request) []byte) *gateFixture {
@@ -108,8 +115,9 @@ func newGateFixture(t *testing.T, profile string, answer func(*delivery.Request)
 	sh.User = "alice"
 	sh.NetworkProfile = profile
 	g.f = &fakeLocal{shed: sh, id: "abc", writer: orderAgent{g.agent, g.log}, gcred: g.store}
-	g.f.ensure = func(context.Context) error {
+	g.f.ensure = func(_ context.Context, removes bool) error {
 		g.log.add("ensure")
+		g.removes = append(g.removes, removes)
 		_, g.atEnsure = g.store.Values(g.inc())
 		return g.ensureErr
 	}
@@ -314,5 +322,216 @@ func TestCreateFailsWhenTheGateSeamFails(t *testing.T) {
 	}
 	if len(g.agent.Writes()) != 0 {
 		t.Fatal("stage 1 wrote after the failed seam")
+	}
+}
+
+// TestProvisionRecordsWhoAnswered (plan 048 S0.8, Z5): the record names the
+// source whose answer gave the metadata (here alice's bound machine), the
+// one the start-up compares with the owner's source then.
+func TestProvisionRecordsWhoAnswered(t *testing.T) {
+	g := newGateFixture(t, config.NetworkProfileGated, gateAnswer(false))
+	if err := g.provision(t); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(g.dir, gatecred.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Source string `json:"source"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if want := gatecred.SourceMachine(deliverytest.Machine.MachineID); rec.Source != want {
+		t.Fatalf("the record names %q, want %q", rec.Source, want)
+	}
+}
+
+// TestProvisionRacingASourceChange (H6b review, grok 3; re-review, sol
+// 5): a provision whose request is current when GateCredentials begins,
+// with its person's source changing (Unload, which takes no shed lock)
+// just before its replace, fails stale and writes nothing: the record
+// names the source now chosen with its removal pending, its metadata is
+// the earlier delivery's, and no value is loaded.
+func TestProvisionRacingASourceChange(t *testing.T) {
+	g := newGateFixture(t, config.NetworkProfileGated, gateAnswer(false))
+	if err := g.provision(t); err != nil {
+		t.Fatal(err)
+	}
+	g.src.Set("alice", deliverytest.Answer, gateAnswer(true))
+	raced := false
+	beforeGateReplace = func() {
+		raced = true
+		if got, errs := g.store.Unload(delivery.OriginLocal, "alice", gatecred.SourceService); len(got) != 1 || len(errs) != 0 {
+			t.Errorf("Unload = %v, %v", got, errs)
+		}
+	}
+	t.Cleanup(func() { beforeGateReplace = nil })
+	err := g.provision(t)
+	if !raced {
+		t.Fatal("the race was not run")
+	}
+	if !errors.Is(err, gatecred.ErrStale) {
+		t.Fatalf("the replaced source's provision = %v, want stale", err)
+	}
+	data, rerr := os.ReadFile(filepath.Join(g.dir, gatecred.FileName))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	var rec struct {
+		Source         string          `json:"source"`
+		RemovalPending bool            `json:"removal_pending"`
+		Credentials    []gatecred.Meta `json:"credentials"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Source != gatecred.SourceService || !rec.RemovalPending || len(rec.Credentials) != 2 {
+		t.Fatalf("the record after the race: source %q, pending %v, %d credentials (want the earlier delivery's 2)", rec.Source, rec.RemovalPending, len(rec.Credentials))
+	}
+	if _, v := g.store.Values(g.inc()); len(v) != 0 {
+		t.Fatalf("%d values loaded from the replaced source", len(v))
+	}
+}
+
+// itemsOnly answers with an env item and no gate credentials.
+func itemsOnly(req *delivery.Request) []byte {
+	return deliverytest.GateAnswerOf(req.ID, nil,
+		[]deliverytest.EnvItem{{Name: "model", Provider: "api-keys", Variable: "EXAMPLE_MODEL_KEY", Value: gateKey}}, nil, nil)
+}
+
+// managerHost is a lifecycle.Host for a gate fixture's shed: its pushes
+// build the shed's state (Attach) and fail with pushErr; its closes are
+// counted and fail with closeErr.
+type managerHost struct {
+	mu                sync.Mutex
+	m                 *lifecycle.Manager
+	pushes, closes    int
+	pushErr, closeErr error
+}
+
+func (h *managerHost) Lock(string) func() { return func() {} }
+func (h *managerHost) Current(context.Context, gatecred.Incarnation) (*lifecycle.Current, error) {
+	return nil, nil
+}
+func (h *managerHost) Push(_ context.Context, sh *config.Shed) error {
+	h.m.Attach(sh)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pushes++
+	return h.pushErr
+}
+func (h *managerHost) Close(context.Context, *config.Shed) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closes++
+	return h.closeErr
+}
+
+// withManager wires the fixture's stage-1 seam to a lifecycle manager over
+// its store, as the backends do (its EnsureTermination, told removes).
+func (g *gateFixture) withManager(t *testing.T) *managerHost {
+	t.Helper()
+	cfg := &config.ServerConfig{}
+	h := &managerHost{}
+	m := lifecycle.New(g.store, cfg, netrules.Static(cfg), h, t.Logf)
+	h.m = m
+	m.SetOrigin(func(string) string { return delivery.OriginLocal })
+	m.SetPresence(func(string) (bool, bool) { return true, true })
+	g.f.ensure = func(ctx context.Context, removes bool) error {
+		g.log.add("ensure")
+		g.removes = append(g.removes, removes)
+		sh := *g.f.shed
+		return m.EnsureTermination(ctx, &lifecycle.Current{Shed: &sh, ID: g.f.id, Origin: delivery.OriginLocal, Agent: g.agent}, removes)
+	}
+	return h
+}
+
+// TestProvisionRemovalNotPushedCloses (plan 048 P1 review, Z6): a
+// provision whose answer takes a credential away (here every one) and
+// whose push the gate refuses closes the shed at its gate, and the
+// provision fails before stage 1 writes; with the close refused too, the
+// provision fails with both. One that only keeps or adds values keeps the
+// failed push's not_pushed and closes nothing.
+func TestProvisionRemovalNotPushedCloses(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answer   func(*delivery.Request) []byte
+		closeErr error
+		removes  bool
+		closes   int
+	}{
+		{name: "removed, closed", answer: itemsOnly, removes: true, closes: 1},
+		{name: "removed, close refused", answer: itemsOnly, closeErr: errors.New("close refused"), removes: true, closes: 1},
+		{name: "kept", answer: gateAnswer(false)},
+		{name: "added", answer: gateAnswer(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newGateFixture(t, config.NetworkProfileGated, gateAnswer(false))
+			if err := g.provision(t); err != nil {
+				t.Fatal(err)
+			}
+			h := g.withManager(t)
+			h.pushErr, h.closeErr = errors.New("the gate refused"), tc.closeErr
+			g.src.Set("alice", deliverytest.Answer, tc.answer)
+			writes := len(g.agent.Writes())
+			err := g.provision(t)
+			if !errors.Is(err, delivery.ErrGateCredentials) {
+				t.Fatalf("provision = %v, want ErrGateCredentials", err)
+			}
+			if got := g.removes[len(g.removes)-1]; got != tc.removes {
+				t.Fatalf("the seam was told removes %v, want %v", got, tc.removes)
+			}
+			if h.closes != tc.closes {
+				t.Fatalf("closes %d, want %d", h.closes, tc.closes)
+			}
+			if tc.closeErr != nil && !errors.Is(err, tc.closeErr) {
+				t.Fatalf("provision = %v, want the refused close in it", err)
+			}
+			if tc.closes > 0 && tc.closeErr == nil && !strings.Contains(err.Error(), "closed at its gate") {
+				t.Fatalf("provision = %v, want it to say the shed was closed", err)
+			}
+			if n := len(g.agent.Writes()); n != writes {
+				t.Fatalf("%d writes after the failed seam", n-writes)
+			}
+		})
+	}
+}
+
+// TestProvisionWithNoGateCredentialsRacingABind (plan 048 P1 review): a
+// gated shed with no gate credentials, a provision out to its person's
+// source, and the person binding another source meanwhile (Unload): the
+// answer, with items and no gate credentials, is from the source replaced
+// and writes nothing, its items included.
+func TestProvisionWithNoGateCredentialsRacingABind(t *testing.T) {
+	var g *gateFixture
+	unloaded := false
+	g = newGateFixture(t, config.NetworkProfileGated, func(req *delivery.Request) []byte {
+		// The answer is in hand; the bind commits before it is applied.
+		g.store.Unload(delivery.OriginLocal, "alice", gatecred.SourceService)
+		unloaded = true
+		return itemsOnly(req)
+	})
+	err := g.provision(t)
+	if !unloaded {
+		t.Fatal("the bind was not run")
+	}
+	if !errors.Is(err, gatecred.ErrStale) || !errors.Is(err, delivery.ErrGateCredentials) {
+		t.Fatalf("the replaced source's provision = %v, want stale", err)
+	}
+	if n := len(g.agent.Writes()); n != 0 {
+		t.Fatalf("%d writes from the replaced source's answer", n)
+	}
+	if _, err := os.Stat(filepath.Join(g.dir, gatecred.FileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a gate record for a shed that never had one: %v", err)
+	}
+	// Without the bind, the same answer is written.
+	g.src.Set("alice", deliverytest.Answer, itemsOnly)
+	if err := g.provision(t); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.agent.Writes()) == 0 {
+		t.Fatal("the current source's answer was not written")
 	}
 }

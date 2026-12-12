@@ -46,6 +46,12 @@ type Answer struct {
 	// placeholder the server gave it (nil when the answer has none; an
 	// empty list when it is []).
 	Gate []GateCredential
+	// GatePresent says the answer has a gate member at all, [] included
+	// (set by judgeAnswer). Only the hosted values branch reads it (Z3):
+	// from the account service, a 200 without the member is no answer to
+	// a values request, and the values the gate holds are kept. A
+	// machine's empty set is an omitted member, so its branch does not.
+	GatePresent bool
 }
 
 // Item is one thing to write into the shed: a file, or an env variable.
@@ -214,18 +220,48 @@ var (
 // nested targets) see where each file really lands, across both bases.
 //
 // A version 3 answer's gate credentials are each given a fresh placeholder
-// (JudgeAnswer gives the shed's own), every value is replaced by its
+// (judgeFor gives the shed's own), every value is replaced by its
 // placeholder in the items, and an answer that still carries one anywhere
-// is refused (gate_value_in_item).
+// is refused (gate_value_in_item). It is for readers that parse only: the
+// server takes an answer through judgeFor.
 func ParseAnswer(body []byte, req *Request) (*Answer, *Refusal) {
 	return judgeAnswer(body, req, judgeOptions{})
 }
 
-// JudgeAnswer is ParseAnswer with the shed's placeholders by credential
-// name (its gate credentials' metadata): a credential keeps its name's
-// placeholder, and a name placeholders lacks gets a fresh one.
-func JudgeAnswer(body []byte, req *Request, placeholders map[string]string) (*Answer, *Refusal) {
-	return judgeAnswer(body, req, judgeOptions{placeholders: placeholders})
+// judgeForOptions are what the server knows of the shed an answer is for.
+type judgeForOptions struct {
+	// placeholders are the shed's own, by credential name (its gate
+	// credentials' metadata): a credential keeps its name's placeholder,
+	// and a name it lacks gets a fresh one. nil: every one fresh (a shed
+	// with none, a remote shed).
+	placeholders map[string]string
+	// gated says the shed's gate holds the values: false drops them once
+	// the answer is judged (substituted and checked first).
+	gated bool
+	// valuesOnly marks a start or refresh request: every item and problem
+	// is dropped once the answer is judged, and only the gate credentials
+	// go on.
+	valuesOnly bool
+}
+
+// judgeFor judges an answer to req as the server takes it, whoever sent it
+// (a bound machine's stream, Claim.Judge, or the account service,
+// hostedSource.Ask): ParseAnswer's rules with the shed's placeholders and
+// the gatetest build's switch; then, for a shed that is not gated, the
+// values dropped; then, for a values request, the items and problems
+// dropped. One judgement for both sources, so neither can drift.
+func judgeFor(body []byte, req *Request, o judgeForOptions) (*Answer, *Refusal) {
+	a, refusal := judgeAnswer(body, req, judgeOptions{placeholders: o.placeholders, noSubstitution: noSubstitution()})
+	if refusal != nil {
+		return nil, refusal
+	}
+	if !o.gated {
+		a.dropGateValues()
+	}
+	if o.valuesOnly {
+		a.Items, a.Problems = []Item{}, []Problem{}
+	}
+	return a, nil
 }
 
 // judgeOptions are a judgement's: the shed's placeholders, and (a gatetest
@@ -248,6 +284,7 @@ func judgeAnswer(body []byte, req *Request, o judgeOptions) (*Answer, *Refusal) 
 	if gate == nil {
 		return a, nil
 	}
+	a.GatePresent = true
 	if a.Gate, r = parseGate(gate.elems); r != nil {
 		return nil, r
 	}

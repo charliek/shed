@@ -5664,16 +5664,28 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
     (shim / "sudo").write_text('#!/bin/sh\n[ "$1" = "-n" ] && shift\nexec "$@"\n')
     (shim / "sudo").chmod(0o755)
     env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
-    cmd = dlv.remote_scan_command([str(root)], dlv.sentinel_forms(s), max_bytes=4096)
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+    forms = dlv.sentinel_forms(s)
+    cmd = dlv.remote_scan_command([str(root)], max_bytes=4096)
+    # No needle is in the command (the ssh command line, sudo's and bash's
+    # arguments): they go on standard input.
+    assert not any(n in cmd for n in forms + [s])
+    feed = dlv.scan_input(forms)
+    r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
     found = sorted(Path(p).relative_to(root).as_posix() for p in dlv.parse_remote_scan(r.stdout))
     assert found == ["audit.jsonl", "instances/a/meta.json"], (r.stdout, r.stderr)
-    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root)], ["absent-needle"])],
+    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root)])], input=dlv.scan_input(["absent-needle"]),
                        capture_output=True, text=True, env=env, timeout=60)
     assert dlv.parse_remote_scan(r.stdout) == []
-    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root), str(tmp_path / "missing")], [s])],
-                       capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run(["bash", "-c", dlv.remote_scan_command([str(root), str(tmp_path / "missing")])],
+                       input=dlv.scan_input([s]), capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == dlv.SCAN_MISSING_ROOT and "missing" in r.stderr
+    # Needles that did not arrive whole fail the scan, never scan for less.
+    for bad in ("", "2\n" + s + "\n", "x\n" + s + "\n", "1\n\n"):
+        r = subprocess.run(["bash", "-c", cmd], input=bad, capture_output=True, text=True, env=env, timeout=60)
+        assert r.returncode == dlv.SCAN_BAD_INPUT and dlv.SCAN_DONE not in r.stdout, (bad, r.returncode, r.stderr)
+    for bad in ([], [""], ["a\nb"]):
+        with pytest.raises(ValueError):
+            dlv.scan_input(bad)
 
     # A file that vanishes between find and grep is skipped (a grep shim
     # removes it first); one that cannot be read fails the scan (grep's exit 2
@@ -5684,7 +5696,7 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
                                f'exec {real_grep} "$@"\n')
     (shim / "grep").chmod(0o755)
     (root / "instances" / "a" / "vanish").write_text(s)
-    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+    r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
     assert r.returncode == 0, r.stderr
     assert sorted(Path(p).name for p in dlv.parse_remote_scan(r.stdout)) == ["audit.jsonl", "meta.json"]
     (shim / "grep").unlink()
@@ -5693,7 +5705,7 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
     unreadable = root / "instances" / "a" / "clean.json"
     unreadable.chmod(0)
     try:
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
         assert r.returncode == dlv.SCAN_GREP_FAILED and str(unreadable) in r.stderr, (r.returncode, r.stderr)
         assert dlv.SCAN_DONE not in r.stdout
     finally:
@@ -5701,14 +5713,14 @@ def test_delivery_remote_scan_command_scans_as_scan_tree(tmp_path):
     locked = root / "instances" / "a"
     locked.chmod(0)
     try:
-        r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
+        r = subprocess.run(["bash", "-c", cmd], input=feed, capture_output=True, text=True, env=env, timeout=60)
         assert r.returncode == dlv.SCAN_FIND_FAILED and "find failed" in r.stderr, (r.returncode, r.stderr)
     finally:
         locked.chmod(0o700)
     with pytest.raises(AssertionError, match="did not finish"):
         dlv.parse_remote_scan("partial output")
     with pytest.raises(ValueError):
-        dlv.remote_scan_command([], [s])
+        dlv.remote_scan_command([])
 
 
 def test_delivery_audit_events_skip_torn_lines():
@@ -5817,7 +5829,10 @@ def test_the_delivery_words_match_the_servers():
     dlv_go = (root / "internal" / "directory" / "refserver" / "deliveries.go").read_text()
     assert f'DeliveryCallLine = "{dfx.DELIVERY_CALL}"' in dlv_go
     assert 's.logf("%s", DeliveryCallLine)' in dlv_go
-    modes = re.findall(r'^\tMode[A-Za-z]+ = "([a-z]*)"$', dlv_go, re.MULTILINE)
+    request_line = dfx.DELIVERY_REQUEST.format(reason="%s", shed="%s")
+    assert f'DeliveryRequestLine = "{request_line}"' in dlv_go
+    assert "s.logf(DeliveryRequestLine, req.reason, req.shedID)" in dlv_go
+    modes = re.findall(r'^\tMode[A-Za-z]+ = "([a-z_]*)"$', dlv_go, re.MULTILINE)
     assert sorted(modes) == sorted(dfx.DELIVERY_MODES)
     m = re.search(r"^type Delivery struct \{\n(.*?)^\}", dlv_go, re.MULTILINE | re.DOTALL)
     assert m and set(re.findall(r'json:"([a-z_0-9]+)', m.group(1))) == dfx.DELIVERY_MEMBERS
@@ -5938,6 +5953,12 @@ def test_bindings_entry_refuses_what_is_not_a_version_2_record(text, match):
 def test_delivery_entries_and_the_document():
     items = [{"name": "k"}]
     assert dfx.delivery_answer(items, [{"code": "x"}]) == {"items": items, "problems": [{"code": "x"}]}
+    gate = [{"name": "example-model-key", "value": "v", "rules": [{"host": "api.example.test", "header": "x-api-key",
+                                                                    "scheme": "raw"}]}]
+    assert dfx.delivery_answer(items, gate=gate) == {"items": items, "problems": [], "gate": gate}
+    assert dfx.delivery_answer([], gate=[]) == {"items": [], "problems": [], "gate": []}
+    assert dfx.delivery_problems(dfx.delivery_answer(items, gate=gate)) == []
+    assert dfx.delivery_problems({"mode": "echo_gate"}) == []
     assert dfx.delivery_status(500, "INTERNAL", "boom") == {
         "mode": "status", "status": 500, "body": {"error": {"code": "INTERNAL", "message": "boom"}}}
     assert dfx.delivery_status(418, text="") == {"mode": "status", "status": 418, "text": ""}
@@ -5948,7 +5969,7 @@ def test_delivery_entries_and_the_document():
     doc = json.loads(dfx.deliveries_document({"ada": dfx.NO_SOURCE, "bob": {"mode": "silent"}}))
     assert doc == {"ada": "NO_SOURCE", "bob": {"mode": "silent"}}
     for bad in ("no_source", 3, {"mode": "loud"}, {"items": {}}, {"mode": "status"}, {"mode": "status", "status": 99},
-                {"extra": 1}, {"mode": "body", "body_base64": "!!"}):
+                {"extra": 1}, {"mode": "body", "body_base64": "!!"}, {"gate": {}}, {"gate": "x"}):
         assert dfx.delivery_problems(bad), bad
         with pytest.raises(ValueError, match="would refuse"):
             dfx.deliveries_document({"ada": bad})
@@ -5957,12 +5978,18 @@ def test_delivery_entries_and_the_document():
 def test_what_could_be_accepted():
     safe = [dfx.NO_SOURCE, {"mode": "silent"}, dfx.delivery_status(500, "INTERNAL"),
             dfx.delivery_status(404, "NO_SOURCE"), dfx.delivery_status(302, headers={"Location": "x"}),
-            dfx.delivery_status(599), dfx.delivery_body(b"{}", 422)]
+            dfx.delivery_status(599), dfx.delivery_body(b"{}", 422),
+            # An empty gate holds no value: the mode decides.
+            {**dfx.delivery_status(503, "UNAVAILABLE"), "gate": []}]
     risky = [dfx.delivery_answer([]), {"mode": "late"}, {"mode": "echo"}, {"mode": "oversize"},
              {"mode": "truncated", "items": [{"name": "k"}]}, dfx.delivery_body(b"{}"),
              {"mode": "body", "body_base64": ""}, dfx.delivery_status(200, text="{}"),
              {"mode": "status", "status": 200}, dfx.delivery_status(204), dfx.delivery_status(103),
-             dfx.delivery_status(100, text="{}"), dfx.delivery_body(b"{}", 101)]
+             dfx.delivery_status(100, text="{}"), dfx.delivery_body(b"{}", 101), {"mode": "echo_gate"},
+             # A gate value may be taken, whatever the mode around it.
+             dfx.delivery_answer([], gate=[{"name": "k"}]),
+             {**dfx.delivery_status(500, "INTERNAL"), "gate": [{"name": "k"}]},
+             {"mode": "silent", "gate": [{"name": "k"}]}]
     assert [dfx.may_be_accepted(e) for e in safe] == [False] * len(safe)
     assert [dfx.may_be_accepted(e) for e in risky] == [True] * len(risky)
 
@@ -5974,6 +6001,15 @@ def test_the_deliveries_control_files_and_the_local_guard(tmp_path):
            "2026/11/25 10:00:02 delivery call", "2026/11/25 10:00:02 deliveries refused: x"]
     local = dfx.DeliveriesControl(tmp_path, lambda: "\n".join(log), local=True)
     assert local.counts() == (2, 1)
+    log += ["2026/11/25 10:00:03 delivery request reason=refresh shed=q6c3",
+            "2026/11/25 10:00:04 delivery request reason=start shed=q6c3x",
+            "2026/11/25 10:00:05 delivery request reason=create shed=q6c3",
+            "2026/11/25 10:00:06 delivery call"]
+    assert local.requests("q6c3") == ["refresh", "create"]
+    assert local.requests("q6c3x") == ["start"]
+    assert local.requests("q6c") == []
+    with pytest.raises(ValueError, match="local harness"):
+        local.set({"ada": {**dfx.delivery_status(500, "INTERNAL"), "gate": [{"name": "k"}]}})
     with pytest.raises(ValueError, match="local harness"):
         local.set({"ada": dfx.NO_SOURCE, "bob": dfx.delivery_answer([])})
     assert not (tmp_path / "deliveries.json").exists(), "a refused set wrote the file"
@@ -6078,6 +6114,22 @@ def test_problem_messages_are_taken_out_only_where_a_record_shows_them():
     cli = (dc.REPO_ROOT / "cmd" / "shed" / "provision.go").read_text()
     assert f'fmt.Fprintln(out, "{dlv.PROBLEMS_HEADER}")' in cli
     assert 'fmt.Fprintf(out, "  %s: %s: %s\\n", safe(p.Provider), safe(p.Code), safe(p.Message))' in cli
+
+
+def test_hosted_refuse_fixtures_are_version_3s():
+    # The hosted source is asked in version 3 (plan 048, H4): its live
+    # refusals are version 3's fixtures, the gate rules among them, while
+    # the machine source's stay where they were.
+    assert dlv.HOSTED_REFUSE_DIR.parts[-4:] == ("v3", "fixtures", "answers", "refuse")
+    assert dlv.REFUSE_DIR.parts[-4:] == ("v2", "fixtures", "answers", "refuse")
+    fixtures = dlv.load_refuse_fixtures(dlv.HOSTED_REFUSE_DIR)
+    chosen = dlv.select_refuse_fixtures(fixtures)
+    rules = {f.rule for f in chosen}
+    assert {"gate_value_in_item", "unsupported_version", "path_dot_segment"} <= rules, rules
+    for f in chosen:
+        assert json.loads(f.path.read_text())["request"] == "create-repo", f.name
+    every = dlv.select_refuse_fixtures(fixtures, everything=True)
+    assert "version-2-to-v3-request" in {f.name for f in every}
 
 
 def test_the_live_refuse_selection_needs_the_whole_fixture_language():

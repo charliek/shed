@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -52,9 +53,10 @@ func policyService(pin Pin, policy string, h Hosted) *Service {
 	return svc
 }
 
-// steppingPin is fakePin whose DeliveryBound runs step before its n-th
-// read (counted from 1): the window between the choice of the source and
-// the machine source's own read of the binding.
+// steppingPin is fakePin whose binding reads (DeliveryBound and
+// DeliveryBinding) run step before the n-th (counted from 1): the windows
+// between the choice of the source, its choice made again before the ask
+// (plan 048 Z5), and the machine source's own read of the binding.
 type steppingPin struct {
 	*fakePin
 	mu    sync.Mutex
@@ -64,6 +66,17 @@ type steppingPin struct {
 }
 
 func (p *steppingPin) DeliveryBound(user string) (SourceMachine, bool) {
+	p.read()
+	return p.fakePin.DeliveryBound(user)
+}
+
+func (p *steppingPin) DeliveryBinding(user string) (string, uint64, bool) {
+	p.read()
+	return p.fakePin.DeliveryBinding(user)
+}
+
+// read counts one read of the binding, running step before the at-th.
+func (p *steppingPin) read() {
 	p.mu.Lock()
 	p.reads++
 	fire := p.reads == p.at && p.step != nil
@@ -71,7 +84,6 @@ func (p *steppingPin) DeliveryBound(user string) (SourceMachine, bool) {
 	if fire {
 		p.step()
 	}
-	return p.fakePin.DeliveryBound(user)
 }
 
 // TestSourceByPolicy: the machine source for a local user (bound or not),
@@ -137,14 +149,17 @@ func TestBoundPersonIsAnsweredByTheMachine(t *testing.T) {
 	}
 }
 
-// TestNoSwitchInFlight: a binding cleared between the choice of the machine
-// source and its own read is not_applicable, with the account service not
-// called; a binding moved in that window sends the request to the machine
-// bound now; and a binding made during a hosted call leaves that call's
-// result alone.
+// TestNoSwitchInFlight: a binding cleared after the choice of the machine
+// source was made again (plan 048 Z5) and before its own read is
+// not_applicable, with the account service not called; a binding moved in
+// that window sends the request to the machine bound now (its gate step
+// is then stale: the move's SourceChanged); and a binding made during a
+// hosted call leaves that call's result alone. The reads: the choice (1),
+// the run's check of the machine source (2), the choice again (3), the
+// machine source's own (4).
 func TestNoSwitchInFlight(t *testing.T) {
 	t.Run("cleared", func(t *testing.T) {
-		pin := &steppingPin{fakePin: newFakePin(), at: 3}
+		pin := &steppingPin{fakePin: newFakePin(), at: 4}
 		st := pin.connect("ada")
 		pin.step = func() {
 			pin.fakePin.mu.Lock()
@@ -167,7 +182,7 @@ func TestNoSwitchInFlight(t *testing.T) {
 		}
 	})
 	t.Run("moved", func(t *testing.T) {
-		pin := &steppingPin{fakePin: newFakePin(), at: 3}
+		pin := &steppingPin{fakePin: newFakePin(), at: 4}
 		old := pin.connect("ada")
 		var moved *fakeStream
 		// stepped is closed once the move has installed the new stream.
@@ -285,5 +300,36 @@ func TestUnbindBeforeTheChoiceReachesTheService(t *testing.T) {
 	case o := <-st.out:
 		t.Fatalf("request %s was sent to the machine", o.ID)
 	default:
+	}
+}
+
+// TestValuesRequesterPeriodic (plan 048 D3): on the refresh timer exactly
+// while the account service answers the person: not a local user, not a
+// person bound to a machine, not a shed recorded under another origin.
+func TestValuesRequesterPeriodic(t *testing.T) {
+	for _, tc := range []struct {
+		policy, origin string
+		bound          bool
+		want           bool
+	}{
+		{PolicyMachine, OriginDirectory, false, false},
+		{PolicyServiceOrMachine, OriginDirectory, false, true},
+		{PolicyServiceOrMachine, OriginDirectory, true, false},
+		{PolicyService, OriginDirectory, true, true},
+		{PolicyService, OriginLocal, false, false},
+	} {
+		t.Run(fmt.Sprintf("%s/%s/bound=%v", tc.policy, tc.origin, tc.bound), func(t *testing.T) {
+			pin := newFakePin()
+			if tc.bound {
+				pin.connect("ada")
+			}
+			v := NewValuesRequester(policyService(pin, tc.policy, &countingHosted{}), nil)
+			if got := v.Periodic("ada", tc.origin); got != tc.want {
+				t.Errorf("policy %s, origin %s, bound %v: Periodic = %v, want %v", tc.policy, tc.origin, tc.bound, got, tc.want)
+			}
+		})
+	}
+	if (&ValuesRequester{}).Periodic("ada", OriginDirectory) {
+		t.Error("a requester with no service is on the timer")
 	}
 }

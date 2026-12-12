@@ -557,6 +557,8 @@ func TestRenderShedNetworkGateCredentials(t *testing.T) {
 			{Name: "none", Hosts: []string{"none.example.test"}, State: config.GateCredentialHostNotAllowed, NotAllowed: []string{"none.example.test"}},
 			{Name: "late", Hosts: []string{"late.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonNotPushed},
 			{Name: "kept", Hosts: []string{"kept.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonOwnerUnknown},
+			{Name: "gone", Hosts: []string{"gone.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonNotInAnswer},
+			{Name: "moved", Hosts: []string{"moved.example.test"}, State: config.GateCredentialMissing, Reason: config.GateCredentialReasonBindingChanged},
 		},
 	}
 	var b strings.Builder
@@ -570,6 +572,8 @@ func TestRenderShedNetworkGateCredentials(t *testing.T) {
 		"none (none.example.test): host not allowed (the shed's rule sets allow none of its hosts on 443)\n",
 		"late (late.example.test): missing (the source answered, but the gate did not take the values)\n",
 		"kept (kept.example.test): missing (withheld from the gate: the shed's user could not be checked against the user list)\n",
+		"gone (gone.example.test): missing (not in the source's last answer, or the answer said nothing for this person; restore it there, then shed provision)\n",
+		"moved (moved.example.test): missing (the source binds it to other hosts or headers than the shed has; shed provision takes the new binding)\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)

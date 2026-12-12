@@ -125,6 +125,17 @@ func (s *Source) DeliveryBound(user string) (delivery.SourceMachine, bool) {
 	return Machine, s.modes[user] != Unbound
 }
 
+// DeliveryBinding implements delivery.Pin: the one machine, at generation
+// 1, while the user is bound.
+func (s *Source) DeliveryBinding(user string) (string, uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.modes[user] == Unbound {
+		return "", 0, false
+	}
+	return Machine.MachineID, 1, true
+}
+
 // DeliveryStream implements delivery.Pin.
 func (s *Source) DeliveryStream(user string) (delivery.Stream, bool) {
 	s.mu.Lock()
@@ -219,6 +230,12 @@ type EnvItem struct {
 // problems.
 func AnswerOf(id string, files []FileItem, envs []EnvItem, problems []delivery.Problem) []byte {
 	return answerOf(delivery.Version, id, files, envs, problems, nil)
+}
+
+// AnswerTo is AnswerOf in req's version: an answer to req (an answer is
+// judged by its request's version), with no gate member.
+func AnswerTo(req *delivery.Request, files []FileItem, envs []EnvItem, problems []delivery.Problem) []byte {
+	return answerOf(req.Version, req.ID, files, envs, problems, nil)
 }
 
 // GateCred is a gate credential for a version 3 answer.

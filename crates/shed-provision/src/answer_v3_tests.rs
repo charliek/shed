@@ -930,3 +930,50 @@ fn v3_names_are_located_only_in_a_v3_answer() {
         );
     }
 }
+
+/// One answer's bytes from the machine encoding, pinned (Z3: `to_json` did
+/// not change when `to_json_values` came beside it).
+const PINNED: &str = concat!(
+    "{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"items\":[",
+    "{\"name\":\"api-keys.plain\",\"provider\":\"api-keys\",\"kind\":\"env\",\"variable\":\"PLAIN\",\"value\":\"nothing-secret\",\"fingerprint\":\"fp\"}",
+    "],\"problems\":[",
+    "{\"provider\":\"api-keys\",\"code\":\"missing_input\",\"message\":\"MISSING_KEY is not set\"}",
+    "]}"
+);
+
+/// Z3: the values encoding writes `gate` always (`[]` when empty), and is
+/// otherwise the machine encoding's bytes; the machine encoding is unchanged
+/// (it writes `gate` only when there are credentials).
+#[test]
+fn the_values_encoding_always_writes_gate() {
+    let mut a = parse_answer(PINNED.as_bytes(), Some(&request(3))).unwrap();
+    assert!(a.gate.is_empty());
+    assert_eq!(String::from_utf8(a.to_json()).unwrap(), PINNED);
+    let want = format!("{},\"gate\":[]}}", PINNED.strip_suffix('}').unwrap());
+    assert_eq!(String::from_utf8(a.to_json_values()).unwrap(), want);
+
+    // With credentials, the two are the same bytes.
+    let c = cases()
+        .into_iter()
+        .find(|c| c.name == "gate-accepted")
+        .unwrap();
+    let b = parse_answer(c.body.as_bytes(), Some(&request(3))).unwrap();
+    assert!(!b.gate.is_empty());
+    assert_eq!(b.to_json_values(), b.to_json());
+    assert!(String::from_utf8(b.to_json())
+        .unwrap()
+        .contains("\"gate\":[{"));
+    // Its credentials, in an answer with no other member, too.
+    a.gate = b.gate.clone();
+    let text = String::from_utf8(a.to_json_values()).unwrap();
+    assert_eq!(text.as_bytes(), a.to_json().as_slice());
+    assert!(
+        text.starts_with(PINNED.strip_suffix('}').unwrap()),
+        "{text}"
+    );
+
+    // Both parse back to the same answer.
+    a.gate.clear();
+    let back = parse_answer(&a.to_json_values(), Some(&request(3))).unwrap();
+    assert_eq!(back, a);
+}

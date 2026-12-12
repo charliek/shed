@@ -71,8 +71,17 @@ type LocalShed struct {
 	// holds then, and Store.Load does not push, so the order is:
 	// GateCredentials.Replace, then Begin and Load of the answer's values,
 	// then EnsureTermination (a Load after it reaches the gate only at the
-	// next push). nil on a backend without a gate.
-	EnsureTermination func(ctx context.Context) error
+	// next push). removes: the replace took away a value the gate may hold
+	// (Store.ReplaceAndLoad); when the state does not reach the gate (the
+	// shed's record unreadable included), the shed is closed at its gate
+	// (lifecycle.Manager.RemovalNotPushed, plan 048 Z6) and the error says
+	// so. nil on a backend without a gate.
+	EnsureTermination func(ctx context.Context, removes bool) error
+	// GateBusy counts the run's request for the shed's gate credentials'
+	// values as in flight (lifecycle.Manager.Busy) until done is called:
+	// the refresh timer sends no tick for the shed meanwhile (plan 048
+	// A6). nil on a backend without a gate.
+	GateBusy func() (done func())
 }
 
 // LocalBackend is what a delivery run needs of a Firecracker or VZ backend.
@@ -207,7 +216,13 @@ func (r *LocalRun) Run(ctx context.Context) (*config.Shed, error) {
 		Host:        h,
 		Report:      backend.DeliveryProgress(ctx),
 	}
+	// A run that ends after its request was numbered and never settled
+	// (its shed stopped meanwhile, the source found it not applicable, or
+	// a panic a caller recovers) lowers its count here: a create's run has
+	// no Release (S-1).
+	defer h.settleBusy()
 	_, err := run.Execute(ctx)
+	h.settleBusy()
 	if errors.Is(err, delivery.ErrShedPending) {
 		err = fmt.Errorf("%w: %s", config.ErrProvisionBusySentinel, r.name)
 	}
@@ -276,6 +291,9 @@ type localHost struct {
 	// askSeq is the run's request's number for the gate credentials'
 	// values (gatecred.Store.Asking; 0: none asked).
 	askSeq uint64
+	// busyDone lowers the in-flight count GateAsking raised (nil: none
+	// raised); GateSettled or the run's end calls it, whichever is first.
+	busyDone func()
 	// cur is the shed as the step in hand read it; last is the record this
 	// run last saw persisted (loaded at its start, or saved by it).
 	cur  *LocalShed
@@ -341,13 +359,23 @@ func (h *localHost) Agent() delivery.Agent { return h.cur.Writer }
 // from the dispatch, GateAsking), and the shed's state is pushed to its
 // gate (EnsureTermination: the CA made and installed when a host is
 // terminated), so the clone can use the gate; a failed push is recorded
-// (Unpushed) and fails the step. An answer that a newer request's overtook
-// (a refresh applied while it was out: gatecred.Store.Current) replaces
-// nothing and pushes nothing: its values are dropped and the step fails
-// with gatecred.ErrStale. For any other shed nothing else is kept: the
+// (Unpushed) and fails the step; when the replace took away a value the
+// gate may hold (a credential gone, a value removed, a binding changed),
+// the shed is closed at its gate then, and a close refused too is the
+// step's error (plan 048 Z6). An answer whose request is no longer
+// current (a refresh applied while it was out, or its owner's source
+// changed: gatecred.Store.Current), checked in the same hold of the
+// store's lock as the replace, replaces nothing, the record's source
+// included, and pushes nothing: its values are dropped and the step fails
+// with gatecred.ErrStale. That check is made for every answer to a gated
+// shed's numbered request, one with no gate credentials for a shed that
+// has none included, before stage 1 writes anything: an answer from a
+// source replaced while it was out writes nothing, its items included
+// (contract section 1). For any other shed nothing else is kept: the
 // values were dropped when the answer was judged, and the metadata shows
-// each credential as a placeholder only.
-func (h *localHost) GateCredentials(ctx context.Context, user, origin string, b *delivery.Bundle) error {
+// each credential as a placeholder only. The record keeps from, the
+// source that answered (plan 048 Z5).
+func (h *localHost) GateCredentials(ctx context.Context, user, origin string, from *delivery.RecordSource, b *delivery.Bundle) error {
 	store := h.cur.GateCredentials
 	if store == nil {
 		return nil
@@ -358,45 +386,61 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, b 
 	if err != nil {
 		return err
 	}
+	gated := isGated(h.cur)
 	if len(metas) == 0 && len(prior) == 0 {
+		if gated && h.askSeq != 0 && !store.Current(inc, h.askSeq) {
+			log.Printf("delivery: shed %s: its owner's source changed while this delivery's request was out: this answer is dropped", h.name)
+			return fmt.Errorf("the source changed while the request was out: %w", gatecred.ErrStale)
+		}
 		return nil
 	}
-	gated := isGated(h.cur)
 	var seq uint64
 	if gated {
 		seq = h.askSeq
-		switch {
-		case seq == 0:
+		if seq == 0 {
 			// Not numbered at dispatch (a host without the dispatch
 			// hook): numbered now, as the newest.
 			seq = store.Begin(inc)
-		case !store.Current(inc, seq):
-			log.Printf("delivery: shed %s: a newer answer for its gate credentials was applied while this delivery's request was out: this answer's gate credentials are dropped", h.name)
-			return fmt.Errorf("a newer answer was applied while the request was out: %w", gatecred.ErrStale)
 		}
 	}
 	owner := gatecred.Owner{User: user, Origin: origin}
+	source := from.GateSource()
 	if !gated {
-		return store.Replace(inc, owner, metas)
+		return store.Replace(inc, owner, source, metas)
 	}
 	// The metadata and the values as one change: a push built meanwhile
 	// (another shed's, on Firecracker) never pairs the new rules with the
 	// old values or the old rules with the new (branch review #1).
 	// The values are numbered applied from then on: the replace made
 	// every request out stale (a start's or refresh's begun meanwhile).
-	_, applied, err := store.ReplaceAndLoad(inc, owner, metas, seq, b.GateValues())
+	// A request no longer current changes nothing (ReplaceAndLoad checks
+	// it in the same hold of the store's lock: a source change, Unload,
+	// takes no shed lock).
+	if beforeGateReplace != nil {
+		beforeGateReplace()
+	}
+	_, applied, removes, err := store.ReplaceAndLoad(inc, owner, source, metas, seq, b.GateValues())
+	if errors.Is(err, gatecred.ErrStale) {
+		log.Printf("delivery: shed %s: a newer answer for its gate credentials was applied, or its owner's source changed, while this delivery's request was out: this answer's gate credentials are dropped", h.name)
+		return fmt.Errorf("a newer answer was applied, or the source changed, while the request was out: %w", err)
+	}
 	if err != nil {
 		return err
 	}
 	if h.cur.EnsureTermination == nil {
 		return nil
 	}
-	if err := h.cur.EnsureTermination(ctx); err != nil {
+	if err := h.cur.EnsureTermination(ctx, removes); err != nil {
 		store.Unpushed(inc, applied)
 		return err
 	}
 	return nil
 }
+
+// beforeGateReplace, when set (tests only), runs in GateCredentials just
+// before a gated shed's ReplaceAndLoad: the window in which a source change
+// (which takes no shed lock) may make the request stale.
+var beforeGateReplace func()
 
 // GateAsking is the run's request admitted for dispatch (delivery.GateAsker;
 // plan 045 P12), as one step, under the shed's lock: in the boot the run
@@ -406,7 +450,8 @@ func (h *localHost) GateCredentials(ctx context.Context, user, origin string, b 
 // answer applies only while nothing newer was. A record that cannot be read
 // ends the run, before anything is asked, with that error. The shed's
 // not_asked mark stays until the request is answered or definitely gets
-// none (GateSettled).
+// none (GateSettled). From then until GateSettled or the run's end the
+// request counts as in flight (GateBusy).
 func (h *localHost) GateAsking(ctx context.Context) error {
 	if h.cur.GateCredentials == nil {
 		return nil
@@ -415,7 +460,9 @@ func (h *localHost) GateAsking(ctx context.Context) error {
 		if !isGated(h.cur) {
 			return nil
 		}
-		seq, err := h.cur.GateCredentials.Asking(incarnationOf(h.cur), h.boot)
+		// For the shed's user: a change of their source makes it stale.
+		_, user := config.ShedOwnership(h.cur.Shed.Owner, h.cur.Shed.User)
+		seq, err := h.cur.GateCredentials.Asking(incarnationOf(h.cur), h.boot, user)
 		if errors.Is(err, gatecred.ErrBootChanged) {
 			return fmt.Errorf("%w: %s stopped and started again during the delivery", config.ErrShedNotRunningSentinel, h.name)
 		}
@@ -423,8 +470,22 @@ func (h *localHost) GateAsking(ctx context.Context) error {
 			return fmt.Errorf("the shed's gate credentials' state could not be read before asking for them: %w", err)
 		}
 		h.askSeq = seq
+		// Under the shed's lock, as a tick checks it: no tick is numbered
+		// between this request's number and its answer (plan 048 A6).
+		if h.cur.GateBusy != nil {
+			h.settleBusy()
+			h.busyDone = h.cur.GateBusy()
+		}
 		return nil
 	})
+}
+
+// settleBusy lowers the count GateAsking raised, once.
+func (h *localHost) settleBusy() {
+	if h.busyDone != nil {
+		h.busyDone()
+		h.busyDone = nil
+	}
 }
 
 // GateSettled is the run's request (GateAsking) answered or definitely not
@@ -432,9 +493,11 @@ func (h *localHost) GateAsking(ctx context.Context) error {
 // is cleared and written (gatecred.Store.Asked), and when no answer came
 // its gate credentials report source_offline until an answer is applied,
 // unless a newer request was made or applied since the run's was admitted
-// (gatecred.Store.Failed). A clear that cannot be saved is the step's
-// error: the mark stays.
+// (gatecred.Store.Failed). The request no longer counts as in flight
+// (GateBusy). A clear that cannot be saved is the step's error: the mark
+// stays.
 func (h *localHost) GateSettled(_ context.Context, outcome delivery.Outcome) error {
+	h.settleBusy()
 	if h.cur.GateCredentials == nil || !isGated(h.cur) || h.askSeq == 0 {
 		return nil
 	}

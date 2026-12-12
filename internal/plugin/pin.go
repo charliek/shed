@@ -265,6 +265,34 @@ func (r *Registry) SetSourcePolicy(policy func(user string) string) {
 	r.sourcePolicy = policy
 }
 
+// SetSourceChanged sets who is told that a person's credential source
+// changed (plan 048 A10, Z5): a Move that bound a machine instead of the
+// account service or moved the binding to another machine, and an unbind
+// that gave the person back to the account service, each for a user of
+// policy delivery.PolicyServiceOrMachine. f gets the user and the machine
+// now bound ("" for the account service). It is called under the user's
+// gate, after the store changed and the old machine's streams and requests
+// went, and before Move or UnbindIf returns, so before a route answers: it
+// must not take the user's gate or block on a source. A local user
+// (delivery.PolicyMachine), a refused move and a move to the machine
+// already bound tell nobody. shed-server calls it once at start-up; nil
+// (the default) tells nobody.
+func (r *Registry) SetSourceChanged(f func(user, machineID string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sourceChanged = f
+}
+
+// tellSourceChanged runs the SetSourceChanged function, outside r.mu.
+func (r *Registry) tellSourceChanged(user, machineID string) {
+	r.mu.Lock()
+	f := r.sourceChanged
+	r.mu.Unlock()
+	if f != nil {
+		f(user, machineID)
+	}
+}
+
 // policy is user's source policy. An answer the function does not know is
 // PolicyService: no machine answers for a name the server cannot place.
 func (r *Registry) policy(user string) string {
@@ -693,6 +721,11 @@ func (r *Registry) Move(ctx context.Context, user, machineID, by string) (MoveRe
 	}
 	closed, dropped := r.retainOnly(user, mv.Binding.MachineID(), mv.Binding.Generation)
 	g.refused = nil
+	if mv.Moved && policy == delivery.PolicyServiceOrMachine {
+		// A person's source changed: the values the old one gave their
+		// sheds go before the route answers (plan 048 Z5).
+		r.tellSourceChanged(user, mv.Binding.MachineID())
+	}
 	switch {
 	case mv.Moved && policy == delivery.PolicyServiceOrMachine && mv.From.ID == "":
 		log.Printf("Credential source: machine %s (%q) now answers for %q instead of the account service (bound by %q)",
@@ -829,6 +862,9 @@ func (r *Registry) clearLocked(g *userGate, b source.Bindings, user, machineID, 
 	res.Unbound = true
 	res.Closed, res.Dropped = r.retainOnly(user, "", 0)
 	g.refused = nil
+	// The account service answers again: the values the machine gave go
+	// before the route answers (plan 048 Z5).
+	r.tellSourceChanged(user, "")
 	log.Printf("Credential source: the account service answers for %q again: machine %s (%q) was cleared by %q; closed %d stream(s) and dropped %d request(s)",
 		user, res.Previous.ID, res.Previous.Name, by, res.Closed, res.Dropped)
 	return res, nil

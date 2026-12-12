@@ -75,13 +75,14 @@ func (c *Client) vsockPorts() []uint32 {
 // StartNetworkFence is the VZ start hook (serve.go): it reads this server's
 // restricted-launch records and adopts each helper in the background (V15),
 // returning at once. build is this server's stack child build (a child of
-// another build is replaced). With no record it does nothing.
-func (c *Client) StartNetworkFence(ctx context.Context, build string) {
+// another build is replaced). With no record it does nothing. The channel
+// it returns is closed once the adoptions it began have ended.
+func (c *Client) StartNetworkFence(ctx context.Context, build string) <-chan struct{} {
 	if c.fence == nil {
-		return
+		return c.fence.start(ctx)
 	}
 	c.fence.cfg.Build = build
-	c.fence.start(ctx)
+	return c.fence.start(ctx)
 }
 
 // fenceShedInfo reads a shed's metadata for the fence.

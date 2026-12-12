@@ -26,6 +26,7 @@ import (
 	"github.com/charliek/shed/internal/directory"
 	"github.com/charliek/shed/internal/firecracker"
 	"github.com/charliek/shed/internal/gate"
+	"github.com/charliek/shed/internal/gatecred"
 	"github.com/charliek/shed/internal/gatecred/lifecycle"
 	"github.com/charliek/shed/internal/gatepath"
 	"github.com/charliek/shed/internal/plugin"
@@ -188,15 +189,57 @@ func wireGateCredentials(m *lifecycle.Manager, origin func(user string) string, 
 }
 
 // wireGateValues gives the backend's gate-credential manager its start and
-// refresh requests (plan 045 G10, P12, C3): the delivery service asks the
-// shed's user's machine source, on a version 3 stream only, for the
-// values; shed reads a shed's request member by its name. Without it the
-// manager asks nobody and the values stay missing.
+// refresh requests (plan 045 G10, P12, C3; plan 048 L3): the delivery
+// service asks the shed's user's source for the values, a machine on a
+// version 3 stream or the account service; shed reads a shed's request
+// member by its name. Without it the manager asks nobody and the values
+// stay missing.
 func wireGateValues(m *lifecycle.Manager, svc *delivery.Service, shed func(name string) (delivery.RequestShed, error)) {
 	if m == nil {
 		return
 	}
 	m.SetRequester(delivery.NewValuesRequester(svc, shed))
+	// Start-up's comparison of each adopted shed's recorded source with
+	// its person's now (plan 048 Z5).
+	m.SetSourceOf(svc.SourceOf)
+}
+
+// wireSourceChange tells the backend's gate-credential manager of every
+// change of a person's credential source the registry makes (a bind, a
+// move, an unbind; plan 048 A10, Z5): the values the old source gave go
+// before the route answers, and the source now chosen is asked. It also
+// tells it of each version 3 delivery stream a bound machine registers, so
+// the sheds whose request found no stream are asked again
+// (SourceConnected). It runs before any route can move a binding or a
+// stream can register. Without a manager (the remote backend) nothing is
+// told.
+func wireSourceChange(reg *plugin.Registry, m *lifecycle.Manager) {
+	if m == nil {
+		return
+	}
+	reg.SetSourceChanged(func(user, machineID string) {
+		src := gatecred.SourceService
+		if machineID != "" {
+			src = gatecred.SourceMachine(machineID)
+		}
+		m.SourceChanged(user, src)
+	})
+	reg.SetDeliveryConnected(m.SourceConnected)
+}
+
+// startGateRefresh starts the backend's gate-credential refresh timer
+// (plan 048 D3, P-d) on a server linked to an account service
+// (auth.directory) whose backend has a gate: every
+// delivery.refresh_interval each running gated shed of a person the
+// service answers is asked for its values again. Its first scan waits
+// for adopted (the start-up adoption's end). A standalone server, and the
+// remote backend, start none. It reports whether it started one.
+func startGateRefresh(cfg *config.ServerConfig, m *lifecycle.Manager, adopted <-chan struct{}) bool {
+	if m == nil || !cfg.DirectoryConfigured() {
+		return false
+	}
+	m.StartRefresh(cfg.DeliveryRefreshInterval(), adopted)
+	return true
 }
 
 // applyDeliveryTestSwitch reads network.gate.test.no_substitution once, at
@@ -372,6 +415,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// metadata and starts their presence check (Firecracker only; nil
 	// otherwise). It runs before the resume walk and the listeners.
 	var startNetPolicy func(context.Context)
+	// adopted is closed once the backend's adoption of its running sheds
+	// at start-up has completed (VZ adopts its helpers in the background;
+	// nil: done when startNetPolicy returns). The gate credentials'
+	// refresh timer scans first after it.
+	var adopted <-chan struct{}
 	// waitBackendReady blocks until the backend's first complete list of
 	// its machines (remote only; nil otherwise), or until it finds a reason
 	// the server must not run: past backendReadyTimeout the server starts
@@ -424,7 +472,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// Restricted VZ sheds' network helpers are adopted from their
 		// records in the background (plan 044 V15): the hook returns at
 		// once, and does nothing when no restricted shed was launched.
-		startNetPolicy = func(ctx context.Context) { vzClient.StartNetworkFence(ctx, vzFenceBuild()) }
+		startNetPolicy = func(ctx context.Context) { adopted = vzClient.StartNetworkFence(ctx, vzFenceBuild()) }
 
 	case config.BackendRemote:
 		var session service.Session
@@ -498,6 +546,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 	log.Printf("Credential source bindings: %s", bindingsPath)
 	pluginRegistry.SetBindings(sourceBindings)
+	wireSourceChange(pluginRegistry, gateCreds)
 
 	// The host dials the guest, so nothing re-establishes a running shed's
 	// message channel on its own after a server restart — the plugin bridge
@@ -621,6 +670,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// source_offline, never a machine.
 		deliveryService.SetHosted(dirUsers)
 	}
+	startGateRefresh(cfg, gateCreds, adopted)
 	switch names := cfg.UserNames(); {
 	case dirUsers != nil:
 		for _, line := range directoryStartupLines(cfg, dirUsers, time.Now()) {

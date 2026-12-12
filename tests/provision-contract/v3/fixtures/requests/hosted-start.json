@@ -1,0 +1,21 @@
+{
+  "name": "hosted-start",
+  "description": "A values request: a gated shed with gate credentials starts, and its user's source is the hosted source (section 3b). Only the answer's gate member is taken.",
+  "request": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "reason": "start",
+    "deadline": "2026-11-23T10:00:30Z",
+    "user": "ada",
+    "shed": {
+      "name": "widgets",
+      "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu",
+      "backend": "firecracker",
+      "repo": {
+        "url": "git@git.example.test:example/widgets.git",
+        "name": "example/widgets"
+      },
+      "project_dir": "/home/shed/widgets"
+    }
+  }
+}
