@@ -433,8 +433,7 @@ func leftoverItem(sc *GateScanner, st substituted, n *node) string {
 // byte 0, 1 or 2 (the value at each of the three alignments in a longer
 // encoding, with every group that holds a byte outside it left out); its
 // hex in lower case and in upper case. It is a guard against the
-// encodings a source would use by mistake, not a proof. The reference
-// source filters a version 2 answer with it too.
+// encodings a source would use by mistake, not a proof.
 type GateScanner struct {
 	forms [][]string
 }

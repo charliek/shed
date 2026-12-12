@@ -1,0 +1,29 @@
+{
+  "name": "refused-duplicated-header",
+  "description": "X-Shed-Delivery-Versions sent twice, even naming 3 each time: the stream is refused 426.",
+  "request": {
+    "headers": {
+      "X-Shed-Delivery-Versions": [
+        "2,3",
+        "2,3"
+      ]
+    }
+  },
+  "response": {
+    "status": 426,
+    "headers": {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "DELIVERY_VERSION_UNSUPPORTED",
+        "message": "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"
+      }
+    }
+  },
+  "chunks": [],
+  "expect": {
+    "requests": []
+  }
+}

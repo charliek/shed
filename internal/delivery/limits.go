@@ -2,14 +2,11 @@ package delivery
 
 import "time"
 
-// Version is the contract number every request and answer carries on a
-// v2 stream and on the hosted source's call (section 3b): version 2.
-const Version = 2
-
-// VersionGate is contract version 3 (plan 045): version 2 and the answer's
-// gate member, for a machine source whose stream negotiated it
-// (NegotiateVersion). The hosted source speaks version 2 only.
-const VersionGate = 3
+// Version is the contract number every request and answer carries, on a
+// machine source's stream and on the hosted source's call alike: version
+// 3, the only one this server speaks (a stream that does not name it is
+// refused, NegotiateVersion).
+const Version = 3
 
 // Limits of the contract. Every size is in bytes; a size of content is of the
 // decoded bytes.
@@ -76,10 +73,10 @@ const (
 	// that stream carried.
 	HeaderStream = "X-Shed-Delivery-Stream"
 	// HeaderVersions is the contract versions a source speaks, sent when it
-	// opens its stream (version 3): "2,3".
+	// opens its stream ("2,3" from a v0.15 or v0.16 desktop, "3" from a
+	// newer one): a stream whose list does not name 3 is refused.
 	HeaderVersions = "X-Shed-Delivery-Versions"
-	// HeaderVersion is the version the server chose for a stream, on its
-	// 200: set to "3" for a version 3 stream, absent for a version 2 one.
+	// HeaderVersion is the version of a stream, on its 200: always "3".
 	HeaderVersion = "X-Shed-Delivery-Version"
 	// HeaderMachineID and HeaderMachineName name the source's machine on
 	// both routes.

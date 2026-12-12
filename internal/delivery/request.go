@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
@@ -12,9 +13,9 @@ const (
 	ReasonCreate    Reason = "create"
 	ReasonProvision Reason = "provision"
 	// ReasonStart and ReasonRefresh are delivery at a shed's start and to a
-	// running shed. This server sends them in version 3 only, to a machine
-	// source whose stream negotiated it, for a gated shed's gate
-	// credentials' values (ValuesRequester).
+	// running shed. This server sends them to a machine source or the
+	// hosted source, for a gated shed's gate credentials' values
+	// (ValuesRequester).
 	ReasonStart   Reason = "start"
 	ReasonRefresh Reason = "refresh"
 )
@@ -80,7 +81,7 @@ var (
 )
 
 // ParseRequest decodes body as a request under the contract's conventions
-// and rules, of version 2 or 3. A source does not answer a request it
+// and rules, of version 3. A source does not answer a request it
 // cannot parse.
 func ParseRequest(body []byte) (*Request, *Refusal) {
 	if len(body) > MaxBodyBytes {
@@ -96,16 +97,11 @@ func ParseRequest(body []byte) (*Request, *Refusal) {
 	if r := checkTypes(root, "", requestMembers, requestKinds); r != nil {
 		return nil, r
 	}
-	version := Version
-	switch root.get("version").text {
-	case "2":
-	case "3":
-		version = VersionGate
-	default:
+	if root.get("version").text != strconv.Itoa(Version) {
 		return nil, refuse(RuleUnsupportedVer, "version")
 	}
 	req := &Request{
-		Version:  version,
+		Version:  Version,
 		ID:       root.get("id").text,
 		Reason:   Reason(root.get("reason").text),
 		Deadline: root.get("deadline").text,

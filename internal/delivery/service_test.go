@@ -35,8 +35,6 @@ type fakeStream struct {
 	once   sync.Once
 	full   bool
 	out    chan Outgoing
-	// version is the stream's negotiated version (0: version 2).
-	version int
 }
 
 func newFakeStream() *fakeStream {
@@ -57,8 +55,7 @@ func (s *fakeStream) Offer(o Outgoing) bool {
 	s.out <- o
 	return true
 }
-func (s *fakeStream) end()         { s.once.Do(func() { close(s.done) }) }
-func (s *fakeStream) Version() int { return s.version }
+func (s *fakeStream) end() { s.once.Do(func() { close(s.done) }) }
 
 // next is the next request offered on the stream.
 func (s *fakeStream) next(t *testing.T) Outgoing {
@@ -164,7 +161,7 @@ func owner(st *fakeStream, user string) Answerer {
 }
 
 func answerBody(id, items string) []byte {
-	return []byte(fmt.Sprintf(`{"version":2,"id":%q,"items":[%s],"problems":[]}`, id, items))
+	return []byte(fmt.Sprintf(`{"version":3,"id":%q,"items":[%s],"problems":[]}`, id, items))
 }
 
 func setVar[T any](t *testing.T, p *T, v T) {
@@ -755,7 +752,7 @@ func okReply(in *WriterInput) string {
 
 // bundleOf is an accepted bundle of items.
 func bundleOf(items ...Item) *Bundle {
-	return &Bundle{answer: &Answer{Version: 2, Items: items}}
+	return &Bundle{answer: &Answer{Version: Version, Items: items}}
 }
 
 func fileItem(name string, stage int, base Base, path string) Item {
@@ -1011,7 +1008,7 @@ func TestSentinelValuesNeverLeak(t *testing.T) {
 	ch = requestAsync(svc, params("ada", "box"))
 	o = st.next(t)
 	c, _ = svc.Claim(o.ID, owner(st, "ada"))
-	r, _ := c.Judge([]byte(`{"version":2,"id":"` + o.ID + `","items":[{"value":"` + sentinel + `"`))
+	r, _ := c.Judge([]byte(`{"version":3,"id":"` + o.ID + `","items":[{"value":"` + sentinel + `"`))
 	texts = append(texts, r.Error())
 	texts = append(texts, fmt.Sprintf("%+v", resultOf(t, ch)))
 

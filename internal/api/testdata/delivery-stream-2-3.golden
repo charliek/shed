@@ -1,0 +1,26 @@
+status 200
+header Cache-Control: no-store
+header Content-Type: text/event-stream
+header X-Shed-Delivery-Stream: <stream>
+header X-Shed-Delivery-Version: 3
+event create:
+event: request
+data: {"version":3,"id":"<id>","reason":"create","deadline":"<deadline>","user":"alice","shed":{"name":"widgets","id":"idwidgets","backend":"firecracker","repo":{"url":"git@git.example.test:example/widgets.git","name":"example/widgets"},"project_dir":"/home/shed/widgets"}}
+
+answer create: status 204
+header Cache-Control: no-store
+header Content-Type: application/json
+event provision:
+event: request
+data: {"version":3,"id":"<id>","reason":"provision","deadline":"<deadline>","user":"alice","shed":{"name":"widgets","id":"idwidgets","backend":"firecracker","repo":{"url":"git@git.example.test:example/widgets.git","name":"example/widgets"},"project_dir":"/home/shed/widgets"}}
+
+answer provision: status 204
+header Cache-Control: no-store
+header Content-Type: application/json
+event refresh:
+event: request
+data: {"version":3,"id":"<id>","reason":"refresh","deadline":"<deadline>","user":"alice","shed":{"name":"widgets","id":"idwidgets","backend":"firecracker","repo":{"url":"git@git.example.test:example/widgets.git","name":"example/widgets"},"project_dir":"/home/shed/widgets"}}
+
+answer refresh: status 204
+header Cache-Control: no-store
+header Content-Type: application/json

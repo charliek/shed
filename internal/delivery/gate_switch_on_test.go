@@ -56,7 +56,6 @@ func TestNoSubstitutionSwitchWithTheTag(t *testing.T) {
 	src := deliverytest.NewSource()
 	svc := delivery.NewService(src, 5*time.Second)
 	src.Attach(svc)
-	src.SetVersion("alice", delivery.VersionGate)
 	answer := func(withLeftover bool) {
 		src.Set("alice", deliverytest.Answer, func(req *delivery.Request) []byte {
 			var env []deliverytest.EnvItem

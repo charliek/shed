@@ -180,6 +180,108 @@ func TestMissingMachineIDLoggedOncePerKey(t *testing.T) {
 	}
 }
 
+// TestOnceSetUnderChurn: the log-once memory is bounded and forgets the
+// least recently seen key, never all of them: after a flood of new keys a
+// key that kept coming back is still remembered, every key of the last
+// maxLoggedKeys is too, the set holds no more than that, and only a key
+// pushed out is new again.
+func TestOnceSetUnderChurn(t *testing.T) {
+	var l onceSet
+	if !l.first("steady") {
+		t.Fatal("a new key was not first")
+	}
+	flood := func(i int) string { return fmt.Sprintf("flood-%d", i) }
+	n := 5 * maxLoggedKeys
+	for i := 0; i < n; i++ {
+		if !l.first(flood(i)) {
+			t.Fatalf("flood key %d was not first", i)
+		}
+		if i%(maxLoggedKeys/2) == 0 && l.first("steady") {
+			t.Fatalf("the steady key was logged again after %d new keys", i+1)
+		}
+	}
+	if l.first("steady") {
+		t.Fatal("the steady key was forgotten by the flood")
+	}
+	if len(l.seen) > maxLoggedKeys || l.order.Len() != len(l.seen) {
+		t.Fatalf("the set holds %d keys (%d in order), want at most %d", len(l.seen), l.order.Len(), maxLoggedKeys)
+	}
+	for i := n - maxLoggedKeys + 1; i < n; i++ {
+		if l.first(flood(i)) {
+			t.Fatalf("flood key %d, among the last %d, was logged again", i, maxLoggedKeys)
+		}
+	}
+	if !l.first(flood(0)) {
+		t.Fatal("the oldest flood key was still remembered: the set is not bounded")
+	}
+}
+
+// captureLog sends the log to a buffer, with no prefix, for the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	oldOut, oldFlags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(oldOut); log.SetFlags(oldFlags) })
+	return &buf
+}
+
+// TestOldDesktopLoggedOncePerMachineUnderChurn: a refused machine that
+// keeps retrying is logged once, however many other machines (of many
+// users, past the pairs remembered) are refused meanwhile.
+func TestOldDesktopLoggedOncePerMachineUnderChurn(t *testing.T) {
+	buf := captureLog(t)
+	var l oldDesktopLog
+	old := source.Machine{ID: strings.Repeat("a", 32), Name: "old laptop"}
+	const users = 300
+	for i := 0; i < 3*maxLoggedKeys; i++ {
+		l.logOnce("alice", old)
+		l.logOnce(fmt.Sprintf("user-%d", i%users), source.Machine{ID: fmt.Sprintf("%032x", i), Name: "churn"})
+	}
+	if n := strings.Count(buf.String(), old.ID); n != 1 {
+		t.Fatalf("the retrying machine was logged %d times, want once", n)
+	}
+	// Each churning user: their cap of lines, then the one suppression line.
+	if n, want := strings.Count(buf.String(), "\n"), 1+users*(oldDesktopLinesPerUser+1); n != want {
+		t.Fatalf("%d lines, want %d", n, want)
+	}
+}
+
+// TestOldDesktopLogCappedPerUser: one user naming a new machine id on
+// every request gets oldDesktopLinesPerUser lines, then one line saying
+// the rest are not logged, then nothing until the window ends; another
+// user's lines are their own; a machine already logged is not logged again
+// in a later window.
+func TestOldDesktopLogCappedPerUser(t *testing.T) {
+	buf := captureLog(t)
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	l := oldDesktopLog{now: func() time.Time { return now }}
+	machine := func(i int) source.Machine { return source.Machine{ID: fmt.Sprintf("%032x", i), Name: "m"} }
+	lines := func() []string { return strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n") }
+	for i := 0; i < 50; i++ {
+		l.logOnce("mallory", machine(i))
+	}
+	got := lines()
+	if len(got) != oldDesktopLinesPerUser+1 {
+		t.Fatalf("%d lines for 50 machines of one user, want %d:\n%s", len(got), oldDesktopLinesPerUser+1, buf.String())
+	}
+	if last := got[len(got)-1]; !strings.Contains(last, `the rest are not logged`) || !strings.Contains(last, `"mallory"`) {
+		t.Fatalf("the last line = %q, want the suppression line", last)
+	}
+	l.logOnce("alice", machine(1000))
+	if n := len(lines()); n != oldDesktopLinesPerUser+2 {
+		t.Fatalf("another user's machine: %d lines, want %d", n, oldDesktopLinesPerUser+2)
+	}
+	now = now.Add(oldDesktopWindow)
+	l.logOnce("mallory", machine(0)) // logged in the first window: once per pair
+	l.logOnce("mallory", machine(51))
+	got = lines()
+	if len(got) != oldDesktopLinesPerUser+3 || !strings.Contains(got[len(got)-1], machine(51).ID) {
+		t.Fatalf("after the window, %d lines (last %q), want one more, for the new machine", len(got), got[len(got)-1])
+	}
+}
+
 // TestSourceAdmissionTable is the admission table at the API door (mtls,
 // users alice, bob and the admin root; each key its own machine unless a
 // case names one).

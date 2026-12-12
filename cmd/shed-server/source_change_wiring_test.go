@@ -151,16 +151,14 @@ func TestWireDeliveryConnected(t *testing.T) {
 	wireSourceChange(reg, m)
 	ctx := context.Background()
 	for _, c := range []struct {
-		name    string
-		version int
-		asked   int
+		name  string
+		asked int
 	}{
-		{"version 2", delivery.Version, 0},
-		{"version 3", delivery.VersionGate, 1},
+		{"a stream registers", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := req.count()
-			st, err := reg.SubscribeDeliveryVersion(ctx, "alice", source.Machine{ID: strings.Repeat("1", 32), Name: "laptop"}, "", c.version)
+			st, err := reg.SubscribeDelivery(ctx, "alice", source.Machine{ID: strings.Repeat("1", 32), Name: "laptop"}, "")
 			if err != nil {
 				t.Fatal(err)
 			}

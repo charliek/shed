@@ -1,9 +1,8 @@
 package api
 
 // The provision contract's transport for a machine source
-// (tests/provision-contract/v2/ and v3/ CONTRACT.md, section 3a): the
-// delivery request
-// stream and the answer route. The machine is admitted for its user by the
+// (tests/provision-contract/v3/CONTRACT.md, section 3a): the delivery
+// request stream and the answer route. The machine is admitted for its user by the
 // pin (plugin.Registry.SubscribeDelivery, under the user's gate, as a bus
 // subscription is); the requests, their binding and the judgement of an
 // answer are internal/delivery's (Service, and its pending-request table).
@@ -21,6 +20,11 @@ package api
 //	                               on the answer when the person has bound no
 //	                               machine
 //	403 SOURCE_MACHINE_ID_REQUIRED no valid machine headers (both)
+//	426 DELIVERY_VERSION_UNSUPPORTED
+//	                               no well-formed X-Shed-Delivery-Versions
+//	                               list naming 3 (stream; a shed app older
+//	                               than v0.15): nothing of the machine is
+//	                               remembered
 //	429 SOURCE_RATE_LIMITED        a new or changed machine past the user's
 //	                               rate limit (stream)
 //	409 SOURCE_IS_SERVICE          a person with no bound machine, once the
@@ -135,11 +139,12 @@ func (s *Server) deliveryReady(w http.ResponseWriter) bool {
 // them, from admission once the machine is remembered, when they have bound
 // no machine (plan 042, section 3.3).
 //
-// The stream's contract version is negotiated here (v3/CONTRACT.md,
-// section 3a, "The version"): exactly one well-formed
-// X-Shed-Delivery-Versions line naming 3 makes it version 3, and its 200
-// carries X-Shed-Delivery-Version: 3; anything else is version 2, with
-// version 2's three headers exactly.
+// The stream's version is checked here (v3/CONTRACT.md, section 3a, "The
+// version"), after the machine headers and before the machine is admitted:
+// exactly one well-formed X-Shed-Delivery-Versions line naming 3 opens it,
+// and its 200 carries X-Shed-Delivery-Version: 3; anything else is 426
+// DELIVERY_VERSION_UNSUPPORTED, logged once per user and machine, and the
+// machine is not remembered.
 func (s *Server) handleDeliveryStream(w http.ResponseWriter, r *http.Request) {
 	user, ok := deliveryCaller(w, r)
 	if !ok || s.refuseServiceTarget(w, r, user, s.serviceOnly) || !s.deliveryReady(w) {
@@ -151,8 +156,12 @@ func (s *Server) handleDeliveryStream(w http.ResponseWriter, r *http.Request) {
 		writeMachineIDRequired(w)
 		return
 	}
-	version := delivery.NegotiateVersion(r.Header.Values(delivery.HeaderVersions))
-	st, err := s.plugins.SubscribeDeliveryVersion(r.Context(), user, machine, callerFrom(r.Context()).Serial, version)
+	if !delivery.NegotiateVersion(r.Header.Values(delivery.HeaderVersions)) {
+		s.oldDesktop.logOnce(user, machine)
+		writeError(w, http.StatusUpgradeRequired, config.ErrDeliveryVersionUnsupported, config.DeliveryVersionUnsupportedMessage)
+		return
+	}
+	st, err := s.plugins.SubscribeDelivery(r.Context(), user, machine, callerFrom(r.Context()).Serial)
 	if err != nil {
 		var notBound *plugin.NotBoundError
 		var throttled *plugin.ThrottledError
@@ -231,9 +240,7 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, st *plug
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set(delivery.HeaderStream, st.ID())
-	if st.Version() == delivery.VersionGate {
-		w.Header().Set(delivery.HeaderVersion, strconv.Itoa(delivery.VersionGate))
-	}
+	w.Header().Set(delivery.HeaderVersion, strconv.Itoa(delivery.Version))
 	if !write(func() error { w.WriteHeader(http.StatusOK); return nil }) {
 		return
 	}

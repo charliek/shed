@@ -289,7 +289,7 @@ def test_the_versions_rule_is_p_b():
 def test_v3_stream_shapes_are_the_contracts_own():
     files = sorted((CONTRACT_V3 / "fixtures" / "stream").glob("*.json"))
     # An emptied or moved fixture directory must fail, not pass checking nothing.
-    assert {"version-3-negotiated.json", "version-2-no-header.json"} <= {f.name for f in files}, \
+    assert {"version-3-negotiated.json", "refused-no-header.json"} <= {f.name for f in files}, \
         [f.name for f in files]
     for f in files:
         doc = json.loads(f.read_text())
@@ -297,6 +297,12 @@ def test_v3_stream_shapes_are_the_contracts_own():
         sent = doc.get("request", {}).get("headers", {}).get(DELIVERY_VERSIONS_HEADER)
         lines = sent if isinstance(sent, list) else ([sent] if sent is not None else [])
         if delivery_versions_name_3(lines):
+            assert doc["response"]["status"] == 200, f.name
             assert headers.get(DELIVERY_VERSION_HEADER) == "3", f.name
         else:
+            # A stream that does not name 3 is refused (426), with no
+            # version header and nothing on it.
+            assert doc["response"]["status"] == 426, f.name
             assert DELIVERY_VERSION_HEADER not in headers, f.name
+            assert doc["response"]["body"]["error"]["code"] == "DELIVERY_VERSION_UNSUPPORTED", f.name
+            assert doc["chunks"] == [] and doc["expect"]["requests"] == [], f.name
