@@ -6304,59 +6304,39 @@ except Exception:
             socket = socket.display(),
             no_session = no_session_marker(dir).display(),
         );
-        write_staged_script(dir, "ssh", script)
+        write_staged_script(dir, "ssh", &script)
     }
 
-    /// Writes `script` to `<dir>/<name>` under a staging name and renames it
-    /// into place: a script created while a sibling test thread is forking
-    /// answers ETXTBSY to `execve`, and a rename never leaves the final path
-    /// open for writing.
-    fn write_staged_script(dir: &Path, name: &str, script: String) -> PathBuf {
-        let staged = dir.join(format!("{name}.staging"));
-        let final_path = dir.join(name);
-        std::fs::write(&staged, script).expect("write the fake script");
-        let mut perms = std::fs::metadata(&staged).expect("stat").permissions();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            perms.set_mode(0o700);
-        }
-        std::fs::set_permissions(&staged, perms).expect("chmod");
-        std::fs::rename(&staged, &final_path).expect("rename into place");
-        final_path
+    /// Writes `script` to `<dir>/<name>`, mode `0700`, through
+    /// [`crate::testing::write_script`]: from a child process, so no fork of
+    /// this one can hold it open for writing when it is exec'd (ETXTBSY).
+    fn write_staged_script(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        crate::testing::write_script(&path, script, 0o700);
+        path
     }
 
-    /// Wait until the fake at `path` can be exec'd, and has been once (plan
-    /// 026 C3b), by running it with `args` until it runs. Two things delay a
-    /// script's FIRST exec, and a step bounded tighter than either fails on it:
-    /// * **ETXTBSY (Linux).** It was just written, so a sibling test's fork
-    ///   made while its write fd was open holds a copy of that fd until its
-    ///   own exec, and an exec of the script meanwhile fails. Once one exec
-    ///   succeeds no writer is left, and none can appear (this process closed
-    ///   its fd), so no later exec can fail that way.
-    /// * **macOS's first-exec assessment.** A freshly written executable's
-    ///   first exec waits on the system's check of it, about 0.25 s on macOS
-    ///   26, longer than [`PS_WAIT`]. Later execs do not.
+    /// Wait until the fake at `path` has been exec'd once (plan 026 C3b), by
+    /// running it with `args`: **macOS's first-exec assessment** holds a
+    /// freshly written executable's FIRST exec on the system's check of it,
+    /// about 0.25 s on macOS 26, longer than [`PS_WAIT`] and than some steps'
+    /// bounds. Later execs do not wait. (ETXTBSY is not a reason: every fake
+    /// is written from a child process, [`crate::testing::write_script`], so
+    /// no exec of one can be refused that way, and an error here fails the
+    /// test.)
     ///
     /// `args` must make the fake do nothing that a test counts or reads:
     /// [`write_exec_ssh`]'s fake answers `-O exit` with a bare `exit 0`, and
-    /// the counting `ps` fakes answer `--settle` before they count. A
-    /// condition, not a clock: under load such a fork can take any time to
-    /// reach its exec.
+    /// the counting `ps` fakes answer `--settle` before they count.
     fn settle_exec(path: &Path, args: &[&str]) {
-        loop {
-            match std::process::Command::new(path)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("could not run {}: {e}", path.display()),
-                Ok(_) => return,
-            }
+        if let Err(e) = std::process::Command::new(path)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            panic!("could not run {}: {e}", path.display());
         }
     }
 
@@ -7668,10 +7648,10 @@ exec {env_bin} -i {assignments} /bin/sh -c "$remote"
 "#,
             env_bin = real_tool("env").display(),
         );
-        let ssh = write_staged_script(dir, "exec-ssh", script);
+        let ssh = write_staged_script(dir, "exec-ssh", &script);
         // Settled here, once, for every caller: a step's first exec of a
-        // just-written fake can meet ETXTBSY from a sibling test's fork (see
-        // [`settle_exec`]), seen as a spawn error or a step that never starts.
+        // just-written fake waits on macOS's assessment of it (see
+        // [`settle_exec`]), seen as a step that never starts within its bound.
         settle_exec(&ssh, &["-O", "exit", "settle"]);
         ssh
     }
@@ -7687,12 +7667,7 @@ exec {env_bin} -i {assignments} /bin/sh -c "$remote"
     }
 
     fn write_exec(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
-        std::fs::write(path, body).expect("write");
-        let mut perms = std::fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod");
+        crate::testing::write_exec(path, body);
     }
 
     fn exec_options(ssh: PathBuf) -> SshBridgeOptions {
@@ -8501,8 +8476,7 @@ esac
                     "  -m) echo x86_64 ;;\n",
                     "  *) echo Linux ;;\n",
                     "esac\n",
-                )
-                .to_string(),
+                ),
             );
             let fake = FakeRoost::start().await;
             let ssh = write_exec_ssh(
@@ -9176,28 +9150,11 @@ exit 0
 "#,
             log = log.display(),
         );
-        write_staged_script(dir, "wedged-ssh", script)
+        write_staged_script(dir, "wedged-ssh", &script)
     }
 
-    /// A runner's first exec, through a fake ssh this test has just written —
-    /// retried while it answers ETXTBSY: a sibling test thread's fork can hold
-    /// the script's write descriptor for an instant (the module's known flake).
+    /// A runner's first exec, through a fake ssh this test has just written.
     async fn first_exec(exec: &SshExec) -> Outcome {
-        for _ in 0..20 {
-            let outcome = exec
-                .run("true", Stdin::Empty, Duration::from_secs(10), 1024, false)
-                .await;
-            match &outcome {
-                Outcome::Exec {
-                    exit: None,
-                    stderr_tail,
-                    ..
-                } if stderr_tail.contains("Text file busy") => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                _ => return outcome,
-            }
-        }
         exec.run("true", Stdin::Empty, Duration::from_secs(10), 1024, false)
             .await
     }
@@ -9452,9 +9409,9 @@ exit 0
     /// whoever is awaiting it — a bootstrap's step when the app quits.
     ///
     /// Robust under load (plan 026 C3b): the fake is settled before the step
-    /// ([`settle_exec`]), so the step's one spawn cannot be refused ETXTBSY,
-    /// and the step is awaited until it registers or ends, never against a
-    /// deadline counted from its spawn. Every bound left is counted from the
+    /// ([`settle_exec`]), so the step's one spawn is not held by macOS's
+    /// first-exec assessment, and the step is awaited until it registers or
+    /// ends, never against a deadline counted from its spawn. Every bound left is counted from the
     /// confirmed registration.
     #[tokio::test]
     async fn the_gates_drain_ends_a_step_in_flight() {
@@ -9723,7 +9680,7 @@ fi
 exit 0
 "#
         .to_string();
-        write_staged_script(dir, "decoy-ssh", script)
+        write_staged_script(dir, "decoy-ssh", &script)
     }
 
     /// **A pid whose command line only CONTAINS the control path is not
@@ -9771,8 +9728,7 @@ exit 0
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("control.log");
         let ssh = write_wedged_ssh(dir.path(), &log, 30);
-        let slow_ps =
-            write_staged_script(dir.path(), "slow-ps", "#!/bin/sh\nsleep 2\n".to_string());
+        let slow_ps = write_staged_script(dir.path(), "slow-ps", "#!/bin/sh\nsleep 2\n");
         let masters = FakeMasters::default();
         let mut execs = Vec::new();
         for name in ["uncertain-a", "uncertain-b", "uncertain-c"] {
@@ -9873,7 +9829,7 @@ exit 0
 "#,
             log = log.display(),
         );
-        write_staged_script(dir, "stubborn-ssh", script)
+        write_staged_script(dir, "stubborn-ssh", &script)
     }
 
     /// **A master that outlives its SIGTERM, whose re-verification cannot
@@ -9893,7 +9849,7 @@ exit 0
         let flaky_ps = write_staged_script(
             dir.path(),
             "flaky-ps",
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = --settle ] && exit 0\n\
                  n=$(cat '{calls}' 2>/dev/null || echo 0)\necho $((n + 1)) > '{calls}'\n\
                  if [ \"$n\" -eq 0 ]; then exec ps \"$@\"; fi\nsleep 2\n",
@@ -10000,7 +9956,7 @@ exit 0
             log = log.display(),
             checks = checks.display(),
         );
-        write_staged_script(dir, "slow-check-ssh", script)
+        write_staged_script(dir, "slow-check-ssh", &script)
     }
 
     /// A `ps` that is the real one on its first call and never answers after.
@@ -10012,7 +9968,7 @@ exit 0
         let ps = write_staged_script(
             dir,
             "first-then-silent-ps",
-            format!(
+            &format!(
                 "#!/bin/sh\n[ \"$1\" = --settle ] && exit 0\n\
                  n=$(cat '{calls}' 2>/dev/null || echo 0)\necho $((n + 1)) > '{calls}'\n\
                  if [ \"$n\" -eq 0 ]; then exec ps \"$@\"; fi\nsleep 2\n",
@@ -10093,14 +10049,14 @@ exit 0
             .iter()
             .map(|(name, body, want)| {
                 (
-                    write_staged_script(dir.path(), name, format!("#!/bin/sh\n{body}\n")),
+                    write_staged_script(dir.path(), name, &format!("#!/bin/sh\n{body}\n")),
                     *want,
                     *name,
                 )
             })
             .collect();
-        // Each fake run once first: within PS_WAIT, a first exec may be
-        // refused (ETXTBSY) or held by macOS's assessment of a new file.
+        // Each fake run once first: within PS_WAIT, a first exec may be held
+        // by macOS's assessment of a new file.
         for (ps, _, _) in &scripts {
             settle_exec(ps, &["--settle"]);
         }
@@ -10158,7 +10114,7 @@ exit 0
         let slow_ssh = write_staged_script(
             dir.path(),
             "slow-confirm-ssh",
-            format!(
+            &format!(
                 r#"#!/bin/sh
 ctl=""
 op=""
@@ -10291,7 +10247,7 @@ exit 0
             write_staged_script(
                 dir.path(),
                 name,
-                format!(
+                &format!(
                     "#!/bin/sh\nop=\nprev=\nctl=\nwant=0\nfor arg in \"$@\"; do\n    if [ \"$want\" -eq 1 ]; then ctl=\"$arg\"; want=0; fi\n    if [ \"$arg\" = \"-S\" ]; then want=1; fi\n    if [ \"$prev\" = \"-O\" ]; then op=\"$arg\"; fi\n    prev=\"$arg\"\ndone\n\
                      case \"$op\" in\n  exit) printf 'exit\\n' >> '{log}'; exit 0 ;;\n  check) {check} ;;\nesac\nexit 0\n",
                     log = log.display()
@@ -10347,8 +10303,6 @@ exit 0
                 MasterCheck::Uncertain,
             ),
         ];
-        // Every script written and closed well before any is run (ETXTBSY).
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let mut exec =
             SshExec::new(&entry("checked"), &exec_options(killed.clone())).expect("exec");
         std::fs::write(&exec.ctl_path, "").expect("a control path to check");
@@ -10509,20 +10463,13 @@ exit 0
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("ssh.log");
         let ssh = dir.path().join("recording-ssh");
-        std::fs::write(
+        write_exec(
             &ssh,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf 'ran\\n' >> '{}'\nexit 0\n",
                 log.display()
             ),
-        )
-        .expect("write recording ssh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod recording ssh");
-        }
+        );
         let exec =
             Arc::new(SshExec::new(&entry("post-shutdown"), &exec_options(ssh)).expect("exec"));
         assert!(exec.shutdown().await, "idle exec shutdown confirms");
