@@ -222,7 +222,7 @@ func TestSetStateRoundTripAndStale(t *testing.T) {
 	send := func(gen uint64) (*control.SetStateResult, error) {
 		return c.SetState(ctx, func(id uint64) ([]byte, *control.SetStateParams, error) {
 			p := &control.SetStateParams{Generation: gen, Sheds: map[netip.Addr]gate.ShedState{
-				a: {Identity: ident, Policy: json.RawMessage(`{"version":1,"mode":"gated","audit":false,"allow":[]}`)},
+				a: {Identity: ident, Policy: json.RawMessage(`{"version":2,"mode":"gated","audit":false,"allow":[]}`)},
 			}}
 			msg, err := control.EncodeSetState(id, p)
 			return msg, p, err

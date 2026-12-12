@@ -77,7 +77,7 @@ func (i ShedIdentity) key() string {
 
 // ShedState is what the server tells the gate about one running gated shed,
 // keyed by the shed's source IPv4 address: who it is and its resolved
-// policy (policy.Parse's input, version 1); and, beside the policy (plan
+// policy (policy.Parse's input, policy.Version); and, beside the policy (plan
 // 045 G9), the values of the gate credentials the policy names and the
 // shed's CA.
 type ShedState struct {

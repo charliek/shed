@@ -682,10 +682,11 @@ func (c *ServerConfig) networkRuleSetNames() []string {
 }
 
 // ResolveNetworkRules resolves rule-set names into the gate's policy
-// (version 1, mode gated, network.gate.audit). The output is deterministic:
-// the sets sorted and each once, the entries each once (ports, paths and
-// methods sorted, each once) and sorted by host, ports, paths and methods,
-// so equal policies compare equal. Entries are never merged: two sets that
+// (mode gated, network.gate.audit). The output is deterministic: the sets
+// sorted and each once, the entries each once (ports, paths and methods
+// sorted, each once; an entry two sets give alike is kept once with both
+// sets' indices) and sorted by host, ports, paths and methods, so equal
+// policies compare equal. Entries are never merged: two sets that
 // give one host different paths or methods both keep their entry, and the
 // gate allows their union (plan 045 P9).
 //
@@ -717,24 +718,30 @@ func (c *ServerConfig) resolveNetworkRules(names, serverOnly []string) (pol poli
 }
 
 // ResolveRuleSets resolves rule sets, in name order and each once, into the
-// gate's policy (version 1, mode gated, audit as given): ResolveNetworkRules'
-// output for sets already looked up (the catalog of internal/netrules looks
-// them up in more than this config). More than MaxResolvedRuleEntries
+// gate's policy (mode gated, audit as given): ResolveNetworkRules' output
+// for sets already looked up (the catalog of internal/netrules looks them
+// up in more than this config). Each entry carries the indices of the sets
+// that give it alike (policy.Entry.Sets). More than MaxResolvedRuleEntries
 // entries is ErrTooManyRuleEntries.
 func ResolveRuleSets(audit bool, sets []RuleSet) (policy.Policy, error) {
 	pol := policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: audit, Allow: []policy.Entry{}}
-	seen := map[string]bool{}
-	for _, set := range sets {
+	seen := map[string]int{} // an entry's key: its index in pol.Allow
+	for si, set := range sets {
 		pol.Sets = append(pol.Sets, set.Name)
 		for _, e := range set.Allow {
 			e.Ports = normalizePorts(e.Ports)
 			e.Paths = normalizeStrings(e.Paths)
 			e.Methods = normalizeStrings(e.Methods)
 			k := entryKey(e)
-			if seen[k] {
+			if at, ok := seen[k]; ok {
+				// The same entry from a later set (or twice in this one).
+				if have := pol.Allow[at].Sets; have[len(have)-1] != si {
+					pol.Allow[at].Sets = append(have, si)
+				}
 				continue
 			}
-			seen[k] = true
+			seen[k] = len(pol.Allow)
+			e.Sets = []int{si}
 			pol.Allow = append(pol.Allow, e)
 		}
 	}

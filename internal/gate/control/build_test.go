@@ -232,9 +232,9 @@ func TestBuildSetStateKeyIsWhole(t *testing.T) {
 func TestBuildSetStateStopsEarly(t *testing.T) {
 	var resolved []string
 	bigPolicy := func(name string) policy.Policy {
-		p := policy.Policy{Version: 1, Mode: "gated", Sets: []string{name}}
+		p := policy.Policy{Version: policy.Version, Mode: "gated", Sets: []string{name}}
 		for i := 0; i < 100; i++ {
-			p.Allow = append(p.Allow, policy.Entry{Host: fmt.Sprintf("h%d.%s.example.test", i, name), Ports: []int{8443, 9443}})
+			p.Allow = append(p.Allow, policy.Entry{Host: fmt.Sprintf("h%d.%s.example.test", i, name), Ports: []int{8443, 9443}, Sets: []int{0}})
 		}
 		return p
 	}
@@ -280,21 +280,36 @@ func TestPolicyBound(t *testing.T) {
 	for p := 60000; p < 64000; p++ {
 		ports = append(ports, p)
 	}
+	var sets []string
+	var every []int
+	for i := 0; i < policy.MaxSets; i++ {
+		sets, every = append(sets, fmt.Sprintf("s%d", i)), append(every, i)
+	}
+	var shortEntries []policy.Entry
+	for i := 0; i < 50; i++ {
+		shortEntries = append(shortEntries, policy.Entry{Host: fmt.Sprintf("h%d.t", i), Sets: every})
+	}
 	cases := []policy.Policy{
-		{Version: 1, Mode: "gated", Allow: []policy.Entry{}},
-		{Version: 1, Mode: "gated", Audit: true, Sets: []string{"a", "bb"}, Allow: []policy.Entry{{Host: "*.example.test"}}},
-		{Version: 1, Mode: "gated", Sets: []string{"big"}, Allow: []policy.Entry{
-			{Host: "a.example.test", Ports: ports}, {Host: "b.example.test", Ports: []int{1, 22, 65535}},
+		{Version: policy.Version, Mode: "gated", Allow: []policy.Entry{}},
+		{Version: policy.Version, Mode: "gated", Audit: true, Sets: []string{"a", "bb"}, Allow: []policy.Entry{{Host: "*.example.test", Sets: []int{0, 1}}}},
+		{Version: policy.Version, Mode: "gated", Sets: []string{"big"}, Allow: []policy.Entry{
+			{Host: "a.example.test", Ports: ports, Sets: []int{0}}, {Host: "b.example.test", Ports: []int{1, 22, 65535}, Sets: []int{0}},
 		}},
 		// Paths and methods (plan 045 C1b): '&' is the one character JSON
 		// escapes in a pattern.
-		{Version: 1, Mode: "gated", Allow: []policy.Entry{
-			{Host: "a.example.test", Ports: []int{443}, Paths: []string{"/&&&&/*", "/" + strings.Repeat("&", 200), "/x"}, Methods: []string{"GET", "PATCH", "&&&&&&&&"}},
-			{Host: "b.example.test", Methods: []string{"POST"}},
-			{Host: "c.example.test", Paths: []string{"/"}},
+		{Version: policy.Version, Mode: "gated", Sets: []string{"a"}, Allow: []policy.Entry{
+			{Host: "a.example.test", Ports: []int{443}, Paths: []string{"/&&&&/*", "/" + strings.Repeat("&", 200), "/x"}, Methods: []string{"GET", "PATCH", "&&&&&&&&"}, Sets: []int{0}},
+			{Host: "b.example.test", Methods: []string{"POST"}, Sets: []int{0}},
+			{Host: "c.example.test", Paths: []string{"/"}, Sets: []int{0}},
 		}},
+		// Every entry in every set (plan 048a F8): the sets member is the
+		// largest part of a short entry.
+		{Version: policy.Version, Mode: "gated", Sets: sets, Allow: shortEntries},
 	}
 	for i := range cases {
+		if err := cases[i].Validate(); err != nil {
+			t.Fatalf("case %d: %v", i, err)
+		}
 		data, err := json.Marshal(cases[i])
 		if err != nil {
 			t.Fatal(err)

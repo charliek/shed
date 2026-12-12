@@ -14,7 +14,7 @@ import (
 // the gate for that shed alone (closed), and a shed entry that carries
 // anything but identity and policy is refused by the channel.
 func TestSetStateRefusesIsolated(t *testing.T) {
-	msg := []byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"isolated"}},"172.30.0.6":{"identity":{"name":"b","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated","allow":[]}}}}`)
+	msg := []byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2,"mode":"isolated"}},"172.30.0.6":{"identity":{"name":"b","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2,"mode":"gated","allow":[]}}}}`)
 	p, err := DecodeSetStateParams(msg)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestSetStateRefusesIsolated(t *testing.T) {
 
 	for _, c := range []struct{ name, bad string }{
 		{"lowercase isolated", `{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"isolated":{}}}}`},
-		{"Go field name beside a policy", `{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"},"Isolated":{"AllowCIDRs":["10.0.0.0/8"]}}}}`},
+		{"Go field name beside a policy", `{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2,"mode":"gated"},"Isolated":{"AllowCIDRs":["10.0.0.0/8"]}}}}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if _, err := DecodeSetStateParams([]byte(c.bad)); err == nil || !strings.Contains(err.Error(), "unknown member") {

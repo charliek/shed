@@ -139,13 +139,13 @@ func TestSetShedStates(t *testing.T) {
 	e := newEnv(t)
 	other := ShedIdentity{Name: "bravo", CreatedAt: t0}
 	a2, a3, a4, a5 := netip.MustParseAddr("127.0.0.2"), netip.MustParseAddr("127.0.0.3"), netip.MustParseAddr("127.0.0.4"), netip.MustParseAddr("127.0.0.5")
-	gated := &policy.Policy{Version: 1, Mode: policy.ModeGated, Allow: []policy.Entry{{Host: "api.example.test"}}}
+	gated := &policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"test"}, Allow: []policy.Entry{{Host: "api.example.test", Sets: []int{0}}}}
 	e.gen++
 	res, err := e.g.SetShedStates(e.gen, map[netip.Addr]ShedSpec{
 		loopback: {Identity: alpha, Gated: gated},
 		a2:       {Identity: other, Isolated: &IsolatedPolicy{}},
 		a3:       {Identity: ShedIdentity{Name: "c", CreatedAt: t0}},
-		a4:       {Identity: ShedIdentity{Name: "d", CreatedAt: t0}, Gated: &policy.Policy{Version: 1, Mode: "isolated"}},
+		a4:       {Identity: ShedIdentity{Name: "d", CreatedAt: t0}, Gated: &policy.Policy{Version: policy.Version, Mode: "isolated"}},
 		a5:       {Identity: ShedIdentity{Name: "e", CreatedAt: t0}, Isolated: &IsolatedPolicy{AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}}},
 	})
 	if err != nil {

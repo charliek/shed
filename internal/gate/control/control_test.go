@@ -96,7 +96,7 @@ func samplePolicy(t *testing.T) json.RawMessage {
 
 func sampleState(t *testing.T) SetStateParams {
 	return SetStateParams{Generation: 7, Sheds: map[netip.Addr]gate.ShedState{
-		mustAddr("172.30.0.12"): {Identity: bravo, Policy: json.RawMessage(`{"version":1,"mode":"gated","audit":true,"allow":[]}`)},
+		mustAddr("172.30.0.12"): {Identity: bravo, Policy: json.RawMessage(`{"version":2,"mode":"gated","audit":true,"allow":[]}`)},
 		mustAddr("172.30.0.5"):  {Identity: alpha, Policy: samplePolicy(t)},
 	}}
 }
@@ -234,7 +234,7 @@ func TestStrictDecoding(t *testing.T) {
 			return err
 		}, `sheds: a member given twice`},
 		{"a policy twice", func() error {
-			_, err := DecodeSetStateParams([]byte(`{"generation":9,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1},"policy":{}}}}`))
+			_, err := DecodeSetStateParams([]byte(`{"generation":9,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2},"policy":{}}}}`))
 			return err
 		}, `member "policy" given twice`},
 		{"a name twice", func() error {
@@ -311,7 +311,7 @@ func TestStrictDecoding(t *testing.T) {
 // A policy is opaque to the channel: its members are the gate's to refuse,
 // one shed at a time, not a reason to refuse the whole state.
 func TestPolicyIsOpaque(t *testing.T) {
-	p, err := DecodeSetStateParams([]byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/a/./b"]}]}}}}`))
+	p, err := DecodeSetStateParams([]byte(`{"generation":3,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2,"mode":"gated","sets":["s"],"allow":[{"host":"a.example.test","paths":["/a/./b"],"sets":[0]}]}}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ var goldenCA = gate.CAMaterial{
 }
 
 func sampleStateV2(t *testing.T) SetStateParams {
-	pol, err := json.Marshal(policy.Policy{Version: 1, Mode: policy.ModeGated, Allow: []policy.Entry{{Host: "api.example.test"}},
+	pol, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"api"}, Allow: []policy.Entry{{Host: "api.example.test", Sets: []int{0}}},
 		Credentials: []policy.Credential{{Name: "forge", Placeholder: "shedgate_abcdefghijklmnopqrstuvwxyz234567",
 			Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}}})
 	if err != nil {
@@ -502,6 +502,32 @@ func TestGoldenMessagesV2(t *testing.T) {
 	}}))
 }
 
+// Policy version 2 (plan 048a F8): each entry carries the indices of the
+// sets that give it; an entry two sets give alike is one entry with both.
+func TestGoldenSetStatePolicyV2(t *testing.T) {
+	cfg := &config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+		"ci": {Allow: []config.RuleEntryConfig{{Host: "api.example.test"}, {Host: "*.cdn.example.test"}}},
+		"staging": {Allow: []config.RuleEntryConfig{
+			{Host: "api.example.test"},
+			{Host: "db.staging.example.test", Ports: []int{5432}},
+		}},
+	}}}
+	pol, _, err := netrules.Static(cfg).Snapshot().ResolveShed(&config.Shed{Name: "alpha", NetworkProfile: config.NetworkProfileGated, NetworkRules: []string{"staging", "ci"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policy.Parse(raw); err != nil {
+		t.Fatalf("the gate refuses the server's policy: %v", err)
+	}
+	golden(t, "set_state_request_policy_v2", encodeReq(t, 2, CallSetState, SetStateParams{Generation: 9, Sheds: map[netip.Addr]gate.ShedState{
+		mustAddr("172.30.0.5"): {Identity: alpha, Policy: raw},
+	}}))
+}
+
 func TestSetStateCredentialsRoundTrip(t *testing.T) {
 	msg := encodeReq(t, 2, CallSetState, sampleStateV2(t))
 	req, err := DecodeRequest(msg[:len(msg)-1])
@@ -520,7 +546,7 @@ func TestSetStateCredentialsRoundTrip(t *testing.T) {
 		t.Fatalf("bravo %v %v", b.Credentials, b.CA)
 	}
 	// Absent members stay absent (nil: the empty set, no CA).
-	p, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"}}}}`))
+	p, err := DecodeSetStateParams([]byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2,"mode":"gated"}}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,7 +559,7 @@ func TestSetStateCredentialsRoundTrip(t *testing.T) {
 // carries no value or key.
 func TestSetStateCredentialsStrict(t *testing.T) {
 	shed := func(extra string) []byte {
-		return []byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":1,"mode":"gated"}` + extra + `}}}`)
+		return []byte(`{"generation":1,"sheds":{"172.30.0.5":{"identity":{"name":"a","created_at":"2026-12-03T10:04:05Z"},"policy":{"version":2,"mode":"gated"}` + extra + `}}}`)
 	}
 	for name, extra := range map[string]string{
 		"another word":   `,"credentials":"SENTINELword"`,

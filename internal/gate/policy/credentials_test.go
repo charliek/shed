@@ -10,7 +10,7 @@ import (
 const testPH = "shedgate_abcdefghijklmnopqrstuvwxyz234567"
 
 func credPolicy(creds string) string {
-	return `{"version":1,"mode":"gated","allow":[{"host":"api.example.test"}],"credentials":` + creds + `}`
+	return `{"version":2,"mode":"gated","sets":["s"],"allow":[{"host":"api.example.test","sets":[0]}],"credentials":` + creds + `}`
 }
 
 func TestParseCredentials(t *testing.T) {
@@ -121,9 +121,9 @@ func TestCredentialRefusals(t *testing.T) {
 func TestCredentialsMemberExact(t *testing.T) {
 	one := `[{"name":"c","placeholder":"` + testPH + `","rules":[]}]`
 	for name, doc := range map[string]string{
-		"twice":      `{"version":1,"mode":"gated","allow":[],"credentials":[],"credentials":` + one + `}`,
-		"case":       `{"version":1,"mode":"gated","allow":[],"Credentials":` + one + `}`,
-		"both cases": `{"version":1,"mode":"gated","allow":[],"credentials":[],"CREDENTIALS":` + one + `}`,
+		"twice":      `{"version":2,"mode":"gated","allow":[],"credentials":[],"credentials":` + one + `}`,
+		"case":       `{"version":2,"mode":"gated","allow":[],"Credentials":` + one + `}`,
+		"both cases": `{"version":2,"mode":"gated","allow":[],"credentials":[],"CREDENTIALS":` + one + `}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(doc))
@@ -140,7 +140,7 @@ func TestCredentialsMemberExact(t *testing.T) {
 // The Go form is validated the same (Validate): a policy built in Go with
 // bad credentials is refused.
 func TestValidateCredentials(t *testing.T) {
-	p := &Policy{Version: 1, Mode: ModeGated, Credentials: []Credential{{Name: "c", Placeholder: testPH,
+	p := &Policy{Version: Version, Mode: ModeGated, Credentials: []Credential{{Name: "c", Placeholder: testPH,
 		Rules: []CredentialRule{{Host: "api.example.test", Header: "Proxy-Authorization", Scheme: "bearer"}}}}}
 	if err := p.Validate(); err == nil {
 		t.Fatal("a Proxy- header passed Validate")

@@ -250,7 +250,7 @@ func buildTestState(id, gen uint64, sheds []control.StateShed) (*control.BuiltSt
 	for _, s := range sheds {
 		st := gate.ShedState{
 			Identity: gate.ShedIdentity{Name: s.Shed.Name, CreatedAt: s.Shed.CreatedAt},
-			Policy:   json.RawMessage(`{"version":1,"mode":"gated","audit":false,"allow":[]}`),
+			Policy:   json.RawMessage(`{"version":2,"mode":"gated","audit":false,"allow":[]}`),
 		}
 		if g := s.Gate; g != nil {
 			raw, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Credentials: g.Credentials})
