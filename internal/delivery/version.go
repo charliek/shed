@@ -7,8 +7,9 @@ import (
 
 // The stream's version (contract v3, section 3a, "The version"): a machine
 // source names the versions it speaks in one X-Shed-Delivery-Versions line
-// when it opens its stream; the server answers version 3 when that line is well formed and
-// names 3, and version 2 otherwise.
+// when it opens its stream; the server opens the stream when that line is
+// well formed and names 3, and refuses it otherwise (426
+// DELIVERY_VERSION_UNSUPPORTED): version 3 is the only version it speaks.
 
 // MaxVersionsBytes bounds the X-Shed-Delivery-Versions value.
 const MaxVersionsBytes = 64
@@ -17,42 +18,30 @@ const MaxVersionsBytes = 64
 // to 3 digits, no leading zero, separated by commas, no space.
 var versionsRe = regexp.MustCompile(`^[1-9][0-9]{0,2}(,[1-9][0-9]{0,2}){0,15}$`)
 
-// NegotiateVersion is the version of a stream opened with values, the
-// X-Shed-Delivery-Versions header lines of its request: VersionGate when
-// there is exactly one line, at most MaxVersionsBytes, in the grammar, with
-// no number named twice, naming 3 (numbers this server does not know are
-// ignored); Version for anything else (no line, an empty one, two lines, a
-// malformed one, or one without 3).
-func NegotiateVersion(values []string) int {
+// NegotiateVersion reports whether a stream opened with values, the
+// X-Shed-Delivery-Versions header lines of its request, speaks version 3:
+// exactly one line, at most MaxVersionsBytes, in the grammar, with no
+// number named twice, naming 3 (numbers this server does not know are
+// ignored). Anything else (no line, an empty one, two lines, a malformed
+// one, or one without 3) is a source this server cannot answer.
+func NegotiateVersion(values []string) bool {
 	if len(values) != 1 {
-		return Version
+		return false
 	}
 	v := values[0]
 	if len(v) > MaxVersionsBytes || !versionsRe.MatchString(v) {
-		return Version
+		return false
 	}
 	seen := map[string]bool{}
-	gate := false
+	three := false
 	for _, n := range strings.Split(v, ",") {
 		if seen[n] {
-			return Version
+			return false
 		}
 		seen[n] = true
 		if n == "3" {
-			gate = true
+			three = true
 		}
 	}
-	if gate {
-		return VersionGate
-	}
-	return Version
-}
-
-// versionOf is the version a request is judged by: its own, VersionGate or
-// Version (a nil request, or one built with no version, is version 2).
-func versionOf(req *Request) int {
-	if req != nil && req.Version == VersionGate {
-		return VersionGate
-	}
-	return Version
+	return three
 }

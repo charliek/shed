@@ -900,8 +900,8 @@ func TestRemoteGateCredentialIsAPlaceholder(t *testing.T) {
 		t.Fatalf("%d requests to the account service, want the create's and the provision's", len(reqs))
 	}
 	for _, req := range reqs {
-		if req.Version != delivery.VersionGate || req.Shed.Backend != delivery.BackendRemote {
-			t.Fatalf("a request of version %d for backend %q, want version %d for %q", req.Version, req.Shed.Backend, delivery.VersionGate, delivery.BackendRemote)
+		if req.Version != delivery.Version || req.Shed.Backend != delivery.BackendRemote {
+			t.Fatalf("a request of version %d for backend %q, want version %d for %q", req.Version, req.Shed.Backend, delivery.Version, delivery.BackendRemote)
 		}
 	}
 	rec := e.storedRecord("box").Delivery

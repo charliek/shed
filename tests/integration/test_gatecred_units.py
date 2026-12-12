@@ -559,8 +559,6 @@ def test_gate_flags():
                        "uploads.github.com", "api.anthropic.com"}
     assert all(v.endswith(".example.test") for v in hm.values())
     assert "--versions" not in argv
-    v2 = GC.gate_flags("/w/token", "/w/model-key", versions="none")
-    assert v2[-2:] == ["--versions", "none"]
     with pytest.raises(ValueError):
         GC.gate_flags("token", "/w/model-key")
 

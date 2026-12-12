@@ -70,16 +70,12 @@ func renderManifest(files map[string]string) string {
 	return b.String()
 }
 
-// TestContractManifest holds each version's folder to its MANIFEST.sha256:
+// TestContractManifest holds the contract's folder to its MANIFEST.sha256:
 // every file but the manifest is listed with its SHA-256, sorted by path,
 // and nothing else is. A file added, removed or changed without its
 // manifest line fails here, as `sha256sum -c MANIFEST.sha256` would in a
 // copy.
 func TestContractManifest(t *testing.T) {
-	eachContract(t, func(t *testing.T, _ string) { checkManifest(t) })
-}
-
-func checkManifest(t *testing.T) {
 	files := contractFiles(t)
 	path := filepath.Join(contractDir, manifestName)
 	if updating() {

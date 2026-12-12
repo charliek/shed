@@ -1928,6 +1928,15 @@ const (
 	// machine id, or a stream not yet reaped). Retryable for a broker that
 	// sends a machine id; only such a broker can get it.
 	ErrSourceDuplicateStream = "SOURCE_DUPLICATE_STREAM"
+	// ErrDeliveryVersionUnsupported (426) means a delivery stream was
+	// opened without a well-formed X-Shed-Delivery-Versions list naming 3:
+	// a shed app older than v0.15, which speaks no version this server
+	// does. The message is DeliveryVersionUnsupportedMessage. Nothing of
+	// the machine is remembered.
+	ErrDeliveryVersionUnsupported = "DELIVERY_VERSION_UNSUPPORTED"
+	// DeliveryVersionUnsupportedMessage is ErrDeliveryVersionUnsupported's
+	// one fixed message.
+	DeliveryVersionUnsupportedMessage = "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"
 	// SourceIsServiceMessage is ErrSourceIsService's one fixed message.
 	SourceIsServiceMessage = "the account service is this user's credential source on this server: no machine answers here"
 	// ErrSourceRateLimited (429, with Retry-After) means the user has made

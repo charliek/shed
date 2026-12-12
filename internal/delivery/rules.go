@@ -85,12 +85,15 @@ const (
 	RuleGateValueInItem        Rule = "gate_value_in_item"
 )
 
-// RulesV2 is every rule of contract v2, in its order: the rule names of
-// v2's CONTRACT.md.
-var RulesV2 = []Rule{
+// Rules is every rule of the contract, in its order: the rule names of
+// CONTRACT.md (gate_too_many_credentials after too_many_problems, though
+// it is checked at the top level; the other gate rules after
+// bad_problem_message). It is also what a record's failure may name
+// (ValidRule).
+var Rules = []Rule{
 	RuleBodyTooLarge, RuleEchoesCredential, RuleNotJSON, RuleDuplicateMember, RuleNullValue,
 	RuleUnknownMember, RuleMissingMember, RuleWrongType, RuleUnsupportedVer,
-	RuleBadID, RuleIDMismatch, RuleTooManyItems, RuleTooManyProblems,
+	RuleBadID, RuleIDMismatch, RuleTooManyItems, RuleTooManyProblems, RuleGateTooManyCredentials,
 	RuleBadKind, RuleWrongKindMember, RuleBadName, RuleBadProvider,
 	RuleBadStage, RuleBadBase, RuleProjectBaseStage,
 	RulePathEmpty, RulePathTooLong, RulePathNotPrintable, RulePathBackslash,
@@ -102,37 +105,10 @@ var RulesV2 = []Rule{
 	RuleBadFingerprint, RuleBadTime,
 	RuleDuplicateName, RuleDuplicateTarget, RuleNestedTarget, RuleTotalTooLarge, RuleEnvTooLarge,
 	RuleBadProblemCode, RuleBadProblemMessage,
-}
-
-// RulesV3Added is the rules contract v3 adds to RulesV2, in the order its
-// table lists them after bad_problem_message (gate_too_many_credentials
-// first, though it is checked at the top level).
-var RulesV3Added = []Rule{
-	RuleGateTooManyCredentials, RuleGateBadName, RuleGateValueInvalid, RuleGateNoRules, RuleGateTooManyRules,
+	RuleGateBadName, RuleGateValueInvalid, RuleGateNoRules, RuleGateTooManyRules,
 	RuleGateBadHost, RuleGateBadHeader, RuleGateRefusedHeader, RuleGateBadScheme, RuleGateBadUsername,
 	RuleGateDuplicateName, RuleGateDuplicateValue, RuleGateNestedValue, RuleGateValueInItem,
 }
-
-// RulesV3 is every rule of contract v3, in its order: v2's with
-// gate_too_many_credentials after too_many_problems and the other gate
-// rules after bad_problem_message.
-var RulesV3 = func() []Rule {
-	var out []Rule
-	for _, r := range RulesV2 {
-		out = append(out, r)
-		switch r {
-		case RuleTooManyProblems:
-			out = append(out, RuleGateTooManyCredentials)
-		case RuleBadProblemMessage:
-			out = append(out, RulesV3Added[1:]...)
-		}
-	}
-	return out
-}()
-
-// Rules is every rule this server knows (v3's, which hold v2's): what a
-// record's failure may name (ValidRule).
-var Rules = RulesV3
 
 // ValidRule reports whether r is one of Rules.
 func ValidRule(r Rule) bool {

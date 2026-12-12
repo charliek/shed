@@ -2,14 +2,10 @@
 //! section 3). Every size is in bytes; a size of content is of the decoded
 //! bytes.
 
-/// The contract number every v2 request and answer carries: what a stream
-/// that negotiated nothing speaks.
-pub const VERSION: u32 = 2;
-/// Contract v3: a v2 answer, and gate credentials (`gate`) the server binds
-/// at the shed's gate.
-pub const VERSION_3: u32 = 3;
-/// The versions this crate reads a request of and answers in.
-pub const VERSIONS: [u32; 2] = [VERSION, VERSION_3];
+/// The contract number every request and answer carries (contract v3: an
+/// answer may hold gate credentials, `gate`, the server binds at the shed's
+/// gate). The only version this crate reads a request of and answers in.
+pub const VERSION: u32 = 3;
 
 /// The most gate credentials one answer may hold.
 pub const MAX_GATE_CREDENTIALS: usize = 64;
@@ -84,10 +80,10 @@ pub const HEADER_MACHINE_NAME: &str = "X-Shed-Machine-Name";
 /// answer): a comma list, no spaces.
 pub const HEADER_VERSIONS: &str = "X-Shed-Delivery-Versions";
 /// What a source sends in [`HEADER_VERSIONS`].
-pub const VERSIONS_OFFERED: &str = "2,3";
-/// The version a stream negotiated, on its `200`: present (and exactly `3`)
-/// on a v3 stream only. Informational: each request's own `version` is what
-/// its answer is in.
+pub const VERSIONS_OFFERED: &str = "3";
+/// The version the server gave the stream, on its `200`: exactly `3`. A
+/// source takes a stream whose `200` lacks it (a server older than v0.15)
+/// as not speaking this version, and answers nothing on it.
 pub const HEADER_VERSION: &str = "X-Shed-Delivery-Version";
 /// The one event type a stream carries.
 pub const EVENT_REQUEST: &str = "request";

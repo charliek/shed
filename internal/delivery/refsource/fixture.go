@@ -185,6 +185,9 @@ type Transcript struct {
 	Response struct {
 		Status  int               `json:"status"`
 		Headers map[string]string `json:"headers"`
+		// Body is a refused stream's body (426): the error document.
+		// Absent on a stream that opened.
+		Body json.RawMessage `json:"body,omitempty"`
 	} `json:"response"`
 	Chunks []Chunk `json:"chunks"`
 	Expect struct {

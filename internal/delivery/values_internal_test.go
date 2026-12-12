@@ -17,14 +17,22 @@ import (
 // The start and refresh requests' admission and stream choice, against the
 // internal fakes (plan 045 C3 review).
 
-// swappingPin hands out user's version 3 stream once, then replaces it
-// with a version 2 stream: a reconnect between the requester's check and
-// the source's own choice of stream.
+func valuesReq(user, shedID string, apply func(context.Context, []gatecred.Value, []string, []string) error) gatecred.ValuesRequest {
+	return gatecred.ValuesRequest{
+		Shed: gatecred.Incarnation{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+		ID:   shedID, User: user, Origin: OriginLocal, Reason: gatecred.ReasonStart, Seq: 1, Apply: apply,
+		Credentials: []gatecred.Meta{{Name: "github", Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}},
+	}
+}
+
+// swappingPin hands out user's stream once, then replaces it with another:
+// a reconnect between the requester's check and the source's own choice of
+// stream.
 type swappingPin struct {
 	*fakePin
-	mu      sync.Mutex
-	swapped bool
-	v2      *fakeStream
+	mu       sync.Mutex
+	swapped  bool
+	replaced *fakeStream
 }
 
 func (p *swappingPin) DeliveryStream(user string) (Stream, bool) {
@@ -34,61 +42,60 @@ func (p *swappingPin) DeliveryStream(user string) (Stream, bool) {
 	if ok && !p.swapped {
 		p.swapped = true
 		p.fakePin.mu.Lock()
-		p.v2 = newFakeStream()
-		p.v2.gen = p.gen
-		p.streams[user] = p.v2
+		p.replaced = newFakeStream()
+		p.replaced.gen = p.gen
+		p.streams[user] = p.replaced
 		p.fakePin.mu.Unlock()
 	}
 	return st, ok
 }
 
-func valuesReq(user, shedID string, apply func(context.Context, []gatecred.Value, []string, []string) error) gatecred.ValuesRequest {
-	return gatecred.ValuesRequest{
-		Shed: gatecred.Incarnation{Name: "box", CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
-		ID:   shedID, User: user, Origin: OriginLocal, Reason: gatecred.ReasonStart, Seq: 1, Apply: apply,
-		Credentials: []gatecred.Meta{{Name: "github", Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}},
-	}
-}
-
-// TestValuesRequestNotSentOnAReplacedV2Stream (P-B): the requester saw a
-// version 3 stream, which a version 2 one replaced before the source chose
-// its stream: nothing is offered on it, nothing enters the table, and the
-// request ends ErrNoGateSource.
-func TestValuesRequestNotSentOnAReplacedV2Stream(t *testing.T) {
+// TestValuesRequestOnAReplacedStream (kept from version 2's P-B test): the
+// requester saw one stream, which another replaced before the source chose
+// its stream. Every stream is of version 3 and can carry gate credentials,
+// so the request goes out on the stream that holds the user now, never on
+// the one replaced, and is not ErrNoGateSource.
+func TestValuesRequestOnAReplacedStream(t *testing.T) {
 	fp := newFakePin()
 	st := fp.connect("ada")
-	st.version = VersionGate
 	pin := &swappingPin{fakePin: fp}
-	// A short wait: without the check, the request offered on the version
-	// 2 stream fails this test at its deadline, not a minute later.
-	svc := NewService(pin, time.Second)
+	svc := NewService(pin, time.Minute)
 	shed := shedFor("box")
 	r := NewValuesRequester(svc, func(string) (RequestShed, error) { return shed, nil })
-	err := r.RequestValues(context.Background(), valuesReq("ada", shed.ID, func(context.Context, []gatecred.Value, []string, []string) error {
-		t.Error("applied")
-		return nil
-	}))
-	if !errors.Is(err, ErrNoGateSource) {
-		t.Fatalf("err = %v, want ErrNoGateSource", err)
-	}
-	if pin.v2 == nil {
-		t.Fatal("the stream was not replaced: the test proves nothing")
-	}
-	for _, s := range []*fakeStream{st, pin.v2} {
-		select {
-		case o := <-s.out:
-			t.Fatalf("offered %s", o.Line)
-		default:
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- r.RequestValues(ctx, valuesReq("ada", shed.ID, func(context.Context, []gatecred.Value, []string, []string) error {
+			t.Error("applied")
+			return nil
+		}))
+	}()
+	var replaced *fakeStream
+	deadline := time.After(5 * time.Second)
+	for replaced == nil {
+		pin.mu.Lock()
+		replaced = pin.replaced
+		pin.mu.Unlock()
+		if replaced == nil {
+			select {
+			case <-deadline:
+				t.Fatal("the stream was not replaced: the test proves nothing")
+			case <-time.After(time.Millisecond):
+			}
 		}
 	}
-	svc.table.mu.Lock()
-	n := len(svc.table.entries)
-	svc.table.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("%d entries in the table", n)
+	o := replaced.next(t)
+	if !strings.Contains(string(o.Line), `"version":3`) || !strings.Contains(string(o.Line), `"reason":"start"`) {
+		t.Fatalf("offered %s", o.Line)
 	}
-	if sheds, users := svc.admission.inFlight("ada"); sheds != 0 || users != 0 {
-		t.Fatalf("slots held: %d sheds, %d of the user's", sheds, users)
+	select {
+	case o := <-st.out:
+		t.Fatalf("offered on the replaced stream: %s", o.Line)
+	default:
+	}
+	cancel()
+	if err := <-done; err == nil || errors.Is(err, ErrNoGateSource) {
+		t.Fatalf("err = %v, want the request's own end, not ErrNoGateSource", err)
 	}
 }
 
@@ -98,7 +105,6 @@ func TestValuesRequestNotSentOnAReplacedV2Stream(t *testing.T) {
 func TestProvisionDuringUnansweredStart(t *testing.T) {
 	pin := newFakePin()
 	st := pin.connect("ada")
-	st.version = VersionGate
 	svc := NewService(pin, time.Minute)
 	shed := shedFor("box")
 	r := NewValuesRequester(svc, func(string) (RequestShed, error) { return shed, nil })
@@ -139,7 +145,6 @@ func TestProvisionDuringUnansweredStart(t *testing.T) {
 func TestValuesRequestReleasesItsSlotBeforeApply(t *testing.T) {
 	pin := newFakePin()
 	st := pin.connect("ada")
-	st.version = VersionGate
 	svc := NewService(pin, time.Minute)
 	shed := shedFor("box")
 	r := NewValuesRequester(svc, func(string) (RequestShed, error) { return shed, nil })
@@ -178,7 +183,6 @@ func TestValuesRequestsNeverStarveAProvision(t *testing.T) {
 	const burst = 12
 	pin := newFakePin()
 	st := pin.connect("ada")
-	st.version = VersionGate
 	svc := NewService(pin, 5*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -279,7 +283,6 @@ func TestValuesRequestsNeverStarveAProvision(t *testing.T) {
 func TestValuesRequestDroppedAtFinalDispatch(t *testing.T) {
 	pin := newFakePin()
 	st := pin.connect("ada")
-	st.version = VersionGate
 	svc := NewService(pin, time.Minute)
 	shed := shedFor("box")
 	r := NewValuesRequester(svc, func(string) (RequestShed, error) { return shed, nil })
@@ -471,7 +474,7 @@ func TestHostedValuesRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			reqs := h.requests()
-			if len(reqs) != 1 || reqs[0].Version != VersionGate || string(reqs[0].Reason) != reason || reqs[0].Shed.ID != shed.ID || reqs[0].User != "ada" {
+			if len(reqs) != 1 || reqs[0].Version != Version || string(reqs[0].Reason) != reason || reqs[0].Shed.ID != shed.ID || reqs[0].User != "ada" {
 				t.Fatalf("requests %+v", reqs)
 			}
 			if len(got) != 1 || !slices.Equal(valueNames(got[0].values), []string{"github", "model"}) ||

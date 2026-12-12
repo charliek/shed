@@ -375,11 +375,13 @@ async fn open_server() -> OpenServer {
                 seen.lock().unwrap().push(head);
                 if stream {
                     // The delivery stream is admitted, as a server admits it: a 200
-                    // event stream with its id, held open until the client leaves.
+                    // event stream with its id and version 3, held open until the
+                    // client leaves.
                     let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{}: {:032x}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{}: {:032x}\r\n{}: 3\r\nConnection: close\r\n\r\n",
                         shed_source::delivery::HEADER_STREAM,
-                        0xab01
+                        0xab01,
+                        shed_source::delivery::HEADER_VERSION
                     );
                     if sock.write_all(reply.as_bytes()).await.is_err() {
                         return;

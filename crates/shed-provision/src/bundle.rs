@@ -17,7 +17,7 @@
 //! fingerprinted; problems past sixteen are dropped. The answer is then
 //! encoded and parsed against the request, as the server will.
 //!
-//! Gate credentials (contract v3) are settled last ([`build_answer`]),
+//! Gate credentials are settled last ([`build_answer`]),
 //! failing closed (R0): every value a provider read for the gate is
 //! protected whether or not it was bound, and whether or not the delivery
 //! asked that provider: one its `only` leaves out still protects what its
@@ -31,12 +31,9 @@
 //! copies, even when the file changes meanwhile. Each credential is held to
 //! the contract's rules before it is sent (P5(a)(b)); one that breaks a rule
 //! is not sent, two of one value (or one inside the other) are both not sent,
-//! and every item holding a value not sent is left out. On a v2 request (an
-//! older server, or a stream whose header was stripped) there is no gate:
-//! every item holding any such value is left out, with a `missing_input`
-//! problem, so a value meant for the gate never reaches a shed through a v2
-//! answer. On v3 the server is simulated per item, and an item it could not
-//! put its placeholder in is left out too. Every problem is redacted after
+//! and every item holding a value not sent is left out. The server is then
+//! simulated per item, and an item it could not put its placeholder in is
+//! left out too. Every problem is redacted after
 //! the cap, and a last look at the answer as the server would write it
 //! sends an empty answer instead of one that still holds a value.
 
@@ -56,7 +53,7 @@ use crate::gate::{
 };
 use crate::limits::{
     HOME_DIR, MAX_ENV_FILE_BYTES, MAX_FILE_BYTES, MAX_GATE_CREDENTIALS, MAX_ITEMS, MAX_PROBLEMS,
-    MAX_TOTAL_FILE_BYTES, MAX_VALUE_BYTES, MIN_GATE_VALUE_BYTES, VERSION_3,
+    MAX_TOTAL_FILE_BYTES, MAX_VALUE_BYTES, MIN_GATE_VALUE_BYTES, VERSION,
 };
 use crate::provider::{Context, Draft, GitSection, Provider};
 use crate::reader::{OnceReader, Reader};
@@ -91,9 +88,9 @@ pub struct Preview {
     pub problems: Vec<Problem>,
     /// Each provider asked, and what came of it.
     pub providers: Vec<ProviderReport>,
-    /// What is held at the gate rather than delivered (v3): each credential
-    /// by name and the hosts it may go to, never its value. Absent when
-    /// nothing is held there (and always on v2, which has no gate).
+    /// What is held at the gate rather than delivered: each credential by
+    /// name and the hosts it may go to, never its value. Absent when nothing
+    /// is held there.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gate: Vec<PreviewGate>,
 }
@@ -252,7 +249,6 @@ pub fn build_answer_noted(
     let assembled = assemble(&ctx, providers, reader, key);
     let mut problems: Vec<Problem> = notes.into_iter().take(MAX_NOTES).collect();
     let settled = settle_gate(
-        request.version,
         assembled.items,
         assembled.gate,
         assembled.protected,
@@ -269,7 +265,7 @@ pub fn build_answer_noted(
         .collect();
     let (answer, guard) = guarded(
         Answer {
-            version: request.version,
+            version: VERSION,
             id: request.id.clone(),
             items: settled.items,
             problems,
@@ -396,8 +392,8 @@ struct SettledGate {
     values: Values,
 }
 
-/// The values an answer is held to: those it sends in `gate` (`kept`, v3
-/// only) and every other one read for the gate (`withheld`).
+/// The values an answer is held to: those it sends in `gate` (`kept`) and
+/// every other one read for the gate (`withheld`).
 #[derive(Default)]
 struct Values {
     kept: Vec<String>,
@@ -770,8 +766,7 @@ fn eligible_gate(
 }
 
 /// Settles the gate credentials `bound` and the values `protected` against
-/// the answer's `items`, for a request of `version`, with `room` problems
-/// to say what became of them.
+/// the answer's `items`, with `room` problems to say what became of them.
 ///
 /// Each credential is held to the contract's rules (P5(a)(b)) before it is
 /// sent, and one that breaks one is not sent, with a problem: first each
@@ -780,17 +775,15 @@ fn eligible_gate(
 /// placeholder with no value), with one problem naming both; then a name
 /// another kept credential has; then any past the 64th.
 ///
-/// On v3 the credentials kept are sent in `gate`. Every other value read
-/// for the gate is withheld: on v2 all of them. An item holding a withheld
-/// value in any form the source searches for is left out. On v3 the server
-/// is then simulated: each kept value is replaced by a stand-in of the
+/// The credentials kept are sent in `gate`. Every other value read for the
+/// gate is withheld. An item holding a withheld value in any form the source
+/// searches for is left out. The server is then simulated: each kept value is replaced by a stand-in of the
 /// placeholder's length, and an item that still holds a kept value in any
 /// form or place, or that breaks its size rule, is left out; then, while
 /// the files' total or the env file is over its limit, the largest file or
 /// env item is. Each item left out has a `missing_input` problem (one for
 /// the rest past what fits).
 fn settle_gate(
-    version: u32,
     items: Vec<Item>,
     bound: Vec<(String, GateCredential)>,
     protected: Protected,
@@ -801,9 +794,7 @@ fn settle_gate(
         read.add(c.value.clone());
     }
     let all: Vec<&[u8]> = read.values().iter().map(|v| v.as_bytes()).collect();
-    let (kept, cred_problems) = eligible_gate(bound, &all);
-    let v3 = version >= VERSION_3;
-    let gate = if v3 { kept } else { Vec::new() };
+    let (gate, cred_problems) = eligible_gate(bound, &all);
     let values = Values {
         kept: gate.iter().map(|c| c.value.clone()).collect(),
         withheld: read
@@ -819,15 +810,9 @@ fn settle_gate(
         problem(
             provider,
             ProblemCode::MissingInput,
-            &if v3 {
-                format!(
-                    "{item} was left out: it holds a value meant for the gate, which the server could not replace there"
-                )
-            } else {
-                format!(
-                    "{item} was left out: it holds a value bound at the gate, and this request (delivery v2) has no gate"
-                )
-            },
+            &format!(
+                "{item} was left out: it holds a value meant for the gate, which the server could not replace there"
+            ),
         )
     };
     let mut item_problems: Vec<Problem> = Vec::new();
@@ -840,7 +825,7 @@ fn settle_gate(
             left.push(it);
         }
     }
-    if v3 && !values.kept.is_empty() {
+    if !values.kept.is_empty() {
         left = simulated(left, &values, |it| item_problems.push(item_problem(it)));
     }
     let cred_problems = capped(cred_problems, room / 2, |n| {
@@ -876,7 +861,7 @@ fn sent_holds(st: &Substituted, values: &[&[u8]]) -> bool {
     !st.sent.is_empty() && source_holds_shallow(&st.sent, values)
 }
 
-/// The server simulated on `items` (v3, review item 7): each kept value
+/// The server simulated on `items` (review item 7): each kept value
 /// replaced by a stand-in of the placeholder's length, each text in one
 /// pass as the server does it; an item whose text that breaks (two
 /// occurrences sharing a byte, or a form in a view not exactly one), that
@@ -1420,7 +1405,7 @@ mod tests {
 
     fn request(extra: &str) -> Request {
         let body = format!(
-            "{{\"version\":2,\"id\":\"0123456789abcdef0123456789abcdef\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3\",\"backend\":\"firecracker\"{extra}}}}}"
+            "{{\"version\":3,\"id\":\"0123456789abcdef0123456789abcdef\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3\",\"backend\":\"firecracker\"{extra}}}}}"
         );
         parse_request(body.as_bytes()).unwrap()
     }
@@ -1910,15 +1895,9 @@ mod tests {
         assert_eq!(r.run(&Command::new("gh", ["auth"])), Err(RunError::Failed));
     }
 
-    // ---- gate credentials (contract v3) ----
+    // ---- gate credentials ----
 
     const SENTINEL: &str = "SENTINELgate0123456789abcdefXYZ";
-
-    fn v3_request() -> Request {
-        let mut r = repo_request();
-        r.version = 3;
-        r
-    }
 
     fn gate(name: &str, value: &str, host: &str) -> crate::gate::GateCredential {
         crate::gate::GateCredential {
@@ -1967,12 +1946,12 @@ mod tests {
         source_holds(&b.answer.to_json(), value.as_bytes())
     }
 
-    /// P1(b): the same providers answered as v2 and as v3. On v2 every item
-    /// holding the value, in any form and from any provider, is left out
-    /// with a `missing_input` problem, and the answer's bytes hold the value
-    /// in no form; on v3 the credential goes in `gate` and the items stay.
+    /// P1(b): the credential goes in `gate` and the raw item holding its
+    /// value stays (the server puts the placeholder in it); every item
+    /// holding the value in a form the server does not replace, from any
+    /// provider, is left out with a `missing_input` problem.
     #[test]
-    fn a_v2_request_never_carries_a_gate_value() {
+    fn a_gate_value_goes_only_where_the_server_replaces_it() {
         use base64::Engine as _;
         let hosts = format!("github.com:\n    oauth_token: {SENTINEL}\n");
         let github = binding(
@@ -1998,39 +1977,26 @@ mod tests {
         );
         let providers: [&dyn Provider; 3] = [&github, &plugin, &files];
 
-        let v2 = build(&providers, &repo_request());
-        assert_eq!(v2.answer.version, 2);
-        assert!(!holds(&v2, SENTINEL), "the v2 answer holds the value");
-        assert!(v2.answer.gate.is_empty());
-        assert!(!String::from_utf8(v2.answer.to_json())
-            .unwrap()
-            .contains("\"gate\""));
-        assert_eq!(names(&v2), vec!["vault.plain"]);
-        let left_out: Vec<(&str, ProblemCode)> = codes(&v2);
+        let b = build(&providers, &repo_request());
+        assert_eq!(b.answer.version, 3);
+        assert_eq!(names(&b), vec!["github", "vault.plain"]);
+        assert_eq!(b.answer.gate.len(), 1);
+        let left_out: Vec<(&str, ProblemCode)> = codes(&b);
         assert_eq!(
             left_out,
             vec![
-                ("github", ProblemCode::MissingInput),
                 ("vault", ProblemCode::MissingInput),
                 ("files", ProblemCode::MissingInput),
             ]
         );
-        assert!(v2.answer.problems[0]
-            .message
-            .starts_with("github was left out"));
-        assert!(v2.preview.items.iter().all(|i| i.name == "vault.plain"));
-
-        // v3: the raw item stays (the server puts the placeholder in it).
-        let github_only: [&dyn Provider; 1] = [&github];
-        let v3 = build(&github_only, &v3_request());
-        assert_eq!(v3.answer.version, 3);
-        assert_eq!(names(&v3), vec!["github"]);
-        assert_eq!(v3.answer.gate.len(), 1);
-        assert!(v3.answer.problems.is_empty());
-        let text = String::from_utf8(v3.answer.to_json()).unwrap();
+        let text = String::from_utf8(b.answer.to_json()).unwrap();
         assert!(text.contains("\"gate\":[{\"name\":\"github\""), "{text}");
-        let v2 = build(&github_only, &repo_request());
-        assert!(!holds(&v2, SENTINEL) && v2.answer.items.is_empty());
+        let judged = crate::answer::judge_answer(
+            &b.answer.to_json(),
+            &repo_request(),
+            &std::collections::BTreeMap::new(),
+        );
+        assert!(judged.is_ok(), "{judged:?}");
     }
 
     /// More items left out than problems fit: the answer still holds no
@@ -2040,11 +2006,18 @@ mod tests {
         let many: Vec<Draft> = (0..20)
             .map(|i| env(&format!("keys.e{i}"), &format!("E{i:02}"), SENTINEL))
             .collect();
-        let keys = binding(
-            "keys",
-            many,
-            vec![gate("key", SENTINEL, "api.example.test")],
-        );
+        // Read for the gate and not sent: every item holding it is left out.
+        let mut protected = Protected::default();
+        protected.add(SENTINEL);
+        let keys = Toy {
+            name: "keys",
+            only: None,
+            c: Contribution {
+                items: many,
+                protected,
+                ..Contribution::default()
+            },
+        };
         let noisy = Toy {
             name: "noisy",
             only: None,
@@ -2087,7 +2060,7 @@ mod tests {
                 gate("ok", "another-value-entirely", "d.example.test"),
             ],
         );
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         // `ok` and `inner` are both out (one is inside the other); the second
         // `ok`, of another value, is then the only one of its name.
         let gate: Vec<(&str, &str)> = b
@@ -2124,8 +2097,7 @@ mod tests {
 
     /// Review item 4: two credentials of one value (or one inside the
     /// other) are never merged: both are not sent, one problem names both
-    /// (names only), and every item holding either value stays out, on v3
-    /// and v2.
+    /// (names only), and every item holding either value stays out.
     #[test]
     fn equal_and_nested_values_are_both_refused_never_merged() {
         let p = binding(
@@ -2141,32 +2113,30 @@ mod tests {
                 gate("c-key", &SENTINEL[3..22], "other.example.test"),
             ],
         );
-        for req in [v3_request(), repo_request()] {
-            let b = build(&[&p], &req);
-            assert!(b.answer.gate.is_empty(), "v{}", req.version);
-            assert_eq!(names(&b), vec!["api-keys.other"]);
-            assert!(!holds(&b, SENTINEL) && !holds(&b, &SENTINEL[3..22]));
-            let messages: Vec<&str> = b
-                .answer
-                .problems
-                .iter()
-                .map(|p| p.message.as_str())
-                .collect();
-            assert!(
-                messages[0].starts_with("gate credentials a-key and b-key were not sent"),
-                "{messages:?}"
-            );
-            assert!(
-                messages[1].starts_with("gate credentials a-key and c-key were not sent"),
-                "{messages:?}"
-            );
-            assert_eq!(messages.len(), 4, "{messages:?}");
-        }
+        let b = build(&[&p], &repo_request());
+        assert!(b.answer.gate.is_empty());
+        assert_eq!(names(&b), vec!["api-keys.other"]);
+        assert!(!holds(&b, SENTINEL) && !holds(&b, &SENTINEL[3..22]));
+        let messages: Vec<&str> = b
+            .answer
+            .problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect();
+        assert!(
+            messages[0].starts_with("gate credentials a-key and b-key were not sent"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[1].starts_with("gate credentials a-key and c-key were not sent"),
+            "{messages:?}"
+        );
+        assert_eq!(messages.len(), 4, "{messages:?}");
     }
 
     /// C4 r6 item 4: every earlier value a later one nests is out, not only
     /// the first: X, Y (unrelated), then one holding both leaves no
-    /// credential, and no item holding any of them goes, on v3 and v2.
+    /// credential, and no item holding any of them goes.
     #[test]
     fn a_three_way_conflict_leaves_no_credential() {
         let x = "XvalueAAAAAAAAAAAAAA";
@@ -2186,12 +2156,10 @@ mod tests {
                 gate("both-key", &both, "both.example.test"),
             ],
         );
-        for req in [v3_request(), repo_request()] {
-            let b = build(&[&p], &req);
-            assert!(b.answer.gate.is_empty(), "v{}", req.version);
-            assert_eq!(names(&b), vec!["api-keys.other"], "v{}", req.version);
-            assert!(!holds(&b, x) && !holds(&b, y), "v{}", req.version);
-        }
+        let b = build(&[&p], &repo_request());
+        assert!(b.answer.gate.is_empty());
+        assert_eq!(names(&b), vec!["api-keys.other"]);
+        assert!(!holds(&b, x) && !holds(&b, y));
     }
 
     /// C4 r6 item 5: the last look's short scan reads a problem's code as
@@ -2200,7 +2168,7 @@ mod tests {
     /// so: a local note in the preview, never in the answer.
     #[test]
     fn the_last_fallback_is_said_locally_and_holds_only_the_id() {
-        let req = v3_request();
+        let req = repo_request();
         // A short value equal to a problem code: the code is read too.
         let values = Values {
             kept: Vec::new(),
@@ -2292,7 +2260,7 @@ mod tests {
 
     /// R0: a value a provider read for the gate and protected, bound or not,
     /// never reaches the shed: every item holding it, from any provider, is
-    /// left out on v2 and on v3, and no problem holds it.
+    /// left out, and no problem holds it.
     #[test]
     fn a_protected_value_never_goes_bound_or_not() {
         use base64::Engine as _;
@@ -2330,22 +2298,19 @@ mod tests {
             "files",
             vec![content("files.wrapped", "wrapped.b64", wrapped.as_bytes())],
         );
-        for req in [v3_request(), repo_request()] {
-            let b = build(&[&reader, &other], &req);
-            assert_eq!(names(&b), vec!["api-keys.plain"], "v{}", req.version);
-            assert!(b.answer.gate.is_empty());
-            assert!(!holds(&b, SENTINEL), "v{}", req.version);
-            assert!(!String::from_utf8(b.answer.to_json())
-                .unwrap()
-                .contains("SENTINEL"));
-        }
+        let b = build(&[&reader, &other], &repo_request());
+        assert_eq!(names(&b), vec!["api-keys.plain"]);
+        assert!(b.answer.gate.is_empty());
+        assert!(!holds(&b, SENTINEL));
+        assert!(!String::from_utf8(b.answer.to_json())
+            .unwrap()
+            .contains("SENTINEL"));
     }
 
     /// Review item 2: a value written literally in a file's content as
     /// sent (its base64) is found, though the decoded content does not hold
-    /// it: on v2 the item stays out; on v3 too, since the server, finding it
-    /// there after it has put its placeholders in, would refuse the whole
-    /// answer.
+    /// it: the item stays out, since the server, finding it there after it
+    /// has put its placeholders in, would refuse the whole answer.
     #[test]
     fn a_value_in_the_content_as_written_is_found() {
         // The base64 of "ABCDEFGHIJKL" is this value.
@@ -2358,24 +2323,22 @@ mod tests {
             ],
             vec![gate("v", value, "api.example.test")],
         );
-        let v2 = build(&[&p], &repo_request());
-        assert!(names(&v2).is_empty(), "{:?}", names(&v2));
-        let v3 = build(&[&p], &v3_request());
-        assert_eq!(names(&v3), vec!["keys.v"]);
+        let b = build(&[&p], &repo_request());
+        assert_eq!(names(&b), vec!["keys.v"]);
         let judged = crate::answer::judge_answer(
-            &v3.answer.to_json(),
-            &v3_request(),
+            &b.answer.to_json(),
+            &repo_request(),
             &std::collections::BTreeMap::new(),
         );
         assert!(judged.is_ok(), "{judged:?}");
     }
 
-    /// Review item 7: on v3 the server is simulated per item: an item that
+    /// Review item 7: the server is simulated per item: an item that
     /// holds a kept value in a form the server does not replace (base64 in
     /// a docker config), or grows past its size rule when the placeholder
     /// goes in, is left out, and the rest goes, accepted by the judge.
     #[test]
-    fn an_item_the_server_could_not_replace_is_left_out_on_v3() {
+    fn an_item_the_server_could_not_replace_is_left_out() {
         use base64::Engine as _;
         let hosts = format!("github.com:\n    oauth_token: {SENTINEL}\n");
         let docker = format!(
@@ -2395,7 +2358,7 @@ mod tests {
             ],
             vec![gate("github", SENTINEL, "api.github.com")],
         );
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         assert_eq!(names(&b), vec!["github", "github.name"]);
         assert_eq!(b.answer.gate.len(), 1);
         let left: Vec<&str> = b
@@ -2412,7 +2375,7 @@ mod tests {
         assert!(left[1].starts_with("github.big was left out"), "{left:?}");
         let judged = crate::answer::judge_answer(
             &b.answer.to_json(),
-            &v3_request(),
+            &repo_request(),
             &std::collections::BTreeMap::new(),
         );
         assert!(judged.is_ok(), "{judged:?}");
@@ -2439,7 +2402,7 @@ mod tests {
             items,
             vec![gate("key", SENTINEL, "api.example.test")],
         );
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         let dropped: Vec<&str> = b
             .answer
             .problems
@@ -2456,7 +2419,7 @@ mod tests {
         assert!(env_file_size(&written) <= MAX_ENV_FILE_BYTES);
         let judged = crate::answer::judge_answer(
             &b.answer.to_json(),
-            &v3_request(),
+            &repo_request(),
             &std::collections::BTreeMap::new(),
         );
         assert!(judged.is_ok(), "{judged:?}");
@@ -2470,11 +2433,18 @@ mod tests {
         let many: Vec<Draft> = (0..20)
             .map(|i| env(&format!("keys.e{i}"), &format!("E{i:02}"), SENTINEL))
             .collect();
-        let keys = binding(
-            "keys",
-            many,
-            vec![gate("key", SENTINEL, "api.example.test")],
-        );
+        // Read for the gate and not sent: every item holding it is left out.
+        let mut protected = Protected::default();
+        protected.add(SENTINEL);
+        let keys = Toy {
+            name: "keys",
+            only: None,
+            c: Contribution {
+                items: many,
+                protected,
+                ..Contribution::default()
+            },
+        };
         let notes = vec![
             Problem {
                 provider: "desktop".into(),
@@ -2563,7 +2533,7 @@ mod tests {
             assert_eq!(redacted(given.clone(), &values), want, "{given:?}");
         }
 
-        // Items left out on v2 name their provider only when it is valid.
+        // Items left out name their provider only when it is valid.
         let item = |provider: &str| Item {
             name: "keys.e".into(),
             provider: provider.into(),
@@ -2577,7 +2547,6 @@ mod tests {
         let mut protected = Protected::default();
         protected.add(SENTINEL);
         let settled = settle_gate(
-            crate::limits::VERSION,
             vec![item("keys"), item("Keys")],
             Vec::new(),
             protected,
@@ -2597,8 +2566,8 @@ mod tests {
             ]
         );
 
-        // Built for a v2 request: the problem's code is missing_input in
-        // its place, and the answer holds the value nowhere.
+        // Built: the problem's code is missing_input in its place, and no
+        // problem holds the value (the answer holds it in `gate` only).
         let noisy = Toy {
             name: "noisy",
             only: None,
@@ -2627,7 +2596,7 @@ mod tests {
                 ("noisy", ProblemCode::Unreadable, "last"),
             ]
         );
-        assert!(!holds(&b, SENTINEL));
+        assert_eq!(b.answer.gate.len(), 1);
     }
 
     /// Review item 3: the last look before sending. An answer that still
@@ -2636,7 +2605,7 @@ mod tests {
     /// problem goes in its place.
     #[test]
     fn the_last_look_sends_nothing_that_holds_a_value() {
-        let req = v3_request();
+        let req = repo_request();
         let values = Values {
             kept: vec!["kept-value-0123456789".into()],
             withheld: vec![SENTINEL.into()],
@@ -2690,7 +2659,7 @@ mod tests {
         }
     }
 
-    /// Round 4 (the one pass): on v3 an item whose text the server's
+    /// Round 4 (the one pass): an item whose text the server's
     /// substitution would break (two kept values overlapping, one overlapping
     /// itself, or one overlapping another's form in a view) is left out with
     /// the fixed problem, never sending it; so is one where a placeholder's
@@ -2725,7 +2694,7 @@ mod tests {
                 gate("prefix", prefix, "e.example.test"),
             ],
         );
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         assert_eq!(names(&b), vec!["keys.side"]);
         assert_eq!(b.answer.gate.len(), 5);
         let left: Vec<&str> = b
@@ -2747,13 +2716,13 @@ mod tests {
                     .ends_with("which the server could not replace there")));
         let judged = crate::answer::judge_answer(
             &b.answer.to_json(),
-            &v3_request(),
+            &repo_request(),
             &std::collections::BTreeMap::new(),
         );
         assert!(judged.is_ok(), "{judged:?}");
 
         // The last look: a broken text is never sent.
-        let req = v3_request();
+        let req = repo_request();
         let values = Values {
             kept: vec![one.into(), two.into()],
             withheld: Vec::new(),
@@ -2799,7 +2768,7 @@ mod tests {
                 ..Contribution::default()
             },
         };
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         let gate_names: Vec<&str> = b.answer.gate.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(gate_names, vec!["other"]);
         assert_eq!(names(&b), vec!["keys.o"]);
@@ -2814,7 +2783,7 @@ mod tests {
         assert!(!holds(&b, SENTINEL) && !holds(&b, lower));
         let judged = crate::answer::judge_answer(
             &b.answer.to_json(),
-            &v3_request(),
+            &repo_request(),
             &std::collections::BTreeMap::new(),
         );
         assert!(judged.is_ok(), "{judged:?}");
@@ -2828,7 +2797,7 @@ mod tests {
                 gate("other", lower, "api.example.test"),
             ],
         );
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         let gate_names: Vec<&str> = b.answer.gate.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(gate_names, vec!["other"]);
         assert!(names(&b).is_empty());
@@ -2845,13 +2814,13 @@ mod tests {
         assert!(words.iter().all(|m| !m.contains(lower)), "{words:?}");
         let judged = crate::answer::judge_answer(
             &b.answer.to_json(),
-            &v3_request(),
+            &repo_request(),
             &std::collections::BTreeMap::new(),
         );
         assert!(judged.is_ok(), "{judged:?}");
     }
 
-    /// Review item 6: formatting a built v3 answer, its contribution or its
+    /// Review item 6: formatting a built answer, its contribution or its
     /// items never shows a value.
     #[test]
     fn a_built_answer_debug_shows_no_value() {
@@ -2864,7 +2833,7 @@ mod tests {
             ],
             vec![gate("github", SENTINEL, "api.github.com")],
         );
-        let b = build(&[&p], &v3_request());
+        let b = build(&[&p], &repo_request());
         assert_eq!(b.answer.items.len(), 2);
         // A derived Debug would print the content as decimal bytes, which
         // no search for "SENTINEL" finds: the length-only form is asserted.
@@ -2883,7 +2852,7 @@ mod tests {
         }
     }
 
-    /// No problem carries a gate value, sent or not, on either version.
+    /// No problem carries a gate value, sent or not.
     #[test]
     fn a_problem_never_carries_a_gate_value() {
         let p = Toy {
@@ -2898,24 +2867,14 @@ mod tests {
                 ..Contribution::default()
             },
         };
-        for req in [repo_request(), v3_request()] {
-            let b = build(&[&p], &req);
-            let json = b.answer.to_json();
-            let problems: Vec<u8> = b
-                .answer
-                .problems
-                .iter()
-                .flat_map(|p| p.message.bytes())
-                .collect();
-            assert!(
-                !holds_value(&problems, SENTINEL.as_bytes()),
-                "v{}",
-                req.version
-            );
-            assert!(b.answer.problems[0].message.contains("left out"));
-            if req.version == 2 {
-                assert!(!holds_value(&json, SENTINEL.as_bytes()));
-            }
-        }
+        let b = build(&[&p], &repo_request());
+        let problems: Vec<u8> = b
+            .answer
+            .problems
+            .iter()
+            .flat_map(|p| p.message.bytes())
+            .collect();
+        assert!(!holds_value(&problems, SENTINEL.as_bytes()));
+        assert!(b.answer.problems[0].message.contains("left out"));
     }
 }

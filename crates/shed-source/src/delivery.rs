@@ -1,11 +1,13 @@
 //! The delivery stream client (plan 039 §3.1 and §3.7, commit 2): one machine source's
-//! side of the provision contract's transport (`tests/provision-contract/v2/CONTRACT.md`,
+//! side of the provision contract's transport (`tests/provision-contract/v3/CONTRACT.md`,
 //! section 3) against one shed-server.
 //!
 //! * `GET /api/delivery/requests` with the machine headers and the credential the
 //!   [`StreamCredentials`] provide (the credentials-scope client certificate on an `mtls`
 //!   server; nothing on an open one), held open; its `X-Shed-Delivery-Stream` id is kept
-//!   for the stream's life.
+//!   for the stream's life. The `GET` offers delivery version 3 alone; a `200` without
+//!   `X-Shed-Delivery-Version: 3` (a server older than v0.15) is closed at once with
+//!   nothing answered, and a `426` is refused, both as [`ErrorClass::VersionUnsupported`].
 //! * Each `request` event is read with `shed_provision`'s framing
 //!   ([`shed_provision::stream::EventReader`], [`shed_provision::stream::read_event`]) and
 //!   handed to the caller's [`Answerer`]; its answer is posted to
@@ -91,7 +93,8 @@ pub const HEADER_MACHINE_ID: &str = "X-Shed-Machine-Id";
 pub const HEADER_MACHINE_NAME: &str = "X-Shed-Machine-Name";
 /// The versions this machine speaks, sent on the stream's `GET` only.
 pub const HEADER_VERSIONS: &str = shed_provision::limits::HEADER_VERSIONS;
-/// The version the server gave the stream, on its `200` (exactly `3` on a v3 stream).
+/// The version the server gave the stream, on its `200`: exactly `3`, or the stream is
+/// not one this machine answers on ([`stream_confirmed`]).
 pub const HEADER_VERSION: &str = shed_provision::limits::HEADER_VERSION;
 /// The provider name of the client's own problems.
 pub const CLIENT_PROVIDER: &str = "delivery";
@@ -380,6 +383,11 @@ pub enum ErrorClass {
     Unsupported,
     /// `503`: delivery is not running on the server.
     Unavailable,
+    /// The server and this machine speak no delivery version in common: a `426` (the
+    /// server does not speak version 3: it is newer than this app), or a `200` without
+    /// `X-Shed-Delivery-Version: 3` (a server older than v0.15), closed at once with
+    /// nothing answered.
+    VersionUnsupported,
     /// Any other status.
     BadStatus,
     /// The stream broke the contract's framing or named no valid stream id.
@@ -406,6 +414,7 @@ pub const KNOWN_CODES: &[&str] = &[
     "SOURCE_NOT_BOUND",
     "SOURCE_DUPLICATE_STREAM",
     "SOURCE_IS_SERVICE",
+    "DELIVERY_VERSION_UNSUPPORTED",
     "DELIVERY_DISABLED",
     "INTERNAL_ERROR",
     "INVALID_REQUEST",
@@ -468,10 +477,6 @@ pub struct StreamStatus {
     pub dropped: u64,
     /// Re-checks made while settled on the account service.
     pub service_checks: u64,
-    /// The delivery version the last stream the server admitted was given (`3` when its
-    /// `200` said exactly `X-Shed-Delivery-Version: 3`, else `2`); `0` before one.
-    /// Informational: every answer is in its own request's version.
-    pub version: u32,
     /// The last wake asked for ([`crate::tasks::SourceTasks::restart`]); not shown.
     #[serde(skip)]
     pub wake_asked: u64,
@@ -706,71 +711,21 @@ fn transport(
         .map_err(|e| e.to_string())
 }
 
-/// One open stream: its id, the version the server gave it, its transport (and so its
-/// certificate), and the signal an answer raises to end it (a `401`).
+/// One open stream: its id, its transport (and so its certificate), and the signal an
+/// answer raises to end it (a `401`).
 #[derive(Clone)]
 struct OpenStream {
     id: String,
-    version: u32,
     http: reqwest::Client,
     end: Arc<watch::Sender<bool>>,
 }
 
-/// The version a stream's `200` gives it (P-B): v3 when it carries exactly one
-/// `X-Shed-Delivery-Version` and that is exactly `3`; anything else is v2.
-pub fn stream_version(headers: &reqwest::header::HeaderMap) -> u32 {
+/// Whether a stream's `200` confirms delivery version 3 (P-B): exactly one
+/// `X-Shed-Delivery-Version`, and that exactly `3`. A stream it does not confirm (a server
+/// older than v0.15) is closed at once, nothing answered on it.
+pub fn stream_confirmed(headers: &reqwest::header::HeaderMap) -> bool {
     let mut all = headers.get_all(HEADER_VERSION).iter();
-    match (all.next(), all.next()) {
-        (Some(v), None) if v.as_bytes() == b"3" => shed_provision::limits::VERSION_3,
-        _ => shed_provision::limits::VERSION,
-    }
-}
-
-/// Whether an answer to a request of `request_version`, on a stream of `stream_version`
-/// (what its `200`'s echo said, [`stream_version`]), may send gate credentials: only when
-/// both are version 3 (CONTRACT.md §3a: a source takes a stream as version 3 if and only
-/// if its `200` carries the echo; on any other it sends no gate credential's value). The
-/// reference source's rule.
-pub fn gate_confirmed(request_version: u32, stream_version: u32) -> bool {
-    let v3 = shed_provision::limits::VERSION_3;
-    request_version >= v3 && stream_version >= v3
-}
-
-/// The problem of an answer that held gate credentials on a stream whose echo did not
-/// say 3: nothing it held was sent.
-pub const UNCONFIRMED_GATE: &str =
-    "the stream did not confirm delivery v3, so the answer held values meant for the gate and was not sent";
-
-/// `answer` as it may go for `request` on a stream of `stream_version`: in the request's
-/// own version label, whatever the stream negotiated, and with gate credentials only when
-/// [`gate_confirmed`]. An answer in another version (a builder's bug: its items may hold
-/// values meant for the gate) is replaced by one with no item and a problem, and so is
-/// one holding gate credentials on a stream not confirmed as v3, so nothing it holds is
-/// sent.
-pub fn in_request_version(request: &Request, stream_version: u32, answer: Answer) -> Answer {
-    let gate_ok = gate_confirmed(request.version, stream_version);
-    if answer.version == request.version
-        && answer.id == request.id
-        && (gate_ok || answer.gate.is_empty())
-    {
-        return answer;
-    }
-    let (code, message) = if answer.version == request.version && answer.id == request.id {
-        (shed_provision::ProblemCode::MissingInput, UNCONFIRMED_GATE)
-    } else {
-        (
-            shed_provision::ProblemCode::Unreadable,
-            "the answer was not built for this request's version and was not sent",
-        )
-    };
-    Answer::empty(
-        request,
-        vec![shed_provision::Problem {
-            provider: CLIENT_PROVIDER.to_string(),
-            code,
-            message: message.to_string(),
-        }],
-    )
+    matches!((all.next(), all.next()), (Some(v), None) if v.as_bytes() == b"3")
 }
 
 /// The delivery stream client for one server.
@@ -1117,8 +1072,8 @@ impl DeliveryClient {
             Ok(h) => h,
             Err(_) => return StreamEnd::refused(ErrorClass::Config),
         };
-        // The versions this machine speaks go on the stream's GET only (never on an
-        // answer): a server that knows none of them gives the stream v2.
+        // The version this machine speaks goes on the stream's GET only (never on an
+        // answer): a server that does not speak it refuses the stream (426).
         let req = self.with_machine(
             http.get(format!("{}{STREAM_PATH}", self.base_url))
                 .header(reqwest::header::ACCEPT, "text/event-stream")
@@ -1163,10 +1118,22 @@ impl DeliveryClient {
         let Some(stream_id) = stream_id else {
             return StreamEnd::refused(ErrorClass::Protocol);
         };
+        // A server older than v0.15 gives every stream a 200 and sends it version 2
+        // requests, which this machine no longer answers: the stream is closed at once,
+        // before any of it is read. The server admitted it, so the reconnect is a
+        // stream's (with its backoff), not a refused presentation's.
+        if !stream_confirmed(resp.headers()) {
+            return StreamEnd {
+                class: Some(ErrorClass::VersionUnsupported),
+                admitted: true,
+                held: Duration::ZERO,
+                retry_after: None,
+                renewed: false,
+            };
+        }
         let (end_tx, mut end_rx) = watch::channel(false);
         let open = OpenStream {
             id: stream_id,
-            version: stream_version(resp.headers()),
             http,
             end: Arc::new(end_tx),
         };
@@ -1175,7 +1142,6 @@ impl DeliveryClient {
         let seen = wake.as_mut().map(|w| *w.borrow_and_update()).unwrap_or(0);
         bump(status, |s| {
             s.streams += 1;
-            s.version = open.version;
             s.wake_done = s.wake_done.max(s.wake_attempt).max(seen);
         });
         let opened = Instant::now();
@@ -1284,19 +1250,6 @@ impl DeliveryClient {
     ) {
         let id = request.id.clone();
         let deadline = shed_provision::parse_time(&request.deadline);
-        // The request's own version is what its answer is labelled (the stream's is only
-        // what the server said of it): kept, to hold the answer to it.
-        let asked = request.clone();
-        // A v3 request on a stream whose echo did not say 3 is built as v2 is, so the
-        // builder sends no gate credential and leaves out each item holding one's value
-        // with a `missing_input` problem (CONTRACT.md §3a); its answer then takes back
-        // the request's label.
-        let downgraded = asked.version >= shed_provision::limits::VERSION_3
-            && !gate_confirmed(asked.version, open.version);
-        let mut request = request;
-        if downgraded {
-            request.version = shed_provision::limits::VERSION;
-        }
         let answer = tokio::select! {
             _ = alive.wait_for(|v| !*v) => None,
             a = answerer.answer(&self.server, request) => Some(a),
@@ -1310,12 +1263,7 @@ impl DeliveryClient {
             None => return drop_with(AnswerOutcome::DroppedStreamEnded),
             // The answerer chose not to answer.
             Some(None) => return,
-            Some(Some(mut a)) => {
-                if downgraded && a.version == shed_provision::limits::VERSION && a.gate.is_empty() {
-                    a.version = asked.version;
-                }
-                a
-            }
+            Some(Some(a)) => a,
         };
         if !*alive.borrow() {
             return drop_with(AnswerOutcome::DroppedStreamEnded);
@@ -1323,7 +1271,6 @@ impl DeliveryClient {
         if deadline.is_some_and(|d| crate::time::now_unix() >= d) {
             return drop_with(AnswerOutcome::DroppedDeadline);
         }
-        let answer = in_request_version(&asked, open.version, answer);
         let outcome = self.post(&open, &id, answer.to_json()).await;
         bump(&status, |s| match outcome {
             AnswerOutcome::Accepted | AnswerOutcome::AlreadyAnswered => s.answered += 1,
@@ -1395,6 +1342,7 @@ pub fn classify_refusal(status: u16, body: &[u8]) -> ErrorClass {
         (429, _) => ErrorClass::RateLimited,
         (404, _) => ErrorClass::Unsupported,
         (503, _) => ErrorClass::Unavailable,
+        (426, _) => ErrorClass::VersionUnsupported,
         _ => ErrorClass::BadStatus,
     }
 }

@@ -42,15 +42,15 @@ type node struct {
 	b       bool
 	members []member // an object's members, in document order
 	elems   []*node  // an array's elements
-	// known is an object's vocabulary (its document's version's), for its
-	// refusals' locations; nil is version 2's.
+	// known is an object's vocabulary (its document's), for its refusals'
+	// locations; nil is knownNames.
 	known map[string]bool
 }
 
-// vocabulary is n's known names (knownNamesFor).
+// vocabulary is n's known names.
 func (n *node) vocabulary() map[string]bool {
 	if n.known == nil {
-		return knownNamesV2
+		return knownNames
 	}
 	return n.known
 }
@@ -78,11 +78,11 @@ func (n *node) get(name string) *node {
 // (duplicate_member) or null (null_value), whichever comes first in the
 // text. Member names compare after unescaping.
 func parseDocument(body []byte) (*node, *Refusal) {
-	return parseDocumentIn(body, knownNamesV2)
+	return parseDocumentIn(body, knownNames)
 }
 
 // parseDocumentIn is parseDocument with the vocabulary its refusals'
-// locations use (knownNamesFor).
+// locations use (knownNames, or knownAnswerNames).
 func parseDocumentIn(body []byte, known map[string]bool) (*node, *Refusal) {
 	if !utf8.Valid(body) {
 		return nil, refuse(RuleNotJSON, "")
@@ -221,17 +221,16 @@ func buildTree(body []byte, known map[string]bool) (*node, *Refusal, error) {
 	return root, first, nil
 }
 
-// knownNames are the member names the contract defines, by version. A
-// refusal's location names only these: any other name is a source's own
-// text, which could be anything, so it is written *. The vocabulary is the
-// version's own: version 2's is unchanged by version 3, so a version 3 name
-// (gate, rules, host, ...) in a version 2 answer is written * there, as it
-// always was. Every document but an answer (a request, a record, a
-// lifecycle line) defines no version 3 name, and is read with version 2's.
+// knownNames are the member names the contract defines. A refusal's
+// location names only these: any other name is a source's own text, which
+// could be anything, so it is written *. An answer's vocabulary
+// (knownAnswerNames) holds its gate member's names too; every other
+// document (a request, a record, a lifecycle line) defines none of them,
+// and is read with knownNames.
 var (
-	knownNamesV2 = nameSet(answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
+	knownNames = nameSet(answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
 		recordMembers, StepNames, stepMembers, lastMembers, failureMembers, sourceMembers, rItemMembers)
-	knownNamesV3 = nameSet(answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
+	knownAnswerNames = nameSet(answerMembers, itemAll, problemMembers, requestMembers, shedMembers, repoMembers,
 		recordMembers, StepNames, stepMembers, lastMembers, failureMembers, sourceMembers, rItemMembers,
 		gateAnswerMembers, gateMembers, gateRuleMembers)
 )
@@ -245,14 +244,6 @@ func nameSet(lists ...[]string) map[string]bool {
 		}
 	}
 	return m
-}
-
-// knownNamesFor is version's vocabulary (VersionGate's, or version 2's).
-func knownNamesFor(version int) map[string]bool {
-	if version == VersionGate {
-		return knownNamesV3
-	}
-	return knownNamesV2
 }
 
 // safeName is name when known (the vocabulary) holds it, else *.

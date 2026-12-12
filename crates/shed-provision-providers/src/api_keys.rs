@@ -12,10 +12,8 @@
 //! On a machine, each `[[api-keys.gate]]` entry binds its variable's value
 //! (its first in the env files) at the shed's gate as the gate credential
 //! named by [`gate_credential_name`](crate::settings::gate_credential_name)
-//! (plan 045), through [`crate::gate::bind_env_value`]: on a v3 request the
-//! server puts a placeholder wherever the value is (the env item, craze's
-//! file); on
-//! a v2 request every item holding it is left out (the builder sees to it).
+//! (plan 045), through [`crate::gate::bind_env_value`]: the server puts a
+//! placeholder wherever the value is (the env item, craze's file).
 //! A variable in none of the env files binds nothing and is a
 //! `missing_input` problem. `build`, which an account service shares, binds
 //! nothing.

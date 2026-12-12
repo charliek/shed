@@ -64,7 +64,6 @@ func TestWireGateValues(t *testing.T) {
 		src := deliverytest.NewSource()
 		svc := delivery.NewService(src, 5*time.Second)
 		src.Attach(svc)
-		src.SetVersion("alice", delivery.VersionGate)
 		src.Set("alice", deliverytest.Answer, func(req *delivery.Request) []byte {
 			return deliverytest.GateAnswerOf(req.ID, nil, nil, nil, []deliverytest.GateCred{{Name: "github", Value: value,
 				Rules: []deliverytest.GateRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}})
@@ -92,7 +91,7 @@ func TestWireGateValues(t *testing.T) {
 		m.Held(sh, nil)
 		m.Wait()
 		reqs := src.Requests()
-		if len(reqs) != 1 || reqs[0].Reason != delivery.ReasonRefresh || reqs[0].User != "alice" || reqs[0].Shed.Name != "box" || reqs[0].Version != delivery.VersionGate {
+		if len(reqs) != 1 || reqs[0].Reason != delivery.ReasonRefresh || reqs[0].User != "alice" || reqs[0].Shed.Name != "box" || reqs[0].Version != delivery.Version {
 			t.Fatalf("requests at the source: %+v", reqs)
 		}
 		if len(asked) != 1 || asked[0] != "box" {
@@ -167,7 +166,6 @@ func TestWireBackend(t *testing.T) {
 	src := deliverytest.NewSource()
 	svc := delivery.NewService(src, 5*time.Second)
 	src.Attach(svc)
-	src.SetVersion("alice", delivery.VersionGate)
 	src.Set("alice", deliverytest.Answer, func(req *delivery.Request) []byte {
 		return deliverytest.GateAnswerOf(req.ID, nil, nil, nil, []deliverytest.GateCred{{Name: "github", Value: value,
 			Rules: []deliverytest.GateRule{{Host: "api.example.test", Header: "Authorization", Scheme: "bearer"}}}})
@@ -245,7 +243,6 @@ func TestRefreshBurstLoadsEveryShed(t *testing.T) {
 	src := deliverytest.NewSource()
 	svc := delivery.NewService(src, 5*time.Second)
 	src.Attach(svc)
-	src.SetVersion("alice", delivery.VersionGate)
 	src.Set("alice", deliverytest.Answer, func(req *delivery.Request) []byte {
 		time.Sleep(50 * time.Millisecond)
 		return deliverytest.GateAnswerOf(req.ID, nil, nil, nil, []deliverytest.GateCred{{Name: "github", Value: value,

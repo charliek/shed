@@ -24,8 +24,8 @@ import (
 	"github.com/charliek/shed/internal/delivery"
 )
 
-// v2 is the version 2 contract, from this package's directory.
-var v2 = filepath.Join("..", "..", "..", "tests", "provision-contract", "v2")
+// v3 is the contract, from this package's directory.
+var v3 = filepath.Join("..", "..", "..", "tests", "provision-contract", "v3")
 
 const (
 	testMachine  = "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b"
@@ -34,7 +34,7 @@ const (
 
 func transcript(t *testing.T, name string) *Transcript {
 	t.Helper()
-	tr, err := LoadTranscript(filepath.Join(v2, "fixtures", "stream", name+".json"))
+	tr, err := LoadTranscript(filepath.Join(v3, "fixtures", "stream", name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func transcript(t *testing.T, name string) *Transcript {
 
 func answerFixture(t *testing.T, rel string) *AnswerFixture {
 	t.Helper()
-	f, err := LoadAnswerFixture(filepath.Join(v2, "fixtures", "answers", filepath.FromSlash(rel)+".json"))
+	f, err := LoadAnswerFixture(filepath.Join(v3, "fixtures", "answers", filepath.FromSlash(rel)+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +137,11 @@ func (f *fakeServer) stream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(k, v)
 	}
 	w.WriteHeader(f.tr.Response.Status)
+	if f.tr.Response.Body != nil {
+		// A refused stream: its body, and nothing else.
+		_, _ = w.Write(f.tr.Response.Body)
+		return
+	}
 	fl := w.(http.Flusher)
 	fl.Flush()
 	start := time.Now()

@@ -76,7 +76,7 @@ def _stream(mock, machine_id: str, name: str):
     c = _conn(mock)
     c.request("GET", "/api/delivery/requests",
               headers={MACHINE_ID_HEADER: machine_id, MACHINE_NAME_HEADER: name,
-                       "Accept": "text/event-stream"})
+                       "Accept": "text/event-stream", "X-Shed-Delivery-Versions": "2,3"})
     return c, c.getresponse()
 
 
@@ -94,7 +94,7 @@ def _read_request(resp) -> dict:
 
 def _answer(mock, machine_id: str, rid: str, stream: str) -> tuple[int, dict]:
     c = _conn(mock)
-    c.request("POST", f"/api/delivery/requests/{rid}", body=b'{"version":2,"items":[]}',
+    c.request("POST", f"/api/delivery/requests/{rid}", body=b'{"version":3,"items":[]}',
               headers={MACHINE_ID_HEADER: machine_id, MACHINE_NAME_HEADER: "m",
                        DELIVERY_STREAM_HEADER: stream, "Content-Type": "application/json"})
     r = c.getresponse()

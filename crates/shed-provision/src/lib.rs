@@ -1,7 +1,6 @@
 //! # shed-provision
 //!
-//! The source side of the provision contract (`tests/provision-contract/v2/`,
-//! and `v3/`: v2 with gate credentials, negotiated per stream):
+//! The source side of the provision contract (`tests/provision-contract/v3/`):
 //! when a shed is created or provisioned, shed-server asks the person's
 //! source for the files and environment variables the shed should hold, and
 //! the source answers with items.
@@ -10,7 +9,7 @@
 //!   server's Go implementation rule for rule and in the same order:
 //!   [`parse_request`], [`parse_answer`] (and [`Answer::to_json`],
 //!   [`Answer::validate`]), [`parse_record`], with the rule names in
-//!   [`Rule`]. The reader of `tests/provision-contract/v2/` runs in this
+//!   [`Rule`]. The reader of `tests/provision-contract/v3/` runs in this
 //!   crate's tests.
 //! - The stream's framing: [`stream::EventReader`] and [`stream::read_event`].
 //! - Building an answer: the [`Provider`] and [`Reader`] traits, the
@@ -76,7 +75,7 @@ pub use record::{
     SourceMachine, State, Step, StepReason, StepState, Steps, STEP_NAMES,
 };
 pub use request::{parse_request, Backend, Reason, Request, RequestRepo, RequestShed};
-pub use rules::{answer_rules, Refusal, Rule, ANSWER_RULES, ANSWER_RULES_V2, RECORD_RULES};
+pub use rules::{answer_rules, Refusal, Rule, ANSWER_RULES, RECORD_RULES};
 pub use text::{
     check_path, check_value, check_variable, format_time, has_control, parse_time, printable,
     printable_char, refused_home_target, refused_variable, unicode_version, valid_fingerprint,

@@ -211,7 +211,7 @@ func TestHostedRefreshAppliesTheAnswer(t *testing.T) {
 	h := newHostedEnv(t)
 	h.ask(answerWith(gateOf("github", "model")))
 	calls := h.stub.calls()
-	if len(calls) != 1 || calls[0].Version != delivery.VersionGate || calls[0].Reason != delivery.ReasonRefresh || calls[0].User != "alice" || calls[0].Shed.ID != "id1" {
+	if len(calls) != 1 || calls[0].Version != delivery.Version || calls[0].Reason != delivery.ReasonRefresh || calls[0].User != "alice" || calls[0].Shed.ID != "id1" {
 		t.Fatalf("calls %+v", calls)
 	}
 	if got := h.states(); got != [2]string{held, held} {
@@ -544,7 +544,6 @@ func TestDeadlineWhileApplyWaitsIsFailed(t *testing.T) {
 				src := deliverytest.NewSource()
 				svc := delivery.NewService(src, time.Minute)
 				src.Attach(svc)
-				src.SetVersion("alice", delivery.VersionGate)
 				src.Set("alice", deliverytest.Answer, func(req *delivery.Request) []byte { return answer(req.ID) })
 				e.m.SetRequester(delivery.NewValuesRequester(svc, func(name string) (delivery.RequestShed, error) {
 					return delivery.RequestShed{Name: name, ID: "id1", Backend: delivery.BackendFirecracker}, nil

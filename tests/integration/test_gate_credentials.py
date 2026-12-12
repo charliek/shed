@@ -66,9 +66,9 @@ Cases:
 4. O2: an open, an isolated and a none shed get placeholders and the notice
    naming each credential and the mode; the guest holds no value. An
    unreadable `/api/info` or a mode not offered fails.
-5. Criterion 10: a v2-only source (`--versions none`) gives no gate
-   credential: the items are left out with `missing_input`; the guest holds
-   no value.
+5. Criterion 10 (A13): a shed app that sends no versions header is refused
+   `426 DELIVERY_VERSION_UNSUPPORTED` (a direct GET with the machine
+   headers), and `GET /api/sources` remembers no such machine.
 6. M12 (only with `SHED_GATECRED_NEGATIVE_CONTROL=substitution`): the
    full flow working and the search in a gated shed (no value, each
    placeholder at its delivery path), then a gated shed on the server
@@ -139,6 +139,7 @@ from typing import Callable, Optional, Sequence
 
 import pytest
 
+from fixtures import busclient
 from fixtures import gatecred as GC
 
 from fixtures import delivery as dl
@@ -343,10 +344,10 @@ class Sut:
 
     # -- the source ------------------------------------------------------------
 
-    def start_source(self, *, versions: Optional[str] = None, label: str = "source") -> dl.RefSource:
+    def start_source(self, *, label: str = "source") -> dl.RefSource:
         self.stop_source()
         try:
-            self.source = self.setup.start(gate=True, versions=versions, label=label)
+            self.source = self.setup.start(gate=True, label=label)
         except AssertionError as e:
             pytest.fail(self.safe(str(e)))
         return self.source
@@ -1207,33 +1208,30 @@ def _check_not_gated(s: Sut, mode: str) -> None:
         s.delete(name)
 
 
-# --- 5. criterion 10: a v2-only source -----------------------------------------------------
+# --- 5. criterion 10: a desktop that speaks no version 3 ---------------------------------
+
+OLD_DESKTOP_MESSAGE = "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"
 
 
-def test_v2_source_gives_no_gate_credential(sut):
+def test_old_desktop_is_refused(sut):
+    """Criterion 10 (A13): a shed app older than v0.15 opens its stream with no
+    `X-Shed-Delivery-Versions`. The server speaks version 3 only, so the GET is
+    refused `426 DELIVERY_VERSION_UNSUPPORTED` before it opens, and nothing of
+    the machine is remembered (`GET /api/sources` lists no such machine)."""
     s = sut
-    name = f"itest-gc-v2-{uuid.uuid4().hex[:6]}"
-    s.start_source(versions="none", label="v2")
-    try:
-        s.create(name, "gated")
-        status, body = s.alice.api().request("GET", f"/api/sheds/{name}")
-        rec = (body or {}).get("delivery") if status == 200 and isinstance(body, dict) else None
-        if not isinstance(rec, dict):
-            pytest.fail(f"GET {name}: {status}: no delivery record")
-        codes = GC.problem_codes(rec)
-        if "missing_input" not in codes:
-            pytest.fail(f"the v2 answer's problems are {codes}: the items carrying a value at the gate were not "
-                        f"left out with missing_input (P1(b))")
-        got = GC.gate_states(s.show(name))
-        if got:
-            pytest.fail(f"a v2 source gave {name} gate credentials: {sorted(got)}")
-        res = s.search(name)
-        if s.value_hits(res):
-            pytest.fail(f"a value is in the shed a v2 source answered for: {res.summary(GC.CREDENTIALS)}")
-        # The shed stays (stopped) for the last sweep of its gate audit.
-        s.cli("stop", name, timeout=300)
-    finally:
-        s.start_source()
+    api = s.alice.api()
+    ident = f"old-desktop-{uuid.uuid4().hex[:8]}"
+    headers = busclient.machine_headers(ident)
+    status, body, _ = api.request_full("GET", "/api/delivery/requests", timeout=30, headers=headers)
+    if status != 426:
+        pytest.fail(f"GET /api/delivery/requests with no versions header: {status} {s.safe(repr(body))[:300]}, want 426")
+    err = (body or {}).get("error") or {}
+    if err.get("code") != "DELIVERY_VERSION_UNSUPPORTED" or err.get("message") != OLD_DESKTOP_MESSAGE:
+        pytest.fail(f"the 426's error is {s.safe(repr(err))[:300]}, want DELIVERY_VERSION_UNSUPPORTED and "
+                    f"{OLD_DESKTOP_MESSAGE!r}")
+    view = busclient.sources(api)
+    if headers[busclient.MACHINE_ID_HEADER] in busclient.known_ids(view):
+        pytest.fail(f"GET /api/sources lists the refused machine: {s.safe(repr(view))[:400]}")
 
 
 # --- 7. P6, criteria 11 and 13: the server's own environment, the shorthand, the owner --------

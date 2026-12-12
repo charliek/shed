@@ -17,7 +17,7 @@ import (
 const subID = "0123456789abcdef0123456789abcdef"
 
 func subReq() *Request {
-	return &Request{Version: VersionGate, ID: subID, Reason: ReasonCreate, Deadline: "2026-11-23T10:00:30Z", User: "ada",
+	return &Request{Version: Version, ID: subID, Reason: ReasonCreate, Deadline: "2026-11-23T10:00:30Z", User: "ada",
 		Shed: RequestShed{Name: "widgets", ID: "q6c3g4ymb5m2dkxwe7kyz5hhzu", Backend: BackendFirecracker, ProjectDir: "/home/shed/widgets"}}
 }
 

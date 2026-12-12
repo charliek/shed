@@ -9,26 +9,8 @@ import (
 // contractRoot is tests/provision-contract/ from this package's directory.
 const contractRoot = "../../tests/provision-contract"
 
-// contractVersions are the contract's versions in force, each a folder
-// under contractRoot.
-var contractVersions = []string{"v2", "v3"}
-
-// contractDir is the contract folder the helpers read: v2 unless a test
-// runs eachContract, which points it at each version in turn. No test of
-// this package runs in parallel, so switching it is safe.
-var contractDir = filepath.Join(contractRoot, "v2")
-
-// eachContract runs fn once per contract version, as a subtest named by
-// the version, with contractDir pointing at its folder.
-func eachContract(t *testing.T, fn func(t *testing.T, version string)) {
-	t.Helper()
-	saved := contractDir
-	defer func() { contractDir = saved }()
-	for _, v := range contractVersions {
-		contractDir = filepath.Join(contractRoot, v)
-		t.Run(v, func(t *testing.T) { fn(t, v) })
-	}
-}
+// contractDir is the contract's folder: version 3, the only one in force.
+var contractDir = filepath.Join(contractRoot, "v3")
 
 // updating reports whether this run records values instead of checking
 // them: UPDATE_CONTRACT=1 rewrites the manifest.

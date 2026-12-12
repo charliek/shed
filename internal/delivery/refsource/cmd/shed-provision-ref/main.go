@@ -12,8 +12,7 @@
 //	                   [--silent] [--delay <duration>] [--twice]
 //	                   [--second-connection] [--answer-machine-id <hex>]
 //	                   [--answer-cert <pem> --answer-key <pem>] [--once]
-//	                   [--versions <list>|none] [--versions-twice]
-//	                   [--answer-version <n>] [--gate-on-v2]
+//	                   [--answer-version <n>]
 //	                   [--answer-reasons <csv>]
 //	                   [--gate-github-token-file <file>] [--gate-github-login <login>]
 //	                   [--gate-model-key-file <file>] [--gate-model-variable <name>]
@@ -30,19 +29,13 @@
 // --second-connection sends a stream id that is not the stream's. Each is
 // one thing a server must refuse with not_stream_owner.
 //
-// It opens the stream with X-Shed-Delivery-Versions: 2,3 (--versions
-// changes the list, or with none sends no header; --versions-twice sends
-// it twice) and answers each request in its version: on a version 3
-// stream, the canned gate credentials go out with the items (the --items
-// file's gate member, and the built-in GitHub token and model key read
-// from --gate-github-token-file and --gate-model-key-file, at hosts
-// --gate-host-map can move); on version 2 every item and problem that
-// holds a gate value, in any of the leftover rule's views and forms, is
-// left out, with a missing_input problem in its place, and a canned answer
-// it cannot read for certain (a duplicate member name, a member that is
-// an object or a list, a null list) is not sent (it reports the answer's
-// error and exits 2), unless --gate-on-v2 sends everything (the negative
-// control).
+// It opens the stream with X-Shed-Delivery-Versions: 2,3, as a v0.15 or
+// v0.16 shed app does, closes a stream whose 200 does not say
+// X-Shed-Delivery-Version: 3, and answers each request in its version: the
+// canned gate credentials go out with the items (the --items file's gate
+// member, and the built-in GitHub token and model key read from
+// --gate-github-token-file and --gate-model-key-file, at hosts
+// --gate-host-map can move).
 // --answer-version writes another version into each answer;
 // --answer-reasons answers only the reasons listed. It follows no
 // redirect (nor reads its Location), closes a stream whose
@@ -79,8 +72,7 @@ const usage = `usage: shed-provision-ref --server <url> [--cert <pem> --key <pem
                           [--silent] [--delay <duration>] [--twice]
                           [--second-connection] [--answer-machine-id <hex>]
                           [--answer-cert <pem> --answer-key <pem>] [--once]
-                          [--versions <list>|none] [--versions-twice]
-                          [--answer-version <n>] [--gate-on-v2]
+                          [--answer-version <n>]
                           [--answer-reasons <csv>]
                           [--gate-github-token-file <file>] [--gate-github-login <login>]
                           [--gate-model-key-file <file>] [--gate-model-variable <name>]
@@ -124,10 +116,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	answerKey := fs.String("answer-key", "", "the answer certificate's private key (PEM)")
 	once := fs.Bool("once", false, "exit when the first stream ends")
 	render := fs.String("render-fixture", "", "print this answer fixture's body (for the fixtures' request id) and exit")
-	versions := fs.String("versions", "2,3", "the X-Shed-Delivery-Versions header to open the stream with, sent as it is; none sends no header")
-	versionsTwice := fs.Bool("versions-twice", false, "send the X-Shed-Delivery-Versions header twice")
 	answerVersion := fs.String("answer-version", "", "write this as every answer's version (default: the request's)")
-	gateOnV2 := fs.Bool("gate-on-v2", false, "send the gate member and every item on a version 2 request too (the negative control)")
 	answerReasons := fs.String("answer-reasons", "create,provision,start,refresh", "the request reasons to answer, comma-separated; others are left unanswered")
 	githubTokenFile := fs.String("gate-github-token-file", "", "a file holding a GitHub token to deliver at the gate (hosts.yml, the git credential helper, the GitHub hosts)")
 	githubLogin := fs.String("gate-github-login", refsource.DefaultGitHubLogin, "the GitHub login hosts.yml and the Basic rules name")
@@ -168,10 +157,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Delay:            *delay,
 		Twice:            *twice,
 		SecondConnection: *second,
-		Versions:         *versions,
-		VersionsTwice:    *versionsTwice,
 		AnswerVersion:    *answerVersion,
-		GateOnV2:         *gateOnV2,
 	}
 	if *answerReasons != "" {
 		cfg.AnswerReasons = strings.Split(*answerReasons, ",")
