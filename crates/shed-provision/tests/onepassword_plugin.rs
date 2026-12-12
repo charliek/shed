@@ -56,7 +56,7 @@ fn run(verb: &str, stdin: &[u8]) -> (Option<i32>, Vec<u8>, String) {
 
 fn request() -> shed_provision::Request {
     parse_request(
-        br#"{"version":2,"id":"0123456789abcdef0123456789abcdef","reason":"create","deadline":"2999-01-01T00:00:00Z","user":"ada","shed":{"name":"widgets","id":"q6c3","backend":"firecracker","repo":{"url":"git@git.example.test:example/widgets.git","name":"example/widgets"},"project_dir":"/home/shed/widgets"}}"#,
+        br#"{"version":3,"id":"0123456789abcdef0123456789abcdef","reason":"create","deadline":"2999-01-01T00:00:00Z","user":"ada","shed":{"name":"widgets","id":"q6c3","backend":"firecracker","repo":{"url":"git@git.example.test:example/widgets.git","name":"example/widgets"},"project_dir":"/home/shed/widgets"}}"#,
     )
     .expect("a valid request")
 }

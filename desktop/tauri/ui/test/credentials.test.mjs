@@ -77,6 +77,9 @@ import {
   whereRowOfMove,
   whereStatusOf,
   whereView,
+  streamText,
+  VERSION_UNSUPPORTED_ELSEWHERE,
+  VERSION_UNSUPPORTED_TEXT,
 } from "../dist-test/credentials.js";
 
 const DESCS = readDescriptors(JSON.parse(readFileSync(new URL("./fixtures/describe.json", import.meta.url), "utf8")));
@@ -146,6 +149,55 @@ test("a row kept while the server cannot say, and a move or stop in flight", () 
   assert.equal(noIdentity.actions[0].enabled, false);
   const refused = whereView(r, { moving: false, canUse: true, refusal: "no" });
   assert.equal(refused.error, "no");
+});
+
+test("a stream with no delivery version in common says which side to upgrade", () => {
+  const row = whereRowOf(listRow("old", "this_machine", {
+    machine: ME, stream: { state: "offline", last_error: "version_unsupported" },
+  }));
+  const v = whereView(row, { moving: false, canUse: false, refusal: null });
+  assert.equal(v.detail, VERSION_UNSUPPORTED_TEXT);
+  assert.match(v.detail, /upgrade the shed server if it is older than v0\.15/);
+  assert.match(v.detail, /otherwise upgrade this app/);
+  assert.notEqual(v.detail, streamText("offline", "bad_status"), "not the generic offline words");
+  assert.equal(streamText("offline", "bad_status"), "not connected (bad status)");
+});
+
+test("the version words show on every kind of row, not only this machine's", () => {
+  const view = (kind, extra, stream) => whereView(
+    whereRowOf(listRow("s", kind, { stream, ...extra })),
+    { moving: false, canUse: true, refusal: null });
+  const refused = { state: "offline", last_error: "version_unsupported" };
+  const Elsewhere = VERSION_UNSUPPORTED_ELSEWHERE[0].toUpperCase() + VERSION_UNSUPPORTED_ELSEWHERE.slice(1);
+  // Sol [4]: a 426 before any binding; the row is nobody's, and must not promise that
+  // this machine answers once it connects.
+  const nobody = view("nobody", {}, refused);
+  assert.equal(nobody.who, "Nobody answers here");
+  assert.equal(nobody.detail, Elsewhere);
+  assert.match(nobody.detail, /upgrade the shed server if it is older than v0\.15; otherwise upgrade this app/);
+  // A 426 while being presented settles the stream in `service`: still said.
+  const service = view("service", { url: "https://accounts.example.test" },
+    { state: "service", last_error: "version_unsupported" });
+  assert.equal(service.detail, Elsewhere);
+  const notDelivering = view("service", { url: "https://accounts.example.test", state: "not_delivering" },
+    { state: "service", last_error: "version_unsupported" });
+  assert.equal(notDelivering.detail, `It is not delivering to this server. · ${VERSION_UNSUPPORTED_ELSEWHERE}`);
+  // Another machine answers: its state stays, this machine's is added.
+  const other = view("other_machine", { machine: DESK, connected: true }, refused);
+  assert.equal(other.detail, `connected · ${VERSION_UNSUPPORTED_ELSEWHERE}`);
+  // A server older than sources (and older than v0.15): the upgrade is the server's.
+  assert.equal(view("unsupported", {}, refused).detail, Elsewhere);
+  // This machine's own row, settled in `service` by the 426, says it too.
+  const mine = view("this_machine", { machine: ME },
+    { state: "service", last_error: "version_unsupported" });
+  assert.equal(mine.detail, VERSION_UNSUPPORTED_TEXT);
+  // Not once connected, nor while stopped, nor for another error.
+  assert.equal(view("nobody", {}, { state: "connected", last_error: "version_unsupported" }).detail,
+    "The first of your machines to connect answers.");
+  assert.equal(view("other_machine", { machine: DESK, connected: true },
+    { state: "stopped", last_error: "version_unsupported" }).detail, "connected");
+  assert.equal(view("nobody", {}, { state: "offline", last_error: "bad_status" }).detail,
+    "The first of your machines to connect answers.");
 });
 
 test("a pause shows on every kind of row, and an unreachable server has its own", () => {
@@ -544,7 +596,7 @@ test("a Check's result in words, details behind it", () => {
   assert.deepEqual(r.items[0].details, { target: ".ssh/id_ed25519", kind: "file", stage: "1", mode: "0600", size: "411 B", fingerprint: "f".repeat(24) });
   assert.deepEqual(r.problems, ["GitHub: gh is not installed (unreadable)"]);
   assert.deepEqual(r.leftOut, ["envsecrets login"]);
-  // Nothing held at the gate: nothing listed (a v2 Check, or none set).
+  // Nothing held at the gate: nothing listed.
   assert.deepEqual(r.held, []);
   // F10: what is held at the gate is listed apart from what is delivered, by name and
   // hosts, and never carries a value.
@@ -560,10 +612,10 @@ test("a Check's result in words, details behind it", () => {
   assert.equal(g.items.length, 0);
   assert.equal(checkResult({ server: "mock", shed: "widgets", request: { backend: "firecracker", repo: null }, preview: {} }, DESCS).about,
     "widgets on mock · Firecracker");
-  // Which version the Check was built in, as the server's stream was given it.
+  // What the Check's version means: a Check of everything has none.
   assert.equal(r.version, "");
-  assert.match(checkResult({ server: "mock", version: 2, preview: {} }, DESCS).version, /delivery v2, no gate/);
   assert.match(checkResult({ server: "mock", version: 3, preview: {} }, DESCS).version, /delivery v3/);
+  assert.equal(checkResult({ server: "mock", version: 2, preview: {} }, DESCS).version, "");
 });
 
 test("sizes", () => {

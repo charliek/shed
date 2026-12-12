@@ -241,7 +241,7 @@ fn a_contribution_names_items_under_the_plugin_and_carries_no_detail() {
 
 fn request() -> Request {
     Request {
-        version: 2,
+        version: 3,
         id: "0123456789abcdef0123456789abcdef".into(),
         reason: Reason::Create,
         deadline: "2026-11-28T10:00:30Z".into(),

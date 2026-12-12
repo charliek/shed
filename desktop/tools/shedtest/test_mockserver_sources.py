@@ -94,7 +94,7 @@ def _read_request(resp) -> dict:
 
 def _answer(mock, machine_id: str, rid: str, stream: str) -> tuple[int, dict]:
     c = _conn(mock)
-    c.request("POST", f"/api/delivery/requests/{rid}", body=b'{"version":2,"items":[]}',
+    c.request("POST", f"/api/delivery/requests/{rid}", body=b'{"version":3,"items":[]}',
               headers={MACHINE_ID_HEADER: machine_id, MACHINE_NAME_HEADER: "m",
                        DELIVERY_STREAM_HEADER: stream, "Content-Type": "application/json"})
     r = c.getresponse()

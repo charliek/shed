@@ -15,7 +15,7 @@
 //! enabled = true
 //! gh = "/opt/homebrew/bin/gh"         # optional; default "gh" on the PATH
 //! at_gate = true                      # optional; default false: the token stays at the
-//!                                     # shed's gate (a v3 server); the shed holds a placeholder
+//!                                     # shed's gate; the shed holds a placeholder
 //!
 //! [api-keys]
 //! enabled = true
