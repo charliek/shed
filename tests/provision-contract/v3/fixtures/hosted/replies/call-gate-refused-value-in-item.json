@@ -1,0 +1,20 @@
+{
+  "name": "call-gate-refused-value-in-item",
+  "description": "A 200 whose answer leaves a gate value in an item (refuse/gate-value-in-item-content-as-written): answer_refused, rule gate_value_in_item, as on the machine transport.",
+  "request": "create-repo",
+  "calls": [
+    {
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "answer": "refuse/gate-value-in-item-content-as-written"
+    }
+  ],
+  "expect": {
+    "result": "failed",
+    "reason": "answer_refused",
+    "rule": "gate_value_in_item"
+  }
+}

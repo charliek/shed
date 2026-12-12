@@ -1,0 +1,24 @@
+{
+  "name": "call-404-no-source-on-values",
+  "description": "404 NO_SOURCE to a refresh: not_applicable, nothing for this person. On a values request the server applies an empty set: every value of the shed's gate credentials is removed.",
+  "request": "hosted-refresh",
+  "calls": [
+    {
+      "status": 404,
+      "headers": {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store"
+      },
+      "body": {
+        "error": {
+          "code": "NO_SOURCE",
+          "message": "fixed text"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "result": "not_applicable",
+    "gate": "cleared"
+  }
+}

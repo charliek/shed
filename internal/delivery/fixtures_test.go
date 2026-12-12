@@ -20,10 +20,6 @@ import (
 // contractRoot is tests/provision-contract/, from this package's directory.
 var contractRoot = filepath.Join("..", "..", "tests", "provision-contract")
 
-// v2 is the version 2 contract: the hosted source's fixtures are there
-// only.
-var v2 = filepath.Join(contractRoot, "v2")
-
 // contract is the version folder the helpers read: version 2 unless a test
 // runs eachVersion, which points it at each version in turn. No test of
 // this package runs in parallel, so switching it is safe.

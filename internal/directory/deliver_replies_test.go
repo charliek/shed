@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,14 +22,42 @@ import (
 )
 
 // The server's half of the provision contract's hosted replies
-// (tests/provision-contract/v2/fixtures/hosted/replies): every fixture is
+// (tests/provision-contract/v3/fixtures/hosted/replies): every fixture is
 // played by a local service at this package's client, through the delivery
 // service's hosted source, and the outcome is held to the fixture's
-// expectation. This is section 3b's two tables as the server classifies
-// them: the client (status, the code, the size, the echo) and the hosted
-// source (the answer rules, the id).
+// expectation. This is section 3b's tables as the server classifies them:
+// the client (status, the code, the size, the echo) and the hosted source
+// (the answer rules, the id). Version 2's copy of the replies is no longer
+// read here.
 
-var providedV2 = filepath.Join("..", "..", "tests", "provision-contract", "v2")
+// provisionContract is tests/provision-contract/ from this package's
+// directory; provided is the version whose hosted replies are played.
+var (
+	provisionContract = filepath.Join("..", "..", "tests", "provision-contract")
+	provided          = filepath.Join(provisionContract, "v3")
+)
+
+// answersOf is the answer fixtures' folder of the contract version a
+// request was sent in: an answer fixture is the body of an answer to a
+// request of its own version, so a reply answers the request the server
+// sent (version 2 until the hosted request is version 3, plan 048's H4).
+func answersOf(version int) string {
+	return filepath.Join(provisionContract, fmt.Sprintf("v%d", version), "fixtures", "answers")
+}
+
+// pendingV3 are the replies that need the server to send the hosted source
+// a version 3 request (an answer of version 3, gate credentials, a values
+// request), which it does not yet: each is parsed and named here, and
+// skipped by name. Plan 048's H4 sends version 3 and empties the list.
+var pendingV3 = []string{
+	"call-403-insufficient-scope-on-values",
+	"call-404-no-source-on-values",
+	"call-gate-accepted",
+	"call-gate-on-values-request-with-items",
+	"call-gate-refused-value-in-item",
+	"call-values-without-gate",
+	"call-version-2-answer",
+}
 
 // hostedReply is one reply of a fixture.
 type hostedReply struct {
@@ -51,6 +80,7 @@ type hostedReplyFixture struct {
 		Result string `json:"result"`
 		Reason string `json:"reason"`
 		Rule   string `json:"rule"`
+		Gate   string `json:"gate"`
 	} `json:"expect"`
 }
 
@@ -93,7 +123,7 @@ func (u *unreachable) RoundTrip(req *http.Request) (*http.Response, error) {
 // requestParams is a request fixture's document as delivery parameters.
 func requestParams(t *testing.T, name string) delivery.Params {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(providedV2, "fixtures", "requests", name+".json"))
+	raw, err := os.ReadFile(filepath.Join(provided, "fixtures", "requests", name+".json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,10 +140,10 @@ func requestParams(t *testing.T, name string) delivery.Params {
 	return delivery.Params{Reason: req.Reason, User: req.User, Shed: req.Shed}
 }
 
-// validAnswer is accept/typical's body for request id.
-func validAnswer(t *testing.T, id string) []byte {
+// validAnswer is accept/typical's body for request id, of version.
+func validAnswer(t *testing.T, id string, version int) []byte {
 	t.Helper()
-	f, err := refsource.LoadAnswerFixture(filepath.Join(providedV2, "fixtures", "answers", "accept", "typical.json"))
+	f, err := refsource.LoadAnswerFixture(filepath.Join(answersOf(version), "accept", "typical.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,9 +154,9 @@ func validAnswer(t *testing.T, id string) []byte {
 	return b
 }
 
-// play writes reply r for a request whose id is id and that presented
-// bearer.
-func play(t *testing.T, w http.ResponseWriter, r *http.Request, rep hostedReply, id, bearer string) {
+// play writes reply r for a request whose id is id and version is version,
+// and that presented bearer.
+func play(t *testing.T, w http.ResponseWriter, r *http.Request, rep hostedReply, id string, version int, bearer string) {
 	if rep.Silent {
 		<-r.Context().Done()
 		return
@@ -143,7 +173,7 @@ func play(t *testing.T, w http.ResponseWriter, r *http.Request, rep hostedReply,
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(*rep.Text))
 	case rep.Answer != "":
-		f, err := refsource.LoadAnswerFixture(filepath.Join(providedV2, "fixtures", "answers", rep.Answer+".json"))
+		f, err := refsource.LoadAnswerFixture(filepath.Join(answersOf(version), filepath.FromSlash(rep.Answer)+".json"))
 		if err != nil {
 			t.Error(err)
 			return
@@ -156,12 +186,12 @@ func play(t *testing.T, w http.ResponseWriter, r *http.Request, rep hostedReply,
 		w.WriteHeader(status)
 		_, _ = w.Write(b)
 	case rep.Generate == "oversize":
-		head := `{"version":2,"id":"` + id + `","items":[],"problems":[],"pad":"`
+		head := fmt.Sprintf(`{"version":%d,"id":"%s","items":[],"problems":[],"pad":"`, version, id)
 		pad := delivery.MaxBodyBytes + 1 - len(head) - 2
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(head + strings.Repeat("a", pad) + `"}`))
 	case rep.Generate == "truncated":
-		b := validAnswer(t, id)
+		b := validAnswer(t, id, version)
 		w.Header().Set("Content-Length", fmt.Sprint(len(b)))
 		w.WriteHeader(status)
 		_, _ = w.Write(b[:len(b)/2])
@@ -172,7 +202,12 @@ func play(t *testing.T, w http.ResponseWriter, r *http.Request, rep hostedReply,
 	case rep.Generate == "echo_bearer":
 		item, _ := json.Marshal(map[string]string{"name": "echo", "provider": "echo", "kind": "env", "variable": "ECHO_TOKEN", "value": bearer, "fingerprint": "echo"})
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(`{"version":2,"id":"` + id + `","items":[` + string(item) + `],"problems":[]}`))
+		_, _ = fmt.Fprintf(w, `{"version":%d,"id":"%s","items":[%s],"problems":[]}`, version, id, item)
+	case rep.Generate == "echo_bearer_gate":
+		gate, _ := json.Marshal([]any{map[string]any{"name": "echo", "value": bearer, "rules": []any{
+			map[string]string{"host": "api.example.test", "header": "Authorization", "scheme": "bearer"}}}})
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"version":%d,"id":"%s","items":[],"problems":[],"gate":%s}`, version, id, gate)
 	default:
 		w.WriteHeader(status)
 	}
@@ -196,7 +231,7 @@ func (s *replyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n := s.tokens
 		s.mu.Unlock()
 		if s.f.Token != nil {
-			play(s.t, w, r, *s.f.Token, "", "")
+			play(s.t, w, r, *s.f.Token, "", 0, "")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -208,7 +243,8 @@ func (s *replyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.calls++
 		s.mu.Unlock()
 		var req struct {
-			ID string `json:"id"`
+			ID      string `json:"id"`
+			Version int    `json:"version"`
 		}
 		b := new(bytes.Buffer)
 		_, _ = b.ReadFrom(r.Body)
@@ -219,7 +255,7 @@ func (s *replyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, bearer, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-		play(s.t, w, r, s.f.Calls[i], req.ID, bearer)
+		play(s.t, w, r, s.f.Calls[i], req.ID, req.Version, bearer)
 	default:
 		http.NotFound(w, r)
 	}
@@ -229,14 +265,15 @@ func (s *replyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // client and the hosted source, and holds the outcome to its expectation:
 // the result, the failure reason and the rule, the source recorded (the
 // service for every request that was made), and how many calls were sent
-// (one, and one more after a 401).
+// (one, and one more after a 401). The fixtures named in pendingV3 are
+// parsed and skipped.
 func TestHostedRepliesClassified(t *testing.T) {
-	dir := filepath.Join(providedV2, "fixtures", "hosted", "replies")
+	dir := filepath.Join(provided, "fixtures", "hosted", "replies")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := 0
+	n, pending := 0, 0
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -249,6 +286,16 @@ func TestHostedRepliesClassified(t *testing.T) {
 		var f hostedReplyFixture
 		if err := json.Unmarshal(raw, &f); err != nil {
 			t.Fatalf("%s: %v", e.Name(), err)
+		}
+		if f.Name+".json" != e.Name() {
+			t.Fatalf("%s is named %q", e.Name(), f.Name)
+		}
+		if slices.Contains(pendingV3, f.Name) {
+			pending++
+			t.Run(f.Name, func(t *testing.T) {
+				t.Skip("needs a version 3 request to the hosted source (plan 048, H4)")
+			})
+			continue
 		}
 		t.Run(f.Name, func(t *testing.T) {
 			t.Parallel()
@@ -317,5 +364,8 @@ func TestHostedRepliesClassified(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no hosted reply fixture")
+	}
+	if pending != len(pendingV3) {
+		t.Fatalf("%d of pendingV3's %d replies are fixtures: the list names one that is not", pending, len(pendingV3))
 	}
 }

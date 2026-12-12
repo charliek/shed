@@ -1,0 +1,23 @@
+{
+  "name": "values-items-without-gate",
+  "description": "An answer to a refresh (a values request) with an item and no gate member: accepted under the answer rules, as a source that does not know values requests may answer. From the hosted source it is not an answer to a values request: the server keeps what the gate holds (section 3b).",
+  "request": "hosted-refresh",
+  "answer": {
+    "version": 3,
+    "id": "0123456789abcdef0123456789abcdef",
+    "items": [
+      {
+        "name": "example-api-key",
+        "provider": "api-keys",
+        "kind": "env",
+        "variable": "EXAMPLE_API_KEY",
+        "value": "fixture-value-not-a-key",
+        "fingerprint": "api-fp-1"
+      }
+    ],
+    "problems": []
+  },
+  "expect": {
+    "result": "accepted"
+  }
+}
