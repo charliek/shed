@@ -183,6 +183,9 @@ async fn a_request_dies_with_its_stream() {
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0].request_id, second);
     assert_eq!(posts[0].stream.as_deref(), Some(second_stream.as_str()));
+    // The post reaches the fake before the stream counts it answered.
+    r.wait_status("the second answered", |s| s.answered == 1)
+        .await;
     let s = r.stop().await;
     assert_eq!((s.dropped, s.answered), (1, 1));
     assert!(rec
