@@ -115,7 +115,9 @@ const (
 // content: no path, no header, no query, no body. A request on a terminated
 // connection adds its method, the names of the credentials swapped into it
 // and the path pattern of the rule that allowed it (the rule's own text,
-// never the request's path; plan 045 G12). The sink adds the time ("ts").
+// never the request's path; plan 045 G12). A line whose verdict an entry
+// decided (allow, in_rules) names the rule sets of every entry that
+// allowed it (plan 048a F8). The sink adds the time ("ts").
 type Record struct {
 	Event         string `json:"event"`
 	Shed          string `json:"shed,omitempty"`
@@ -148,6 +150,10 @@ type Record struct {
 	// request, as the rule writes it (set only when a path rule allowed
 	// it). Never the request's path.
 	Rule string `json:"rule,omitempty"`
+	// RuleSet names, comma separated in the policy's order, the rule sets
+	// whose entries allowed the decision: set only on an allow line (no
+	// refusal, would_deny or close line names a set).
+	RuleSet string `json:"rule_set,omitempty"`
 }
 
 // Incarnation is the shed identity the record names (ok false when it names

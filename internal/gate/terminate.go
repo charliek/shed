@@ -672,8 +672,9 @@ func (ss *termSession) writeRefusal(w io.Writer, br *bufio.Reader) error {
 
 // serveTerminated serves a port-443 connection to name that the shed
 // terminates (handleTLS decided so, and claimed it as terminated). hello
-// is the ClientHello the gate read through guest.
-func (g *Gate) serveTerminated(a *accepted, s *shed, name string, guest *meteredConn, hello []byte, act *activity) {
+// is the ClientHello the gate read through guest; sets names the rule sets
+// that allowed the connection (ruleSets).
+func (g *Gate) serveTerminated(a *accepted, s *shed, name string, guest *meteredConn, hello []byte, act *activity, sets string) {
 	const port = 443
 	src := a.src
 	leaf, err := s.leaves.get(name)
@@ -705,7 +706,7 @@ func (g *Gate) serveTerminated(a *accepted, s *shed, name string, guest *metered
 		reset(a.raw)
 		return
 	}
-	g.auditConn(s, src, ProtoTLS, VerdictAllow, ReasonInRules, name, port, netip.AddrPort{})
+	g.auditAdmitted(s, src, ProtoTLS, VerdictAllow, name, port, netip.AddrPort{}, sets)
 	start := g.now()
 	ss := &termSession{g: g, a: a, name: name, act: act, done: make(chan struct{})}
 	ss.hidle = sync.NewCond(&ss.hmu)
@@ -903,13 +904,17 @@ func methodOf(r *http.Request) string {
 }
 
 // auditRequest writes a terminated request's decision line: the method,
-// the names of the credentials swapped into it (none: "") and the path
-// pattern of the rule that allowed it (none: "").
-func (g *Gate) auditRequest(s *shed, src netip.Addr, verdict, reason, host, method, rule string, creds []string) {
+// the names of the credentials swapped into it (none: ""), the path
+// pattern of the rule that allowed it (none: "") and, on an allow line,
+// the rule sets of every entry that allowed it (ruleSet).
+func (g *Gate) auditRequest(s *shed, src netip.Addr, verdict, reason, host, method, rule, ruleSet string, creds []string) {
 	r := Record{
 		Event: EventDecision, Source: src.String(), Protocol: ProtoTLS,
 		Verdict: verdict, Reason: reason, Host: host, Port: 443,
 		Method: method, Credential: strings.Join(creds, ","), Rule: rule,
+	}
+	if verdict == VerdictAllow {
+		r.RuleSet = ruleSet
 	}
 	stamp(&r, &s.ident)
 	g.aud.write(r)
@@ -1114,6 +1119,8 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		used []boundHeader
 		ws   bool
 		rule string
+		// ruleSet names the rule sets that allowed the request.
+		ruleSet string
 	)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -1179,7 +1186,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if s == nil || s.key != a.s.key {
 				s = a.s
 			}
-			g.auditRequest(s, a.src, VerdictDeny, ReasonRevoked, name, method, "", nil)
+			g.auditRequest(s, a.src, VerdictDeny, ReasonRevoked, name, method, "", "", nil)
 			respondFixed(w, r, http.StatusForbidden, msgRefused)
 			return
 		}
@@ -1200,14 +1207,14 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if reason == "" {
 			// The path and method, by the rules at this request (P7d, P9).
 			path, d, reason = checkRequestRules(cur.pol, name, r)
-			rule = d.Rule
+			rule, ruleSet = d.Rule, strings.Join(cur.pol.SetNames(d.Sets), ",")
 		}
 		bound := bindingsFor(cur, name)
 		if reason == "" && duplicateBound(r.Header, bound) {
 			reason = ReasonBadRequest
 		}
 		if reason != "" {
-			g.auditRequest(cur, a.src, VerdictDeny, reason, name, method, "", nil)
+			g.auditRequest(cur, a.src, VerdictDeny, reason, name, method, "", "", nil)
 			respondFixed(w, r, http.StatusForbidden, msgRefused)
 			return
 		}
@@ -1225,7 +1232,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if why == errStaleShed {
 				why = ReasonRevoked
 			}
-			g.auditRequest(cur, a.src, VerdictDeny, why, name, method, "", nil)
+			g.auditRequest(cur, a.src, VerdictDeny, why, name, method, "", "", nil)
 			if why == ReasonTooManyConnections {
 				respondFixed(w, r, http.StatusServiceUnavailable, msgUnavailable)
 			} else {
@@ -1237,11 +1244,11 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		break
 	}
 	defer g.release(t)
-	g.auditRequest(cur, a.src, VerdictAllow, ReasonInRules, name, method, rule, credentialNames(used))
+	g.auditRequest(cur, a.src, VerdictAllow, ReasonInRules, name, method, rule, ruleSet, credentialNames(used))
 
 	pool, err := cur.up.pool(name)
 	if err != nil {
-		g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", nil)
+		g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", "", nil)
 		respondFixed(w, r, http.StatusBadGateway, msgUpstream)
 		return
 	}
@@ -1315,7 +1322,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// cut before its answer began (killed) still gets it.
 		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
 			ended = true
-			g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", nil)
+			g.auditRequest(cur, a.src, VerdictDeny, reasonOf(err), name, method, "", "", nil)
 			respondFixed(w, r, http.StatusBadGateway, msgUpstream)
 		},
 	}
@@ -1324,7 +1331,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// one revoked line here, as the handler ends either way.
 	defer func() {
 		if revoked.Load() && !ended {
-			g.auditRequest(cur, a.src, VerdictDeny, ReasonRevoked, name, method, "", nil)
+			g.auditRequest(cur, a.src, VerdictDeny, ReasonRevoked, name, method, "", "", nil)
 		}
 	}()
 	// A WebSocket: the proxy closes the hijacked connection when the

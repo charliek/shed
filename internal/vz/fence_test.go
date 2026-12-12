@@ -2049,6 +2049,140 @@ func TestFenceReplacementThatDoesNotForwardIsReported(t *testing.T) {
 	}
 }
 
+// Plan 048a F8 (the policy's clean break to version 2): a server of this
+// build adopts a holder an older server launched. The holder's stack child
+// is replaced, and the new child refuses the holder's stored version 1
+// policy, so it runs closed (it never reads the NIC); the holder, of the
+// older build, refuses this server's version 2 state. The gated shed stays
+// running, closed and unverified (P2's error), never open or loaded, and
+// the watch's pushes are refused alike; a stop and start (a holder of this
+// build) brings it back. An isolated shed's state carries no policy: its
+// adoption is unaffected.
+func TestFenceAdoptionAcrossThePolicyVersionIsClosed(t *testing.T) {
+	root := t.TempDir()
+	procs := newFakeProcs()
+	helpers := newFakeHelpers(procs)
+	e1 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e1.addShed("box", config.NetworkProfileGated, fenceT0)
+	e1.addShed("iso", config.NetworkProfileIsolated, fenceT0)
+	vfkit, err := e1.startShed("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	isoVfkit, err := e1.startShed("iso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := readFenceRecord(e1.recordPath("box", fenceT0))
+	e1.die()
+	const childRefusal = "stack child applied generation 1 closed: shed state: policy: version 1, this gate reads 2"
+	var conn, isoConn *fakeConn
+	helpers.setAdopt(func(_ context.Context, id helper.Identity) (fenceConn, error) {
+		c, err := helpers.adoptLive(id)
+		if err != nil {
+			return nil, err
+		}
+		fc := c.(*fakeConn)
+		fc.build = "older-build"
+		// The older holder's parser: a state with a policy of this
+		// build's version is refused, one with none is not.
+		fc.refuse = func(st helper.ShedState) error {
+			if len(st.Policy) > 0 {
+				return &control.Error{Code: control.CodeBadRequest, Message: "shed state: policy: version 2, this gate reads 1"}
+			}
+			return nil
+		}
+		if id.PID == rec.Holder.PID {
+			conn = fc
+			fc.onReplace = func() { fc.inactive, fc.childErr = true, childRefusal }
+		} else {
+			isoConn = fc
+		}
+		return c, nil
+	})
+	e2 := newFenceEnvAt(t, root, nil, procs, helpers)
+	e2.addShed("box", config.NetworkProfileGated, fenceT0)
+	e2.addShed("iso", config.NetworkProfileIsolated, fenceT0)
+	e2.setRunning("box", vfkit)
+	e2.setRunning("iso", isoVfkit)
+	e2.f.start(e2.ctx)
+	waitFor(t, "the adoptions", func() bool {
+		return e2.entryState("box", fenceT0) == fenceLive && e2.entryState("iso", fenceT0) == fenceLive
+	})
+	sh := e2.sheds["box"].Shed
+	check := func(when string) {
+		t.Helper()
+		if !e2.f.unverified("box", fenceT0, true) {
+			t.Errorf("%s: the gated shed is not P2's error", when)
+		}
+		if st, _, ok := e2.f.fenceShedState(sh); ok && st == config.FenceStateOpen {
+			t.Errorf("%s: fence open", when)
+		}
+		if st, why, ok := e2.f.gateShedState(sh); ok && st == config.GateStateLoaded {
+			t.Errorf("%s: gate loaded (%s)", when, why)
+		}
+		conn.mu.Lock()
+		stored, active := conn.stored, !conn.inactive
+		conn.mu.Unlock()
+		if stored != 1 || active {
+			t.Errorf("%s: the holder stored generation %d, forwarding %v", when, stored, active)
+		}
+	}
+	check("adopted")
+	// `shed network show`: the gate refused, with the child's reason.
+	if gs, why, ok := e2.f.gateShedState(sh); !ok || gs != config.GateStateRefused || why != childRefusal {
+		t.Errorf("gate %q %q %v", gs, why, ok)
+	}
+	sent := conn.sent()
+	if len(sent) == 0 || sent[len(sent)-1].Mode != helper.ModeGated || !strings.Contains(string(sent[len(sent)-1].Policy), `"version":2`) {
+		t.Fatalf("the adoption pushed no version 2 state: %+v", sent)
+	}
+	if !e2.logged("the current state did not apply on adoption") {
+		t.Error("the refused push was not logged")
+	}
+	e2.locks.Acquire("box")()
+	e2.f.retry(e2.ctx)
+	check("after the watch's push")
+	if len(conn.sent()) <= len(sent) {
+		t.Error("the watch did not push again")
+	}
+	e2.mu.Lock()
+	stopped := slices.Clone(e2.stopped)
+	e2.mu.Unlock()
+	if len(stopped) != 0 {
+		t.Errorf("stopped: %v", stopped)
+	}
+	// The isolated shed: no policy, adopted and verified.
+	isoSh := e2.sheds["iso"].Shed
+	isoConn.mu.Lock()
+	isoReplaced := len(isoConn.replaced)
+	isoConn.mu.Unlock()
+	if e2.f.unverified("iso", fenceT0, true) || isoReplaced != 1 {
+		t.Errorf("isolated shed unverified or not replaced (%d)", isoReplaced)
+	}
+	if st, _, ok := e2.f.fenceShedState(isoSh); !ok || st != config.FenceStateOpen {
+		t.Errorf("isolated fence %q %v", st, ok)
+	}
+	// A stop and start: a holder of this build takes version 2.
+	unlock := e2.locks.Acquire("box")
+	err = e2.f.teardown(e2.ctx, "box", fenceT0, true)
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2.setRunning("box", 0)
+	if _, err := e2.startShed("box"); err != nil {
+		t.Fatal(err)
+	}
+	sh = e2.sheds["box"].Shed
+	if e2.f.unverified("box", fenceT0, true) {
+		t.Error("unverified after a stop and start")
+	}
+	if st, _, ok := e2.f.gateShedState(sh); !ok || st != config.GateStateLoaded {
+		t.Errorf("gate after a stop and start: %q %v", st, ok)
+	}
+}
+
 // Plan 045 G16 (C2 final F3, round 3 item 5): an adoption whose stack
 // child is of another build replaces it before giving it anything. While a
 // child of another build may still forward (a bad path, a stopping holder,

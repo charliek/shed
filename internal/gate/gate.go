@@ -791,14 +791,28 @@ func (g *Gate) dialName(ctx context.Context, name string, port int) (net.Conn, n
 	return nil, last, reason
 }
 
-// auditConn writes a decision line for a connection.
+// auditConn writes a decision line for a connection that names no rule
+// set (a refusal, or one no entry decided).
 func (g *Gate) auditConn(s *shed, src netip.Addr, proto, verdict, reason, host string, port int, addr netip.AddrPort) {
+	g.auditDecision(s, src, proto, verdict, reason, host, port, addr, "")
+}
+
+// auditAdmitted writes the decision line of a carried connection: an allow
+// line names ruleSet (ruleSets'), a would_deny line none.
+func (g *Gate) auditAdmitted(s *shed, src netip.Addr, proto, verdict, host string, port int, addr netip.AddrPort, ruleSet string) {
+	g.auditDecision(s, src, proto, verdict, admitReason(verdict), host, port, addr, ruleSet)
+}
+
+func (g *Gate) auditDecision(s *shed, src netip.Addr, proto, verdict, reason, host string, port int, addr netip.AddrPort, ruleSet string) {
 	if s.quiet() {
 		return
 	}
 	r := Record{
 		Event: EventDecision, Source: src.String(), Protocol: proto,
 		Verdict: verdict, Reason: reason, Host: host, Port: port,
+	}
+	if verdict == VerdictAllow {
+		r.RuleSet = ruleSet
 	}
 	if addr.IsValid() {
 		r.Address = addr.String()

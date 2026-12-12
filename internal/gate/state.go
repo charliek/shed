@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/charliek/shed/internal/gate/policy"
@@ -221,6 +222,24 @@ type tracked struct {
 // checks each request (plan 045 P9): plaintext to its host, on any port,
 // needs a plain entry of its own, and audit mode never loosens that (nor
 // plaintext to port 443), so neither becomes a would_deny.
+// ruleSets names, comma separated in pol's order, the rule sets of every
+// entry that allows host:port over proto by verdictFor's rule: what an
+// allow line records ("" when none does).
+func ruleSets(pol *policy.Policy, host string, port int, proto string) string {
+	var m policy.SetMask
+	switch proto {
+	case ProtoTCP:
+		m = pol.PortRuleSets(host, port)
+	case ProtoDNS:
+		m = pol.NameAllowedSets(host)
+	case ProtoHTTP:
+		m = pol.MatchPlainSets(host, port)
+	default:
+		m = pol.MatchSets(host, port)
+	}
+	return strings.Join(pol.SetNames(m), ",")
+}
+
 func verdictFor(pol *policy.Policy, host string, port int, proto string) string {
 	ok := false
 	switch proto {
