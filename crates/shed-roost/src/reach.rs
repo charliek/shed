@@ -9850,10 +9850,9 @@ exit 0
             dir.path(),
             "flaky-ps",
             &format!(
-                "#!/bin/sh\n[ \"$1\" = --settle ] && exit 0\n\
-                 n=$(cat '{calls}' 2>/dev/null || echo 0)\necho $((n + 1)) > '{calls}'\n\
-                 if [ \"$n\" -eq 0 ]; then exec ps \"$@\"; fi\nsleep 2\n",
-                calls = calls.display()
+                "#!/bin/sh\n[ \"$1\" = --settle ] && exit 0\n{count}\
+                 if [ \"$n\" -eq 1 ]; then exec ps \"$@\"; fi\nsleep 2\n",
+                count = count_call(&calls)
             ),
         );
         // Run once, uncounted, so its first counted call answers within PS_WAIT.
@@ -9883,11 +9882,10 @@ exit 0
             "the shutdown took {took:?}"
         );
         assert!(pid_exists(master), "an unverified master was SIGKILLed");
-        let ps_calls: u32 = std::fs::read_to_string(&calls)
+        let ps_calls = std::fs::read_to_string(&calls)
             .expect("ps ran")
-            .trim()
-            .parse()
-            .expect("a count");
+            .lines()
+            .count();
         assert!(ps_calls >= 2, "the identity was re-checked after SIGTERM");
         let exits = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(
@@ -9915,6 +9913,24 @@ exit 0
         );
     }
 
+    /// The lines a fake that counts its calls starts with: one line appended
+    /// per call, then `n` set to this call's number, from 1.
+    ///
+    /// **Appended, never rewritten.** The runner kills a fake it has stopped
+    /// waiting for (`kill_on_drop`, past [`PS_WAIT`] or [`MASTER_CHECK_WAIT`]),
+    /// and a count kept as `echo $((n + 1)) > file` is emptied by the `>`
+    /// before it is written: a fake killed in between — after a `cat` fork, on
+    /// a loaded host — left an empty file, which the cell read back as no
+    /// count at all (`ParseIntError { kind: Empty }`). A one-byte `O_APPEND`
+    /// write is whole or absent, it is the call's first command with no fork
+    /// before it, and the count is read with builtins alone.
+    fn count_call(counter: &Path) -> String {
+        format!(
+            "echo >> '{counter}'\nn=0; while read -r line; do n=$((n + 1)); done < '{counter}'\n",
+            counter = counter.display()
+        )
+    }
+
     /// A fake `ssh` whose `-O exit` WEDGES (logged), whose FIRST `-O check`
     /// never answers and every later one answers "Master running" only after
     /// half a second, and whose master ignores SIGTERM.
@@ -9938,9 +9954,7 @@ case "$op" in
     exec sleep 30
     ;;
   check)
-    n=$(cat '{checks}' 2>/dev/null || echo 0)
-    echo $((n + 1)) > '{checks}'
-    if [ "$n" -eq 0 ]; then exec sleep 3; fi
+{count}    if [ "$n" -eq 1 ]; then exec sleep 3; fi
     sleep 0.5
     printf 'Master running (pid=%s)\r\n' "$(cat "$ctl.pid")" >&2
     exit 0
@@ -9954,7 +9968,7 @@ fi
 exit 0
 "#,
             log = log.display(),
-            checks = checks.display(),
+            count = count_call(&checks),
         );
         write_staged_script(dir, "slow-check-ssh", &script)
     }
@@ -9969,10 +9983,9 @@ exit 0
             dir,
             "first-then-silent-ps",
             &format!(
-                "#!/bin/sh\n[ \"$1\" = --settle ] && exit 0\n\
-                 n=$(cat '{calls}' 2>/dev/null || echo 0)\necho $((n + 1)) > '{calls}'\n\
-                 if [ \"$n\" -eq 0 ]; then exec ps \"$@\"; fi\nsleep 2\n",
-                calls = calls.display()
+                "#!/bin/sh\n[ \"$1\" = --settle ] && exit 0\n{count}\
+                 if [ \"$n\" -eq 1 ]; then exec ps \"$@\"; fi\nsleep 2\n",
+                count = count_call(&calls)
             ),
         );
         settle_exec(&ps, &["--settle"]);
