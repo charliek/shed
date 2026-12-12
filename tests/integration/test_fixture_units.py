@@ -6104,6 +6104,22 @@ def test_problem_messages_are_taken_out_only_where_a_record_shows_them():
     assert 'fmt.Fprintf(out, "  %s: %s: %s\\n", safe(p.Provider), safe(p.Code), safe(p.Message))' in cli
 
 
+def test_hosted_refuse_fixtures_are_version_3s():
+    # The hosted source is asked in version 3 (plan 048, H4): its live
+    # refusals are version 3's fixtures, the gate rules among them, while
+    # the machine source's stay where they were.
+    assert dlv.HOSTED_REFUSE_DIR.parts[-4:] == ("v3", "fixtures", "answers", "refuse")
+    assert dlv.REFUSE_DIR.parts[-4:] == ("v2", "fixtures", "answers", "refuse")
+    fixtures = dlv.load_refuse_fixtures(dlv.HOSTED_REFUSE_DIR)
+    chosen = dlv.select_refuse_fixtures(fixtures)
+    rules = {f.rule for f in chosen}
+    assert {"gate_value_in_item", "unsupported_version", "path_dot_segment"} <= rules, rules
+    for f in chosen:
+        assert json.loads(f.path.read_text())["request"] == "create-repo", f.name
+    every = dlv.select_refuse_fixtures(fixtures, everything=True)
+    assert "version-2-to-v3-request" in {f.name for f in every}
+
+
 def test_the_live_refuse_selection_needs_the_whole_fixture_language():
     sel = dlv.select_refuse_fixtures(dlv.load_refuse_fixtures())
     assert sel, "no live refuse fixture"

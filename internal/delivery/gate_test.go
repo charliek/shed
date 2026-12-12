@@ -81,7 +81,7 @@ func TestSubstitution(t *testing.T) {
 		envItem("plain", "PLAIN", "nothing-here"),
 	}, nil, []map[string]any{gateCred("github", tok), gateCred("model", key)})
 	known := "shedgate_abcdefghijklmnopqrstuvwxyz234567"
-	a, r := delivery.JudgeAnswer(body, v3Request(), map[string]string{"github": known, "gone": "shedgate_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"})
+	a, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(map[string]string{"github": known, "gone": "shedgate_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}, true, false))
 	if r != nil {
 		t.Fatal(r)
 	}
@@ -99,7 +99,7 @@ func TestSubstitution(t *testing.T) {
 		t.Fatal("the gate member's values changed")
 	}
 	// A second judgement with no placeholders makes fresh, distinct ones.
-	b, r := delivery.JudgeAnswer(body, v3Request(), nil)
+	b, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false))
 	if r != nil {
 		t.Fatal(r)
 	}
@@ -216,7 +216,7 @@ func TestLeftoverEveryFormAndPlace(t *testing.T) {
 				continue // replaced by the substitution: no leftover (TestSubstitution)
 			}
 			t.Run(p.where+"/"+name, func(t *testing.T) {
-				_, r := delivery.JudgeAnswer(p.body(text), v3Request(), nil)
+				_, r := delivery.JudgeFor(p.body(text), v3Request(), delivery.JudgeForOptions(nil, true, false))
 				if r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != p.where {
 					t.Fatalf("got %v, want gate_value_in_item at %s", r, p.where)
 				}
@@ -258,7 +258,7 @@ func TestLeftoverEveryFormAndPlace(t *testing.T) {
 	}
 	for i, c := range narrow {
 		t.Run(fmt.Sprintf("%s/%d", c.where, i), func(t *testing.T) {
-			_, r := delivery.JudgeAnswer(gateBody(t, c.items, c.problems, []map[string]any{gateCred("leak", c.value)}), v3Request(), nil)
+			_, r := delivery.JudgeFor(gateBody(t, c.items, c.problems, []map[string]any{gateCred("leak", c.value)}), v3Request(), delivery.JudgeForOptions(nil, true, false))
 			if r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != c.where {
 				t.Fatalf("got %v, want gate_value_in_item at %s", r, c.where)
 			}
@@ -278,7 +278,7 @@ func TestLeftoverOrder(t *testing.T) {
 		fileItem("b", ".config/b", []byte(hex.EncodeToString([]byte(v)))),
 		envItem("c", "C", base64.StdEncoding.EncodeToString([]byte(v))),
 	}, nil, []map[string]any{gateCred("k", v)})
-	_, r := delivery.JudgeAnswer(body, v3Request(), nil)
+	_, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false))
 	if r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != "items[1].content" {
 		t.Fatalf("got %v", r)
 	}
@@ -291,14 +291,14 @@ func TestLeftoverOrder(t *testing.T) {
 		envItem("e", "E", hex.EncodeToString([]byte(a16))),
 		fileItem("big", ".config/big", []byte(strings.Repeat(a16, 409216/16))),
 	}, nil, []map[string]any{gateCred("a16", a16)})
-	if _, r := delivery.JudgeAnswer(body, v3Request(), nil); r == nil || r.Rule != delivery.RuleFileTooLarge || r.Where != "items[1].content" {
+	if _, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleFileTooLarge || r.Where != "items[1].content" {
 		t.Fatalf("size then leftover: got %v", r)
 	}
 	body = gateBody(t, []map[string]any{
 		fileItem("f", ".config/f", []byte(hex.EncodeToString([]byte(a16)))),
 		envItem("e", "E", strings.Repeat(a16, 3200/16)),
 	}, nil, []map[string]any{gateCred("a16", a16)})
-	if _, r := delivery.JudgeAnswer(body, v3Request(), nil); r == nil || r.Rule != delivery.RuleValueTooLong || r.Where != "items[1].value" {
+	if _, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleValueTooLong || r.Where != "items[1].value" {
 		t.Fatalf("value size then leftover: got %v", r)
 	}
 	// With the sizes in bounds, the same leftover is found.
@@ -306,7 +306,7 @@ func TestLeftoverOrder(t *testing.T) {
 		fileItem("f", ".config/f", []byte(hex.EncodeToString([]byte(a16)))),
 		envItem("e", "E", a16),
 	}, nil, []map[string]any{gateCred("a16", a16)})
-	if _, r := delivery.JudgeAnswer(body, v3Request(), nil); r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != "items[0].content" {
+	if _, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleGateValueInItem || r.Where != "items[0].content" {
 		t.Fatalf("leftover: got %v", r)
 	}
 }
@@ -318,17 +318,17 @@ func TestGateRulesOnVersion2(t *testing.T) {
 	v2 := v3Request()
 	v2.Version = delivery.Version
 	withGate := strings.Replace(string(gateBody(t, nil, nil, []map[string]any{gateCred("k", "fixture-value-0123456789")})), `"version":3`, `"version":2`, 1)
-	if _, r := delivery.JudgeAnswer([]byte(withGate), v2, nil); r == nil || r.Rule != delivery.RuleUnknownMember {
+	if _, r := delivery.JudgeFor([]byte(withGate), v2, delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnknownMember {
 		t.Fatalf("gate on v2: %v", r)
 	}
-	if _, r := delivery.JudgeAnswer(gateBody(t, nil, nil, nil), v2, nil); r == nil || r.Rule != delivery.RuleUnsupportedVer {
+	if _, r := delivery.JudgeFor(gateBody(t, nil, nil, nil), v2, delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
 		t.Fatalf("version 3 to v2: %v", r)
 	}
 	plain := strings.Replace(string(gateBody(t, nil, nil, nil)), `"version":3`, `"version":2`, 1)
-	if _, r := delivery.JudgeAnswer([]byte(plain), v3Request(), nil); r == nil || r.Rule != delivery.RuleUnsupportedVer {
+	if _, r := delivery.JudgeFor([]byte(plain), v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
 		t.Fatalf("version 2 to v3: %v", r)
 	}
-	if a, r := delivery.JudgeAnswer([]byte(plain), v2, nil); r != nil || a.Gate != nil || a.Version != 2 {
+	if a, r := delivery.JudgeFor([]byte(plain), v2, delivery.JudgeForOptions(nil, true, false)); r != nil || a.Gate != nil || a.Version != 2 {
 		t.Fatalf("version 2 to v2: %v %+v", r, a)
 	}
 }

@@ -31,7 +31,7 @@ func gateJSON(values ...string) string {
 
 func judgeRaw(t *testing.T, body []byte) *delivery.Refusal {
 	t.Helper()
-	_, r := delivery.JudgeAnswer(body, v3Request(), nil)
+	_, r := delivery.JudgeFor(body, v3Request(), delivery.JudgeForOptions(nil, true, false))
 	return r
 }
 

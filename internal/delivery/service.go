@@ -305,8 +305,15 @@ func (s *Service) request(ctx context.Context, p Params, dispatch func(ctx conte
 		return Result{Outcome: OutcomeNotRequested, Reason: ReasonNotApplicable, At: time.Now().UTC()}, nil
 	}
 	deadline := deadlineAfter(time.Now(), s.timeout)
+	// The hosted source speaks version 3 (the contract's section 3b): it has
+	// no negotiation. A machine source's request goes out in its stream's
+	// version (machineSource.Ask).
+	version := Version
+	if _, hosted := src.(hostedSource); hosted {
+		version = VersionGate
+	}
 	req := &Request{
-		Version:  Version,
+		Version:  version,
 		ID:       newRequestID(),
 		Reason:   p.Reason,
 		Deadline: FormatTime(deadline),
@@ -484,21 +491,13 @@ func (s *Service) Claim(id string, a Answerer) (*Claim, error) {
 // request ended while its body was on its way (its stream ended, its
 // binding moved, its caller gave up): nothing is accepted then.
 //
-// A version 3 answer is judged with the shed's placeholders (Params), its
-// gate values replaced by them in the items; then, for a shed that is not
-// gated, the values are dropped, and for a start or refresh request
-// (ValuesRequester) every item and problem is dropped: only the gate
-// credentials go on.
+// The answer is judged by judgeFor, as the hosted source's is: a version 3
+// answer with the shed's placeholders (Params), its gate values replaced by
+// them in the items; then, for a shed that is not gated, the values are
+// dropped, and for a start or refresh request (ValuesRequester) every item
+// and problem is dropped: only the gate credentials go on.
 func (c *Claim) Judge(body []byte) (*Refusal, error) {
-	a, refusal := judgeAnswer(body, c.e.req, judgeOptions{placeholders: c.e.placeholders, noSubstitution: noSubstitution()})
-	if a != nil {
-		if !c.e.gated {
-			a.dropGateValues()
-		}
-		if c.e.valuesOnly {
-			a.Items, a.Problems = []Item{}, []Problem{}
-		}
-	}
+	a, refusal := judgeFor(body, c.e.req, judgeForOptions{placeholders: c.e.placeholders, gated: c.e.gated, valuesOnly: c.e.valuesOnly})
 	if refusal != nil {
 		if err := c.s.table.judge(c.e, judged{rule: refusal.Rule}); err != nil {
 			return nil, err

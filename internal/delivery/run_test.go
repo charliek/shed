@@ -144,7 +144,7 @@ func canned(req *delivery.Request) []byte {
 		files = append(files, deliverytest.FileItem{Name: "project-env", Provider: "files", Stage: 2, Base: delivery.BaseProject, Path: ".envrc", Mode: "0600", Content: []byte("export X=" + sentinel)})
 	}
 	envs := []deliverytest.EnvItem{{Name: "api-key", Provider: "api-keys", Variable: "EXAMPLE_API_KEY", Value: "a $b 'c' " + sentinel}}
-	return deliverytest.AnswerOf(req.ID, files, envs, nil)
+	return deliverytest.AnswerTo(req, files, envs, nil)
 }
 
 func shed(name string) delivery.RequestShed {

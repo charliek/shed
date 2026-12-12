@@ -896,11 +896,11 @@ def delivery_answer(items: Sequence[Mapping], problems: Sequence[Mapping] = (),
                     gate: Optional[Sequence[Mapping]] = None) -> dict:
     """An entry answering 200 with these canned items and problems (the
     service substitutes the request's id), and, when `gate` is given, these
-    gate credentials (`{name, value, rules}`). The service answers in the
-    request's version: a version 3 create or provision of a gated shed
-    (firecracker, vz) carries the gate credentials beside the items, a
-    version 3 start or refresh carries them alone (`gate: []` when there are
-    none or the shed is on remote), and a version 2 answer never has them."""
+    gate credentials (`{name, value, rules}`). The service takes version 3
+    only (a version 2 request is 400 BAD_REQUEST): a create or provision of
+    a gated shed (firecracker, vz) carries the gate credentials beside the
+    items, a start or refresh carries them alone (`gate: []` when there are
+    none or the shed is on remote)."""
     d = {"items": [dict(i) for i in items], "problems": [dict(p) for p in problems]}
     if gate is not None:
         d["gate"] = [dict(c) for c in gate]

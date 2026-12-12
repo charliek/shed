@@ -125,7 +125,7 @@ func TestAcceptFixtures(t *testing.T) {
 					t.Fatal(err)
 				}
 				req := fixtureRequest(t, f)
-				a, r := delivery.JudgeAnswer(body, req, f.Placeholders)
+				a, r := delivery.JudgeFor(body, req, delivery.JudgeForOptions(f.Placeholders, true, false))
 				if r != nil {
 					t.Fatalf("refused: %v", r)
 				}
@@ -147,7 +147,7 @@ func TestAcceptFixtures(t *testing.T) {
 				for _, g := range a.Gate {
 					given[g.Name] = g.Placeholder
 				}
-				b, r := delivery.JudgeAnswer(again, req, given)
+				b, r := delivery.JudgeFor(again, req, delivery.JudgeForOptions(given, true, false))
 				if r != nil {
 					t.Fatalf("its own encoding is refused: %v", r)
 				}
@@ -237,7 +237,7 @@ func TestRefuseFixtures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, r := delivery.JudgeAnswer(body, fixtureRequest(t, f), f.Placeholders)
+				_, r := delivery.JudgeFor(body, fixtureRequest(t, f), delivery.JudgeForOptions(f.Placeholders, true, false))
 				if r == nil {
 					t.Fatalf("accepted; want refused under %s", rule)
 				}
@@ -302,7 +302,7 @@ func TestFixturesAnswerAnyRequest(t *testing.T) {
 				}
 				req := *fixtureRequest(t, f)
 				req.ID = other
-				_, r := delivery.JudgeAnswer(body, &req, f.Placeholders)
+				_, r := delivery.JudgeFor(body, &req, delivery.JudgeForOptions(f.Placeholders, true, false))
 				got := "accepted"
 				if r != nil {
 					got = string(r.Rule)

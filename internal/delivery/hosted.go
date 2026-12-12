@@ -189,7 +189,7 @@ func (h hostedSource) Ask(ctx context.Context, q Asked) (Result, error) {
 	}
 	switch status {
 	case HostedAnswer:
-		a, refusal := ParseAnswer(body, q.Request)
+		a, refusal := judgeFor(body, q.Request, judgeForOptions{placeholders: p.Placeholders, gated: p.Gated, valuesOnly: q.valuesOnly})
 		if refusal != nil {
 			res.Outcome, res.Reason, res.Rule = OutcomeRefused, ReasonAnswerRefused, refusal.Rule
 		} else {

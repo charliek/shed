@@ -17,8 +17,9 @@ import (
 
 // The hosted source (the provision contract, section 3b): the delivery
 // scope and POST /v1/deliveries. The reference service takes a request of
-// version 2 or 3 and answers in the request's version, from canned items
-// and, on version 3, canned gate credentials; or it is told to send any
+// version 3 only (any other, version 2 included, is 400 BAD_REQUEST) and
+// answers it from canned items and canned gate credentials; or it is told
+// to send any
 // reply a server must classify (the contract's hosted/replies): silence, a
 // late answer, a status and body, an oversize or truncated body, an answer
 // that echoes the bearer (as an item or as a gate credential's value), or
@@ -37,10 +38,10 @@ const (
 	// fixtureRequestID is the id every answer fixture answers; a body sent
 	// as it is has it replaced by the request's id.
 	fixtureRequestID = "0123456789abcdef0123456789abcdef"
-	// versionGate is the provision contract's version with gate
-	// credentials and values requests; the service also takes version 2,
-	// whose answers never carry gate credentials.
-	versionGate = "3"
+	// deliveryVersion is the provision contract's version the service
+	// takes and answers in: version 3, with gate credentials and values
+	// requests. A request of any other version is 400 BAD_REQUEST.
+	deliveryVersion = "3"
 	// silentHold bounds how long a silent reply holds the connection past
 	// the request's deadline, so a client that never gives up does not hold
 	// a handler for ever.
@@ -79,7 +80,7 @@ const (
 	// ModeEchoGate answers 200 with an answer of no item and one gate
 	// credential, echo, whose value is the bearer token presented (the
 	// contract's echo_bearer_gate). A fault: it carries its gate member
-	// whatever the request's version.
+	// whatever the request's reason or backend.
 	ModeEchoGate = "echo_gate"
 	// ModeBody answers Status (200 when zero) with the bytes of BodyBase64,
 	// the fixtures' request id replaced by the request's: any answer
@@ -97,10 +98,9 @@ type Delivery struct {
 	Problems json.RawMessage `json:"problems,omitempty"`
 	// Gate is the canned answer's gate credentials, a JSON array sent as it
 	// is (the contract's {name, value, rules}); absent is none. Only a
-	// version 3 answer for a shed on firecracker or vz carries them: beside
-	// the items for a create or provision (no gate member when there are
-	// none), alone for a start or refresh (always written, [] when there
-	// are none). A version 2 answer never has a gate member.
+	// answer for a shed on firecracker or vz carries them: beside the items
+	// for a create or provision (no gate member when there are none), alone
+	// for a start or refresh (always written, [] when there are none).
 	Gate json.RawMessage `json:"gate,omitempty"`
 	// Status, Headers, Body and Text are ModeStatus's reply (Status is also
 	// ModeBody's).
@@ -127,14 +127,11 @@ type DeliveryInputs interface {
 
 var (
 	requestIDRx = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	// versions are the request versions the service takes.
-	versions = map[string]bool{"2": true, versionGate: true}
-	reasons  = map[string]bool{"create": true, "provision": true, "start": true, "refresh": true}
+	reasons     = map[string]bool{"create": true, "provision": true, "start": true, "refresh": true}
 )
 
 // deliveryRequest is what the service reads of a request.
 type deliveryRequest struct {
-	version  string // "2" or "3", as the request wrote it
 	id       string
 	reason   string
 	user     string
@@ -143,10 +140,10 @@ type deliveryRequest struct {
 	backend  string
 }
 
-// values reports whether req is a values request of version 3 (start or
-// refresh), answered with gate credentials only.
+// values reports whether req is a values request (start or refresh),
+// answered with gate credentials only.
 func (req deliveryRequest) values() bool {
-	return req.version == versionGate && (req.reason == "start" || req.reason == "refresh")
+	return req.reason == "start" || req.reason == "refresh"
 }
 
 // gated reports whether req's shed is on a backend with a gate, the only
@@ -158,7 +155,7 @@ func (req deliveryRequest) gated() bool {
 // errNotARequest is every reason a body is not a request: one fixed
 // classification, so nothing of the body (a member name, a value) reaches an
 // error or a log line.
-var errNotARequest = errors.New("the body is not a request of the provision contract's version 2 or 3")
+var errNotARequest = errors.New("the body is not a request of the provision contract's version 3")
 
 // shedIDRx is a shed id: 1 to 64 lowercase letters and digits.
 var shedIDRx = regexp.MustCompile(`^[a-z0-9]{1,64}$`)
@@ -215,7 +212,7 @@ func members(raw json.RawMessage, allowed, required []string) (map[string]json.R
 
 // parseDeliveryRequest reads the request document as the contract's
 // section 1 shapes it: one strict JSON object of the request's members,
-// all present; version 2 or 3; a request id; one of the four reasons; a
+// all present; version 3; a request id; one of the four reasons; a
 // deadline in the contract's time form; a user of 1 to 64 bytes with no
 // control character; and a shed object with its required name, id and
 // backend and its optional repo {url, name?}, local_dir and project_dir,
@@ -235,10 +232,9 @@ func parseDeliveryRequest(b []byte) (deliveryRequest, error) {
 	}
 	top := []string{"version", "id", "reason", "deadline", "user", "shed"}
 	raw, ok := members(b, top, top)
-	if !ok || !versions[string(raw["version"])] {
+	if !ok || string(raw["version"]) != deliveryVersion {
 		return none, errNotARequest
 	}
-	version := string(raw["version"])
 	str := func(m map[string]json.RawMessage, name string) (string, bool) { return jsonString(m[name]) }
 	id, ok := str(raw, "id")
 	if !ok || !requestIDRx.MatchString(id) {
@@ -303,7 +299,7 @@ func parseDeliveryRequest(b []byte) (deliveryRequest, error) {
 			}
 		}
 	}
-	return deliveryRequest{version: version, id: id, reason: reason, user: user, deadline: deadline, shedID: sid, backend: backend}, nil
+	return deliveryRequest{id: id, reason: reason, user: user, deadline: deadline, shedID: sid, backend: backend}, nil
 }
 
 // handleDeliveries answers POST /v1/deliveries. It checks, in order: the
@@ -347,7 +343,7 @@ func (s *Server) handleDeliveries(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// A fixed classification: nothing of the body is logged.
 		s.logf("deliveries refused: %v", errNotARequest)
-		writeV1Error(w, http.StatusBadRequest, "BAD_REQUEST", "the body is not a request of the provision contract's version 2 or 3", 0)
+		writeV1Error(w, http.StatusBadRequest, "BAD_REQUEST", "the body is not a request of the provision contract's version 3", 0)
 		return
 	}
 	// One line per request, from the parsed request only (its reason and
@@ -430,10 +426,10 @@ func emptyList(raw json.RawMessage) bool {
 	return len(bytes.TrimSpace(raw)) == 0 || (json.Unmarshal(raw, &elems) == nil && len(elems) == 0)
 }
 
-// answerBody writes an answer to req in req's version: its items and
-// problems, and its gate member when gate is not nil.
+// answerBody writes an answer to req: its items and problems, and its gate
+// member when gate is not nil.
 func answerBody(req deliveryRequest, items, problems, gate json.RawMessage) []byte {
-	b := `{"version":` + req.version + `,"id":"` + req.id + `","items":` + string(list(items)) + `,"problems":` + string(list(problems))
+	b := `{"version":` + deliveryVersion + `,"id":"` + req.id + `","items":` + string(list(items)) + `,"problems":` + string(list(problems))
 	if gate != nil {
 		b += `,"gate":` + string(list(gate))
 	}
@@ -444,13 +440,12 @@ func answerBody(req deliveryRequest, items, problems, gate json.RawMessage) []by
 // write it (shed's crate: Answer::to_json, and Answer::to_json_values for a
 // hosted source's values answer):
 //
-//   - version 2: d's items and problems, never a gate member;
-//   - a version 3 create or provision: d's items and problems, and d's gate
+//   - a create or provision: d's items and problems, and d's gate
 //     credentials when the shed is gated and there are any (no gate member
 //     otherwise);
-//   - a version 3 start or refresh: no item, no problem, and a gate member
-//     always: d's gate credentials for a gated shed, [] when there are none
-//     or the shed is not gated.
+//   - a start or refresh: no item, no problem, and a gate member always:
+//     d's gate credentials for a gated shed, [] when there are none or the
+//     shed is not gated.
 func cannedAnswer(req deliveryRequest, d Delivery) []byte {
 	switch {
 	case req.values():
@@ -459,7 +454,7 @@ func cannedAnswer(req deliveryRequest, d Delivery) []byte {
 			gate = list(d.Gate)
 		}
 		return answerBody(req, nil, nil, gate)
-	case req.version == versionGate && req.gated() && !emptyList(d.Gate):
+	case req.gated() && !emptyList(d.Gate):
 		return answerBody(req, d.Items, d.Problems, d.Gate)
 	default:
 		return answerBody(req, d.Items, d.Problems, nil)
@@ -511,7 +506,7 @@ func (s *Server) answerDelivery(w, raw http.ResponseWriter, r *http.Request, req
 			w.WriteHeader(status)
 		}
 	case ModeOversize:
-		head := []byte(`{"version":` + req.version + `,"id":"` + req.id + `","items":[],"problems":[],"pad":"`)
+		head := []byte(`{"version":` + deliveryVersion + `,"id":"` + req.id + `","items":[],"problems":[],"pad":"`)
 		tail := []byte(`"}`)
 		pad := maxDeliveryAnswer + 1 - len(head) - len(tail)
 		body := make([]byte, 0, maxDeliveryAnswer+1)

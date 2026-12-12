@@ -12,7 +12,7 @@ import (
 	"github.com/charliek/shed/internal/delivery"
 )
 
-// The hosted source's client (the provision contract, version 2, section
+// The hosted source's client (the provision contract, version 3, section
 // 3b): a separate delivery token (scope deliveries:request), cached apart
 // from the pull's under the same rules, and one POST /v1/deliveries per
 // delivery, on a second HTTP client that waits for the reply as long as the

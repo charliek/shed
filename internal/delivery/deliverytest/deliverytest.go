@@ -221,6 +221,12 @@ func AnswerOf(id string, files []FileItem, envs []EnvItem, problems []delivery.P
 	return answerOf(delivery.Version, id, files, envs, problems, nil)
 }
 
+// AnswerTo is AnswerOf in req's version: an answer to req (an answer is
+// judged by its request's version), with no gate member.
+func AnswerTo(req *delivery.Request, files []FileItem, envs []EnvItem, problems []delivery.Problem) []byte {
+	return answerOf(req.Version, req.ID, files, envs, problems, nil)
+}
+
 // GateCred is a gate credential for a version 3 answer.
 type GateCred struct {
 	Name, Value string

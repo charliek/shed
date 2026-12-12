@@ -1,6 +1,6 @@
 {
   "name": "deliveries-old-version",
-  "description": "A request of version 1: 400 BAD_REQUEST.",
+  "description": "A request of version 1, then one of version 2: each 400 BAD_REQUEST (the service takes version 3 only).",
   "before": [
     {
       "sources.set": "ada"
@@ -46,6 +46,50 @@
         },
         "body": {
           "version": 1,
+          "id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+          "reason": "create",
+          "deadline": "2026-11-16T06:00:30Z",
+          "user": "ada",
+          "shed": {
+            "name": "widgets",
+            "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu",
+            "backend": "remote",
+            "repo": {
+              "url": "git@git.example.test:example/widgets.git",
+              "name": "example/widgets"
+            },
+            "project_dir": "/home/shed/widgets"
+          }
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "Cache-Control": "no-store",
+          "Content-Type": "application/json",
+          "ETag": null,
+          "Pragma": null,
+          "Retry-After": null,
+          "WWW-Authenticate": null
+        },
+        "body": {
+          "error": {
+            "code": "BAD_REQUEST",
+            "message": "{{message}}"
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/deliveries",
+        "headers": {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer {{delivery_token}}"
+        },
+        "body": {
+          "version": 2,
           "id": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
           "reason": "create",
           "deadline": "2026-11-16T06:00:30Z",

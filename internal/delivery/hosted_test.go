@@ -19,9 +19,9 @@ import (
 // The hosted fixtures (CONTRACT.md, "Hosted exchanges" and "Hosted
 // replies"), each version's, held to their closed languages here. The
 // exchanges run against the reference account service in
-// internal/directory/refserver, which reads version 2's until it speaks
-// version 3 (plan 048's H3 moves it); version 3's are only held to their
-// language until then. A server's classification of the replies, through
+// internal/directory/refserver, which runs version 3's (it speaks version
+// 3 only); version 2's are held to their language here alone. A server's
+// classification of the replies, through
 // its hosted client and this package's hosted source, is
 // internal/directory's TestHostedRepliesClassified (version 3's).
 

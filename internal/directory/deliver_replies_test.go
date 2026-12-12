@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,23 +39,9 @@ var (
 // answersOf is the answer fixtures' folder of the contract version a
 // request was sent in: an answer fixture is the body of an answer to a
 // request of its own version, so a reply answers the request the server
-// sent (version 2 until the hosted request is version 3, plan 048's H4).
+// sent (the hosted request is version 3).
 func answersOf(version int) string {
 	return filepath.Join(provisionContract, fmt.Sprintf("v%d", version), "fixtures", "answers")
-}
-
-// pendingV3 are the replies that need the server to send the hosted source
-// a version 3 request (an answer of version 3, gate credentials, a values
-// request), which it does not yet: each is parsed and named here, and
-// skipped by name. Plan 048's H4 sends version 3 and empties the list.
-var pendingV3 = []string{
-	"call-403-insufficient-scope-on-values",
-	"call-404-no-source-on-values",
-	"call-gate-accepted",
-	"call-gate-on-values-request-with-items",
-	"call-gate-refused-value-in-item",
-	"call-values-without-gate",
-	"call-version-2-answer",
 }
 
 // hostedReply is one reply of a fixture.
@@ -265,15 +250,14 @@ func (s *replyService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // client and the hosted source, and holds the outcome to its expectation:
 // the result, the failure reason and the rule, the source recorded (the
 // service for every request that was made), and how many calls were sent
-// (one, and one more after a 401). The fixtures named in pendingV3 are
-// parsed and skipped.
+// (one, and one more after a 401).
 func TestHostedRepliesClassified(t *testing.T) {
 	dir := filepath.Join(provided, "fixtures", "hosted", "replies")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, pending := 0, 0
+	n := 0
 	for _, e := range entries {
 		if !strings.HasSuffix(e.Name(), ".json") {
 			continue
@@ -289,13 +273,6 @@ func TestHostedRepliesClassified(t *testing.T) {
 		}
 		if f.Name+".json" != e.Name() {
 			t.Fatalf("%s is named %q", e.Name(), f.Name)
-		}
-		if slices.Contains(pendingV3, f.Name) {
-			pending++
-			t.Run(f.Name, func(t *testing.T) {
-				t.Skip("needs a version 3 request to the hosted source (plan 048, H4)")
-			})
-			continue
 		}
 		t.Run(f.Name, func(t *testing.T) {
 			t.Parallel()
@@ -364,8 +341,5 @@ func TestHostedRepliesClassified(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no hosted reply fixture")
-	}
-	if pending != len(pendingV3) {
-		t.Fatalf("%d of pendingV3's %d replies are fixtures: the list names one that is not", pending, len(pendingV3))
 	}
 }

@@ -59,6 +59,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 REF_SOURCE_BIN = REPO_ROOT / "bin" / "test" / "shed-provision-ref"
 CONTRACT_DIR = REPO_ROOT / "tests" / "provision-contract" / "v2"
 REFUSE_DIR = CONTRACT_DIR / "fixtures" / "answers" / "refuse"
+# The hosted source is asked in version 3 (the contract's section 3b), so
+# the answers it is refused for are version 3's.
+HOSTED_REFUSE_DIR = REPO_ROOT / "tests" / "provision-contract" / "v3" / "fixtures" / "answers" / "refuse"
 
 # The shed user's home, where `base: home` items land.
 HOME = "/home/shed"
