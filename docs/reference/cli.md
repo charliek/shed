@@ -1069,6 +1069,12 @@ A request to a [terminated host](network.md#terminated-hosts) also shows, in `DE
 2026-12-06 10:22:03  deny        tls    api.example.test:443        path_refused   GET
 ```
 
+An allow line a rule decided also shows `set <names>` in `DETAIL`: the rule sets whose entries allowed it, comma separated (`set github,staging`). With `--json` it is the line's `rule_set` member. It comes after `rule` and before `credential`; refusals and close lines have none. See [Network](network.md#the-audit-log-and-shed-network-log).
+
+```text
+2026-12-06 10:22:05  allow       tls    api.example.test:443        in_rules       POST rule /hooks/* set github,staging credential example-key
+```
+
 The `REASON` values are listed under [Network](network.md#the-audit-log-and-shed-network-log). A shed that is not gated has no log: the command says so and prints nothing else. With `--json`, a read prints the [`GET /api/sheds/{name}/network/log`](api.md#get-apishedsnamenetworklog) document, and `-f` prints one JSON line per log line.
 
 **The gap note.** A follow that falls behind what one read of the log reaches, or whose file rotated past its place, prints `… some lines were skipped (the follow fell behind the gate's log)` (with `--json`, the line `{"gap":true}`) and goes on from the newest line. The lines between were not sent; read them with `shed network log` and `--since`. A read whose scan stopped before the start of the log says `Note: the log is long; older lines were not read.` on stderr.
