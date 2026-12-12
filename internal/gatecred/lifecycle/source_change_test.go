@@ -1174,3 +1174,316 @@ func TestCloseLaterLeavesAHandOffClose(t *testing.T) {
 		t.Fatalf("%d push(es) and %d close(s), want the hand-off's one failed push and one close", p-pushes, c-closes)
 	}
 }
+
+// diskPending is whether the shed's record on disk has a removal pending.
+func (re *refreshEnv) diskPending() bool {
+	re.t.Helper()
+	data, err := os.ReadFile(filepath.Join(re.root, re.sh.Name, gatecred.FileName))
+	if err != nil {
+		re.t.Fatal(err)
+	}
+	var rec struct {
+		RemovalPending bool `json:"removal_pending"`
+	}
+	if err := json.Unmarshal(data, &rec); err != nil {
+		re.t.Fatal(err)
+	}
+	return rec.RemovalPending
+}
+
+// waitCloses waits until the host has counted n closes.
+func (re *refreshEnv) waitCloses(n int) {
+	re.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if _, c := re.host.counts(); c >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			re.t.Fatalf("never %d close(s)", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestAnswerDuringAPendingRemovalCloses (plan 048 P1 review, CodeRabbit
+// 16; re-review item 2): a source change whose push and close the gate
+// refused (the hand-off worker waits to try again), then an answer to a
+// request numbered after it, applied while the removal is still pending,
+// whose push the gate refuses: the gate may still hold the replaced
+// source's value, so the shed is closed at its gate (pushOrClose), whether
+// the answer gives github or not. That close is the removal's
+// (closedForRemoval): the mark is cleared, and the worker, woken with the
+// gate taking pushes again, ends without pushing (a push would put the
+// shed back at its gate).
+func TestAnswerDuringAPendingRemovalCloses(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		values []gatecred.Value
+	}{
+		{"github absent", nil},
+		{"github given", []gatecred.Value{{Name: "github", Value: sentinel + "new"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			re := newHandOffEnv(t)
+			inc := Inc(re.sh)
+			re.m.retry = []time.Duration{time.Hour}
+			re.m.drain = 10 * time.Second
+			re.host.mu.Lock()
+			re.host.pushErr, re.host.closeErr = errors.New("gate refused"), errors.New("close refused")
+			re.host.mu.Unlock()
+			re.m.SourceChanged("alice", machine1)
+			re.waitCloses(1)
+			re.host.mu.Lock()
+			re.host.closeErr = nil
+			re.host.mu.Unlock()
+			seq := re.m.Store().Begin(inc)
+			if err := re.m.apply(context.Background(), inc, "id1", 0, re.boot(), seq, gatecred.ReasonRefresh, true, c.values, nil, nil); !errors.Is(err, errNotPushed) {
+				t.Fatalf("the answer = %v, want not pushed", err)
+			}
+			pushes, closes := re.host.counts()
+			if closes != 2 {
+				t.Fatalf("closes %d, want the worker's and the answer's", closes)
+			}
+			if re.pending() || re.diskPending() {
+				t.Fatalf("after the answer's close, the mark: %v in memory, %v on disk", re.pending(), re.diskPending())
+			}
+			re.host.mu.Lock()
+			re.host.pushErr = nil
+			re.host.mu.Unlock()
+			re.m.handOffLater(inc, re.boot()) // wakes the waiting worker
+			waitDone(t, "the woken worker", re.m.Wait)
+			if p, c := re.host.counts(); p != pushes || c != closes || re.workers() != 0 {
+				t.Fatalf("the worker pushed %d, closed %d after the answer's close; workers %d", p-pushes, c-closes, re.workers())
+			}
+		})
+	}
+}
+
+// TestRemovalNotTakenIsRetried (plan 048 P1 review, CodeRabbit 13): a
+// tick's answer that takes github away, whose push and close the gate both
+// refuse: the removal is pending, on disk too, and the hand-off worker
+// pushes again, with no answer from the source, until the gate takes the
+// state without github; the mark is then cleared, and the source is asked
+// nothing more (the answer was applied after the latest unload).
+func TestRemovalNotTakenIsRetried(t *testing.T) {
+	re := newHandOffEnv(t)
+	re.m.retry = []time.Duration{time.Millisecond}
+	re.req.mu.Lock()
+	re.req.values = nil
+	re.req.mu.Unlock()
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr = errors.New("gate refused"), errors.New("close refused")
+	re.host.mu.Unlock()
+	if re.tickNow() == 0 {
+		t.Fatal("no tick")
+	}
+	if !re.pending() || !re.diskPending() {
+		t.Fatalf("after the refused push and close: pending %v in memory, %v on disk", re.pending(), re.diskPending())
+	}
+	re.waitCloses(2) // the worker's first try was refused too
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr = nil, nil
+	re.host.mu.Unlock()
+	waitDone(t, "the hand-off", re.m.Wait)
+	re.host.mu.Lock()
+	last := re.host.last
+	re.host.mu.Unlock()
+	if last == nil || last.Values == nil || last.Values.Keep || len(last.Values.Values) != 0 {
+		t.Fatalf("the gate's last state %+v: want the empty set", last)
+	}
+	if re.pending() || re.diskPending() || re.workers() != 0 {
+		t.Fatalf("pending %v in memory, %v on disk, workers %d", re.pending(), re.diskPending(), re.workers())
+	}
+	if n := len(re.requests()); n != 1 {
+		t.Fatalf("%d requests, want the tick's alone", n)
+	}
+}
+
+// TestHandOffWakesOnAJoin (plan 048 P1 review, CodeRabbit 10): a worker
+// waiting its delay (an hour) after the gate refused its push and close
+// does not try again while nothing new comes; a source change joining it
+// wakes it at once, and, the gate taking pushes again, it delivers the
+// latest removal and asks once.
+func TestHandOffWakesOnAJoin(t *testing.T) {
+	re := newHandOffEnv(t)
+	re.m.retry = []time.Duration{time.Hour}
+	re.req.hold = true
+	tries := re.countTries()
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr = errors.New("gate refused"), errors.New("close refused")
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	<-tries
+	re.waitCloses(1)
+	select {
+	case <-tries:
+		t.Fatal("the worker tried again with nothing new")
+	case <-time.After(100 * time.Millisecond):
+	}
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr = nil, nil
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", gatecred.SourceMachine("m2"))
+	waitDone(t, "the woken hand-off", re.m.Wait)
+	if re.pending() || re.workers() != 0 || re.recordSource() != gatecred.SourceMachine("m2") {
+		t.Fatalf("pending %v, workers %d, record %q", re.pending(), re.workers(), re.recordSource())
+	}
+	if reqs := re.requests(); len(reqs) != 1 {
+		t.Fatalf("%d requests, want one to the new source", len(reqs))
+	}
+}
+
+// TestHandOffCloseStopsAStartChain (plan 048 P1 review, CodeRabbit 11): a
+// start's chain that raised Busy before a hand-off closed the shed at its
+// gate (the push refused, the close taken) sends nothing in that boot.
+func TestHandOffCloseStopsAStartChain(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	boot := re.boot()
+	done := re.m.Busy(inc)
+	re.host.mu.Lock()
+	re.host.pushErr = errors.New("gate refused")
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	re.m.Wait()
+	if _, closes := re.host.counts(); closes != 1 {
+		t.Fatalf("set-up: closes %d", closes)
+	}
+	re.host.mu.Lock()
+	re.host.pushErr = nil
+	re.host.mu.Unlock()
+	re.m.request(inc, boot, gatecred.ReasonStart, done)
+	re.m.Wait()
+	if n := len(re.requests()); n != 0 {
+		t.Fatalf("the start's chain sent %d request(s) after the close", n)
+	}
+}
+
+// TestSourceConnectedAsksAnOfflineShed (plan 048 P1 review, CodeRabbit 1):
+// a bind while the machine is not connected: the hand-off's ask fails
+// (source_offline) and its retries are over. When a machine's stream of
+// another user connects, or one of alice's while a request for the shed is
+// in flight, nothing is asked; when alice's connects, the shed is asked
+// once and the answer held; a later connection asks nothing more.
+func TestSourceConnectedAsksAnOfflineShed(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = nil
+	re.req.mu.Lock()
+	re.req.fail = true
+	re.req.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	re.m.Wait()
+	if n := len(re.requests()); n != 1 || lineState(re.m.Lines(re.sh), "github") != missingOffline {
+		t.Fatalf("set-up: %d requests, github %q", n, lineState(re.m.Lines(re.sh), "github"))
+	}
+	re.req.mu.Lock()
+	re.req.fail = false
+	re.req.mu.Unlock()
+	for _, step := range []struct {
+		name, user string
+		inFlight   bool
+		asked      int
+		state      string
+	}{
+		{"another user", "bob", false, 0, missingOffline},
+		{"a request in flight", "alice", true, 0, missingOffline},
+		{"the machine connects", "alice", false, 1, config.GateCredentialHeld},
+		{"again, the values held", "alice", false, 0, config.GateCredentialHeld},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			before := len(re.requests())
+			done := func() {}
+			if step.inFlight {
+				done = re.m.Busy(inc)
+			}
+			re.m.SourceConnected(step.user)
+			re.m.Wait()
+			done()
+			if n := len(re.requests()) - before; n != step.asked {
+				t.Fatalf("%d request(s), want %d", n, step.asked)
+			}
+			if got := lineState(re.m.Lines(re.sh), "github"); got != step.state {
+				t.Fatalf("github %q, want %q", got, step.state)
+			}
+		})
+	}
+}
+
+// TestConnectDuringTheLastAttempt (plan 048 P1 re-review, item 1): a
+// machine's stream that connects while the hand-off's chain is in its last
+// attempt (no source) asks nothing then (a request is in flight) but is
+// marked on the shed; once that attempt fails and the chain ends, one more
+// request goes out, and its answer is held.
+func TestConnectDuringTheLastAttempt(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Millisecond}
+	calls := 0
+	re.req.mu.Lock()
+	re.req.failN = 2
+	re.req.beforeSend = func() {
+		re.req.mu.Lock()
+		calls++
+		n := calls
+		re.req.mu.Unlock()
+		if n != 2 {
+			return
+		}
+		// The last attempt, in flight: the stream connects.
+		re.m.SourceConnected("alice")
+		for deadline := time.Now().Add(2 * time.Second); !re.m.Store().Reconnected(inc) && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	re.req.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	waitDone(t, "the chains", re.m.Wait)
+	if n := len(re.requests()); n != 3 {
+		t.Fatalf("%d requests, want the chain's two and one after the connect", n)
+	}
+	if got := lineState(re.m.Lines(re.sh), "github"); got != config.GateCredentialHeld {
+		t.Fatalf("github %q", got)
+	}
+	if re.m.Store().Reconnected(inc) {
+		t.Fatal("the mark is still set")
+	}
+}
+
+// TestHandOffCloseWhileARequestWaitsForASlot (plan 048 P1 re-review, item
+// 3): a request numbered after a source change, before the hand-off closed
+// the shed at its gate, that waits for its slot while the worker's close
+// is taken: it is not dispatched (Live).
+func TestHandOffCloseWhileARequestWaitsForASlot(t *testing.T) {
+	re := newHandOffEnv(t)
+	inc := Inc(re.sh)
+	re.m.retry = []time.Duration{time.Hour}
+	re.m.drain = 10 * time.Second
+	re.host.mu.Lock()
+	re.host.pushErr, re.host.closeErr = errors.New("gate refused"), errors.New("close refused")
+	re.host.mu.Unlock()
+	re.m.SourceChanged("alice", machine1)
+	re.waitCloses(1) // the worker waits to try again
+	re.host.mu.Lock()
+	re.host.closeErr = nil
+	re.host.mu.Unlock()
+	re.req.mu.Lock()
+	before := re.req.sent
+	re.req.beforeSend = func() {
+		// Waiting for its slot: the worker tries again, and its close is
+		// taken.
+		re.m.handOffLater(inc, re.boot())
+		re.waitCloses(2)
+	}
+	re.req.mu.Unlock()
+	if seq, _ := re.m.requestOnce(inc, re.boot(), gatecred.ReasonStart, 0, false); seq == 0 {
+		t.Fatal("the request was not numbered")
+	}
+	re.req.mu.Lock()
+	sent := re.req.sent - before
+	re.req.mu.Unlock()
+	if sent != 0 {
+		t.Fatalf("%d request(s) dispatched after the close", sent)
+	}
+	re.m.Close()
+}

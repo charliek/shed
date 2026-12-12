@@ -107,7 +107,7 @@ A start and a refresh write no file, and a credential the shed did not already h
 
 ### A bind or an unbind
 
-`shed source use`, the desktop's **Answer from here**, a move to another machine and `shed source unbind` all change who answers for the person. On a server with a gate, the server drops them before the command returns, and the gate stops using them as soon as it takes the shed's new state. `shed network show` reads `missing (source offline)` until the new source answers. The server then asks the new source. A machine just bound is not connected yet, so the first ask fails and is retried after 30 seconds, 2 minutes and 10 minutes; after an unbind, the account service answers again.
+`shed source use`, the desktop's **Answer from here**, a move to another machine and `shed source unbind` all change who answers for the person. On a server with a gate, the server drops them before the command returns, and the gate stops using them as soon as it takes the shed's new state. `shed network show` reads `missing (source offline)` until the new source answers. The server then asks the new source. A machine just bound is not connected yet, so the first ask fails and is retried after 30 seconds, 2 minutes and 10 minutes, and asked again when the machine's stream connects; after an unbind, the account service answers again.
 
 ### What a person does
 

@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -317,14 +318,16 @@ func TestValuesRequesterPeriodic(t *testing.T) {
 		{PolicyService, OriginDirectory, true, true},
 		{PolicyService, OriginLocal, false, false},
 	} {
-		pin := newFakePin()
-		if tc.bound {
-			pin.connect("ada")
-		}
-		v := NewValuesRequester(policyService(pin, tc.policy, &countingHosted{}), nil)
-		if got := v.Periodic("ada", tc.origin); got != tc.want {
-			t.Errorf("policy %s, origin %s, bound %v: Periodic = %v, want %v", tc.policy, tc.origin, tc.bound, got, tc.want)
-		}
+		t.Run(fmt.Sprintf("%s/%s/bound=%v", tc.policy, tc.origin, tc.bound), func(t *testing.T) {
+			pin := newFakePin()
+			if tc.bound {
+				pin.connect("ada")
+			}
+			v := NewValuesRequester(policyService(pin, tc.policy, &countingHosted{}), nil)
+			if got := v.Periodic("ada", tc.origin); got != tc.want {
+				t.Errorf("policy %s, origin %s, bound %v: Periodic = %v, want %v", tc.policy, tc.origin, tc.bound, got, tc.want)
+			}
+		})
 	}
 	if (&ValuesRequester{}).Periodic("ada", OriginDirectory) {
 		t.Error("a requester with no service is on the timer")

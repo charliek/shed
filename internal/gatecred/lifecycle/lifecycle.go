@@ -695,17 +695,26 @@ func (m *Manager) closeShed(ctx context.Context, sh *config.Shed) error {
 // pushOrClose pushes sh's state (gate credentials or values taken from
 // it: an owner change cleared them, or a values answer removed some) and,
 // when the gate does not take it, takes sh from its gate (Host.Close, with
-// a deadline of its own). Under sh's lock.
+// a deadline of its own). Under sh's lock. When the close is refused too,
+// the error wraps errNotClosed.
 func (m *Manager) pushOrClose(ctx context.Context, sh *config.Shed) error {
 	perr := m.push(ctx, sh)
 	if perr == nil {
 		return nil
 	}
 	if cerr := m.closeShed(ctx, sh); cerr != nil {
-		return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%v), and the shed could not be closed at its gate: %w", perr, cerr)
+		return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%v), and %w: %w", perr, errNotClosed, cerr)
 	}
-	return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%v); the shed is closed at its gate (see the server log)", perr)
+	return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%v); %w (see the server log)", perr, errClosed)
 }
+
+// errNotClosed marks pushOrClose's error when the gate took neither the
+// push nor the close: it may still hold what the push was to take away.
+// errClosed marks it when the close was taken.
+var (
+	errNotClosed = errors.New("the shed could not be closed at its gate")
+	errClosed    = errors.New("the shed is closed at its gate")
+)
 
 // ClearOwner removes sh's gate credentials and values for an owner change
 // it is told of (`shed assign`, plan 045 P13), under sh's lock, before the
@@ -1066,8 +1075,26 @@ func (m *Manager) heldRequest(inc gatecred.Incarnation, boot uint64) {
 	if m.heldWait != nil {
 		m.heldWait()
 	}
+	m.askAgain(inc, boot, m.store.StillMissing, false)
+}
+
+// askAgain is heldRequest's request with its decision (still) made again
+// under the shed's lock; SourceConnected's too, and a chain's end's after
+// a connect it kept out (askReconnected). connected: asked for a machine's
+// stream that connected: when a request for the shed is in flight, the
+// connect is marked on the shed (Store.MarkReconnected) under the lock,
+// for that chain's end to ask once more should it end with no answer
+// applied (plan 048 P1 re-review: a connect during the last attempt).
+func (m *Manager) askAgain(inc gatecred.Incarnation, boot uint64, still func(gatecred.Incarnation, uint64) bool, connected bool) {
 	unlock := m.host.Lock(inc.Name)
-	if m.closing() || m.store.BootOf(inc) != boot || m.inFlight(inc) || m.closedIn(inc, boot) || !m.store.StillMissing(inc, boot) {
+	if m.closing() || m.store.BootOf(inc) != boot || m.closedIn(inc, boot) || !still(inc, boot) {
+		unlock()
+		return
+	}
+	if m.inFlight(inc) {
+		if connected {
+			m.store.MarkReconnected(inc, boot)
+		}
 		unlock()
 		return
 	}
@@ -1234,6 +1261,8 @@ func (m *Manager) RemovalNotPushed(ctx context.Context, sh *config.Shed, cause e
 		m.logf("ERROR: shed %s: a delivery took gate credentials or their values away, and the gate took neither that state (%v) nor the shed's close (%v)", sh.Name, cause, cerr)
 		return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%w), and the shed could not be closed at its gate: %w", cause, cerr)
 	}
+	inc := Inc(sh)
+	m.closedForRemoval(inc, m.store.BootOf(inc))
 	m.logf("ERROR: shed %s: a delivery took gate credentials or their values away, and the gate did not take that state (%v): closed at its gate", sh.Name, cause)
 	return fmt.Errorf("the gate did not take the shed's state without the gate credentials taken from it (%w); the shed is closed at its gate", cause)
 }
@@ -1341,26 +1370,48 @@ func (m *Manager) request(inc gatecred.Incarnation, boot uint64, reason string, 
 	}
 	go func() {
 		defer m.wg.Done()
-		defer done()
-		var prev uint64
-		for attempt := 0; ; attempt++ {
-			seq, ok := m.requestOnce(inc, boot, reason, prev, false)
-			if ok || seq == 0 || attempt >= len(m.retry) {
-				return
-			}
-			prev = seq
-			t := time.NewTimer(m.retry[attempt])
-			select {
-			case <-m.done:
-				t.Stop()
-				return
-			case <-t.C:
-			}
-			if m.closing() || !m.store.Pending(inc, seq) {
-				return
-			}
-		}
+		m.chain(inc, boot, reason)
+		done()
+		m.askReconnected(inc, boot)
 	}()
+}
+
+// chain is request's attempts, until one is answered, none is due, or the
+// retries are over.
+func (m *Manager) chain(inc gatecred.Incarnation, boot uint64, reason string) {
+	var prev uint64
+	for attempt := 0; ; attempt++ {
+		seq, ok := m.requestOnce(inc, boot, reason, prev, false)
+		if ok || seq == 0 || attempt >= len(m.retry) {
+			return
+		}
+		prev = seq
+		t := time.NewTimer(m.retry[attempt])
+		select {
+		case <-m.done:
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		if m.closing() || !m.store.Pending(inc, seq) {
+			return
+		}
+	}
+}
+
+// askReconnected is a chain's end, once it no longer counts as in flight:
+// a machine's stream that connected while it was (Store.MarkReconnected)
+// is asked now, once, when no answer was applied since (an applied answer
+// clears the mark) and the shed's values are still offline: the mark is
+// taken under the shed's lock (askAgain), and a request in flight then
+// keeps it for its own end.
+func (m *Manager) askReconnected(inc gatecred.Incarnation, boot uint64) {
+	if !m.store.Reconnected(inc) {
+		return
+	}
+	m.askAgain(inc, boot, func(inc gatecred.Incarnation, boot uint64) bool {
+		return m.store.TakeReconnected(inc, boot) && m.store.StillOffline(inc, boot)
+	}, true)
 }
 
 // requestOnce sends one request: its sequence number (0: none was sent,
@@ -1368,7 +1419,8 @@ func (m *Manager) request(inc gatecred.Incarnation, boot uint64, reason string, 
 // request it retries (0: none): checked again under the shed's lock, so a
 // retry is never sent once a newer request was made or applied, a stop or
 // a boot made it stale, or the manager is closing; and none is sent once
-// the shed is in a boot other than boot. The lock is released while the
+// the shed is in a boot other than boot, or a hand-off closed it at its
+// gate in boot (closedIn), whatever the reason. The lock is released while the
 // request waits for its slot: it is checked again at its final dispatch,
 // and before its queued line is written (ValuesRequest.Live), and dropped
 // unsent (stale) once its boot moved or a newer request was made.
@@ -1395,6 +1447,14 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 		if !periodic {
 			m.logf("shed %s: stopped or started again since its %s request for its gate credentials was asked for: not sent", inc.Name, reason)
 		}
+		return 0, false
+	}
+	if m.closedIn(inc, boot) {
+		// A hand-off closed the shed at its gate in this boot (a start's
+		// chain that raised Busy before it, say): its answer's push would
+		// put the shed back, and apply refuses it (only a new boot, or a
+		// person's provision, reopens it).
+		unlock()
 		return 0, false
 	}
 	cur, err := m.host.Current(ctx, inc)
@@ -1433,10 +1493,14 @@ func (m *Manager) requestOnce(inc gatecred.Incarnation, boot uint64, reason stri
 		Shed: inc, ID: id, User: owner.User, Origin: cur.Origin, Reason: reason, Seq: seq, Credentials: metas,
 		// At its final dispatch and before its queued line is written: the
 		// shed still in boot, the request still the newest, the manager
-		// not closing (the store's own lock only: it may run on the
-		// stream's writer).
+		// not closing, the shed not closed at its gate by a hand-off since
+		// (the store's lock and hmu only: it may run on the stream's
+		// writer).
 		Live: func() bool {
-			return !m.closing() && m.store.BootOf(inc) == boot && m.store.Pending(inc, seq)
+			// closedIn: a hand-off's close while the request waited for
+			// its slot (it takes hmu only, never the shed's lock: Live
+			// must not block; the close is recorded under hmu).
+			return !m.closing() && m.store.BootOf(inc) == boot && m.store.Pending(inc, seq) && !m.closedIn(inc, boot)
 		},
 		Apply: func(ctx context.Context, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
 			return m.apply(ctx, inc, id, resetGen, boot, seq, reason, periodic, values, notInAnswer, bindingChanged)
@@ -1485,8 +1549,11 @@ var errNotPushed = errors.New("the values were loaded but not pushed to the gate
 // value the gate may hold (a name absent, a binding changed, an empty set)
 // is pushed as a clear is (pushOrClose): when the gate does not take it,
 // the shed is closed at its gate, so the value never stays usable there
-// through a later outage (plan 048 Z6). One that only adds or replaces
-// values keeps the failed push's not_pushed.
+// through a later outage (plan 048 Z6). When the gate takes the close no
+// more than the push, the removal stays pending (removalNotTaken) and the
+// hand-off worker pushes or closes again until the gate takes one, whether
+// or not the source answers again. One that only adds or replaces values
+// keeps the failed push's not_pushed.
 func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string, resetGen, boot, seq uint64, reason string, periodic bool, values []gatecred.Value, notInAnswer, bindingChanged []string) error {
 	unlock := m.host.Lock(inc.Name)
 	defer unlock()
@@ -1557,6 +1624,12 @@ func (m *Manager) apply(ctx context.Context, inc gatecred.Incarnation, id string
 			// (or the error says it could not be), and the values are not
 			// reported held.
 			m.store.Unpushed(inc, seq)
+			switch {
+			case errors.Is(err, errClosed):
+				m.closedForRemoval(inc, boot)
+			case errors.Is(err, errNotClosed):
+				m.removalNotTaken(inc, boot)
+			}
 			return fmt.Errorf("%w: %w", errNotPushed, err)
 		}
 		return nil

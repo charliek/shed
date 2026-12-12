@@ -388,6 +388,9 @@ type Registry struct {
 	sourcePolicy func(user string) string
 	// sourceChanged is told of a person's changed source (SetSourceChanged).
 	sourceChanged func(user, machineID string)
+	// deliveryConnected is told of a version 3 delivery stream registered
+	// (SetDeliveryConnected).
+	deliveryConnected func(user string)
 	// deliveries is each user's delivery stream (delivery.go), at most one.
 	deliveries map[string]*DeliveryStream
 	// closed is set by Close: nothing registers from then on.

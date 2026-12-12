@@ -1695,11 +1695,14 @@ class HostedSut(Sut):
 
     def log_size(self) -> int:
         """The server's log's size now, in bytes (a mark for log_since)."""
+        # The path goes to wc itself, so on [fc] the read is sudo's: a
+        # redirection would be opened by the unprivileged shell first.
         path = shlex.quote(self.server_log())
-        r = self.host(("sudo -n " if self.fc else "") + f"wc -c < {path}", timeout=30)
-        if r.returncode != 0 or not r.stdout.strip().isdigit():
+        r = self.host(("sudo -n " if self.fc else "") + f"wc -c -- {path}", timeout=30)
+        words = r.stdout.split()
+        if r.returncode != 0 or not words or not words[0].isdigit():
             pytest.fail(f"cannot measure the server's log {self.server_log()}: {r.stderr.strip()[-300:]}")
-        return int(r.stdout.strip())
+        return int(words[0])
 
     def log_since(self, offset: int) -> str:
         """The server's log past offset (the whole log when it is now

@@ -14,6 +14,7 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
@@ -1533,13 +1534,17 @@ def test_parse_duration_and_the_refresh_interval():
         assert GC.refresh_interval(f"delivery: {{refresh_interval: {one_minute}}}\n") == pytest.approx(60)
     assert GC.parse_duration("90s") == 90 and GC.parse_duration("2m") == 120 and GC.parse_duration("1h") == 3600
     assert GC.parse_duration("0") == 0
-    for bad in ("", "m", "1x", "-1m", "1 m", "60"):
+    # The optional sign Go takes (CodeRabbit 17): a negative one parses,
+    # and the range checks refuse it.
+    assert GC.parse_duration("+1m") == 60 and GC.parse_duration("-1m") == -60 and GC.parse_duration("+0") == 0
+    assert GC.refresh_interval("delivery: {refresh_interval: +1m}\n") == 60
+    for bad in ("", "m", "1x", "1 m", "60", "+", "-", "+-1m", "--1m", "+ 1m"):
         assert GC.parse_duration(bad) is None, bad
     assert GC.refresh_interval("state_dir: /x\n") == GC.REFRESH_DEFAULT_S
     assert GC.refresh_interval("delivery: {refresh_interval: 0s}\n") == GC.REFRESH_DEFAULT_S
     assert GC.refresh_interval("delivery: {refresh_interval: 1m}\n") == 60
     assert GC.refresh_interval("delivery: {timeout: 30s}\n") == GC.REFRESH_DEFAULT_S
-    for bad in ("30s", "61m", "soon"):
+    for bad in ("30s", "61m", "soon", "-1m", "-10m"):
         with pytest.raises(ValueError):
             GC.refresh_interval(f"delivery: {{refresh_interval: {bad}}}\n")
 
@@ -1554,8 +1559,10 @@ def test_server_config_refresh(tmp_path, capsys):
     assert GC.config_problems(out, PEM, GC.Upstream("192.0.2.10", 47443, "/x")) == []
     assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443"]) == 0
     assert "delivery" not in yaml.safe_load(capsys.readouterr().out)
-    for bad in ("30s", "2h", "x"):
-        assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443", "--refresh", bad]) == 1
+    for bad in ("30s", "2h", "x", "-1m"):
+        assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443", f"--refresh={bad}"]) == 1
+    assert GC.main(["server-config", "--ca", str(ca), "--upstream", "192.0.2.10:47443", "--refresh", "+1m"]) == 0
+    assert GC.refresh_interval(capsys.readouterr().out) == 60
 
 
 def test_hosted_config_problems():
@@ -1916,6 +1923,23 @@ def test_a_write_cut_short_leaves_no_temporary_file(tmp_path):
     assert sorted(p.name for p in control.iterdir()) == []
 
 
+def test_a_write_leaves_a_file_it_did_not_make(tmp_path, monkeypatch):
+    """CodeRabbit 18: a temporary file already there (not this write's)
+    fails the write, and is left as it was: the cleanup is armed only once
+    the write made its own."""
+    from fixtures import pubrules as PR
+
+    control, log = _service_dir(tmp_path)
+    monkeypatch.setattr(PR.secrets, "token_hex", lambda n: "0123456789ab")
+    theirs = control / ".deliveries.json.0123456789ab.tmp"
+    theirs.write_text("not this write's")
+    r = subprocess.run(["bash", "-c", PR.write_command(str(control / "deliveries.json"))],
+                       input="{}", capture_output=True, text=True, timeout=30)
+    assert r.returncode != 0 and "WROTE" not in r.stdout
+    assert theirs.read_text() == "not this write's"
+    assert sorted(p.name for p in control.iterdir()) == [theirs.name]
+
+
 def test_the_teardown_removes_leftover_temporary_files(tmp_path):
     """sol #3: a temporary file a write left (as a killed write would)
     is removed by the teardown's sweep of the control directory; the
@@ -2042,3 +2066,30 @@ def test_a_failed_tick_is_read_from_the_servers_own_lines():
     timeout = log.replace("r2 for shed \"itest-gch-ab12cd34\" for user \"itest-alice\": no answer (source_offline)",
                           "r2 for shed \"itest-gch-ab12cd34\" for user \"itest-alice\": no answer (source_timeout)")
     assert GC.failed_refresh_ticks(timeout, g) == ([], 1)
+
+
+def test_log_size_reads_through_sudo(tmp_path):
+    """CodeRabbit 19: on [fc] the log's path goes to `sudo -n wc`, so the
+    read is privileged (no redirection the unprivileged shell would open);
+    the size is wc's first word. A failure fails the case."""
+    import test_gate_credentials as TGC
+
+    log = tmp_path / "shed-server.log"
+    log.write_text("x" * 1234)
+    sent = []
+
+    def host(fc):
+        def run(command, timeout=120):
+            sent.append(command)
+            local = command.removeprefix("sudo -n ") if fc else command
+            return subprocess.run(["bash", "-c", local], capture_output=True, text=True, timeout=timeout)
+        return run
+
+    for fc in (True, False):
+        sut = SimpleNamespace(fc=fc, server_log=lambda: str(log), host=host(fc))
+        assert TGC.HostedSut.log_size(sut) == 1234
+    assert sent[0] == f"sudo -n wc -c -- {log}" and "<" not in sent[0]
+    assert sent[1] == f"wc -c -- {log}"
+    gone = SimpleNamespace(fc=False, server_log=lambda: str(tmp_path / "gone.log"), host=host(False))
+    with pytest.raises(pytest.fail.Exception):
+        TGC.HostedSut.log_size(gone)

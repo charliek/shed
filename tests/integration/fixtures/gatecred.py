@@ -405,14 +405,18 @@ _DURATION_UNIT = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 1e-3, "us": 1e-6, "\u0
 
 
 def parse_duration(text) -> Optional[float]:
-    """A Go duration (`1m`, `90s`, `1m30s`) in seconds; None when text is
-    not one. A bare 0 is zero."""
+    """A Go duration (`1m`, `90s`, `1m30s`, with an optional sign: `+1m`,
+    `-1m`) in seconds; None when text is not one. A bare 0 is zero. A
+    negative one is a duration: the callers' range checks refuse it."""
     t = str(text).strip()
+    sign = 1.0
+    if t.startswith(("+", "-")):
+        sign, t = (-1.0 if t[0] == "-" else 1.0), t[1:]
     if t == "0":
         return 0.0
     if not t or _DURATION_PART.sub("", t):
         return None
-    return sum(float(n) * _DURATION_UNIT[u] for n, u in _DURATION_PART.findall(t))
+    return sign * sum(float(n) * _DURATION_UNIT[u] for n, u in _DURATION_PART.findall(t))
 
 
 def refresh_interval(config_text: str) -> float:

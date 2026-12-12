@@ -607,24 +607,26 @@ func TestRefreshDuringAProvision(t *testing.T) {
 // TestRefreshSkips (P-g): a shed marked not_asked, and a person bound to a
 // machine (Periodic false), send nothing.
 func TestRefreshSkips(t *testing.T) {
-	t.Run("not asked", func(t *testing.T) {
-		re := newRefreshEnv(t)
-		re.create()
-		if err := re.m.Store().SetNotAsked(Inc(re.sh), true); err != nil {
-			t.Fatal(err)
-		}
-		if s := re.tickNow(); s != 0 || re.sent() != 0 {
-			t.Fatalf("seq %d, %d requests", s, re.sent())
-		}
-	})
-	t.Run("not on the timer", func(t *testing.T) {
-		re := newRefreshEnv(t)
-		re.create()
-		re.req.periodic = false
-		if s := re.tickNow(); s != 0 || re.sent() != 0 {
-			t.Fatalf("seq %d, %d requests", s, re.sent())
-		}
-	})
+	for _, c := range []struct {
+		name string
+		set  func(t *testing.T, re *refreshEnv)
+	}{
+		{"not asked", func(t *testing.T, re *refreshEnv) {
+			if err := re.m.Store().SetNotAsked(Inc(re.sh), true); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"not on the timer", func(_ *testing.T, re *refreshEnv) { re.req.periodic = false }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			re := newRefreshEnv(t)
+			re.create()
+			c.set(t, re)
+			if s := re.tickNow(); s != 0 || re.sent() != 0 {
+				t.Fatalf("seq %d, %d requests", s, re.sent())
+			}
+		})
+	}
 }
 
 // TestRefreshScriptStartAcrossTrustLoss (A7): a shed a script key started

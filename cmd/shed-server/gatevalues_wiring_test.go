@@ -283,13 +283,24 @@ func TestStartGateRefresh(t *testing.T) {
 	never := make(chan struct{})
 	standalone := &config.ServerConfig{}
 	linked := &config.ServerConfig{Auth: &config.AuthConfig{Directory: &config.DirectoryConfig{URL: "https://accounts.example.test"}}}
-	if startGateRefresh(standalone, newManager(standalone), never) {
-		t.Error("a standalone server started the refresh timer")
-	}
-	if startGateRefresh(linked, nil, never) {
-		t.Error("a backend without a gate started the refresh timer")
-	}
-	if !startGateRefresh(linked, newManager(linked), never) {
-		t.Error("a linked server with a gate did not start the refresh timer")
+	for _, c := range []struct {
+		name    string
+		cfg     *config.ServerConfig
+		manager bool
+		want    bool
+	}{
+		{"a standalone server", standalone, true, false},
+		{"a backend without a gate", linked, false, false},
+		{"a linked server with a gate", linked, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var m *lifecycle.Manager
+			if c.manager {
+				m = newManager(c.cfg)
+			}
+			if got := startGateRefresh(c.cfg, m, never); got != c.want {
+				t.Errorf("startGateRefresh = %v, want %v", got, c.want)
+			}
+		})
 	}
 }

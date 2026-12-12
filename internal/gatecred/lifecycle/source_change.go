@@ -94,23 +94,31 @@ func (m *Manager) adoptCheck(inc gatecred.Incarnation) {
 
 // handOffWork is the one hand-off worker of an incarnation (Manager.
 // handOffs): the boot its removal is due in, and a count of the source
-// changes handed to it, by which it sees one that came during a try.
+// changes handed to it, by which it sees one that came during a try; wake
+// ends its wait between tries when one joins it (a token per join, at most
+// one kept, taken under hmu with the count it goes with).
 type handOffWork struct {
 	boot    uint64
 	changes uint64
+	wake    chan struct{}
 }
 
 // handOffLater hands inc's source change, in boot, to its one hand-off
 // worker (H6b re-review): a change for an incarnation that has one only
 // raises what it must deliver (the store's latest removal, which it reads
-// at each try) and the boot; otherwise a tracked worker starts (none once
-// Close was called).
+// at each try) and the boot, and wakes it when it waits between tries
+// (plan 048 P1 review, CodeRabbit 10: the gate may take the new state now);
+// otherwise a tracked worker starts (none once Close was called).
 func (m *Manager) handOffLater(inc gatecred.Incarnation, boot uint64) {
 	key := incKey(inc)
 	m.hmu.Lock()
 	defer m.hmu.Unlock()
 	if w := m.handOffs[key]; w != nil {
 		w.boot, w.changes = max(w.boot, boot), w.changes+1
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
 		return
 	}
 	if !m.track() {
@@ -119,7 +127,7 @@ func (m *Manager) handOffLater(inc gatecred.Incarnation, boot uint64) {
 	if m.handOffs == nil {
 		m.handOffs = map[string]*handOffWork{}
 	}
-	w := &handOffWork{boot: boot, changes: 1}
+	w := &handOffWork{boot: boot, changes: 1, wake: make(chan struct{}, 1)}
 	m.handOffs[key] = w
 	go func() {
 		defer m.wg.Done()
@@ -144,8 +152,9 @@ const (
 // work, waiting the request chain's delays (the last one repeated, with no
 // limit) after each failure. Each try reads what it must deliver once it
 // holds the shed's lock, so changes made while it waited for the lock are
-// its own; one handed to it later (changes moved during the try) is tried
-// at once. It removes itself from the registry in the same
+// its own; one handed to it later (changes moved during the try, or
+// during the wait after it: wake) is tried at once, with the delays from
+// the first again; with none, it waits the delay out. It removes itself from the registry in the same
 // hold of hmu in which it sees no change came since its last try, so a
 // change is either seen by it or starts a new worker. The server's stop
 // ends it (the removal stays pending on disk for the next server).
@@ -173,8 +182,11 @@ func (m *Manager) handOff(inc gatecred.Incarnation, key string, w *handOffWork) 
 			m.hmu.Lock()
 			delete(m.handOffs, key)
 			m.hmu.Unlock()
-			m.logf("ERROR: shed %s: the server stops before its gate took its state without its owner's replaced source's values; the removal stays pending (the next server's start-up makes it)", inc.Name)
+			m.logf("ERROR: shed %s: the server stops before its gate took its state without the values taken from it; the removal stays pending (the next server's start-up makes it)", inc.Name)
 			return
+		case <-w.wake:
+			t.Stop()
+			attempt = 0
 		case <-t.C:
 		}
 	}
@@ -219,6 +231,12 @@ func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try han
 	unlock := m.host.Lock(inc.Name)
 	m.hmu.Lock()
 	boot, seen := w.boot, w.changes
+	// A wake left by a change this try reads is its own: none is kept for
+	// the wait after it.
+	select {
+	case <-w.wake:
+	default:
+	}
 	m.hmu.Unlock()
 	if m.closing() || m.store.BootOf(inc) != boot {
 		unlock()
@@ -237,7 +255,7 @@ func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try han
 	cur, err := m.host.Current(ctx, inc)
 	if err != nil {
 		unlock()
-		m.logf("ERROR: shed %s: its owner's source changed, and its record cannot be read to push its state without the replaced source's values (%v); reading it again", inc.Name, err)
+		m.logf("ERROR: shed %s: its record cannot be read to push its state without the values taken from it (its owner's source changed, or a removal the gate did not take) (%v); reading it again", inc.Name, err)
 		return handOffRetry, seen
 	}
 	if cur == nil || !gated(cur.Shed) {
@@ -248,13 +266,12 @@ func (m *Manager) handOffOnce(inc gatecred.Incarnation, w *handOffWork) (try han
 		if perr := m.push(ctx, cur.Shed); perr != nil {
 			if cerr := m.closeShed(ctx, cur.Shed); cerr != nil {
 				unlock()
-				m.logf("ERROR: shed %s: its owner's source changed; the gate took neither its state without the replaced source's values (%v) nor its close (%v): trying again", inc.Name, perr, cerr)
+				m.logf("ERROR: shed %s: the gate took neither its state without the values taken from it (its owner's source changed, or an answer removed some) (%v) nor its close (%v): trying again", inc.Name, perr, cerr)
 				return handOffRetry, seen
 			}
-			m.markClosed(inc, boot)
-			m.removalClosed(inc)
+			m.closedForRemoval(inc, boot)
 			unlock()
-			m.logf("ERROR: shed %s: its owner's source changed, and the gate did not take its state without the replaced source's values (%v): closed at its gate; its next start, or a provision by its person, asks", inc.Name, perr)
+			m.logf("ERROR: shed %s: the gate did not take its state without the values taken from it (its owner's source changed, or an answer removed some) (%v): closed at its gate; its next start, or a provision by its person, asks", inc.Name, perr)
 			return handOffEnded, seen
 		}
 		if m.store.RemovalPending(inc) {
@@ -323,10 +340,64 @@ func (m *Manager) reopened(inc gatecred.Incarnation) {
 	delete(m.closedFor, incKey(inc))
 }
 
+// closedForRemoval records a close of inc at its gate that took away what
+// a push could not (a removal: apply's, a delivery's RemovalNotPushed, a
+// hand-off's), the one place each of them records it: closed in boot
+// (markClosed: only a new boot or a person's delivery pushes it again, so
+// a hand-off worker waiting to try again ends without pushing) and its
+// pending removal done (removalClosed). Under inc's lock.
+func (m *Manager) closedForRemoval(inc gatecred.Incarnation, boot uint64) {
+	m.markClosed(inc, boot)
+	m.removalClosed(inc)
+}
+
 // removalClosed records that inc was closed at its gate after a source
 // change (Store.RemovalClosed).
 func (m *Manager) removalClosed(inc gatecred.Incarnation) {
 	if err := m.store.RemovalClosed(inc); err != nil {
 		m.logf("Warning: shed %s: closed at its gate, but that could not be recorded (the next server's start-up pushes its state without the values again): %v", inc.Name, err)
+	}
+}
+
+// removalNotTaken is apply's answer that took values away when the gate
+// took neither the push without them nor the shed's close (plan 048 P1
+// review, CodeRabbit 13): the removal is marked pending
+// (Store.RemovalNotTaken) and handed to inc's hand-off worker for boot,
+// which pushes again (or closes) with its delays until the gate takes one,
+// whether or not the source answers again. The worker asks nothing after
+// it: the answer was applied after the latest unload
+// (Store.AnsweredSinceUnload), so it is the source now chosen's. Under
+// inc's lock.
+func (m *Manager) removalNotTaken(inc gatecred.Incarnation, boot uint64) {
+	if err := m.store.RemovalNotTaken(inc); err != nil {
+		m.logf("Warning: shed %s: a removal its gate did not take could not be recorded on disk (it is pending in memory, and pushed again): %v", inc.Name, err)
+	}
+	m.handOffLater(inc, boot)
+}
+
+// SourceConnected is told that a machine of user opened a version 3
+// delivery stream (plugin.Registry.SetDeliveryConnected): each running
+// gated shed of user whose last request for its values got no answer
+// (source_offline: the machine was not connected, after a bind, a start or
+// a restart, and the request's retries are over) is asked again, once,
+// with the usual retries (plan 048 P1 review, CodeRabbit 1). The decision
+// is made again under each shed's lock (askAgain, as Held's request): not
+// while a request for its values is in flight, a hand-off closed it at its
+// gate in this boot, it is marked not_asked or an answer was applied
+// since. It takes the store's lock only (the registry calls it under the
+// user's gate); the requests run in the background, none once Close was
+// called.
+func (m *Manager) SourceConnected(user string) {
+	if m == nil {
+		return
+	}
+	for _, b := range m.store.Offline(user) {
+		if !m.track() {
+			return
+		}
+		go func() {
+			defer m.wg.Done()
+			m.askAgain(b.Inc, b.Boot, m.store.StillOffline, true)
+		}()
 	}
 }

@@ -488,23 +488,26 @@ func TestHostedValuesRequest(t *testing.T) {
 // neither gets a value.
 func TestHostedValuesAbsentAndChanged(t *testing.T) {
 	for _, c := range []struct {
+		name                    string
 		gate                    string
 		values, absent, changed []string
 	}{
-		{gateMember("github"), []string{"github"}, []string{"model"}, nil},
-		{gateMember("other:github", "model"), []string{"model"}, nil, []string{"github"}},
-		{gateMember("other:github"), nil, []string{"model"}, []string{"github"}},
+		{"model absent", gateMember("github"), []string{"github"}, []string{"model"}, nil},
+		{"github bound otherwise", gateMember("other:github", "model"), []string{"model"}, nil, []string{"github"}},
+		{"both", gateMember("other:github"), nil, []string{"model"}, []string{"github"}},
 	} {
-		h := &stubHosted{reply: hostedAnswer(c.gate)}
-		svc, r, shed := hostedFixture(t, h, time.Minute)
-		var got []applied
-		if err := r.RequestValues(context.Background(), hostedValuesReq(shed.ID, gatecred.ReasonRefresh, &got)); err != nil {
-			t.Fatal(err)
-		}
-		if len(got) != 1 || !slices.Equal(valueNames(got[0].values), c.values) || !slices.Equal(got[0].absent, c.absent) || !slices.Equal(got[0].changed, c.changed) {
-			t.Fatalf("%s: applied %+v, want values %v absent %v changed %v", c.gate, got, c.values, c.absent, c.changed)
-		}
-		noSlots(t, svc)
+		t.Run(c.name, func(t *testing.T) {
+			h := &stubHosted{reply: hostedAnswer(c.gate)}
+			svc, r, shed := hostedFixture(t, h, time.Minute)
+			var got []applied
+			if err := r.RequestValues(context.Background(), hostedValuesReq(shed.ID, gatecred.ReasonRefresh, &got)); err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || !slices.Equal(valueNames(got[0].values), c.values) || !slices.Equal(got[0].absent, c.absent) || !slices.Equal(got[0].changed, c.changed) {
+				t.Fatalf("%s: applied %+v, want values %v absent %v changed %v", c.gate, got, c.values, c.absent, c.changed)
+			}
+			noSlots(t, svc)
+		})
 	}
 }
 
@@ -710,7 +713,20 @@ func TestHostedValuesSlotReleasedWhileWaiting(t *testing.T) {
 	go func() {
 		done <- r.RequestValues(context.Background(), hostedValuesReq(shed.ID, gatecred.ReasonStart, &got))
 	}()
-	time.Sleep(50 * time.Millisecond)
+	// The request watches its shed's end (inflight) before it waits for a
+	// slot: once it is registered, the stop reaches it.
+	key := shedKey(shed.Name, shed.ID)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		svc.inflight.mu.Lock()
+		n := len(svc.inflight.byShed[key])
+		svc.inflight.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the request never registered in flight")
+		}
+	}
 	svc.EndShed(shed.Name, shed.ID)
 	select {
 	case err := <-done:

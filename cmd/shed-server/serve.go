@@ -207,9 +207,12 @@ func wireGateValues(m *lifecycle.Manager, svc *delivery.Service, shed func(name 
 // wireSourceChange tells the backend's gate-credential manager of every
 // change of a person's credential source the registry makes (a bind, a
 // move, an unbind; plan 048 A10, Z5): the values the old source gave go
-// before the route answers, and the source now chosen is asked. It runs
-// before any route can move a binding. Without a manager (the remote
-// backend) nothing is told.
+// before the route answers, and the source now chosen is asked. It also
+// tells it of each version 3 delivery stream a bound machine registers, so
+// the sheds whose request found no stream are asked again
+// (SourceConnected). It runs before any route can move a binding or a
+// stream can register. Without a manager (the remote backend) nothing is
+// told.
 func wireSourceChange(reg *plugin.Registry, m *lifecycle.Manager) {
 	if m == nil {
 		return
@@ -221,6 +224,7 @@ func wireSourceChange(reg *plugin.Registry, m *lifecycle.Manager) {
 		}
 		m.SourceChanged(user, src)
 	})
+	reg.SetDeliveryConnected(m.SourceConnected)
 }
 
 // startGateRefresh starts the backend's gate-credential refresh timer

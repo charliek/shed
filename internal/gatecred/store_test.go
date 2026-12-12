@@ -1151,8 +1151,8 @@ func TestLateReadsAfterForgetLeaveNoEntry(t *testing.T) {
 	}
 	before := entries()
 	// The request's Live, then its failure, then every other read.
-	if s.BootOf(inc) == boot && s.Pending(inc, seq) {
-		t.Fatal("a deleted shed's request is still live")
+	if pending := s.Pending(inc, seq); pending || s.BootOf(inc) == boot {
+		t.Fatalf("a deleted shed's request is still live: pending %v, boot %d (was %d)", pending, s.BootOf(inc), boot)
 	}
 	s.Failed(inc, seq)
 	s.Current(inc, seq)
@@ -1240,9 +1240,15 @@ func TestRecordSource(t *testing.T) {
 		{SourceMachine("m1"), SourceMachine("m2"), false},
 		{SourceMachine("m1"), SourceService, false},
 	} {
-		if got := SameSource(c.recorded, c.current); got != c.same {
-			t.Errorf("SameSource(%q, %q) = %v", c.recorded, c.current, got)
+		recorded := c.recorded
+		if recorded == "" {
+			recorded = "none"
 		}
+		t.Run(recorded+"/"+c.current, func(t *testing.T) {
+			if got := SameSource(c.recorded, c.current); got != c.same {
+				t.Errorf("SameSource(%q, %q) = %v", c.recorded, c.current, got)
+			}
+		})
 	}
 }
 

@@ -178,6 +178,12 @@ type entry struct {
 	// for one (a provision's request, a start's request, an answer) carries
 	// it and is dropped once it moved (BootOf).
 	boot uint64
+	// reconnected: a machine's stream of the owner connected while a
+	// request for inc's values was in flight, so the connect asked nothing
+	// (MarkReconnected); when that request's chain ends with no answer
+	// applied, it asks once more (TakeReconnected). An applied answer, a
+	// stop or boot and a source change's unload clear it.
+	reconnected bool
 	// live: inc runs at its gate, as far as this server has seen: a boot
 	// began (Boot), or a push for it was built (Gate: a running gated
 	// shed adopted at start-up) and it has not stopped since; a stop
@@ -418,9 +424,11 @@ func (s *Store) Replace(inc Incarnation, owner Owner, source string, metas []Met
 // may hold (plan 048 Z6, as LoadAnswer's): a credential of the metadata
 // replaced that may have one at the gate (its values not known, its last
 // push failed, a source change's removal of them still pending, or a value
-// held) and that is gone, bound to other rules now, or left with no value.
-// A removal pending stays pending (replaceLocked). The caller pushes; when removes and the
-// push fails, it closes the shed at its gate.
+// held) and that is gone, bound to other rules now, or left with no value;
+// and always while a removal is pending (RemovalPending: the gate may still
+// hold the replaced source's values, which only a push it takes or a close
+// ends). A removal pending stays pending (replaceLocked). The caller
+// pushes; when removes and the push fails, it closes the shed at its gate.
 func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, source string, metas []Meta, seq uint64, values []Value) (loaded bool, applied uint64, removes bool, err error) {
 	if err := CheckMetas(metas); err != nil {
 		return false, 0, false, err
@@ -434,9 +442,10 @@ func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, source string, meta
 	if seq == 0 || seq <= e.applied || seq > e.next {
 		return false, e.applied, false, fmt.Errorf("gate credentials of %s: %w", inc.Name, ErrStale)
 	}
+	pending := e.rec.RemovalPending
 	var held []Meta
 	for _, m := range e.rec.Credentials {
-		if !e.loaded || e.unpushed || e.rec.RemovalPending || hasValue(e.values, m.Name) {
+		if !e.loaded || e.unpushed || pending || hasValue(e.values, m.Name) {
 			held = append(held, m)
 		}
 	}
@@ -448,6 +457,7 @@ func (s *Store) ReplaceAndLoad(inc Incarnation, owner Owner, source string, meta
 	}
 	loaded = loadLocked(e, seq, values)
 	staleLocked(e)
+	removes = pending
 	for _, prev := range held {
 		i := slices.IndexFunc(metas, func(m Meta) bool { return m.Name == prev.Name })
 		if i < 0 || !sameBinding(prev, metas[i]) || !hasValue(e.values, prev.Name) {
@@ -581,13 +591,20 @@ func (s *Store) Load(inc Incarnation, seq uint64, values []Value) bool {
 // a name of the metadata only), and reports whether the load took away a
 // value the gate may hold (removes, Z6): a name of the metadata left with
 // no value that, before it, had one, or whose values were not known, or
-// whose last push failed (unpushed). The caller pushes; when removes and
-// the push fails, it closes the shed at its gate.
+// whose last push failed (unpushed); and every load while a removal is
+// pending (RemovalPending: a source change unloaded the values, or a removal
+// reached neither the gate nor a close, and the gate has not taken a push
+// since, so it may still hold values this answer does not give, the
+// replaced source's among them: plan 048 P1 review, CodeRabbit 16). The
+// caller pushes; when removes and the push fails, it closes the shed at its
+// gate. The mark stays until the gate acknowledges a push or the shed is
+// closed at its gate.
 func (s *Store) LoadAnswer(inc Incarnation, seq uint64, values []Value, notInAnswer, bindingChanged []string) (applied, removes bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, _ := s.entryLocked(inc)
-	mayHold := func(name string) bool { return !e.loaded || e.unpushed || hasValue(e.values, name) }
+	pending := e.rec.RemovalPending
+	mayHold := func(name string) bool { return !e.loaded || e.unpushed || pending || hasValue(e.values, name) }
 	var held []string
 	for _, m := range e.rec.Credentials {
 		if mayHold(m.Name) {
@@ -599,6 +616,7 @@ func (s *Store) LoadAnswer(inc Incarnation, seq uint64, values []Value, notInAns
 	}
 	e.notInAnswer = namesOf(notInAnswer, e.rec.Credentials)
 	e.bindingChanged = namesOf(bindingChanged, e.rec.Credentials)
+	removes = pending
 	for _, name := range held {
 		if !hasValue(e.values, name) {
 			removes = true
@@ -614,7 +632,7 @@ func loadLocked(e *entry, seq uint64, values []Value) bool {
 		return false
 	}
 	e.applied, e.answered = seq, seq
-	e.loaded = true
+	e.loaded, e.reconnected = true, false
 	e.values = filterValues(values, e.rec.Credentials)
 	e.gateHeld, e.asked, e.offline, e.unpushed, e.owed = nil, false, false, false, ""
 	e.notInAnswer, e.bindingChanged = nil, nil
@@ -857,7 +875,7 @@ func dropLocked(e *entry) {
 	e.withheld, e.withholding, e.owed = false, false, ""
 	e.installed, e.installFailed = "", false
 	e.notInAnswer, e.bindingChanged, e.askedFor = nil, nil, ""
-	e.applied = e.next
+	e.applied, e.reconnected = e.next, false
 }
 
 // Forget forgets inc entirely (its delete; the files go with the instance
@@ -1253,13 +1271,39 @@ func (s *Store) UnloadAdopted(inc Incarnation, origin string, current func(user 
 // The caller holds s.mu.
 func (s *Store) unloadLocked(e *entry, source string) error {
 	e.loaded, e.values, e.gateHeld, e.asked, e.offline, e.unpushed = true, nil, nil, false, true, false
-	e.notInAnswer, e.bindingChanged, e.askedFor = nil, nil, ""
+	e.notInAnswer, e.bindingChanged, e.askedFor, e.reconnected = nil, nil, "", false
 	e.applied, e.unloadedAt = e.next, e.next
 	if len(e.rec.Credentials) == 0 && !e.rec.RemovalPending {
 		return nil
 	}
 	e.removal++
 	e.rec.Source, e.rec.RemovalPending = source, true
+	if err := s.writeLocked(e, e.rec); err != nil {
+		e.unwritten = true
+		return err
+	}
+	return nil
+}
+
+// RemovalNotTaken marks a removal pending for inc (record.RemovalPending)
+// when an answer took values away and the gate took neither the push
+// without them nor the shed's close (plan 048 P1 review, CodeRabbit 13):
+// the gate may still hold them, and the mark has the hand-off worker push
+// (or close) again until it does, whether or not the source answers again.
+// As unloadLocked's, under a new removal for the pushes built from now on,
+// in memory at once and on disk in one write; a write that fails is
+// returned, and the mark stays in memory for the next write of the record
+// (WritePending at the latest). The values and the record's source stay.
+// A record that cannot be read is its error, and nothing changes.
+func (s *Store) RemovalNotTaken(inc Incarnation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, err := s.entryLocked(inc)
+	if err != nil {
+		return err
+	}
+	e.removal++
+	e.rec.RemovalPending = true
 	if err := s.writeLocked(e, e.rec); err != nil {
 		e.unwritten = true
 		return err
@@ -1325,6 +1369,68 @@ func (s *Store) Live(origin string) []Booted {
 		}
 	}
 	return out
+}
+
+// Offline lists user's incarnations that StillOffline holds for (a
+// machine's stream of user connected: lifecycle's SourceConnected), each
+// with its boot.
+func (s *Store) Offline(user string) []Booted {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Booted
+	for _, e := range s.sheds {
+		if e.rec.Owner.User == user && offlineLocked(e) {
+			out = append(out, Booted{Inc: e.inc, Boot: e.boot})
+		}
+	}
+	return out
+}
+
+// StillOffline reports whether inc runs at its gate in boot holding gate
+// credentials, not marked not_asked, and the last request for its values
+// got no answer (Failed, or a source change's unload: source_offline) with
+// none applied since. It makes no entry.
+func (s *Store) StillOffline(inc Incarnation, boot uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	return e != nil && e.boot == boot && offlineLocked(e)
+}
+
+// MarkReconnected records that a machine's stream of inc's owner connected
+// while a request for its values was in flight in boot (entry.reconnected).
+// Under inc's lock. It makes no entry.
+func (s *Store) MarkReconnected(inc Incarnation, boot uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.sheds[inc.key()]; e != nil && e.boot == boot {
+		e.reconnected = true
+	}
+}
+
+// TakeReconnected reports whether inc has a connect marked in boot
+// (MarkReconnected), and clears it. Under inc's lock.
+func (s *Store) TakeReconnected(inc Incarnation, boot uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	if e == nil || e.boot != boot || !e.reconnected {
+		return false
+	}
+	e.reconnected = false
+	return true
+}
+
+// Reconnected reports whether inc has a connect marked (MarkReconnected).
+func (s *Store) Reconnected(inc Incarnation) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.sheds[inc.key()]
+	return e != nil && e.reconnected
+}
+
+func offlineLocked(e *entry) bool {
+	return e.live && e.offline && len(e.rec.Credentials) > 0 && !e.rec.NotAsked
 }
 
 // NotAsked reports inc's not_asked mark (SetNotAsked): its last start asked

@@ -3,6 +3,8 @@ package plugin
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -437,4 +439,75 @@ func TestPinSourceChangedHook(t *testing.T) {
 			t.Fatalf("a refused move called the hook: %+v", got)
 		}
 	})
+}
+
+// TestDeliveryConnectedHook (plan 048 P1 review, CodeRabbit 1): the bound
+// machine's delivery stream of version 3 tells the hook once, under the
+// person's gate, with the stream already registered; a refused stream (a
+// person whose source is the account service), a duplicate and a stream of
+// version 2 tell nobody.
+func TestDeliveryConnectedHook(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := policyPinned(t, delivery.PolicyServiceOrMachine)
+	var mu sync.Mutex
+	var calls []string
+	reg.SetDeliveryConnected(func(user string) {
+		_, registered := reg.DeliveryStream(user)
+		g := reg.gate(user)
+		held := false
+		select {
+		case g.sem <- struct{}{}:
+			<-g.sem
+		default:
+			held = true
+		}
+		mu.Lock()
+		calls = append(calls, fmt.Sprintf("%s registered=%v gate=%v", user, registered, held))
+		mu.Unlock()
+	})
+	var stream *DeliveryStream
+	for _, step := range []struct {
+		name string
+		do   func() error
+		want []string
+	}{
+		{"refused: the account service answers", func() error {
+			if _, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate); err != ErrSourceIsService {
+				return fmt.Errorf("subscribe = %v", err)
+			}
+			return nil
+		}, nil},
+		{"version 3, bound", func() error {
+			if _, err := reg.Move(ctx, "alice", mach(1).ID, "user alice"); err != nil {
+				return err
+			}
+			var err error
+			stream, err = reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate)
+			return err
+		}, []string{"alice registered=true gate=true"}},
+		{"a duplicate", func() error {
+			if _, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.VersionGate); !errors.Is(err, ErrDuplicateStream) {
+				return fmt.Errorf("subscribe = %v", err)
+			}
+			return nil
+		}, nil},
+		{"version 2", func() error {
+			reg.UnregisterDelivery(stream)
+			_, err := reg.SubscribeDeliveryVersion(ctx, "alice", mach(1), "", delivery.Version)
+			return err
+		}, nil},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			if err := step.do(); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			got := calls
+			calls = nil
+			mu.Unlock()
+			if !slices.Equal(got, step.want) {
+				t.Fatalf("the hook was told %q, want %q", got, step.want)
+			}
+		})
+	}
 }
