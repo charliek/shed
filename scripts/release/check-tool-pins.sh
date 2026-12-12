@@ -55,19 +55,22 @@ check golangci-lint golangci/golangci-lint-action
 check goreleaser goreleaser/goreleaser-action
 
 # Go: go.mod's `go` line is the toolchain every workflow uses (setup-go's
-# go-version-file); .mise.toml pins the same, and no workflow names a version
-# of its own.
+# go-version-file); .mise.toml pins the same, sdk/go.mod carries the same
+# minimum, and no workflow names a version of its own.
 go_line() { awk '$1 == "go" { print $2; exit }' "$1"; }
 go_want="$(go_line go.mod)"
 if [ "$(mise_pin go)" != "$go_want" ]; then
 	note ".mise.toml pins go $(mise_pin go), but go.mod says go $go_want"
+fi
+if [ "$(go_line sdk/go.mod)" != "$go_want" ]; then
+	note "sdk/go.mod says go $(go_line sdk/go.mod), but go.mod says go $go_want"
 fi
 if grep -nE '^[[:space:]]*go-version:' .github/workflows/*.yml .github/workflows/*.yaml >&2; then
 	note "a workflow names its own go-version; use go-version-file: go.mod"
 fi
 
 if [ "$fail" -ne 0 ]; then
-	echo "check-tool-pins: move every pin together (go.mod, .mise.toml, ci.yml, publish-images.yaml)" >&2
+	echo "check-tool-pins: move every pin together (go.mod, sdk/go.mod, .mise.toml, ci.yml, publish-images.yaml)" >&2
 	exit 1
 fi
 echo "tool pins OK: go $go_want, golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"
