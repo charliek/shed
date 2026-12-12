@@ -9110,6 +9110,57 @@ esac
         );
     }
 
+    /// Where [`write_wedged_ssh`] and [`write_stubborn_ssh`] record every
+    /// invocation, whatever its op: one line each (its arguments), appended as
+    /// its first command.
+    fn ssh_calls(log: &Path) -> PathBuf {
+        log.with_extension("ssh-calls")
+    }
+
+    /// How many lines a fake's record holds; 0 before its first.
+    fn recorded(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    }
+
+    /// **A drop that has nothing left to do starts no process** — the
+    /// structural form of "the drop did no blocking work". `SshExec`'s `Drop`
+    /// blocks only on a child it starts and waits for (an `-O exit` through
+    /// `ssh`, polled for up to [`MASTER_EXIT_WAIT`]); so would any check a
+    /// drop might grow (`-O check` through `ssh`, an identity check through
+    /// `ps`). The fakes record every one of those, so the drop's blocking is
+    /// counted, not timed. `ps_calls` is the cell's `ps` record.
+    ///
+    /// The clock is kept as a backstop only, for a wait with no child at all,
+    /// and sized against the regression it would catch: the drop's own wait,
+    /// which is never shorter than [`MASTER_EXIT_WAIT`] (its loop ends early
+    /// only when the child does, and these fakes' `-O exit` never does). It
+    /// was 500 ms, which a host under load (48 on 16 cores) breached once in
+    /// 30 suite runs with a drop that started nothing.
+    fn assert_the_drop_started_nothing(
+        dropped: Duration,
+        log: &Path,
+        ssh_before: usize,
+        ps_calls: &Path,
+        ps_before: usize,
+    ) {
+        let ssh_after = recorded(&ssh_calls(log));
+        assert_eq!(
+            ssh_after,
+            ssh_before,
+            "the drop did blocking work: it started an ssh: {}",
+            std::fs::read_to_string(ssh_calls(log)).unwrap_or_default()
+        );
+        assert_eq!(
+            recorded(ps_calls),
+            ps_before,
+            "the drop did blocking work: it ran ps"
+        );
+        assert!(
+            dropped < MASTER_EXIT_WAIT,
+            "the drop did blocking work: it took {dropped:?}, as long as its own -O exit wait"
+        );
+    }
+
     /// A fake `ssh` whose master WEDGES: an ordinary exec starts a "master" (a
     /// background process whose command line names the control path, its pid
     /// in `<ctl>.pid`); `-O exit` hangs for `wedge` seconds; `-O check` answers
@@ -9117,6 +9168,7 @@ esac
     fn write_wedged_ssh(dir: &Path, log: &Path, wedge: u32) -> PathBuf {
         let script = format!(
             r#"#!/bin/sh
+printf '%s\n' "$*" >> '{calls}'
 ctl=
 want=0
 prev=
@@ -9149,6 +9201,7 @@ fi
 exit 0
 "#,
             log = log.display(),
+            calls = ssh_calls(log).display(),
         );
         write_staged_script(dir, "wedged-ssh", &script)
     }
@@ -9728,7 +9781,12 @@ exit 0
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("control.log");
         let ssh = write_wedged_ssh(dir.path(), &log, 30);
-        let slow_ps = write_staged_script(dir.path(), "slow-ps", "#!/bin/sh\nsleep 2\n");
+        let ps_calls = dir.path().join("ps-calls");
+        let slow_ps = write_staged_script(
+            dir.path(),
+            "slow-ps",
+            &format!("#!/bin/sh\necho >> '{}'\nsleep 2\n", ps_calls.display()),
+        );
         let masters = FakeMasters::default();
         let mut execs = Vec::new();
         for name in ["uncertain-a", "uncertain-b", "uncertain-c"] {
@@ -9774,13 +9832,11 @@ exit 0
             "every runner is marked, so its drop does nothing more"
         );
 
+        let ssh_before = recorded(&ssh_calls(&log));
+        let ps_before = recorded(&ps_calls);
         let dropping = std::time::Instant::now();
         drop(execs);
-        let dropped = dropping.elapsed();
-        assert!(
-            dropped < Duration::from_millis(500),
-            "the drops did blocking work: {dropped:?}"
-        );
+        assert_the_drop_started_nothing(dropping.elapsed(), &log, ssh_before, &ps_calls, ps_before);
         assert_eq!(
             std::fs::read_to_string(&log)
                 .unwrap_or_default()
@@ -9796,6 +9852,7 @@ exit 0
     fn write_stubborn_ssh(dir: &Path, log: &Path, wedge: u32) -> PathBuf {
         let script = format!(
             r#"#!/bin/sh
+printf '%s\n' "$*" >> '{calls}'
 ctl=
 want=0
 prev=
@@ -9828,6 +9885,7 @@ fi
 exit 0
 "#,
             log = log.display(),
+            calls = ssh_calls(log).display(),
         );
         write_staged_script(dir, "stubborn-ssh", &script)
     }
@@ -9897,12 +9955,11 @@ exit 0
             exec.exited.load(Ordering::SeqCst),
             "suppression is kept apart from confirmation: the runner is marked done"
         );
+        let ssh_before = recorded(&ssh_calls(&log));
+        let ps_before = recorded(&calls);
         let dropping = std::time::Instant::now();
         drop(exec);
-        assert!(
-            dropping.elapsed() < Duration::from_millis(500),
-            "the drop did blocking work"
-        );
+        assert_the_drop_started_nothing(dropping.elapsed(), &log, ssh_before, &calls, ps_before);
         assert_eq!(
             std::fs::read_to_string(&log)
                 .unwrap_or_default()
