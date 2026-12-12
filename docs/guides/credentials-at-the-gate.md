@@ -8,7 +8,7 @@ This page is for the person who sets up the desktop app and for the admin of the
 
 | You need | Why |
 |---|---|
-| A machine source that can mark a credential "add at the gate": the desktop app, or a program speaking [provision contract v3](../reference/provision-contract.md) | The account service cannot mark one yet, and neither can a [credential plugin](../reference/credential-plugins.md#gate-credentials) |
+| A source that can mark a credential "add at the gate": the desktop app, a program speaking [provision contract v3](../reference/provision-contract.md), or the account service, where a person marks a GitHub token or an environment value ([below](#from-the-account-service)) | A [credential plugin](../reference/credential-plugins.md#gate-credentials) cannot mark one yet |
 | A shed created `--network gated` | The gate carries the traffic of a gated shed only. In any other mode the shed gets the placeholder and the tool fails there ([below](#a-shed-that-is-not-gated)) |
 | Rule sets that allow the credential's hosts on port 443 | The gate checks the rules at each request. A host the rules do not allow gets nothing, the value included |
 | A server of this release on Firecracker or VZ | Both hold the gate's work; the remote backend has no `gated` mode |
@@ -157,6 +157,8 @@ Each credential has one line: its name, its hosts and its state. No line holds a
 | `missing (the source answered, but the gate did not take the values)` (reason `not_pushed`) | The server holds the values but has not got them to the gate yet | Wait; the server retries. `shed stop` and `shed start` if it stays |
 | `missing (withheld from the gate: the shed's user could not be checked against the user list)` (reason `owner_unknown`) | The server takes its users from an account service and its list is not trusted yet, so it keeps the values back from the gate. They are not cleared | Nothing: they are pushed again once the list is trusted |
 | `missing (not asked for: ...)` (reason `not_asked`) | The shed was started by a script key or a service client, which asks the source for no values (the same after a server restart). The server records this before the VM runs, and such a start fails if it cannot be recorded | `shed provision`, or a start by the shed's person |
+| `missing (not in the source's last answer, or the answer said nothing for this person; restore it there, then shed provision)` (reason `not_in_answer`) | The source answered at a start or a refresh without this credential: it was deleted or unmarked, or the answer said nothing for you | Restore it at the source, then `shed provision` |
+| `missing (the source binds it to other hosts or headers than the shed has; shed provision takes the new binding)` (reason `binding_changed`) | The source now names other hosts or headers for the credential than the shed was set up with. No value is taken for it, so the old rules never get a new value | `shed provision` |
 | `placeholder only` (`placeholder_only` in the JSON) | The shed is not gated, so nothing swaps its placeholder | Create a gated shed ([below](#a-shed-that-is-not-gated)) |
 | `host not allowed` (`host_not_allowed`) | The shed's rule sets allow none of the credential's hosts on 443 | Add the hosts to a rule set (a new shed: rule sets are fixed at create) |
 | `CA not installed` (`ca_not_installed`) | The install in the shed failed, so tools there do not trust the gate | `shed stop` and `shed start`; if it keeps failing, check that the image has `sudo` and `update-ca-certificates` |
@@ -183,7 +185,7 @@ Values are held in memory, at the gate and in the server, and nowhere on disk. T
 | Restart of the gate (Firecracker) | The server pushes the state again from its memory; swaps resume |
 | Restart of a VZ stack child | The helper replays the state it holds; swaps resume |
 | `shed stop` | The values are dropped. Nothing is kept. A shed stopped and started during a delivery drops that delivery's values too |
-| `shed start` by the shed's person | The server asks the source again. Until it answers, `shed network show` says `missing (source offline)`, and the server retries after 30 seconds, 2 minutes and 10 minutes |
+| `shed start` by the shed's person | The server asks the source again (the desktop, or the account service). Until it answers, `shed network show` says `missing (source offline)`, and the server retries after 30 seconds, 2 minutes and 10 minutes |
 | `shed start` by a script key or a service client | Asks for nothing: `missing (not asked for)`, also after a server restart, until `shed provision` or a person's start |
 | `shed provision` | A new answer replaces the values with no restart. Placeholders stay the same, and new credentials get new ones |
 | `shed reset` | The shed's placeholders go with its disk. Run `shed provision` afterwards |
@@ -208,6 +210,15 @@ A 401 from a gated shed's tool means the upstream saw the placeholder, or no cre
 | A request is refused with a 403 by the gate, not the upstream | See `shed network log <name> --denied`; the reasons `path_refused` and `method_refused` are in [Network](../reference/network.md#the-audit-log-and-shed-network-log) |
 
 Some APIs echo part of a rejected key in a 401 body. OpenAI's, for one, repeats the first 8 and last 4 characters of the key it was sent. What a shed reads there is the placeholder's characters, as the shed sent them.
+
+## From the account service
+
+A person of an [account service](credentials-from-the-account-service.md#credentials-at-the-gate) marks a GitHub token or an environment value at the service, not in `delivery.toml`. The rest is the same: a gated shed on a Firecracker or VZ server holds a placeholder, an open shed gets the placeholder only (its value is never delivered), and a cloud shed gets the credential delivered as usual. The server also asks the service again at each start and every `delivery.refresh_interval` (10 minutes by default), so a value changed there reaches the gate within about one interval. That page has the states, the timer's load and what a bind or unbind does.
+
+Two rules for a person:
+
+- **Replace a token that was delivered before it was marked.** Marking it does not remove the copy already in a shed. Make a new token, mark the new one, run `shed provision` in each shed (or create it again), and revoke the old one.
+- **Store a marked value once.** A copy of it kept in another, unmarked credential is left out of sheds on a server with a gate.
 
 ## Narrowing what a credential can do
 
@@ -254,5 +265,6 @@ This is what a gated shed that holds gate credentials can and cannot claim. It i
 - **On VZ** the values and the CA key are held by a process of the logged-in user (the shed's network helper), the same user whose desktop already holds them.
 - **The CA has no name constraints.** A leaked key could sign for any name, but only for the guest that trusts that shed's CA.
 - **Not covered:** git over SSH, AWS request signing, keys in a query parameter, database protocols, and the sign-in of a coding agent's subscription.
-- **A stopped shed's start needs the desktop online** to get its values back.
-- **The account service and credential plugins** cannot mark a credential for the gate yet. They deliver as before, the value in the shed.
+- **A stopped shed's start needs its source online** to get its values back: the desktop, or the account service.
+- **Credential plugins** cannot mark a credential for the gate yet. They deliver as before, the value in the shed.
+- **A token delivered before it was marked stays where it was delivered.** Replace it ([below](#from-the-account-service)).

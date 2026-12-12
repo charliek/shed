@@ -106,7 +106,7 @@ log_level: info
 | `state_dir` | string | `/etc/shed` as root, `~/.shed` otherwise | Identity material (see [TLS and network surface](#tls-and-network-surface)). A second server on the same host needs its own `state_dir` and a distinct `name`. |
 | `exec` | object | - | Limits for the HTTPS exec endpoint (see [HTTPS exec](#https-exec)) |
 | `audit` | object | - | The audit log (see [Audit log](#audit-log)) |
-| `delivery` | object | - | Credential delivery (`delivery.timeout`, default `30s`; see [Credential delivery](delivery.md#configuration)) |
+| `delivery` | object | - | Credential delivery (`delivery.timeout`, default `30s`; `delivery.refresh_interval`, default `10m`; see [Credential delivery](delivery.md#configuration)) |
 | `network` | object | - | Network modes (see [Network modes](#network-modes)) |
 
 **Note:** Only VM backends are supported. Firecracker is available on Linux. VZ is available on macOS Apple Silicon (arm64). The `detect` backend auto-selects based on platform.

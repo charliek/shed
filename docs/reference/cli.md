@@ -1010,6 +1010,15 @@ github   github.com                 80, 443
 ...
 ```
 
+A gate credential's `Credential:` line can also say why its value is missing. Two of the reasons come from the source's answer at a start or a refresh, and the words are exactly:
+
+```text
+missing (not in the source's last answer, or the answer said nothing for this person; restore it there, then shed provision)
+missing (the source binds it to other hosts or headers than the shed has; shed provision takes the new binding)
+```
+
+The first is the reason `not_in_answer`, the second `binding_changed` (in `--json`, the credential's `reason`). All the states are in [Credentials at the gate](../guides/credentials-at-the-gate.md#shed-network-show).
+
 `Fence:` (a running shed that is not open) is `open`, or `closed` with its reason in words (the server sends a code: `rules_held`, `tap_down`, `tables_claimed`, `fence_unverified`, `rules_not_applied`): the host's rules keep the shed with no network for now, whatever the gate holds. `Gate:` is `loaded`, `refused` or `down`; for the last two the shed is closed and a reason follows. `Reaches:` says `nothing for now` when the fence has closed the shed, `nothing` when the gate has closed it, when its rule sets cannot be used, or when none resolves, and `every public host` under audit. `Credential:` has one line per gate credential: its name, its hosts and its state, never a value. The states are `held`, `missing` with a reason in parentheses (`source offline`, `the source answered, but the gate did not take the values`, `withheld from the gate: the shed's user could not be checked against the user list`, or `not asked for` after a start by a script key or a service client), `placeholder only (the shed is not gated: nothing swaps it)`, `host not allowed` (the shed's rule sets allow none of its hosts on 443) and `CA not installed`; where some hosts are allowed and others are not, the line ends with `host not allowed:` and the others. See [Credentials at the gate](../guides/credentials-at-the-gate.md#shed-network-show). A shed that is not gated shows its mode, while it runs the fence, and any gate credential (as `placeholder only`). `--json` prints the [`GET /api/sheds/{name}/network`](api.md#get-apishedsnamenetwork) document.
 
 On a server linked to an account service, each set in `Rule sets:` names who gave it (`acme (published by the account service)`, `ops (this server)`), and two lines can appear:

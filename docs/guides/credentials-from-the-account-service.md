@@ -1,8 +1,8 @@
 # Credentials from the account service
 
-On a server that takes its users from an [account service](user-directory.md), the service can also be where those users' credentials come from. When one of them creates a shed, or runs `shed provision`, the server asks the account service for the files and environment variables the shed should hold, unless the person has chosen one of their own machines to answer instead (see [Answering from a machine of yours](#answering-from-a-machine-of-yours)). By default the person needs no desktop app running and no machine bound.
+On a server that takes its users from an [account service](user-directory.md), the service can also be where those users' credentials come from. When one of them creates a shed, or runs `shed provision`, the server asks the account service for the files and environment variables the shed should hold, unless the person has chosen one of their own machines to answer instead (see [Answering from a machine of yours](#answering-from-a-machine-of-yours)). By default the person needs no desktop app running and no machine bound. The service can also mark a credential for the [gate](#credentials-at-the-gate), so that a gated shed never holds its value.
 
-This page is for the admin of such a server and for the people on it. The wire format is the hosted source in [The provision contract](../reference/provision-contract.md) (section 3b); what the server does with the answer is the same as for any source, in [Credential delivery](../reference/delivery.md).
+This page is for the admin of such a server and for the people on it. The wire format is the hosted source in [The provision contract](../reference/provision-contract.md) (section 3b); what the server does with the answer is the same as for any source, in [Credential delivery](../reference/delivery.md). The hosted source speaks version 3.
 
 ## What the server does
 
@@ -67,9 +67,64 @@ On a server whose backend is Firecracker or VZ, a person can make one of their o
     - on the command line, `shed source use <machine>` (the machine is listed by `shed source ls`).
 3. The machine's stream connects within about 30 seconds (at once from the app).
 
-To go back, use **Stop answering from here** in the app or `shed source unbind`. The account service answers again from the next delivery, and the server keeps listing the person's machines, so choosing one again needs no new connection. A bind or an unbind made while a delivery is in flight does not move that delivery to the other source.
+To go back, use **Stop answering from here** in the app or `shed source unbind`. The account service answers again from the next delivery, and the server keeps listing the person's machines, so choosing one again needs no new connection. A bind or an unbind made while a delivery is in flight does not move that delivery to the other source. On a server with a gate, a bind or an unbind also takes the replaced source's [gate credentials](#credentials-at-the-gate) away (the server drops them before the command returns, and the gate stops using them as soon as it takes the shed's new state), and the source now chosen is asked for them ([below](#a-bind-or-an-unbind)).
 
 A local admin is unaffected: their first machine to connect is still bound. Where and how a machine is chosen is in [Credential source](../extensions/source-binding.md).
+
+## Credentials at the gate
+
+The hosted source speaks [provision contract v3](../reference/provision-contract.md#version-3) (its sections 1 and 3b are the authority for the wire). A person can mark a GitHub token, or an environment value, "at the gate" at the account service, and the service says so in its answer. What the server does with the mark depends on the shed:
+
+| The shed | What the person's shed gets |
+|---|---|
+| `gated`, on a Firecracker or VZ server | A [placeholder](credentials-at-the-gate.md); the [gate](../reference/network.md#gated-sheds) holds the value and swaps it into requests to the hosts the service named. The value is never in the shed |
+| `open`, `isolated` or `none` | The placeholder only: the value is not delivered. See [A shed that is not gated](credentials-at-the-gate.md#a-shed-that-is-not-gated) |
+| any shed on a remote (cloud) server | The credential delivered as usual, the value in the shed: the remote backend has no `gated` mode |
+
+How to set up each credential at the gate, the placeholder and the limits are in [Credentials at the gate](credentials-at-the-gate.md). This section is what is different when the account service is the source.
+
+### Start and refresh
+
+The server asks the account service for a gated shed's values at each start, and again every `delivery.refresh_interval` while the shed runs. A value changed at the service reaches the gate within about one interval (each shed's next ask is spread between 0.75 and 1.25 times the interval, so the server's asks do not arrive together).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `delivery.refresh_interval` | `10m` | How often a running gated shed's gate credentials are asked for again (1 m to 1 h). `0` or unset is the default; there is no way to turn the timer off |
+
+The timer runs only on a server with `auth.directory` and a gate (Firecracker or VZ), and only for a shed whose person the account service answers. A person who has bound a machine is not on the timer (their machine answers, on the [desktop's terms](credentials-at-the-gate.md#restarts-stop-and-start)), and a local user never is. What a person sees in `shed network show`:
+
+| Situation | The credential shows |
+|---|---|
+| The service answered with the credential | `held`, with the new value at the gate |
+| The person deleted it at the service, or unmarked it | `missing (not in the source's last answer, or the answer said nothing for this person; restore it there, then shed provision)` (the API's reason `not_in_answer`) |
+| The service now binds it to other hosts or headers than the shed has | `missing (the source binds it to other hosts or headers than the shed has; shed provision takes the new binding)` (the API's reason `binding_changed`). `shed provision` takes the new binding |
+| The service is unreachable at a refresh | `held`: the gate keeps what it holds |
+| The service is unreachable at a start | `missing (source offline)`; the server asks again after 30 seconds, 2 minutes and 10 minutes |
+
+An answer that says nothing for the person (an empty set of gate credentials, the server not allowed to ask for the person, or the scope refused) removes every value of theirs from the gate. A service older than version 3 answers a start or a refresh without a `gate` member; the server treats that as no answer, and keeps the values it holds.
+
+A start and a refresh write no file, and a credential the shed did not already have waits for `shed provision`.
+
+### A bind or an unbind
+
+`shed source use`, the desktop's **Answer from here**, a move to another machine and `shed source unbind` all change who answers for the person. On a server with a gate, the server drops them before the command returns, and the gate stops using them as soon as it takes the shed's new state. `shed network show` reads `missing (source offline)` until the new source answers. The server then asks the new source. A machine just bound is not connected yet, so the first ask fails and is retried after 30 seconds, 2 minutes and 10 minutes; after an unbind, the account service answers again.
+
+### What a person does
+
+- **Mark the value at the service.** Replace a token that was already in a shed, as the next point says.
+- **A token delivered before it was marked stays where it was delivered.** The shed's `hosts.yml` or environment file still holds it, and marking the credential does not remove it. Make a new token, mark the new one, revoke the old one, and run `shed provision` in each shed (or create it again). Until then the old token is in the guest.
+- **A copy of a marked value kept in another credential is left out.** If the same value is also stored in an entry that is not marked, the server leaves it out of the sheds on a server with a gate, because it cannot tell the copy from the marked one. Store a value once, marked.
+
+### What it costs the server and the service
+
+The server sends at most 8 asks a second (480 a minute) for the timer. The account service limits start and refresh requests to 600 a minute for each server, so one server's timer alone never reaches it. The figures are arithmetic from those limits, not a measurement.
+
+| Interval | Running gated sheds of people at the full interval | Calculation |
+|---|---|---|
+| 10 minutes (default) | 4,800 | 480 a minute x 10 minutes |
+| 1 minute (the least) | 480 | 480 a minute x 1 minute |
+
+Past that, the interval stretches instead of requests being refused, and the server logs one line an hour that says how many sheds wait. The service's 600 a minute is shared with source changes; 6,000 sheds at 10 minutes would fill it, which one server's cap prevents.
 
 ## When the service does not deliver
 
