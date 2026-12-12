@@ -64,7 +64,7 @@ carrying no transport error text.
 | op | params | result |
 |----|--------|--------|
 | `ui.navigate` | `pane` (sheds\|agents\|credentials\|activity\|system) | `pane` — the five sidebar entries; any other pane (`approvals`, `egress`, `machines` included) is `bad_request` |
-| `ui.current_pane` | — | `pane` (as the dashboard last reported it) |
+| `ui.current_pane` | — | `pane` (as the dashboard last reported it). Its first non-null answer is the dashboard's readiness: the listeners of the events the dashboard's start-up doors send (`ui.navigate`, `sheds.refresh`, `ui.scroll_to`, `ui.set_appearance`, `ui.show_create`, `ui.close_create`, `ui.show_craze_create`, `ui.close_craze_create`, `ui.show_lane`, `ui.close_lane`, `ui.show_lane_settings`, `ui.close_lane_settings`, `ui.show_roost_consent`, `ui.confirm_roost_consent`, `ui.close_roost_consent`, `ui.show_shed_delivery`, `ui.close_shed_delivery`, and the Sheds pane's `ui.press_shed_details` and `ui.press_shed_delete`, the pane the dashboard starts on) are attached by then; delivery of one sent earlier is not guaranteed. The doors of a view opened later (a sheet, a detail, another pane) attach when it mounts, and several of its dumps say so (`doors`) |
 | `ui.modal` | — | `modal`: `create` \| `craze` \| `null` |
 | `ui.badges` | — | `badges`: the sidebar nav badge counts `{sheds, agents, hosts}`, `null` before the first report |
 | `ui.focus` | — | `focus`: where keyboard focus was after a dialog last opened or closed, `{dialog, active}`: the top dialog's title (`null` with none open) and the focused control `{tag, text, title, marks, shed, in_dialog}` (`null` on the page itself); `null` before any dialog opened |
