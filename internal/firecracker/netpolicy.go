@@ -74,8 +74,10 @@ type netpolState struct {
 	// changes).
 	orphanLog, procErrLog, endHoldErr string
 	// onWake, when set, runs each time the watch's timer fires (tests count
-	// the wakes).
-	onWake func()
+	// the wakes); onInterval, when set, runs each time the watch sets its
+	// timer to an interval (tests read the choice).
+	onWake     func()
+	onInterval func(time.Duration)
 	// gatedMu orders every change of a gated shed's TAP (the gate's
 	// callbacks, their retries, a gated start, the fence raising the
 	// guarded TAPs), so a raise never lands after a lowering it raced. It
@@ -934,11 +936,18 @@ func (c *Client) networkPolicyLoop(ctx context.Context, fast, slow time.Duration
 	interval := c.watchInterval(fast, slow)
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	chose := func() {
+		if c.netpolSt.onInterval != nil {
+			c.netpolSt.onInterval(interval)
+		}
+	}
+	chose()
 	last := time.Now()
 	reset := func() {
 		if next := c.watchInterval(fast, slow); next != interval {
 			interval = next
 			t.Reset(interval)
+			chose()
 		}
 	}
 	for {
