@@ -36,7 +36,7 @@ import (
 // real one, on the real registry.
 
 // provisionFixtures is the contract's fixture folder.
-var provisionFixtures = filepath.Join("..", "..", "tests", "provision-contract", "v2", "fixtures")
+var provisionFixtures = filepath.Join("..", "..", "tests", "provision-contract", "v3", "fixtures")
 
 // deliveryHarness is an mtls server with the delivery routes, its CA, and
 // the users alice, bob and root (an admin).
@@ -103,12 +103,6 @@ func startSource(t *testing.T, server string, cfg refsource.Config) *refSource {
 	cfg.Server = server
 	if cfg.MachineName == "" {
 		cfg.MachineName = "ada-laptop"
-	}
-	// A version 2 source unless the test asks for a version: the version 2
-	// transport tests stay as they were (a source that sends no versions
-	// header gets a version 2 stream).
-	if cfg.Versions == "" {
-		cfg.Versions = "none"
 	}
 	cfg.Report = func(e refsource.Event) { src.events <- e }
 	rs, err := refsource.New(cfg)
@@ -228,7 +222,7 @@ func post(t *testing.T, client *http.Client, server, machine, stream, id, body s
 }
 
 func emptyAnswer(id string) string {
-	return fmt.Sprintf(`{"version":2,"id":%q,"items":[],"problems":[]}`, id)
+	return fmt.Sprintf(`{"version":3,"id":%q,"items":[],"problems":[]}`, id)
 }
 
 // waitNoStream waits until user holds no delivery stream.
@@ -328,10 +322,10 @@ func TestDeliveryTransportRefuseFixtures(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if len(names) < 100 {
+	if len(names) < 200 {
 		t.Fatalf("found %d refuse fixtures, want the contract's", len(names))
 	}
-	huge := `{"version":2,"id":"` + refsource.FixtureRequestID + `","items":[],"problems":[],"pad":"` + strings.Repeat("a", delivery.MaxBodyBytes) + `"}`
+	huge := `{"version":3,"id":"` + refsource.FixtureRequestID + `","items":[],"problems":[],"pad":"` + strings.Repeat("a", delivery.MaxBodyBytes) + `"}`
 	fixtures := map[string]*refsource.AnswerFixture{
 		"(transport) body over 6 MiB": {Name: "body-over-6mib", Request: "create-repo", AnswerText: &huge,
 			Expect: refsource.Expect{Result: "refused", Status: http.StatusRequestEntityTooLarge, Rule: string(delivery.RuleBodyTooLarge)}},
@@ -350,8 +344,16 @@ func TestDeliveryTransportRefuseFixtures(t *testing.T) {
 		req := loadRequestFixture(t, f.Request)
 		src := startSource(t, h.srv.URL, refsource.Config{Client: alice, MachineID: machine, Refuse: f})
 		src.next("stream")
-		ch := h.ask(delivery.Params{Origin: delivery.OriginLocal, Reason: req.Reason, User: "alice", Shed: req.Shed})
-		src.next("request")
+		// A values request (start, refresh) is not asked this way: its
+		// fixtures' answers are judged as a create's.
+		reason := req.Reason
+		if reason == delivery.ReasonStart || reason == delivery.ReasonRefresh {
+			reason = delivery.ReasonCreate
+		}
+		ch := h.ask(delivery.Params{Origin: delivery.OriginLocal, Reason: reason, User: "alice", Shed: req.Shed, Placeholders: f.Placeholders})
+		if got := src.next("request"); got.Version != delivery.Version {
+			t.Fatalf("%s: a version %d request", n, got.Version)
+		}
 		ans := src.next("answer")
 		res := waitResult(t, ch)
 		if ans.Status != f.Expect.Status || ans.Code != delivery.CodeAnswerRefused || ans.Rule != f.Expect.Rule {
@@ -523,6 +525,7 @@ func TestDeliveryTransportStreamRefusals(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodGet, h.srv.URL+delivery.StreamPath, nil)
 	req.Header.Set(HeaderMachineID, machine)
 	req.Header.Set(HeaderMachineName, "ada-laptop")
+	req.Header.Set(delivery.HeaderVersions, "3")
 	req.Header.Set("Last-Event-ID", "x")
 	ctx, cancel := context.WithCancel(context.Background())
 	resp, err := alice.Do(req.WithContext(ctx))

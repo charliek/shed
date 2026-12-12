@@ -30,7 +30,7 @@ const gateID = "0123456789abcdef0123456789abcdef"
 
 // v3Request is a version 3 create request, judged against.
 func v3Request() *delivery.Request {
-	return &delivery.Request{Version: delivery.VersionGate, ID: gateID, Reason: delivery.ReasonCreate,
+	return &delivery.Request{Version: delivery.Version, ID: gateID, Reason: delivery.ReasonCreate,
 		Deadline: "2026-11-23T10:00:30Z", User: "ada",
 		Shed: delivery.RequestShed{Name: "widgets", ID: "q6c3g4ymb5m2dkxwe7kyz5hhzu", Backend: delivery.BackendFirecracker, ProjectDir: "/home/shed/widgets"}}
 }
@@ -311,25 +311,25 @@ func TestLeftoverOrder(t *testing.T) {
 	}
 }
 
-// TestGateRulesOnVersion2: an answer to a version 2 request is judged by
-// version 2 whatever it claims: gate is an unknown member, version 3 is
-// unsupported; a version 3 request refuses version 2.
-func TestGateRulesOnVersion2(t *testing.T) {
-	v2 := v3Request()
-	v2.Version = delivery.Version
+// TestGateRulesVersion3Only: an answer is judged by version 3 whatever it
+// claims: version 2 is unsupported, with or without a gate member; a
+// version 2 request does not parse.
+func TestGateRulesVersion3Only(t *testing.T) {
 	withGate := strings.Replace(string(gateBody(t, nil, nil, []map[string]any{gateCred("k", "fixture-value-0123456789")})), `"version":3`, `"version":2`, 1)
-	if _, r := delivery.JudgeFor([]byte(withGate), v2, delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnknownMember {
-		t.Fatalf("gate on v2: %v", r)
-	}
-	if _, r := delivery.JudgeFor(gateBody(t, nil, nil, nil), v2, delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
-		t.Fatalf("version 3 to v2: %v", r)
+	if _, r := delivery.JudgeFor([]byte(withGate), v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
+		t.Fatalf("version 2 with a gate member: %v", r)
 	}
 	plain := strings.Replace(string(gateBody(t, nil, nil, nil)), `"version":3`, `"version":2`, 1)
 	if _, r := delivery.JudgeFor([]byte(plain), v3Request(), delivery.JudgeForOptions(nil, true, false)); r == nil || r.Rule != delivery.RuleUnsupportedVer {
-		t.Fatalf("version 2 to v3: %v", r)
+		t.Fatalf("version 2: %v", r)
 	}
-	if a, r := delivery.JudgeFor([]byte(plain), v2, delivery.JudgeForOptions(nil, true, false)); r != nil || a.Gate != nil || a.Version != 2 {
-		t.Fatalf("version 2 to v2: %v %+v", r, a)
+	line, err := v3Request().Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := strings.Replace(string(line), `"version":3`, `"version":2`, 1)
+	if _, r := delivery.ParseRequest([]byte(v2)); r == nil || r.Rule != delivery.RuleUnsupportedVer || r.Where != "version" {
+		t.Fatalf("a version 2 request: %v", r)
 	}
 }
 
@@ -341,8 +341,8 @@ func hexOf(v string) string { return hex.EncodeToString([]byte(v)) }
 
 // ---- start and refresh (ValuesRequester) ----
 
-// valuesFixture is a service whose source is alice's machine on a stream
-// of the given version, answering with answer.
+// valuesFixture is a service whose source is alice's machine on its
+// stream, answering with answer.
 type valuesFixture struct {
 	src  *deliverytest.Source
 	svc  *delivery.Service
@@ -350,12 +350,11 @@ type valuesFixture struct {
 	shed delivery.RequestShed
 }
 
-func newValuesFixture(t *testing.T, version int, answer func(*delivery.Request) []byte) *valuesFixture {
+func newValuesFixture(t *testing.T, answer func(*delivery.Request) []byte) *valuesFixture {
 	t.Helper()
 	f := &valuesFixture{src: deliverytest.NewSource()}
 	f.svc = delivery.NewService(f.src, 5*time.Second)
 	f.src.Attach(f.svc)
-	f.src.SetVersion("alice", version)
 	f.src.Set("alice", deliverytest.Answer, answer)
 	f.shed = delivery.RequestShed{Name: "box", ID: "boxid", Backend: delivery.BackendFirecracker, ProjectDir: "/home/shed/box"}
 	f.req = delivery.NewValuesRequester(f.svc, func(name string) (delivery.RequestShed, error) {
@@ -440,7 +439,7 @@ func TestValuesRequestStartAndRefresh(t *testing.T) {
 	for _, reason := range []string{gatecred.ReasonStart, gatecred.ReasonRefresh} {
 		t.Run(reason, func(t *testing.T) {
 			logs := captureLog(t)
-			f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+			f := newValuesFixture(t, sentinelAnswer)
 			var got []gatecred.Value
 			var reasons [][]string
 			err := f.req.RequestValues(context.Background(), valuesRequest(reason, []string{"github", "model"}, func(_ context.Context, v []gatecred.Value, absent, changed []string) error {
@@ -451,7 +450,7 @@ func TestValuesRequestStartAndRefresh(t *testing.T) {
 				t.Fatal(err)
 			}
 			reqs := f.src.Requests()
-			if len(reqs) != 1 || reqs[0].Version != delivery.VersionGate || string(reqs[0].Reason) != reason || reqs[0].Shed.ID != "boxid" {
+			if len(reqs) != 1 || reqs[0].Version != delivery.Version || string(reqs[0].Reason) != reason || reqs[0].Shed.ID != "boxid" {
 				t.Fatalf("requests %+v", reqs)
 			}
 			var names []string
@@ -480,7 +479,7 @@ func TestValuesRequestStartAndRefresh(t *testing.T) {
 // never a value.
 func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
 	logs := captureLog(t)
-	f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+	f := newValuesFixture(t, sentinelAnswer)
 	var got []gatecred.Value
 	var absent, changed []string
 	r := valuesRequest(gatecred.ReasonRefresh, []string{"github", "model", "gone"}, func(_ context.Context, v []gatecred.Value, a, c []string) error {
@@ -515,7 +514,7 @@ func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
 		return nil
 	})
 	r.Credentials[0].Rules = two
-	f2 := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+	f2 := newValuesFixture(t, sentinelAnswer)
 	if err := f2.req.RequestValues(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
@@ -524,33 +523,24 @@ func TestValuesRequestKeepsOnlyTheStoredRules(t *testing.T) {
 	}
 }
 
-// TestValuesRequestOnlyToVersion3Machines: a version 2 stream and an
-// offline or unbound machine are sent nothing; a directory user's request
+// TestValuesRequestOnlyToConnectedMachines: an offline machine is sent
+// nothing; a directory user's request
 // goes to the account service, never to their machine (with no account
 // service reachable yet it is no answer, not ErrNoGateSource).
-func TestValuesRequestOnlyToVersion3Machines(t *testing.T) {
+func TestValuesRequestOnlyToConnectedMachines(t *testing.T) {
 	apply := func(context.Context, []gatecred.Value, []string, []string) error {
 		t.Error("applied")
 		return nil
 	}
-	t.Run("version 2 stream", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.Version, sentinelAnswer)
-		if err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, apply)); !errors.Is(err, delivery.ErrNoGateSource) {
-			t.Fatalf("err = %v", err)
-		}
-		if n := len(f.src.Requests()); n != 0 {
-			t.Fatalf("%d requests", n)
-		}
-	})
 	t.Run("offline", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+		f := newValuesFixture(t, sentinelAnswer)
 		f.src.Set("alice", deliverytest.Offline, nil)
 		if err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, apply)); !errors.Is(err, delivery.ErrNoGateSource) {
 			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("the account service", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+		f := newValuesFixture(t, sentinelAnswer)
 		f.svc.SetOrigin(func(string) string { return delivery.OriginDirectory })
 		r := valuesRequest(gatecred.ReasonRefresh, []string{"github"}, apply)
 		r.Origin = delivery.OriginDirectory
@@ -574,14 +564,14 @@ func TestValuesRequestChecks(t *testing.T) {
 		return nil
 	}
 	t.Run("origin changed", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+		f := newValuesFixture(t, sentinelAnswer)
 		f.svc.SetOrigin(func(string) string { return delivery.OriginDirectory })
 		if err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, apply)); !errors.Is(err, delivery.ErrShedOriginChanged) {
 			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("another incarnation", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+		f := newValuesFixture(t, sentinelAnswer)
 		f.shed.ID = "otherid"
 		if err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, apply)); !errors.Is(err, gatecred.ErrStale) {
 			t.Fatalf("err = %v", err)
@@ -591,21 +581,21 @@ func TestValuesRequestChecks(t *testing.T) {
 		}
 	})
 	t.Run("not start or refresh", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+		f := newValuesFixture(t, sentinelAnswer)
 		if err := f.req.RequestValues(context.Background(), valuesRequest("create", []string{"github"}, apply)); err == nil {
 			t.Fatal("a create values request was sent")
 		}
 	})
 	t.Run("refused answer", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, func(req *delivery.Request) []byte {
-			return deliverytest.AnswerOf(req.ID, nil, nil, nil) // version 2 to a version 3 request
+		f := newValuesFixture(t, func(req *delivery.Request) []byte {
+			return []byte(`{"version":2,"id":"` + req.ID + `","items":[],"problems":[]}`) // version 2: unsupported
 		})
 		if err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, apply)); err == nil {
 			t.Fatal("a refused answer was applied")
 		}
 	})
 	t.Run("stale", func(t *testing.T) {
-		f := newValuesFixture(t, delivery.VersionGate, sentinelAnswer)
+		f := newValuesFixture(t, sentinelAnswer)
 		err := f.req.RequestValues(context.Background(), valuesRequest(gatecred.ReasonStart, []string{"github"}, func(context.Context, []gatecred.Value, []string, []string) error {
 			return gatecred.ErrStale
 		}))
@@ -645,7 +635,7 @@ func TestValuesRequestSequence(t *testing.T) {
 			return b
 		}
 	}
-	f := newValuesFixture(t, delivery.VersionGate, only("github"))
+	f := newValuesFixture(t, only("github"))
 	applyAt := func(seq uint64) func(context.Context, []gatecred.Value, []string, []string) error {
 		return func(_ context.Context, v []gatecred.Value, _, _ []string) error {
 			if !store.Load(inc, seq, v) {

@@ -6,16 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 
 	"github.com/charliek/shed/internal/delivery"
 )
 
-// Version 3 (gate credentials). The reference source can deliver two
+// Gate credentials. The reference source can deliver two
 // canned gate credentials the way the desktop app does: a GitHub token
 // (gh's hosts.yml, the git credential helper, and the token at the gate
 // for the GitHub hosts) and a model key (an env variable, and the key at
@@ -179,238 +177,22 @@ func rawList(raw json.RawMessage) (out []json.RawMessage, ok bool) {
 	return out, true
 }
 
-// member is one member of a canned element as walk reads it: its depth
-// (0: the element's own), its name ("" for a list's element) and, for a
-// string, its decoded text.
-type member struct {
-	depth    int
-	name     string
-	text     string
-	isString bool
-}
-
-// errNotInspectable is a canned element walk cannot read for certain: not
-// one JSON object, a member name given twice in one object (a decoder
-// would keep one of them), or, flat, a member whose value is an object or
-// a list.
-var errNotInspectable = errors.New("not inspectable")
-
-// walk reads raw, one canned element, with a token stream, so nothing in
-// it is read twice or skipped: every member, at every depth, with its name
-// and, for a string, its decoded text. flat refuses a member that is an
-// object or a list (an item's or a problem's: the server refuses them, but
-// on a version 2 stream they would go out).
-func walk(raw json.RawMessage, flat bool) ([]member, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return nil, errNotInspectable
-	}
-	var out []member
-	if err := walkObject(dec, 0, flat, &out); err != nil {
-		return nil, err
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, errNotInspectable
-	}
-	return out, nil
-}
-
-// walkObject reads an object's members, its opening brace read.
-func walkObject(dec *json.Decoder, depth int, flat bool, out *[]member) error {
-	seen := map[string]bool{}
-	for dec.More() {
-		k, err := dec.Token()
-		if err != nil {
-			return errNotInspectable
-		}
-		name, _ := k.(string)
-		if seen[name] {
-			return errNotInspectable
-		}
-		seen[name] = true
-		if err := walkValue(dec, depth, name, flat, out); err != nil {
-			return err
-		}
-	}
-	if _, err := dec.Token(); err != nil {
-		return errNotInspectable
-	}
-	return nil
-}
-
-// walkValue reads one value, of a member named name at depth.
-func walkValue(dec *json.Decoder, depth int, name string, flat bool, out *[]member) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return errNotInspectable
-	}
-	m := member{depth: depth, name: name}
-	if text, ok := tok.(string); ok {
-		m.text, m.isString = text, true
-	}
-	*out = append(*out, m)
-	switch tok {
-	case json.Delim('{'):
-		if flat {
-			return errNotInspectable
-		}
-		return walkObject(dec, depth+1, flat, out)
-	case json.Delim('['):
-		if flat {
-			return errNotInspectable
-		}
-		for dec.More() {
-			if err := walkValue(dec, depth+1, "", flat, out); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil {
-			return errNotInspectable
-		}
-	}
-	return nil
-}
-
-// gateValues are the values of the canned gate entries and of the built-in
-// credentials; ok is false when a canned entry cannot be read for certain
-// for its value: walk refuses it, its value is not one string member named
-// exactly value, or another of its members is named value in another case
-// (a decoder matching names without case would read that one).
-func gateValues(canned []json.RawMessage, builtin []wireCred) (out []string, ok bool) {
-	for _, raw := range canned {
-		members, err := walk(raw, false)
-		if err != nil {
-			return nil, false
-		}
-		var value *string
-		for _, m := range members {
-			if m.depth != 0 || !strings.EqualFold(m.name, "value") {
-				continue
-			}
-			if m.name != "value" || !m.isString {
-				return nil, false
-			}
-			value = &m.text
-		}
-		if value == nil {
-			return nil, false
-		}
-		if *value != "" {
-			out = append(out, *value)
-		}
-	}
-	for _, c := range builtin {
-		out = append(out, c.Value)
-	}
-	return out, true
-}
-
-// ErrFailClosed is a version 2 answer the source will not send: its canned
-// input cannot be read well enough to be sure no gate value goes out in it
-// (P1(b)). The source sends nothing and stops.
-var ErrFailClosed = errors.New("the canned answer cannot be inspected for gate values: nothing is sent on a version 2 stream")
-
-// heldBackProvider is the provider a held-back item's or problem's
-// missing_input problem names when its own cannot be shown.
-const heldBackProvider = "refsource"
-
-// heldBackMessage is every held-back item's and problem's message.
-const heldBackMessage = "held at the gate: not sent on a version 2 stream"
-
-// inspect reports whether a canned item or problem (raw) holds a gate value
-// anywhere, as the server's leftover rule looks (delivery.GateScanner: its
-// views and forms): its whole text, and, read by walk, every member's name
-// and string value, and a file's content decoded as the server decodes it
-// (a content the server would not decode is held back). provider is its
-// provider; ok is false when walk cannot read it for certain (not one
-// object, a member name given twice, a member that is an object or a list),
-// so it cannot be inspected.
-func inspect(raw json.RawMessage, sc *delivery.GateScanner) (provider string, holds, ok bool) {
-	members, err := walk(raw, true)
-	if err != nil {
-		return "", false, false
-	}
-	holds = sc.Holds(string(raw))
-	for _, m := range members {
-		if sc.Holds(m.name) {
-			holds = true
-		}
-		if !m.isString {
-			continue
-		}
-		if m.name == "provider" {
-			provider = m.text
-		}
-		if sc.Holds(m.text) {
-			holds = true
-		}
-		if m.name == "content" {
-			b, ok := serverDecoded(m.text)
-			if !ok || sc.Holds(string(b)) {
-				holds = true
-			}
-		}
-	}
-	return provider, holds, true
-}
-
-// serverDecoded is a file's content as the server decodes it: padded
-// standard base64, strictly, with no line break; ok is false when the
-// server would not decode it.
-func serverDecoded(content string) ([]byte, bool) {
-	if strings.ContainsAny(content, "\r\n") {
-		return nil, false
-	}
-	b, err := base64.StdEncoding.Strict().DecodeString(content)
-	return b, err == nil
-}
-
-// heldBack is the missing_input problem for a held-back item or problem:
-// its provider when that is a valid name holding no value, else a fixed
-// one; the message fixed. The problem is inspected too: one holding a
-// value (it cannot, but nothing is sent unchecked) is ErrFailClosed.
-func heldBack(provider string, sc *delivery.GateScanner) (json.RawMessage, error) {
-	if !delivery.ValidName(provider) || sc.Holds(provider) {
-		provider = heldBackProvider
-	}
-	p, err := json.Marshal(map[string]string{"provider": provider, "code": "missing_input", "message": heldBackMessage})
-	if err != nil {
-		return nil, err
-	}
-	if _, holds, ok := inspect(p, sc); !ok || holds {
-		return nil, ErrFailClosed
-	}
-	return p, nil
-}
-
 // answerBody is the answer to req from the canned items and problems, the
-// canned gate entries and the built-in credentials. The gate member goes
-// out only on a version 3 request on a version 3 stream (or with
-// GateOnV2). Otherwise (P1(b)) every item and every problem that holds a
-// gate value in any member, in any of the forms the server's leftover rule
-// knows, is held back, with a fixed missing_input problem in its place; and
-// canned input that cannot be inspected is not sent at all (ErrFailClosed).
-func (s *Source) answerBody(req *delivery.Request, streamVersion int) ([]byte, error) {
+// canned gate entries and the built-in credentials, in req's version (or
+// AnswerVersion). The gate member goes out when there is any gate entry.
+func (s *Source) answerBody(req *delivery.Request) ([]byte, error) {
 	version := strconv.Itoa(req.Version)
 	if s.cfg.AnswerVersion != "" {
 		version = s.cfg.AnswerVersion
 	}
-	gateOn := (req.Version == delivery.VersionGate && streamVersion == delivery.VersionGate) || s.cfg.GateOnV2
-
 	items, itemsOK := rawList(s.cfg.Canned.Items)
 	problems, problemsOK := rawList(s.cfg.Canned.Problems)
 	cannedGate, gateOK := rawList(s.cfg.Canned.Gate)
-	bItems, bCreds := s.builtins()
-	protect := len(s.cfg.Canned.Gate) > 0 || len(bCreds) > 0
 	if !itemsOK || !problemsOK || !gateOK {
-		if !gateOn && protect {
-			return nil, ErrFailClosed
-		}
 		// Not lists: sent as they are, nothing added.
-		return s.rawBody(req.ID, version, gateOn), nil
+		return s.rawBody(req.ID, version), nil
 	}
+	bItems, bCreds := s.builtins()
 	for _, it := range bItems {
 		b, err := json.Marshal(it)
 		if err != nil {
@@ -426,41 +208,12 @@ func (s *Source) answerBody(req *delivery.Request, streamVersion int) ([]byte, e
 		}
 		gate = append(gate, b)
 	}
-	if !gateOn && protect {
-		values, ok := gateValues(cannedGate, bCreds)
-		if !ok {
-			return nil, ErrFailClosed
-		}
-		sc := delivery.NewGateScanner(values)
-		var keptItems, keptProblems, added []json.RawMessage
-		for _, list := range []struct {
-			in   []json.RawMessage
-			kept *[]json.RawMessage
-		}{{items, &keptItems}, {problems, &keptProblems}} {
-			for _, el := range list.in {
-				provider, holds, ok := inspect(el, sc)
-				if !ok {
-					return nil, ErrFailClosed
-				}
-				if !holds {
-					*list.kept = append(*list.kept, el)
-					continue
-				}
-				p, err := heldBack(provider, sc)
-				if err != nil {
-					return nil, err
-				}
-				added = append(added, p)
-			}
-		}
-		items, problems = keptItems, append(keptProblems, added...)
-	}
 	var b bytes.Buffer
 	fmt.Fprintf(&b, `{"version":%s,"id":%q,"items":`, version, req.ID)
 	writeList(&b, items)
 	b.WriteString(`,"problems":`)
 	writeList(&b, problems)
-	if gateOn && (len(gate) > 0 || len(s.cfg.Canned.Gate) > 0) {
+	if len(gate) > 0 || len(s.cfg.Canned.Gate) > 0 {
 		b.WriteString(`,"gate":`)
 		writeList(&b, gate)
 	}
@@ -469,7 +222,7 @@ func (s *Source) answerBody(req *delivery.Request, streamVersion int) ([]byte, e
 }
 
 // rawBody is the answer with the canned members exactly as written.
-func (s *Source) rawBody(id, version string, gateOn bool) []byte {
+func (s *Source) rawBody(id, version string) []byte {
 	items, problems := s.cfg.Canned.Items, s.cfg.Canned.Problems
 	if len(items) == 0 {
 		items = json.RawMessage("[]")
@@ -482,7 +235,7 @@ func (s *Source) rawBody(id, version string, gateOn bool) []byte {
 	b.Write(items)
 	b.WriteString(`,"problems":`)
 	b.Write(problems)
-	if gateOn && len(s.cfg.Canned.Gate) > 0 {
+	if len(s.cfg.Canned.Gate) > 0 {
 		b.WriteString(`,"gate":`)
 		b.Write(s.cfg.Canned.Gate)
 	}

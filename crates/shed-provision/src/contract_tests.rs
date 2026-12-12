@@ -614,13 +614,72 @@ fn negotiated(values: &[String]) -> u32 {
     }
 }
 
+/// The body of a v3 stream refused for its version (426).
+const VERSION_REFUSAL_CODE: &str = "DELIVERY_VERSION_UNSUPPORTED";
+const VERSION_REFUSAL_MESSAGE: &str =
+    "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later";
+
+/// A v3 transcript of a stream refused for its version: 426, its two
+/// headers exactly (`Content-Type: application/json`, `Cache-Control:
+/// no-store`), the error body, no chunk and no request expected. Nothing
+/// of it is read as a stream.
+fn refused_transcript(rel: &str, doc: &FixtureDoc) {
+    let resp = doc.get("response").expect("response");
+    strict(resp, &["status", "headers", "body"], rel);
+    assert_eq!(
+        number(resp.get("status").expect("status"), "status"),
+        426,
+        "{rel}: a stream that is not given v3 is refused"
+    );
+    let h: BTreeMap<&str, &str> = resp
+        .get("headers")
+        .expect("headers")
+        .members
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.text.as_str()))
+        .collect();
+    assert_eq!(
+        h,
+        BTreeMap::from([
+            ("Cache-Control", "no-store"),
+            ("Content-Type", "application/json")
+        ]),
+        "{rel}: a refused stream's headers"
+    );
+    let body = resp.get("body").expect("a refused stream's body");
+    strict(body, &["error"], rel);
+    let err = body.get("error").expect("body.error");
+    strict(err, &["code", "message"], rel);
+    assert_eq!(
+        err.get("code").map(|n| n.text.as_str()),
+        Some(VERSION_REFUSAL_CODE),
+        "{rel}: code"
+    );
+    assert_eq!(
+        err.get("message").map(|n| n.text.as_str()),
+        Some(VERSION_REFUSAL_MESSAGE),
+        "{rel}: message"
+    );
+    assert!(
+        doc.get("chunks").expect("chunks").elems.is_empty(),
+        "{rel}: a refused stream has no chunk"
+    );
+    let expect = doc.get("expect").expect("expect");
+    strict(expect, &["requests"], rel);
+    assert!(
+        expect.get("requests").expect("requests").elems.is_empty(),
+        "{rel}: a refused stream carries no request"
+    );
+}
+
 /// Each transcript is read as a source reads a stream: the response's
 /// status and headers (three; four on a v3 stream, the fourth
 /// `X-Shed-Delivery-Version: 3`, which is what a source takes a v3 stream
 /// by), then its chunks in time order through the event reader, whole and
 /// split into single bytes; the requests read are the ones `expect` names,
 /// in order, and each is in the version the stream was given (P-D: a v3
-/// request only on a stream negotiated to v3).
+/// request only on a stream negotiated to v3). In v3 a stream that does
+/// not name 3 is not given a version: it is refused (`refused_transcript`).
 fn stream_transcripts(c: &Contract) {
     let mut allowed = vec!["name", "description", "response", "chunks", "expect"];
     if c.v3() {
@@ -645,6 +704,10 @@ fn stream_transcripts(c: &Contract) {
             }
         }
         let want_version = if c.v3() { negotiated(&sent) } else { VERSION };
+        if c.v3() && want_version != VERSION_3 {
+            refused_transcript(&rel, &doc);
+            continue;
+        }
         let resp = doc.get("response").expect("response");
         strict(resp, &["status", "headers"], &rel);
         assert_eq!(
@@ -900,11 +963,12 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// The v3 readers, over a v3 folder made here (v2's fixtures but `hosted/`,
-/// the v3 cases of `answer_v3_tests` as answer fixtures, a v3 request, and
-/// negotiated and refused-header transcripts, under a manifest), hold the
-/// v3 fixture language: `placeholders`, `request.headers`, four response
-/// headers on a v3 stream. What `tests/provision-contract/v3/` will be read
+/// The v3 readers, over a v3 folder made here (v2's fixtures but `hosted/`
+/// and `stream/`, the v3 cases of `answer_v3_tests` as answer fixtures, a
+/// v3 request, and a negotiated transcript and refused (426) ones, under a
+/// manifest), hold the v3 fixture language: `placeholders`,
+/// `request.headers`, four response headers on a v3 stream, and a refused
+/// stream's 426. What `tests/provision-contract/v3/` will be read
 /// by, run before it exists.
 #[test]
 fn contract_v3_readers_read_a_v3_folder() {
@@ -918,9 +982,12 @@ fn contract_v3_readers_read_a_v3_folder() {
     );
     let root = tmp.0.join("v3");
     let f = root.join("fixtures");
-    for dir in ["answers", "records", "requests", "stream"] {
+    // v2's streams are not copied: in v3 a stream that does not name 3 is
+    // refused, and the transcripts below are v3's.
+    for dir in ["answers", "records", "requests"] {
         copy_tree(&V2.root().join("fixtures").join(dir), &f.join(dir));
     }
+    fs::create_dir_all(f.join("stream")).expect("mkdir");
     let write = |rel: &str, text: String| fs::write(f.join(rel), text).expect("write");
     write(
         "requests/v3-create-repo.json",
@@ -975,18 +1042,22 @@ fn contract_v3_readers_read_a_v3_folder() {
             event(version).replace('\n', "\\n")
         )
     };
-    for (name, sent, v3) in [
-        ("v3-negotiated", "[\"2,3\"]", true),
-        ("v3-duplicated", "[\"2,3\",\"2,3\"]", false),
-        ("v3-malformed", "[\"2, 3\"]", false),
-        ("v3-without-3", "[\"2,4\"]", false),
+    // A refused stream's transcript, with chunks or not.
+    let refused = |name: &str, sent: &str, chunks: &str| {
+        format!(
+            "{{\"name\":\"{name}\",\"description\":\"A refused v3 transcript.\",\"request\":{{\"headers\":{{\"X-Shed-Delivery-Versions\":{sent}}}}},\"response\":{{\"status\":426,\"headers\":{{\"Content-Type\":\"application/json\",\"Cache-Control\":\"no-store\"}},\"body\":{{\"error\":{{\"code\":\"{VERSION_REFUSAL_CODE}\",\"message\":\"{VERSION_REFUSAL_MESSAGE}\"}}}}}},\"chunks\":[{chunks}],\"expect\":{{\"requests\":[]}}}}\n"
+        )
+    };
+    write(
+        "stream/v3-negotiated.json",
+        transcript("v3-negotiated", "[\"2,3\"]", true, VERSION_3),
+    );
+    for (name, sent) in [
+        ("v3-duplicated", "[\"2,3\",\"2,3\"]"),
+        ("v3-malformed", "[\"2, 3\"]"),
+        ("v3-without-3", "[\"2,4\"]"),
     ] {
-        // Each request in the version its stream was given.
-        let version = if v3 { VERSION_3 } else { VERSION };
-        write(
-            &format!("stream/{name}.json"),
-            transcript(name, sent, v3, version),
-        );
+        write(&format!("stream/{name}.json"), refused(name, sent, ""));
     }
     // The manifest, as the contract's own is made.
     let mut files = BTreeMap::new();
@@ -1029,22 +1100,31 @@ fn contract_v3_readers_read_a_v3_folder() {
     stream_transcripts(&v3);
     manifest(&v3);
 
-    // A v3 request on a stream that was not given v3 is caught.
-    let bad = tmp.0.join("bad");
-    fs::create_dir_all(bad.join("fixtures/stream")).unwrap();
-    fs::write(
-        bad.join("fixtures/stream/v3-duplicated.json"),
-        transcript("v3-duplicated", "[\"2,3\",\"2,3\"]", false, VERSION_3),
-    )
-    .unwrap();
-    let bad = Contract {
-        version: VERSION_3,
-        folder: Some(bad),
-    };
-    let caught =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream_transcripts(&bad)));
-    assert!(
-        caught.is_err(),
-        "a v3 request on a v2 stream was let through"
-    );
+    // A stream that does not name 3 given a 200 and a request, and a
+    // refused one with a chunk, are caught.
+    for (what, text) in [
+        (
+            "a 200 to a stream that does not name 3",
+            transcript("v3-duplicated", "[\"2,3\",\"2,3\"]", false, VERSION_3),
+        ),
+        (
+            "a refused stream with a chunk",
+            refused(
+                "v3-duplicated",
+                "[\"2,3\",\"2,3\"]",
+                "{\"at_ms\":0,\"text\":\": keepalive\\n\"}",
+            ),
+        ),
+    ] {
+        let bad = tmp.0.join("bad");
+        fs::create_dir_all(bad.join("fixtures/stream")).unwrap();
+        fs::write(bad.join("fixtures/stream/v3-duplicated.json"), text).unwrap();
+        let bad = Contract {
+            version: VERSION_3,
+            folder: Some(bad),
+        };
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream_transcripts(&bad)));
+        assert!(caught.is_err(), "{what} was let through");
+    }
 }

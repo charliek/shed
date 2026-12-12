@@ -53,8 +53,9 @@ func TestRunOnce(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("X-Shed-Delivery-Stream", stream)
+		w.Header().Set("X-Shed-Delivery-Version", "3")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `event: request`+"\n"+`data: {"version":2,"id":"`+reqID+`","reason":"create","deadline":"2026-11-23T10:00:30Z","user":"ada","shed":{"name":"w","id":"abc","backend":"vz"}}`+"\n\n")
+		_, _ = io.WriteString(w, `event: request`+"\n"+`data: {"version":3,"id":"`+reqID+`","reason":"create","deadline":"2026-11-23T10:00:30Z","user":"ada","shed":{"name":"w","id":"abc","backend":"vz"}}`+"\n\n")
 		w.(http.Flusher).Flush()
 		select {
 		case <-answered:
@@ -97,7 +98,7 @@ func TestRunOnce(t *testing.T) {
 // fixture language renders it (refsource.AnswerFixture.Body), for each of
 // its three answer forms and a fill, and nothing else.
 func TestRunRenderFixture(t *testing.T) {
-	dir := "../../../../../tests/provision-contract/v2/fixtures/answers/refuse"
+	dir := "../../../../../tests/provision-contract/v3/fixtures/answers/refuse"
 	for _, name := range []string{"duplicate-member-escaped", "file-too-large", "bad-provider"} {
 		path := filepath.Join(dir, name+".json")
 		f, err := refsource.LoadAnswerFixture(path)

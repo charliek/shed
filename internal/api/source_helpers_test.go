@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/charliek/shed/internal/delivery"
 	"github.com/charliek/shed/internal/plugin"
 	"github.com/charliek/shed/internal/source"
 	"github.com/charliek/shed/internal/source/fake"
@@ -33,8 +34,13 @@ func setMachineHeaders(req *http.Request, m source.Machine) {
 	req.Header.Set(HeaderMachineName, url.PathEscape(m.Name))
 }
 
-// withTestMachine names fp's machine on req unless the request names one.
+// withTestMachine names fp's machine on req unless the request names one,
+// and delivery version 3 (X-Shed-Delivery-Versions) unless it names
+// versions, as a current shed app does.
 func withTestMachine(req *http.Request, fp string) {
+	if _, ok := req.Header[http.CanonicalHeaderKey(delivery.HeaderVersions)]; !ok {
+		req.Header.Set(delivery.HeaderVersions, "3")
+	}
 	if _, ok := req.Header[http.CanonicalHeaderKey(HeaderMachineID)]; ok {
 		return
 	}

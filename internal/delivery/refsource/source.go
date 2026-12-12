@@ -1,15 +1,14 @@
 // Package refsource is the provision contract's reference source, for tests:
 // a machine that holds a user's delivery stream on a shed-server and answers
-// each request from canned items (and, on a version 3 stream, canned gate
-// credentials), or misbehaves on purpose (stays silent, answers late,
-// answers twice, answers from a second connection or as another machine,
-// sends any refuse fixture of the contract, names other versions, or sends
-// gate credentials on version 2).
+// each request from canned items and canned gate credentials, or misbehaves
+// on purpose (stays silent, answers late, answers twice, answers from a
+// second connection or as another machine, sends any refuse fixture of the
+// contract, or writes another version in its answers).
 //
-// It asks for version 3 (X-Shed-Delivery-Versions: 2,3) unless told
-// otherwise, takes the stream as version 3 only when the server's 200 says
-// X-Shed-Delivery-Version: 3, and answers each request in the request's
-// version.
+// It opens its stream with X-Shed-Delivery-Versions: 2,3, as a v0.15 or
+// v0.16 shed app does, and closes a stream whose 200 does not say
+// X-Shed-Delivery-Version: 3 (a server older than v0.15) unread: it speaks
+// version 3 only. It answers each request in the request's version.
 //
 // It is the fake machine of the transport tests and of the integration
 // suite, run as bin/test/shed-provision-ref (make provision-ref). It is part
@@ -32,15 +31,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/delivery"
 )
 
-// Canned is what the source answers every request with: the answer's items
-// and problems, and on version 3 its gate credentials, in their wire form,
+// Canned is what the source answers every request with: the answer's items,
+// problems and gate credentials, in their wire form,
 // sent as they are (nothing is checked, so a canned file can hold what the
 // server must refuse). A nil list is sent as [] (gate: not sent).
 type Canned struct {
@@ -91,18 +89,9 @@ type Config struct {
 	ModelKey *ModelKeyGate
 	HostMap  map[string]string
 
-	// Versions is the X-Shed-Delivery-Versions header the stream is opened
-	// with: "" is "2,3", "none" sends none, anything else is sent as it is.
-	Versions string
-	// VersionsTwice sends that header twice (a duplicated header: the
-	// server takes the stream as version 2).
-	VersionsTwice bool
 	// AnswerVersion, when set, is written as every answer's version, as it
 	// is, instead of the request's.
 	AnswerVersion string
-	// GateOnV2 sends the gate member and every item on a version 2 request
-	// too: the negative leak control, which a server refuses.
-	GateOnV2 bool
 	// AnswerReasons are the reasons answered (nil: all four); a request of
 	// another reason is received and left unanswered.
 	AnswerReasons []string
@@ -282,6 +271,14 @@ const errRedirect = "the server answered with a redirect, which is not followed"
 // (32 lowercase hex digits): it is closed unread.
 var errBadStream = errors.New("the server's stream carries no valid stream id: closed")
 
+// errNotVersion3 is a stream whose 200 does not say X-Shed-Delivery-Version:
+// 3 (a server older than v0.15): it is closed unread.
+var errNotVersion3 = errors.New("the server's stream is not of version 3: closed")
+
+// VersionsOffered is the X-Shed-Delivery-Versions value the source opens
+// its stream with: what a v0.15 or v0.16 shed app sends.
+const VersionsOffered = "2,3"
+
 // cloneTransport is a transport with connections of its own.
 func cloneTransport(rt http.RoundTripper) http.RoundTripper {
 	if t, ok := rt.(*http.Transport); ok {
@@ -326,9 +323,6 @@ func (s *Source) Run(ctx context.Context) error {
 	for {
 		s.held = 0
 		err := s.RunStream(ctx)
-		if errors.Is(err, ErrFailClosed) {
-			return err
-		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -354,9 +348,6 @@ func (s *Source) RunStream(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	defer cancel()
-	// fatal is an answer that failed closed: the stream ends, and so does
-	// Run.
-	var fatal atomic.Pointer[error]
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url(delivery.StreamPath), nil)
 	if err != nil {
@@ -364,12 +355,7 @@ func (s *Source) RunStream(ctx context.Context) error {
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	s.machineHeaders(req.Header, s.cfg.MachineID)
-	if v := s.versionsHeader(); v != "" {
-		req.Header.Add(delivery.HeaderVersions, v)
-		if s.cfg.VersionsTwice {
-			req.Header.Add(delivery.HeaderVersions, v)
-		}
-	}
+	req.Header.Set(delivery.HeaderVersions, VersionsOffered)
 	resp, err := s.cfg.Client.Do(req)
 	if err != nil {
 		err = transportError(err)
@@ -397,12 +383,13 @@ func (s *Source) RunStream(ctx context.Context) error {
 		s.report(Event{Kind: "refused", Status: resp.StatusCode, Error: errBadStream.Error()})
 		return errBadStream
 	}
-	// Version 3 if and only if the 200 says exactly 3.
-	version := delivery.Version
-	if v := resp.Header.Values(delivery.HeaderVersion); len(v) == 1 && v[0] == strconv.Itoa(delivery.VersionGate) {
-		version = delivery.VersionGate
+	// Version 3 if and only if the 200 says exactly 3; any other stream is
+	// closed unread.
+	if v := resp.Header.Values(delivery.HeaderVersion); len(v) != 1 || v[0] != strconv.Itoa(delivery.Version) {
+		s.report(Event{Kind: "refused", Status: resp.StatusCode, Error: errNotVersion3.Error()})
+		return errNotVersion3
 	}
-	s.report(Event{Kind: "stream", Stream: stream, Version: version})
+	s.report(Event{Kind: "stream", Stream: stream, Version: delivery.Version})
 	opened := time.Now()
 
 	err = readSSE(resp.Body, func(ev sseEvent) bool {
@@ -421,10 +408,7 @@ func (s *Source) RunStream(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := s.answer(ctx, stream, version, r); errors.Is(err, ErrFailClosed) {
-				fatal.Store(&err)
-				cancel()
-			}
+			s.answer(ctx, stream, r)
 		}()
 		return true
 	})
@@ -437,25 +421,10 @@ func (s *Source) RunStream(ctx context.Context) error {
 	cancel()
 	wg.Wait()
 	s.report(Event{Kind: "end", Stream: stream})
-	if f := fatal.Load(); f != nil {
-		return *f
-	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return transportError(err)
 	}
 	return nil
-}
-
-// versionsHeader is the X-Shed-Delivery-Versions value to send ("" for
-// none).
-func (s *Source) versionsHeader() string {
-	switch s.cfg.Versions {
-	case "":
-		return "2,3"
-	case "none":
-		return ""
-	}
-	return s.cfg.Versions
 }
 
 // answersReason reports whether requests of reason are answered.
@@ -463,27 +432,26 @@ func (s *Source) answersReason(reason delivery.Reason) bool {
 	return s.cfg.AnswerReasons == nil || slices.Contains(s.cfg.AnswerReasons, string(reason))
 }
 
-// answer waits Delay, then posts the answer to r (twice when Twice). Its
-// error is an answer it could not make (ErrFailClosed: none is sent, and
-// the source stops).
-func (s *Source) answer(ctx context.Context, stream string, streamVersion int, r *delivery.Request) error {
+// answer waits Delay, then posts the answer to r (twice when Twice). An
+// answer it could not make is reported, and nothing is sent.
+func (s *Source) answer(ctx context.Context, stream string, r *delivery.Request) {
 	id := r.ID
 	if s.cfg.Delay > 0 {
 		select {
 		case <-ctx.Done():
 			s.report(Event{Kind: "dropped", Stream: stream, ID: id})
-			return nil
+			return
 		case <-time.After(s.cfg.Delay):
 		}
 	}
 	if ctx.Err() != nil {
 		s.report(Event{Kind: "dropped", Stream: stream, ID: id})
-		return nil
+		return
 	}
-	body, err := s.body(r, streamVersion)
+	body, err := s.body(r)
 	if err != nil {
 		s.report(Event{Kind: "answer", Stream: stream, ID: id, Error: err.Error()})
-		return err
+		return
 	}
 	attempts := 1
 	if s.cfg.Twice {
@@ -494,16 +462,15 @@ func (s *Source) answer(ctx context.Context, stream string, streamVersion int, r
 		ev.Attempt = a
 		s.report(ev)
 	}
-	return nil
 }
 
 // body is the answer to r: the refuse fixture's, or the canned answer
 // (answerBody).
-func (s *Source) body(r *delivery.Request, streamVersion int) ([]byte, error) {
+func (s *Source) body(r *delivery.Request) ([]byte, error) {
 	if s.cfg.Refuse != nil {
 		return s.cfg.Refuse.Body(r.ID)
 	}
-	return s.answerBody(r, streamVersion)
+	return s.answerBody(r)
 }
 
 // post sends one answer. It is not bound to the stream's context: an answer
@@ -578,7 +545,7 @@ const unknownText = "unknown"
 // 3a, "Error codes" and "Every refusal, in order").
 var knownCodes = []string{
 	config.ErrForbidden, config.ErrSourceIsService, config.ErrSourceMachineIDRequired, config.ErrSourceRateLimited,
-	config.ErrSourceNotBound, config.ErrSourceDuplicateStream,
+	config.ErrSourceNotBound, config.ErrSourceDuplicateStream, config.ErrDeliveryVersionUnsupported,
 	delivery.CodeUnknownRequest, delivery.CodeNotStreamOwner, delivery.CodeAlreadyAnswered, delivery.CodeDeadlinePassed,
 	delivery.CodeAnswerRefused,
 }

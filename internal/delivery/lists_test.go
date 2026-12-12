@@ -72,25 +72,12 @@ func strs[T ~string](list []T) []string {
 // problem codes, error codes, delivery states, step states, reasons (with
 // the steps each skips and fails), outcomes, item results and record rule
 // names.
-//
-// Version 2's rule names are RulesV2 exactly; version 3's are RulesV3 (the
-// gate_ rules in their pinned places).
 func TestContractLists(t *testing.T) {
-	eachContract(t, func(t *testing.T, version string) {
-		rules := RulesV3
-		if version == "v2" {
-			rules = RulesV2
-		}
-		checkContractLists(t, rules)
-	})
-}
-
-func checkContractLists(t *testing.T, rules []Rule) {
 	cases := []struct {
 		heading string
 		want    []string
 	}{
-		{"Rule names", strs(rules)},
+		{"Rule names", strs(Rules)},
 		{"Problem codes", ProblemCodes},
 		{"Error codes", []string{CodeUnknownRequest, CodeAlreadyAnswered, CodeDeadlinePassed, CodeNotStreamOwner, CodeAnswerRefused}},
 		{"Delivery states", strs(States)},
@@ -112,15 +99,13 @@ func checkContractLists(t *testing.T, rules []Rule) {
 // TestContractRuleStatuses checks each rule's status in CONTRACT.md is the
 // one the transport answers with.
 func TestContractRuleStatuses(t *testing.T) {
-	eachContract(t, func(t *testing.T, _ string) {
-		for _, row := range contractTable(t, "Rule names") {
-			rule := Rule(strings.Trim(row[0], "`"))
-			status, err := strconv.Atoi(row[1])
-			if err != nil || status != rule.Status() {
-				t.Errorf("%s: CONTRACT.md says %q, the code %d", rule, row[1], rule.Status())
-			}
+	for _, row := range contractTable(t, "Rule names") {
+		rule := Rule(strings.Trim(row[0], "`"))
+		status, err := strconv.Atoi(row[1])
+		if err != nil || status != rule.Status() {
+			t.Errorf("%s: CONTRACT.md says %q, the code %d", rule, row[1], rule.Status())
 		}
-	})
+	}
 }
 
 // TestContractReasonSteps checks the steps CONTRACT.md says each reason
@@ -136,17 +121,15 @@ func TestContractReasonSteps(t *testing.T) {
 		}
 		return out
 	}
-	eachContract(t, func(t *testing.T, _ string) {
-		for _, row := range contractTable(t, "Reasons") {
-			reason := StepReason(strings.Trim(row[0], "`"))
-			for _, step := range StepNames {
-				if got, want := slices.Contains(stepsIn(row[1]), step), slices.Contains(skipReasons[step], reason); got != want {
-					t.Errorf("%s skips %s: CONTRACT.md %v, the code %v", reason, step, got, want)
-				}
-				if got, want := slices.Contains(stepsIn(row[2]), step), slices.Contains(failReasons[step], reason); got != want {
-					t.Errorf("%s fails %s: CONTRACT.md %v, the code %v", reason, step, got, want)
-				}
+	for _, row := range contractTable(t, "Reasons") {
+		reason := StepReason(strings.Trim(row[0], "`"))
+		for _, step := range StepNames {
+			if got, want := slices.Contains(stepsIn(row[1]), step), slices.Contains(skipReasons[step], reason); got != want {
+				t.Errorf("%s skips %s: CONTRACT.md %v, the code %v", reason, step, got, want)
+			}
+			if got, want := slices.Contains(stepsIn(row[2]), step), slices.Contains(failReasons[step], reason); got != want {
+				t.Errorf("%s fails %s: CONTRACT.md %v, the code %v", reason, step, got, want)
 			}
 		}
-	})
+	}
 }

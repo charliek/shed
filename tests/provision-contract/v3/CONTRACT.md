@@ -13,11 +13,10 @@ bearer token obtained as the directory contract's section 2 describes.
 `"version": 3`. Version 3 is version 2 with one addition: an answer may
 carry **gate credentials** (section 2, "Gate credentials"), values that a
 gated shed's network gate holds and adds to the shed's requests, while the
-shed itself holds only placeholders. A hosted source speaks version 3
-alone (section 3b). On the machine transport version 3 is spoken beside
-version 2 (`v2/`), which stays in force there: a machine source and a
-server agree on the version when the stream opens (section 3a, "The
-version"). A breaking change is a new version. Unlike some
+shed itself holds only placeholders. Version 3 is the only version in
+force, on both transports: version 2 is no longer spoken, and a machine
+source that does not name version 3 when it opens its stream is refused
+(section 3a, "The version"). A breaking change is a new version. Unlike some
 contracts, this one has no optional growth: an unknown member refuses a
 document (Conventions), so a new member is a new version.
 
@@ -144,13 +143,12 @@ provision`, `start` is a shed's start and `refresh` is a delivery to a
 running shed made for any other cause. A source accepts all four and may
 use the reason to decide what it sends.
 
-shed-server sends `start` and `refresh` in version 3 only, for a shed
-whose network mode is gated and that holds gate credentials, and only to
-ask for their values again, which it keeps in memory alone. They are
-**values requests**, and go to the shed's user's source: a machine on a
-version 3 stream (section 3a) or the hosted source (section 3b); a version
-2 stream is sent neither. `start` is sent when the shed starts. `refresh`
-is sent when the server or the shed's gate restarted while the shed ran;
+shed-server sends `start` and `refresh` for a shed whose network mode is
+gated and that holds gate credentials, and only to ask for their values
+again, which it keeps in memory alone. They are **values requests**, and
+go to the shed's user's source: a machine on its stream (section 3a) or
+the hosted source (section 3b). `start` is sent when the shed starts.
+`refresh` is sent when the server or the shed's gate restarted while the shed ran;
 when the user's source changed (a machine bound in the hosted source's
 place, the binding moved to another machine, or a machine unbound so that
 the hosted source answers again); and, for a shed whose source is the
@@ -215,7 +213,7 @@ and the gate credentials it has for it.
 
 | Member | Rule |
 |---|---|
-| `version` | the request's version: `3` (an answer to a version 2 request is judged by version 2, section 3a) |
+| `version` | the request's version: `3` |
 | `id` | the id of the request it answers |
 | `items` | a list of at most 64 items, possibly empty |
 | `problems` | a list of at most 16 problems, possibly empty |
@@ -377,8 +375,8 @@ holds the values (the server drops them on judging the answer).
 **An accepted `create` or `provision` answer's gate member is the shed's
 whole set.** It replaces the gate credentials the shed had: a credential
 missing from it is gone (its value no longer swapped), and such an answer
-with no gate credentials (an empty `gate`, no `gate` member, or a version 2
-answer) leaves the shed none. A `start` or `refresh` answer changes no
+with no gate credentials (an empty `gate`, or no `gate` member) leaves the
+shed none. A `start` or `refresh` answer changes no
 name and no placeholder: it gives values to the names the shed has, each
 with the binding the shed holds, and a name absent from it, or whose
 binding it changed, keeps its name and placeholder without a value
@@ -502,7 +500,7 @@ the whole document at once, the first in the text deciding.
 | `not_json` | 400 | the body is not a document (Conventions) |
 | `duplicate_member` | 422 | an object names a member twice |
 | `null_value` | 422 | a value is `null` |
-| `unknown_member` | 422 | an object has a member this document does not define for it (`gate`, in an answer to a version 2 request) |
+| `unknown_member` | 422 | an object has a member this document does not define for it |
 | `missing_member` | 422 | a required member is absent |
 | `wrong_type` | 422 | a member, an item, a problem, a gate credential or a rule is not of its JSON type (a string, a number, a list, an object) |
 | `unsupported_version` | 422 | `version` is not the request's version |
@@ -591,14 +589,14 @@ GET /api/delivery/requests
 Accept: text/event-stream
 X-Shed-Machine-Id: 5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b
 X-Shed-Machine-Name: ada-laptop
-X-Shed-Delivery-Versions: 2,3
+X-Shed-Delivery-Versions: 3
 ```
 
 The answer is `200` with `Content-Type: text/event-stream`,
 `Cache-Control: no-store`, `X-Shed-Delivery-Stream: <stream id>`, 32
-lowercase hex digits made at random for this stream, and, on a version 3
-stream, `X-Shed-Delivery-Version: 3` (below); then server-sent events (the
-HTML standard's `text/event-stream`):
+lowercase hex digits made at random for this stream, and
+`X-Shed-Delivery-Version: 3` (below); then server-sent events (the HTML
+standard's `text/event-stream`):
 
 - a **request** is one event of type `request` whose data is one request
   (section 1) on one line:
@@ -624,40 +622,33 @@ that holds one is refused (below); nothing is replaced.
 ### The version
 
 A machine source names the versions it speaks when it opens the stream,
-in one header: `X-Shed-Delivery-Versions: 2,3`. The stream is **version
-3** when the call carries exactly one `X-Shed-Delivery-Versions` line, its
-value is at most 64 bytes, matches
-`^[1-9][0-9]{0,2}(,[1-9][0-9]{0,2}){0,15}$` (no space, no empty entry, no
-leading zero), names no number twice, and names `3`. Numbers the server
-does not speak are ignored. Anything else (no such header, an empty one,
-two lines, a malformed list, a list without `3`) makes the stream
-**version 2**: version 2's contract (`v2/`) holds on it whole.
+in one header: `X-Shed-Delivery-Versions: 3` (a source that also spoke
+version 2 sends `2,3`; the server takes either). The stream opens when the
+call carries exactly one `X-Shed-Delivery-Versions` line, its value is at
+most 64 bytes, matches `^[1-9][0-9]{0,2}(,[1-9][0-9]{0,2}){0,15}$` (no
+space, no empty entry, no leading zero), names no number twice, and names
+`3`. Numbers the server does not speak are ignored.
 
-- The `200` of a version 3 stream carries `X-Shed-Delivery-Version: 3`. A
-  version 2 stream's carries no `X-Shed-Delivery-Version`: version 2's
-  three headers exactly.
-- Every request on a stream is of the stream's version, and the server
-  keeps the version with each request it sends.
-- **Every answer is judged by the version of the request it answers,**
-  never by the version it claims: an answer claiming `3` to a version 2
-  request is `unsupported_version`, and a `gate` member in an answer to a
-  version 2 request is `unknown_member`.
-- A source takes a stream as version 3 if and only if its `200` carries
-  `X-Shed-Delivery-Version` exactly `3`. On any other stream (an older
-  server, or a header lost on the way) it speaks version 2 and sends no
-  gate credential's value at all: it leaves out every item and every
-  problem that holds a value it would have sent as a gate credential, in
-  any member and in any view or form the leftover rule names (section 2,
-  "Substitution and the leftover rule"), and reports a `missing_input`
-  problem in the place of each, naming its provider only when that is a
-  valid name holding no such value. A file whose `content` the server
-  would not decode (section 2) is left out the same way. What it cannot
-  read for certain (an item or problem that is not an object, a member
-  name given twice at any depth, an item's or problem's member that is an
-  object or a list, a list written as `null`), it does not send: no answer
-  goes out.
-- `start` and `refresh` requests (section 1) are sent on version 3
-  streams only.
+- Anything else (no such header, an empty one, two lines, a malformed
+  list, a list without `3`) is refused before the stream opens:
+  `426 DELIVERY_VERSION_UNSUPPORTED`, with `Content-Type: application/json`,
+  `Cache-Control: no-store` and the body
+
+  ```json
+  {"error": {"code": "DELIVERY_VERSION_UNSUPPORTED", "message": "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"}}
+  ```
+
+  The server judges it after the machine headers and before it admits the
+  machine (section "Every refusal, in order"), so nothing of the machine
+  is remembered: it is not bound, and the user's list of machines does not
+  gain it.
+- The `200` of a stream always carries `X-Shed-Delivery-Version: 3`, and
+  every request on it is of version 3. A source takes a stream as version
+  3 if and only if its `200` carries `X-Shed-Delivery-Version` exactly
+  `3`; on any other `200` (a server older than this contract) it answers
+  nothing and closes the stream.
+- Every answer is judged by version 3, whatever it claims: an answer
+  claiming another version is `unsupported_version`.
 
 ### The answer
 
@@ -699,6 +690,7 @@ The server judges a call in this order and answers the first that applies:
 | The caller is not a person (a service client), or uses a script key | both | `403 FORBIDDEN` |
 | A hosted source answers for the caller (see the note below) | both | `409 SOURCE_IS_SERVICE` |
 | The machine headers are missing or invalid | both | `403 SOURCE_MACHINE_ID_REQUIRED` |
+| No well-formed `X-Shed-Delivery-Versions` list naming `3` (section "The version") | stream | `426 DELIVERY_VERSION_UNSUPPORTED`, before the machine is admitted |
 | Admitting a new or changed machine would pass the user's rate limit | stream | `429 SOURCE_RATE_LIMITED`, with `Retry-After` in seconds |
 | The machine is not the user's bound machine | both | `403 SOURCE_NOT_BOUND`, naming the bound machine in `source` beside `error` |
 | The machine already holds the stream | stream | `409 SOURCE_DUPLICATE_STREAM` |
@@ -710,8 +702,7 @@ The server judges a call in this order and answers the first that applies:
 | The body is not a document | answer | `400 answer_refused`, rule `not_json` |
 | The answer breaks a rule | answer | `422 answer_refused`, with the rule |
 
-The first six are the API's own refusals, with its codes; they are the
-same answers its credential stream gives today. The checks up to and
+The first seven are the API's own refusals, with its codes. The checks up to and
 including `deadline_passed` read no body, so a caller that does not own a
 request cannot consume it. From `body_too_large` on, the request is
 consumed: answered, and over.
@@ -1182,10 +1173,7 @@ credential exists only on the hosted transport (`hosted/replies/`). Each file is
 
 `requests/*.json` are valid requests: `{"name", "description", "request"}`.
 `request` is the document; written compactly, it is exactly the data line
-a server sends for it. They are of version 3 but for `v2-create-repo`, a
-version 2 request: the answers judged against it (`gate-on-v2-request`,
-`version-3-to-v2-request`, `version-2-to-v2-request`) show that an answer
-is judged by its request's version. `hosted-create-repo`, `hosted-start`
+a server sends for it. They are all of version 3. `hosted-create-repo`, `hosted-start`
 and `hosted-refresh` are requests a server sends the hosted source for a
 gated Firecracker shed: the hosted replies name them, and the accept
 fixtures `values-items-and-gate` and `values-items-without-gate` answer
@@ -1221,9 +1209,14 @@ tested against:
 
 `request`, optional, is what the source sent to open the stream: its
 headers of this contract, each as the list of its lines (a header sent
-twice is two). Absent, it sent none of them. The response of a version 3
-stream holds the four headers above; a version 2 stream's holds the first
-three, and its requests are of version 2.
+twice is two). Absent, it sent none of them. The response of a stream
+that opened holds the four headers above. A stream refused for its
+version (section 3a, "The version"; the `refused-*` transcripts) is
+written as its `426`: the response's `status`, its two headers exactly
+(`Content-Type: application/json`, `Cache-Control: no-store`), and its
+`body`, the error document, as a JSON value; `chunks` and
+`expect.requests` are empty. `body` is a member of a refused stream's
+response only.
 
 The response's status and headers come first; then each chunk's `text`,
 written `at_ms` milliseconds after the response (a harness may scale the

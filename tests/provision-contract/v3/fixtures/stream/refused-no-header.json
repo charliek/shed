@@ -1,0 +1,21 @@
+{
+  "name": "refused-no-header",
+  "description": "The source sent no X-Shed-Delivery-Versions (a shed app older than v0.15): the stream is refused 426 DELIVERY_VERSION_UNSUPPORTED before it opens, and nothing of the machine is remembered.",
+  "response": {
+    "status": 426,
+    "headers": {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "DELIVERY_VERSION_UNSUPPORTED",
+        "message": "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"
+      }
+    }
+  },
+  "chunks": [],
+  "expect": {
+    "requests": []
+  }
+}
