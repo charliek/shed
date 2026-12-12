@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,6 +145,35 @@ func TestStoreWritesAreDurable(t *testing.T) {
 				t.Fatalf("flushed directories %v, want %v", synced, tt.want)
 			}
 		})
+	}
+}
+
+// SetSyncForTest takes every flush of a write (the temp file's and the
+// directory's) until it is restored.
+func TestSetSyncForTest(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flushed []string
+	restore := SetSyncForTest(func(path string) error {
+		flushed = append(flushed, filepath.Base(path))
+		return nil
+	})
+	rec := &Record{Shed: config.Shed{Name: "one", ID: "abcdefgh", Status: config.StatusStarting}, Env: "test"}
+	if err := s.SaveRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(flushed) != 2 || !strings.HasPrefix(flushed[0], ".tmp-") || flushed[1] != "sheds" {
+		t.Fatalf("flushed %v, want the temp file then sheds", flushed)
+	}
+	restore()
+	flushed = nil
+	if err := s.SaveRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if len(flushed) != 0 {
+		t.Fatalf("flushed %v through the replacement after restore", flushed)
 	}
 }
 
