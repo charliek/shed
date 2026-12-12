@@ -78,7 +78,7 @@ DEFAULT_INFO = {
 # delivery transport, the provision route and the activity feed.
 #
 # Shapes are the server's, pinned against the provision contract
-# (`tests/provision-contract/v2/`, `CONTRACT.md` §3-4) and the Go handlers
+# (`tests/provision-contract/v3/`, `CONTRACT.md` §3-4) and the Go handlers
 # (`internal/api/delivery_handlers.go`, `provision.go`, `activity.go`):
 #   * the stream: `GET /api/delivery/requests`, `200` with `Content-Type:
 #     text/event-stream`, `Cache-Control: no-store` and `X-Shed-Delivery-Stream:
@@ -97,7 +97,8 @@ DEFAULT_INFO = {
 # Contract v3 (plan 045, P-B): a source names the versions it speaks on the stream's
 # GET (`X-Shed-Delivery-Versions`, never on an answer). By default (`delivery_v3 =
 # True`, as a v0.15 or v0.16 server) the mock gives a stream whose GET carries exactly
-# one well-formed list naming 3 `X-Shed-Delivery-Version: 3` on its `200`; with
+# one well-formed list naming 3 `X-Shed-Delivery-Version: 3` on its `200`, and refuses any
+# other stream `426 DELIVERY_VERSION_UNSUPPORTED` before it opens; with
 # `delivery_v3 = False` (a server older than v0.15) it echoes nothing, and the app
 # closes the stream. Each request carries its own `version` (3 by default).
 DELIVERY_STREAM_HEADER = "X-Shed-Delivery-Stream"
@@ -1565,13 +1566,23 @@ class MockShedServer:
     def _dlv_open(self, mid: str, name: str,
                   versions: list[str] | None = None) -> tuple[int, dict] | dict:
         """Admit a stream for machine `mid`: a scripted refusal, the duplicate refusal,
-        or the new stream's record (`version` 3 when a v3 mock echoes `versions`)."""
+        or the new stream's record (`version` 3; a stream whose `versions` name no 3 is
+        refused 426, and a `delivery_v3 = False` mock plays a server older than v0.15,
+        which echoes nothing)."""
         with self._dlv_cond:
             self._dlv_attempts.append((mid, name))
             self._dlv_attempt_times.append(time.monotonic())
             self._dlv_cond.notify_all()
             if self._dlv_refuse:
                 return self._dlv_refuse.pop(0)
+            versions = list(versions or [])
+            if self.delivery_v3 and not delivery_versions_name_3(versions):
+                # Version 3 only: a stream whose GET names no 3 is refused before
+                # it opens and nothing of the machine is remembered (the contract's
+                # `refused-*` stream fixtures).
+                return (426, _api_error(
+                    "DELIVERY_VERSION_UNSUPPORTED",
+                    "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"))
             pinned = self._src_admit((mid, name))
             if pinned is not None:
                 return pinned
@@ -1579,8 +1590,7 @@ class MockShedServer:
                 return (409, _api_error(
                     "SOURCE_DUPLICATE_STREAM",
                     "this machine already holds its delivery stream on this server; it is retried"))
-            versions = list(versions or [])
-            version = 3 if self.delivery_v3 and delivery_versions_name_3(versions) else 2
+            version = 3 if self.delivery_v3 else 2
             live = {"id": secrets.token_hex(16), "machine_id": mid, "end": threading.Event(),
                     "queue": queue.Queue(), "version": version}
             self._dlv_live[mid] = live

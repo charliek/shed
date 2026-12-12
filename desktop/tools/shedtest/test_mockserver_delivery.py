@@ -2,7 +2,7 @@
 
 `test_tauri_delivery.py` drives the app against these routes; here the mock speaks
 HTTP to a hand-rolled source (no app), so a mock that drifted from the server's
-contract (`tests/provision-contract/v2/CONTRACT.md` §3-4, `internal/api/
+contract (`tests/provision-contract/v3/CONTRACT.md` §3-4, `internal/api/
 delivery_handlers.go`) fails here and not as a confusing app cell:
 
 * the stream answers `200` with `text/event-stream`, `Cache-Control: no-store` and a
@@ -36,8 +36,7 @@ from mockserver import (DELIVERED_RECORD, DELIVERY_STREAM_HEADER, DELIVERY_VERSI
 
 MACHINE = "5f0c6e2a9b8d4c1e7a3f2b6d8e9c0a1b"
 OTHER = "fedcba9876543210fedcba9876543210"
-CONTRACT = Path(__file__).resolve().parents[3] / "tests" / "provision-contract" / "v2"
-CONTRACT_V3 = CONTRACT.parent / "v3"
+CONTRACT = Path(__file__).resolve().parents[3] / "tests" / "provision-contract" / "v3"
 
 
 @pytest.fixture
@@ -68,7 +67,7 @@ def _headers(machine: str | None = MACHINE, stream: str | None = None) -> dict:
 
 class Stream:
     """One open stream, read line by line. `versions`: each `X-Shed-Delivery-Versions`
-    line its GET carries."""
+    line its GET carries (default one line, `3`, as a shed app sends; `[]`: none)."""
 
     def __init__(self, mock: MockShedServer, machine: str = MACHINE,
                  versions: list[str] | None = None):
@@ -76,7 +75,7 @@ class Stream:
         self.conn.putrequest("GET", "/api/delivery/requests")
         for k, v in {**_headers(machine), "Accept": "text/event-stream"}.items():
             self.conn.putheader(k, v)
-        for v in versions or []:
+        for v in (["3"] if versions is None else versions):
             self.conn.putheader(DELIVERY_VERSIONS_HEADER, v)
         self.conn.endheaders()
         self.resp = self.conn.getresponse()
@@ -236,24 +235,12 @@ def test_shapes_are_the_contracts_own():
     records = CONTRACT / "fixtures" / "records" / "accept"
     assert json.loads((records / "delivered.json").read_text())["record"] == DELIVERED_RECORD
     assert json.loads((records / "none.json").read_text())["record"] == NONE_RECORD
-    for f in sorted((CONTRACT / "fixtures" / "stream").glob("*.json")):
-        resp = json.loads(f.read_text())["response"]
-        assert resp["headers"]["Content-Type"] == "text/event-stream", f.name
-        assert resp["headers"]["Cache-Control"] == "no-store", f.name
-        assert DELIVERY_STREAM_HEADER in resp["headers"], f.name
 
 
 @pytest.mark.parametrize("v3, versions, echoed", [
     (True, ["2,3"], True),
     (True, ["3"], True),
     (True, ["3,2,999"], True),
-    (True, [], False),
-    (True, ["2"], False),
-    (True, ["2, 3"], False),
-    (True, ["2,3,3"], False),
-    (True, ["03"], False),
-    (True, ["2", "3"], False),
-    (True, [",".join(str(n) for n in range(1, 18))], False),
     (False, ["2,3"], False),
 ])
 def test_a_v3_mock_echoes_only_a_get_naming_3(dmock, v3, versions, echoed):
@@ -276,6 +263,26 @@ def test_a_v3_mock_echoes_only_a_get_naming_3(dmock, v3, versions, echoed):
         s.close()
 
 
+@pytest.mark.parametrize("versions", [
+    [], ["2"], ["2, 3"], ["2,3,3"], ["03"], ["2", "3"],
+    [",".join(str(n) for n in range(1, 18))],
+])
+def test_a_stream_naming_no_3_is_refused_426(dmock, versions):
+    """Version 3 only: the stream is refused before it opens (the contract's
+    `refused-*` fixtures), with the contract's code and message, and no stream stays."""
+    s = Stream(dmock, versions=versions)
+    try:
+        assert s.resp.status == 426
+        assert s.resp.getheader(DELIVERY_STREAM_HEADER) is None
+        assert s.resp.getheader(DELIVERY_VERSION_HEADER) is None
+        assert json.loads(s.resp.read())["error"] == {
+            "code": "DELIVERY_VERSION_UNSUPPORTED",
+            "message": "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later"}
+        assert dmock.delivery_streams() == []
+    finally:
+        s.close()
+
+
 def test_the_versions_rule_is_p_b():
     assert delivery_versions_name_3(["2,3"]) and delivery_versions_name_3(["3"])
     assert delivery_versions_name_3([",".join(str(n) for n in range(1, 17))])
@@ -284,10 +291,10 @@ def test_the_versions_rule_is_p_b():
         assert not delivery_versions_name_3(bad), bad
 
 
-@pytest.mark.skipif(not CONTRACT_V3.is_dir(),
+@pytest.mark.skipif(not CONTRACT.is_dir(),
                     reason="tests/provision-contract/v3/ is not in this tree: its stream shapes are not read")
 def test_v3_stream_shapes_are_the_contracts_own():
-    files = sorted((CONTRACT_V3 / "fixtures" / "stream").glob("*.json"))
+    files = sorted((CONTRACT / "fixtures" / "stream").glob("*.json"))
     # An emptied or moved fixture directory must fail, not pass checking nothing.
     assert {"version-3-negotiated.json", "refused-no-header.json"} <= {f.name for f in files}, \
         [f.name for f in files]

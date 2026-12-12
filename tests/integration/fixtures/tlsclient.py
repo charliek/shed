@@ -203,23 +203,27 @@ class Pinned:
 
     def request(
         self, method: str, path: str, body: Optional[dict] = None, timeout: float = 60,
+        headers: Optional[dict[str, str]] = None,
     ) -> tuple[int, Optional[dict]]:
         """One request; returns `(status, decoded JSON body or None)`. An
         NDJSON answer (`application/x-ndjson`, the exec route) comes back as
         `{"frames": [...]}`."""
-        status, decoded, _ = self.request_full(method, path, body, timeout)
+        status, decoded, _ = self.request_full(method, path, body, timeout, headers)
         return status, decoded
 
     def request_full(
         self, method: str, path: str, body: Optional[dict] = None, timeout: float = 60,
+        headers: Optional[dict[str, str]] = None,
     ) -> tuple[int, Optional[dict], dict[str, str]]:
         """`request`, plus the response's headers (names lowercased): for an
-        answer whose `Retry-After` the caller honours."""
+        answer whose `Retry-After` the caller honours. `headers` are sent
+        beside the body's content type."""
         conn = http.client.HTTPSConnection(self.host, self.port, context=self.ctx, timeout=timeout)
         try:
             data = json.dumps(body).encode() if body is not None else None
-            headers = {"Content-Type": "application/json"} if data is not None else {}
-            conn.request(method, path, body=data, headers=headers)
+            sent = {"Content-Type": "application/json"} if data is not None else {}
+            sent.update(headers or {})
+            conn.request(method, path, body=data, headers=sent)
             resp = conn.getresponse()
             raw = resp.read()
             got = {k.lower(): v for k, v in resp.getheaders()}

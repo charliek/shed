@@ -5429,32 +5429,29 @@ def test_delivery_refsource_argv_uses_only_its_flags():
     assert argv[:3] == ["/bin/ref", "--server", "https://127.0.0.1:1"]
     assert argv[argv.index("--delay") + 1] == "8s"
     assert argv[argv.index("--answer-cert") + 1:argv.index("--answer-cert") + 4] == ["/c2", "--answer-key", "/k2"]
-    v2 = dc.REPO_ROOT / "tests" / "provision-contract" / "v2" / "fixtures" / "answers" / "refuse" / "path-dot-segment.json"
-    plain = dlv.refsource_argv("/bin/ref", ident, refuse_fixture=str(v2))
+    v3 = dc.REPO_ROOT / "tests" / "provision-contract" / "v3" / "fixtures" / "answers" / "refuse" / "path-dot-segment.json"
+    plain = dlv.refsource_argv("/bin/ref", ident, refuse_fixture=str(v3))
     assert "--refuse-fixture" in plain and "--items" not in plain and "--silent" not in plain
-    # A refuse fixture's answer goes as written: the stream offers only its version.
-    assert plain[plain.index("--versions") + 1] == "2"
+    # A refuse fixture's answer goes as written; the stream is the source's own (2,3).
+    assert "--versions" not in plain and "--versions-twice" not in plain
     assert not any(a.startswith(("--answer-", "--gate-")) for a in plain)
-    asked = dlv.refsource_argv("/bin/ref", ident, refuse_fixture=str(v2), versions="2,3")
-    assert asked[asked.index("--versions") + 1] == "2,3"
     with pytest.raises(ValueError):
         dlv.refsource_argv("/bin/ref", ident, items_file="/i", refuse_fixture="/f")
 
 
 def test_delivery_refsource_argv_version_3_flags():
     flags = set(re.findall(r'fs\.(?:String|Bool|Duration)\("([a-z0-9-]+)"', _GO_REF_MAIN.read_text()))
-    v3 = {"versions", "versions-twice", "answer-version", "gate-on-v2", "answer-reasons", "gate-github-token-file",
+    v3 = {"answer-version", "answer-reasons", "gate-github-token-file",
           "gate-github-login", "gate-model-key-file", "gate-model-variable", "gate-host-map"}
     assert v3 <= flags, v3 - flags
     ident = dlv.SourceIdentity("https://127.0.0.1:1", "/ca", "/c", "/k", "a" * 32, "m")
-    argv = dlv.refsource_argv("/bin/ref", ident, versions="none", versions_twice=True, answer_version=3,
-                              gate_on_v2=True, answer_reasons=["create", "provision"],
+    argv = dlv.refsource_argv("/bin/ref", ident, answer_version=3,
+                              answer_reasons=["create", "provision"],
                               gate_github_token_file="/t", gate_github_login="ada-example",
                               gate_model_key_file="/m", gate_model_variable="EXAMPLE_MODEL_KEY",
                               gate_host_map={"github.com": "git.example.test", "api.anthropic.com": "api.model.example.test"})
     used = {a[2:] for a in argv if a.startswith("--")}
     assert v3 <= used and used <= flags, used ^ flags
-    assert argv[argv.index("--versions") + 1] == "none"
     assert argv[argv.index("--answer-version") + 1] == "3"
     assert argv[argv.index("--answer-reasons") + 1] == "create,provision"
     assert argv[argv.index("--gate-host-map") + 1] == "github.com=git.example.test,api.anthropic.com=api.model.example.test"
@@ -6116,13 +6113,11 @@ def test_problem_messages_are_taken_out_only_where_a_record_shows_them():
     assert 'fmt.Fprintf(out, "  %s: %s: %s\\n", safe(p.Provider), safe(p.Code), safe(p.Message))' in cli
 
 
-def test_hosted_refuse_fixtures_are_version_3s():
-    # The hosted source is asked in version 3 (plan 048, H4): its live
-    # refusals are version 3's fixtures, the gate rules among them, while
-    # the machine source's stay where they were.
-    assert dlv.HOSTED_REFUSE_DIR.parts[-4:] == ("v3", "fixtures", "answers", "refuse")
-    assert dlv.REFUSE_DIR.parts[-4:] == ("v2", "fixtures", "answers", "refuse")
-    fixtures = dlv.load_refuse_fixtures(dlv.HOSTED_REFUSE_DIR)
+def test_refuse_fixtures_are_version_3s():
+    # Every source is asked in version 3 (the machine's and the hosted one):
+    # the live refusals are version 3's fixtures, the gate rules among them.
+    assert dlv.REFUSE_DIR.parts[-4:] == ("v3", "fixtures", "answers", "refuse")
+    fixtures = dlv.load_refuse_fixtures(dlv.REFUSE_DIR)
     chosen = dlv.select_refuse_fixtures(fixtures)
     rules = {f.rule for f in chosen}
     assert {"gate_value_in_item", "unsupported_version", "path_dot_segment"} <= rules, rules

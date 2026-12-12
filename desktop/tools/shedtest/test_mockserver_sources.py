@@ -76,7 +76,7 @@ def _stream(mock, machine_id: str, name: str):
     c = _conn(mock)
     c.request("GET", "/api/delivery/requests",
               headers={MACHINE_ID_HEADER: machine_id, MACHINE_NAME_HEADER: name,
-                       "Accept": "text/event-stream"})
+                       "Accept": "text/event-stream", "X-Shed-Delivery-Versions": "2,3"})
     return c, c.getresponse()
 
 
