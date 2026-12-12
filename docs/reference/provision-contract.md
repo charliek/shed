@@ -1,6 +1,6 @@
 # The provision contract
 
-The provision contract is what shed-server and a person's credential source promise each other: the request the server sends, the answer a source returns, the rules every item must meet, the transport, and the record the server keeps. It is a versioned folder in this repository, and that folder is the **source of truth**: `tests/provision-contract/v2/` for a machine source that marks nothing, and `tests/provision-contract/v3/` beside it for the hosted source and every machine source that marks a [gate credential](delivery.md#gate-credentials). This page is a pointer and a summary, not a copy.
+The provision contract is what shed-server and a person's credential source promise each other: the request the server sends, the answer a source returns, the rules every item must meet, the transport, and the record the server keeps. It is a versioned folder in this repository, and that folder is the **source of truth**: `tests/provision-contract/v3/`, the one version in force, for the hosted source and every machine source, which may mark a [gate credential](delivery.md#gate-credentials). This page is a pointer and a summary, not a copy.
 
 | File | Holds |
 |---|---|
@@ -11,16 +11,16 @@ The provision contract is what shed-server and a person's credential source prom
 ## Rules for changing it
 
 - A file changes only by a reviewed pull request. A changed fixture is a contract change.
-- A breaking change is a new version: version 2 replaced version 1. Version 3 does not replace version 2 here: the two sit side by side, so a mixed fleet keeps working. The contract has no optional growth within a version: an unknown member refuses a document.
+- A breaking change is a new version in a folder beside the old one. Version 3 replaced versions 1 and 2, and both are deleted with the code that spoke them. The contract has no optional growth within a version: an unknown member refuses a document.
 - `UPDATE_CONTRACT=1 go test ./internal/delivery/ -run Manifest` rewrites the manifest after an intended change.
 
 ## A second implementation
 
-A source or a server written elsewhere copies `v2/` (and `v3/` if it speaks it) whole from a shed commit and holds itself to every fixture. The Go tests in `internal/delivery` and the Rust test in `shed-provision` read the same folder, which is how the two sides stay in step. `make provision-ref` builds the in-tree reference source into `bin/test/` (in no release): it connects as a machine, holds the request stream and answers from canned items, and can stay silent, answer late or twice, or send any refuse fixture.
+A source or a server written elsewhere copies `v3/` whole from a shed commit and holds itself to every fixture. The Go tests in `internal/delivery` and the Rust test in `shed-provision` read the same folder, which is how the two sides stay in step. `make provision-ref` builds the in-tree reference source into `bin/test/` (in no release): it connects as a machine, holds the request stream and answers from canned items, and can stay silent, answer late or twice, or send any refuse fixture.
 
-## Version 2 at a glance
+## At a glance
 
-Every request and answer carries `"version": 2`. Version 2 adds the hosted source, the reasons `create`, `provision`, `start` and `refresh` (shed-server sends the first two; on a [v3](#version-3) stream it also sends the other two, for gate credentials' values only), the problem codes `timed_out` and `expired`, and a `kind` in the record's `last.source`. The contract's text is the authority; this table is the part a reader usually wants, the failure reasons a record may hold and what each means on the two transports:
+Every request and answer carries `"version": 3`. The contract has the hosted source, the reasons `create`, `provision`, `start` and `refresh` (shed-server sends the first two to every source; the other two it sends for [gate credentials](#version-3)' values only), the problem codes `timed_out` and `expired`, and a `kind` in the record's `last.source`. The contract's text is the authority; this table is the part a reader usually wants, the failure reasons a record may hold and what each means on the two transports:
 
 | Reason | Machine source | Hosted source |
 |---|---|---|
@@ -30,22 +30,22 @@ Every request and answer carries `"version": 2`. Version 2 adds the hosted sourc
 | `source_refused` | never | the service refused the server or its request (section 3b) |
 | `answer_refused` | the answer broke a rule | the same; also a `200` whose body is not an answer, is over 6 MiB (`body_too_large`), or contains the token or assertion the server presented (rule `echoes_credential`) |
 
-`last.source` is `{kind, machine_id, machine_name}`. `kind` is `machine` or `service` and is always present; the two machine members are present exactly when `kind` is `machine`. A record may name a `service` source on `source_refused`; `not_applicable` also covers a service with no source for this person on this server, and a service that does not let this server ask. A version 2 server reads a record written by v0.11 (no `kind`) as a machine source.
+`last.source` is `{kind, machine_id, machine_name}`. `kind` is `machine` or `service` and is always present; the two machine members are present exactly when `kind` is `machine`. A record may name a `service` source on `source_refused`; `not_applicable` also covers a service with no source for this person on this server, and a service that does not let this server ask. A server reads a record written by v0.11 (no `kind`) as a machine source.
 
 ## Version 3
 
-Version 3 is version 2 with one addition and a few rules. The hosted source speaks v3 (section 3b of v3: its `create`, `provision`, `start` and `refresh` requests), and a v2 machine source keeps working, with no gate credentials. Every v3 request and answer carries `"version": 3`.
+Version 3 is the only version a server speaks. The hosted source speaks it (section 3b: its `create`, `provision`, `start` and `refresh` requests), and so does every machine source. A stream whose source does not name 3 is refused. Every request and answer carries `"version": 3`. Its additions over the versions before it are below.
 
 | Change | What it is |
 |---|---|
 | The `gate` member | An answer may carry a top-level `gate`: a list of at most 64 `{name, value, rules}`, each rule `{host, header, scheme, username?}`. See [Gate credentials](delivery.md#gate-credentials) |
 | New refusal rules | The `gate_` family, all `422`: `gate_too_many_credentials`, `gate_bad_name`, `gate_value_invalid`, `gate_no_rules`, `gate_too_many_rules`, `gate_bad_host`, `gate_bad_header`, `gate_refused_header`, `gate_bad_scheme`, `gate_bad_username`, `gate_duplicate_name`, `gate_duplicate_value`, `gate_nested_value` and `gate_value_in_item` |
 | Substitution | The server replaces each gate value in an item with the credential's placeholder in one pass, then refuses the whole answer if the value is left anywhere but in the gate credential's `value` (`gate_value_in_item`). The size rules are checked again after the substitution |
-| The reasons `start` and `refresh` | Sent by the server on a v3 stream, for the values of gate credentials only: the answer's items and problems are dropped unwritten |
-| Negotiation | The stream's `GET` carries `X-Shed-Delivery-Versions: 2,3`; the `200` of a v3 stream carries `X-Shed-Delivery-Version: 3` |
+| The reasons `start` and `refresh` | Sent by the server, for the values of gate credentials only: the answer's items and problems are dropped unwritten |
+| Negotiation | The stream's `GET` carries `X-Shed-Delivery-Versions` naming `3` (a source sends `2,3`); the `200` carries `X-Shed-Delivery-Version: 3`. A `GET` that does not name 3 is refused `426` |
 | The record | Unchanged in shape. Its `last.failure.rule` may name a `gate_` rule (the rule vocabulary grows, nothing else) |
 
-**Checks, in order.** On a v2 request, `gate` is an unknown member. `unsupported_version` is judged against the **request's** version, so an answer that claims 3 to a v2 request is refused, and so is one that claims 2 to a v3 request. At the top level `gate_too_many_credentials` comes after the counts of items and problems. After the items, the rules across items and the problems come the `gate_` rules, credential by credential (name, value, the count of rules, then each rule's `host`, `header`, `scheme` and `username`), then across credentials, each a full pass (`gate_duplicate_name`, then `gate_duplicate_value`, then `gate_nested_value`), then the substitution and v2's size rules again (`file_too_large`, `value_too_long`, `total_too_large`, `env_too_large`), and the leftover rule, `gate_value_in_item`, last. A refusal names the rule and the place, never a value. A record of a refused answer holds the rule in `last.failure.rule`, so a reader that checks rule names strictly must know the `gate_` family.
+**Checks, in order.** `unsupported_version` is judged against the **request's** version, so an answer that claims any version but 3 is refused. At the top level `gate_too_many_credentials` comes after the counts of items and problems. After the items, the rules across items and the problems come the `gate_` rules, credential by credential (name, value, the count of rules, then each rule's `host`, `header`, `scheme` and `username`), then across credentials, each a full pass (`gate_duplicate_name`, then `gate_duplicate_value`, then `gate_nested_value`), then the substitution and the size rules again (`file_too_large`, `value_too_long`, `total_too_large`, `env_too_large`), and the leftover rule, `gate_value_in_item`, last. A refusal names the rule and the place, never a value. A record of a refused answer holds the rule in `last.failure.rule`, so a reader that checks rule names strictly must know the `gate_` family.
 
 **Substitution.** The server reads each file's decoded content and each env item's value once, left to right. Where a gate value starts, it writes that credential's placeholder and reads on after the value; every other byte stays. Occurrences that share a byte with another are refused (two values overlapping, or one overlapping itself), and so are two values starting at the same byte (`gate_nested_value`), so the result never depends on the order of the credentials. A placeholder is `shedgate_` and 32 characters of `[a-z2-7]`.
 
@@ -59,11 +59,9 @@ Version 3 is version 2 with one addition and a few rules. The hosted source spea
 
 A placeholder is read as `shedgate_` followed by one byte that is in no value, so neither its random characters nor its fixed part can hide a value: a value completed by the fixed `shedgate_` is refused. A substituted text also holds a value when an occurrence shared a byte with another occurrence (the substitution would leave the rest of one). The leftover rule is a guard against copies a cooperative source makes by mistake, not a proof and not a defence against a source that wants a value in the guest; see [Limits](../guides/credentials-at-the-gate.md#limits).
 
-**The gate member is the shed's whole set.** An accepted `create` or `provision` answer replaces the shed's gate credentials: one missing from it is gone, and an answer with none (or a v2 answer) leaves the shed none. A `start` or `refresh` answer changes no name and no placeholder: it only gives values to the names the shed has.
+**The gate member is the shed's whole set.** An accepted `create` or `provision` answer replaces the shed's gate credentials: one missing from it is gone, and an answer with none leaves the shed none. A `start` or `refresh` answer changes no name and no placeholder: it only gives values to the names the shed has.
 
-**The stream header.** Exactly one `X-Shed-Delivery-Versions` header whose value is a comma list of numbers (1 to 3 digits, no leading zero, no spaces, none repeated, at most 16, at most 64 bytes) that includes `3` makes the stream v3. Anything else, including no header, an empty, malformed or repeated one, and a list without `3`, is v2, and the response then carries only the three headers of v2. A source treats a stream as v3 only when the `200` carries `X-Shed-Delivery-Version: 3`, and answers each request in the version the request body states, which is the authority.
-
-**A v2 request.** A source that speaks v3 and receives a v2 request (an older server) must leave out every item and problem that holds a value it would have marked for the gate, in any view or form the leftover rule names, and report a `missing_input` problem in its place. It never sends such a value on v2.
+**The stream header.** Exactly one `X-Shed-Delivery-Versions` header whose value is a comma list of numbers (1 to 3 digits, no leading zero, no spaces, none repeated, at most 16, at most 64 bytes) that includes `3` makes the stream v3. Anything else, including no header, an empty, malformed or repeated one, and a list without `3`, is refused before the stream opens: `426` with the error code `DELIVERY_VERSION_UNSUPPORTED` and the message "this server speaks delivery version 3 only: upgrade the shed app to v0.15 or later". Nothing of the machine is remembered. A source treats a stream as live only when the `200` carries `X-Shed-Delivery-Version: 3`, and closes one that does not (a server older than v0.15); it answers each request in the version the request body states, which is the authority.
 
 **The fixtures.** `v3/fixtures/` has `answers/` (accept and refuse), `requests/`, `records/` and `stream/` (transcripts, with the negotiation and the version of each request). `hosted/` has the hosted source's exchanges and replies. An answer fixture may carry `placeholders`, the placeholders the shed already has; its verdict never depends on which.
 
