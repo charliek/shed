@@ -95,12 +95,11 @@ DEFAULT_INFO = {
 # own fixtures.
 #
 # Contract v3 (plan 045, P-B): a source names the versions it speaks on the stream's
-# GET (`X-Shed-Delivery-Versions`, never on an answer). As a v3 server
-# (`delivery_v3 = True`) the mock gives a stream whose GET carries exactly one
-# well-formed list naming 3 `X-Shed-Delivery-Version: 3` on its `200`; as a v2 server
-# (the default, like an older server or a header stripped in transit) it echoes
-# nothing. Either way each request carries its own `version`
-# (`push_delivery_request(version=3)`), which is what its answer is in.
+# GET (`X-Shed-Delivery-Versions`, never on an answer). By default (`delivery_v3 =
+# True`, as a v0.15 or v0.16 server) the mock gives a stream whose GET carries exactly
+# one well-formed list naming 3 `X-Shed-Delivery-Version: 3` on its `200`; with
+# `delivery_v3 = False` (a server older than v0.15) it echoes nothing, and the app
+# closes the stream. Each request carries its own `version` (3 by default).
 DELIVERY_STREAM_HEADER = "X-Shed-Delivery-Stream"
 DELIVERY_VERSIONS_HEADER = "X-Shed-Delivery-Versions"
 DELIVERY_VERSION_HEADER = "X-Shed-Delivery-Version"
@@ -562,8 +561,9 @@ class MockShedServer:
         self._dlv_refuse: list[tuple[int, dict]] = []
         # seconds between keepalive comments on an idle stream (the contract's 15).
         self.delivery_keepalive = 15.0
-        # a v3 server: echo `X-Shed-Delivery-Version: 3` to a GET naming 3 (P-B).
-        self.delivery_v3 = False
+        # echo `X-Shed-Delivery-Version: 3` to a GET naming 3 (P-B), as a v0.15 or
+        # later server; False: a server older than v0.15, which echoes nothing.
+        self.delivery_v3 = True
         # provision controls and the activity feed.
         self.provision_progress = ["stage1: delivered", "clone: done", "stage2: delivered",
                                   "install: done"]
@@ -1500,11 +1500,10 @@ class MockShedServer:
                               repo: str | None = None, reason: str = "create",
                               user: str = "", local_dir: str | None = None,
                               project_dir: str | None = None, deadline_s: int = 60,
-                              timeout: float = 10.0, version: int = 2) -> dict:
+                              timeout: float = 10.0, version: int = 3) -> dict:
         """Send a request (CONTRACT.md §1) on the live stream; returns it. `repo` is an
         `owner/name`; its URL is `git@git.example.test:<repo>.git`. `version` is the
-        request's own (2, or 3 as a v3 server sends on a v3 stream; any stream may be
-        sent either, since the request's version is what its answer is in)."""
+        request's own (3, the only one the app answers)."""
         req_shed = {"name": shed, "id": "q6c3g4ymb5m2dkxwe7kyz5hhzu", "backend": backend}
         if repo:
             req_shed["repo"] = {"url": f"git@git.example.test:{repo}.git", "name": repo}

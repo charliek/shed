@@ -4,7 +4,7 @@ use shed_provision::{
     Contribution, GateRule, GateScheme, NoReader, Prepared, ProblemCode, Provider,
 };
 
-use super::{key, v3, widgets, NOW};
+use super::{key, widgets, NOW};
 use crate::common::env_draft;
 use crate::gate::{bind_env_value, bind_github_token, custom_rule, github_rules, preset_rule};
 use crate::settings::GATE_PRESETS;
@@ -153,7 +153,7 @@ fn bind_env_value_with_no_name_protects_and_binds_nothing() {
             contribution: c,
         };
         let dyns: Vec<&dyn Provider> = vec![&p];
-        let req = v3(widgets());
+        let req = widgets();
         let b = shed_provision::build_answer(&req, "work", NOW, None, &dyns, &NoReader, &key())
             .unwrap();
         let names: Vec<&str> = b.answer.items.iter().map(|i| i.name.as_str()).collect();

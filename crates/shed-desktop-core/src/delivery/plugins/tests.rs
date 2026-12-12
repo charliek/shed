@@ -269,7 +269,7 @@ fn the_log_is_private_replaced_whole_and_kept_on_every_outcome() {
 
 fn request() -> Request {
     Request {
-        version: 2,
+        version: 3,
         id: "0123456789abcdef0123456789abcdef".into(),
         reason: Reason::Create,
         deadline: shed_provision::format_time(shed_source::time::now_unix() + 60),
@@ -352,8 +352,8 @@ async fn a_plugins_secrets_stay_on_this_machine() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("stdin.provide")).unwrap())
             .unwrap();
     assert_eq!(given["check"], true);
-    // No stream to "work" was given 3: the Check is drawn in v2, and says so.
-    assert_eq!(preview["version"], 2);
+    // The Check is drawn in version 3, and says so.
+    assert_eq!(preview["version"], 3);
     let shown = [
         wire.replace("SENTINEL-VALUE", ""),
         preview.to_string(),

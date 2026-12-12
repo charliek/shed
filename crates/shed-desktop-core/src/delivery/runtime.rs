@@ -617,15 +617,6 @@ impl DeliveryRuntime {
             .collect()
     }
 
-    /// The delivery version `server`'s last admitted stream was given
-    /// ([`shed_source::delivery::StreamStatus::version`]); `0` before one.
-    pub fn stream_version(&self, server: &str) -> u32 {
-        self.streams()
-            .into_iter()
-            .find(|s| s.server == server)
-            .map_or(0, |s| s.status.version)
-    }
-
     /// Each server's stream, by name ([`shed_source::tasks::ServerStatus`]); none
     /// without an identity.
     pub fn streams(&self) -> Vec<shed_source::tasks::ServerStatus> {
@@ -803,9 +794,6 @@ impl DeliveryRuntime {
         }
         let answerer = self.answerer.clone();
         let server = server.to_string();
-        // The version this server's stream was given: a Check shows what that server
-        // would be sent (v2, with no gate, when it has not said 3).
-        let version = super::preview::preview_version(self.stream_version(&server));
         tokio::task::spawn_blocking(move || {
             let key = answerer
                 .key
@@ -821,10 +809,7 @@ impl DeliveryRuntime {
             // The request first: which plugins the Check runs is judged against it, as
             // the builder judges it. Everything has none to give a plugin: none runs,
             // and each is listed as not run.
-            let mut target = preview_target(of, &deadline)?;
-            if let Some((r, _)) = target.as_mut() {
-                r.version = version;
-            }
+            let target = preview_target(of, &deadline)?;
             let commands = settings_file::commands_run(
                 &settings,
                 target.as_ref().map(|(r, _)| (server.as_str(), r)),
@@ -1033,7 +1018,7 @@ mod tests {
 
     fn request(repo: Option<&str>) -> Request {
         Request {
-            version: 2,
+            version: 3,
             id: "0123456789abcdef0123456789abcdef".into(),
             reason: Reason::Create,
             deadline: "2999-01-01T00:00:00Z".into(),

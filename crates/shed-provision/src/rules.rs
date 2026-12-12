@@ -114,63 +114,8 @@ rules! {
     BadValue => "bad_value",
 }
 
-/// Every v2 answer rule, in the order contract v2 checks them: what an
-/// answer to a v2 request is judged by.
-pub const ANSWER_RULES_V2: [Rule; 48] = [
-    Rule::BodyTooLarge,
-    Rule::EchoesCredential,
-    Rule::NotJson,
-    Rule::DuplicateMember,
-    Rule::NullValue,
-    Rule::UnknownMember,
-    Rule::MissingMember,
-    Rule::WrongType,
-    Rule::UnsupportedVersion,
-    Rule::BadId,
-    Rule::IdMismatch,
-    Rule::TooManyItems,
-    Rule::TooManyProblems,
-    Rule::BadKind,
-    Rule::WrongKindMember,
-    Rule::BadName,
-    Rule::BadProvider,
-    Rule::BadStage,
-    Rule::BadBase,
-    Rule::ProjectBaseStage,
-    Rule::PathEmpty,
-    Rule::PathTooLong,
-    Rule::PathNotPrintable,
-    Rule::PathBackslash,
-    Rule::PathAbsolute,
-    Rule::PathTrailingSlash,
-    Rule::PathEmptySegment,
-    Rule::PathDotSegment,
-    Rule::PathDotDotSegment,
-    Rule::RefusedTarget,
-    Rule::BadMode,
-    Rule::BadBase64,
-    Rule::FileTooLarge,
-    Rule::BadVariable,
-    Rule::RefusedVariable,
-    Rule::ValueEmpty,
-    Rule::ValueTooLong,
-    Rule::ValueNotPrintable,
-    Rule::ValueEdgeSpace,
-    Rule::BadFingerprint,
-    Rule::BadTime,
-    Rule::DuplicateName,
-    Rule::DuplicateTarget,
-    Rule::NestedTarget,
-    Rule::TotalTooLarge,
-    Rule::EnvTooLarge,
-    Rule::BadProblemCode,
-    Rule::BadProblemMessage,
-];
-
-/// Every answer rule, in the order contract v3 lists them: v2's, with
-/// `gate_too_many_credentials` after `too_many_problems` and the other gate
-/// rules after `bad_problem_message`. These are the rules that travel; a v2
-/// request's answer breaks only those of [`ANSWER_RULES_V2`].
+/// Every answer rule, in the order the contract lists them. These are the
+/// rules that travel.
 pub const ANSWER_RULES: [Rule; 62] = [
     Rule::BodyTooLarge,
     Rule::EchoesCredential,
@@ -236,12 +181,11 @@ pub const ANSWER_RULES: [Rule; 62] = [
     Rule::GateValueInItem,
 ];
 
-/// The answer rules of contract `version` (2 or 3), in its order; none for
-/// another version.
+/// The answer rules of contract `version`, in its order ([`ANSWER_RULES`]
+/// for [`crate::limits::VERSION`]); none for another version.
 pub fn answer_rules(version: u32) -> &'static [Rule] {
     match version {
-        crate::limits::VERSION => &ANSWER_RULES_V2,
-        crate::limits::VERSION_3 => &ANSWER_RULES,
+        crate::limits::VERSION => &ANSWER_RULES,
         _ => &[],
     }
 }
@@ -341,16 +285,10 @@ mod tests {
         assert_eq!(Rule::GateValueInItem.status(), 422);
     }
 
-    /// v3's list is v2's in v2's order, with the gate rules where contract
-    /// v3 puts them; each list names each rule once.
+    /// The gate rules are where the contract puts them; the list names each
+    /// rule once; only version 3 has rules.
     #[test]
-    fn v3_is_v2_and_the_gate_rules() {
-        let v2: Vec<Rule> = ANSWER_RULES
-            .iter()
-            .copied()
-            .filter(|r| !r.as_str().starts_with("gate_"))
-            .collect();
-        assert_eq!(v2, ANSWER_RULES_V2);
+    fn the_gate_rules_are_in_the_contracts_order() {
         let at = |r: Rule| ANSWER_RULES.iter().position(|x| *x == r).unwrap();
         assert_eq!(
             at(Rule::GateTooManyCredentials),
@@ -358,12 +296,10 @@ mod tests {
         );
         assert_eq!(at(Rule::GateBadName), at(Rule::BadProblemMessage) + 1);
         assert_eq!(ANSWER_RULES.last(), Some(&Rule::GateValueInItem));
-        for list in [&ANSWER_RULES[..], &ANSWER_RULES_V2[..]] {
-            let set: std::collections::HashSet<_> = list.iter().collect();
-            assert_eq!(set.len(), list.len());
-        }
-        assert_eq!(answer_rules(2), &ANSWER_RULES_V2[..]);
+        let set: std::collections::HashSet<_> = ANSWER_RULES.iter().collect();
+        assert_eq!(set.len(), ANSWER_RULES.len());
         assert_eq!(answer_rules(3), &ANSWER_RULES[..]);
+        assert!(answer_rules(2).is_empty());
         assert!(answer_rules(4).is_empty());
         assert!(Rule::GateNestedValue.is_answer_rule());
     }

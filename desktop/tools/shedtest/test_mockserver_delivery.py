@@ -15,9 +15,9 @@ delivery_handlers.go`) fails here and not as a confusing app cell:
   carries them;
 * the record served in the shed document is the contract's own fixture, and the
   provision and activity routes answer the Go handlers' shapes;
-* as a v3 server (plan 045, P-B) the stream's `200` carries `X-Shed-Delivery-Version:
-  3` only for a GET with exactly one well-formed `X-Shed-Delivery-Versions` naming 3;
-  as a v2 server never; each request carries its own `version`.
+* by default (plan 045, P-B) the stream's `200` carries `X-Shed-Delivery-Version: 3`
+  only for a GET with exactly one well-formed `X-Shed-Delivery-Versions` naming 3;
+  as a server older than v0.15 never; each request carries its own `version`.
 """
 
 from __future__ import annotations
@@ -117,9 +117,9 @@ def test_the_stream_and_an_answer_follow_the_contract(dmock):
         assert re.fullmatch(r"[0-9a-f]{32}", sid)
         sent = mock.push_delivery_request(repo="example/widgets", backend="firecracker")
         got = s.next_request()
-        assert got == sent and got["version"] == 2 and got["shed"]["repo"]["name"] == "example/widgets"
+        assert got == sent and got["version"] == 3 and got["shed"]["repo"]["name"] == "example/widgets"
         rid = got["id"]
-        body = json.dumps({"version": 2, "id": rid, "items": [], "problems": []}).encode()
+        body = json.dumps({"version": 3, "id": rid, "items": [], "problems": []}).encode()
 
         # In the contract's order: another stream, then the right one, then a repeat.
         assert _answer(mock, rid, body, stream="0" * 32)[0:2] == (
@@ -173,7 +173,7 @@ def test_a_request_dies_with_its_stream_and_is_not_replayed(dmock):
     try:
         sid2 = s2.resp.getheader(DELIVERY_STREAM_HEADER)
         assert sid2 != sid
-        body = json.dumps({"version": 2, "id": rid, "items": [], "problems": []}).encode()
+        body = json.dumps({"version": 3, "id": rid, "items": [], "problems": []}).encode()
         for stream in (sid, sid2):
             assert _answer(mock, rid, body, stream=stream)[1]["error"]["code"] == "unknown_request"
         rid2 = mock.push_delivery_request()["id"]

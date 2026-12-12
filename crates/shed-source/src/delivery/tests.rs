@@ -46,13 +46,8 @@ pub(crate) fn target(url: &str) -> ServerTarget {
 
 /// A `request` event for request `id`, deadline `deadline`.
 pub(crate) fn request_event(id: &str, deadline: &str) -> String {
-    request_event_in(2, id, deadline)
-}
-
-/// A `request` event of contract `version` for request `id`, deadline `deadline`.
-pub(crate) fn request_event_in(version: u32, id: &str, deadline: &str) -> String {
     format!(
-        "event: request\ndata: {{\"version\":{version},\"id\":\"{id}\",\"reason\":\"create\",\"deadline\":\"{deadline}\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3g4ymb5m2dkxwe7kyz5hhzu\",\"backend\":\"firecracker\"}}}}\n\n"
+        "event: request\ndata: {{\"version\":3,\"id\":\"{id}\",\"reason\":\"create\",\"deadline\":\"{deadline}\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3g4ymb5m2dkxwe7kyz5hhzu\",\"backend\":\"firecracker\"}}}}\n\n"
     )
 }
 
@@ -147,7 +142,7 @@ async fn a_request_is_answered_on_its_stream_with_the_machine_headers() {
     assert_eq!(post.machine_id.as_deref(), Some(MACHINE_ID));
     let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
     assert_eq!(body["id"], id);
-    assert_eq!(body["version"], 2);
+    assert_eq!(body["version"], 3);
     r.wait_status("answered", |s| s.answered == 1).await;
     let s = r.stop().await;
     assert_eq!((s.streams, s.requests, s.answered), (1, 1, 1));
@@ -220,7 +215,7 @@ async fn an_unreadable_request_is_counted_and_not_answered() {
     let rec = Arc::new(Recorder::default());
     let r = run(&fake, Arc::new(NoCredentials), rec.clone());
     fake.wait_streams(1).await;
-    fake.push("event: request\ndata: {\"version\":2}\n\n");
+    fake.push("event: request\ndata: {\"version\":3}\n\n");
     r.wait_status("unreadable", |s| s.unreadable == 1).await;
     let s = r.stop().await;
     assert_eq!(s.requests, 0);
@@ -529,6 +524,15 @@ fn refusals_are_classified_by_status_and_code() {
     assert_eq!(c(429, ""), ErrorClass::RateLimited);
     assert_eq!(c(404, "404 page not found\n"), ErrorClass::Unsupported);
     assert_eq!(c(503, ""), ErrorClass::Unavailable);
+    // A 426, whatever its body: the server does not speak this app's version (P-b).
+    assert_eq!(
+        c(
+            426,
+            r#"{"error":{"code":"DELIVERY_VERSION_UNSUPPORTED","message":"x"}}"#
+        ),
+        ErrorClass::VersionUnsupported
+    );
+    assert_eq!(c(426, ""), ErrorClass::VersionUnsupported);
     assert_eq!(c(500, ""), ErrorClass::BadStatus);
 }
 
@@ -1624,7 +1628,7 @@ async fn a_server_upgraded_from_v012_is_noticed_on_the_shorter_clock() {
     r.stop().await;
 }
 
-// ---- contract v3: the versions header, the request's version label, and the echo ----
+// ---- the version: offered on the GET, confirmed by the echo ----
 
 const SENTINEL: &str = "SENTINELgate0123456789abcdefXYZ";
 
@@ -1688,140 +1692,113 @@ impl Answerer for Building {
     fn outcome(&self, _server: &str, _request_id: &str, _outcome: &AnswerOutcome) {}
 }
 
-fn holds_sentinel(body: &[u8]) -> bool {
-    shed_provision::gate::holds_value(body, SENTINEL.as_bytes())
-}
-
-/// The stream's `GET` carries the versions this machine speaks; no answer does. A v3
-/// server's echo is recorded on the stream's status; a v2 server's absence of one is
-/// version 2.
+/// The stream's `GET` offers version 3 alone; no answer carries the header. A v0.15 or
+/// v0.16 server (the fake by default) echoes it and the stream is answered in version 3.
 #[tokio::test]
-async fn the_versions_go_on_the_get_and_the_echo_is_recorded() {
-    for v3 in [true, false] {
-        let fake = Fake::start().await;
-        fake.speak_v3(v3);
-        let r = run(
-            &fake,
-            Arc::new(NoCredentials),
-            Arc::new(Recorder::default()),
-        );
-        fake.wait_streams(1).await;
-        let opened = &fake.streams()[0];
-        assert_eq!(opened.versions, vec!["2,3".to_string()]);
-        assert_eq!(opened.echoed, v3);
-        let want = if v3 { 3 } else { 2 };
-        r.wait_status("the stream's version", |s| s.version == want)
-            .await;
-        let id = "0123456789abcdef0123456789abcdef";
-        fake.push(&request_event_in(want, id, FAR));
-        fake.wait("one answer", |_, p| p.len() == 1).await;
-        let post = &fake.posts()[0];
-        assert!(
-            post.versions.is_empty(),
-            "an answer carries no versions header"
-        );
-        let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
-        assert_eq!(body["version"], want);
-        r.stop().await;
-    }
-}
-
-/// P1(b) at the client: every answer is labelled with its request's version, whatever
-/// the stream said, and gate credentials go only when the request is v3 and the stream's
-/// echo said 3 (CONTRACT.md §3a). A v2 request (an older server, or a v3 stream whose
-/// server sent one) carries no gate and no item holding a gate value; so does a v3
-/// request on a stream whose echo was stripped: it is answered as v2 is, labelled 3.
-#[tokio::test]
-async fn the_request_labels_every_answer_and_the_echo_gates_the_gate() {
-    // (the server speaks v3, the request's version, the stream's version)
-    for (server_v3, request, stream) in [(true, 2, 3), (false, 2, 2), (false, 3, 2), (true, 3, 3)] {
-        let fake = Fake::start().await;
-        fake.speak_v3(server_v3);
-        let r = run(&fake, Arc::new(NoCredentials), Arc::new(Building));
-        fake.wait_streams(1).await;
-        r.wait_status("the stream's version", |s| s.version == stream)
-            .await;
-        let id = "0123456789abcdef0123456789abcdef";
-        fake.push(&request_event_in(request, id, FAR));
-        fake.wait("one answer", |_, p| p.len() == 1).await;
-        let post = &fake.posts()[0];
-        let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
-        assert_eq!(body["version"], request, "{body}");
-        if request == 2 || stream == 2 {
-            assert!(!holds_sentinel(&post.body), "a gate value on a v2 stream");
-            assert!(body.get("gate").is_none());
-            assert_eq!(body["items"].as_array().unwrap().len(), 0);
-            assert_eq!(body["problems"][0]["code"], "missing_input");
-        } else {
-            assert_eq!(body["gate"][0]["name"], "toy");
-            assert_eq!(body["items"][0]["name"], "toy.token");
-        }
-        r.stop().await;
-    }
-}
-
-/// An answer in another version than its request's is never sent as it is: one with
-/// no item and a problem goes instead.
-#[test]
-fn an_answer_in_another_version_is_not_sent() {
-    let parse = |v: u32| {
-        shed_provision::parse_request(
-            request_event_in(v, "0123456789abcdef0123456789abcdef", FAR)
-                .trim_start_matches("event: request\ndata: ")
-                .trim_end()
-                .as_bytes(),
-        )
-        .unwrap()
-    };
-    let (v2, v3) = (parse(2), parse(3));
-    let built = |req: &Request| {
-        shed_provision::build_answer(
-            req,
-            "mini",
-            0,
-            None,
-            &[&GateToy],
-            &shed_provision::NoReader,
-            &shed_provision::FingerprintKey::from_bytes([1; 32]),
-        )
-        .unwrap()
-        .answer
-    };
-    let v3_answer = built(&v3);
-    assert_eq!(in_request_version(&v3, 3, v3_answer.clone()), v3_answer);
-    // A v3 answer holding gate credentials on a stream whose echo did not say 3 is
-    // not sent: an empty one with a fixed problem, still labelled 3, goes instead.
-    assert!(!v3_answer.gate.is_empty());
-    let sent = in_request_version(&v3, 2, v3_answer.clone());
-    assert_eq!((sent.version, sent.items.len(), sent.gate.len()), (3, 0, 0));
-    assert_eq!(sent.problems[0].message, UNCONFIRMED_GATE);
-    assert_eq!(
-        sent.problems[0].code,
-        shed_provision::ProblemCode::MissingInput
+async fn the_version_goes_on_the_get_and_the_stream_is_answered_in_3() {
+    let fake = Fake::start().await;
+    let r = run(
+        &fake,
+        Arc::new(NoCredentials),
+        Arc::new(Recorder::default()),
     );
-    assert!(!holds_sentinel(&sent.to_json()));
-    sent.validate(&v3).unwrap();
-    for wrong in [
-        v3_answer.clone(),
-        Answer {
-            version: 2,
-            ..v3_answer.clone()
-        },
-    ] {
-        let sent = in_request_version(&v2, 3, wrong);
-        assert_eq!((sent.version, sent.items.len(), sent.gate.len()), (2, 0, 0));
-        assert_eq!(sent.problems[0].provider, CLIENT_PROVIDER);
-        assert!(!holds_sentinel(&sent.to_json()));
-        sent.validate(&v2).unwrap();
-    }
-    let v2_answer = built(&v2);
-    assert_eq!(in_request_version(&v2, 3, v2_answer.clone()), v2_answer);
-    assert_eq!(in_request_version(&v2, 2, v2_answer.clone()), v2_answer);
-    assert!(!holds_sentinel(&v2_answer.to_json()));
+    fake.wait_streams(1).await;
+    let opened = &fake.streams()[0];
+    assert_eq!(opened.versions, vec!["3".to_string()]);
+    assert!(opened.echoed);
+    r.wait_status("connected", |s| s.state == StreamState::Connected)
+        .await;
+    let id = "0123456789abcdef0123456789abcdef";
+    fake.push(&request_event(id, FAR));
+    fake.wait("one answer", |_, p| p.len() == 1).await;
+    let post = &fake.posts()[0];
+    assert!(
+        post.versions.is_empty(),
+        "an answer carries no versions header"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+    assert_eq!(body["version"], 3);
+    r.stop().await;
+}
+
+/// On a confirmed stream the builder's answer goes as it is: the credential in `gate`,
+/// the item holding its value kept for the server to put its placeholder in.
+#[tokio::test]
+async fn a_confirmed_stream_carries_the_gate() {
+    let fake = Fake::start().await;
+    let r = run(&fake, Arc::new(NoCredentials), Arc::new(Building));
+    fake.wait_streams(1).await;
+    let id = "0123456789abcdef0123456789abcdef";
+    fake.push(&request_event(id, FAR));
+    fake.wait("one answer", |_, p| p.len() == 1).await;
+    let body: serde_json::Value = serde_json::from_slice(&fake.posts()[0].body).unwrap();
+    assert_eq!(body["version"], 3, "{body}");
+    assert_eq!(body["gate"][0]["name"], "toy");
+    assert_eq!(body["items"][0]["name"], "toy.token");
+    r.stop().await;
+}
+
+/// P-b: a `200` without the echo (a server older than v0.15) is closed at once:
+/// nothing on it is read or answered, the stream is never connected, and the last
+/// error is `VersionUnsupported`. It is tried again, as a stream is.
+#[tokio::test]
+async fn a_stream_without_the_echo_is_closed_with_nothing_answered() {
+    let fake = Fake::start().await;
+    fake.speak_old(true);
+    let rec = Arc::new(Recorder::default());
+    let r = run(&fake, Arc::new(NoCredentials), rec.clone());
+    fake.wait_streams(1).await;
+    // A request the server sends at once is never read.
+    fake.push(&request_event("0123456789abcdef0123456789abcdef", FAR));
+    r.wait_status("version unsupported", |s| {
+        s.last_error == Some(ErrorClass::VersionUnsupported) && s.state == StreamState::Offline
+    })
+    .await;
+    fake.wait_streams(2).await;
+    assert!(fake.streams().iter().all(|s| !s.echoed));
+    let s = r.stop().await;
+    assert_eq!((s.streams, s.requests, s.answered), (0, 0, 0));
+    assert!(rec.requests.lock().unwrap().is_empty());
+    assert!(fake.posts().is_empty());
+}
+
+/// P-b: a `426` (a server that does not speak version 3) is `VersionUnsupported`, and
+/// tried again.
+#[tokio::test]
+async fn a_426_is_version_unsupported() {
+    let fake = Fake::start().await;
+    fake.refuse_next_stream(
+        426,
+        r#"{"error":{"code":"DELIVERY_VERSION_UNSUPPORTED","message":"x"}}"#,
+        &[],
+    );
+    let r = run(
+        &fake,
+        Arc::new(NoCredentials),
+        Arc::new(Recorder::default()),
+    );
+    r.wait_status("version unsupported", |s| {
+        s.last_error == Some(ErrorClass::VersionUnsupported)
+    })
+    .await;
+    r.wait_status("connected", |s| s.state == StreamState::Connected)
+        .await;
+    let opened: Vec<_> = fake.streams().iter().map(|s| s.id.is_some()).collect();
+    assert_eq!(opened, vec![false, true]);
+    r.stop().await;
+}
+
+/// The class reads as `version_unsupported` (what a shell shows).
+#[test]
+fn version_unsupported_is_named_for_a_shell() {
+    assert_eq!(
+        serde_json::to_value(ErrorClass::VersionUnsupported).unwrap(),
+        "version_unsupported"
+    );
 }
 
 #[test]
-fn a_stream_is_v3_only_on_exactly_one_echo_of_3() {
+fn a_stream_is_confirmed_only_on_exactly_one_echo_of_3() {
     use reqwest::header::{HeaderMap, HeaderValue};
     let map = |vals: &[&str]| {
         let mut h = HeaderMap::new();
@@ -1830,9 +1807,9 @@ fn a_stream_is_v3_only_on_exactly_one_echo_of_3() {
         }
         h
     };
-    assert_eq!(stream_version(&map(&["3"])), 3);
-    for v2 in [&[][..], &["2"], &["3", "3"], &["2,3"], &["03"], &["3 "]] {
-        assert_eq!(stream_version(&map(v2)), 2, "{v2:?}");
+    assert!(stream_confirmed(&map(&["3"])));
+    for not in [&[][..], &["2"], &["3", "3"], &["2,3"], &["03"], &["3 "]] {
+        assert!(!stream_confirmed(&map(not)), "{not:?}");
     }
 }
 

@@ -1,6 +1,6 @@
 //! Contract v3's answer rules through the Rust mirror: every P-A rule
-//! refused, in its order, located by names (never a value); gate on a v2
-//! request; the version judged against the request's; the server's
+//! refused, in its order, located by names (never a value); an answer in
+//! another version refused; the server's
 //! substitution and the size rules after it; and the leftover check in each
 //! of its forms. The cases are also written out as a v3 fixture folder for
 //! the contract reader's own test (`contract_tests`).
@@ -21,14 +21,30 @@ pub(crate) const W: &str = "OTHERvalue-0123456789.abcdef~z";
 pub(crate) const P: &str = "shedgate_abcdefghijklmnopqrstuvwxyz234567";
 pub(crate) const ID: &str = "0123456789abcdef0123456789abcdef";
 
-pub(crate) fn request_json(version: u32) -> String {
+pub(crate) fn request_json() -> String {
     format!(
-        "{{\"version\":{version},\"id\":\"{ID}\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3g4ymb5m2dkxwe7kyz5hhzu\",\"backend\":\"firecracker\",\"repo\":{{\"url\":\"git@git.example.test:example/widgets.git\",\"name\":\"example/widgets\"}},\"project_dir\":\"/home/shed/widgets\"}}}}"
+        "{{\"version\":3,\"id\":\"{ID}\",\"reason\":\"create\",\"deadline\":\"2026-11-23T10:00:30Z\",\"user\":\"ada\",\"shed\":{{\"name\":\"widgets\",\"id\":\"q6c3g4ymb5m2dkxwe7kyz5hhzu\",\"backend\":\"firecracker\",\"repo\":{{\"url\":\"git@git.example.test:example/widgets.git\",\"name\":\"example/widgets\"}},\"project_dir\":\"/home/shed/widgets\"}}}}"
     )
 }
 
-pub(crate) fn request(version: u32) -> Request {
-    parse_request(request_json(version).as_bytes()).unwrap()
+pub(crate) fn request() -> Request {
+    parse_request(request_json().as_bytes()).unwrap()
+}
+
+/// A request in any version but 3 (an older server's 2 above all) is refused
+/// at `version`, before anything is answered.
+#[test]
+fn a_request_in_another_version_is_refused() {
+    assert_eq!(request().version, 3);
+    for v in ["2", "1", "4", "0"] {
+        let body = request_json().replacen("\"version\":3", &format!("\"version\":{v}"), 1);
+        let r = parse_request(body.as_bytes()).expect_err(v);
+        assert_eq!(
+            (r.rule, r.at.as_str()),
+            (Rule::UnsupportedVersion, "version"),
+            "{v}"
+        );
+    }
 }
 
 fn b64(s: &[u8]) -> String {
@@ -84,22 +100,15 @@ fn hosts_yml(value: &str) -> Vec<u8> {
     format!("github.com:\n    user: ada\n    oauth_token: {value}\n").into_bytes()
 }
 
-/// One case: an answer to a request of `request`'s version, and what the
-/// server makes of it.
+/// One case: an answer to the request, and what the server makes of it.
 pub(crate) struct Case {
     pub name: &'static str,
-    pub request: u32,
     pub body: String,
     pub want: Option<Rule>,
 }
 
-fn case(name: &'static str, request: u32, body: String, want: Option<Rule>) -> Case {
-    Case {
-        name,
-        request,
-        body,
-        want,
-    }
+fn case(name: &'static str, body: String, want: Option<Rule>) -> Case {
+    Case { name, body, want }
 }
 
 /// The cases, in the order of the rules they break (the accepted ones
@@ -114,7 +123,6 @@ pub(crate) fn cases() -> Vec<Case> {
     vec![
         case(
             "gate-accepted",
-            3,
             answer(
                 3,
                 &delivered,
@@ -134,107 +142,80 @@ pub(crate) fn cases() -> Vec<Case> {
             ),
             None,
         ),
-        case("gate-empty", 3, g(&[]), None),
-        case("gate-absent", 3, answer(3, &[], &[], None), None),
-        case("v2-answer-to-v2", 2, answer(2, &[], &[], None), None),
-        case(
-            "gate-on-v2-request",
-            2,
-            answer(2, &[], &[], Some(std::slice::from_ref(&ok))),
-            Some(Rule::UnknownMember),
-        ),
-        case(
-            "version-3-to-v2-request",
-            2,
-            answer(3, &[], &[], None),
-            Some(Rule::UnsupportedVersion),
-        ),
+        case("gate-empty", g(&[]), None),
+        case("gate-absent", answer(3, &[], &[], None), None),
         case(
             "version-2-to-v3-request",
-            3,
             answer(2, &[], &[], None),
             Some(Rule::UnsupportedVersion),
         ),
         case(
             "gate-not-a-list",
-            3,
             format!("{{\"version\":3,\"id\":\"{ID}\",\"items\":[],\"problems\":[],\"gate\":{{}}}}"),
             Some(Rule::WrongType),
         ),
         case(
             "gate-too-many-credentials",
-            3,
             g(&(0..65)
                 .map(|i| cred(&format!("c{i}"), &format!("{V}{i:03}"), &[api()]))
                 .collect::<Vec<_>>()),
             Some(Rule::GateTooManyCredentials),
         ),
-        case("gate-credential-not-object", 3, g(&["[]".into()]), Some(Rule::WrongType)),
+        case("gate-credential-not-object", g(&["[]".into()]), Some(Rule::WrongType)),
         case(
             "gate-credential-unknown-member",
-            3,
             g(&[format!("{{\"name\":\"github\",\"value\":\"{V}\",\"rules\":[{}],\"extra\":1}}", api())]),
             Some(Rule::UnknownMember),
         ),
         case(
             "gate-credential-missing-rules",
-            3,
             g(&[format!("{{\"name\":\"github\",\"value\":\"{V}\"}}")]),
             Some(Rule::MissingMember),
         ),
         case(
             "gate-value-wrong-type",
-            3,
             g(&[format!("{{\"name\":\"github\",\"value\":1,\"rules\":[{}]}}", api())]),
             Some(Rule::WrongType),
         ),
-        case("gate-bad-name", 3, g(&[cred("GitHub", V, &[api()])]), Some(Rule::GateBadName)),
+        case("gate-bad-name", g(&[cred("GitHub", V, &[api()])]), Some(Rule::GateBadName)),
         case(
             "gate-value-short",
-            3,
             g(&[cred("github", "fifteen-bytes-x", &[api()])]),
             Some(Rule::GateValueInvalid),
         ),
         case(
             "gate-value-long",
-            3,
             g(&[cred("github", &"a".repeat(1025), &[api()])]),
             Some(Rule::GateValueInvalid),
         ),
         case(
             "gate-value-space",
-            3,
             g(&[cred("github", "has a space in it ok", &[api()])]),
             Some(Rule::GateValueInvalid),
         ),
         case(
             "gate-value-placeholder",
-            3,
             g(&[cred("github", P, &[api()])]),
             Some(Rule::GateValueInvalid),
         ),
-        case("gate-no-rules", 3, g(&[cred("github", V, &[])]), Some(Rule::GateNoRules)),
+        case("gate-no-rules", g(&[cred("github", V, &[])]), Some(Rule::GateNoRules)),
         case(
             "gate-too-many-rules",
-            3,
             g(&[cred("github", V, &vec![api(); 17])]),
             Some(Rule::GateTooManyRules),
         ),
         case(
             "gate-rule-not-object",
-            3,
             g(&[cred("github", V, &["\"x\"".into()])]),
             Some(Rule::WrongType),
         ),
         case(
             "gate-rule-missing-scheme",
-            3,
             g(&[cred("github", V, &["{\"host\":\"a.test\",\"header\":\"x\"}".into()])]),
             Some(Rule::MissingMember),
         ),
         case(
             "gate-rule-unknown-member",
-            3,
             g(&[cred(
                 "github",
                 V,
@@ -244,55 +225,46 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-bad-host-wildcard",
-            3,
             g(&[cred("github", V, &[rule("*.example.test", "x", "raw")])]),
             Some(Rule::GateBadHost),
         ),
         case(
             "gate-bad-host-upper",
-            3,
             g(&[cred("github", V, &[rule("API.example.test", "x", "raw")])]),
             Some(Rule::GateBadHost),
         ),
         case(
             "gate-bad-host-address",
-            3,
             g(&[cred("github", V, &[rule("127.0.0.1", "x", "raw")])]),
             Some(Rule::GateBadHost),
         ),
         case(
             "gate-bad-host-dot",
-            3,
             g(&[cred("github", V, &[rule("api.example.test.", "x", "raw")])]),
             Some(Rule::GateBadHost),
         ),
         case(
             "gate-bad-header",
-            3,
             g(&[cred("github", V, &[rule("a.test", "x api", "raw")])]),
             Some(Rule::GateBadHeader),
         ),
         case(
             "gate-refused-header",
-            3,
             g(&[cred("github", V, &[rule("a.test", "Proxy-Authorization", "raw")])]),
             Some(Rule::GateRefusedHeader),
         ),
         case(
             "gate-refused-header-host",
-            3,
             g(&[cred("github", V, &[rule("a.test", "host", "raw")])]),
             Some(Rule::GateRefusedHeader),
         ),
         case(
             "gate-bad-scheme",
-            3,
             g(&[cred("github", V, &[rule("a.test", "x", "Bearer")])]),
             Some(Rule::GateBadScheme),
         ),
         case(
             "gate-bad-username-scheme",
-            3,
             g(&[cred(
                 "github",
                 V,
@@ -302,7 +274,6 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-bad-username-colon",
-            3,
             g(&[cred(
                 "github",
                 V,
@@ -312,31 +283,26 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-duplicate-name",
-            3,
             g(&[ok.clone(), cred("github", W, &[api()])]),
             Some(Rule::GateDuplicateName),
         ),
         case(
             "gate-duplicate-value",
-            3,
             g(&[ok.clone(), cred("other", V, &[api()])]),
             Some(Rule::GateDuplicateValue),
         ),
         case(
             "gate-nested-value",
-            3,
             g(&[ok.clone(), cred("other", &V[1..25], &[api()])]),
             Some(Rule::GateNestedValue),
         ),
         case(
             "gate-value-in-path",
-            3,
             answer(3, &[file("github", &format!("x/{V}"), b"x")], &[], Some(std::slice::from_ref(&ok))),
             Some(Rule::GateValueInItem),
         ),
         case(
             "gate-value-in-content-base64",
-            3,
             answer(
                 3,
                 &[file("docker", ".docker/config.json", format!("{{\"auth\":\"{}\"}}", b64(format!("ada:{V}").as_bytes())).as_bytes())],
@@ -347,7 +313,6 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-value-in-env-hex",
-            3,
             answer(
                 3,
                 &[env("api-keys.hex", "HEX", &V.bytes().map(|b| format!("{b:02X}")).collect::<String>())],
@@ -358,7 +323,6 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-value-in-content-percent",
-            3,
             answer(
                 3,
                 &[file("netrc", ".netrc", V.bytes().map(|b| format!("%{b:02x}")).collect::<String>().as_bytes())],
@@ -369,7 +333,6 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-value-in-content-json-escape",
-            3,
             answer(
                 3,
                 &[file("json", "a.json", V.chars().map(|c| format!("\\u{:04x}", c as u32)).collect::<String>().as_bytes())],
@@ -380,7 +343,6 @@ pub(crate) fn cases() -> Vec<Case> {
         ),
         case(
             "gate-value-in-problem",
-            3,
             answer(
                 3,
                 &[],
@@ -411,7 +373,7 @@ fn placeholders() -> BTreeMap<String, String> {
 fn every_gate_rule_is_refused_where_and_in_order() {
     let mut covered = std::collections::HashSet::new();
     for c in cases() {
-        let req = request(c.request);
+        let req = request();
         let got = judge_answer(c.body.as_bytes(), &req, &placeholders());
         match (c.want, got) {
             (None, Ok(_)) => {}
@@ -433,14 +395,14 @@ fn every_gate_rule_is_refused_where_and_in_order() {
 }
 
 /// The source's own view (no substitution, no leftover check) is what it
-/// validates before sending: a v3 answer carries its values in its items.
+/// validates before sending: an answer carries its values in its items.
 #[test]
 fn the_source_view_keeps_the_values_the_server_replaces() {
     let c = cases()
         .into_iter()
         .find(|c| c.name == "gate-accepted")
         .unwrap();
-    let req = request(3);
+    let req = request();
     let sent = parse_answer(c.body.as_bytes(), Some(&req)).unwrap();
     assert_eq!(sent.version, 3);
     assert_eq!(sent.gate.len(), 2);
@@ -469,28 +431,23 @@ fn the_source_view_keeps_the_values_the_server_replaces() {
     );
 }
 
-/// A v2 answer never carries `gate`, whatever it holds; a v3 one only when
-/// it has credentials.
+/// An answer carries `gate` only when it has credentials.
 #[test]
-fn gate_is_written_on_v3_only() {
+fn gate_is_written_only_with_credentials() {
     let c = cases()
         .into_iter()
         .find(|c| c.name == "gate-accepted")
         .unwrap();
-    let mut a = parse_answer(c.body.as_bytes(), Some(&request(3))).unwrap();
+    let mut a = parse_answer(c.body.as_bytes(), Some(&request())).unwrap();
     assert!(String::from_utf8(a.to_json())
         .unwrap()
         .contains("\"gate\":["));
-    a.version = 2;
-    let text = String::from_utf8(a.to_json()).unwrap();
-    assert!(!text.contains("\"gate\"") && !text.contains(W), "{text}");
-    a.version = 3;
     a.gate.clear();
     assert!(!String::from_utf8(a.to_json()).unwrap().contains("\"gate\""));
 }
 
 /// A placeholder is longer than most values: the size rules are kept again
-/// after substitution, in v2's order.
+/// after substitution, in the first pass's order.
 #[test]
 fn the_size_rules_hold_after_substitution() {
     let ok = cred("github", V, &[api()]);
@@ -500,7 +457,7 @@ fn the_size_rules_hold_after_substitution() {
         c.resize(n, b'a');
         c
     };
-    let req = request(3);
+    let req = request();
     let judge = |items: Vec<String>| {
         judge_answer(
             answer(3, &items, &[], Some(std::slice::from_ref(&ok))).as_bytes(),
@@ -572,12 +529,12 @@ fn the_size_rules_hold_after_substitution() {
 
 /// P-H, with more than one rule broken at once: the cross-credential rules
 /// are full passes (name, then value, then nesting); the size re-check is
-/// v2's first pass (each item's own rule in order, then the total, then the
-/// env file); the leftover check names the first place in document order
+/// in the first pass's order (each item's own rule in order, then the total,
+/// then the env file); the leftover check names the first place in document order
 /// (`id`, each item's members, each problem's provider, code, message).
 #[test]
 fn competing_violations_follow_p_h() {
-    let req = request(3);
+    let req = request();
     let judge = |items: &[String], problems: &[String], gate: &[String]| {
         judge_answer(
             answer(3, items, problems, Some(gate)).as_bytes(),
@@ -743,7 +700,7 @@ fn competing_violations_follow_p_h() {
 /// at that field.
 #[test]
 fn the_gate_members_own_fields_are_searched_last() {
-    let req = request(3);
+    let req = request();
     let judge = |items: &[String], problems: &[String], gate: &[String]| {
         judge_answer(
             answer(3, items, problems, Some(gate)).as_bytes(),
@@ -803,7 +760,7 @@ fn the_gate_members_own_fields_are_searched_last() {
 /// value at its place.
 #[test]
 fn the_leftover_rule_follows_the_documents_order() {
-    let req = request(3);
+    let req = request();
     let judge = |body: String| {
         judge_answer(body.as_bytes(), &req, &placeholders())
             .map(|_| ())
@@ -857,20 +814,14 @@ fn the_leftover_rule_follows_the_documents_order() {
     assert_eq!(judge(body), refused_at("items[0].value"));
 }
 
-/// Branch review item 9: contract v2 is unchanged. A v3 name (`gate`, and
-/// `rules`, `host`, `header`, `scheme`, `username`) in a v2 answer, or in a
-/// request, is a source's own text and is located `*`, exactly as v2 wrote
-/// it before v3 existed; only a v3 answer names them.
+/// Branch review item 9: an answer's own names (`gate`, and `rules`,
+/// `host`, `header`, `scheme`, `username`) are located by name only in an
+/// answer; in a request they are a source's own text, located `*`.
 #[test]
-fn v3_names_are_located_only_in_a_v3_answer() {
+fn answer_names_are_located_only_in_an_answer() {
     use crate::rules::Refusal;
-    let v2 = request(2);
-    let refused = |r: &Request, body: &str| parse_answer(body.as_bytes(), Some(r)).unwrap_err();
-    let ok = cred("github", V, &[api()]);
-    // A `gate` member in a v2 answer: the exact v2 refusal.
-    let r = refused(&v2, &answer(2, &[], &[], Some(std::slice::from_ref(&ok))));
-    assert_eq!((r.rule, r.at.as_str()), (Rule::UnknownMember, "*"), "{r}");
-    assert_eq!(r.to_string(), "refused: unknown_member at *");
+    let req = request();
+    let refused = |body: &str| parse_answer(body.as_bytes(), Some(&req)).unwrap_err();
     let item = |extra: &str| {
         let f = file("files.x", ".x", b"x");
         format!("{},{extra}}}", &f[..f.len() - 1])
@@ -878,57 +829,30 @@ fn v3_names_are_located_only_in_a_v3_answer() {
     let problem = |extra: &str| {
         format!("{{\"provider\":\"github\",\"code\":\"unreadable\",\"message\":\"m\",{extra}}}")
     };
-    let cases: Vec<(String, Refusal)> = vec![
-        (
-            answer(2, &[item("\"host\":\"h\"")], &[], None),
-            Refusal { rule: Rule::UnknownMember, at: "items[0].*".into() },
-        ),
-        (
-            answer(2, &[], &[problem("\"scheme\":\"raw\"")], None),
-            Refusal { rule: Rule::UnknownMember, at: "problems[0].*".into() },
-        ),
-        // Where the parser locates (a duplicate, a null), too.
-        (
-            format!("{{\"version\":2,\"id\":\"{ID}\",\"items\":[],\"problems\":[],\"gate\":[],\"gate\":[]}}"),
-            Refusal { rule: Rule::DuplicateMember, at: "*".into() },
-        ),
-        (
-            format!("{{\"version\":2,\"id\":\"{ID}\",\"items\":[],\"problems\":[],\"gate\":[{{\"rules\":[{{\"username\":null}}]}}]}}"),
-            Refusal { rule: Rule::NullValue, at: "*[0].*[0].*".into() },
-        ),
-    ];
-    for (body, want) in cases {
-        assert_eq!(refused(&v2, &body), want, "{body}");
-    }
-    // A v3 answer names them.
-    let v3 = request(3);
     assert_eq!(
-        refused(&v3, &answer(3, &[item("\"host\":\"h\"")], &[], None)),
+        refused(&answer(3, &[item("\"host\":\"h\"")], &[], None)),
         Refusal {
             rule: Rule::UnknownMember,
             at: "items[0].host".into()
         }
     );
     assert_eq!(
-        refused(&v3, &answer(3, &[], &[problem("\"username\":\"u\"")], None)),
+        refused(&answer(3, &[], &[problem("\"username\":\"u\"")], None)),
         Refusal {
             rule: Rule::UnknownMember,
             at: "problems[0].username".into()
         }
     );
-    // A request, of either version, never does.
-    for version in [2, 3] {
-        let body = request_json(version).replacen('{', "{\"gate\":[],", 1);
-        let r = parse_request(body.as_bytes()).unwrap_err();
-        assert_eq!(
-            r,
-            Refusal {
-                rule: Rule::UnknownMember,
-                at: "*".into()
-            },
-            "v{version}"
-        );
-    }
+    // A request never does.
+    let body = request_json().replacen('{', "{\"gate\":[],", 1);
+    let r = parse_request(body.as_bytes()).unwrap_err();
+    assert_eq!(
+        r,
+        Refusal {
+            rule: Rule::UnknownMember,
+            at: "*".into()
+        }
+    );
 }
 
 /// One answer's bytes from the machine encoding, pinned (Z3: `to_json` did
@@ -946,7 +870,7 @@ const PINNED: &str = concat!(
 /// (it writes `gate` only when there are credentials).
 #[test]
 fn the_values_encoding_always_writes_gate() {
-    let mut a = parse_answer(PINNED.as_bytes(), Some(&request(3))).unwrap();
+    let mut a = parse_answer(PINNED.as_bytes(), Some(&request())).unwrap();
     assert!(a.gate.is_empty());
     assert_eq!(String::from_utf8(a.to_json()).unwrap(), PINNED);
     let want = format!("{},\"gate\":[]}}", PINNED.strip_suffix('}').unwrap());
@@ -957,7 +881,7 @@ fn the_values_encoding_always_writes_gate() {
         .into_iter()
         .find(|c| c.name == "gate-accepted")
         .unwrap();
-    let b = parse_answer(c.body.as_bytes(), Some(&request(3))).unwrap();
+    let b = parse_answer(c.body.as_bytes(), Some(&request())).unwrap();
     assert!(!b.gate.is_empty());
     assert_eq!(b.to_json_values(), b.to_json());
     assert!(String::from_utf8(b.to_json())
@@ -974,6 +898,6 @@ fn the_values_encoding_always_writes_gate() {
 
     // Both parse back to the same answer.
     a.gate.clear();
-    let back = parse_answer(&a.to_json_values(), Some(&request(3))).unwrap();
+    let back = parse_answer(&a.to_json_values(), Some(&request())).unwrap();
     assert_eq!(back, a);
 }

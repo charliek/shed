@@ -13,7 +13,7 @@ use crate::json::{
 use crate::limits::{
     HOME_DIR, MAX_BODY_BYTES, MAX_ENV_FILE_BYTES, MAX_FILE_BYTES, MAX_GATE_CREDENTIALS,
     MAX_GATE_RULES, MAX_ITEMS, MAX_MESSAGE_BYTES, MAX_PROBLEMS, MAX_PROJECT_DIR_BYTES,
-    MAX_TOTAL_FILE_BYTES, MAX_VALUE_BYTES, PLACEHOLDER_PREFIX, VERSION, VERSION_3,
+    MAX_TOTAL_FILE_BYTES, MAX_VALUE_BYTES, PLACEHOLDER_PREFIX, VERSION,
 };
 use crate::request::Request;
 use crate::rules::{Refusal, Rule};
@@ -296,7 +296,7 @@ pub struct Problem {
 /// What a source sends for one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
-    /// The contract version it is in: always the request's.
+    /// The contract version it is in: always [`VERSION`] (3).
     pub version: u32,
     /// The id of the request it answers.
     pub id: String,
@@ -304,17 +304,17 @@ pub struct Answer {
     pub items: Vec<Item>,
     /// At most 16 problems.
     pub problems: Vec<Problem>,
-    /// v3 only: at most 64 gate credentials, which the server binds at the
-    /// shed's gate. Never written in a v2 answer.
+    /// At most 64 gate credentials, which the server binds at the shed's
+    /// gate.
     pub gate: Vec<GateCredential>,
 }
 
 impl Answer {
-    /// An answer in `request`'s version with no item, no gate credential and
+    /// An answer to `request` with no item, no gate credential and
     /// `problems`.
     pub fn empty(request: &Request, problems: Vec<Problem>) -> Answer {
         Answer {
-            version: request.version,
+            version: VERSION,
             id: request.id.clone(),
             items: Vec::new(),
             problems,
@@ -323,8 +323,8 @@ impl Answer {
     }
 
     /// The answer's wire form: compact JSON, each item with the members of
-    /// its kind only, content as padded standard base64; `gate` only in a
-    /// v3 answer that has gate credentials.
+    /// its kind only, content as padded standard base64; `gate` only when
+    /// the answer has gate credentials.
     pub fn to_json(&self) -> Vec<u8> {
         self.encode(false)
     }
@@ -371,7 +371,7 @@ impl Answer {
             out.push('}');
         }
         out.push(']');
-        if gate_always || (self.version >= VERSION_3 && !self.gate.is_empty()) {
+        if gate_always || !self.gate.is_empty() {
             out.push_str(",\"gate\":[");
             for (i, c) in self.gate.iter().enumerate() {
                 if i > 0 {
@@ -464,8 +464,8 @@ fn write_item(out: &mut String, it: &Item) {
     out.push('}');
 }
 
-const ANSWER_MEMBERS: &[&str] = &["version", "id", "items", "problems"];
-const ANSWER_MEMBERS_V3: &[&str] = &["version", "id", "items", "problems", "gate"];
+const ANSWER_MEMBERS: &[&str] = &["version", "id", "items", "problems", "gate"];
+const ANSWER_REQUIRED: &[&str] = &["version", "id", "items", "problems"];
 const ANSWER_TYPES: &[(&str, Kind)] = &[
     ("version", Kind::Number),
     ("id", Kind::String),
@@ -529,22 +529,20 @@ const PROBLEM_TYPES: &[(&str, Kind)] = &[
 /// contract, in the contract's order, returning the answer or the first
 /// rule broken. One bad item refuses the whole answer.
 ///
-/// The answer is judged against its request: its version (an answer is in
-/// its request's version: a v2 request's answer has no `gate`, and an
-/// answer claiming another version is `unsupported_version`), its id, and
-/// the shed's project directory, which places every `base: project` item at
-/// an absolute path so that the target rules (refused, duplicate and nested
-/// targets) see where each file really lands, across both bases. With no
-/// request, the answer is judged as v2's and its id, which must still be
-/// well formed, matches nothing (`id_mismatch`).
+/// The answer is judged against its request: its id, and the shed's project
+/// directory, which places every `base: project` item at an absolute path so
+/// that the target rules (refused, duplicate and nested targets) see where
+/// each file really lands, across both bases. An answer in another version
+/// than [`VERSION`] is `unsupported_version`. With no request, its id, which
+/// must still be well formed, matches nothing (`id_mismatch`).
 ///
-/// This is the answer as its source sends it: a v3 answer's gate values are
-/// still in its items. The server's judgement, which first puts the shed's
+/// This is the answer as its source sends it: its gate values are still in
+/// its items. The server's judgement, which first puts the shed's
 /// placeholders in their place, is [`judge_answer`].
 pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Refusal> {
-    let (version, request_id, project_dir) = match request {
-        Some(r) => (r.version, r.id.as_str(), r.shed.project_dir.as_deref()),
-        None => (VERSION, "", None),
+    let (request_id, project_dir) = match request {
+        Some(r) => (r.id.as_str(), r.shed.project_dir.as_deref()),
+        None => ("", None),
     };
     // The placement below is lexical, so it holds only for a canonical
     // absolute directory. parse_request checks that; a request built in
@@ -557,20 +555,12 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     if body.len() > MAX_BODY_BYTES {
         return Err(Refusal::new(Rule::BodyTooLarge, ""));
     }
-    // A refusal is located in its version's names: in a v2 answer a v3 name
-    // (`gate`, `host`) is a source's own text, written `*` as v2 writes it.
-    let names = answer_names(version);
+    // A refusal is located in an answer's names (its gate member's too).
+    let names = Names::Answer;
     let root = parse_document_in(body, names)?;
-    let allowed = if version >= VERSION_3 {
-        ANSWER_MEMBERS_V3
-    } else {
-        ANSWER_MEMBERS
-    };
-    check_members_in(&root, "", allowed, ANSWER_MEMBERS, names)?;
+    check_members_in(&root, "", ANSWER_MEMBERS, ANSWER_REQUIRED, names)?;
     check_types(&root, "", ANSWER_TYPES)?;
-    if !crate::limits::VERSIONS.contains(&version)
-        || root.get("version").map(|v| v.text.as_str()) != Some(version.to_string().as_str())
-    {
+    if root.get("version").map(|v| v.text.as_str()) != Some(VERSION.to_string().as_str()) {
         return Err(Refusal::new(Rule::UnsupportedVersion, "version"));
     }
     let id = root.get("id").map(|v| v.text.clone()).unwrap_or_default();
@@ -612,7 +602,7 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
         return Err(Refusal::new(rule, join(&index("gate", j), at)));
     }
     Ok(Answer {
-        version,
+        version: VERSION,
         id,
         items,
         problems,
@@ -620,21 +610,12 @@ pub fn parse_answer(body: &[u8], request: Option<&Request>) -> Result<Answer, Re
     })
 }
 
-/// The names an answer in `version` locates a refusal by.
-fn answer_names(version: u32) -> Names {
-    if version >= VERSION_3 {
-        Names::V3Answer
-    } else {
-        Names::Base
-    }
-}
-
 /// Judges `body` as the server judges an answer to `request` (contract v3,
 /// steps 1 to 6): [`parse_answer`]; then each gate value replaced, in every
 /// item's content and every env value, by its credential's placeholder (from
 /// `placeholders`, by credential name; one the map lacks is given one of
 /// the placeholder's form), each text in one pass ([`substitute`]); then the
-/// size rules again, in v2's order (`file_too_large`, `value_too_long`,
+/// size rules again, in the first pass's order (`file_too_large`, `value_too_long`,
 /// `total_too_large`, `env_too_large`); and last `gate_value_in_item`: a
 /// substituted text the substitution broke, or any form of a value
 /// ([`crate::gate::holds_value`]) left anywhere but `gate` (a substituted
@@ -653,7 +634,7 @@ pub fn judge_answer(
         return Ok(a);
     }
     // Parsed already: the document's order of members, for the leftover rule.
-    let root = parse_document_in(body, answer_names(a.version))?;
+    let root = parse_document_in(body, Names::Answer)?;
     let pairs: Vec<(String, String)> = a
         .gate
         .iter()
@@ -913,13 +894,7 @@ fn parse_credential(n: &Node, at: &str) -> Result<GateCredential, Refusal> {
     if n.kind != Kind::Object {
         return Err(Refusal::new(Rule::WrongType, at));
     }
-    check_members_in(
-        n,
-        at,
-        CREDENTIAL_MEMBERS,
-        CREDENTIAL_MEMBERS,
-        Names::V3Answer,
-    )?;
+    check_members_in(n, at, CREDENTIAL_MEMBERS, CREDENTIAL_MEMBERS, Names::Answer)?;
     check_types(n, at, CREDENTIAL_TYPES)?;
     let s = |name: &str| n.get(name).map(|v| v.text.clone()).unwrap_or_default();
     let name = s("name");
@@ -948,7 +923,7 @@ fn parse_credential(n: &Node, at: &str) -> Result<GateCredential, Refusal> {
             &rat,
             GATE_RULE_MEMBERS,
             GATE_RULE_REQUIRED,
-            Names::V3Answer,
+            Names::Answer,
         )?;
         check_types(r, &rat, GATE_RULE_TYPES)?;
         let rs = |name: &str| r.get(name).map(|v| v.text.clone()).unwrap_or_default();
