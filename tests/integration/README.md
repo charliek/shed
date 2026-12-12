@@ -1642,8 +1642,10 @@ The server's config needs `delivery.refresh_interval: 1m` (`server-config
 --refresh 1m`): the timer cases (ticks, deleted, nothing for this person,
 binding changed, unreachable, bind and unbind) read the interval from the
 config and skip above 2m. The outage also stops the user list's pulls: the
-list's trust (`auth-block --trust`, 5m by default) must outlast the
-unreachable case's three or so minutes, which 5m does.
+list's trust (`auth-block --trust`, 5m by default) is shorter than the
+15 minutes a failed pull puts the server's next one out, so the outage
+cases pull the list again (`shed users refresh` as the developer's entry,
+a local admin) as each outage ends.
 
 Setup, from `tests/integration`, after plan 045's setup above. Every
 command that takes `--backend` names the backend; the two sets below differ

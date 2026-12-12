@@ -1906,6 +1906,18 @@ def _states_now(s: HostedSut, name: str, state: str, reason: str, what: str) -> 
                     f"cleared before the route answers)")
 
 
+
+def _list_pulled_again(s: HostedSut, what: str) -> None:
+    """Right after an outage of the service: the user list pulled again by
+    the developer's entry (a local admin, which needs no list). A scheduled
+    pull the outage failed puts the server's next one 15 minutes out (the
+    directory's back-off), past the list's trust (5m): without this the
+    listed users' certificates are refused once that trust ends."""
+    r = s.run.server.cli("users", "refresh", timeout=120)
+    if r.returncode != 0:
+        pytest.fail(f"{what}: `shed users refresh` as the developer's entry exited {r.returncode}: "
+                    f"{s.safe(r.stdout + r.stderr)[-400:]}")
+
 @HOSTED
 def test_hosted_flow_through_the_gate(hosted_sut, hosted_gated):
     s = hosted_sut
@@ -2074,8 +2086,10 @@ def test_hosted_service_unreachable(hosted_sut, hosted_gated):
     (source_offline)` and the fake sees the placeholder; that outage over,
     a `refresh` comes within the same window of its end and the values
     are held again (the start chain's retry). The outage also stops the
-    user list's pulls: the list's trust (fixtures.pubrules auth-block, 5m)
-    must outlast each outage, which is at most a few minutes."""
+    user list's pulls, and a pull it fails puts the server's next one 15
+    minutes out, past the list's trust (fixtures.pubrules auth-block, 5m):
+    the list is pulled again as each outage ends (`_list_pulled_again`), so
+    alice's certificate stays good for the cases after this one."""
     s, g = hosted_sut, hosted_gated
     s.require_timer()
     s.wait_states(g, "held")
@@ -2104,7 +2118,8 @@ def test_hosted_service_unreachable(hosted_sut, hosted_gated):
     finally:
         s.control.outage(False)
     ended = time.monotonic()
-    n = len(s.reasons(g))
+    n = len(s.reasons(g))  # before the list refresh, so a tick during it counts
+    _list_pulled_again(s, "after the first outage")
     s.wait_reason(g, "refresh", n, max(1.0, ended + s.tick_window - time.monotonic()),
                   "a tick after the failed one, on the same shed (A6)")
     s.wait_states(g, "held")
@@ -2118,7 +2133,8 @@ def test_hosted_service_unreachable(hosted_sut, hosted_gated):
     finally:
         s.control.outage(False)
     ended = time.monotonic()
-    n = len(s.reasons(g))
+    n = len(s.reasons(g))  # before the list refresh, so a tick during it counts
+    _list_pulled_again(s, "after the second outage")
     s.wait_reason(g, "refresh", n, max(1.0, ended + s.tick_window - time.monotonic()),
                   "a tick after the outage ended")
     s.wait_states(g, "held", timeout=max(1.0, ended + START_RETRY_WAIT - time.monotonic()))
@@ -2178,6 +2194,7 @@ def test_hosted_bind_and_unbind(hosted_sut, hosted_gated):
                     s.control.outage(False)
                 s.wait_reason(g, "refresh", n, max(5.0, 45 - (time.monotonic() - unbound)),
                               "the unbind's request to the service")
+                _list_pulled_again(s, "after the unbind's outage")
                 s.wait_states(g, "held", timeout=START_RETRY_WAIT)
                 api_ok(s, g)
             finally:
