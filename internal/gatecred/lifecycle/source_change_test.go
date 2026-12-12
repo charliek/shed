@@ -1281,15 +1281,22 @@ func TestRemovalNotTakenIsRetried(t *testing.T) {
 		t.Fatalf("after the refused push and close: pending %v in memory, %v on disk", re.pending(), re.diskPending())
 	}
 	re.waitCloses(2) // the worker's first try was refused too
+	// The gate takes pushes and closes again, under the shed's lock: each
+	// try holds it from its read to its push and close, so none sees its
+	// push refused and its close taken (a close would deliver the removal
+	// in the push's place, and nothing would push the empty set).
+	re.host.locks.Lock()
 	re.host.mu.Lock()
 	re.host.pushErr, re.host.closeErr = nil, nil
+	closes := re.host.closes
 	re.host.mu.Unlock()
+	re.host.locks.Unlock()
 	waitDone(t, "the hand-off", re.m.Wait)
 	re.host.mu.Lock()
-	last := re.host.last
+	last, c := re.host.last, re.host.closes
 	re.host.mu.Unlock()
-	if last == nil || last.Values == nil || last.Values.Keep || len(last.Values.Values) != 0 {
-		t.Fatalf("the gate's last state %+v: want the empty set", last)
+	if last == nil || last.Values == nil || last.Values.Keep || len(last.Values.Values) != 0 || c != closes {
+		t.Fatalf("the gate's last state %+v, %d close(s) after the gate took them again: want the empty set pushed, no close", last, c-closes)
 	}
 	if re.pending() || re.diskPending() || re.workers() != 0 {
 		t.Fatalf("pending %v in memory, %v on disk, workers %d", re.pending(), re.diskPending(), re.workers())
