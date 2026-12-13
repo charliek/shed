@@ -34,6 +34,7 @@ const (
 	p9Tlopen       = 12
 	p9Tlcreate     = 14
 	p9Tsymlink     = 16
+	p9Tmknod       = 18
 	p9Treadlink    = 22
 	p9Tgetattr     = 24
 	p9Tsetattr     = 26
@@ -316,6 +317,17 @@ func (c *p9raw) symlink(dirFID uint32, name, target string, gid uint32) error {
 	e.str(target)
 	e.u32(gid)
 	return p9done(c.rpc(p9Tsymlink, e))
+}
+
+func (c *p9raw) mknod(dirFID uint32, name string, mode, major, minor, gid uint32) error {
+	var e p9enc
+	e.u32(dirFID)
+	e.str(name)
+	e.u32(mode)
+	e.u32(major)
+	e.u32(minor)
+	e.u32(gid)
+	return p9done(c.rpc(p9Tmknod, e))
 }
 
 func (c *p9raw) mkdir(dirFID uint32, name string, mode, gid uint32) error {

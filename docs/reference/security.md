@@ -1251,6 +1251,20 @@ runs as root. Each server is held to one directory:
   link on the way (`openat2` with `RESOLVE_BENEATH` and
   `RESOLVE_NO_SYMLINKS`). A guest cannot read or change a file elsewhere on the
   host by planting a link, renaming a directory or reusing an old handle.
+  Three things are part of what a shared directory grants, and stay as they
+  are:
+    - **A hard link already in the directory** to a file elsewhere reaches that
+      file: it is the same file, not a pointer to it. A guest cannot make a
+      new one to a file outside, since both ends of a link it makes are
+      resolved beneath the directory.
+    - **A filesystem mounted below the shared directory on the host** is
+      crossed and served as part of the directory (no `RESOLVE_NO_XDEV`).
+    - **A directory moved out of the shared directory while an operation in it
+      is in flight** (by a host process, or through another shed's mount of
+      an enclosing directory) can leave that one operation acting in the moved
+      directory, wherever it now is: the operation has already resolved its
+      directory and acts relative to it. The next operation resolves from the
+      shared directory again.
 - **Symbolic links inside the directory still work for the guest.** The guest's
   kernel follows them within its own view of the mount; the host server never
   follows one.
@@ -1287,6 +1301,15 @@ runs as root. Each server is held to one directory:
   stops being a directory is skipped and logged. A symbolic link is also warned
   about at server start and failed by `shed-server doctor`. Write the real
   absolute path as the mount's `source`.
+- **The `shed` CLI and the API check the directory first, following links.**
+  Before the server's own check, both check that a `--local-dir` or
+  `--add-dir` path exists and is a directory, and that check follows symbolic
+  links. So a dangling symbolic link is reported as missing (`does not
+  exist`) and a symbolic link to a file as `is not a directory`; only a
+  symbolic link to an existing directory reaches the server's check, which
+  refuses it naming the link. The server checks the path again before any
+  image, network or disk work (an invalid request, `400`), when it records
+  the shed, and before every boot.
 
 The error for a new shed at create, and for a shed created before this rule
 whose recorded path passes through a symbolic link at start:

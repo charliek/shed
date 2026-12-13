@@ -80,7 +80,7 @@ func checkExportPath(path string, kind exportKind) error {
 // when the kernel lacks openat2.
 func openExportRoot(path string, kind exportKind) (*os.File, error) {
 	if err := checkExportPath(path, kind); err != nil {
-		return nil, err
+		return nil, exportPathRefused{err}
 	}
 	if err := requireOpenat2(path); err != nil {
 		return nil, err
@@ -102,13 +102,26 @@ func openExportRoot(path string, kind exportKind) (*os.File, error) {
 	}
 	if errors.Is(err, unix.ELOOP) {
 		if comp, cerr := SymlinkedComponent(path); cerr == nil && comp != "" {
-			return nil, errors.New(symlinkInPathMessage(path, comp, kind))
+			return nil, exportPathRefused{errors.New(symlinkInPathMessage(path, comp, kind))}
 		}
-		return nil, fmt.Errorf("host directory %s: a symbolic link in its path (%w); shed serves a host directory only through a path with no symbolic links. Use the real path (%s)",
-			path, err, kind.advice())
+		return nil, exportPathRefused{fmt.Errorf("host directory %s: a symbolic link in its path (%w); shed serves a host directory only through a path with no symbolic links. Use the real path (%s)",
+			path, err, kind.advice())}
 	}
-	return nil, fmt.Errorf("host directory %s: %w", path, &os.PathError{Op: "open", Path: path, Err: err})
+	perr := fmt.Errorf("host directory %s: %w", path, &os.PathError{Op: "open", Path: path, Err: err})
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+		return nil, exportPathRefused{perr}
+	}
+	return nil, perr
 }
+
+// exportPathRefused marks an openExportRoot error that is about the path
+// itself (not absolute, a "." or ".." component, a symbolic link, missing,
+// not a directory), as opposed to the server's own trouble (no openat2, out
+// of descriptors). Its message is the wrapped error's, unchanged.
+type exportPathRefused struct{ err error }
+
+func (e exportPathRefused) Error() string { return e.err.Error() }
+func (e exportPathRefused) Unwrap() error { return e.err }
 
 // SymlinkedComponent returns the first component of the absolute path
 // (itself included) that is a symbolic link, or "" when none is. It looks
@@ -325,20 +338,49 @@ func (c *Client) pinExportsForBoot(meta *Metadata, cleanup *backend.Cleanup) err
 	return nil
 }
 
-// checkProjectSources checks each project mount of a new shed, when its
-// record is built, as every start will open it (openExportRoot): an
-// absolute path with no "." or ".." component and no symbolic link in it,
-// naming a directory. The path is recorded as given, never resolved: a
-// path with a symbolic link fails the create, naming the link.
+// checkProjectSources checks each project mount of a new shed as every
+// start will open it (openExportRoot): an absolute path with no "." or ".."
+// component and no symbolic link in it, naming a directory. The path is
+// recorded as given, never resolved: a path with a symbolic link fails the
+// create, naming the link. A refusal of the path is an invalid create
+// request (the API answers 400), its message unchanged; the server's own
+// trouble (no openat2) is not.
 func checkProjectSources(mounts []config.MountConfig) error {
 	for _, m := range mounts {
 		f, err := openExportRoot(m.Source, exportProject)
 		if err != nil {
+			var refused exportPathRefused
+			if errors.As(err, &refused) {
+				return invalidCreateRequest{err}
+			}
 			return err
 		}
 		_ = f.Close()
 	}
 	return nil
+}
+
+// checkProjectRequest runs checkProjectSources on a create request's host
+// directories (--local-dir, --add-dir), for PreFlight: before any image,
+// network or upper work.
+func checkProjectRequest(req config.CreateShedRequest) error {
+	if req.Repo != "" {
+		return nil // no host directories (and the layout's own error stays where it was)
+	}
+	mounts, _, err := config.ResolveCreateLayout(req)
+	if err != nil {
+		return fmt.Errorf("failed to resolve workspace layout: %w", err)
+	}
+	return checkProjectSources(mounts)
+}
+
+// invalidCreateRequest is err as an invalid create request
+// (config.ErrInvalidShedRequestSentinel), with err's message unchanged.
+type invalidCreateRequest struct{ err error }
+
+func (e invalidCreateRequest) Error() string { return e.err.Error() }
+func (e invalidCreateRequest) Unwrap() []error {
+	return []error{config.ErrInvalidShedRequestSentinel, e.err}
 }
 
 // releaseExportSet closes set and forgets it, if it is still the shed's

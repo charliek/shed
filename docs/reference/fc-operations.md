@@ -31,7 +31,10 @@ Each `--add-dir` mounts another host directory at `/home/shed/<basename>` as a
 sibling. No two mounted directories may share a basename, dotfile basenames are
 rejected, and `--local-dir`/`--add-dir` are mutually exclusive with `--repo`.
 
-The `shed` CLI makes the path absolute and cleans it before sending. The server
+The `shed` CLI makes the path absolute and cleans it before sending. The CLI
+and the API first check that the directory exists, following symbolic links,
+so a dangling symbolic link is reported as missing (`does not exist`) and a
+symbolic link to a file as `is not a directory`. The server
 then refuses a path that contains a symbolic link at create, naming the link
 (recreate the shed with the real path in `--local-dir` or `--add-dir`); a
 direct API caller's relative path is refused (`local_dir "<path>" must be an
