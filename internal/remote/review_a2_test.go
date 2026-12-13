@@ -426,8 +426,14 @@ func TestDeletingNameHasOneAnswer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// EXISTS comes late in the window and the lists that follow
 			// are slow: the decision is still made by the window's end.
-			s := &slowNames{createDelay: 150 * time.Millisecond, listDelay: 40 * time.Millisecond}
-			e := newEnv(t, tuned(func(o *Options) { o.FastFailWindow = 500 * time.Millisecond }), func(e *env, _ *fake.Options) {
+			// The create's writes before its send are inside the window
+			// too: unflushed (TestMain) but on a disk (no tmpfs, stateDir),
+			// they were seen to take up to 226ms on a busy one under
+			// -race, most of the 300ms a 500ms window with a 150ms create
+			// left them. The window and its delays are twice that.
+			const window = time.Second
+			s := &slowNames{createDelay: 300 * time.Millisecond, listDelay: 80 * time.Millisecond}
+			e := newEnv(t, tuned(func(o *Options) { o.FastFailWindow = window }), func(e *env, _ *fake.Options) {
 				e.wrap = func(p provider.Provider) provider.Provider { s.Provider = p.(*fake.Provider); return s }
 			})
 			ref := e.seedMachine("held", newID(t), provider.ShedStateReady, time.Now())
@@ -443,8 +449,8 @@ func TestDeletingNameHasOneAnswer(t *testing.T) {
 			// (which never ends here) is still caught.
 			began := time.Now()
 			shed, err := e.create("held")
-			if took := time.Since(began); took > 500*time.Millisecond+1500*time.Millisecond {
-				t.Fatalf("the answer took %s, past the 500ms window and the allowance for its durable writes", took)
+			if took := time.Since(began); took > window+1500*time.Millisecond {
+				t.Fatalf("the answer took %s, past the %s window and the allowance for its durable writes", took, window)
 			}
 			if shed != nil {
 				t.Fatalf("create answered %q before the name was decided", shed.Status)
@@ -916,10 +922,14 @@ func TestBlackholedCreateAnswersInsideTheWindow(t *testing.T) {
 
 // The setup helper createFor makes a create again when its send never left
 // within the window (a loaded machine): once, here, after the first is
-// blackholed; the shed then settles running, made once.
+// blackholed; the shed then settles running, made once. The harness window:
+// the second send must leave inside it, and the create's writes before the
+// send, unflushed (TestMain) but on a disk (no tmpfs, stateDir), were seen to
+// take up to 226ms on a busy one under -race, past the 180ms a 200ms window
+// gives them.
 func TestSetupCreateIsMadeAgainWhenNeverDelivered(t *testing.T) {
 	h := &callHooks{}
-	e := newEnv(t, withHooks(h), tuned(func(o *Options) { o.FastFailWindow = 200 * time.Millisecond }))
+	e := newEnv(t, withHooks(h))
 	h.blackholeNext.Store(1)
 	e.createFor("setup", "")
 	if n := len(h.sent("create")); n != 2 {

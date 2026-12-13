@@ -207,7 +207,8 @@ func TestInventoryFlag(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	inv := filepath.Join(t.TempDir(), "inventory.json")
+	invDir := t.TempDir()
+	inv := filepath.Join(invDir, "inventory.json")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan int, 1)
@@ -230,4 +231,85 @@ func TestInventoryFlag(t *testing.T) {
 	}
 	cancel()
 	<-done
+	// run has returned, so no write of its is still in flight: the
+	// directory holds the inventory and no temporary file beside it.
+	entries, err := os.ReadDir(invDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "inventory.json" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("after run returned the inventory directory holds %q, want only inventory.json", names)
+	}
+}
+
+// TestRunWaitsForInventoryWrite holds the ticker's inventory write in
+// flight (temporary file written, not yet renamed), cancels run, and checks
+// run does not return until the write has finished and left no temporary
+// file behind.
+func TestRunWaitsForInventoryWrite(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	invDir := t.TempDir()
+	inv := filepath.Join(invDir, "inventory.json")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	inventoryWriteHook = func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	t.Cleanup(func() { inventoryWriteHook = nil })
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	// exited closes when run has returned, apart from done, which the
+	// checks below consume.
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		done <- run(ctx, []string{"--control", dir, "--inventory", inv}, io.Discard, io.Discard)
+	}()
+	// Runs before the hook's reset above (cleanups run last first): on a
+	// failed wait run's ticker may still read the hook, so stop run, let a
+	// held write go, and wait for run to return before the hook is reset.
+	t.Cleanup(func() {
+		cancel()
+		releaseOnce()
+		<-exited
+	})
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the inventory write never started")
+	}
+	cancel()
+	select {
+	case code := <-done:
+		t.Fatalf("run returned (%d) while an inventory write was in flight", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOnce()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not return after the write was released")
+	}
+	entries, err := os.ReadDir(invDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "inventory.json" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("after run returned the inventory directory holds %q, want only inventory.json", names)
+	}
 }

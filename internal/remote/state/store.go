@@ -497,7 +497,7 @@ func writeJSON(path string, v any) error {
 		cleanup()
 		return fmt.Errorf("remote state: %w", err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := syncFile(tmp); err != nil {
 		_ = tmp.Close()
 		cleanup()
 		return fmt.Errorf("remote state: %w", err)
@@ -546,4 +546,23 @@ var syncDir = func(dir string) error {
 		err = cerr
 	}
 	return err
+}
+
+// syncFile flushes a written temp file before its rename. A variable, as
+// syncDir is, so a test can replace it (SetSyncForTest).
+var syncFile = func(f *os.File) error { return f.Sync() }
+
+// SetSyncForTest replaces every flush the store makes (a temp file's before
+// its rename, a directory's after a rename or a removal) with fn, given the
+// path flushed, and returns a function that puts the real flushes back. It
+// is for a test package whose timing must not depend on the disk: the
+// remote backend's tests, where a create's durable "being sent" note is
+// written inside its fast-fail window and a busy disk's flush used up the
+// window. Durability itself is this package's tests' business. Never call
+// it outside tests, and only while no store is in use.
+func SetSyncForTest(fn func(path string) error) (restore func()) {
+	prevFile, prevDir := syncFile, syncDir
+	syncFile = func(f *os.File) error { return fn(f.Name()) }
+	syncDir = fn
+	return func() { syncFile, syncDir = prevFile, prevDir }
 }

@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RotateCw } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { inTauri, provisionShed, reportShedDelivery, type Pane, type Shed } from "@/lib/bridge";
+import { holdDoors, inTauri, provisionShed, reportShedDelivery, type Pane, type Shed } from "@/lib/bridge";
 import {
   deliveryBadge, deliverySummary, provisionResult, stepText,
   type DeliveryRecord, type DeliveryTone,
@@ -87,7 +87,7 @@ export function useShedDelivery(setPane: (p: Pane) => void): ShedDeliveryState {
     if (!inTauri()) return;
     let cancelled = false;
     const uns: Array<() => void> = [];
-    void (async () => {
+    const release = holdDoors(async () => {
       const { listen } = await import("@tauri-apps/api/event");
       uns.push(
         await listen<{ server?: unknown; shed?: unknown }>("show-shed-delivery", (e) => {
@@ -99,9 +99,10 @@ export function useShedDelivery(setPane: (p: Pane) => void): ShedDeliveryState {
       );
       uns.push(await listen("close-shed-delivery", () => setOpen(null)));
       if (cancelled) uns.forEach((u) => u());
-    })();
+    });
     return () => {
       cancelled = true;
+      release();
       uns.forEach((u) => u());
     };
   }, [setPane]);

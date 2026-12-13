@@ -1745,9 +1745,13 @@ func nftHangs(f *fakeNFT) int {
 
 // The watch's timer runs at the slow interval on a server with no closed
 // shed (open sheds only, or isolated ones), and at the fast one from the
-// moment a closed shed exists until it is gone.
+// moment a closed shed exists until it is gone. The slow interval is an
+// hour here, so no slow wake comes during the test: the timer can go fast
+// only through the Manager's Changed signal, and every wake is a fast one.
+// The loop under test is the only one reading that signal (the server's
+// own loop would take it, being the first to wait on it).
 func TestNetpolWatchWakesSlowlyWithoutAClosedShed(t *testing.T) {
-	const fast, slow = 5 * time.Millisecond, 250 * time.Millisecond
+	const fast, slow = 5 * time.Millisecond, time.Hour
 	for _, tc := range []struct {
 		name    string
 		profile string
@@ -1758,12 +1762,14 @@ func TestNetpolWatchWakesSlowlyWithoutAClosedShed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, cfg := newP9TeardownClient(t)
 			withFakeNetpol(c, netpolicy.Open)
-			meta := writeNetInstance(t, cfg.InstanceDir, "a", config.StatusRunning, tc.profile, 0)
+			writeNetInstance(t, cfg.InstanceDir, "a", config.StatusRunning, tc.profile, 0)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			c.StartNetworkPolicy(ctx) // its own loop ticks hourly in tests
+			c.networkPolicyAtStart(ctx) // StartNetworkPolicy without its loops
 			var wakes atomicCounter
+			var chosen intervals
 			c.netpolSt.onWake = wakes.add
+			c.netpolSt.onInterval = chosen.add
 			loopCtx, stop := context.WithCancel(ctx)
 			done := make(chan struct{})
 			go func() {
@@ -1774,33 +1780,64 @@ func TestNetpolWatchWakesSlowlyWithoutAClosedShed(t *testing.T) {
 				stop()
 				<-done
 			}()
-			time.Sleep(600 * time.Millisecond)
-			if n := wakes.get(); n > 4 {
-				t.Errorf("%d wakes in 600ms, want the slow interval (%s): at most 4", n, slow)
+			chosen.waitFor(t, slow)
+			time.Sleep(100 * time.Millisecond)
+			if n, got := wakes.get(), chosen.all(); n != 0 || len(got) != 1 {
+				t.Errorf("%d wakes, intervals %v: want the slow interval (%s) alone", n, got, slow)
 			}
 			// A none shed: the watch goes fast at once.
-			before := wakes.get()
 			none := writeNetInstance(t, cfg.InstanceDir, "v", config.StatusRunning, "none", 1)
 			if err := c.ensureGuardedForStart(ctx, none); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(200 * time.Millisecond)
-			if n := wakes.get() - before; n < 10 {
-				t.Errorf("%d wakes in 200ms with a none shed, want the fast interval (%s)", n, fast)
+			chosen.waitFor(t, fast)
+			for deadline := time.Now().Add(5 * time.Second); wakes.get() < 10 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
 			}
-			// Gone again: back to slow.
+			if n := wakes.get(); n < 10 {
+				t.Errorf("%d wakes with a none shed, want the fast interval (%s)", n, fast)
+			}
+			// Gone again: back to slow, and no wake after.
 			if err := c.netpol.Remove(ctx, "v"); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(50 * time.Millisecond) // the tick in flight
-			before = wakes.get()
-			time.Sleep(400 * time.Millisecond)
-			if n := wakes.get() - before; n > 3 {
-				t.Errorf("%d wakes in 400ms after the none shed went, want the slow interval", n)
+			chosen.waitFor(t, slow)
+			before := wakes.get()
+			time.Sleep(100 * time.Millisecond)
+			if n := wakes.get() - before; n != 0 {
+				t.Errorf("%d wakes after the none shed went, want the slow interval (%s)", n, slow)
 			}
-			_ = meta
 		})
 	}
+}
+
+// intervals records the intervals the watch set its timer to.
+type intervals struct {
+	mu  sync.Mutex
+	got []time.Duration
+}
+
+func (iv *intervals) add(d time.Duration) {
+	iv.mu.Lock()
+	iv.got = append(iv.got, d)
+	iv.mu.Unlock()
+}
+
+func (iv *intervals) all() []time.Duration {
+	iv.mu.Lock()
+	defer iv.mu.Unlock()
+	return slices.Clone(iv.got)
+}
+
+// waitFor waits until the last interval chosen is d.
+func (iv *intervals) waitFor(t *testing.T, d time.Duration) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if got := iv.all(); len(got) > 0 && got[len(got)-1] == d {
+			return
+		}
+	}
+	t.Fatalf("the watch never chose %s: intervals %v", d, iv.all())
 }
 
 // Re-review finding 9: every wake of the slow timer runs the check, the

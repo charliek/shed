@@ -3,10 +3,12 @@ package gate
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,7 +53,15 @@ func TestTerminatedFoldRefusedBeforeTheHeadEnds(t *testing.T) {
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := io.WriteString(c, "POST /fold HTTP/1.1\r\nHost: api.example.test\r\nX-A: a\r\n b\r\nX-Pad: "+strings.Repeat("p", 4<<10)); err != nil {
+	if _, err := io.WriteString(c, "POST /fold HTTP/1.1\r\nHost: api.example.test\r\nX-A: a\r\n b\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// The head goes on past the fold, unended. The gate may already have
+	// answered and closed (it answers at the fold and the connection ends
+	// after its answer), so this write may meet the close: a reset or a
+	// broken pipe is the gate's answer arriving first, not a failure.
+	if _, err := io.WriteString(c, "X-Pad: "+strings.Repeat("p", 4<<10)); err != nil &&
+		!errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatal(err)
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
