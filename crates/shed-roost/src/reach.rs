@@ -1354,11 +1354,29 @@ impl RoostReach for SshBridge {
 
     /// The record of the tunnel `id` names: the held one's
     /// ([`Self::last_error`]), or a replaced one's while the bridge still
-    /// keeps it — under the same lock, and at the generation it was reported
-    /// at while held.
+    /// keeps it — at the generation it was reported at while held.
+    ///
+    /// **A replaced tunnel's record is read without `held`**: the `ensure`
+    /// that replaced it holds `held` through its teardown and the successor's
+    /// open (up to roost's 30 s), and the call asking about the old tunnel
+    /// must not wait on either. Its entry is read under `numbers` alone, which
+    /// is released before `held` is taken; the order everywhere is `held`,
+    /// then `numbers`, and `numbers` is never held while waiting for `held`.
+    /// A tunnel retired while this waited for `held` is found by the second
+    /// look.
     async fn last_error_of(&self, id: TransportId) -> Option<RecordedReach> {
         if id == TransportId::HELD {
             return self.last_error().await;
+        }
+        let retired = |numbers: &Numbers| {
+            numbers
+                .retired
+                .iter()
+                .find(|retired| retired.id == id.0)
+                .map(Retired::last_error)
+        };
+        if let Some(recorded) = retired(&self.numbers()) {
+            return recorded;
         }
         let held = self.held.lock().await;
         // A tunnel taken out by a replacement whose open then failed is no
@@ -1370,11 +1388,7 @@ impl RoostReach for SshBridge {
                 error: recorded.error,
             });
         }
-        self.numbers()
-            .retired
-            .iter()
-            .find(|retired| retired.id == id.0)
-            .and_then(Retired::last_error)
+        retired(&self.numbers()).flatten()
     }
 
     /// The held tunnel's own last word, at the bridge's own generation.
@@ -2081,8 +2095,9 @@ async fn run_loop(
     // reported — [`overlay_reach_reason`]'s watermark — and the transport this
     // cycle's `ensure` handed it. The watermark is per watcher, because "have I
     // shown this yet" is a question about this loop's own output; each cycle
-    // also raises it to what its transport had recorded before it dialed
-    // ([`CallMark::dialed`]).
+    // also raises it to what its transport had recorded before it dialed,
+    // except after a silent resync on that transport, whose record was never
+    // read ([`CallMark::redialed`]).
     let mut mark = CallMark::new();
     loop {
         if tx.is_closed() {
@@ -2110,6 +2125,7 @@ async fn run_loop(
             &mut applied,
         )
         .await;
+        mark.resynced_on = None;
         if worked {
             backoff = backoff::INITIAL;
         }
@@ -2126,6 +2142,7 @@ async fn run_loop(
                         attempt = resyncs,
                         "roost stream resync"
                     );
+                    mark.resynced_on = Some(mark.id);
                     continue;
                 }
                 ReachError::other(format!(
@@ -2193,8 +2210,8 @@ async fn run_loop(
 /// published inventory nobody could act on.
 ///
 /// `mark` takes the transport the cycle's `ensure` handed it
-/// ([`CallMark::dialed`]), whose record [`overlay_reach_reason`] reads for the
-/// cycle's failure. `worked` is
+/// ([`CallMark::redialed`]), whose record [`overlay_reach_reason`] reads for
+/// the cycle's failure. `worked` is
 /// set once the cycle's first snapshot has gone out; `applied` once
 /// a batch has actually been folded in. Returns `Err` only for something the
 /// consumer should see as [`RoostUpdate::Down`].
@@ -2212,7 +2229,7 @@ async fn observe_once(
     // of its own — the transport's own word for those comes from
     // [`overlay_reach_reason`] on the way out.
     let ensured = reach.ensure_with_id().await?;
-    mark.dialed(&ensured);
+    mark.redialed(&ensured);
     let endpoint = ensured.endpoint;
 
     // Conn A — the gate. `NotASession` and `ProtocolMismatch` are `Down` reasons
@@ -2279,6 +2296,16 @@ async fn observe_once(
     // is done: everything after this comes off the push feed.
     let list = conn.tab_list().await.map_err(|e| reach_other(&e))?;
     drop(conn);
+    // **The session has answered: everything its transport has recorded by
+    // now is older than that answer**, and so the reason for no later
+    // failure. Read now, from the transport this cycle dialed, not taken from
+    // the dial: a verdict another call recorded while this cycle was
+    // identifying and listing is as obsolete as one from before it. It also
+    // covers a record [`CallMark::redialed`] kept eligible after a silent
+    // resync.
+    if let Some(now) = reach.last_error_of(mark.id).await {
+        mark.seen = mark.seen.max(now.generation);
+    }
 
     let mut inventory = RoostInventory::from_list(label, &list, &identify);
     // A session socket always carries the revision; the ack's is the honest
@@ -2429,13 +2456,16 @@ struct CallMark {
     /// held when the call began (review C5, finding 2). Without it, a host
     /// that once had no session would have every later dropped wire blamed on
     /// that, for as long as the tunnel lives ([`overlay_reach_reason`] says why
-    /// the record is never cleared), and a connect that failed before any exec
-    /// would be read as the earlier record's verdict.
+    /// the record is never cleared). A connect that fails reads no record at
+    /// all ([`dial`]).
     seen: u64,
     /// The transport the last dial used ([`RoostReach::ensure_with_id`]),
     /// whose record is the one about this call's failure even after another
     /// caller has replaced it.
     id: TransportId,
+    /// The watcher's alone: the transport its last cycle used, when that
+    /// cycle ended in a silent [`Cycle::Resync`] ([`CallMark::redialed`]).
+    resynced_on: Option<TransportId>,
 }
 
 impl CallMark {
@@ -2443,6 +2473,7 @@ impl CallMark {
         CallMark {
             seen: 0,
             id: TransportId::HELD,
+            resynced_on: None,
         }
     }
 
@@ -2453,12 +2484,37 @@ impl CallMark {
         self.id = ensured.transport;
         self.seen = self.seen.max(ensured.recorded);
     }
+
+    /// The watcher's [`Self::dialed`]: `seen` is what this watcher has
+    /// reported, so it is kept apart from the dial's watermark after a cycle
+    /// that ended in a silent [`Cycle::Resync`] on this same transport
+    /// ([`CallMark::resynced_on`], which `run_loop` sets).
+    ///
+    /// A bare EOF resyncs without reading the record, and the verdict that
+    /// ended the stream (`no-session` as the stream's exec died) lands on the
+    /// transport before it. Raised past it here, a connect that then fails
+    /// would report the generic error for a reason the watcher never showed.
+    /// A cycle whose session answers raises `seen` to what the transport has
+    /// recorded by then ([`observe_once`]): a record older than an answer is
+    /// no later failure's reason.
+    fn redialed(&mut self, ensured: &Ensured) {
+        if self.resynced_on == Some(ensured.transport) {
+            self.id = ensured.transport;
+        } else {
+            self.dialed(ensured);
+        }
+    }
 }
 
 /// Dial through a reach. A failed `ensure` invalidates it — nothing usable was
-/// built — and a failed connect is a request failure like any other
-/// ([`finish`]), read against `mark`, which takes the transport this dial
-/// used ([`CallMark::dialed`]).
+/// built — and so does a failed connect, which answers its own error. `mark`
+/// takes the transport this dial used ([`CallMark::dialed`]), for the requests
+/// made on the connection ([`finish`]).
+///
+/// **A failed connect reads no record.** It never reached roost (the connect
+/// is a local socket's, [`Conn::endpoint`]), so no `ssh` exec of this call's
+/// ran, and whatever the transport recorded since `ensure` is another call's
+/// verdict: a `no-session` there is not this call's reason.
 async fn dial(reach: &dyn RoostReach, mark: &mut CallMark) -> Result<Conn, String> {
     let ensured = match reach.ensure_with_id().await {
         Ok(ensured) => ensured,
@@ -2468,7 +2524,13 @@ async fn dial(reach: &dyn RoostReach, mark: &mut CallMark) -> Result<Conn, Strin
         }
     };
     mark.dialed(&ensured);
-    finish(reach, mark, Conn::endpoint(&ensured.endpoint).await).await
+    match Conn::endpoint(&ensured.endpoint).await {
+        Ok(conn) => Ok(conn),
+        Err(e) => {
+            reach.invalidate().await;
+            Err(e.to_string())
+        }
+    }
 }
 
 /// A one-shot request's outcome, as the one-shot reports it.
@@ -4407,9 +4469,14 @@ impl BootstrapRunner<'_> {
                 // reason for a different failure. The rule below — a wire that
                 // failed is rebuilt, a session that refused is not — always
                 // covered this case; only the code did not.
-                let error = self.classified(&mut mark, reach_other(&e)).await;
+                //
+                // **And it reads no record** ([`dial`] says why): the connect
+                // never reached roost, so nothing recorded since `ensure` is
+                // this call's, and a `no-session` another call left there
+                // would offer a start for a probe that could not ask. Its
+                // answer is its own: `transport`.
                 self.reach.invalidate().await;
-                return Err(error);
+                return Err(call_error(reach_other(&e)));
             }
         };
         match conn.call_raw(op, params).await {
@@ -6802,6 +6869,137 @@ except Exception:
         assert_eq!(seen, 4);
     }
 
+    /// A reach the test moves while a watcher runs on it: where it points, and
+    /// what its one transport has recorded.
+    struct MovableReach {
+        endpoint: std::sync::Mutex<RoostEndpoint>,
+        record: std::sync::Mutex<Option<RecordedReach>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RoostReach for MovableReach {
+        fn label(&self) -> &str {
+            "movable"
+        }
+
+        async fn ensure(&self) -> Result<RoostEndpoint, ReachError> {
+            Ok(self.endpoint.lock().expect("the endpoint").clone())
+        }
+
+        async fn invalidate(&self) {}
+
+        async fn last_error(&self) -> Option<RecordedReach> {
+            self.record.lock().expect("the record").clone()
+        }
+    }
+
+    /// **A silent resync leaves the verdict that ended the stream unread, and
+    /// the next failure reports it.** The stream's exec dies saying
+    /// `no-session`: roost records it, the watcher sees a bare EOF and
+    /// resyncs without a `Down`. The next cycle's connect fails (the socket is
+    /// gone): its `Down` carries the `no-session` the watcher never showed,
+    /// not the generic connect error. Once a later cycle's session has
+    /// answered, that record is older than an answer and is no later
+    /// failure's reason. A resync whose cycle publishes a snapshot emits no
+    /// `Down` (`next_snapshot` panics on one).
+    #[tokio::test]
+    async fn a_connect_failure_after_a_silent_resync_reports_the_verdict_it_never_read() {
+        for answered_between in [false, true] {
+            let fake = FakeRoost::start().await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let reach = Arc::new(MovableReach {
+                endpoint: std::sync::Mutex::new(RoostEndpoint::Unix(
+                    fake.socket_path().to_path_buf(),
+                )),
+                record: std::sync::Mutex::new(None),
+            });
+            let (watcher, mut rx) = watch(reach.clone());
+            next_snapshot(&mut rx).await;
+
+            *reach.record.lock().expect("the record") = Some(RecordedReach {
+                generation: 7,
+                error: ReachError::new(
+                    ReachKind::NoSession,
+                    format!("{LIVE_HOST} has no roost session running"),
+                ),
+            });
+            if answered_between {
+                fake.close_all();
+                next_snapshot(&mut rx).await;
+            }
+            *reach.endpoint.lock().expect("the endpoint") =
+                RoostEndpoint::Unix(dir.path().join("gone.sock"));
+            fake.close_all();
+
+            let (reason, kind) = next_down_full(&mut rx).await;
+            if answered_between {
+                assert_eq!(
+                    kind,
+                    ReachKind::Other,
+                    "a record older than the session's answer was reported: {reason}"
+                );
+            } else {
+                assert_eq!(
+                    kind,
+                    ReachKind::NoSession,
+                    "the verdict the resync never read was not reported: {reason}"
+                );
+            }
+            watcher.stop();
+        }
+    }
+
+    /// **A verdict recorded while a healthy cycle was asking is older than the
+    /// session's answer**, and no later failure's reason. Another call records
+    /// `no-session` at 7 after the watcher's `ensure` (which handed it 0) and
+    /// before the session answers the cycle's `tab.list`; the snapshot goes
+    /// out. The daemon then comes back on another protocol and the stream
+    /// ends: a silent resync on the same transport, whose next cycle's
+    /// `session.identify` fails on the protocol. That `Down` must name the
+    /// protocol, not the obsolete `no-session`.
+    #[tokio::test]
+    async fn a_verdict_recorded_before_a_healthy_answer_is_not_a_later_failures_reason() {
+        let fake = FakeRoost::start().await;
+        let reach = Arc::new(MovableReach {
+            endpoint: std::sync::Mutex::new(RoostEndpoint::Unix(fake.socket_path().to_path_buf())),
+            record: std::sync::Mutex::new(None),
+        });
+        fake.before_tab_list({
+            let reach = reach.clone();
+            move |_| {
+                *reach.record.lock().expect("the record") = Some(RecordedReach {
+                    generation: 7,
+                    error: ReachError::new(
+                        ReachKind::NoSession,
+                        format!("{LIVE_HOST} has no roost session running"),
+                    ),
+                });
+            }
+        });
+        let (watcher, mut rx) = watch(reach.clone());
+        next_snapshot(&mut rx).await;
+        assert!(
+            reach.record.lock().expect("the record").is_some(),
+            "the verdict was recorded during the healthy cycle"
+        );
+
+        let theirs = roost_ipc::messages::SESSION_PROTOCOL_VERSION + 7;
+        fake.set_session_protocol(theirs);
+        fake.close_all();
+
+        let (reason, kind) = next_down_full(&mut rx).await;
+        assert_ne!(
+            kind,
+            ReachKind::NoSession,
+            "a verdict older than the session's answer was reported: {reason}"
+        );
+        assert!(
+            reason.contains(&theirs.to_string()),
+            "the protocol mismatch was not the reason: {reason}"
+        );
+        watcher.stop();
+    }
+
     /// A tunnel with a fixed record, at **roost's own** generation — the number
     /// that is per `SshTunnel` and restarts at the bottom in every new one.
     struct ScriptedTunnel {
@@ -7632,6 +7830,141 @@ except Exception:
             .expect("the call dialed");
         drop(conn);
         let _ = call.await.expect("the call");
+    }
+
+    /// Hands out the tunnel the bridge holds; then, before the call connects,
+    /// another call on that tunnel has its exec fail (roost records
+    /// `no-session` at 1) and, when `replace` is set, the session check's
+    /// `ensure` replaces the tunnel.
+    struct RecordedBeforeConnect {
+        bridge: Arc<SshBridge>,
+        record: LiveRecord,
+        replace: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RoostReach for RecordedBeforeConnect {
+        fn label(&self) -> &str {
+            self.bridge.label()
+        }
+
+        async fn ensure(&self) -> Result<RoostEndpoint, ReachError> {
+            Ok(self.ensure_with_id().await?.endpoint)
+        }
+
+        async fn ensure_with_id(&self) -> Result<Ensured, ReachError> {
+            let handed = self.bridge.ensure_with_id().await?;
+            *self.record.lock().expect("the record") = Some(no_session_at(1));
+            if self.replace {
+                self.bridge.invalidate().await;
+                self.bridge.ensure().await?;
+            }
+            Ok(handed)
+        }
+
+        async fn invalidate(&self) {
+            self.bridge.invalidate().await;
+        }
+
+        async fn last_error(&self) -> Option<RecordedReach> {
+            self.bridge.last_error().await
+        }
+
+        async fn last_error_of(&self, id: TransportId) -> Option<RecordedReach> {
+            self.bridge.last_error_of(id).await
+        }
+    }
+
+    /// **A connect that fails answers its own error, never a verdict another
+    /// call recorded since this one's `ensure`.** The connect is a local
+    /// socket's and never reached roost, so no exec of this call's ran: the
+    /// `no-session` on the tunnel is the other call's. The probe answers
+    /// `transport`, a one-shot its connect error, and both still invalidate
+    /// the bridge. With and without the tunnel replaced before the connect
+    /// (the call then dials a socket that is gone).
+    #[tokio::test]
+    async fn a_failed_connect_answers_its_own_error_not_a_verdict_recorded_since_its_ensure() {
+        for replace in [true, false] {
+            for probe in [true, false] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let first_tunnel = live_record();
+                let bridge = LiveOpener::bridge([
+                    // Nothing listens on any of them.
+                    LiveSpec::new(dir.path().join("t1.sock"), first_tunnel.clone()),
+                    LiveSpec::new(dir.path().join("t2.sock"), live_record()),
+                    LiveSpec::new(dir.path().join("t3.sock"), live_record()),
+                ]);
+                let reach = RecordedBeforeConnect {
+                    bridge: bridge.clone(),
+                    record: first_tunnel,
+                    replace,
+                };
+                let exec = live_exec(dir.path());
+                let answer = if probe {
+                    probe_call(&reach, &exec).await
+                } else {
+                    tab_dump(&reach, TAB).await.expect_err("nothing listens")
+                };
+                let case = format!("replace={replace} probe={probe}");
+                assert!(
+                    !answer.contains("has no roost session running"),
+                    "{case}: another call's verdict was taken for this call's: {answer}"
+                );
+                if probe {
+                    assert!(answer.starts_with("transport"), "{case}: {answer}");
+                }
+                assert!(answer.contains("no roost-session at"), "{case}: {answer}");
+                // Invalidated: the next `ensure` opens the next tunnel.
+                let next = bridge.ensure_with_id().await.expect("the next tunnel");
+                assert_eq!(
+                    next.transport,
+                    TransportId(if replace { 3 } else { 2 }),
+                    "{case}: the failed connect did not invalidate the bridge"
+                );
+            }
+        }
+    }
+
+    /// **A replaced tunnel's record is read at once**, while the `ensure`
+    /// that replaced it still holds the bridge in its teardown (and would
+    /// next hold it through the successor's open, up to roost's 30 s).
+    #[tokio::test]
+    async fn a_replaced_tunnels_record_is_read_without_waiting_for_its_replacement() {
+        use futures_util::FutureExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gate = ShutdownGate::new();
+        let first_tunnel = live_record();
+        let bridge = LiveOpener::bridge([
+            LiveSpec {
+                gate: Some(gate.clone()),
+                ..LiveSpec::new(dir.path().join("t1.sock"), first_tunnel.clone())
+            },
+            LiveSpec::new(dir.path().join("t2.sock"), live_record()),
+        ]);
+        let first = bridge
+            .ensure_with_id()
+            .await
+            .expect("the first tunnel")
+            .transport;
+        *first_tunnel.lock().expect("the record") = Some(no_session_at(2));
+        bridge.invalidate().await;
+        let replacing = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.ensure_with_id().await }
+        });
+        gate.started.notified().await;
+
+        let read = bridge.last_error_of(first).now_or_never();
+        gate.release.add_permits(1);
+        replacing
+            .await
+            .expect("the replacement")
+            .expect("the successor");
+        let read = read
+            .expect("the read waited for the replacement's teardown")
+            .expect("the replaced tunnel's record");
+        assert_eq!(read.error.kind, ReachKind::NoSession, "{read:?}");
     }
 
     // ---- the exec runner ----

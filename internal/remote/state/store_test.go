@@ -160,6 +160,9 @@ func TestSetSyncForTest(t *testing.T) {
 		flushed = append(flushed, filepath.Base(path))
 		return nil
 	})
+	// A failed check below must not leave the replacements installed for
+	// the tests after it; restoring twice is harmless.
+	t.Cleanup(restore)
 	rec := &Record{Shed: config.Shed{Name: "one", ID: "abcdefgh", Status: config.StatusStarting}, Env: "test"}
 	if err := s.SaveRecord(rec); err != nil {
 		t.Fatal(err)

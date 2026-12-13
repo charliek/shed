@@ -266,12 +266,24 @@ func TestRunWaitsForInventoryWrite(t *testing.T) {
 	}
 	t.Cleanup(func() { inventoryWriteHook = nil })
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(releaseOnce)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan int, 1)
-	go func() { done <- run(ctx, []string{"--control", dir, "--inventory", inv}, io.Discard, io.Discard) }()
+	// exited closes when run has returned, apart from done, which the
+	// checks below consume.
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		done <- run(ctx, []string{"--control", dir, "--inventory", inv}, io.Discard, io.Discard)
+	}()
+	// Runs before the hook's reset above (cleanups run last first): on a
+	// failed wait run's ticker may still read the hook, so stop run, let a
+	// held write go, and wait for run to return before the hook is reset.
+	t.Cleanup(func() {
+		cancel()
+		releaseOnce()
+		<-exited
+	})
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
