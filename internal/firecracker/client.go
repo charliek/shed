@@ -583,33 +583,17 @@ func (c *Client) stillIncarnation(name string, createdAt time.Time) error {
 	return nil
 }
 
-// resolvePathOwner returns the UID and GID of the given path's owner.
-// This is the most reliable way to determine the target UID/GID: the owner
-// of the directory being shared IS the correct target, regardless of how
-// the server was launched (sudo, systemd, direct).
-func resolvePathOwner(hostPath string) (uid, gid int) {
-	info, err := os.Stat(hostPath)
-	if err != nil {
-		return 1000, 1000 // fallback to default shed user
-	}
-	stat := info.Sys().(*syscall.Stat_t)
-	uid, gid = int(stat.Uid), int(stat.Gid)
-	// Root-owned directories trigger passthrough mode in NewP9Server
-	// (no UID remapping), which causes credential mounts to appear as
-	// root inside the guest. Fall back to the shed user UID so the
-	// remapping attacher activates and the guest sees correct ownership.
-	if uid == 0 {
-		return 1000, 1000
-	}
-	return uid, gid
-}
-
 // startP9Server creates, starts, and registers a P9 server for a VM whose
-// guest address is guestIP (the only peer the server accepts).
-// It resolves the target UID/GID from the host path's owner for remapping.
+// guest address is guestIP (the only peer the server accepts). The owner new
+// files are given comes from the opened root's fstat (p9RootOwner), never a
+// second lookup of the path.
 func (c *Client) startP9Server(name, bridgeIP, guestIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
-	targetUID, targetGID := resolvePathOwner(hostPath)
-	srv, err := NewP9Server(bridgeIP, guestIP, hostPath, mountPath, readOnly, targetUID, targetGID)
+	root, err := openP9Root(hostPath)
+	if err != nil {
+		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
+	}
+	targetUID, targetGID := p9RootOwner(root)
+	srv, err := newP9ServerOnRoot(bridgeIP, guestIP, hostPath, mountPath, readOnly, root, targetUID, targetGID)
 	if err != nil {
 		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
 	}

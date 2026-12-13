@@ -8,36 +8,37 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/hugelgupf/p9/fsimpl/localfs"
 	"github.com/hugelgupf/p9/p9"
 )
 
-// TestP9LocalfsQIDIsTheInode pins the QID derivation shed's FC mounts rely
-// on: the localfs attacher reports a file's inode as its QID path, the same
-// value on every request, with no per-lookup state.
+// TestP9QIDIsTheInode pins the QID derivation shed's FC mounts rely on: the
+// confined file reports a file's inode as its QID path, the same value on
+// every request (walk, getattr, readdir), with no per-lookup state, and
+// different files get different QIDs.
 //
-// hugelgupf/p9 v0.5.1 replaced this with a packed dev+ino encoding whose
-// fallback (an inode >= 1<<39, or a device number too wide to pack) keys a
-// global map by a freshly allocated pointer: every lookup of the same file
-// misses, gets a new QID and leaks a map entry, so a guest could change a
-// file's identity and grow the server's memory by repeating GETATTR. shed
-// stays on v0.3.0 until a release keys that map by value. A bump that
-// changes how the QID is derived fails here, so it gets looked at.
-func TestP9LocalfsQIDIsTheInode(t *testing.T) {
+// hugelgupf/p9 v0.5.1's localfs replaced this with a packed dev+ino encoding
+// whose fallback (an inode >= 1<<39, or a device number too wide to pack)
+// keyed a global map by a freshly allocated pointer: every lookup of the same
+// file missed, got a new QID and leaked a map entry, so a guest could change a
+// file's identity and grow the server's memory by repeating GETATTR. shed now
+// derives QIDs itself (p9_confined.go); a change to that derivation fails
+// here, so it gets looked at.
+func TestP9QIDIsTheInode(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"f", "g"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(filepath.Join(dir, "f"), &st); err != nil {
-		t.Fatal(err)
+	ino := func(name string) uint64 {
+		var st syscall.Stat_t
+		if err := syscall.Stat(filepath.Join(dir, name), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ino
 	}
 
-	root, err := localfs.Attacher(dir).Attach()
-	if err != nil {
-		t.Fatalf("attach: %v", err)
-	}
-	defer func() { _ = root.Close() }()
+	_, root := confinedRoot(t, dir, false, 0, 0)
 
 	var paths []uint64
 	for i := 0; i < 3; i++ {
@@ -59,8 +60,30 @@ func TestP9LocalfsQIDIsTheInode(t *testing.T) {
 		paths = append(paths, q.Path)
 	}
 	for i, p := range paths {
-		if p != st.Ino {
-			t.Errorf("lookup %d: qid path %#x, want the inode %#x", i, p, st.Ino)
+		if p != ino("f") {
+			t.Errorf("lookup %d: qid path %#x, want the inode %#x", i, p, ino("f"))
+		}
+	}
+
+	qg, _, err := root.Walk([]string{"g"})
+	if err != nil {
+		t.Fatalf("walk g: %v", err)
+	}
+	if qg[0].Path == paths[0] {
+		t.Errorf("f and g share the qid path %#x", paths[0])
+	}
+
+	d := walkConfined(t, root)
+	if _, _, err := d.Open(p9.ReadOnly); err != nil {
+		t.Fatalf("open root: %v", err)
+	}
+	ents, err := d.Readdir(0, 4096)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, e := range ents {
+		if e.QID.Path != ino(e.Name) {
+			t.Errorf("readdir %s: qid path %#x, want the inode %#x", e.Name, e.QID.Path, ino(e.Name))
 		}
 	}
 }
