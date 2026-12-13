@@ -757,6 +757,26 @@ docker run --rm -v "$ROOT:/repo:ro" -v "$HOST_OUT:/out" \
       uv run --group test python /out/driver.py'
 ```
 
+Four rough edges from plan 050's UI-stack screenshots:
+
+- **Check for a running container by volume before you start one**:
+  `docker ps --filter volume=shed-tauri-linux-target`. An
+  `ancestor=shed-tauri-linux:latest` filter misses a container started before the
+  tag was rebuilt (it runs an older image ID), and two builds on one target volume
+  collide.
+- **Pass `--init` to `docker run`.** `xvfb-run` as PID 1 can hang at exit waiting
+  for Xvfb, so the container never finishes.
+- **Capture until the frames settle** (e.g. three identical captures in a row, then
+  keep the last). A single capture catches rows fading in and toggles mid-animation:
+  two runs of one build differed by ~190k pixels.
+- **Linux has no popover window**, so `popover.html` cannot be shot as is. In the
+  container's own `/work` copy (never the read-only mount), copy `dist/popover.html`
+  over `dist/index.html`, edit `tauri.conf.json` so the main window's label is
+  `popover` (a report is keyed by window label, and `tray.dump` reads the `popover`
+  one) at 320x640, and build with `CARGO_TARGET_DIR` set to a separate dir under
+  `/target` (e.g. `/target/<name>`). The render gate's `/target/debug` binary is then
+  never the modified one; point `SHED_TAURI_BIN` at the variant for that shot only.
+
 The driver is a Python script that:
 
 - adds `/work/desktop/tools/shedtest` to `sys.path` and imports `ui`, `client`,
