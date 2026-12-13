@@ -47,7 +47,7 @@ jobs:
       images: ${{ steps.filter.outputs.images }}
       ci: ${{ steps.filter.outputs.ci }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # The go filter uses negations ("everything except desktop/crates/docs"),
       # which requires predicate-quantifier: every (a changed file counts only if
       # it matches ALL patterns). That quantifier is step-global and would break
@@ -171,8 +171,8 @@ jobs:
     if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.gocrossread == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       # Root module tests. The nested sdk module gets compile + vet coverage
@@ -217,8 +217,8 @@ jobs:
     if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - uses: golangci/golangci-lint-action@v9
@@ -230,7 +230,7 @@ jobs:
     if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Validate Claude Code plugin manifest and skills
         run: scripts/validate-plugin.sh
       - name: Rust toolchain
@@ -256,7 +256,7 @@ jobs:
     if: ${{ needs.changes.outputs.go == 'true' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: check-roost-pin + check-craze-pin (offline)
         # Both depend on check-gce-pins: the GCE image bake reads its pins
         # from firecracker/Dockerfile and gce/ may hold none of its own.
@@ -279,10 +279,10 @@ jobs:
     # here, Developer ID in the release job), which needs macOS.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -479,7 +479,7 @@ jobs:
     needs: release-snapshot
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: shed-server-deb-amd64
@@ -499,7 +499,7 @@ jobs:
     if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
@@ -525,7 +525,7 @@ jobs:
       run:
         working-directory: crates
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -610,7 +610,7 @@ jobs:
     if: ${{ needs.changes.outputs.machinetransport == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: OpenSSH server + C toolchain
         # Bounded+retried apt — see the "C toolchain + tmux" step's rationale.
         # /run/sshd is sshd's privilege-separation directory, which the suite's
@@ -637,7 +637,7 @@ jobs:
       - name: Rust leg + the craze ladder's behaviour tests
         working-directory: crates
         run: cargo test -p shed-lane --test machine_transport_contract --test craze_ladder --locked
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Live leg + forwarded-hub family (a missing sshd FAILS, never skips)
         run: MT_REQUIRE_SSHD=1 make test-machine-transport
 
@@ -650,8 +650,8 @@ jobs:
     if: ${{ needs.changes.outputs.integrationunits == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: make test-integration-units
 
   deb:
@@ -665,7 +665,7 @@ jobs:
       run:
         working-directory: desktop
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -696,9 +696,9 @@ jobs:
           apt_update
           sudo timeout 300 apt-get install -y nfpm
       - name: Node (the Vite/React frontend bundle)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: desktop/tauri/ui/package-lock.json
       - name: Frontend bundle (generate_context! needs tauri/ui/dist)
@@ -750,8 +750,8 @@ jobs:
             target: shed-fc-base
             cache-mode: max
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Stage the build context
@@ -769,7 +769,7 @@ jobs:
           echo "install_sha=$(./scripts/install-input-sha.sh "${ctx}")" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
       - name: Build the ${{ matrix.target }} stage (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.context }}/Dockerfile
@@ -786,13 +786,13 @@ jobs:
     if: ${{ needs.changes.outputs.tauri == 'true' || needs.changes.outputs.harness == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # The Docker legs' Make prereq (tauri-ui-build) runs `npm run build` on the
       # HOST, so the frontend deps must be installed here first (same as old repo).
       - name: Node (the Vite/React frontend bundle)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: desktop/tauri/ui/package-lock.json
       - name: Frontend deps
@@ -837,15 +837,15 @@ jobs:
     if: ${{ needs.changes.outputs.tauri == 'true' || needs.changes.outputs.harness == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustc --version && cargo --version
       - name: Node (the Vite/React frontend bundle)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: desktop/tauri/ui/package-lock.json
       - name: Frontend deps
@@ -859,7 +859,7 @@ jobs:
         # tauri-lint's Darwin prerequisite ran fetch-sparkle, and tauri-test's
         # own re-run of it is the idempotent no-op.
         run: make -C desktop tauri-test
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
       # The craze cells run on the mac client too (plan 025 §3.5), against the
       # pinned craze binaries built for darwin on this runner; the action
       # exports SHED_CRAZE_BIN_DIR and SHED_CRAZE_REQUIRE=1 for the steps below.
@@ -957,9 +957,9 @@ jobs:
     if: ${{ needs.changes.outputs.docs == 'true' || needs.changes.outputs.ci == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # setup-uv publishes no moving major tag -- v9 does not resolve.
-      - uses: astral-sh/setup-uv@v9.0.0
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv python install 3.13
       - run: uv sync --locked --group docs
       - run: uv run --locked zensical build --strict
