@@ -81,47 +81,63 @@ elif [ "$go_sdk" != "$go_want" ]; then
 fi
 
 # setup_go_steps FILE: one line per `uses: actions/setup-go@...` step in
-# FILE: `LINE GO_VERSION_FILE HAS_GO_VERSION`, where GO_VERSION_FILE is the
-# step's go-version-file (unquoted, `-` when it has none) and HAS_GO_VERSION
-# is 1 when it names a go-version. A step's keys are read until the next
-# `uses:` or the next step (`- key:`).
+# FILE, tab-separated: `LINE HAS_GO_VERSION GO_VERSION_FILE`, where
+# HAS_GO_VERSION is 1 when the step names a go-version and GO_VERSION_FILE
+# is the step's go-version-file (`-` when it has none or it is empty), last
+# so that whitespace inside it stays in it. A key is matched bare, double- or
+# single-quoted, with or without a leading `- `. A value is the rest of its
+# line, less a trailing ` # comment`, trailing whitespace and one pair of
+# surrounding quotes. A step's keys are read until the next `uses:` or the
+# next step (`- key:`).
 setup_go_steps() {
-	awk '
-		function flush() { if (in_step) print line, (vfile == "" ? "-" : vfile), hasver; in_step = 0 }
-		/^[[:space:]]*(-[[:space:]]+)?uses:/ {
+	awk -v sq="'" '
+		function key(k) { return "^[[:space:]]*(-[[:space:]]+)?(\"" k "\"|" sq k sq "|" k ")[[:space:]]*:([[:space:]]|$)" }
+		function value(re,   v) {
+			match($0, re)
+			v = substr($0, RSTART + RLENGTH)
+			sub(/^[[:space:]]+/, "", v)
+			sub(/[[:space:]]+#.*$/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2 && ((v ~ /^".*"$/) || (substr(v, 1, 1) == sq && substr(v, length(v), 1) == sq)))
+				v = substr(v, 2, length(v) - 2)
+			return v
+		}
+		function flush() { if (in_step) printf "%s\t%s\t%s\n", line, hasver, (vfile == "" ? "-" : vfile); in_step = 0 }
+		BEGIN {
+			uses_re = key("uses"); ver_re = key("go-version"); file_re = key("go-version-file")
+			step_re = "^[[:space:]]*-[[:space:]]+[\"" sq "]?[A-Za-z_-]+[\"" sq "]?[[:space:]]*:([[:space:]]|$)"
+		}
+		$0 ~ uses_re {
 			flush()
-			if ($0 ~ /uses:[[:space:]]*["'"'"']?actions\/setup-go@/) { in_step = 1; line = NR; vfile = ""; hasver = 0 }
+			v = value(uses_re)
+			if (index(v, "actions/setup-go@") == 1) { in_step = 1; line = NR; vfile = ""; hasver = 0 }
 			next
 		}
-		in_step && /^[[:space:]]*-[[:space:]]+[A-Za-z_-]+:/ { flush(); next }
-		in_step && /^[[:space:]]*go-version-file:/ {
-			v = $0
-			sub(/^[[:space:]]*go-version-file:[[:space:]]*/, "", v)
-			sub(/[[:space:]]+#.*$/, "", v)
-			gsub(/["'"'"']/, "", v)
-			sub(/[[:space:]]+$/, "", v)
-			vfile = v
-		}
-		in_step && /^[[:space:]]*go-version:/ { hasver = 1 }
+		in_step && $0 ~ step_re { flush(); next }
+		in_step && $0 ~ file_re { vfile = value(file_re) }
+		in_step && $0 ~ ver_re { hasver = 1 }
 		END { flush() }
 	' "$1"
 }
 
-# check_setup_go FILE WANT: every setup-go step in FILE reads WANT and names
-# no go-version of its own; adds the steps it read to setup_go_count. (Not
-# run in a command substitution: note must set fail in this shell.)
+# check_setup_go FILE WANT: every setup-go step in FILE reads exactly WANT
+# and names no go-version of its own; adds the steps it read to
+# setup_go_count. (Not run in a command substitution: note must set fail in
+# this shell.)
 setup_go_count=0
 check_setup_go() {
 	local file="$1" want="$2" line vfile hasver
-	while read -r line vfile hasver; do
+	while IFS=$'\t' read -r line hasver vfile; do
 		[ -n "$line" ] || continue
 		setup_go_count=$((setup_go_count + 1))
 		if [ "$hasver" = 1 ]; then
 			note "$file:$line: setup-go names a go-version; use go-version-file: $want"
 		fi
-		if [ "$vfile" != "$want" ]; then
-			note "$file:$line: setup-go reads go-version-file ${vfile}, want $want"
-		fi
+		case "$vfile" in
+		*[[:space:]]*) note "$file:$line: setup-go go-version-file \"$vfile\" has whitespace, want $want" ;;
+		"$want") ;;
+		*) note "$file:$line: setup-go reads go-version-file ${vfile}, want $want" ;;
+		esac
 	done <<<"$(setup_go_steps "$file")"
 }
 
@@ -145,7 +161,8 @@ for file in .github/actions/*/action.yml .github/actions/*/action.yaml; do
 	check_setup_go "$file" "$want"
 done
 
-if grep -nE '^[[:space:]]*go-version:' .github/workflows/*.yml .github/workflows/*.yaml >&2; then
+if grep -nE '^[[:space:]]*(-[[:space:]]+)?("go-version"|'"'"'go-version'"'"'|go-version)[[:space:]]*:([[:space:]]|$)' \
+	.github/workflows/*.yml .github/workflows/*.yaml >&2; then
 	note "a workflow names its own go-version; use go-version-file: go.mod"
 fi
 
