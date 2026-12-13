@@ -829,6 +829,7 @@ func TestConfinedXattrsRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := recordXattrs(t, p)
+			rootBefore := recordXattrs(t, hostDir) // a host label (security.selinux) may be there already
 			_, root := confinedRoot(t, hostDir, ro, 0, 0)
 			wantChange := linux.EOPNOTSUPP
 			if ro {
@@ -866,8 +867,8 @@ func TestConfinedXattrsRefused(t *testing.T) {
 			if after := recordXattrs(t, p); !reflect.DeepEqual(after, before) {
 				t.Errorf("host xattrs of f changed: %v -> %v", before, after)
 			}
-			if after := recordXattrs(t, hostDir); len(after) != 0 {
-				t.Errorf("the export's root has xattrs %v, want none", after)
+			if after := recordXattrs(t, hostDir); !reflect.DeepEqual(after, rootBefore) {
+				t.Errorf("host xattrs of the export's root changed: %v -> %v", rootBefore, after)
 			}
 		})
 	}
@@ -1457,6 +1458,31 @@ func p9ReaddirBoundedName(i int) string {
 	return fmt.Sprintf("entry-%05d-%s", i, strings.Repeat("n", 48))
 }
 
+// p9ReaddirLinksPerInode bounds the hard links any one fixture inode gets:
+// btrfs without extref holds far fewer same-directory links to one inode
+// than a big listing has names.
+const p9ReaddirLinksPerInode = 500
+
+// makeP9ReaddirFixture fills dir (which exists and starts empty) with n
+// p9ReaddirBoundedName entries: hard links to empty files made beside dir,
+// at most p9ReaddirLinksPerInode names to an inode.
+func makeP9ReaddirFixture(t *testing.T, dir string, n int) {
+	t.Helper()
+	parent := filepath.Dir(dir)
+	var src string
+	for i := 0; i < n; i++ {
+		if i%p9ReaddirLinksPerInode == 0 {
+			src = filepath.Join(parent, fmt.Sprintf("src-%03d", i/p9ReaddirLinksPerInode))
+			if err := os.WriteFile(src, nil, 0o644); err != nil {
+				t.Fatalf("readdir fixture: %v", err)
+			}
+		}
+		if err := os.Link(src, filepath.Join(dir, p9ReaddirBoundedName(i))); err != nil {
+			t.Fatalf("readdir fixture: %v", err)
+		}
+	}
+}
+
 // One Readdir page of a huge directory does work for that page only: a
 // 20,000-entry directory's first 4 KiB page reads a batch or two of entries
 // and fstatats about as many as it returns, never the whole directory. The
@@ -1474,14 +1500,7 @@ func TestConfinedReaddirPageIsBounded(t *testing.T) {
 	if err := os.Mkdir(big, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	src := filepath.Join(hostDir, "src")
-	writeHostFile(t, src, "", 0o644)
-	for i := 0; i < n; i++ {
-		// Hard links: 20,000 names at the cost of one inode.
-		if err := os.Link(src, filepath.Join(big, p9ReaddirBoundedName(i))); err != nil {
-			t.Fatal(err)
-		}
-	}
+	makeP9ReaddirFixture(t, big, n)
 	_, root := confinedRoot(t, hostDir, false, 0, 0)
 	d := walkConfined(t, root, "big")
 	if _, _, err := d.Open(p9.ReadOnly); err != nil {
@@ -1631,10 +1650,12 @@ func TestParseKernelRelease(t *testing.T) {
 		{"6", 0, 0, false},
 		{"x.y", 0, 0, false},
 	} {
-		major, minor, ok := parseKernelRelease(tc.rel)
-		if major != tc.major || minor != tc.minor || ok != tc.ok {
-			t.Errorf("parseKernelRelease(%q) = %d, %d, %v; want %d, %d, %v", tc.rel, major, minor, ok, tc.major, tc.minor, tc.ok)
-		}
+		t.Run(tc.rel, func(t *testing.T) {
+			major, minor, ok := parseKernelRelease(tc.rel)
+			if major != tc.major || minor != tc.minor || ok != tc.ok {
+				t.Errorf("parseKernelRelease(%q) = %d, %d, %v; want %d, %d, %v", tc.rel, major, minor, ok, tc.major, tc.minor, tc.ok)
+			}
+		})
 	}
 }
 
