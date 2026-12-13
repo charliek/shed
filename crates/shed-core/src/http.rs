@@ -2346,7 +2346,7 @@ mod tests {
                 .unwrap_err(),
             SourceError::Shed(ShedError::Config(_))
         ));
-        moved.assert_hits_async(1).await;
+        moved.assert_calls_async(1).await;
     }
 
     /// A malformed id is refused before anything is sent.
@@ -2355,7 +2355,7 @@ mod tests {
         let server = MockServer::start_async().await;
         let any = server
             .mock_async(|w, t| {
-                w.path_contains("/api/");
+                w.path_includes("/api/");
                 t.status(200);
             })
             .await;
@@ -2366,7 +2366,7 @@ mod tests {
                 "{bad:?}: {e:?}"
             );
         }
-        any.assert_hits_async(0).await;
+        any.assert_calls_async(0).await;
     }
 
     /// A scripted HTTP/1.1 server on a raw socket, for the answers httpmock cannot give
@@ -3485,7 +3485,7 @@ mod tests {
             .await
             .unwrap();
         encoded.assert_async().await; // the encoded single segment was sent
-        assert_eq!(victim.hits_async().await, 0, "traversal must not escape");
+        assert_eq!(victim.calls_async().await, 0, "traversal must not escape");
     }
 
     #[tokio::test]
@@ -3732,7 +3732,7 @@ mod tests {
             };
             client(&server).create_shed(&req, sink.as_ref()).await;
             assert_eq!(sink.snapshot().error.as_deref(), Some(want), "{info:?}");
-            assert_eq!(info_mock.hits_async().await, 1);
+            assert_eq!(info_mock.calls_async().await, 1);
         }
         // A refusal with fixed words does not ask.
         let server = MockServer::start_async().await;
@@ -3755,7 +3755,7 @@ mod tests {
             .create_shed(&CreateShedRequest::default(), sink.as_ref())
             .await;
         assert!(sink.snapshot().error.is_some());
-        assert_eq!(info_mock.hits_async().await, 0);
+        assert_eq!(info_mock.calls_async().await, 0);
     }
 
     /// A scripted server that records each request's body: each entry answers one

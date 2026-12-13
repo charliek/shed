@@ -1418,7 +1418,7 @@ mod tests {
             );
             backend.host_clients()[0].1.list_sheds().await.unwrap();
         }
-        assert_eq!(sheds.hits_async().await, 2);
+        assert_eq!(sheds.calls_async().await, 2);
         assert_eq!(
             counting.0.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -1475,7 +1475,7 @@ mod tests {
         );
 
         assert_eq!(
-            sheds.hits_async().await,
+            sheds.calls_async().await,
             2,
             "no refused entry sent anything"
         );
@@ -1509,7 +1509,7 @@ mod tests {
             let got = backend.host_clients()[0].1.list_sheds().await;
             assert_eq!(got.is_ok(), sent, "{mode:?}: {got:?}");
         }
-        assert_eq!(sheds.hits_async().await, 2);
+        assert_eq!(sheds.calls_async().await, 2);
     }
 
     /// Plan 047 U2: SSH is refused for an entry in no mode this client uses, as HTTP
@@ -1656,7 +1656,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(any.hits_async().await, 0, "nothing was sent");
+        assert_eq!(any.calls_async().await, 0, "nothing was sent");
     }
 
     /// P-b in `terminal.preview`: the entry's key goes on the ssh line exactly
@@ -2128,7 +2128,7 @@ mod tests {
         assert!(b.supported && b.busy, "{b:?}");
         assert!(b.error.is_none() && b.source.is_none(), "{b:?}");
         busy_asks
-            .assert_hits_async(shed_core::http::SOURCE_BUSY_ATTEMPTS)
+            .assert_calls_async(shed_core::http::SOURCE_BUSY_ATTEMPTS)
             .await;
         assert!(!row("pinning").busy && !row("refusing").busy && !row("down").busy);
 
@@ -2238,7 +2238,7 @@ mod tests {
         let b = MockServer::start_async().await;
         let untouched = b
             .mock_async(|w, t| {
-                w.path_contains("/api/");
+                w.path_includes("/api/");
                 t.status(200);
             })
             .await;
@@ -2248,7 +2248,7 @@ mod tests {
         ]);
         let row = backend.source_use("a", THIS_ID).await.unwrap();
         moved.assert_async().await;
-        untouched.assert_hits_async(0).await;
+        untouched.assert_calls_async(0).await;
         assert_eq!(row.host, "a");
         assert!(row.this_machine && row.connected);
         assert_eq!(row.source.unwrap().name, "box");
@@ -2466,7 +2466,7 @@ mod tests {
         let b = MockServer::start_async().await;
         let untouched = b
             .mock_async(|w, t| {
-                w.path_contains("/api/");
+                w.path_includes("/api/");
                 t.status(200);
             })
             .await;
@@ -2476,7 +2476,7 @@ mod tests {
         ]);
         let got = backend.source_unbind("a").await.unwrap();
         unbound.assert_async().await;
-        untouched.assert_hits_async(0).await;
+        untouched.assert_calls_async(0).await;
         assert!(got.unbound);
         assert_eq!(got.forgotten_machines, 2);
         assert_eq!(got.previous.unwrap().id, THIS_ID);
@@ -2578,11 +2578,11 @@ mod tests {
                 "{hours}"
             );
         }
-        assert_eq!(any.hits_async().await, 0, "nothing was sent");
+        assert_eq!(any.calls_async().await, 0, "nothing was sent");
         for hours in [1, MAX_EXTEND_HOURS] {
             backend.extend(None, "widgets", hours).await.unwrap();
         }
-        assert_eq!(any.hits_async().await, 2);
+        assert_eq!(any.calls_async().await, 2);
     }
 
     #[tokio::test]
@@ -2593,7 +2593,7 @@ mod tests {
             .mock_async(|w, t| {
                 w.method(POST)
                     .path("/api/sheds/widgets/extend")
-                    .body_contains(r#""hours":6"#);
+                    .body_includes(r#""hours":6"#);
                 t.status(200).body(CLOUD_EXTEND);
             })
             .await;
@@ -2601,7 +2601,7 @@ mod tests {
             .mock_async(|w, t| {
                 w.method(POST)
                     .path("/api/sheds/widgets/extend")
-                    .body_contains(r#""hours":720"#);
+                    .body_includes(r#""hours":720"#);
                 t.status(409)
                     .body(include_str!("../../fixtures/cloud/extend-at-cap.json"));
             })
@@ -2710,7 +2710,7 @@ mod tests {
             crate::CloudFailure::from_api(&e).words,
             crate::cloud::EXTEND_UNKNOWN_WORDS
         );
-        assert_eq!(down.hits_async().await, shed_core::http::EXTEND_ATTEMPTS);
+        assert_eq!(down.calls_async().await, shed_core::http::EXTEND_ATTEMPTS);
         assert_eq!(backend.unresolved_extend("cloud-a", "widgets"), Some(6));
 
         // Any extend now, the same hours too: refused here, unsent.
@@ -2728,7 +2728,7 @@ mod tests {
                 crate::cloud::EXTEND_PENDING_WORDS
             );
         }
-        assert_eq!(down.hits_async().await, shed_core::http::EXTEND_ATTEMPTS);
+        assert_eq!(down.calls_async().await, shed_core::http::EXTEND_ATTEMPTS);
 
         // A listing with the lease still at its old end, too soon: kept, and the
         // row says so.
@@ -2754,7 +2754,7 @@ mod tests {
         // Settled: the next extend is sent, under a new request id.
         backend.extend(None, "widgets", 12).await.unwrap_err();
         assert_eq!(
-            down.hits_async().await,
+            down.calls_async().await,
             2 * shed_core::http::EXTEND_ATTEMPTS
         );
     }
@@ -2866,8 +2866,8 @@ mod tests {
             (e.status, e.code.as_str()),
             (None, crate::cloud::EXTEND_PENDING)
         );
-        assert_eq!(doc.hits_async().await, 1, "the second read nothing");
-        assert_eq!(post.hits_async().await, 1, "and sent nothing");
+        assert_eq!(doc.calls_async().await, 1, "the second read nothing");
+        assert_eq!(post.calls_async().await, 1, "and sent nothing");
         assert!(!backend.extends.in_flight("cloud-a", "widgets"));
     }
 
@@ -2904,7 +2904,7 @@ mod tests {
         });
         assert_eq!(e.unwrap_err().code, crate::cloud::EXTEND_UNKNOWN);
         assert!(r.sheds.is_empty() && r.host_errors.is_empty());
-        assert_eq!(held.hits_async().await, 1);
+        assert_eq!(held.calls_async().await, 1);
         assert_eq!(
             backend.unresolved_extend("cloud-a", "widgets"),
             Some(6),
@@ -2950,11 +2950,11 @@ mod tests {
         .await;
         assert!(dropped.is_err(), "dropped during the read");
         assert!(!backend.extends.in_flight("cloud-a", "widgets"));
-        assert_eq!(post.hits_async().await, 0);
+        assert_eq!(post.calls_async().await, 0);
         slow_doc.delete_async().await;
         shed_doc(&server).await;
         backend.extend(None, "widgets", 6).await.unwrap();
-        assert_eq!(post.hits_async().await, 1);
+        assert_eq!(post.calls_async().await, 1);
 
         // Dropped while being sent: unknown, and the shed's extends refused unsent.
         post.delete_async().await;
@@ -2975,7 +2975,7 @@ mod tests {
         assert_eq!(backend.unresolved_extend("cloud-a", "widgets"), Some(12));
         let e = backend.extend(None, "widgets", 6).await.unwrap_err();
         assert_eq!(e.code, crate::cloud::EXTEND_PENDING);
-        assert_eq!(slow_post.hits_async().await, 1);
+        assert_eq!(slow_post.calls_async().await, 1);
     }
 
     /// An answer (a refusal too) keeps nothing, and a read that fails before the
@@ -2998,7 +2998,7 @@ mod tests {
         assert!(!backend.extends.in_flight("cloud-a", "widgets"));
         let e = backend.extend(None, "widgets", 6).await.unwrap_err();
         assert_eq!(e.code, "LEASE_AT_CAP");
-        assert_eq!(post.hits_async().await, 2);
+        assert_eq!(post.calls_async().await, 2);
         doc.delete_async().await;
         server
             .mock_async(|w, t| {
@@ -3009,7 +3009,7 @@ mod tests {
             .await;
         let e = backend.extend(None, "widgets", 6).await.unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (Some(404), "SHED_NOT_FOUND"));
-        assert_eq!(post.hits_async().await, 2, "nothing was sent");
+        assert_eq!(post.calls_async().await, 2, "nothing was sent");
     }
 
     #[tokio::test]
@@ -3073,8 +3073,8 @@ mod tests {
             );
             assert!(!r.features.contains_key("local"));
         }
-        assert_eq!(cloud_info.hits_async().await, 2, "read on each refresh");
-        assert_eq!(local_info.hits_async().await, 0);
+        assert_eq!(cloud_info.calls_async().await, 2, "read on each refresh");
+        assert_eq!(local_info.calls_async().await, 0);
     }
 
     /// A server whose features cannot be read is left out (its rows offer no
@@ -3098,6 +3098,6 @@ mod tests {
         for _ in 0..2 {
             assert!(backend.refresh().await.features.is_empty());
         }
-        assert_eq!(info.hits_async().await, 2);
+        assert_eq!(info.calls_async().await, 2);
     }
 }
