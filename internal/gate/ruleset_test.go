@@ -333,3 +333,23 @@ func TestVersionOnePolicyIsRefused(t *testing.T) {
 		t.Fatal("a shed whose policy was refused was answered")
 	}
 }
+
+// ruleSets agrees with verdictFor where verdictFor refuses whatever the
+// rules: plaintext HTTP to port 443 names no set, though a plain entry
+// covers the host there.
+func TestRuleSetsFollowVerdictForOnPlaintext443(t *testing.T) {
+	raw := setsPolicy(t, false, ruleSetNames, inSets(policy.Entry{Host: "plain.example.test"}, 0))
+	pol, err := policy.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := verdictFor(pol, "plain.example.test", policy.TerminatedPort, ProtoHTTP); v != VerdictDeny {
+		t.Fatalf("verdictFor plaintext 443: %s", v)
+	}
+	if got := ruleSets(pol, "plain.example.test", policy.TerminatedPort, ProtoHTTP); got != "" {
+		t.Errorf("ruleSets plaintext 443 = %q, want none", got)
+	}
+	if got := ruleSets(pol, "plain.example.test", 80, ProtoHTTP); got != "alpha" {
+		t.Errorf("ruleSets plaintext 80 = %q, want alpha", got)
+	}
+}

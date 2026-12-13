@@ -233,6 +233,9 @@ func ruleSets(pol *policy.Policy, host string, port int, proto string) string {
 	case ProtoDNS:
 		m = pol.NameAllowedSets(host)
 	case ProtoHTTP:
+		if port == policy.TerminatedPort {
+			return "" // verdictFor refuses plaintext to 443 whatever the rules
+		}
 		m = pol.MatchPlainSets(host, port)
 	default:
 		m = pol.MatchSets(host, port)
