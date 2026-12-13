@@ -31,6 +31,17 @@ Each `--add-dir` mounts another host directory at `/home/shed/<basename>` as a
 sibling. No two mounted directories may share a basename, dotfile basenames are
 rejected, and `--local-dir`/`--add-dir` are mutually exclusive with `--repo`.
 
+The `shed` CLI makes the path absolute and cleans it before sending. The server
+then refuses a path that contains a symbolic link at create, naming the link
+(recreate the shed with the real path in `--local-dir` or `--add-dir`); a
+direct API caller's relative path is refused (`local_dir "<path>" must be an
+absolute path`), as is one with a `.` or `..` component. A shed created earlier
+whose recorded path passes through a symbolic link fails to start. Serving host
+directories needs Linux 5.6 or newer (`openat2`); without it a project
+directory fails create and start, and `shed-server doctor` reports `openat2` as
+`FAIL`. See
+[Security › Host directories](security.md#host-directories-on-firecracker).
+
 ### Starting and Stopping
 
 ```bash
@@ -70,7 +81,9 @@ A shed gets the mounts configured under the `mounts:` section of `server.yaml` t
 
 The legacy `credentials:` key is still honored as a fallback when `mounts:` is absent.
 
-Read-only mounts (`readonly: true`) are enforced as read-only at the mount level. Writable mounts (`readonly: false`) reflect changes immediately in both directions.
+The config loader expands `~`, cleans the `source` and refuses a non-absolute source or an existing non-directory. The server then opens the cleaned path without following links: a mount whose `source` later goes missing, gains a symbolic link or stops being a directory is skipped and logged (a symbolic link is also warned about at start and failed by `shed-server doctor`). Write the real absolute path.
+
+Read-only mounts (`readonly: true`) are enforced by the host server as well as by the guest mount: every change answers `EROFS`. Writable mounts (`readonly: false`) reflect changes immediately in both directions.
 
 ### Verifying Mounts
 
