@@ -742,7 +742,7 @@ PNGs vanish. Assign first, then run:
 make -C desktop tauri-ui-build
 docker build -t shed-tauri-linux:latest - < desktop/Dockerfile.tauri-linux
 ROOT="$PWD"; HOST_OUT=/tmp/shed-shots; mkdir -p "$HOST_OUT"
-docker run --rm -v "$ROOT:/repo:ro" -v "$HOST_OUT:/out" \
+docker run --rm --init -v "$ROOT:/repo:ro" -v "$HOST_OUT:/out" \
   -v shed-tauri-linux-cargo:/usr/local/cargo/registry \
   -v shed-tauri-linux-target:/target -e CARGO_TARGET_DIR=/target \
   -e UV_PROJECT_ENVIRONMENT=/tmp/uv-venv \
@@ -778,8 +778,8 @@ Four rough edges from plan 050's UI-stack screenshots:
   never the modified one; point `SHED_TAURI_BIN` at the variant for that shot only.
 
 And one from the React 19 move, for any cell: since React 19, passive effects and
-their cleanups run after a paint (25-55 ms on WebKitGTK under Xvfb, much less in the
-Mac's WKWebView), so a harness report cleared in a `useEffect` cleanup outlives its
+their cleanups can run after a paint (25-55 ms observed on WebKitGTK under Xvfb, much
+less in the Mac's WKWebView), so a harness report cleared in a `useEffect` cleanup outlives its
 DOM. Clear reports in a `useLayoutEffect` cleanup; a cell that passes on the Mac but
 fails on Linux right after a close and reopen is the first suspect.
 
