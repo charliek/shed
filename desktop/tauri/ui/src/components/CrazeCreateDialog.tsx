@@ -31,7 +31,7 @@
  * (`ui.fill_craze_create` / `ui.submit_craze_create` / `ui.choose_craze_mode`
  * / `ui.resume_saved`, test mode only) and its own report
  * (`craze_create.dump`), read back off its DOM. */
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { RotateCw, Sparkles } from "lucide-react";
 
 import { DialogShell, Field, Scrim, Segmented, dialogBtnSecondary, dialogInput, useEscClose } from "@/components/dialog";
@@ -323,7 +323,8 @@ export function CrazeCreateDialog({
       rendered: renderedText("[data-craze-create]"),
     });
   }, [shape]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportCrazeCreate(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportCrazeCreate(null), []);
 
   return (
     <Scrim onClose={onClose} mark="craze-create">

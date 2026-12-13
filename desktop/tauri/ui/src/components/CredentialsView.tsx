@@ -25,7 +25,7 @@
    `ui.fill_check` (fills Check's own controls) and `ui.press_check` (presses Check or
    Details). Read back through `credentials.dump`, built off the rendered
    nodes (a command's arguments redacted). */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, X } from "lucide-react";
 import { PageHead, RefreshHeadButton } from "@/components/primitives";
 import { Select, Segmented, Switch } from "@/components/dialog";
@@ -817,7 +817,8 @@ export function CredentialsView({ sources, sheds, shown }: {
     lastReport.current = json;
     reportCredentials(report);
   }, [reportKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportCredentials(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportCredentials(null), []);
 
   const fileError = settings?.error ?? null;
   // The settings as read now say whether plugins are off (the describe that drew the

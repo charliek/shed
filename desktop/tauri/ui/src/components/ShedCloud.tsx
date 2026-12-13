@@ -9,7 +9,7 @@
    `ui.press_delete_confirm`, each acting on the control this file rendered, and read
    back through `dashboard.dump`'s `cloud` (what each part rendered, off its own
    nodes). */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Clock, Trash2 } from "lucide-react";
 import { Scrim, DialogShell, dialogBtnSecondary, useEscClose } from "@/components/dialog";
 import { extendShed, fetchCloudUsage, inTauri, reportShedCloud, type Shed } from "@/lib/bridge";
@@ -153,15 +153,13 @@ export function ShedCloudDetail({ shed, row, run, onExtend }: {
   const result = unknownSettled ? null : (run?.result ?? null);
   const customValue = customHours(custom, row.extend_max_h);
   // A new successful extend clears the custom field; one this detail mounted after
-  // does not.
-  const seenSeq = useRef(run?.seq ?? 0);
-  useEffect(() => {
-    const seq = run?.seq ?? 0;
-    if (seq !== seenSeq.current) {
-      seenSeq.current = seq;
-      if (run?.result?.ok) setCustom("");
-    }
-  }, [run?.seq, run?.result?.ok]);
+  // does not. Adjusted during the render that brings the result, so the result and
+  // the cleared field are one commit (an effect would clear it a paint later).
+  const [seenSeq, setSeenSeq] = useState(run?.seq ?? 0);
+  if ((run?.seq ?? 0) !== seenSeq) {
+    setSeenSeq(run?.seq ?? 0);
+    if (run?.result?.ok) setCustom("");
+  }
 
   const extend = (hours: number) => {
     if (busy || !row.actions.extend) return;
@@ -240,7 +238,8 @@ export function ShedCloudDetail({ shed, row, run, onExtend }: {
       doors,
     });
   }, [key, shed.host, shed.name]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportShedCloud("shed_cloud", null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportShedCloud("shed_cloud", null), []);
 
   const leaseEnd = row.expires_words ? `${row.expires_words} (${row.lease_words})` : row.lease_words;
   return (
@@ -446,7 +445,7 @@ export function useReportCloudUsage(usage: ReadonlyMap<string, string>) {
       })),
     );
   }, [key]);
-  useEffect(() => () => reportShedCloud("cloud_usage", null), []);
+  useLayoutEffect(() => () => reportShedCloud("cloud_usage", null), []);
 }
 
 /** The words Delete asks with on a cloud row. */
@@ -497,7 +496,7 @@ export function CloudDeleteConfirm({ shed, busy, error, onCancel, onConfirm }: {
       error: el?.querySelector("[data-delete-error]")?.textContent ?? null,
     });
   }, [shed.host, shed.name, busy, error]);
-  useEffect(() => () => reportShedCloud("cloud_delete", null), []);
+  useLayoutEffect(() => () => reportShedCloud("cloud_delete", null), []);
   return (
     <Scrim onClose={onCancel} mark="cloud-delete">
       <div ref={root}>

@@ -742,7 +742,7 @@ PNGs vanish. Assign first, then run:
 make -C desktop tauri-ui-build
 docker build -t shed-tauri-linux:latest - < desktop/Dockerfile.tauri-linux
 ROOT="$PWD"; HOST_OUT=/tmp/shed-shots; mkdir -p "$HOST_OUT"
-docker run --rm -v "$ROOT:/repo:ro" -v "$HOST_OUT:/out" \
+docker run --rm --init -v "$ROOT:/repo:ro" -v "$HOST_OUT:/out" \
   -v shed-tauri-linux-cargo:/usr/local/cargo/registry \
   -v shed-tauri-linux-target:/target -e CARGO_TARGET_DIR=/target \
   -e UV_PROJECT_ENVIRONMENT=/tmp/uv-venv \
@@ -756,6 +756,32 @@ docker run --rm -v "$ROOT:/repo:ro" -v "$HOST_OUT:/out" \
     cd /work/desktop && xvfb-run -a --server-args="-screen 0 1400x900x24" \
       uv run --group test python /out/driver.py'
 ```
+
+Four rough edges from plan 050's UI-stack screenshots:
+
+- **Check for a running container by volume before you start one**:
+  `docker ps --filter volume=shed-tauri-linux-target`. An
+  `ancestor=shed-tauri-linux:latest` filter misses a container started before the
+  tag was rebuilt (it runs an older image ID), and two builds on one target volume
+  collide.
+- **Pass `--init` to `docker run`.** `xvfb-run` as PID 1 can hang at exit waiting
+  for Xvfb, so the container never finishes.
+- **Capture until the frames settle** (e.g. three identical captures in a row, then
+  keep the last). A single capture catches rows fading in and toggles mid-animation:
+  two runs of one build differed by ~190k pixels.
+- **Linux has no popover window**, so `popover.html` cannot be shot as is. In the
+  container's own `/work` copy (never the read-only mount), copy `dist/popover.html`
+  over `dist/index.html`, edit `tauri.conf.json` so the main window's label is
+  `popover` (a report is keyed by window label, and `tray.dump` reads the `popover`
+  one) at 320x640, and build with `CARGO_TARGET_DIR` set to a separate dir under
+  `/target` (e.g. `/target/<name>`). The render gate's `/target/debug` binary is then
+  never the modified one; point `SHED_TAURI_BIN` at the variant for that shot only.
+
+And one from the React 19 move, for any cell: since React 19, passive effects and
+their cleanups can run after a paint (25-55 ms observed on WebKitGTK under Xvfb, much
+less in the Mac's WKWebView), so a harness report cleared in a `useEffect` cleanup outlives its
+DOM. Clear reports in a `useLayoutEffect` cleanup; a cell that passes on the Mac but
+fails on Linux right after a close and reopen is the first suspect.
 
 The driver is a Python script that:
 

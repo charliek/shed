@@ -30,7 +30,7 @@
      that level. An ACP session's models carry none.
    * **It reports what it rendered** (`reportLaneSettings` →
      `lane_settings.dump`), `null` when closed. */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, X } from "lucide-react";
 import {
   changeFor, choiceName, markText, pressSends, rowNamed, secondaryLine, settingsChip, settle, sheetRows, shownMark,
@@ -188,7 +188,8 @@ export function LaneSettingsSheet({
   useEffect(() => {
     reportLaneSettings(last.current);
   }, [reported]);
-  useEffect(() => () => reportLaneSettings(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportLaneSettings(null), []);
 
   return (
     <section

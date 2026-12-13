@@ -3,7 +3,7 @@
  * the settle toast. Rendering only — the data (`RoostCardState`, the copy
  * helpers) lives in `@/lib/roost`; this file is the one place that turns it
  * into DOM, so the six-row matrix is read off the wire everywhere it appears. */
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { Download, RefreshCw, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Scrim, DialogShell, dialogBtnSecondary } from "@/components/dialog";
@@ -108,7 +108,8 @@ export function RoostConsentDialog({
   useEffect(() => {
     reportRoostConsent({ ...JSON.parse(key), rendered: renderedText(CONSENT_MARK) });
   }, [key]);
-  useEffect(() => () => reportRoostConsent(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportRoostConsent(null), []);
   return (
     <Scrim onClose={onCancel} mark="roost-consent">
       <DialogShell icon={Download} title={`${copy.action} roost-session`} sub={copy.what} onClose={onCancel} width={520} alert>
@@ -149,7 +150,7 @@ export function Toast({ toast, onDismiss }: { toast: RoostToast; onDismiss: () =
   useEffect(() => {
     reportToast({ ...(JSON.parse(key) as RoostToast), rendered: renderedText(TOAST_MARK) });
   }, [key]);
-  useEffect(() => () => reportToast(null), []);
+  useLayoutEffect(() => () => reportToast(null), []);
   return (
     <div
       data-toast=""

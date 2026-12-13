@@ -120,7 +120,7 @@ function focusInto(el: HTMLElement) {
   target?.focus({ preventScroll: true });
 }
 
-function useDialogFocus(card: React.RefObject<HTMLDivElement>, opener: Element | null) {
+function useDialogFocus(card: React.RefObject<HTMLDivElement | null>, opener: Element | null) {
   useLayoutEffect(() => {
     const el = card.current;
     if (!el) return;

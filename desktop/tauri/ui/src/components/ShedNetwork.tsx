@@ -15,7 +15,7 @@
    older one) shows the mode from the shed's record and nothing else.
 
    Read back with `shed_network.dump`: what this section rendered, off its own nodes. */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
 import { getNetworkRefusals, getShedNetwork, inTauri, reportShedNetwork, type Shed } from "@/lib/bridge";
 import {
@@ -178,7 +178,8 @@ export function ShedNetworkDetail({ shed }: { shed: Shed }) {
       rendered: el.textContent ?? "",
     });
   }, [key, shed.host, shed.name]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportShedNetwork(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportShedNetwork(null), []);
 
   return (
     <div ref={root} className="border-t border-shed-border px-[18px] pb-4 pt-3.5" data-shed-network-detail={`${shed.host}/${shed.name}`}>
