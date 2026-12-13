@@ -1070,6 +1070,68 @@ def test_isolated_a8_connect_stalls(run, isolated_shed):
     assert got["ok"] == n, f"{got['fail']} of {n} connects failed: {got}"
 
 
+# --- the rule sets a log line names (plan 048a F8) ---------------------------------
+
+
+def logged_window(run: Run, name: str, probe: G.Probe) -> list[dict]:
+    """Run probe in the gated shed name (check: its result and its audit
+    evidence), then read the shed's log through the CLI (`shed network log
+    --json`) and keep the lines inside the probe's window: no other probe
+    runs in that shed meanwhile."""
+    start = time.time()
+    check(run, name, "gated", probe)
+    end = time.time()
+    return G.window_lines(G.log_lines(gate_log(run, name, since=start)), start, end)
+
+
+def sets_case_sets(run: Run) -> dict:
+    """The server's rule sets, holding the rule-set case's premise
+    (G.sets_case_premise_problem). The case runs only on a configured run
+    (the module skips otherwise), so a missing or different `bypass` or
+    `bypass-alt` FAILS it, saying what to render: a skip would let a build
+    whose log names no set pass the run."""
+    r = shed(run, "--json", "network", "rules")
+    assert r.returncode == 0, r.stderr
+    sets = {s["name"]: s for s in json.loads(r.stdout).get("rule_sets") or []}
+    bad = G.sets_case_premise_problem(sets, run.hosts)
+    if bad:
+        pytest.fail(f"the rule-set case cannot run on {run.server.name}: {bad}; render the suite's rule sets into "
+                    f"its config (python -m fixtures.vzgated rule-sets)", pytrace=False)
+    return sets
+
+
+def test_gated_log_lines_name_their_rule_sets(run, tripwires_live):
+    """The rule-set case, as test_network_gated.py's: in a gated shed of the bypass set and
+    G.ALT_RULES (a shed of its own, deleted at the end), read through the
+    CLI, a connection to the h2 host (the bypass set alone) names `bypass`,
+    one to the web host (the same entry in both sets) names both, comma
+    joined in name order, and the unlisted host's refusals (the TLS check's
+    deny, and the resolver's if it logs one) carry no `rule_set` member at
+    all. Every DNS line about those hosts in the windows follows the same
+    rule."""
+    sets_case_sets(run)
+    name = f"itest-vzg-sets-{uuid.uuid4().hex[:6]}"
+    problems: list[str] = []
+    try:
+        create(run, name, "gated", G.SETS_CASE_RULES)
+        cases = (
+            (probe_by_id("w-http2"), run.hosts["h2"], G.BYPASS_RULES, True),
+            (probe_by_id("w-https"), run.hosts["web"], G.rule_set_names(*G.SETS_CASE_RULES), True),
+            (probe_by_id("n-unlisted-sni"), run.hosts["unlisted"], None, True),
+            (probe_by_id("n-unlisted-https"), run.hosts["unlisted"], None, False),
+        )
+        for probe, host_name, want, need in cases:
+            lines = logged_window(run, name, probe)
+            print(f"{probe.id}: {len(lines)} line(s) of {name} in the window: "
+                  f"{[(l.get('protocol'), l.get('verdict'), l.get('host'), l.get('rule_set')) for l in lines]}")
+            problems += [f"{probe.id}: {p}" for p in
+                         G.rule_set_problems(lines, host_name, G.probe_protocols(probe), want, need=need)]
+            problems += [f"{probe.id}: {p}" for p in G.rule_set_problems(lines, host_name, ("dns",), want, need=False)]
+    finally:
+        delete(run, name)
+    assert not problems, "the log's rule sets: " + "; ".join(problems)
+
+
 # --- inside the guest (gated) -------------------------------------------------------
 
 

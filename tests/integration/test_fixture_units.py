@@ -7898,6 +7898,178 @@ def test_gated_log_lines_select_by_host_verdict_and_port():
     assert gated.log_lines({}) == [] and gated.log_lines(None) == []
 
 
+def _api_sets(hosts=None) -> dict:
+    """The suite's rendered rule sets as `shed network rules --json` lists
+    them, by name."""
+    doc = yaml.safe_load(gated.rule_sets_yaml(hosts or gated.HOSTS))
+    return {n: {"name": n, "built_in": False, "allow": s["allow"]} for n, s in doc["network"]["rule_sets"].items()}
+
+
+def test_gated_rule_set_names_sorted_once_each():
+    assert gated.SETS_CASE_RULES == ("bypass", gated.ALT_RULES) and gated.BYPASS_RULES == "bypass"
+    assert gated.rule_set_names(gated.ALT_RULES, gated.BYPASS_RULES) == "bypass,bypass-alt"
+    assert gated.rule_set_names("beta", "alpha", "beta") == "alpha,beta"
+    assert gated.rule_set_names("bypass") == "bypass"
+
+
+def test_gated_sets_case_premise_holds_for_the_rendered_sets():
+    hosts = gated.HOSTS
+    assert gated.sets_case_premise_problem(_api_sets(), hosts) is None
+    # Overridden hosts are rendered into the sets too.
+    other = gated.hosts_from_env({"SHED_GATED_HOSTS": "web=www.example.test,h2=h2.example.test"})
+    assert gated.sets_case_premise_problem(_api_sets(other), other) is None
+    for change, words in (
+        (lambda s: s.pop(gated.ALT_RULES), "no rule set"),
+        (lambda s: s[gated.ALT_RULES].update(allow=[]), f"{gated.ALT_RULES} does not list {hosts['web']}"),
+        # Not the same entry: the gate would keep two, so the case's premise is gone.
+        (lambda s: s[gated.ALT_RULES].update(allow=[{"host": hosts["web"], "ports": [443]}]), "bare entry"),
+        (lambda s: s["bypass"].update(allow=[e for e in s["bypass"]["allow"] if e != {"host": hosts["h2"]}]),
+         f"bypass does not list {hosts['h2']}"),
+        (lambda s: s[gated.ALT_RULES]["allow"].append({"host": "*.google.com"}), f"covering {hosts['h2']}"),
+        (lambda s: s[gated.ALT_RULES]["allow"].append({"host": hosts["h2"]}), f"covering {hosts['h2']}"),
+        (lambda s: s["bypass"]["allow"].append({"host": "*.org"}), f"covering {hosts['unlisted']}"),
+    ):
+        sets = _api_sets()
+        change(sets)
+        problem = gated.sets_case_premise_problem(sets, hosts)
+        assert problem and words in problem, (words, problem)
+
+
+def _line(**kw) -> dict:
+    return {"ts": "2026-12-12T10:00:00.5Z", "event": "decision", "protocol": "tls", "host": "www.google.com", **kw}
+
+
+def test_gated_rule_set_problems_allow_lines():
+    conn = ("http", "tls", "tcp")
+    ok = [_line(verdict="allow", reason="in_rules", rule_set="bypass", port=443),
+          _line(event="close", verdict="allow", reason="closed", port=443),
+          _line(protocol="dns", verdict="allow", reason="in_rules", rule_set="bypass", qtype="A"),
+          # Another host's and another protocol's lines are not this check's.
+          _line(host="example.com", verdict="allow", reason="in_rules", rule_set="bypass,bypass-alt")]
+    assert gated.rule_set_problems(ok, "www.google.com", conn, "bypass") == []
+    assert gated.rule_set_problems(ok, "www.google.com", ("dns",), "bypass") == []
+    assert gated.rule_set_problems(ok, "example.com", conn, "bypass,bypass-alt") == []
+    two = [_line(host="example.com", verdict="allow", reason="in_rules", rule_set="bypass,bypass-alt")]
+    for bad, words in (
+        ([_line(verdict="allow", reason="in_rules")], "names rule_set None"),
+        ([_line(verdict="allow", reason="in_rules", rule_set="")], "names rule_set ''"),
+        ([_line(verdict="allow", reason="in_rules", rule_set="bypass-alt")], "names rule_set 'bypass-alt'"),
+        ([_line(verdict="allow", reason="other", rule_set="bypass")], "reason 'other'"),
+        (ok + [_line(event="close", verdict="allow", reason="closed", rule_set="bypass")], "close line"),
+        ([_line(verdict="deny", reason="method_refused", rule_set="bypass")], "deny line"),
+        ([_line(host="example.com", verdict="allow", reason="in_rules", rule_set="bypass")],
+         "no http/tcp/tls allow line"),
+        ([], "no http/tcp/tls allow line"),
+    ):
+        problems = gated.rule_set_problems(bad, "www.google.com", conn, "bypass")
+        assert problems and any(words in p for p in problems), (words, problems)
+    # In name order: the reverse order is another value.
+    problems = gated.rule_set_problems([dict(two[0], rule_set="bypass-alt,bypass")], "example.com", conn,
+                                       "bypass,bypass-alt")
+    assert problems and "names rule_set 'bypass-alt,bypass'" in problems[0]
+    # need=False: no line is no problem; a wrong line still is.
+    assert gated.rule_set_problems([], "www.google.com", ("dns",), "bypass", need=False) == []
+    assert gated.rule_set_problems([_line(protocol="dns", verdict="allow", reason="in_rules")], "www.google.com",
+                                   ("dns",), "bypass", need=False)
+
+
+def test_gated_rule_set_problems_default_refusals():
+    conn = ("http", "tls", "tcp")
+    host = "www.wikipedia.org"
+    deny = _line(host=host, verdict="deny", reason="not_in_rules", port=443)
+    dns = _line(host=host, protocol="dns", verdict="deny", reason="not_in_rules", qtype="A", rcode="REFUSED")
+    assert gated.rule_set_problems([deny, dns], host, conn, None) == []
+    assert gated.rule_set_problems([deny, dns], host, ("dns",), None, need=False) == []
+    assert gated.rule_set_problems([], host, ("dns",), None, need=False) == []
+    for bad, words in (
+        # Absent, not empty: an empty member is a member.
+        ([dict(deny, rule_set="")], "carries rule_set ''"),
+        ([dict(deny, rule_set="bypass")], "carries rule_set 'bypass'"),
+        ([deny, _line(host=host, verdict="allow", reason="in_rules", rule_set="bypass")], "which no set allows"),
+        ([dict(deny, verdict="would_deny", rule_set="bypass")], "would_deny line"),
+        ([dns], "no http/tcp/tls deny (not_in_rules)"),
+        ([dict(deny, reason="blocked_address")], "no http/tcp/tls deny (not_in_rules)"),
+    ):
+        problems = gated.rule_set_problems(bad, host, conn, None)
+        assert problems and any(words in p for p in problems), (words, problems)
+    problems = gated.rule_set_problems([dict(dns, rule_set="bypass")], host, ("dns",), None, need=False)
+    assert problems and "dns deny line" in problems[0]
+
+
+# The rule-set cases' own flow (plan 048a F8 D4b), through the suites' module
+# functions with the CLI mocked: a configured run never skips the case on a
+# missing set, and the case's shed is forgotten only once it is verified gone.
+
+import test_network_gated as tng  # noqa: E402
+import test_network_gated_vz as tngv  # noqa: E402
+
+
+def _outcome(fn, *args):
+    """("skip"|"fail"|"ok", message) of fn(*args): a skip is an outcome
+    here, never this test's own skip."""
+    try:
+        fn(*args)
+    except pytest.skip.Exception as e:
+        return "skip", str(e)
+    except pytest.fail.Exception as e:
+        return "fail", str(e)
+    return "ok", None
+
+
+def _rules_cli(sets: dict):
+    """A mocked `shed` for the suites' module functions: `--json network
+    rules` answers sets (a mocked rule response); anything else is refused."""
+    doc = {"rule_sets": list(sets.values()), "default_rules": [], "audit": False}
+
+    def shed(run, *args, timeout=60):
+        assert args == ("--json", "network", "rules"), args
+        return subprocess.CompletedProcess(args, 0, json.dumps(doc), "")
+    return shed
+
+
+@pytest.mark.parametrize("mod, renderer", [(tng, "fixtures.gated"), (tngv, "fixtures.vzgated")], ids=["fc", "vz"])
+def test_gated_sets_case_fails_a_configured_run_without_its_sets(monkeypatch, mod, renderer):
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(server=SimpleNamespace(name="gtest"), hosts=dict(gated.HOSTS))
+    monkeypatch.setattr(mod, "shed", _rules_cli(_api_sets()))
+    assert _outcome(mod.sets_case_sets, run)[0] == "ok"
+    for drop in (gated.ALT_RULES, gated.BYPASS_RULES):
+        sets = _api_sets()
+        sets.pop(drop)
+        monkeypatch.setattr(mod, "shed", _rules_cli(sets))
+        kind, msg = _outcome(mod.sets_case_sets, run)
+        assert kind == "fail", (drop, kind, msg)
+        assert drop in msg and f"python -m {renderer} rule-sets" in msg and "gtest" in msg, msg
+    # A set that is there but not as rendered fails the same way.
+    sets = _api_sets()
+    sets[gated.ALT_RULES]["allow"] = []
+    monkeypatch.setattr(mod, "shed", _rules_cli(sets))
+    assert _outcome(mod.sets_case_sets, run)[0] == "fail"
+
+
+def test_gated_sets_case_shed_is_forgotten_only_once_gone():
+    from types import SimpleNamespace
+
+    # A failed delete with the shed still listed: the case fails, naming it,
+    # and the shed stays for the gate-stop case to delete.
+    run = SimpleNamespace(server=_CliServer([True], delete_rc=1, name="gtest", shed="s1"), gated_names=["g0", "s1"])
+    with pytest.raises(AssertionError) as e:
+        tng.delete_verified(run, "s1")
+    assert "CLEAN-UP FAILED" in str(e.value) and "'s1'" in str(e.value)
+    assert ("delete", "s1", "-f") in run.server.calls
+    assert run.gated_names == ["g0", "s1"]
+    # A delete that "worked" but left it listed is the same failure.
+    run = SimpleNamespace(server=_CliServer([True], delete_rc=0, name="gtest", shed="s1"), gated_names=["s1"])
+    with pytest.raises(AssertionError):
+        tng.delete_verified(run, "s1")
+    assert run.gated_names == ["s1"]
+    # Verified gone: forgotten.
+    run = SimpleNamespace(server=_CliServer([True, False], name="gtest", shed="s1"), gated_names=["g0", "s1"])
+    tng.delete_verified(run, "s1")
+    assert run.gated_names == ["g0"]
+
+
 def test_gated_batch_lines_round_trip():
     text = gated.batch_lines([("a", "tcp", ["192.0.2.1", "22", "bytes", r"SSH-2.0-x\r\n"]), ("b", "ping", ["1.1.1.1"])])
     assert text.splitlines()[0] == "a\ttcp\t192.0.2.1\t22\tbytes\tSSH-2.0-x\\r\\n"
