@@ -529,6 +529,20 @@ func TestP9Confine_OversizedFrameClosesAtItsHeader(t *testing.T) {
 			w := newConfineWorld(t)
 			srv := serveConfine(t, w.export, p9ConfineModes()[0], false)
 			c := dialP9RawMsize(t, srv.Addr(), msize)
+			// One round trip first, so the frame under test is bounded by
+			// the negotiated msize. On Tversion the library starts the next
+			// receiver (hugelgupf/p9 v0.3.0 server.go:507) before handling
+			// it, and that receiver loads cs.messageSize (server.go:487)
+			// while it is still 0, i.e. 4 MiB; the handler stores msize only
+			// afterwards (handlers.go:91). The receiver that reads a frame
+			// sent after this reply loads the negotiated msize.
+			wantErrno(t, tc.name, "Tclunk of an unused fid", c.clunk(c.fid()), syscall.EBADF)
+			// The library may also have started a receiver for the Tclunk
+			// (server.go:507); if the close below wins before that goroutine
+			// reaches pendingWg.Add (server.go:473), its Add races the
+			// Wait in stop (server.go:591) and -race fails the test. Give
+			// it a moment to start. (A library race, not shed's.)
+			time.Sleep(20 * time.Millisecond)
 			expectClosed(t, c, tc.raw, 5*time.Second)
 		})
 	}
