@@ -1,6 +1,12 @@
 [tools]
 go = "1.27.5"
 golangci-lint = "2.15.0"
+# Toolchains for the desktop UI's npm (desktop/tauri/ui) and the uv-managed
+# Python envs (docs, desktop harness, test suites). CI pins its own through
+# setup-node and setup-uv; check-tool-pins holds every workflow's
+# node-version equal to this node.
+node = "24"
+python = "3.13"
 # Release tooling, for running a goreleaser snapshot LOCALLY before trusting CI
 # (`make snapshot-server`). goreleaser is pinned to the exact version the
 # goreleaser-action pins in ci.yml / publish-images.yaml — the point of a local

@@ -3,7 +3,8 @@
 # everywhere they are pinned: .mise.toml (local runs), ci.yml (every pull
 # request) and publish-images.yaml (the release). Go has one source of truth,
 # go.mod's `go` line: every workflow reads it (go-version-file), and
-# .mise.toml must name the same version. The release job lints and
+# .mise.toml must name the same version. Node is .mise.toml's node, and
+# every setup-node step's node-version names the same. The release job lints and
 # builds with its own pins, on a tag, where a failure costs a version: v0.10.0
 # was tagged with CI green and stopped at the release job's lint step, whose
 # golangci-lint was older than CI's and could not read the Go version.
@@ -166,8 +167,45 @@ if grep -nE '^[[:space:]]*(-[[:space:]]+)?("go-version"|'"'"'go-version'"'"'|go-
 	note "a workflow names its own go-version; use go-version-file: go.mod"
 fi
 
+# Node: every setup-node step's node-version (workflows and composite
+# actions) is .mise.toml's node, so a local npm run uses what CI and the
+# release use. node_versions FILE prints `LINE<TAB>VALUE` for each
+# node-version key, the value less a trailing comment and one pair of quotes.
+node_versions() {
+	awk -v sq="'" '
+		$0 ~ "^[[:space:]]*(-[[:space:]]+)?[\"" sq "]?node-version[\"" sq "]?[[:space:]]*:([[:space:]]|$)" {
+			v = $0
+			sub(/^[^:]*:[[:space:]]*/, "", v)
+			sub(/[[:space:]]+#.*$/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2 && ((v ~ /^".*"$/) || (substr(v, 1, 1) == sq && substr(v, length(v), 1) == sq)))
+				v = substr(v, 2, length(v) - 2)
+			printf "%s\t%s\n", NR, v
+		}
+	' "$1"
+}
+node_want="$(mise_pin node)"
+node_count=0
+if [ -z "$node_want" ]; then
+	note ".mise.toml pins no node"
+else
+	for file in .github/workflows/*.yml .github/workflows/*.yaml .github/actions/*/action.yml .github/actions/*/action.yaml; do
+		[ -f "$file" ] || continue
+		while IFS=$'\t' read -r line pin; do
+			[ -n "$line" ] || continue
+			node_count=$((node_count + 1))
+			if [ "$pin" != "$node_want" ]; then
+				note "$file:$line: node-version is \"$pin\", but .mise.toml pins node $node_want"
+			fi
+		done <<<"$(node_versions "$file")"
+	done
+	if [ "$node_count" -eq 0 ]; then
+		note "no workflow names a node-version; setup-node would use a runner's Node"
+	fi
+fi
+
 if [ "$fail" -ne 0 ]; then
 	echo "check-tool-pins: move every pin together (go.mod, sdk/go.mod, .mise.toml, ci.yml, publish-images.yaml)" >&2
 	exit 1
 fi
-echo "tool pins OK: go $go_want (go-version-file in $setup_go_count setup-go steps), golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"
+echo "tool pins OK: go $go_want (go-version-file in $setup_go_count setup-go steps), golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser), node $node_want ($node_count node-version lines)"
