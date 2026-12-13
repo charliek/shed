@@ -32,6 +32,7 @@ updates:
       - /desktop
       - /firecracker
       - /initramfs
+      - /internal/remote/transport/sshlink/sshtest/sshd
       - /vz
     multi-ecosystem-group: dependencies
     patterns: ["*"]
@@ -86,6 +87,8 @@ updates:
     directories:
       - /
       - /desktop
+      - /tests/integration
+      - /tests/machine-transport
     multi-ecosystem-group: dependencies
     patterns: ["*"]
     ignore:

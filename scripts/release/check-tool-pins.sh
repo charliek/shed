@@ -3,10 +3,11 @@
 # everywhere they are pinned: .mise.toml (local runs), ci.yml (every pull
 # request) and publish-images.yaml (the release). Go has one source of truth,
 # go.mod's `go` line: every workflow reads it (go-version-file), and
-# .mise.toml must name the same version. The release job lints and
-# builds with its own pins, on a tag, where a failure costs a version: v0.10.0
-# was tagged with CI green and stopped at the release job's lint step, whose
-# golangci-lint was older than CI's and could not read the Go version.
+# .mise.toml must name the same version. Node is .mise.toml's node, and
+# every setup-node step names it as its node-version. The release job lints
+# and builds with its own pins, on a tag, where a failure costs a version:
+# v0.10.0 was tagged with CI green and stopped at the release job's lint step,
+# whose golangci-lint was older than CI's and could not read the Go version.
 #
 # Offline; awk, sed and grep only (it runs on macOS too: BSD awk, bash 3.2).
 # Exits 1 on any drift, and on a pin it cannot find: a check that compares
@@ -80,17 +81,16 @@ elif [ "$go_sdk" != "$go_want" ]; then
 	note "sdk/go.mod says go $go_sdk, but go.mod says go $go_want"
 fi
 
-# setup_go_steps FILE: one line per `uses: actions/setup-go@...` step in
-# FILE, tab-separated: `LINE HAS_GO_VERSION GO_VERSION_FILE`, where
-# HAS_GO_VERSION is 1 when the step names a go-version and GO_VERSION_FILE
-# is the step's go-version-file (`-` when it has none or it is empty), last
-# so that whitespace inside it stays in it. A key is matched bare, double- or
-# single-quoted, with or without a leading `- `. A value is the rest of its
-# line, less a trailing ` # comment`, trailing whitespace and one pair of
-# surrounding quotes. A step's keys are read until the next `uses:` or the
-# next step (`- key:`).
-setup_go_steps() {
-	awk -v sq="'" '
+# action_steps FILE ACTION FLAG_KEY VALUE_KEY: one line per `uses: ACTION@...`
+# step in FILE, tab-separated: `LINE HAS_FLAG_KEY VALUE`, where HAS_FLAG_KEY
+# is 1 when the step names FLAG_KEY and VALUE is the step's VALUE_KEY (`-`
+# when it has none or it is empty), last so that whitespace inside it stays
+# in it. A key is matched bare, double- or single-quoted, with or without a
+# leading `- `. A value is the rest of its line, less a trailing ` # comment`,
+# trailing whitespace and one pair of surrounding quotes. A step's keys are
+# read until the next `uses:` or the next step (`- key:`).
+action_steps() {
+	awk -v sq="'" -v action="$2" -v flag_key="$3" -v value_key="$4" '
 		function key(k) { return "^[[:space:]]*(-[[:space:]]+)?(\"" k "\"|" sq k sq "|" k ")[[:space:]]*:([[:space:]]|$)" }
 		function value(re,   v) {
 			match($0, re)
@@ -102,23 +102,27 @@ setup_go_steps() {
 				v = substr(v, 2, length(v) - 2)
 			return v
 		}
-		function flush() { if (in_step) printf "%s\t%s\t%s\n", line, hasver, (vfile == "" ? "-" : vfile); in_step = 0 }
+		function flush() { if (in_step) printf "%s\t%s\t%s\n", line, hasflag, (val == "" ? "-" : val); in_step = 0 }
 		BEGIN {
-			uses_re = key("uses"); ver_re = key("go-version"); file_re = key("go-version-file")
+			uses_re = key("uses"); flag_re = key(flag_key); val_re = key(value_key)
 			step_re = "^[[:space:]]*-[[:space:]]+[\"" sq "]?[A-Za-z_-]+[\"" sq "]?[[:space:]]*:([[:space:]]|$)"
 		}
 		$0 ~ uses_re {
 			flush()
 			v = value(uses_re)
-			if (index(v, "actions/setup-go@") == 1) { in_step = 1; line = NR; vfile = ""; hasver = 0 }
+			if (index(v, action "@") == 1) { in_step = 1; line = NR; val = ""; hasflag = 0 }
 			next
 		}
 		in_step && $0 ~ step_re { flush(); next }
-		in_step && $0 ~ file_re { vfile = value(file_re) }
-		in_step && $0 ~ ver_re { hasver = 1 }
+		in_step && $0 ~ val_re { val = value(val_re) }
+		in_step && $0 ~ flag_re { hasflag = 1 }
 		END { flush() }
 	' "$1"
 }
+
+# setup_go_steps FILE: action_steps for setup-go: `LINE HAS_GO_VERSION
+# GO_VERSION_FILE`.
+setup_go_steps() { action_steps "$1" actions/setup-go go-version go-version-file; }
 
 # check_setup_go FILE WANT: every setup-go step in FILE reads exactly WANT
 # and names no go-version of its own; adds the steps it read to
@@ -166,8 +170,41 @@ if grep -nE '^[[:space:]]*(-[[:space:]]+)?("go-version"|'"'"'go-version'"'"'|go-
 	note "a workflow names its own go-version; use go-version-file: go.mod"
 fi
 
+# Node: every setup-node step (workflows and composite actions) names a
+# node-version, and it is .mise.toml's node, so a local npm run uses what CI
+# and the release use. A step without one would use the runner's Node; none
+# reads a node-version-file.
+node_want="$(mise_pin node)"
+node_count=0
+check_setup_node() { # FILE
+	local file="$1" line hasfile pin
+	while IFS=$'\t' read -r line hasfile pin; do
+		[ -n "$line" ] || continue
+		node_count=$((node_count + 1))
+		if [ "$hasfile" = 1 ]; then
+			note "$file:$line: setup-node reads a node-version-file; use node-version: $node_want"
+		fi
+		if [ "$pin" = - ]; then
+			note "$file:$line: setup-node names no node-version; it would use the runner's Node, want $node_want"
+		elif [ "$pin" != "$node_want" ]; then
+			note "$file:$line: node-version is \"$pin\", but .mise.toml pins node $node_want"
+		fi
+	done <<<"$(action_steps "$file" actions/setup-node node-version-file node-version)"
+}
+if [ -z "$node_want" ]; then
+	note ".mise.toml pins no node"
+else
+	for file in .github/workflows/*.yml .github/workflows/*.yaml .github/actions/*/action.yml .github/actions/*/action.yaml; do
+		[ -f "$file" ] || continue
+		check_setup_node "$file"
+	done
+	if [ "$node_count" -eq 0 ]; then
+		note "no workflow or composite action has an actions/setup-node step"
+	fi
+fi
+
 if [ "$fail" -ne 0 ]; then
 	echo "check-tool-pins: move every pin together (go.mod, sdk/go.mod, .mise.toml, ci.yml, publish-images.yaml)" >&2
 	exit 1
 fi
-echo "tool pins OK: go $go_want (go-version-file in $setup_go_count setup-go steps), golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"
+echo "tool pins OK: go $go_want (go-version-file in $setup_go_count setup-go steps), golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser), node $node_want (node-version in $node_count setup-node steps)"

@@ -47,7 +47,10 @@ small.
 ## Bumping the pinned `erofs-utils` version
 
 1. Pick a release at <https://github.com/erofs/erofs-utils/tags>.
-2. Edit `build-tools/Dockerfile` and change the `ARG EROFS_UTILS_VERSION` line.
+2. Edit `build-tools/Dockerfile` and change the `ARG EROFS_UTILS_VERSION` line,
+   and the `ARG EROFS_UTILS_SHA256` line beside it to the sha256 of
+   `https://github.com/erofs/erofs-utils/archive/refs/tags/<tag>.tar.gz`
+   (the build checks the tarball against it).
 3. Build locally: `make build-tools`.
 4. Sanity check that the new binary writes a filesystem the consumer
    kernel can actually read — see `build-tools/README.md` for the

@@ -65,7 +65,7 @@ runs:
         echo "CRAZE_OUT_DIR=${OUT_DIR}" >> "$GITHUB_ENV"
 
     - name: Check out charliek/craze at the pin
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         repository: charliek/craze
         ref: ${{ env.CRAZE_TEST_SHA }}
@@ -91,7 +91,7 @@ runs:
         fi
 
     - name: Set up Go (craze's own toolchain)
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v7
       with:
         go-version-file: craze-src/go.mod
         cache-dependency-path: craze-src/go.sum

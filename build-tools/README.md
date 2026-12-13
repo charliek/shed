@@ -21,7 +21,9 @@ docker run --rm shed-build-tools:dev --help   # mkfs.erofs help (default entrypo
 ## Bumping the erofs-utils pin
 
 1. Pick a release at <https://github.com/erofs/erofs-utils/tags>.
-2. Update `ARG EROFS_UTILS_VERSION=` in `Dockerfile`.
+2. Update `ARG EROFS_UTILS_VERSION=` in `Dockerfile`, and `ARG EROFS_UTILS_SHA256=`
+   beside it to the sha256 of
+   `https://github.com/erofs/erofs-utils/archive/refs/tags/<tag>.tar.gz`.
 3. Rebuild: `make build-tools`.
 4. Sanity check the produced binary:
 

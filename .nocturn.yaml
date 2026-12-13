@@ -33,3 +33,9 @@ lockfiles:
   # desktop/pyproject.toml has only a test group (pytest): the shed-desktop
   # functional test harness in tools/shedtest.
   desktop/uv.lock: { role: test }
+  # tests/integration/pyproject.toml: the live create-cycle suite's pytest
+  # env (tests/integration), which drives a real shed-server.
+  tests/integration/uv.lock: { role: test }
+  # tests/machine-transport/pyproject.toml: the machine-transport
+  # differential's pytest env (tests/machine-transport).
+  tests/machine-transport/uv.lock: { role: test }

@@ -178,7 +178,7 @@ jobs:
       ship_goreleaser: ${{ steps.plan.outputs.ship_goreleaser }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
 
@@ -310,7 +310,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
           persist-credentials: false
@@ -394,7 +394,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
 
@@ -427,7 +427,7 @@ jobs:
       # x86_64) and arm64 (used by publish-vz, runs on ubuntu-24.04-arm).
       # docker buildx handles the multi-arch manifest.
       - name: Build and push shed-build-tools
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: build-tools
           file: build-tools/Dockerfile
@@ -455,7 +455,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
           fetch-depth: 0
@@ -479,7 +479,7 @@ jobs:
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -591,7 +591,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
           fetch-depth: 0
@@ -615,7 +615,7 @@ jobs:
           echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -749,12 +749,12 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -996,7 +996,7 @@ jobs:
       TAG: ${{ github.event.inputs.version || github.ref_name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
           # No git push here (gh uses GH_TOKEN from env); don't leave the
@@ -1095,7 +1095,7 @@ jobs:
           echo "::notice::${TAG} is at or after the promotion — republish is idempotent."
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
           # Don't persist GITHUB_TOKEN creds, so the appcast bot push
@@ -1126,9 +1126,9 @@ jobs:
           rustc --version && cargo --version
 
       - name: Node (the Vite/React frontend bundle)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: desktop/tauri/ui/package-lock.json
 
@@ -1330,7 +1330,7 @@ jobs:
         working-directory: desktop
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.inputs.version || github.ref_name }}
           # This job runs npm ci + cargo build (untrusted dependency code) before
@@ -1344,9 +1344,9 @@ jobs:
         # the shared shed-core — so its build deps, not GTK4/libadwaita.
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev libayatana-appindicator3-dev
       - name: Node (the Vite/React frontend bundle)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: desktop/tauri/ui/package-lock.json
       - name: Frontend bundle (generate_context! needs tauri/ui/dist)
