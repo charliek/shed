@@ -1251,7 +1251,7 @@ runs as root. Each server is held to one directory:
   link on the way (`openat2` with `RESOLVE_BENEATH` and
   `RESOLVE_NO_SYMLINKS`). A guest cannot read or change a file elsewhere on the
   host by planting a link, renaming a directory or reusing an old handle.
-  Three things are part of what a shared directory grants, and stay as they
+  Four things are part of what a shared directory grants, and stay as they
   are:
     - **A hard link already in the directory** to a file elsewhere reaches that
       file: it is the same file, not a pointer to it. A guest cannot make a
@@ -1265,6 +1265,12 @@ runs as root. Each server is held to one directory:
       directory, wherever it now is: the operation has already resolved its
       directory and acts relative to it. The next operation resolves from the
       shared directory again.
+    - **An open file or directory keeps the object it opened.** Reads,
+      writes, directory listings, attribute reads and changes, and locks
+      through a handle the guest already opened act on that file or directory
+      for as long as the handle stays open, even after a host process moves it
+      out of the shared directory. Only new lookups, and operations by name
+      (create, rename, remove, link), resolve from the shared directory again.
 - **Symbolic links inside the directory still work for the guest.** The guest's
   kernel follows them within its own view of the mount; the host server never
   follows one.

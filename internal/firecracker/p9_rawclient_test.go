@@ -4,6 +4,7 @@ package firecracker
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,6 +27,10 @@ type p9raw struct {
 	conn    net.Conn
 	tag     uint16
 	nextFID uint32
+	// msize is the message size this client negotiated; a reply larger
+	// than it is an error. lastReply is the size of the last reply frame.
+	msize     uint32
+	lastReply uint32
 }
 
 // 9P2000.L message types (T-messages; the reply is type+1).
@@ -127,42 +132,59 @@ func (e *p9enc) u64(v uint64) { *e = binary.LittleEndian.AppendUint64(*e, v) }
 func (e *p9enc) str(s string) { e.u16(uint16(len(s))); *e = append(*e, s...) }
 
 // p9dec reads a reply body; the first short read sets err and later reads
-// return zeros.
+// return nothing (scalars read as zero).
 type p9dec struct {
 	b   []byte
 	err error
 }
 
+// take returns the next n bytes of the body, or nil (allocating nothing)
+// when the body is shorter than n: a length read from a broken reply is
+// never trusted for an allocation.
 func (d *p9dec) take(n int) []byte {
-	if d.err == nil && len(d.b) < n {
+	if d.err == nil && (n < 0 || len(d.b) < n) {
 		d.err = io.ErrUnexpectedEOF
 	}
 	if d.err != nil {
-		return make([]byte, n)
+		return nil
 	}
 	x := d.b[:n]
 	d.b = d.b[n:]
 	return x
 }
 
-func (d *p9dec) u8() uint8   { return d.take(1)[0] }
-func (d *p9dec) u16() uint16 { return binary.LittleEndian.Uint16(d.take(2)) }
-func (d *p9dec) u32() uint32 { return binary.LittleEndian.Uint32(d.take(4)) }
-func (d *p9dec) u64() uint64 { return binary.LittleEndian.Uint64(d.take(8)) }
+// fixed takes a fixed-width scalar's n bytes (n <= 8), zeros when short.
+func (d *p9dec) fixed(n int) []byte {
+	if x := d.take(n); x != nil {
+		return x
+	}
+	return make([]byte, n)
+}
+
+func (d *p9dec) u8() uint8   { return d.fixed(1)[0] }
+func (d *p9dec) u16() uint16 { return binary.LittleEndian.Uint16(d.fixed(2)) }
+func (d *p9dec) u32() uint32 { return binary.LittleEndian.Uint32(d.fixed(4)) }
+func (d *p9dec) u64() uint64 { return binary.LittleEndian.Uint64(d.fixed(8)) }
 func (d *p9dec) str() string { return string(d.take(int(d.u16()))) }
 func (d *p9dec) qid() p9QID  { return p9QID{Type: d.u8(), Version: d.u32(), Path: d.u64()} }
 
-// dialP9Raw connects to addr and negotiates 9P2000.L. The connection is
-// closed at test cleanup.
+// dialP9Raw connects to addr and negotiates 9P2000.L with a p9RawMsize
+// message size. The connection is closed at test cleanup.
 func dialP9Raw(t *testing.T, addr string) *p9raw {
+	t.Helper()
+	return dialP9RawMsize(t, addr, p9RawMsize)
+}
+
+// dialP9RawMsize is dialP9Raw negotiating msize.
+func dialP9RawMsize(t *testing.T, addr string, msize uint32) *p9raw {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		t.Fatalf("dial 9P server %s: %v", addr, err)
 	}
-	c := &p9raw{conn: conn, nextFID: 1}
+	c := &p9raw{conn: conn, nextFID: 1, msize: msize}
 	t.Cleanup(func() { _ = c.conn.Close() })
-	if err := c.version(p9RawMsize); err != nil {
+	if err := c.version(msize); err != nil {
 		t.Fatalf("Tversion to %s: %v", addr, err)
 	}
 	return c
@@ -190,8 +212,9 @@ func (c *p9raw) rpcTag(typ uint8, tag uint16, body p9enc) (*p9dec, error) {
 		return nil, fmt.Errorf("reply to type %d: %w", typ, err)
 	}
 	size := binary.LittleEndian.Uint32(hdr[0:4])
-	if size < 7 || size > p9RawMsize+64 {
-		return nil, fmt.Errorf("reply to type %d: bad size %d", typ, size)
+	c.lastReply = size
+	if size < 7 || size > c.msize+64 {
+		return nil, fmt.Errorf("reply to type %d: bad size %d (msize %d)", typ, size, c.msize)
 	}
 	rest := make([]byte, size-7)
 	if _, err := io.ReadFull(c.conn, rest); err != nil {
@@ -417,12 +440,21 @@ func (c *p9raw) readdir(fid uint32, offset uint64, count uint32) ([]p9Dirent, er
 	return ents, ed.err
 }
 
+// p9ReaddirAllCalls bounds readdirAll: a listing that has not ended (an
+// empty page) after this many Treaddirs is an error.
+const p9ReaddirAllCalls = 64
+
 // readdirAll reads every entry (name, QID, DT_* type) of an opened directory
-// fid.
+// fid, page by page until an empty page. A page whose last cookie was already
+// asked for (it does not advance the listing, or loops back) is an error, and
+// so is reaching the call limit without an empty page: a server that repeats
+// pages never passes as a complete listing.
 func (c *p9raw) readdirAll(fid uint32) ([]p9Dirent, error) {
 	var all []p9Dirent
 	var off uint64
-	for i := 0; i < 64; i++ {
+	asked := map[uint64]bool{}
+	for i := 0; i < p9ReaddirAllCalls; i++ {
+		asked[off] = true
 		ents, err := c.readdir(fid, off, 8192)
 		if err != nil {
 			return all, err
@@ -430,12 +462,13 @@ func (c *p9raw) readdirAll(fid uint32) ([]p9Dirent, error) {
 		if len(ents) == 0 {
 			return all, nil
 		}
-		for _, ent := range ents {
-			all = append(all, ent)
-			off = ent.Offset
+		all = append(all, ents...)
+		off = ents[len(ents)-1].Offset
+		if asked[off] {
+			return all, fmt.Errorf("Treaddir: page %d ends at cookie %d, already asked for: the listing does not advance", i, off)
 		}
 	}
-	return all, nil
+	return all, fmt.Errorf("Treaddir: no empty page after %d calls", p9ReaddirAllCalls)
 }
 
 // readdirNames reads every entry name of an opened directory fid.
@@ -609,4 +642,108 @@ func (c *p9raw) xattrRemove(fid uint32, name string) error {
 		return err
 	}
 	return c.clunk(fid)
+}
+
+// The raw client's own checks: a length read from a reply that is larger than
+// what is left of the reply is refused without being allocated.
+func TestP9RawDecoderRefusesOversizedLength(t *testing.T) {
+	d := &p9dec{b: []byte{1, 2, 3}}
+	allocs := testing.AllocsPerRun(10, func() {
+		d.err = nil
+		if x := d.take(64 << 20); x != nil {
+			t.Fatalf("take beyond the frame returned %d bytes", len(x))
+		}
+	})
+	if !errors.Is(d.err, io.ErrUnexpectedEOF) {
+		t.Errorf("take beyond the frame: err %v, want ErrUnexpectedEOF", d.err)
+	}
+	if allocs != 0 {
+		t.Errorf("take beyond the frame allocated (%v allocations per call)", allocs)
+	}
+	// Scalars after a short read are zero, and so is a string.
+	if v := d.u64(); v != 0 {
+		t.Errorf("u64 after a short read = %d, want 0", v)
+	}
+	if s := d.str(); s != "" {
+		t.Errorf("str after a short read = %q, want empty", s)
+	}
+}
+
+// fakeReaddirServer answers every Treaddir on the client end of a pipe with
+// page(offset) and anything else with Rlerror EIO.
+func fakeReaddirServer(t *testing.T, page func(offset uint64) []p9Dirent) *p9raw {
+	t.Helper()
+	cli, srv := net.Pipe()
+	t.Cleanup(func() { _ = cli.Close(); _ = srv.Close() })
+	go func() {
+		for {
+			var hdr [7]byte
+			if _, err := io.ReadFull(srv, hdr[:]); err != nil {
+				return
+			}
+			body := make([]byte, binary.LittleEndian.Uint32(hdr[0:4])-7)
+			if _, err := io.ReadFull(srv, body); err != nil {
+				return
+			}
+			var r p9enc
+			typ := uint8(p9Rlerror)
+			if hdr[4] == p9Treaddir {
+				typ = p9Treaddir + 1
+				var ents p9enc
+				for _, e := range page(binary.LittleEndian.Uint64(body[4:12])) {
+					ents.u8(e.QID.Type)
+					ents.u32(e.QID.Version)
+					ents.u64(e.QID.Path)
+					ents.u64(e.Offset)
+					ents.u8(e.Type)
+					ents.str(e.Name)
+				}
+				r.u32(uint32(len(ents)))
+				r = append(r, ents...)
+			} else {
+				r.u32(uint32(syscall.EIO))
+			}
+			frame := binary.LittleEndian.AppendUint32(nil, uint32(7+len(r)))
+			frame = append(frame, typ, hdr[5], hdr[6])
+			if _, err := srv.Write(append(frame, r...)); err != nil {
+				return
+			}
+		}
+	}()
+	return &p9raw{conn: cli, nextFID: 1, msize: p9RawMsize}
+}
+
+// readdirAll fails, rather than returning a listing, when the server repeats
+// a page (its cookie does not advance), loops back to a cookie already asked
+// for, or never ends; it succeeds on a listing that ends with an empty page.
+func TestP9RawReaddirAllRefusesAListingThatDoesNotEnd(t *testing.T) {
+	ent := func(off uint64) []p9Dirent {
+		return []p9Dirent{{Offset: off, Type: wireDTReg, Name: fmt.Sprintf("e%d", off)}}
+	}
+	for _, tc := range []struct {
+		name string
+		page func(offset uint64) []p9Dirent
+		ok   bool
+	}{
+		{"ends", func(off uint64) []p9Dirent {
+			if off >= 3 {
+				return nil
+			}
+			return ent(off + 1)
+		}, true},
+		{"repeats-a-page", func(uint64) []p9Dirent { return ent(7) }, false},
+		{"loops-back", func(off uint64) []p9Dirent { return ent((off + 1) % 3) }, false},
+		{"never-ends", func(off uint64) []p9Dirent { return ent(off + 1) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fakeReaddirServer(t, tc.page)
+			ents, err := c.readdirAll(1)
+			if tc.ok && (err != nil || len(ents) != 3) {
+				t.Errorf("readdirAll = %d entries, %v; want 3 and no error", len(ents), err)
+			}
+			if !tc.ok && err == nil {
+				t.Errorf("readdirAll = %d entries and no error; want an error", len(ents))
+			}
+		})
+	}
 }

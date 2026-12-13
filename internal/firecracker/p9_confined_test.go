@@ -13,10 +13,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -327,6 +330,14 @@ func TestConfinedCreateMkdirSymlinkSetOwner(t *testing.T) {
 	}
 }
 
+// otherID is an id that is not own (and not 0).
+func otherID(own int) int {
+	if own == 65534 {
+		return 65533
+	}
+	return 65534
+}
+
 // A new entry the server cannot give to the remap owner is still made, and the
 // failure is logged. (Only reachable when the server is not root.)
 func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
@@ -335,8 +346,11 @@ func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
 	}
 	logs := captureLog(t)
 	hostDir := p9TempDir(t)
-	_, root := confinedRoot(t, hostDir, false, 65534, 65534)
-	const failed = "giving a new entry to 65534:65534 failed"
+	// An owner that is not the test process's own: a process that is not
+	// root cannot give a file to another user, so every fchownat fails.
+	uid, gid := otherID(os.Geteuid()), otherID(os.Getegid())
+	_, root := confinedRoot(t, hostDir, false, uid, gid)
+	failed := fmt.Sprintf("giving a new entry to %d:%d failed", uid, gid)
 	// Each of Create, Mkdir and Symlink must try to give its new entry to
 	// the remap owner: each succeeds and logs its own failed fchownat.
 	for i, op := range []struct {
@@ -682,11 +696,10 @@ func TestConfinedRenamedFollowsOrGoesStale(t *testing.T) {
 	}
 }
 
-// Close releases only the open descriptor: the library's Txattrwalk shares one
-// File between two fids and closes it when the xattr fid is clunked, while the
-// other fid (the Linux client's own dentry fid) lives on. Path operations go
-// on; the open descriptor is gone (EBADF, never a reused number). Close is
-// idempotent.
+// Close releases only the open descriptor (with no xattr fid sharing the
+// File; see TestP9Confine_XattrwalkOnOpenFid for the shared case). Path
+// operations go on; the open descriptor is gone (EBADF, never a reused
+// number). Close is idempotent.
 func TestConfinedCloseReleasesOnlyTheOpenFile(t *testing.T) {
 	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "f"), "content", 0o644)
@@ -1058,6 +1071,29 @@ func TestConfinedWriteAtReadOnly(t *testing.T) {
 	}
 }
 
+// p9FIFOGrace is how long a worker stuck on a FIFO is given to return once
+// the FIFO's other end has been opened for it.
+const p9FIFOGrace = 2 * time.Second
+
+// releaseFIFO is the recovery after what did not return in time: it opens
+// the FIFO at path read-write (which never blocks and satisfies both ends),
+// so a worker blocked opening it returns, and waits for done a bounded time.
+// A worker still stuck is blocked somewhere else: the test fails naming
+// what, rather than waiting for ever. The caller fails the test either way.
+func releaseFIFO[T any](t *testing.T, path, what string, done <-chan T) {
+	t.Helper()
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("%s did not return within 5s, and opening the FIFO to release it failed: %v", what, err)
+	}
+	defer unix.Close(fd)
+	select {
+	case <-done:
+	case <-time.After(p9FIFOGrace):
+		t.Fatalf("%s did not return within 5s, nor within %v of the FIFO being opened: it is stuck elsewhere", what, p9FIFOGrace)
+	}
+}
+
 // Metadata calls on a FIFO act on the pinned inode and never open it (an open
 // would block until a writer came): each returns promptly. Each call has a
 // deadline, so a regression fails instead of hanging the run.
@@ -1078,12 +1114,7 @@ func TestConfinedFIFOMetadataNeverOpens(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			// Release whatever is blocked opening it (O_RDWR on a FIFO
-			// never blocks and satisfies both ends), then fail.
-			if fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
-				defer unix.Close(fd)
-				<-done
-			}
+			releaseFIFO(t, fifo, what, done)
 			t.Fatalf("%s on a FIFO did not return within 5s: it opened the FIFO", what)
 		}
 	}
@@ -1188,13 +1219,9 @@ func TestConfinedOpenRefusesSpecialFiles(t *testing.T) {
 		case err := <-done:
 			return err
 		case <-time.After(5 * time.Second):
-			// Release the open blocked on the FIFO (O_RDWR satisfies both
-			// ends), then fail.
-			if fd, err := unix.Open(filepath.Join(hostDir, name), unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
-				defer unix.Close(fd)
-				<-done
-			}
-			t.Fatalf("Open(%s, %v) did not return within 5s: it opened a FIFO", name, mode)
+			what := fmt.Sprintf("Open(%s, %v)", name, mode)
+			releaseFIFO(t, filepath.Join(hostDir, name), what, done)
+			t.Fatalf("%s did not return within 5s: it opened a FIFO", what)
 			return nil
 		}
 	}
@@ -1358,5 +1385,431 @@ func TestOpenat2AnswerKeepsOnlyDefinitiveAnswers(t *testing.T) {
 				t.Errorf("after %v: %d probes, answers %v, %v; want the probe asked again (2 probes) and nil kept", tc.first, calls, second, third)
 			}
 		})
+	}
+}
+
+// O_DIRECTORY keeps its meaning on Open: a directory opens, anything else is
+// ENOTDIR, including a directory replaced by a regular file after the walk
+// (which an open without the flag opens), a symlink and a FIFO (never opened).
+func TestConfinedOpenDirectoryFlag(t *testing.T) {
+	hostDir := p9TempDir(t)
+	if err := os.Mkdir(filepath.Join(hostDir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(hostDir, "was-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeHostFile(t, filepath.Join(hostDir, "f"), "file", 0o644)
+	if err := os.Symlink("d", filepath.Join(hostDir, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(hostDir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, root := confinedRoot(t, hostDir, false, 0, 0)
+	dirFlag := p9.ReadOnly | p9.OpenFlags(p9WireDirectory)
+
+	if _, _, err := walkConfined(t, root, "d").Open(dirFlag); err != nil {
+		t.Errorf("Open(d, O_DIRECTORY) = %v, want success", err)
+	}
+	for _, name := range []string{"f", "ln", "fifo"} {
+		if _, _, err := walkConfined(t, root, name).Open(dirFlag); !errors.Is(err, linux.ENOTDIR) {
+			t.Errorf("Open(%s, O_DIRECTORY) = %v, want ENOTDIR", name, err)
+		}
+	}
+	if _, _, err := walkConfined(t, root, "f").Open(p9.ReadOnly); err != nil {
+		t.Errorf("Open(f) without O_DIRECTORY = %v, want success", err)
+	}
+
+	// The directory is replaced by a regular file between the walk and the
+	// open.
+	swapped := walkConfined(t, root, "was-dir")
+	again := walkConfined(t, root, "was-dir")
+	if err := os.Remove(filepath.Join(hostDir, "was-dir")); err != nil {
+		t.Fatal(err)
+	}
+	writeHostFile(t, filepath.Join(hostDir, "was-dir"), "now a file", 0o644)
+	if _, _, err := swapped.Open(dirFlag); !errors.Is(err, linux.ENOTDIR) {
+		t.Errorf("Open(O_DIRECTORY) of a directory replaced by a file = %v, want ENOTDIR", err)
+	}
+	if _, _, err := again.Open(p9.ReadOnly); err != nil {
+		t.Errorf("Open without O_DIRECTORY of the same replaced name = %v, want success (the control)", err)
+	}
+}
+
+// countReaddirWork counts the getdents64 and fstatat calls Readdir makes
+// until the test ends.
+func countReaddirWork(t *testing.T) (getdents, fstatat *atomic.Int64) {
+	t.Helper()
+	getdents, fstatat = new(atomic.Int64), new(atomic.Int64)
+	prevG, prevF := p9Getdents, p9Fstatat
+	p9Getdents = func(fd int, buf []byte) (int, error) { getdents.Add(1); return prevG(fd, buf) }
+	p9Fstatat = func(dirfd int, path string, st *unix.Stat_t, flags int) error {
+		fstatat.Add(1)
+		return prevF(dirfd, path, st, flags)
+	}
+	t.Cleanup(func() { p9Getdents, p9Fstatat = prevG, prevF })
+	return getdents, fstatat
+}
+
+// p9ReaddirBoundedName is the i-th entry of the bounded-readdir tests: 60
+// bytes, so that 20,000 of them (84 bytes each in an Rreaddir) are more than
+// one largest page.
+func p9ReaddirBoundedName(i int) string {
+	return fmt.Sprintf("entry-%05d-%s", i, strings.Repeat("n", 48))
+}
+
+// One Readdir page of a huge directory does work for that page only: a
+// 20,000-entry directory's first 4 KiB page reads a batch or two of entries
+// and fstatats about as many as it returns, never the whole directory. The
+// next page goes on from the last entry's cookie. A guest's count is cut to
+// p9MaxReaddir: a page asked with the largest count holds no more, and its
+// work is that page's.
+func TestConfinedReaddirPageIsBounded(t *testing.T) {
+	const n = 20000
+	if p9MaxReaddir+11 > 1<<20 || p9MaxReaddir+11 > p9MaxXattr {
+		t.Fatalf("p9MaxReaddir %d and an 11-byte header exceed the 1 MiB msize or the library's limit %d", p9MaxReaddir, p9MaxXattr)
+	}
+	hostDir := p9TempDir(t)
+	big := filepath.Join(hostDir, "big")
+	if err := os.Mkdir(big, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(hostDir, "src")
+	writeHostFile(t, src, "", 0o644)
+	for i := 0; i < n; i++ {
+		// Hard links: 20,000 names at the cost of one inode.
+		if err := os.Link(src, filepath.Join(big, p9ReaddirBoundedName(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, root := confinedRoot(t, hostDir, false, 0, 0)
+	d := walkConfined(t, root, "big")
+	if _, _, err := d.Open(p9.ReadOnly); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	getdents, fstatat := countReaddirWork(t)
+	ents, err := d.Readdir(0, 4096)
+	if err != nil {
+		t.Fatalf("Readdir: %v", err)
+	}
+	if len(ents) < 40 {
+		t.Fatalf("first page has %d entries, want a full 4 KiB page", len(ents))
+	}
+	if g := getdents.Load(); g > 2 {
+		t.Errorf("first page: %d getdents64 calls for %d entries, want at most 2 (the whole directory was read)", g, len(ents))
+	}
+	if s := fstatat.Load(); s > int64(len(ents))+3 {
+		t.Errorf("first page: %d fstatat calls for %d entries, want at most %d", s, len(ents), len(ents)+3)
+	}
+
+	getdents.Store(0)
+	next, err := d.Readdir(ents[len(ents)-1].Offset, 4096)
+	if err != nil || len(next) == 0 {
+		t.Fatalf("second page: %d entries, %v", len(next), err)
+	}
+	if g := getdents.Load(); g > 2 {
+		t.Errorf("second page: %d getdents64 calls, want at most 2", g)
+	}
+	seen := map[string]bool{}
+	for _, e := range append(ents, next...) {
+		if seen[e.Name] {
+			t.Errorf("%s listed twice across the first two pages", e.Name)
+		}
+		seen[e.Name] = true
+	}
+
+	// The largest count a guest can send: one page of at most p9MaxReaddir
+	// bytes, full, with work for that page only, and the rest after it.
+	getdents.Store(0)
+	fstatat.Store(0)
+	huge, err := d.Readdir(0, math.MaxUint32)
+	if err != nil {
+		t.Fatalf("Readdir(0, MaxUint32): %v", err)
+	}
+	size := 0
+	for _, e := range huge {
+		size += p9DirentSize(e.Name)
+	}
+	if size > int(p9MaxReaddir) || len(huge) >= n {
+		t.Fatalf("Readdir(0, MaxUint32) = %d entries, %d bytes; want at most %d bytes (the guest's count was not cut)", len(huge), size, p9MaxReaddir)
+	}
+	if size+p9DirentSize(p9ReaddirBoundedName(0)) <= int(p9MaxReaddir) {
+		t.Errorf("Readdir(0, MaxUint32) = %d bytes, want a full page of %d", size, p9MaxReaddir)
+	}
+	// A getdents64 record of a 60-byte name is 80 bytes.
+	if g, most := getdents.Load(), int64((len(huge)+3)*80/p9ReaddirBuf+2); g > most {
+		t.Errorf("Readdir(0, MaxUint32): %d getdents64 calls for %d entries, want at most %d", g, len(huge), most)
+	}
+	if s := fstatat.Load(); s > int64(len(huge))+3 {
+		t.Errorf("Readdir(0, MaxUint32): %d fstatat calls for %d entries, want at most %d", s, len(huge), len(huge)+3)
+	}
+	rest, err := d.Readdir(huge[len(huge)-1].Offset, math.MaxUint32)
+	if err != nil {
+		t.Fatalf("Readdir after the largest page: %v", err)
+	}
+	all := map[string]bool{}
+	for _, e := range append(huge, rest...) {
+		if all[e.Name] {
+			t.Errorf("%s listed twice", e.Name)
+		}
+		all[e.Name] = true
+	}
+	if len(all) != n {
+		t.Errorf("two largest pages listed %d names, want all %d", len(all), n)
+	}
+}
+
+// readdirTestDirs is where the readdir tests list: the test's temporary
+// directory, and a tmpfs one when /dev/shm is a writable tmpfs on Linux 6.6
+// or later. From 6.6 tmpfs's d_off cookies are stable per-entry offsets
+// (simple_offset_dir_operations); before it they are positions in the
+// directory's list (dcache_readdir), so removing an entry already listed
+// moves later ones back by one and a reader seeking to a cookie skips one:
+// a kernel's behaviour, not the server's, so such a kernel lists only the
+// temporary directory.
+func readdirTestDirs(t *testing.T) map[string]string {
+	t.Helper()
+	dirs := map[string]string{"tempdir": p9TempDir(t)}
+	var fs unix.Statfs_t
+	if !kernelAtLeast(t, 6, 6) {
+		t.Logf("/dev/shm not listed: kernel before 6.6, tmpfs cookies are list positions")
+	} else if err := unix.Statfs("/dev/shm", &fs); err == nil && fs.Type == unix.TMPFS_MAGIC {
+		if d, err := os.MkdirTemp("/dev/shm", "shed-p9-readdir-"); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(d) })
+			dirs["tmpfs"] = d
+		}
+	}
+	return dirs
+}
+
+// kernelAtLeast reports whether the running kernel's release (uname -r,
+// "major.minor[.patch][-extra]") is major.minor or later. A release it cannot
+// parse counts as older.
+func kernelAtLeast(t *testing.T, major, minor int) bool {
+	t.Helper()
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		t.Logf("uname: %v", err)
+		return false
+	}
+	gotMajor, gotMinor, ok := parseKernelRelease(unix.ByteSliceToString(u.Release[:]))
+	return ok && (gotMajor > major || gotMajor == major && gotMinor >= minor)
+}
+
+// parseKernelRelease reads major and minor from a kernel release string.
+func parseKernelRelease(rel string) (major, minor int, ok bool) {
+	parts := strings.SplitN(rel, ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	digits := func(s string) (int, bool) {
+		end := 0
+		for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			return 0, false
+		}
+		n, err := strconv.Atoi(s[:end])
+		return n, err == nil
+	}
+	major, ok1 := digits(parts[0])
+	minor, ok2 := digits(parts[1])
+	return major, minor, ok1 && ok2
+}
+
+func TestParseKernelRelease(t *testing.T) {
+	for _, tc := range []struct {
+		rel          string
+		major, minor int
+		ok           bool
+	}{
+		{"6.6.0", 6, 6, true},
+		{"7.2.6-76070206-generic", 7, 2, true},
+		{"5.15.0-91-generic", 5, 15, true},
+		{"6.10-rc1", 6, 10, true},
+		{"6", 0, 0, false},
+		{"x.y", 0, 0, false},
+	} {
+		major, minor, ok := parseKernelRelease(tc.rel)
+		if major != tc.major || minor != tc.minor || ok != tc.ok {
+			t.Errorf("parseKernelRelease(%q) = %d, %d, %v; want %d, %d, %v", tc.rel, major, minor, ok, tc.major, tc.minor, tc.ok)
+		}
+	}
+}
+
+// Entries removed and added between two Readdir pages never make the listing
+// repeat or lose an entry that existed throughout: every name that was there
+// from start to end is listed exactly once, a name removed before it was
+// listed is not listed, and no name is listed twice. The changes stop after
+// a fixed number of pages; the listing must then end (an empty page) within
+// its limit.
+func TestConfinedReaddirChangesBetweenPages(t *testing.T) {
+	for fsName, hostDir := range readdirTestDirs(t) {
+		t.Run(fsName, func(t *testing.T) {
+			const n = 300
+			dir := filepath.Join(hostDir, "d")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for i := 0; i < n; i++ {
+				name := fmt.Sprintf("orig-%03d-%s", i, strings.Repeat("y", i%13))
+				writeHostFile(t, filepath.Join(dir, name), "", 0o644)
+				names = append(names, name)
+			}
+			_, root := confinedRoot(t, hostDir, false, 0, 0)
+			d := walkConfined(t, root, "d")
+			if _, _, err := d.Open(p9.ReadOnly); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			listed := map[string]int{}
+			removed := map[string]bool{}       // removed while the listing ran
+			removedUnseen := map[string]bool{} // removed before it was listed
+			// mutating is how many pages have changes after them; the listing
+			// (some 23 pages of 512 bytes) must end within limit pages.
+			const mutating, limit = 10, 200
+			var off uint64
+			pages, added, ended := 0, 0, false
+			for ; pages < limit; pages++ {
+				ents, err := d.Readdir(off, 512)
+				if err != nil {
+					t.Fatalf("Readdir at %d: %v", off, err)
+				}
+				if len(ents) == 0 {
+					ended = true
+					break
+				}
+				for _, e := range ents {
+					listed[e.Name]++
+					off = e.Offset
+				}
+				if pages >= mutating {
+					continue // the changes are over: drain
+				}
+				// Between pages: remove one name already listed and one not
+				// yet listed, and add one.
+				for _, name := range names {
+					if listed[name] > 0 && !removed[name] {
+						removed[name] = true
+						mustP9(t, "remove a listed name", os.Remove(filepath.Join(dir, name)))
+						break
+					}
+				}
+				for i := len(names) - 1; i >= 0; i-- {
+					if name := names[i]; listed[name] == 0 && !removed[name] {
+						removed[name], removedUnseen[name] = true, true
+						mustP9(t, "remove an unlisted name", os.Remove(filepath.Join(dir, name)))
+						break
+					}
+				}
+				writeHostFile(t, filepath.Join(dir, fmt.Sprintf("added-%03d", added)), "", 0o644)
+				added++
+			}
+			if !ended {
+				t.Fatalf("no empty page after %d pages (changes stopped after %d): the listing does not end", limit, mutating)
+			}
+			if pages <= mutating {
+				t.Fatalf("the listing took %d pages; the test needs more than the %d with changes", pages, mutating)
+			}
+			for name, k := range listed {
+				if k > 1 {
+					t.Errorf("%s listed %d times", name, k)
+				}
+			}
+			missing := 0
+			for _, name := range names {
+				switch {
+				case removedUnseen[name] && listed[name] > 0:
+					t.Errorf("%s listed after it was removed", name)
+				case !removed[name] && listed[name] != 1:
+					missing++
+					if missing <= 5 {
+						t.Errorf("%s, present throughout, listed %d times", name, listed[name])
+					}
+				}
+			}
+			if missing > 5 {
+				t.Errorf("%d names present throughout were not listed exactly once", missing)
+			}
+		})
+	}
+}
+
+// GetXattr refuses a value larger than the library's limit itself (E2BIG),
+// adding no xattr owner, so that each success is an xattr fid the library
+// makes and the owner count stays exact; a value at the limit succeeds and
+// adds one. ListXattrs measures its list as the library encodes it, and
+// refuses one past the limit the same way. (The kernel caps a value and a
+// list at 64 KiB, so stand-in getxattr and listxattr give the sizes.)
+func TestConfinedXattrLimit(t *testing.T) {
+	hostDir := p9TempDir(t)
+	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
+	_, root := confinedRoot(t, hostDir, false, 0, 0)
+	prev := p9Getxattr
+	t.Cleanup(func() { p9Getxattr = prev })
+	for _, tc := range []struct {
+		size   int
+		err    error
+		owners int
+	}{
+		{p9MaxXattr + 1, linux.E2BIG, 0},
+		{p9MaxXattr, nil, 1},
+	} {
+		size := tc.size
+		p9Getxattr = func(_ string, _ string, dest []byte) (int, error) {
+			if dest == nil {
+				return size, nil
+			}
+			return len(dest), nil
+		}
+		f := walkConfined(t, root, "f")
+		val, err := f.GetXattr("user.big")
+		if !errors.Is(err, tc.err) || (err == nil && len(val) != size) {
+			t.Errorf("GetXattr of a %d-byte value = %d bytes, %v; want %v", size, len(val), err, tc.err)
+		}
+		f.mu.Lock()
+		owners := f.xattrOwners
+		f.mu.Unlock()
+		if owners != tc.owners {
+			t.Errorf("GetXattr of a %d-byte value left %d xattr owners, want %d", size, owners, tc.owners)
+		}
+	}
+	prevList := p9Listxattr
+	t.Cleanup(func() { p9Listxattr = prevList })
+	for _, tc := range []struct {
+		nameLen int // one name of this length: the encoding is nameLen+1
+		err     error
+		owners  int
+	}{
+		{p9MaxXattr, linux.E2BIG, 0},
+		{p9MaxXattr - 1, nil, 1},
+	} {
+		list := []byte("user." + strings.Repeat("a", tc.nameLen-5) + "\x00")
+		p9Listxattr = func(_ string, dest []byte) (int, error) {
+			if dest == nil {
+				return len(list), nil
+			}
+			return copy(dest, list), nil
+		}
+		f := walkConfined(t, root, "f")
+		names, err := f.ListXattrs()
+		if !errors.Is(err, tc.err) || (err == nil && (len(names) != 1 || len(names[0]) != tc.nameLen)) {
+			t.Errorf("ListXattrs of one %d-byte name = %d names, %v; want %v", tc.nameLen, len(names), err, tc.err)
+		}
+		f.mu.Lock()
+		owners := f.xattrOwners
+		f.mu.Unlock()
+		if owners != tc.owners {
+			t.Errorf("ListXattrs of one %d-byte name left %d xattr owners, want %d", tc.nameLen, owners, tc.owners)
+		}
+	}
+	for _, names := range [][]string{nil, {"user.a"}, {"user.a", "user.bc"}} {
+		want := len(strings.Join(names, "\x00") + "\x00")
+		if got := p9XattrListSize(names); got != want {
+			t.Errorf("p9XattrListSize(%q) = %d, want %d (the library's encoding)", names, got, want)
+		}
 	}
 }

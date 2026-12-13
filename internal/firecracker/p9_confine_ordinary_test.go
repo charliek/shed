@@ -311,6 +311,73 @@ func TestP9Confine_OrdinaryUse(t *testing.T) {
 	}
 }
 
+// A Treaddir with the largest count, on a connection that negotiated the
+// 1 MiB msize shed's guest mounts with, is answered with one page that fits
+// that msize, never the whole directory in one frame; the listing goes on
+// from the page's last cookie and ends with every name once. (The library
+// passes the guest's count to the server unchecked.)
+func TestP9Confine_ReaddirOversizedCount(t *testing.T) {
+	const (
+		n     = 20000 // 60-byte names: about 1.7 MB of Rreaddir entries
+		msize = 1 << 20
+	)
+	for _, m := range p9ConfineModes() {
+		t.Run(m.name, func(t *testing.T) {
+			label := "oversized Treaddir " + m.name
+			w := newConfineWorld(t)
+			dir := filepath.Join(w.export, "big")
+			confineMkdir(t, dir)
+			src := confineFile(t, w.export, "src", "")
+			for i := 0; i < n; i++ {
+				// Hard links: 20,000 names at the cost of one inode.
+				mustP9(t, "link", os.Link(src, filepath.Join(dir, p9ReaddirBoundedName(i))))
+			}
+			srv := serveConfine(t, w.export, m, false)
+			c := dialP9RawMsize(t, srv.Addr(), msize)
+			root := c.fid()
+			if _, err := c.attach(root, ""); err != nil {
+				t.Fatalf("Tattach: %v", err)
+			}
+			d := c.fid()
+			mustWalk(t, c, root, d, "big")
+			_, err := c.lopen(d, oRDONLY)
+			mustP9(t, "Tlopen big", err)
+
+			seen := map[string]bool{}
+			var off uint64
+			pages := 0
+			for ; pages < 8; pages++ {
+				ents, err := c.readdir(d, off, ^uint32(0))
+				if err != nil {
+					t.Fatalf("%s: Treaddir(%d, 0xffffffff) page %d: %v", label, off, pages, err)
+				}
+				if c.lastReply > msize {
+					t.Fatalf("%s: page %d is a %d-byte frame, more than the %d-byte msize", label, pages, c.lastReply, msize)
+				}
+				if len(ents) == 0 {
+					break
+				}
+				for _, e := range ents {
+					if seen[e.Name] {
+						t.Errorf("%s: %s listed twice", label, e.Name)
+					}
+					seen[e.Name] = true
+					off = e.Offset
+				}
+			}
+			if pages < 2 {
+				t.Errorf("%s: the listing took %d page(s); a page must stop within the msize", label, pages)
+			}
+			if pages == 8 {
+				t.Errorf("%s: no empty page after %d pages", label, pages)
+			}
+			if len(seen) != n {
+				t.Errorf("%s: listed %d names, want %d", label, len(seen), n)
+			}
+		})
+	}
+}
+
 // F6: a guest may set and remove user.* xattrs only. security.* (file
 // capabilities: privilege for a host user who runs the file), trusted.* and
 // system.* are refused with EOPNOTSUPP, and reads are unchanged.
@@ -711,4 +778,99 @@ func slicesContain(names []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// openFDs is the number of descriptors this process has open.
+func openFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("read /proc/self/fd: %v", err)
+	}
+	return len(ents)
+}
+
+// A Txattrwalk sent on an OPEN fid (the Linux client sends getxattr on the
+// inode's open fid when its dentry has none: fs/9p/fid.c v9fs_fid_find) makes
+// an xattr fid sharing that fid's File. Clunking the xattr fid must not close
+// the open fid's descriptor: reads and writes through the open fid go on.
+// The descriptor is released once, after the last of the fids sharing it is
+// clunked, in either order. Both the value (a name) and the list ("") take
+// that path. A failing Txattrwalk (a missing name) makes no xattr fid and
+// takes no share: the descriptor still goes with the last clunk.
+func TestP9Confine_XattrwalkOnOpenFid(t *testing.T) {
+	for _, m := range p9ConfineModes() {
+		for _, attr := range []string{"user.a", ""} {
+			t.Run(fmt.Sprintf("%s/%q", m.name, attr), func(t *testing.T) {
+				label := fmt.Sprintf("xattr on open fid %s %q", m.name, attr)
+				w := newConfineWorld(t)
+				p := confineFile(t, w.export, "f", "0123456789")
+				setUserXattr(t, p, "user.a", "va")
+				c, root := connectConfine(t, serveConfine(t, w.export, m, false))
+				f := c.fid()
+				mustWalk(t, c, root, f, "f")
+				base := openFDs(t)
+				_, err := c.lopen(f, oRDWR)
+				mustP9(t, "Tlopen f", err)
+				if n := openFDs(t); n != base+1 {
+					t.Fatalf("%s: %d descriptors after Tlopen, want %d", label, n, base+1)
+				}
+
+				// xattr fid made and clunked while f stays open.
+				v, err := c.xattrGet(f, attr)
+				mustP9(t, "Txattrwalk+Tread+Tclunk on the open fid", err)
+				if attr != "" && string(v) != "va" {
+					t.Errorf("%s: value %q, want va", label, v)
+				}
+				data, err := c.read(f, 0, 64)
+				if err != nil || string(data) != "0123456789" {
+					t.Fatalf("%s: Tread through the open fid after the xattr fid's clunk = %q, %v; want its content", label, data, err)
+				}
+				if _, err := c.write(f, 10, []byte("ab")); err != nil {
+					t.Fatalf("%s: Twrite through the open fid after the xattr fid's clunk: %v", label, err)
+				}
+				if data, err := c.read(f, 0, 64); err != nil || string(data) != "0123456789ab" {
+					t.Errorf("%s: Tread after the write = %q, %v", label, data, err)
+				}
+				if n := openFDs(t); n != base+1 {
+					t.Errorf("%s: %d descriptors with f open, want %d", label, n, base+1)
+				}
+
+				// A missing name fails (the library answers every failed
+				// Txattrwalk EINVAL), makes no xattr fid, and f's
+				// descriptor neither goes nor gains an owner.
+				if v, err := c.xattrGet(f, "user.missing"); !errors.Is(err, syscall.EINVAL) {
+					t.Errorf("%s: xattr get of a missing name on the open fid = %q, %v; want EINVAL", label, v, err)
+				}
+				if data, err := c.read(f, 0, 64); err != nil || string(data) != "0123456789ab" {
+					t.Errorf("%s: Tread after the failed Txattrwalk = %q, %v", label, data, err)
+				}
+				if n := openFDs(t); n != base+1 {
+					t.Errorf("%s: %d descriptors after the failed Txattrwalk, want %d", label, n, base+1)
+				}
+
+				// Twice more, the open fid clunked first this time: the
+				// descriptor stays until the last xattr fid goes.
+				x1, x2 := c.fid(), c.fid()
+				if _, err := c.xattrwalk(f, x1, attr); err != nil {
+					t.Fatalf("%s: Txattrwalk x1: %v", label, err)
+				}
+				if _, err := c.xattrwalk(f, x2, attr); err != nil {
+					t.Fatalf("%s: Txattrwalk x2: %v", label, err)
+				}
+				mustP9(t, "Tclunk f", c.clunk(f))
+				if n := openFDs(t); n != base+1 {
+					t.Errorf("%s: %d descriptors after f's clunk with two xattr fids live, want %d", label, n, base+1)
+				}
+				mustP9(t, "Tclunk x1", c.clunk(x1))
+				if n := openFDs(t); n != base+1 {
+					t.Errorf("%s: %d descriptors after x1's clunk with x2 live, want %d", label, n, base+1)
+				}
+				mustP9(t, "Tclunk x2", c.clunk(x2))
+				if n := openFDs(t); n != base {
+					t.Errorf("%s: %d descriptors after the last clunk, want %d (the open descriptor leaked)", label, n, base)
+				}
+			})
+		}
+	}
 }

@@ -3,8 +3,11 @@
 package firecracker
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"os"
@@ -63,6 +66,10 @@ const (
 	p9WireNonblock = 0o4000
 	p9WireDsync    = 0o10000
 	p9WireSync     = 0o4000000
+	// p9WireDirectory is O_DIRECTORY on the wire (P9_DOTL_DIRECTORY). Open
+	// does not pass it to the host (it reopens the pinned object); it refuses
+	// an object that is not a directory instead.
+	p9WireDirectory = 0o200000
 
 	// p9WireAtRemoveDir is Tunlinkat's AT_REMOVEDIR (P9_DOTL_AT_REMOVEDIR).
 	p9WireAtRemoveDir = 0x200
@@ -71,7 +78,8 @@ const (
 // p9KeptOpenFlags are the open flags a guest's request keeps, wire to host.
 // Every other bit (O_CREAT, O_EXCL, O_DIRECTORY, O_NOFOLLOW, O_LARGEFILE,
 // O_NOATIME, O_CLOEXEC, O_DIRECT, O_PATH, O_TMPFILE, FASYNC, O_NOCTTY,
-// unknown bits) is dropped: the server sets what it needs itself.
+// unknown bits) is dropped: the server sets what it needs itself (Open checks
+// O_DIRECTORY against the pinned object instead, see p9WireDirectory).
 var p9KeptOpenFlags = []struct {
 	wire uint32
 	host int
@@ -185,6 +193,10 @@ type p9Export struct {
 	// is reported to the guest as uid (and a group of 0 as gid).
 	remap    bool
 	uid, gid int
+
+	// rootDev is the device of the export's root: a file on it has its
+	// inode as its QID path (see qidOf).
+	rootDev uint64
 }
 
 // newP9Export serves root. The caller keeps owning root (P9Server closes it).
@@ -193,6 +205,14 @@ func newP9Export(hostPath string, root *os.File, readOnly bool, uid, gid int) (*
 	if err != nil {
 		return nil, fmt.Errorf("9P server for %s: %w", hostPath, err)
 	}
+	var st unix.Stat_t
+	var serr error
+	if err := rc.Control(func(fd uintptr) { serr = unix.Fstat(int(fd), &st) }); err != nil {
+		serr = err
+	}
+	if serr != nil {
+		return nil, fmt.Errorf("9P server for %s: %w", hostPath, serr)
+	}
 	return &p9Export{
 		hostPath: hostPath,
 		rootConn: rc,
@@ -200,7 +220,43 @@ func newP9Export(hostPath string, root *os.File, readOnly bool, uid, gid int) (*
 		remap:    uid != 0 || gid != 0,
 		uid:      uid,
 		gid:      gid,
+		rootDev:  st.Dev,
 	}, nil
+}
+
+// p9QIDHashed is the QID path bit that marks a hashed identity (see qidOf).
+const p9QIDHashed = 1 << 63
+
+// qidOf is the guest's identity for the object st describes, a function of
+// (st.Dev, st.Ino) alone: no table, so nothing grows and nothing runs out.
+//
+// A file on the export root's device whose inode has bit 63 clear has its
+// inode as its QID path, so hard links share one QID and a file keeps its
+// QID for the export's life. Anything else (a file on another device, a
+// filesystem mounted below the root, or a root-device inode with bit 63 set,
+// as overlayfs's xino can hand out) gets bit 63 set over the low 63 bits of a
+// 64-bit FNV-1a hash of its device and inode: equal inode numbers on two
+// devices differ, and one (device, inode) always gets the same path. The two
+// kinds never meet (bit 63 tells them apart), and no two inodes of the root's
+// device without bit 63 meet. Two hashed identities meet only by a collision
+// of the hash's 63 bits.
+func (e *p9Export) qidOf(st *unix.Stat_t) p9.QID {
+	q := p9.QID{Type: p9.FileMode(st.Mode).QIDType(), Path: st.Ino}
+	if st.Dev != e.rootDev || st.Ino&p9QIDHashed != 0 {
+		q.Path = p9QIDHashed | p9DevInoHash(st.Dev, st.Ino)&(p9QIDHashed-1)
+	}
+	return q
+}
+
+// p9DevInoHash is the 64-bit FNV-1a hash of dev and ino as 16 little-endian
+// bytes.
+func p9DevInoHash(dev, ino uint64) uint64 {
+	var b [16]byte
+	binary.LittleEndian.PutUint64(b[:8], dev)
+	binary.LittleEndian.PutUint64(b[8:], ino)
+	h := fnv.New64a()
+	_, _ = h.Write(b[:])
+	return h.Sum64()
 }
 
 // Attach implements p9.Attacher: every attach is the pinned root.
@@ -277,12 +333,22 @@ func (e *p9Export) setOwner(dirfd int, name string, flags int) {
 // confinedFile is one fid's file: the export's root plus a relative path.
 //
 // The p9 library serialises most operations per path node, but Lock, Close,
-// StatFS and the xattr operations have weaker guarantees, and the library's
-// Txattrwalk shares one File between two fids (closing it when the xattr fid
-// is clunked while the other fid lives on), so the state is behind mu and
-// Close only releases the open descriptor: path operations keep resolving
-// beneath the root, and an operation that needs the open descriptor after
-// Close answers EBADF (an *os.File never hands out a reused number).
+// StatFS and the xattr operations have weaker guarantees, so the state is
+// behind mu.
+//
+// The library's Txattrwalk shares one File between two fids: the fid it was
+// sent on and the new xattr fid, which gets the same File whenever GetXattr
+// or ListXattrs succeeds (p9/handlers.go txattrwalk; GetXattr and ListXattrs
+// refuse a result the library would then refuse, so a success always makes
+// an xattr fid). Each fid's last reference calls Close. The Linux client
+// sends Txattrwalk on an OPEN fid when that is the fid it finds for the inode
+// (fs/9p/fid.c v9fs_fid_find falls back to v9fs_fid_find_inode, the inode's
+// open fids), so Close counts owners: each successful GetXattr or ListXattrs
+// adds one, each Close drops one, and only the last Close releases the open
+// descriptor. Path operations keep resolving beneath the root after it, and
+// an operation that needs the open descriptor afterwards answers EBADF (an
+// *os.File never hands out a reused number). (Txattrcreate shares nothing: it
+// marks the fid it was sent on, whose own clunk applies it and closes it.)
 type confinedFile struct {
 	exp *p9Export
 
@@ -294,12 +360,13 @@ type confinedFile struct {
 	// follow; every later operation answers ESTALE.
 	stale bool
 	// file is the open descriptor (Open or Create), nil before and after.
+	// An open directory's position is used by Readdir under mu.
 	file *os.File
 	conn syscall.RawConn
-	// dirNames is the listing an open directory's Readdir serves offsets
-	// from; read again by a Readdir at offset 0.
-	dirNames  []string
-	dirListed bool
+	// xattrOwners is the number of xattr fids sharing this File that have
+	// not been closed yet (see the type's comment): Close releases the open
+	// descriptor only when it is zero.
+	xattrOwners int
 }
 
 var _ p9.File = (*confinedFile)(nil)
@@ -349,10 +416,6 @@ func p9Split(rel string) (string, string) {
 }
 
 func procFD(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
-
-func p9QIDOf(st *unix.Stat_t) p9.QID {
-	return p9.QID{Type: p9.FileMode(st.Mode).QIDType(), Path: st.Ino}
-}
 
 // Directory entry types (Linux DT_*), which a 9P2000.L Rreaddir entry
 // carries and the Linux client hands to getdents callers as d_type.
@@ -481,7 +544,7 @@ func (f *confinedFile) walk(names []string, wantStat bool) ([]p9.QID, *confinedF
 		}
 		_ = unix.Close(fd)
 		st = s
-		qids = append(qids, p9QIDOf(&st))
+		qids = append(qids, f.exp.qidOf(&st))
 	}
 	return qids, &confinedFile{exp: f.exp, rel: rel}, st, nil
 }
@@ -518,7 +581,7 @@ func (f *confinedFile) GetAttr(req p9.AttrMask) (p9.QID, p9.AttrMask, p9.Attr, e
 	if err := f.object(func(_ int, s *unix.Stat_t) error { st = *s; return nil }); err != nil {
 		return p9.QID{}, p9.AttrMask{}, p9.Attr{}, p9Err(err)
 	}
-	return p9QIDOf(&st), p9StatValid(req), f.exp.statToAttr(&st), nil
+	return f.exp.qidOf(&st), p9StatValid(req), f.exp.statToAttr(&st), nil
 }
 
 // p9StatValid is the part of req that a stat answers: everything but the
@@ -625,13 +688,18 @@ func (f *confinedFile) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 	}))
 }
 
-// Close implements p9.File.Close: it releases the open descriptor, if any.
-// Idempotent.
+// Close implements p9.File.Close, called once by each fid sharing this File
+// when its last reference goes: the last of them releases the open
+// descriptor, if any (see confinedFile). Idempotent once released.
 func (f *confinedFile) Close() error {
 	f.mu.Lock()
+	if f.xattrOwners > 0 {
+		f.xattrOwners--
+		f.mu.Unlock()
+		return nil
+	}
 	file := f.file
 	f.file, f.conn = nil, nil
-	f.dirNames, f.dirListed = nil, false
 	f.mu.Unlock()
 	if file != nil {
 		return p9Err(file.Close())
@@ -653,6 +721,9 @@ func (f *confinedFile) Close() error {
 // server. EPERM rather than EACCES because it is the server's rule for the
 // object, not its permission bits, that refuses it. A symlink stays ELOOP,
 // as an open refusing to follow it answers.
+//
+// O_DIRECTORY (p9WireDirectory) keeps its meaning: anything but a directory
+// is ENOTDIR, so a directory replaced by a file after the walk is not opened.
 func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	if f.exp.readOnly && p9OpenWrites(mode) {
 		return p9.QID{}, 0, linux.EROFS
@@ -673,6 +744,9 @@ func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 		return p9.QID{}, 0, p9Err(err)
 	}
 	defer unix.Close(pfd)
+	if uint32(mode)&p9WireDirectory != 0 && st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return p9.QID{}, 0, linux.ENOTDIR
+	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFREG, unix.S_IFDIR:
 	case unix.S_IFLNK:
@@ -698,7 +772,7 @@ func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	if err := f.install(fd, rel); err != nil {
 		return p9.QID{}, 0, err
 	}
-	return p9QIDOf(&st), 0, nil
+	return f.exp.qidOf(&st), 0, nil
 }
 
 // p9OpenTestHook, when set, is called by Open with the file's path before
@@ -727,7 +801,6 @@ func (f *confinedFile) install(fd int, rel string) error {
 		return linux.EBUSY
 	}
 	f.file, f.conn = file, conn
-	f.dirNames, f.dirListed = nil, false
 	return nil
 }
 
@@ -797,11 +870,30 @@ func xattrTarget(st *unix.Stat_t) bool {
 	return typ == unix.S_IFREG || typ == unix.S_IFDIR
 }
 
-// p9Getxattr is getxattr(2); a variable so a test can stand in for a value
-// that changes between calls.
-var p9Getxattr = unix.Getxattr
+// p9Getxattr and p9Listxattr are getxattr(2) and listxattr(2); variables so
+// a test can stand in for a value that changes between calls, or a list
+// larger than the kernel would give.
+var (
+	p9Getxattr  = unix.Getxattr
+	p9Listxattr = unix.Listxattr
+)
 
-// GetXattr implements p9.File.GetXattr through the pinned object.
+// p9MaxXattr is the p9 library's maximumLength (p9/transport.go), the largest
+// value or name list its Txattrwalk accepts: GetXattr and ListXattrs refuse a
+// larger one themselves, so that every success becomes an xattr fid sharing
+// this File (see confinedFile).
+const p9MaxXattr = 4 * 1024 * 1024
+
+// addXattrOwner records one more xattr fid sharing this File: the library
+// makes one for every successful GetXattr or ListXattrs.
+func (f *confinedFile) addXattrOwner() {
+	f.mu.Lock()
+	f.xattrOwners++
+	f.mu.Unlock()
+}
+
+// GetXattr implements p9.File.GetXattr through the pinned object. A value
+// larger than p9MaxXattr is E2BIG.
 func (f *confinedFile) GetXattr(attr string) ([]byte, error) {
 	var val []byte
 	err := f.object(func(fd int, st *unix.Stat_t) error {
@@ -834,10 +926,19 @@ func (f *confinedFile) GetXattr(attr string) ([]byte, error) {
 		}
 		return unix.ERANGE
 	})
-	return val, p9Err(err)
+	if err == nil && len(val) > p9MaxXattr {
+		err = unix.E2BIG
+	}
+	if err != nil {
+		return nil, p9Err(err)
+	}
+	f.addXattrOwner()
+	return val, nil
 }
 
-// ListXattrs implements p9.File.ListXattrs through the pinned object.
+// ListXattrs implements p9.File.ListXattrs through the pinned object. A list
+// that the library's Txattrwalk would carry in more than p9MaxXattr bytes
+// (each name and a NUL, or one NUL for none) is E2BIG.
 func (f *confinedFile) ListXattrs() ([]string, error) {
 	var names []string
 	err := f.object(func(fd int, st *unix.Stat_t) error {
@@ -845,7 +946,7 @@ func (f *confinedFile) ListXattrs() ([]string, error) {
 			return nil
 		}
 		for i := 0; i < 8; i++ {
-			sz, err := unix.Listxattr(procFD(fd), nil)
+			sz, err := p9Listxattr(procFD(fd), nil)
 			if err != nil {
 				return err
 			}
@@ -853,7 +954,7 @@ func (f *confinedFile) ListXattrs() ([]string, error) {
 				return nil
 			}
 			buf := make([]byte, sz)
-			n, err := unix.Listxattr(procFD(fd), buf)
+			n, err := p9Listxattr(procFD(fd), buf)
 			if err == unix.ERANGE {
 				continue
 			}
@@ -869,7 +970,27 @@ func (f *confinedFile) ListXattrs() ([]string, error) {
 		}
 		return unix.ERANGE
 	})
-	return names, p9Err(err)
+	if err == nil && p9XattrListSize(names) > p9MaxXattr {
+		err = unix.E2BIG
+	}
+	if err != nil {
+		return nil, p9Err(err)
+	}
+	f.addXattrOwner()
+	return names, nil
+}
+
+// p9XattrListSize is the size of the library's encoding of names in a
+// Txattrwalk: strings.Join(names, "\x00") + "\x00".
+func p9XattrListSize(names []string) int {
+	if len(names) == 0 {
+		return 1
+	}
+	n := len(names)
+	for _, name := range names {
+		n += len(name)
+	}
+	return n
 }
 
 // p9GuestXattr refuses a name a guest may not set or remove: only user.*.
@@ -1012,7 +1133,7 @@ func (f *confinedFile) Create(name string, flags p9.OpenFlags, permissions p9.Fi
 	if err := nf.install(nfd, nf.rel); err != nil {
 		return nil, p9.QID{}, 0, err
 	}
-	return nf, p9QIDOf(&st), 0, nil
+	return nf, f.exp.qidOf(&st), 0, nil
 }
 
 // Mkdir implements p9.File.Mkdir: mkdirat beneath the pinned directory, then
@@ -1054,7 +1175,7 @@ func (f *confinedFile) Mkdir(name string, permissions p9.FileMode, _ p9.UID, _ p
 	if err != nil {
 		return p9.QID{}, p9Err(err)
 	}
-	return p9QIDOf(&st), nil
+	return f.exp.qidOf(&st), nil
 }
 
 // Symlink implements p9.File.Symlink: symlinkat beneath the pinned directory
@@ -1077,7 +1198,7 @@ func (f *confinedFile) Symlink(oldName string, newName string, _ p9.UID, _ p9.GI
 	if err != nil {
 		return p9.QID{}, p9Err(err)
 	}
-	return p9QIDOf(&st), nil
+	return f.exp.qidOf(&st), nil
 }
 
 // sameExport returns other as a file of this export, or EXDEV.
@@ -1187,12 +1308,25 @@ func (f *confinedFile) UnlinkAt(name string, flags uint32) error {
 // name[s]. type is the entry's DT_* type (p9DirentType).
 func p9DirentSize(name string) int { return 13 + 8 + 1 + 2 + len(name) }
 
-// Readdir implements p9.File.Readdir on the open directory: names from its
-// descriptor, QID and DT_* type by fstatat without following. Offsets are cookies
-// into a listing taken at offset 0 (or the first call): entry i has offset
-// i+1, and a call returns the entries after its offset that fit in count
-// bytes.
+// Readdir implements p9.File.Readdir on the open directory: one bounded page
+// per call, read with getdents64 from the directory's own descriptor, never a
+// listing of the whole directory.
+//
+// Offsets are the filesystem's own: 0 is the start, and every entry carries
+// the d_off cookie getdents64 returned with it (the position after it), which
+// the guest sends back to continue. A call seeks the descriptor to its offset
+// (its position is guarded by mu), reads entries in p9ReaddirBuf-sized
+// batches, skips "." and "..", fstatats each without following it (an entry
+// removed since it was read, ENOENT, is skipped before its size is counted),
+// and stops before the next entry would take the page past count bytes. Each
+// entry's QID and DT_* type come from that fstat. The work and memory of one
+// call are bounded by count and the batch size, whatever the directory's
+// size; an addition or removal between two calls is the filesystem's to order
+// against its cookies, as for any reader of a directory. count is the guest's,
+// and the library passes it through unchecked: a page is at most
+// p9MaxReaddir bytes, whatever the guest asks.
 func (f *confinedFile) Readdir(offset uint64, count uint32) (p9.Dirents, error) {
+	count = min(count, p9MaxReaddir)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.conn == nil {
@@ -1203,35 +1337,7 @@ func (f *confinedFile) Readdir(offset uint64, count uint32) (p9.Dirents, error) 
 		ferr error
 	)
 	if err := f.conn.Control(func(fd uintptr) {
-		dirfd := int(fd)
-		if offset == 0 || !f.dirListed {
-			names, err := p9ListDir(dirfd)
-			if err != nil {
-				ferr = err
-				return
-			}
-			f.dirNames, f.dirListed = names, true
-		}
-		size := 0
-		for i := offset; i < uint64(len(f.dirNames)); i++ {
-			name := f.dirNames[i]
-			need := p9DirentSize(name)
-			if size+need > int(count) {
-				return
-			}
-			var st unix.Stat_t
-			if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				if err == unix.ENOENT {
-					continue // removed since the listing
-				}
-				if len(ents) == 0 {
-					ferr = err
-				}
-				return
-			}
-			size += need
-			ents = append(ents, p9.Dirent{QID: p9QIDOf(&st), Offset: i + 1, Type: p9DirentType(&st), Name: name})
-		}
+		ents, ferr = f.exp.readdirPage(int(fd), offset, int(count))
 	}); err != nil {
 		return nil, linux.EBADF
 	}
@@ -1241,33 +1347,113 @@ func (f *confinedFile) Readdir(offset uint64, count uint32) (p9.Dirents, error) 
 	return ents, nil
 }
 
-// p9ListDir reads every name in the directory dirfd from its start.
-func p9ListDir(dirfd int) ([]string, error) {
-	if _, err := unix.Seek(dirfd, 0, io.SeekStart); err != nil {
+// p9MaxReaddir is the most entry bytes one Readdir page carries: the
+// largest Rreaddir payload a 1 MiB message holds (the msize shed's guest
+// mounts with, cmd/shed-agent/mount9p.go) after its 11-byte header (size[4]
+// type[1] tag[2] count[4]). The library's Treaddir passes the guest's count
+// to Readdir unchecked against the negotiated msize or its own
+// maximumLength (p9MaxXattr), and its Rreaddir encoding keeps every entry
+// that fits that count; a page cut to this size stays within a 1 MiB frame,
+// and so within the library's limit, and bounds a call's memory and work.
+const p9MaxReaddir uint32 = 1<<20 - 11
+
+// p9ReaddirBuf is the most one getdents64 call reads: a batch of entries,
+// whatever the directory's size. (It holds any one entry: a name is at most
+// 255 bytes.)
+const p9ReaddirBuf = 32 * 1024
+
+// p9Getdents and p9Fstatat are getdents64(2) and fstatat(2); variables so a
+// test can count the work one page does.
+var (
+	p9Getdents = unix.Getdents
+	p9Fstatat  = unix.Fstatat
+)
+
+// readdirPage reads, from the open directory dirfd, the entries after offset
+// that fit in count bytes (see Readdir).
+func (e *p9Export) readdirPage(dirfd int, offset uint64, count int) (p9.Dirents, error) {
+	// An offset is a cookie the filesystem handed out (as an off_t), or one a
+	// guest made up: lseek decides, and a bad one is its error.
+	if _, err := unix.Seek(dirfd, int64(offset), io.SeekStart); err != nil {
 		return nil, err
 	}
-	var names []string
-	buf := make([]byte, 32*1024)
+	bufSize := p9ReaddirBuf
+	if count < bufSize {
+		// A small page needs no more than about its own size of entries
+		// (a getdents64 record is never much larger than its Rreaddir
+		// entry), but always room for one entry with the longest name.
+		bufSize = max(count, 512)
+	}
+	buf := make([]byte, bufSize)
+	var ents p9.Dirents
+	size := 0
 	for {
-		n, err := unix.Getdents(dirfd, buf)
+		n, err := p9Getdents(dirfd, buf)
 		if err == unix.EINTR {
 			continue
 		}
 		if err != nil {
+			if len(ents) > 0 {
+				return ents, nil
+			}
 			return nil, err
 		}
 		if n <= 0 {
-			break
+			return ents, nil // the end of the directory
 		}
-		var batch []string
-		_, _, batch = unix.ParseDirent(buf[:n], -1, batch)
-		for _, name := range batch {
-			if name != "." && name != ".." {
-				names = append(names, name)
+		for b := buf[:n]; len(b) > 0; {
+			ent, rest, ok := p9ParseDirent64(b)
+			if !ok {
+				return nil, unix.EIO
 			}
+			b = rest
+			if ent.name == "." || ent.name == ".." {
+				continue
+			}
+			var st unix.Stat_t
+			if err := p9Fstatat(dirfd, ent.name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if err == unix.ENOENT {
+					continue // removed since getdents64 read it
+				}
+				if len(ents) == 0 {
+					return nil, err
+				}
+				return ents, nil
+			}
+			need := p9DirentSize(ent.name)
+			if size+need > count {
+				return ents, nil
+			}
+			size += need
+			ents = append(ents, p9.Dirent{QID: e.qidOf(&st), Offset: ent.off, Type: p9DirentType(&st), Name: ent.name})
 		}
 	}
-	return names, nil
+}
+
+// p9Dirent64 is one getdents64 record: its name and its d_off cookie.
+type p9Dirent64 struct {
+	off  uint64
+	name string
+}
+
+// p9ParseDirent64 parses the linux_dirent64 at the start of b (d_ino u64,
+// d_off s64, d_reclen u16, d_type u8, d_name NUL-terminated, in the host's
+// byte order) and returns it and the rest of b; ok is false for a record that
+// does not fit b.
+func p9ParseDirent64(b []byte) (p9Dirent64, []byte, bool) {
+	const nameAt = 19
+	if len(b) < nameAt {
+		return p9Dirent64{}, nil, false
+	}
+	reclen := int(binary.NativeEndian.Uint16(b[16:18]))
+	if reclen <= nameAt || reclen > len(b) {
+		return p9Dirent64{}, nil, false
+	}
+	name := b[nameAt:reclen]
+	if i := bytes.IndexByte(name, 0); i >= 0 {
+		name = name[:i]
+	}
+	return p9Dirent64{off: binary.NativeEndian.Uint64(b[8:16]), name: string(name)}, b[reclen:], true
 }
 
 // Readlink implements p9.File.Readlink on the pinned symlink.
