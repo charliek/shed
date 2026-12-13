@@ -618,20 +618,29 @@ func (c *p9raw) xattrcreate(fid uint32, name string, size uint64, flags uint32) 
 	return p9done(c.rpc(p9Txattrcreate, e))
 }
 
-// xattrSet runs the library's set path on fid: Txattrcreate, Twrite of the
-// value, Tclunk (which applies it). fid is consumed.
+// xattrSet runs the library's set path on fid as the Linux client does
+// (v9fs_fid_xattr_set): Txattrcreate, Twrite of the value, Tclunk (which
+// applies it), answering the first error. fid is consumed.
+//
+// shed's server zeroes Txattrcreate's size on the wire (p9_framefilter.go), so
+// there a non-empty value's Twrite is refused (EINVAL), and that is the answer,
+// as a Linux guest sees it; the Tclunk is still sent (and asks the server for
+// an empty value, which it refuses). An empty value's answer is the Tclunk's:
+// the server's refusal.
 func (c *p9raw) xattrSet(fid uint32, name string, value []byte) error {
 	if err := c.xattrcreate(fid, name, uint64(len(value)), 0); err != nil {
 		_ = c.clunk(fid)
 		return err
 	}
+	var werr error
 	if len(value) > 0 {
-		if _, err := c.write(fid, 0, value); err != nil {
-			_ = c.clunk(fid)
-			return err
-		}
+		_, werr = c.write(fid, 0, value)
 	}
-	return c.clunk(fid)
+	cerr := c.clunk(fid)
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
 
 // xattrRemove runs the library's remove path on fid: Txattrcreate with size 0

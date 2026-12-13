@@ -129,6 +129,14 @@ type Client struct {
 	// forces another request in between).
 	beforeStaleSave func(name string)
 
+	// mountScanStop is closed by Close, after which the start-up scan of
+	// server mounts (started as NewClient's last step, at most once per
+	// client) logs nothing more; mountScanDone is closed when that scan
+	// returns. Both nil when no scan was started (a zero-value Client).
+	mountScanStop     chan struct{}
+	mountScanDone     chan struct{}
+	mountScanStopOnce sync.Once
+
 	// beforeVMDial, when set, runs in an operation that reaches into a
 	// running VM (exec, sessions, a service dial) after it has checked the
 	// shed's record and before it connects (tests: it replaces the shed in
@@ -176,13 +184,6 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, ru
 	client.rulesApplied = applied
 	client.gate = newGate(client, netMgr.Gateway(), egress)
 
-	// A server mount with a symbolic link in its path is never served: say
-	// so once, now (the path is looked at, never resolved). Advisory only,
-	// so it runs off the start-up path: a stalled filesystem under a mount
-	// cannot delay the server's start. Serving is held to openExportRoot at
-	// each create or start whatever this finds.
-	go startupMountScan(serverCfg)
-
 	// Load existing instances to populate CID and IP maps
 	if err := client.loadExistingInstances(); err != nil {
 		return nil, fmt.Errorf("failed to load existing instances: %w", err)
@@ -191,7 +192,40 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, ru
 	// whose removal was not acknowledged).
 	client.loadReservations()
 
+	// Last, once nothing can fail: a server mount with a symbolic link in
+	// its path is never served, so say so once, now (the path is looked
+	// at, never resolved). Advisory only, so it runs off the start-up path:
+	// a stalled filesystem under a mount cannot delay the server's start.
+	// It reads a copy of the mounts and ends with the client (Close).
+	// Serving is held to openExportRoot at each create or start whatever
+	// this finds.
+	client.startMountScan(snapshotServerMounts(serverCfg))
+
 	return client, nil
+}
+
+// startMountScan starts the start-up scan of server mounts, at most once per
+// client.
+func (c *Client) startMountScan(mounts []serverMountRef) {
+	if c.mountScanStop != nil {
+		return
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	c.mountScanStop, c.mountScanDone = stop, done
+	go func() {
+		defer close(done)
+		scanServerMounts(mounts, stop)
+	}()
+}
+
+// stopMountScan tells the start-up scan (if one was started) to log nothing
+// more. It does not wait: a check under way returns when its filesystem does.
+func (c *Client) stopMountScan() {
+	c.mountScanStopOnce.Do(func() {
+		if c.mountScanStop != nil {
+			close(c.mountScanStop)
+		}
+	})
 }
 
 // loadExistingInstances loads metadata for existing instances. It runs
@@ -410,6 +444,8 @@ func (c *Client) acquireCreateLock(name string) func() {
 // parallel) after releasing it. A server registered after the snapshot — a
 // create racing daemon exit — dies with the process.
 func (c *Client) Close() error {
+	c.stopMountScan()
+
 	c.mu.Lock()
 	var servers []*P9Server
 	for _, set := range c.p9Servers {

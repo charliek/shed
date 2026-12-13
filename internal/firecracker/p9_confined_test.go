@@ -115,10 +115,18 @@ func TestConfinedWalkPathTracking(t *testing.T) {
 		})
 	}
 	// A name that is not one plain entry is refused before any lookup.
-	for _, bad := range []string{"", ".", "..", "a/b", "x\x00y"} {
-		if _, _, err := root.Walk([]string{bad}); !errors.Is(err, linux.EINVAL) {
-			t.Errorf("Walk(%q) = %v, want EINVAL", bad, err)
-		}
+	for _, bad := range []struct{ name, elem string }{
+		{"empty", ""},
+		{"dot", "."},
+		{"dot-dot", ".."},
+		{"slash", "a/b"},
+		{"nul", "x\x00y"},
+	} {
+		t.Run("invalid-name/"+bad.name, func(t *testing.T) {
+			if _, _, err := root.Walk([]string{bad.elem}); !errors.Is(err, linux.EINVAL) {
+				t.Errorf("Walk(%q) = %v, want EINVAL", bad.elem, err)
+			}
+		})
 	}
 }
 
@@ -353,8 +361,9 @@ func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
 	_, root := confinedRoot(t, hostDir, false, uid, gid)
 	failed := fmt.Sprintf("giving a new entry to %d:%d failed", uid, gid)
 	// Each of Create, Mkdir and Symlink must try to give its new entry to
-	// the remap owner: each succeeds and logs its own failed fchownat.
-	for i, op := range []struct {
+	// the remap owner: each succeeds and logs its own failed fchownat (one
+	// more failure logged than before it ran).
+	for _, op := range []struct {
 		name string
 		run  func(dir *confinedFile) error
 	}{
@@ -374,12 +383,15 @@ func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
 			return err
 		}},
 	} {
-		if err := op.run(walkConfined(t, root)); err != nil {
-			t.Fatalf("%s should succeed even if the owner cannot be set: %v", op.name, err)
-		}
-		if got := strings.Count(logs.String(), failed); got != i+1 {
-			t.Errorf("after %s: %d owner failures logged, want %d (it did not try to set the owner); log:\n%s", op.name, got, i+1, logs.String())
-		}
+		t.Run(op.name, func(t *testing.T) {
+			before := strings.Count(logs.String(), failed)
+			if err := op.run(walkConfined(t, root)); err != nil {
+				t.Fatalf("%s should succeed even if the owner cannot be set: %v", op.name, err)
+			}
+			if got := strings.Count(logs.String(), failed); got != before+1 {
+				t.Errorf("after %s: %d owner failures logged, want %d (it did not try to set the owner); log:\n%s", op.name, got, before+1, logs.String())
+			}
+		})
 	}
 }
 
@@ -574,23 +586,26 @@ func TestP9HostOpenFlags(t *testing.T) {
 
 func TestP9OpenWrites(t *testing.T) {
 	tests := []struct {
+		name string
 		wire uint32
 		want bool
 	}{
-		{0, false},
-		{0o4000, false}, // nonblock
-		{1, true},
-		{2, true},
-		{3, true},
-		{0o1000, true},    // rdonly|trunc
-		{0o2000, true},    // rdonly|append
-		{0o100, true},     // rdonly|creat
-		{0o200000, false}, // rdonly|directory
+		{"rdonly", 0, false},
+		{"rdonly-nonblock", 0o4000, false},
+		{"wronly", 1, true},
+		{"rdwr", 2, true},
+		{"accmode-3", 3, true},
+		{"rdonly-trunc", 0o1000, true},
+		{"rdonly-append", 0o2000, true},
+		{"rdonly-creat", 0o100, true},
+		{"rdonly-directory", 0o200000, false},
 	}
 	for _, tt := range tests {
-		if got := p9OpenWrites(p9.OpenFlags(tt.wire)); got != tt.want {
-			t.Errorf("p9OpenWrites(%#o) = %v, want %v", tt.wire, got, tt.want)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if got := p9OpenWrites(p9.OpenFlags(tt.wire)); got != tt.want {
+				t.Errorf("p9OpenWrites(%#o) = %v, want %v", tt.wire, got, tt.want)
+			}
+		})
 	}
 }
 

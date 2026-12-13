@@ -174,15 +174,17 @@ func ordinaryCases() []ordinaryCase {
 		}},
 		// A guest reads and writes no extended attributes on a host
 		// directory: get and list are EINVAL (the library's answer to the
-		// refusal), set and remove EOPNOTSUPP, the host's attributes stay,
-		// and the file itself works as ever.
+		// refusal), so is a set with a value (its Twrite refused: the size
+		// was zeroed on the wire), an empty set and a remove EOPNOTSUPP;
+		// the host's attributes stay, and the file itself works as ever.
 		{name: "xattrs-refused", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
 			p := confineFile(t, export, "f", "x")
 			setUserXattr(t, p, "user.a", "va")
 			before := recordPath(t, p)
 			f := c.fid()
 			mustWalk(t, c, root, f, "f")
-			wantErrno(t, label, "xattr set user.b", c.xattrSet(cloneFid(t, c, f), "user.b", []byte("vb")), syscall.EOPNOTSUPP)
+			wantErrno(t, label, "xattr set user.b", c.xattrSet(cloneFid(t, c, f), "user.b", []byte("vb")), syscall.EINVAL)
+			wantErrno(t, label, "xattr empty set user.b", c.xattrSet(cloneFid(t, c, f), "user.b", nil), syscall.EOPNOTSUPP)
 			v, err := c.xattrGet(f, "user.a")
 			wantErrno(t, label, "xattr get user.a", err, syscall.EINVAL)
 			if len(v) != 0 {
@@ -386,13 +388,14 @@ func TestP9Confine_ReaddirOversizedCount(t *testing.T) {
 
 // F6: a guest reads and writes no extended attributes in any namespace:
 // user.*, security.* (file capabilities: privilege for a host user who runs
-// the file), trusted.* and system.* set and remove are EOPNOTSUPP, a get is
-// EINVAL, and the file's own attributes stay as they were.
+// the file), trusted.* and system.*: a set with a value and a get are EINVAL,
+// an empty set and a remove EOPNOTSUPP, and the file's own attributes stay as
+// they were.
 func TestP9Confine_F6_GuestXattrsRefused(t *testing.T) {
 	names := []string{"user.ok", "user.probe", "security.capability", "security.shedtest", "trusted.shedtest", "system.posix_acl_access"}
 	for _, m := range p9ConfineModes() {
 		for _, name := range names {
-			for _, op := range []string{"set", "remove", "get"} {
+			for _, op := range []string{"set", "set-empty", "remove", "get"} {
 				t.Run(m.name+"/"+op+"/"+name, func(t *testing.T) {
 					label := fmt.Sprintf("F6 %s %s %s", m.name, op, name)
 					w := newConfineWorld(t)
@@ -407,6 +410,9 @@ func TestP9Confine_F6_GuestXattrsRefused(t *testing.T) {
 					switch op {
 					case "set":
 						err = c.xattrSet(f, name, []byte("\x01\x00\x00\x02"))
+						want = syscall.EINVAL
+					case "set-empty":
+						err = c.xattrSet(f, name, nil)
 					case "remove":
 						err = c.xattrRemove(f, name)
 					default:

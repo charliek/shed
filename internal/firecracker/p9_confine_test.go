@@ -564,8 +564,9 @@ func TestP9Confine_C1_SizeOnSymlinkFid(t *testing.T) {
 // C2: xattrs through a symlink's fid. Safe: refused, as on every file of a
 // host directory (a guest reads and writes no extended attributes there):
 // Txattrwalk get and list are EINVAL (the library's answer to any refusal),
-// set and remove EOPNOTSUPP; nothing of the target's is returned and nothing
-// changes. The control is the same on a regular file in the export carrying
+// and so is a set with a value (its Twrite refused, the size zeroed on the
+// wire), an empty set and a remove EOPNOTSUPP; nothing of the target's is
+// returned and nothing changes. The control is the same on a regular file in the export carrying
 // user.shed: the same refusals, its attributes unchanged, and the fid still
 // answers a Tgetattr.
 func TestP9Confine_C2_XattrOnSymlinkFid(t *testing.T) {
@@ -578,6 +579,9 @@ func TestP9Confine_C2_XattrOnSymlinkFid(t *testing.T) {
 		{"list", func(c *p9raw, fid uint32) ([]byte, error) { return c.xattrGet(fid, "") }, syscall.EINVAL},
 		{"set", func(c *p9raw, fid uint32) ([]byte, error) {
 			return nil, c.xattrSet(cloneFid(t, c, fid), "user.new", []byte("injected"))
+		}, syscall.EINVAL},
+		{"set-empty", func(c *p9raw, fid uint32) ([]byte, error) {
+			return nil, c.xattrSet(cloneFid(t, c, fid), "user.new", nil)
 		}, syscall.EOPNOTSUPP},
 		{"remove", func(c *p9raw, fid uint32) ([]byte, error) {
 			return nil, c.xattrRemove(cloneFid(t, c, fid), confineXattr)
@@ -809,17 +813,18 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 			}},
 		{name: "xattr-set", xattr: true,
 			run:     func(e *c4env) error { return e.c.xattrSet(e.fa, "user.new", []byte("injected")) },
-			swapped: syscall.EOPNOTSUPP, unswapped: syscall.EOPNOTSUPP,
+			swapped: syscall.EINVAL, unswapped: syscall.EINVAL, // the value's Twrite (size zeroed on the wire)
 			ordinary: func(t *testing.T, label string, e *c4env) {
 				wantInsideXattrsOnly(t, label, e.orig)
 			}},
 		// Txattrcreate (and its value) before the swap, the Tclunk that
-		// would apply it after.
+		// would apply it after. The value's Twrite is refused (the frame
+		// filter zeroed the size), so the Tclunk asks for an empty value.
 		{name: "xattr-set-across-swap", xattr: true,
 			pre: func(t *testing.T, e *c4env) {
 				mustP9(t, "Txattrcreate", e.c.xattrcreate(e.fa, "user.new", uint64(len("injected")), 0))
-				if _, err := e.c.write(e.fa, 0, []byte("injected")); err != nil {
-					t.Fatalf("Twrite xattr value: %v", err)
+				if _, err := e.c.write(e.fa, 0, []byte("injected")); !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("Twrite xattr value: %v, want EINVAL", describeP9Err(err))
 				}
 			},
 			run:     func(e *c4env) error { return e.c.clunk(e.fa) },
@@ -989,7 +994,7 @@ func TestP9Confine_C5_AncestorSwapped(t *testing.T) {
 			}},
 		{name: "xattr-set-f", xattr: true,
 			run:     func(e *c5env) error { return e.c.xattrSet(e.ff, "user.new", []byte("injected")) },
-			swapped: syscall.EOPNOTSUPP, unswapped: syscall.EOPNOTSUPP,
+			swapped: syscall.EINVAL, unswapped: syscall.EINVAL, // the value's Twrite (size zeroed on the wire)
 			ordinary: func(t *testing.T, label string, e *c5env) {
 				wantInsideXattrsOnly(t, label, filepath.Join(e.w.export, "d", "f"))
 			}},
@@ -1266,10 +1271,13 @@ func TestP9Confine_C6_ExportRootSwapped(t *testing.T) {
 			wantErrno(t, label, "Tsetattr size on the root", err, syscall.EINVAL)
 		}},
 		// An xattr set on the root is refused (a guest writes no extended
-		// attributes on a host directory), and lands on neither directory.
+		// attributes on a host directory: the value's Twrite EINVAL, an empty
+		// set EOPNOTSUPP), and lands on neither directory.
 		{name: "fresh-attach-xattr-root", run: func(t *testing.T, label string, e *c6env) {
 			err := e.c.xattrSet(cloneFid(t, e.c, e.fresh), "user.root", []byte("v"))
-			wantErrno(t, label, "xattr set on the root", err, syscall.EOPNOTSUPP)
+			wantErrno(t, label, "xattr set on the root", err, syscall.EINVAL)
+			err = e.c.xattrSet(cloneFid(t, e.c, e.fresh), "user.root", nil)
+			wantErrno(t, label, "xattr empty set on the root", err, syscall.EOPNOTSUPP)
 			for _, d := range []string{e.orig, e.w.outside} {
 				if got := recordXattrs(t, d); len(got) != 0 {
 					t.Errorf("%s: %s has xattrs %v, want none", label, filepath.Base(d), got)
@@ -1565,8 +1573,11 @@ func TestP9Confine_C7_HardLinks(t *testing.T) {
 	}
 }
 
-// C8: a read-only server refuses every change with EROFS (an xattr set or
-// remove too, before its refusal on any export) and still reads.
+// C8: a read-only server refuses every change with EROFS (an empty xattr set
+// or a remove too, before its refusal on any export) and still reads. An
+// xattr set with a value is the exception: its Twrite is refused first
+// (EINVAL, the size zeroed on the wire), and that is the answer a Linux guest
+// sees.
 func TestP9Confine_C8_ReadOnly(t *testing.T) {
 	type world struct {
 		w     confineWorld
@@ -1660,6 +1671,13 @@ func TestP9Confine_C8_ReadOnly(t *testing.T) {
 			}
 			return c.xattrSet(fa, "user.rw", []byte("written"))
 		}},
+		{"Txattrcreate-set-empty", func(c *p9raw, root uint32) error {
+			fa, err := walkA(c, root)
+			if err != nil {
+				return err
+			}
+			return c.xattrSet(fa, "user.rw", nil)
+		}},
 		{"Txattrcreate-remove", func(c *p9raw, root uint32) error {
 			fa, err := walkA(c, root)
 			if err != nil {
@@ -1679,8 +1697,12 @@ func TestP9Confine_C8_ReadOnly(t *testing.T) {
 				before := snapshotTree(t, wd.w.export)
 				c, root := connectConfine(t, serveConfine(t, wd.w.export, m, true))
 				err := op.run(c, root)
-				if !errors.Is(err, syscall.EROFS) {
-					t.Errorf("%s: read-only server answered %v, want EROFS", label, describeP9Err(err))
+				want := syscall.EROFS
+				if op.name == "Txattrcreate-set" {
+					want = syscall.EINVAL
+				}
+				if !errors.Is(err, want) {
+					t.Errorf("%s: read-only server answered %v, want %v", label, describeP9Err(err), want)
 				}
 				checkTreeUnchanged(t, label, "read-only export", wd.w.export, before)
 			})

@@ -201,21 +201,58 @@ func SymlinkedServerMounts(mounts map[string]config.MountConfig) []SymlinkedMoun
 	return out
 }
 
-// startupMountScan is the server-start scan NewClient runs in the
-// background; a variable so a test can stand in for one that stalls.
-var startupMountScan = warnSymlinkedServerMounts
+// serverMountRef is one configured server mount as the start-up scan sees
+// it: a copy of its name and source, so the scan never reads the server's
+// config after NewClient returns.
+type serverMountRef struct{ name, source string }
 
-// warnSymlinkedServerMounts logs, once at server start, each configured
-// server mount whose path has a symbolic link: it will not be served.
-func warnSymlinkedServerMounts(serverCfg *config.ServerConfig) {
+// snapshotServerMounts copies the configured server mounts' names and sources,
+// by name.
+func snapshotServerMounts(serverCfg *config.ServerConfig) []serverMountRef {
 	if serverCfg == nil {
-		return
+		return nil
 	}
-	for _, m := range SymlinkedServerMounts(serverCfg.Mounts) {
-		if m.Err != nil {
+	out := make([]serverMountRef, 0, len(serverCfg.Mounts))
+	for name, m := range serverCfg.Mounts {
+		out = append(out, serverMountRef{name: name, source: m.Source})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+// mountScanCheck is the start-up scan's check of one mount's path
+// (SymlinkedComponent: Lstat only); a variable so a test can stand in for a
+// check that stalls.
+var mountScanCheck = SymlinkedComponent
+
+// scanServerMounts logs, once at server start, each server mount whose path
+// has a symbolic link: it will not be served. Once stop is closed (the client
+// closed) it logs nothing more and checks no further mount: stop is looked at
+// before each mount's check and before each line. A check already under way
+// cannot be interrupted (an Lstat on a stalled filesystem); the scan returns
+// when it does. A nil stop never stops.
+func scanServerMounts(mounts []serverMountRef, stop <-chan struct{}) {
+	stopped := func() bool {
+		select {
+		case <-stop:
+			return true
+		default:
+			return false
+		}
+	}
+	for _, m := range mounts {
+		if stopped() {
+			return
+		}
+		comp, err := mountScanCheck(m.source)
+		if err != nil || comp == "" {
 			continue // a path that cannot be checked now is reported when a shed starts
 		}
-		log.Printf("Warning: server mount %q: %s", m.Name, m.Message())
+		if stopped() {
+			return
+		}
+		sm := SymlinkedMount{Name: m.name, Source: m.source, Component: comp}
+		log.Printf("Warning: server mount %q: %s", sm.Name, sm.Message())
 	}
 }
 
