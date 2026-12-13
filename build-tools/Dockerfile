@@ -39,6 +39,9 @@
 FROM debian:trixie-slim AS builder
 
 ARG EROFS_UTILS_VERSION=v1.9.1
+# sha256 of GitHub's source archive for that tag (the tarball fetched below);
+# bump both together. The build stops at the check if the bytes differ.
+ARG EROFS_UTILS_SHA256=a9ef5ab67c4b8d2d3e9ed71f39cd008bda653142a720d8a395a36f1110d0c432
 
 # Build deps for erofs-utils:
 #   - autoconf/automake/libtool/pkg-config: build system
@@ -66,6 +69,7 @@ RUN apt-get update \
 WORKDIR /src
 RUN curl -fsSL "https://github.com/erofs/erofs-utils/archive/refs/tags/${EROFS_UTILS_VERSION}.tar.gz" \
         -o erofs-utils.tar.gz \
+    && echo "${EROFS_UTILS_SHA256}  erofs-utils.tar.gz" | sha256sum -c - \
     && tar -xzf erofs-utils.tar.gz --strip-components=1 \
     && rm erofs-utils.tar.gz
 
