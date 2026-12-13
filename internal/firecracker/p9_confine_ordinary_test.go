@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -528,4 +529,186 @@ func TestP9Confine_ConcurrentRenamesAndReads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// More 9P2000.L open flags on the wire (P9_DOTL_*).
+const (
+	oNONBLOCK = uint32(0o4000)
+	oDSYNC    = uint32(0o10000)
+	oSYNC     = uint32(0o4000000)
+)
+
+// lopenWithin is Tlopen of fid with a deadline: a regression that opens a
+// FIFO on the host would park the server in open(2) until a writer came, so
+// on the deadline the FIFO (when one is named) is opened O_RDWR, which
+// satisfies both ends and releases the server, and the test fails instead of
+// hanging.
+func lopenWithin(t *testing.T, c *p9raw, fid, flags uint32, fifo string) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.lopen(fid, flags)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		if fifo != "" {
+			if fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+				defer unix.Close(fd)
+				<-done
+			}
+		}
+		t.Fatalf("Tlopen (flags %#o) did not answer within 5s: the server opened a FIFO", flags)
+		return nil
+	}
+}
+
+// The server opens only regular files and directories (Tlopen): a FIFO and a
+// character device in the export are refused with EPERM in every mode (a
+// socket with EINVAL, by the library), never opened on the host, while their
+// metadata still reads.
+// A regular file still opens in every mode a guest uses, a directory reads,
+// a symlink is still ELOOP, and O_TRUNC (through the reopen of the pinned
+// object) truncates exactly the file named. Both configurations, and a
+// read-only export.
+func TestP9Confine_OpenOnlyFilesAndDirectories(t *testing.T) {
+	for _, m := range p9ConfineModes() {
+		for _, readOnly := range []bool{false, true} {
+			name := m.name
+			if readOnly {
+				name += "/read-only"
+			}
+			t.Run(name, func(t *testing.T) {
+				w := newConfineWorld(t)
+				fifo := filepath.Join(w.export, "fifo")
+				mustP9(t, "mkfifo", unix.Mkfifo(fifo, 0o666))
+				mustP9(t, "mknod socket", unix.Mknod(filepath.Join(w.export, "sock"), unix.S_IFSOCK|0o666, 0))
+				devErr := unix.Mknod(filepath.Join(w.export, "null"), unix.S_IFCHR|0o666, int(unix.Mkdev(1, 3)))
+				f := confineFile(t, w.export, "f", "hello world")
+				g := confineFile(t, w.export, "g", "sibling")
+				confineMkdir(t, filepath.Join(w.export, "d"))
+				confineFile(t, w.export, "d/inner", "x")
+				mustP9(t, "symlink", os.Symlink("f", filepath.Join(w.export, "ln")))
+				c, root := connectConfine(t, serveConfine(t, w.export, m, readOnly))
+
+				modes := []uint32{oRDONLY, oRDONLY | oNONBLOCK}
+				if !readOnly {
+					modes = append(modes, oWRONLY, oRDWR, oRDWR|oNONBLOCK, oWRONLY|oAPPEND)
+				}
+				for _, special := range []string{"fifo", "sock", "null"} {
+					t.Run(special, func(t *testing.T) {
+						if special == "null" && devErr != nil {
+							t.Skipf("mknod of a character device is not permitted here (%v): the device case is not run", devErr)
+						}
+						named := ""
+						if special == "fifo" {
+							named = fifo
+						}
+						// The p9 library itself answers EINVAL for a socket
+						// (not one of its CanOpen types) before Open is
+						// reached; Open's own refusal of one is
+						// TestConfinedOpenRefusesSpecialFiles.
+						want := syscall.EPERM
+						if special == "sock" {
+							want = syscall.EINVAL
+						}
+						for _, flags := range modes {
+							fid := c.fid()
+							mustWalk(t, c, root, fid, special)
+							err := lopenWithin(t, c, fid, flags, named)
+							wantErrno(t, special, fmt.Sprintf("Tlopen %#o", flags), err, want)
+							_ = c.clunk(fid)
+						}
+						// Its metadata still reads (never by opening it).
+						fid := c.fid()
+						mustWalk(t, c, root, fid, special)
+						if _, err := c.getattr(fid, p9GetAttrAll); err != nil {
+							t.Errorf("Tgetattr %s: %v", special, err)
+						}
+						_ = c.clunk(fid)
+					})
+				}
+
+				fileModes := []uint32{oRDONLY, oRDONLY | oNONBLOCK}
+				if !readOnly {
+					fileModes = append(fileModes, oWRONLY, oRDWR, oWRONLY|oAPPEND, oRDWR|oAPPEND, oRDWR|oDSYNC, oRDWR|oSYNC, oRDWR|oNONBLOCK)
+				}
+				for _, flags := range fileModes {
+					fid := c.fid()
+					mustWalk(t, c, root, fid, "f")
+					if _, err := c.lopen(fid, flags); err != nil {
+						t.Errorf("Tlopen f %#o: %v", flags, err)
+					} else if flags&3 != oWRONLY {
+						if data, err := c.read(fid, 0, 64); err != nil || string(data) != "hello world" {
+							t.Errorf("read f after Tlopen %#o = %q, %v", flags, data, err)
+						}
+					}
+					_ = c.clunk(fid)
+				}
+
+				d := c.fid()
+				mustWalk(t, c, root, d, "d")
+				if _, err := c.lopen(d, oRDONLY); err != nil {
+					t.Errorf("Tlopen d: %v", err)
+				} else if names, err := c.readdirNames(d); err != nil || !slicesContain(names, "inner") {
+					t.Errorf("readdir d = %v, %v", names, err)
+				}
+				_ = c.clunk(d)
+				if !readOnly {
+					for _, flags := range []uint32{oWRONLY, oRDWR} {
+						d := c.fid()
+						mustWalk(t, c, root, d, "d")
+						_, err := c.lopen(d, flags)
+						wantErrno(t, "directory", fmt.Sprintf("Tlopen %#o", flags), err, syscall.EISDIR)
+						_ = c.clunk(d)
+					}
+				}
+
+				// A symlink: refused by the library (EINVAL) as before; Open's
+				// own ELOOP is TestConfinedOpenRefusesSpecialFiles.
+				ln := c.fid()
+				mustWalk(t, c, root, ln, "ln")
+				_, err := c.lopen(ln, oRDONLY)
+				wantErrno(t, "symlink", "Tlopen", err, syscall.EINVAL)
+				_ = c.clunk(ln)
+
+				if readOnly {
+					tf := c.fid()
+					mustWalk(t, c, root, tf, "f")
+					_, err := c.lopen(tf, oWRONLY|oTRUNC)
+					wantErrno(t, "read-only", "Tlopen O_TRUNC", err, syscall.EROFS)
+					if got := hostContent(t, f); got != "hello world" {
+						t.Errorf("read-only: f is %q after a refused O_TRUNC", got)
+					}
+					return
+				}
+				ino := inode(t, f)
+				tf := c.fid()
+				mustWalk(t, c, root, tf, "f")
+				if _, err := c.lopen(tf, oWRONLY|oTRUNC); err != nil {
+					t.Fatalf("Tlopen f O_WRONLY|O_TRUNC: %v", err)
+				}
+				if got := hostContent(t, f); got != "" {
+					t.Errorf("f is %q after O_TRUNC, want empty", got)
+				}
+				if inode(t, f) != ino {
+					t.Error("O_TRUNC replaced f instead of truncating it")
+				}
+				if got := hostContent(t, g); got != "sibling" {
+					t.Errorf("the sibling g is %q, want it untouched", got)
+				}
+			})
+		}
+	}
+}
+
+func slicesContain(names []string, want string) bool {
+	for _, n := range names {
+		if n == want {
+			return true
+		}
+	}
+	return false
 }

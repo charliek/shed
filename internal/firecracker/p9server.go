@@ -13,13 +13,12 @@ import (
 	"time"
 
 	"github.com/hugelgupf/p9/p9"
-	"golang.org/x/sys/unix"
 )
 
 // defaultP9DrainTimeout is Close's backstop for connection handlers that are
 // still running after their connections were closed. Closing a connection ends
 // the p9 library's read loop, but a request already blocked in a host syscall
-// (an open(2) on a FIFO, a wedged network filesystem) only returns when that
+// (a read or write on a wedged network filesystem) only returns when that
 // syscall does, and the library waits for it before tearing the connection
 // down (hugelgupf/p9 connState.stop). A healthy handler exits within
 // milliseconds of its connection closing, so this only bounds the wedged case.
@@ -90,6 +89,7 @@ type P9Server struct {
 // from peerIP (the shed's guest address) only. The server is created but
 // not yet serving; call Start to begin accepting connections.
 //
+// hostPath is opened with openExportRoot (no symbolic link anywhere in it).
 // Every operation is confined to hostPath as it was opened here (see
 // p9_confined.go); a read-only server refuses every change with EROFS. When
 // targetUID and targetGID are both 0 owners pass through unchanged
@@ -97,20 +97,11 @@ type P9Server struct {
 // targetUID:targetGID and an owner of 0 is reported as them (remap). It fails
 // when the kernel lacks openat2.
 func NewP9Server(bridgeIP, peerIP, hostPath, mountPath string, readOnly bool, targetUID, targetGID int) (*P9Server, error) {
-	root, err := openP9Root(hostPath)
+	root, err := openExportRoot(hostPath, exportProject)
 	if err != nil {
 		return nil, err
 	}
 	return newP9ServerOnRoot(bridgeIP, peerIP, hostPath, mountPath, readOnly, root, targetUID, targetGID)
-}
-
-// openP9Root opens a shared directory's root for a P9Server.
-func openP9Root(hostPath string) (*os.File, error) {
-	root, err := os.OpenFile(hostPath, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("9P server: open host directory: %w", err)
-	}
-	return root, nil
 }
 
 // p9RootOwner is the owner files the guest creates in root are given: the

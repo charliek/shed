@@ -24,7 +24,7 @@ import (
 )
 
 func TestP9Server_StartStop(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 
 	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
@@ -70,7 +70,7 @@ func TestP9Server_StartStop(t *testing.T) {
 }
 
 func TestP9Server_ReadWrite(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 
 	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
@@ -162,7 +162,7 @@ func TestP9Server_ReadWrite(t *testing.T) {
 // remounts, or speaks 9P directly) is refused every change with EROFS, and
 // reads still work. (TestP9Confine_C8_ReadOnly covers every operation.)
 func TestP9Server_ReadOnly(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	if err := os.WriteFile(filepath.Join(hostDir, "existing"), []byte("kept"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestP9Server_ReadOnly(t *testing.T) {
 }
 
 func TestP9Server_MultipleConnections(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 
 	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
@@ -398,15 +398,32 @@ func goroutinesIn(frame string) int {
 	}
 }
 
-// p9OpenFrame is the host-side open a wedged 9P request is parked in.
+// p9OpenFrame is the server frame a wedged 9P request is parked in.
 const p9OpenFrame = "firecracker.(*confinedFile).Open("
 
-// wedgeHandler parks one of srv's connection handlers inside a host open(2)
-// that cannot return on its own: a 9P client opens a FIFO in the shared
-// directory for reading, and nothing opens it for writing. Closing the
-// connection cannot interrupt that syscall, and the p9 library waits for the
-// in-flight request before its Handle returns, so the handler outlives
-// Close's force-close — exactly the case the drain backstop bounds.
+// p9WedgeName is the file name whose Tlopen parks forever (p9OpenTestHook).
+const p9WedgeName = "wedge.blocked"
+
+// installWedgeHook makes every Tlopen of a file named p9WedgeName park
+// forever, inside Open. (A host open(2) of a FIFO with no writer used to be
+// the wedge; the server now refuses to open a FIFO.) Installed
+// once for the test binary and never removed: parked handlers still hold it.
+var installWedgeHook = sync.OnceFunc(func() {
+	never := make(chan struct{})
+	hook := func(rel string) {
+		if rel == p9WedgeName {
+			<-never
+		}
+	}
+	p9OpenTestHook.Store(&hook)
+})
+
+// wedgeHandler parks one of srv's connection handlers inside an open that
+// cannot return on its own: a 9P client opens p9WedgeName, whose Tlopen
+// parks in Open. Closing the connection cannot interrupt it, and the p9
+// library waits for the in-flight request before its Handle returns, so the
+// handler outlives Close's force-close — exactly the case the drain backstop
+// bounds.
 //
 // The wedge is deliberately never released. Releasing it after Close makes
 // the p9 library Add to a connection's WaitGroup while that connection's
@@ -414,14 +431,15 @@ const p9OpenFrame = "firecracker.(*confinedFile).Open("
 // library data race that -race reports, and that can panic — sometimes in our
 // handler goroutine (recoverable, see P9Server.handle), sometimes in the
 // library's own request goroutines (not recoverable). The cost: each wedge
-// parks one goroutine and its OS thread in open(2), plus its connection's
-// goroutines and fids, for the rest of the test binary — six per run of this
-// file's tests, accumulating linearly with -count (120 at -count=20).
+// parks one goroutine, plus its connection's goroutines and fids, for the
+// rest of the test binary — six per run of this file's tests, accumulating
+// linearly with -count (120 at -count=20).
 func wedgeHandler(t *testing.T, srv *P9Server, hostDir string) {
 	t.Helper()
-	fifo := filepath.Join(hostDir, "wedge.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
+	installWedgeHook()
+	wedge := filepath.Join(hostDir, p9WedgeName)
+	if err := os.WriteFile(wedge, nil, 0o600); err != nil {
+		t.Fatalf("write %s: %v", wedge, err)
 	}
 	conn, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
 	if err != nil {
@@ -437,25 +455,24 @@ func wedgeHandler(t *testing.T, srv *P9Server, hostDir string) {
 	if err != nil {
 		t.Fatalf("Attach: %v", err)
 	}
-	_, f, err := root.Walk([]string{"wedge.fifo"})
+	_, f, err := root.Walk([]string{p9WedgeName})
 	if err != nil {
-		t.Fatalf("Walk to the FIFO: %v", err)
+		t.Fatalf("Walk to %s: %v", p9WedgeName, err)
 	}
 
 	// Earlier wedges (other tests, other -count runs) are still parked in
 	// the same frame, so wait for one MORE goroutine there, not just one.
 	before := goroutinesIn(p9OpenFrame)
 	go func() {
-		_, _, _ = f.Open(p9.ReadOnly) // blocks: the server's open(2) has no writer
+		_, _, _ = f.Open(p9.ReadOnly) // parks in Open (the hook)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for goroutinesIn(p9OpenFrame) <= before {
 		if time.Now().After(deadline) {
-			t.Fatalf("the 9P Tlopen never reached the host open of %s", fifo)
+			t.Fatalf("the 9P Tlopen of %s never reached the server's Open", wedge)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-
 }
 
 // syncBuffer is a goroutine-safe log sink.
@@ -489,7 +506,7 @@ func captureLog(t *testing.T) *syncBuffer {
 // A guest that went quiet mid-message used to hold Close for the full 5 s
 // drain, and the connection was abandoned rather than closed.
 func TestP9Server_CloseForceClosesBlockedClient(t *testing.T) {
-	srv := newStartedP9Server(t, t.TempDir())
+	srv := newStartedP9Server(t, p9TempDir(t))
 	conn := dialMidTversion(t, srv)
 	read := readUntilHangup(conn)
 
@@ -510,7 +527,7 @@ func TestP9Server_CloseForceClosesBlockedClient(t *testing.T) {
 // refused or tracked-and-force-closed, never escape, and every concurrent
 // Close caller must get the one shared result.
 func TestP9Server_ConcurrentAcceptAndClose(t *testing.T) {
-	srv := newStartedP9Server(t, t.TempDir())
+	srv := newStartedP9Server(t, p9TempDir(t))
 
 	var (
 		mu    sync.Mutex
@@ -573,7 +590,7 @@ func TestP9Server_ConcurrentAcceptAndClose(t *testing.T) {
 }
 
 func TestP9Server_RepeatedCloseReturnsSameError(t *testing.T) {
-	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", p9TempDir(t), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -595,7 +612,7 @@ func TestP9Server_RepeatedCloseReturnsSameError(t *testing.T) {
 
 // Close before Start must not wait on an accept loop that never ran.
 func TestP9Server_CloseBeforeStart(t *testing.T) {
-	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", p9TempDir(t), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -623,7 +640,7 @@ func TestP9Server_CloseBeforeStart(t *testing.T) {
 // the backstop and says so, naming the shared host path.
 func TestP9Server_CloseWedgedHandlerHitsBackstop(t *testing.T) {
 	logs := captureLog(t)
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	srv := newStartedP9Server(t, hostDir)
 	srv.drainTimeout = 200 * time.Millisecond
 	wedgeHandler(t, srv, hostDir)
@@ -672,7 +689,7 @@ func TestStopP9ServersClosesInParallel(t *testing.T) {
 			c := &Client{p9Servers: make(map[string][]*P9Server)}
 			var reads []<-chan error
 			for i := 0; i < mounts; i++ {
-				hostDir := t.TempDir()
+				hostDir := p9TempDir(t)
 				srv := newStartedP9Server(t, hostDir)
 				if tt.wedge {
 					srv.drainTimeout = backstop
@@ -707,7 +724,7 @@ func TestStopP9ServersClosesInParallel(t *testing.T) {
 // of any recover here (see P9Server.handle).
 func TestP9Server_HandlerPanicIsContained(t *testing.T) {
 	logs := captureLog(t)
-	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", p9TempDir(t), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -752,7 +769,7 @@ func TestP9Server_HandlerPanicIsContained(t *testing.T) {
 // another shed's listener held it is so never another shed's way in.
 func TestP9Server_AcceptsOnlyItsGuest(t *testing.T) {
 	logs := captureLog(t)
-	srv, err := NewP9Server("127.0.0.1", "127.0.0.2", t.TempDir(), "/home/shed/project", false, 0, 0)
+	srv, err := NewP9Server("127.0.0.1", "127.0.0.2", p9TempDir(t), "/home/shed/project", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server() error = %v", err)
 	}
@@ -800,7 +817,7 @@ func TestP9Server_AcceptsOnlyItsGuest(t *testing.T) {
 	if n := strings.Count(logs.String(), "refused a connection from 127.0.0.1"); n != 1 {
 		t.Errorf("the refusal was logged %d times, want once; log:\n%s", n, logs.String())
 	}
-	if _, err := NewP9Server("127.0.0.1", "", t.TempDir(), "/x", false, 0, 0); err == nil {
+	if _, err := NewP9Server("127.0.0.1", "", p9TempDir(t), "/x", false, 0, 0); err == nil {
 		t.Error("a server with no guest address was created")
 	}
 }

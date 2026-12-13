@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/hugelgupf/p9/linux"
@@ -38,6 +39,9 @@ import (
 //     /proc/self/fd/N (which names exactly that inode) and never open it, so a
 //     device or FIFO is never opened for a metadata call. Name operations are
 //     *at calls relative to the pinned parent, none of them following the leaf.
+//   - Only regular files and directories are opened (Tlopen), and only the
+//     object pinned and fstat'd (see Open); a device, FIFO or socket in an
+//     export is never opened on the host.
 //   - A read-only export refuses every change with EROFS.
 //   - A guest may set or remove only user.* extended attributes.
 //
@@ -599,8 +603,20 @@ func (f *confinedFile) Close() error {
 	return nil
 }
 
-// Open implements p9.File.Open with one openat2 of the path, refusing a
-// symlink anywhere in it, with the guest's flags translated and normalised.
+// Open implements p9.File.Open for regular files and directories only. The
+// path is pinned (one openat2 refusing a symlink anywhere in it, the object
+// itself O_PATH|O_NOFOLLOW) and fstat'd; only then is that pinned object
+// opened, by reopening /proc/self/fd/<pin> with the guest's flags translated
+// and normalised (never O_CREAT), so what is opened is exactly the object
+// whose type was checked, with no window for a swap between the two.
+//
+// A block or character device, FIFO or socket is refused with EPERM: a
+// Linux guest never asks (its v9fs client gives such inodes its own special
+// file operations, init_special_inode, and never sends Tlopen for them), and
+// opening one on the host would act on the host's device or block the
+// server. EPERM rather than EACCES because it is the server's rule for the
+// object, not its permission bits, that refuses it. A symlink stays ELOOP,
+// as an open refusing to follow it answers.
 func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	if f.exp.readOnly && p9OpenWrites(mode) {
 		return p9.QID{}, 0, linux.EROFS
@@ -613,14 +629,31 @@ func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	if err != nil {
 		return p9.QID{}, 0, err
 	}
-	// Not under mu: opening a FIFO blocks until it has a writer.
-	fd, err := f.exp.open(rel, host|unix.O_NOFOLLOW|unix.O_NOCTTY)
+	if hook := p9OpenTestHook.Load(); hook != nil {
+		(*hook)(rel)
+	}
+	pfd, st, err := f.exp.pin(rel)
 	if err != nil {
 		return p9.QID{}, 0, p9Err(err)
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
+	defer unix.Close(pfd)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFREG, unix.S_IFDIR:
+	case unix.S_IFLNK:
+		return p9.QID{}, 0, linux.ELOOP
+	default:
+		return p9.QID{}, 0, linux.EPERM
+	}
+	// Our own descriptor's magic link, so no O_NOFOLLOW here (it would
+	// refuse the link itself); it names exactly the pinned inode.
+	var fd int
+	for {
+		fd, err = unix.Open(procFD(pfd), host|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
 		return p9.QID{}, 0, p9Err(err)
 	}
 	if err := f.install(fd, rel); err != nil {
@@ -628,6 +661,11 @@ func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	}
 	return p9QIDOf(&st), 0, nil
 }
+
+// p9OpenTestHook, when set, is called by Open with the file's path before
+// anything is opened. Tests only (a handler parked in an operation that
+// cannot return on its own); nil in the server.
+var p9OpenTestHook atomic.Pointer[func(rel string)]
 
 // install makes fd this file's open descriptor.
 func (f *confinedFile) install(fd int, rel string) error {

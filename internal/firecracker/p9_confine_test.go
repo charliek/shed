@@ -4,7 +4,7 @@ package firecracker
 
 // Confinement probes for the Firecracker 9P file server (plan 051, F8).
 //
-// Each test builds, under t.TempDir(), an export directory and BESIDE it an
+// Each test builds, under p9TempDir(t), an export directory and BESIDE it an
 // outside/ directory holding sentinels, serves the export with shed's own
 // NewP9Server (passthrough: uid=gid=0, and remap: the test's own uid/gid),
 // drives it with the hand-rolled client in p9_rawclient_test.go, and asserts
@@ -85,7 +85,7 @@ type confineWorld struct {
 
 func newConfineWorld(t *testing.T) confineWorld {
 	t.Helper()
-	base := t.TempDir()
+	base := p9TempDir(t)
 	w := confineWorld{base: base, export: filepath.Join(base, "export"), outside: filepath.Join(base, "outside")}
 	for _, d := range []string{w.export, w.outside} {
 		if err := os.Mkdir(d, 0o755); err != nil {
@@ -1366,7 +1366,7 @@ func TestP9Confine_C6_RootAncestorReplaced(t *testing.T) {
 		for _, v := range []string{"none", "H"} {
 			t.Run(m.name+"/"+v, func(t *testing.T) {
 				label := fmt.Sprintf("C6 ancestor %s/%s", m.name, v)
-				base := t.TempDir()
+				base := p9TempDir(t)
 				anc := filepath.Join(base, "anc")
 				exportDir := filepath.Join(anc, "sub")
 				outside := filepath.Join(base, "outside")

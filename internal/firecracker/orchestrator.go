@@ -351,6 +351,12 @@ func (b *fcCreator) BuildAndPersistMetadata(ctx context.Context, req config.Crea
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve workspace layout: %w", err)
 	}
+	// Each host directory must be served as every start will open it: an
+	// absolute path with no "." or ".." and no symbolic link in it (the
+	// error names the link). It is recorded as given, never resolved.
+	if err := checkProjectSources(projectMounts); err != nil {
+		return nil, err
+	}
 
 	id := req.ID
 	if id == "" {
@@ -425,6 +431,11 @@ func (b *fcCreator) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHa
 
 	b.c.RegisterInstance(meta.Name, meta.CID, meta.IPAddress)
 
+	// Every host directory the shed serves is opened before its VM exists.
+	if err := b.c.pinExportsForBoot(meta, cleanup); err != nil {
+		return nil, err
+	}
+
 	// A gated shed's policy is at the gate, acknowledged, and its TAP up
 	// (if the fence's tables are verified) before its VM exists.
 	if err := b.c.startGatedShed(ctx, meta, cleanup); err != nil {
@@ -496,6 +507,9 @@ func (b *fcCreator) PrepareGuest(ctx context.Context, metaRaw orchestrator.Metad
 // 9P when set; no-op otherwise. Each 9P server runs in-process on the host; we
 // start them after VM boot, then ask the guest to mount each.
 //
+// Each server serves a duplicate of the root pinned before boot
+// (pinExportsForBoot), never the path opened again.
+//
 // The 9P servers are per-shed and live as long as the VMM may, so we don't
 // register per-server cleanups here: StopShed / DeleteShed close them once the
 // VMM is gone, and on a failed create StartVM's "stop 9P servers" rollback
@@ -511,7 +525,12 @@ func (b *fcCreator) MountLocalDir(ctx context.Context, req config.CreateShedRequ
 	backend.Status(ctx, "Mounting project directories via 9P...")
 	bridgeIP := b.c.netMgr.Gateway()
 	for _, m := range meta.ProjectMounts {
-		srv, err := b.c.startP9Server(meta.Name, bridgeIP, meta.IPAddress, m.Source, m.Target, m.ReadOnly)
+		root, err := b.c.exportRoot(meta.Name, exportProject, m.Target)
+		if err != nil {
+			b.c.stopP9Servers(meta.Name)
+			return fmt.Errorf("failed to start 9P server for %s: %w", m.Source, err)
+		}
+		srv, err := b.c.startP9Server(meta.Name, bridgeIP, meta.IPAddress, root, m.Source, m.Target, m.ReadOnly)
 		if err != nil {
 			b.c.stopP9Servers(meta.Name)
 			return fmt.Errorf("failed to start 9P server for %s: %w", m.Source, err)
@@ -526,10 +545,11 @@ func (b *fcCreator) MountLocalDir(ctx context.Context, req config.CreateShedRequ
 }
 
 // SetupCredentials mounts configured credentials via 9P post-Start.
-// Best-effort.
+// Best-effort. The server mounts are the ones pinned before boot
+// (pinExports: selected, and opened with no symbolic link in the path).
 func (b *fcCreator) SetupCredentials(ctx context.Context, req config.CreateShedRequest, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) {
 	meta := metaRaw.(*fcMetaHandle).meta
-	dirCreds := vmutil.SelectMounts(b.c.serverCfg, meta.MountSelection)
+	dirCreds := b.c.pinnedServerMounts(meta.Name)
 	if len(dirCreds) > 0 {
 		backend.Phase(ctx, "credentials")
 		backend.Status(ctx, "Setting up credentials...")
@@ -697,6 +717,11 @@ func (c *Client) sweepStaleP9Servers(name string) {
 func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHandle, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
 	meta := metaRaw.(*fcMetaHandle).meta
 
+	// Every host directory the shed serves is opened before its VM exists.
+	if err := b.c.pinExportsForBoot(meta, cleanup); err != nil {
+		return nil, err
+	}
+
 	// A guarded shed starts only with its rules in place (503 otherwise) and
 	// its TAP up. The gate's removal is registered before its Add is sent.
 	b.c.registerGateCleanup(cleanup, meta)
@@ -838,7 +863,12 @@ func (b *fcStarter) MountLocalDir(ctx context.Context, metaRaw orchestrator.Meta
 	agent := b.c.newAgentClient(meta.Name)
 	bridgeIP := b.c.netMgr.Gateway()
 	for _, m := range meta.ProjectMounts {
-		srv, err := b.c.startP9Server(meta.Name, bridgeIP, meta.IPAddress, m.Source, m.Target, m.ReadOnly)
+		root, err := b.c.exportRoot(meta.Name, exportProject, m.Target)
+		if err != nil {
+			b.c.stopP9Servers(meta.Name)
+			return fmt.Errorf("failed to start 9P server on start for %s: %w", m.Source, err)
+		}
+		srv, err := b.c.startP9Server(meta.Name, bridgeIP, meta.IPAddress, root, m.Source, m.Target, m.ReadOnly)
 		if err != nil {
 			b.c.stopP9Servers(meta.Name)
 			return fmt.Errorf("failed to start 9P server on start for %s: %w", m.Source, err)
@@ -854,10 +884,10 @@ func (b *fcStarter) MountLocalDir(ctx context.Context, metaRaw orchestrator.Meta
 
 // SetupCredentials re-mounts configured credentials via 9P.
 // Best-effort (the credentials manager itself log-and-continues
-// per credential).
+// per credential). The server mounts are the ones pinned before boot.
 func (b *fcStarter) SetupCredentials(ctx context.Context, metaRaw orchestrator.MetadataHandle, _ orchestrator.VMHandle) {
 	meta := metaRaw.(*fcMetaHandle).meta
-	dirCreds := vmutil.SelectMounts(b.c.serverCfg, meta.MountSelection)
+	dirCreds := b.c.pinnedServerMounts(meta.Name)
 	agent := b.c.newAgentClient(meta.Name)
 	b.c.credMgr.SetupCredentials(ctx, agent, meta.Name, dirCreds, b.c.mount9PCredentialFunc(meta.Name), vmutil.BusIdentityOf(meta.Owner, meta.User, meta.CreatedAt))
 }
