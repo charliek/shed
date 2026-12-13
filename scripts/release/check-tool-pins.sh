@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # check-tool-pins.sh: the linter and goreleaser versions must be the same
 # everywhere they are pinned: .mise.toml (local runs), ci.yml (every pull
-# request) and publish-images.yaml (the release). The release job lints and
+# request) and publish-images.yaml (the release). Go has one source of truth,
+# go.mod's `go` line: every workflow reads it (go-version-file), and
+# .mise.toml must name the same version. The release job lints and
 # builds with its own pins, on a tag, where a failure costs a version: v0.10.0
 # was tagged with CI green and stopped at the release job's lint step, whose
 # golangci-lint was older than CI's and could not read the Go version.
 #
-# Offline; awk and sed only (it runs on macOS too). Exits 1 on any drift.
+# Offline; awk, sed and grep only (it runs on macOS too: BSD awk, bash 3.2).
+# Exits 1 on any drift, and on a pin it cannot find: a check that compares
+# two empty strings passes nothing.
+#
+# Usage: check-tool-pins.sh [ROOT]. ROOT (default: this repository) is for
+# the script's own negative controls, run on a copy laid out like the repo.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+cd "${1:-$(dirname "${BASH_SOURCE[0]}")/../..}"
 
 fail=0
 note() { echo "check-tool-pins: $*" >&2; fail=1; }
@@ -52,8 +59,115 @@ check() { # TOOL ACTION
 check golangci-lint golangci/golangci-lint-action
 check goreleaser goreleaser/goreleaser-action
 
+# Go: go.mod's `go` line is the toolchain every workflow uses (setup-go's
+# go-version-file); .mise.toml pins the same, sdk/go.mod carries the same
+# minimum, and no workflow names a version of its own.
+go_line() { awk '$1 == "go" { print $2; exit }' "$1"; }
+go_want="$(go_line go.mod)"
+if ! printf '%s\n' "$go_want" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+	note "go.mod's go line is \"$go_want\", not a full X.Y.Z version"
+fi
+go_mise="$(mise_pin go)"
+if [ -z "$go_mise" ]; then
+	note ".mise.toml pins no go"
+elif [ "$go_mise" != "$go_want" ]; then
+	note ".mise.toml pins go $go_mise, but go.mod says go $go_want"
+fi
+go_sdk="$(go_line sdk/go.mod)"
+if [ -z "$go_sdk" ]; then
+	note "sdk/go.mod has no go line"
+elif [ "$go_sdk" != "$go_want" ]; then
+	note "sdk/go.mod says go $go_sdk, but go.mod says go $go_want"
+fi
+
+# setup_go_steps FILE: one line per `uses: actions/setup-go@...` step in
+# FILE, tab-separated: `LINE HAS_GO_VERSION GO_VERSION_FILE`, where
+# HAS_GO_VERSION is 1 when the step names a go-version and GO_VERSION_FILE
+# is the step's go-version-file (`-` when it has none or it is empty), last
+# so that whitespace inside it stays in it. A key is matched bare, double- or
+# single-quoted, with or without a leading `- `. A value is the rest of its
+# line, less a trailing ` # comment`, trailing whitespace and one pair of
+# surrounding quotes. A step's keys are read until the next `uses:` or the
+# next step (`- key:`).
+setup_go_steps() {
+	awk -v sq="'" '
+		function key(k) { return "^[[:space:]]*(-[[:space:]]+)?(\"" k "\"|" sq k sq "|" k ")[[:space:]]*:([[:space:]]|$)" }
+		function value(re,   v) {
+			match($0, re)
+			v = substr($0, RSTART + RLENGTH)
+			sub(/^[[:space:]]+/, "", v)
+			sub(/[[:space:]]+#.*$/, "", v)
+			sub(/[[:space:]]+$/, "", v)
+			if (length(v) >= 2 && ((v ~ /^".*"$/) || (substr(v, 1, 1) == sq && substr(v, length(v), 1) == sq)))
+				v = substr(v, 2, length(v) - 2)
+			return v
+		}
+		function flush() { if (in_step) printf "%s\t%s\t%s\n", line, hasver, (vfile == "" ? "-" : vfile); in_step = 0 }
+		BEGIN {
+			uses_re = key("uses"); ver_re = key("go-version"); file_re = key("go-version-file")
+			step_re = "^[[:space:]]*-[[:space:]]+[\"" sq "]?[A-Za-z_-]+[\"" sq "]?[[:space:]]*:([[:space:]]|$)"
+		}
+		$0 ~ uses_re {
+			flush()
+			v = value(uses_re)
+			if (index(v, "actions/setup-go@") == 1) { in_step = 1; line = NR; vfile = ""; hasver = 0 }
+			next
+		}
+		in_step && $0 ~ step_re { flush(); next }
+		in_step && $0 ~ file_re { vfile = value(file_re) }
+		in_step && $0 ~ ver_re { hasver = 1 }
+		END { flush() }
+	' "$1"
+}
+
+# check_setup_go FILE WANT: every setup-go step in FILE reads exactly WANT
+# and names no go-version of its own; adds the steps it read to
+# setup_go_count. (Not run in a command substitution: note must set fail in
+# this shell.)
+setup_go_count=0
+check_setup_go() {
+	local file="$1" want="$2" line vfile hasver
+	while IFS=$'\t' read -r line hasver vfile; do
+		[ -n "$line" ] || continue
+		setup_go_count=$((setup_go_count + 1))
+		if [ "$hasver" = 1 ]; then
+			note "$file:$line: setup-go names a go-version; use go-version-file: $want"
+		fi
+		case "$vfile" in
+		*[[:space:]]*) note "$file:$line: setup-go go-version-file \"$vfile\" has whitespace, want $want" ;;
+		"$want") ;;
+		*) note "$file:$line: setup-go reads go-version-file ${vfile}, want $want" ;;
+		esac
+	done <<<"$(setup_go_steps "$file")"
+}
+
+for file in .github/workflows/*.yml .github/workflows/*.yaml; do
+	[ -f "$file" ] || continue
+	check_setup_go "$file" go.mod
+done
+if [ "$setup_go_count" -eq 0 ]; then
+	note "no workflow has an actions/setup-go step; CI would use a runner's Go"
+fi
+
+# Composite actions read go.mod too, with one exception: craze-binaries
+# builds craze, a separately pinned project (craze-pin.env) with its own
+# toolchain, so it reads craze-src/go.mod (and asserts that version itself).
+for file in .github/actions/*/action.yml .github/actions/*/action.yaml; do
+	[ -f "$file" ] || continue
+	want=go.mod
+	if [ "$file" = .github/actions/craze-binaries/action.yml ]; then
+		want=craze-src/go.mod
+	fi
+	check_setup_go "$file" "$want"
+done
+
+if grep -nE '^[[:space:]]*(-[[:space:]]+)?("go-version"|'"'"'go-version'"'"'|go-version)[[:space:]]*:([[:space:]]|$)' \
+	.github/workflows/*.yml .github/workflows/*.yaml >&2; then
+	note "a workflow names its own go-version; use go-version-file: go.mod"
+fi
+
 if [ "$fail" -ne 0 ]; then
-	echo "check-tool-pins: move every pin together (.mise.toml, ci.yml, publish-images.yaml)" >&2
+	echo "check-tool-pins: move every pin together (go.mod, sdk/go.mod, .mise.toml, ci.yml, publish-images.yaml)" >&2
 	exit 1
 fi
-echo "tool pins OK: golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"
+echo "tool pins OK: go $go_want (go-version-file in $setup_go_count setup-go steps), golangci-lint $(mise_pin golangci-lint), goreleaser $(mise_pin goreleaser)"

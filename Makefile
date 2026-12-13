@@ -1671,7 +1671,8 @@ check-craze-pin: check-gce-pins
 	 fi
 
 # Run all checks (lint + test + kernel pin)
-# check-tool-pins: golangci-lint and goreleaser are pinned in .mise.toml, ci.yml
+# check-tool-pins: Go is go.mod's `go` line (every workflow reads it; .mise.toml
+# names the same); golangci-lint and goreleaser are pinned in .mise.toml, ci.yml
 # and publish-images.yaml; the release job runs its own copies on a tag, so a
 # pin that moved in CI alone stops a release after the tag exists.
 check-tool-pins:
