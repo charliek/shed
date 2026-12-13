@@ -336,14 +336,35 @@ func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
 	logs := captureLog(t)
 	hostDir := p9TempDir(t)
 	_, root := confinedRoot(t, hostDir, false, 65534, 65534)
-	dir := walkConfined(t, root)
-	f, _, _, err := dir.Create("newfile", p9.ReadWrite, 0o644, p9.NoUID, p9.NoGID)
-	if err != nil {
-		t.Fatalf("Create should succeed even if the owner cannot be set: %v", err)
-	}
-	f.Close()
-	if !strings.Contains(logs.String(), "giving a new entry to 65534:65534 failed") {
-		t.Errorf("the owner failure was not logged; log:\n%s", logs.String())
+	const failed = "giving a new entry to 65534:65534 failed"
+	// Each of Create, Mkdir and Symlink must try to give its new entry to
+	// the remap owner: each succeeds and logs its own failed fchownat.
+	for i, op := range []struct {
+		name string
+		run  func(dir *confinedFile) error
+	}{
+		{"Create", func(dir *confinedFile) error {
+			f, _, _, err := dir.Create("newfile", p9.ReadWrite, 0o644, p9.NoUID, p9.NoGID)
+			if err == nil {
+				f.Close()
+			}
+			return err
+		}},
+		{"Mkdir", func(dir *confinedFile) error {
+			_, err := dir.Mkdir("newdir", 0o755, p9.NoUID, p9.NoGID)
+			return err
+		}},
+		{"Symlink", func(dir *confinedFile) error {
+			_, err := dir.Symlink("newfile", "newlink", p9.NoUID, p9.NoGID)
+			return err
+		}},
+	} {
+		if err := op.run(walkConfined(t, root)); err != nil {
+			t.Fatalf("%s should succeed even if the owner cannot be set: %v", op.name, err)
+		}
+		if got := strings.Count(logs.String(), failed); got != i+1 {
+			t.Errorf("after %s: %d owner failures logged, want %d (it did not try to set the owner); log:\n%s", op.name, got, i+1, logs.String())
+		}
 	}
 }
 
@@ -870,9 +891,17 @@ func TestConfinedWalkGetAttr(t *testing.T) {
 					t.Fatalf("Walk(%v): %v", names, err)
 				}
 				defer wf.Close()
-				wqid, _, wattr, err := wf.GetAttr(p9.AttrMaskAll)
+				wqid, wvalid, wattr, err := wf.GetAttr(p9.AttrMaskAll)
 				if err != nil {
 					t.Fatalf("GetAttr: %v", err)
+				}
+				// A stat has no birth time, generation or data version:
+				// neither call may say those are valid (zero values would
+				// read as a 1970 birth time in the guest).
+				wantValid := p9.AttrMaskAll
+				wantValid.BTime, wantValid.Gen, wantValid.DataVersion = false, false, false
+				if wvalid != wantValid {
+					t.Errorf("GetAttr valid %+v, want %+v", wvalid, wantValid)
 				}
 				if fmt.Sprint(qids) != fmt.Sprint(wqids) {
 					t.Errorf("WalkGetAttr qids %v, Walk qids %v", qids, wqids)
@@ -883,8 +912,8 @@ func TestConfinedWalkGetAttr(t *testing.T) {
 				if attr != wattr {
 					t.Errorf("WalkGetAttr attr %+v, GetAttr attr %+v", attr, wattr)
 				}
-				if valid != p9.AttrMaskAll {
-					t.Errorf("WalkGetAttr valid %v, want AttrMaskAll", valid)
+				if valid != wantValid {
+					t.Errorf("WalkGetAttr valid %+v, want %+v", valid, wantValid)
 				}
 				if got, want := nf.(*confinedFile).rel, strings.Join(names, "/"); got != want {
 					t.Errorf("WalkGetAttr file path %q, want %q", got, want)
@@ -1222,5 +1251,112 @@ func TestConfinedOpenRefusesSpecialFiles(t *testing.T) {
 				t.Errorf("Open(%s, %v) = %v", tc.name, mode, err)
 			}
 		}
+	}
+}
+
+// Open opens the object it pinned and type-checked, never what the path
+// names by the time it opens: a path replaced right after the check (by a
+// FIFO, or by another regular file) still opens the original regular file.
+func TestConfinedOpenOpensThePinnedObject(t *testing.T) {
+	const name = "pinned.swap"
+	for _, tc := range []struct {
+		name    string
+		replace func(t *testing.T, p string)
+	}{
+		{"fifo", func(t *testing.T, p string) { mustP9(t, "mkfifo", unix.Mkfifo(p, 0o666)) }},
+		{"other-regular-file", func(t *testing.T, p string) { writeHostFile(t, p, "OTHER", 0o644) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hostDir := p9TempDir(t)
+			p := filepath.Join(hostDir, name)
+			writeHostFile(t, p, "ORIGINAL", 0o644)
+			var orig unix.Stat_t
+			mustP9(t, "stat original", unix.Stat(p, &orig))
+			_, root := confinedRoot(t, hostDir, false, os.Getuid(), os.Getgid())
+			f := walkConfined(t, root, name)
+
+			fired := false
+			hook := func(rel string) {
+				if rel != name {
+					return
+				}
+				fired = true
+				// Keep the original inode alive under another name, so an
+				// open of the path cannot land on it by inode reuse.
+				mustP9(t, "move original", os.Rename(p, p+".moved"))
+				tc.replace(t, p)
+			}
+			p9OpenPinnedTestHook.Store(&hook)
+			t.Cleanup(func() { p9OpenPinnedTestHook.Store(nil) })
+
+			// Read-write: an open of a FIFO that way does not block, so an
+			// open of the path (the regression) returns and is caught below.
+			if _, _, err := f.Open(p9.ReadWrite); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			if !fired {
+				t.Fatal("the hook after the pin was not called")
+			}
+			file := f.openFile()
+			if file == nil {
+				t.Fatal("Open left no open descriptor")
+			}
+			info, err := file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := info.Sys().(*syscall.Stat_t)
+			if got.Ino != orig.Ino || got.Dev != orig.Dev || !info.Mode().IsRegular() {
+				t.Errorf("opened inode %d (mode %v), want the pinned regular file's inode %d", got.Ino, info.Mode(), orig.Ino)
+			}
+			buf := make([]byte, 16)
+			n, err := f.ReadAt(buf, 0)
+			if string(buf[:n]) != "ORIGINAL" {
+				t.Errorf("read %q, %v from the opened file, want the pinned file's ORIGINAL", buf[:n], err)
+			}
+		})
+	}
+}
+
+// The openat2 probe keeps only a definitive answer (it works, ENOSYS,
+// EPERM); a transient error (out of descriptors, of memory) is returned
+// and asked again next time, not kept for the daemon's life.
+func TestOpenat2AnswerKeepsOnlyDefinitiveAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		first error
+		kept  bool
+	}{
+		{nil, true},
+		{unix.ENOSYS, true},
+		{unix.EPERM, true},
+		{unix.EMFILE, false},
+		{unix.ENFILE, false},
+		{unix.ENOMEM, false},
+	} {
+		t.Run(fmt.Sprint(tc.first), func(t *testing.T) {
+			var a openat2Answer
+			calls := 0
+			try := func() error {
+				calls++
+				if calls == 1 {
+					return tc.first
+				}
+				return nil
+			}
+			if err := a.get(try); err != tc.first {
+				t.Fatalf("first answer = %v, want %v", err, tc.first)
+			}
+			second := a.get(try)
+			third := a.get(try)
+			if tc.kept {
+				if calls != 1 || second != tc.first || third != tc.first {
+					t.Errorf("after %v: %d probes, answers %v, %v; want 1 probe and %v kept", tc.first, calls, second, third, tc.first)
+				}
+				return
+			}
+			if calls != 2 || second != nil || third != nil {
+				t.Errorf("after %v: %d probes, answers %v, %v; want the probe asked again (2 probes) and nil kept", tc.first, calls, second, third)
+			}
+		})
 	}
 }

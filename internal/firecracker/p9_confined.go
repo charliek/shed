@@ -116,29 +116,55 @@ func p9OpenWrites(flags p9.OpenFlags) bool {
 // lacks it.
 var p9Openat2Probe = probeOpenat2
 
-var openat2Probe struct {
-	once sync.Once
-	err  error
+// openat2Answer is the kernel's answer to the openat2 probe, kept once it is
+// definitive: openat2 works, or the kernel lacks it (ENOSYS), or a seccomp
+// filter refuses it (EPERM). Any other error (EMFILE, ENFILE, ENOMEM, ...)
+// says nothing about the kernel: it is returned and not kept, so the next
+// start asks again instead of failing every mount until a restart.
+type openat2Answer struct {
+	mu    sync.Mutex
+	known bool
+	err   error
 }
 
-// probeOpenat2 tries openat2 once per process. ENOSYS (an older kernel) or
-// EPERM (a seccomp filter) or anything else means it cannot be used.
+// get returns the kept answer, or asks try and keeps a definitive one.
+func (a *openat2Answer) get(try func() error) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.known {
+		return a.err
+	}
+	err := try()
+	if err == nil || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		a.known, a.err = true, err
+	}
+	return err
+}
+
+var openat2Probe openat2Answer
+
+// probeOpenat2 asks the kernel once per process for a definitive answer.
+// ENOSYS (an older kernel), EPERM (a seccomp filter) or any other error
+// means it cannot be used now; only the first two are kept.
 func probeOpenat2() error {
-	openat2Probe.once.Do(func() {
-		how := unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-		}
-		fd, err := unix.Openat2(unix.AT_FDCWD, "/", &how)
-		for err == unix.EINTR { // a signal, not an answer: never cache it
-			fd, err = unix.Openat2(unix.AT_FDCWD, "/", &how)
-		}
-		if err == nil {
-			_ = unix.Close(fd)
-		}
-		openat2Probe.err = err
-	})
-	return openat2Probe.err
+	return openat2Probe.get(tryOpenat2)
+}
+
+// tryOpenat2 is one openat2 call on "/" (EINTR is a signal, not an answer:
+// retried).
+func tryOpenat2() error {
+	how := unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, "/", &how)
+	for err == unix.EINTR {
+		fd, err = unix.Openat2(unix.AT_FDCWD, "/", &how)
+	}
+	if err == nil {
+		_ = unix.Close(fd)
+	}
+	return err
 }
 
 // requireOpenat2 fails closed when the kernel cannot confine a host directory.
@@ -477,7 +503,7 @@ func (f *confinedFile) WalkGetAttr(names []string) ([]p9.QID, p9.File, p9.AttrMa
 	if err != nil {
 		return nil, nil, p9.AttrMask{}, p9.Attr{}, err
 	}
-	return qids, nf, p9.AttrMaskAll, f.exp.statToAttr(&st), nil
+	return qids, nf, p9StatValid(p9.AttrMaskAll), f.exp.statToAttr(&st), nil
 }
 
 // StatFS implements p9.File.StatFS: not implemented, as before.
@@ -492,7 +518,17 @@ func (f *confinedFile) GetAttr(req p9.AttrMask) (p9.QID, p9.AttrMask, p9.Attr, e
 	if err := f.object(func(_ int, s *unix.Stat_t) error { st = *s; return nil }); err != nil {
 		return p9.QID{}, p9.AttrMask{}, p9.Attr{}, p9Err(err)
 	}
-	return p9QIDOf(&st), req, f.exp.statToAttr(&st), nil
+	return p9QIDOf(&st), p9StatValid(req), f.exp.statToAttr(&st), nil
+}
+
+// p9StatValid is the part of req that a stat answers: everything but the
+// birth time, the generation and the data version, which statToAttr leaves
+// at zero (as the library's p9.StatToAttr does). Advertising them would hand
+// the guest a valid birth time of 1970 (statx STATX_BTIME) and valid zero
+// generation and version numbers.
+func p9StatValid(req p9.AttrMask) p9.AttrMask {
+	req.BTime, req.Gen, req.DataVersion = false, false, false
+	return req
 }
 
 // statToAttr is the guest's view of st: in remap, an owner (or group) of 0 is
@@ -644,6 +680,9 @@ func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 	default:
 		return p9.QID{}, 0, linux.EPERM
 	}
+	if hook := p9OpenPinnedTestHook.Load(); hook != nil {
+		(*hook)(rel)
+	}
 	// Our own descriptor's magic link, so no O_NOFOLLOW here (it would
 	// refuse the link itself); it names exactly the pinned inode.
 	var fd int
@@ -666,6 +705,12 @@ func (f *confinedFile) Open(mode p9.OpenFlags) (p9.QID, uint32, error) {
 // anything is opened. Tests only (a handler parked in an operation that
 // cannot return on its own); nil in the server.
 var p9OpenTestHook atomic.Pointer[func(rel string)]
+
+// p9OpenPinnedTestHook, when set, is called by Open with the file's path
+// after the object is pinned and its type checked, before it is opened: the
+// point where a test replaces the path to prove the open is of the pinned
+// object, not of whatever the path names now. Tests only; nil in the server.
+var p9OpenPinnedTestHook atomic.Pointer[func(rel string)]
 
 // install makes fd this file's open descriptor.
 func (f *confinedFile) install(fd int, rel string) error {
@@ -871,6 +916,13 @@ func (f *confinedFile) RemoveXattr(attr string) error {
 // Lock implements p9.File.Lock with flock on the open descriptor, never
 // blocking: a conflicting lock answers LockStatusBlocked, and the Linux client
 // retries a blocking request.
+//
+// Locks are whole-file flock locks held per open file (per fid's open
+// descriptor), not POSIX record locks: the request's start, length and owner
+// are not used. A byte-range lock therefore locks the whole file, an unlock
+// of one range releases every range on that open file, and two opens of one
+// file by one guest process conflict with each other (POSIX locks would not).
+// Correct record locking needs owner-aware byte ranges; it is not done here.
 func (f *confinedFile) Lock(_ int, locktype p9.LockType, _ p9.LockFlags, _, _ uint64, _ string) (p9.LockStatus, error) {
 	var how int
 	switch locktype {

@@ -1623,6 +1623,7 @@ func TestP9Confine_C8_ReadOnly(t *testing.T) {
 		}},
 		{"Tmkdir", func(c *p9raw, root uint32) error { return c.mkdir(root, "newdir", 0o755, 0) }},
 		{"Tsymlink", func(c *p9raw, root uint32) error { return c.symlink(root, "newlink", "a", 0) }},
+		{"Tmknod", func(c *p9raw, root uint32) error { return c.mknod(root, "newfifo", unix.S_IFIFO|0o644, 0, 0, 0) }},
 		{"Tlink", func(c *p9raw, root uint32) error {
 			fa, err := walkA(c, root)
 			if err != nil {
@@ -1700,6 +1701,18 @@ func TestP9Confine_C8_ReadOnly(t *testing.T) {
 			_, err = c.write(fa, 0, []byte("WRITTEN"))
 			wantErrno(t, label, "Twrite on a read-only fid", err, syscall.EPERM)
 			checkTreeUnchanged(t, label, "read-only export", wd.w.export, before)
+		})
+
+		// On a writable export Tmknod is not implemented (ENOSYS): a guest
+		// cannot make a FIFO or device inside a host directory.
+		t.Run(m.name+"/Tmknod-writable", func(t *testing.T) {
+			label := fmt.Sprintf("C8 %s Tmknod writable", m.name)
+			wd := build(t)
+			before := snapshotTree(t, wd.w.export)
+			c, root := connectConfine(t, serveConfine(t, wd.w.export, m, false))
+			err := c.mknod(root, "newfifo", unix.S_IFIFO|0o644, 0, 0, 0)
+			wantErrno(t, label, "Tmknod", err, syscall.ENOSYS)
+			checkTreeUnchanged(t, label, "writable export", wd.w.export, before)
 		})
 
 		t.Run(m.name+"/reads-still-work", func(t *testing.T) {

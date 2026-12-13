@@ -86,6 +86,13 @@ type fcVMHandle struct{ vm *VM }
 // config defaults, and writes the `.creating` marker that protects
 // the lower-digest blob from a concurrent `shed image prune`.
 func (b *fcCreator) PreFlight(ctx context.Context, req config.CreateShedRequest, cleanup *backend.Cleanup) (orchestrator.PreFlightResult, error) {
+	// The host directories first, before any image, network or upper work:
+	// a path the server will not serve (a symbolic link in it, "." or "..",
+	// missing, not a directory) is an invalid request. Checked again when
+	// the record is built and before every boot.
+	if err := checkProjectRequest(req); err != nil {
+		return nil, err
+	}
 	pre := &fcPreFlight{}
 
 	// Resolve cpus/memory/upper-size with the same bounds checks the

@@ -340,6 +340,87 @@ func TestCreateChecksProjectPaths(t *testing.T) {
 	})
 }
 
+// PreFlight, the create's first step, refuses a host directory the server
+// will not serve before any image, network or upper work, as an invalid
+// request (the API's 400), with the message the record and the boot give.
+// The server's own trouble (no openat2) is not an invalid request. The
+// client has no default image, so a request that passes the path check
+// stops at the image step with its own error.
+func TestPreFlightChecksProjectPaths(t *testing.T) {
+	w := newExportWorld(t)
+	aFile := filepath.Join(w.real, "a-file")
+	writeHostFile(t, aFile, "x", 0o644)
+	dangling := filepath.Join(w.base, "dangling")
+	mustP9(t, "symlink dangling", os.Symlink(filepath.Join(w.base, "nowhere"), dangling))
+	toFile := filepath.Join(w.base, "to-file")
+	mustP9(t, "symlink to-file", os.Symlink(aFile, toFile))
+	missing := filepath.Join(w.real, "missing")
+
+	preflight := func(t *testing.T, req config.CreateShedRequest) error {
+		t.Helper()
+		c, _, _ := gcredClient(t)
+		c.cfg.DefaultImage = ""
+		req.Name, req.Network = "box", "open"
+		cleanup := backend.NewCleanup()
+		t.Cleanup(cleanup.Run)
+		_, err := (&fcCreator{c: c}).PreFlight(context.Background(), req, cleanup)
+		return err
+	}
+	const noImage = "no --image specified"
+
+	for _, tc := range []struct {
+		name  string
+		local string
+		add   []string
+		want  string // the whole message, or a prefix ending in ": "
+	}{
+		{"--local-dir, symbolic link last", w.last, nil, symlinkInPathMessage(w.last, w.last, exportProject)},
+		{"--local-dir, symbolic link in the middle", filepath.Join(w.via, "proj"), nil, symlinkInPathMessage(filepath.Join(w.via, "proj"), w.via, exportProject)},
+		{"--add-dir, symbolic link", w.proj, []string{filepath.Join(w.via, "proj", "x")}, symlinkInPathMessage(filepath.Join(w.via, "proj", "x"), w.via, exportProject)},
+		{"a dangling symbolic link", dangling, nil, symlinkInPathMessage(dangling, dangling, exportProject)},
+		{"a symbolic link to a file", toFile, nil, symlinkInPathMessage(toFile, toFile, exportProject)},
+		{"a dot component", w.base + "/real/./proj", nil, "host directory " + w.base + "/real/./proj: the path has a \".\" or \"..\" component"},
+		{"missing", missing, nil, "host directory " + missing + ": "},
+		{"a file", aFile, nil, "host directory " + aFile + ": "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := preflight(t, config.CreateShedRequest{LocalDir: tc.local, AddDirs: tc.add})
+			if err == nil {
+				t.Fatal("PreFlight passed a path the server will not serve")
+			}
+			if !strings.HasPrefix(err.Error(), tc.want) || strings.Contains(err.Error(), noImage) {
+				t.Errorf("PreFlight = %v\nwant      %s", err, tc.want)
+			}
+			if !errors.Is(err, config.ErrInvalidShedRequestSentinel) {
+				t.Errorf("PreFlight error %v is not an invalid request (the API would answer 500, not 400)", err)
+			}
+		})
+	}
+
+	t.Run("a real path passes to the image step", func(t *testing.T) {
+		err := preflight(t, config.CreateShedRequest{LocalDir: w.proj, AddDirs: []string{w.real}})
+		if err == nil || !strings.Contains(err.Error(), noImage) {
+			t.Fatalf("PreFlight = %v, want the image step's %q", err, noImage)
+		}
+		if fdsOpenOn(t, w.proj) != 0 || fdsOpenOn(t, w.real) != 0 {
+			t.Error("the check left a descriptor open")
+		}
+	})
+
+	t.Run("without openat2 the error is the server's, not the request's", func(t *testing.T) {
+		prev := p9Openat2Probe
+		p9Openat2Probe = func() error { return syscall.ENOSYS }
+		t.Cleanup(func() { p9Openat2Probe = prev })
+		err := preflight(t, config.CreateShedRequest{LocalDir: w.proj})
+		if err == nil || !strings.Contains(err.Error(), "openat2") {
+			t.Fatalf("PreFlight = %v, want the openat2 error", err)
+		}
+		if errors.Is(err, config.ErrInvalidShedRequestSentinel) {
+			t.Errorf("PreFlight error %v is an invalid request; the kernel is the server's trouble", err)
+		}
+	})
+}
+
 // pinnedMeta is a running shed's record with one project mount.
 func pinnedMeta(name, source string) *Metadata {
 	meta := testMetadata(name)
