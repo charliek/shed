@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -180,25 +181,30 @@ func newDotWorld(t *testing.T) dotWorld {
 // base/elsewhere/project (what the kernel would resolve).
 func TestOpenExportRootRefusesDotComponents(t *testing.T) {
 	w := newDotWorld(t)
-	for _, p := range []string{
-		w.base + "/alias/../project",
-		w.base + "/./project",
-		w.base + "/project/.",
-		w.base + "/project/..",
-		w.base + "/elsewhere/deep/../project",
+	for _, rel := range []string{
+		"/alias/../project",
+		"/./project",
+		"/project/.",
+		"/project/..",
+		"/elsewhere/deep/../project",
 	} {
-		for _, kind := range []exportKind{exportProject, exportServerMount} {
-			f, err := openExportRoot(p, kind)
-			if err == nil {
-				names, _ := f.Readdirnames(-1)
-				_ = f.Close()
-				t.Errorf("openExportRoot(%s) opened a directory (listing %v)", p, names)
-				continue
-			}
-			want := "host directory " + p + `: the path has a "." or ".." component; use the real absolute path (` + kind.advice() + ")"
-			if err.Error() != want {
-				t.Errorf("error = %q\nwant    %q", err, want)
-			}
+		for _, k := range []struct {
+			name string
+			kind exportKind
+		}{{"project", exportProject}, {"server-mount", exportServerMount}} {
+			t.Run(rel+"/"+k.name, func(t *testing.T) {
+				p := w.base + rel
+				f, err := openExportRoot(p, k.kind)
+				if err == nil {
+					names, _ := f.Readdirnames(-1)
+					_ = f.Close()
+					t.Fatalf("openExportRoot(%s) opened a directory (listing %v)", p, names)
+				}
+				want := "host directory " + p + `: the path has a "." or ".." component; use the real absolute path (` + k.kind.advice() + ")"
+				if err.Error() != want {
+					t.Errorf("error = %q\nwant    %q", err, want)
+				}
+			})
 		}
 	}
 
@@ -222,26 +228,34 @@ func TestOpenExportRootRefusesDotComponents(t *testing.T) {
 
 func TestSymlinkedComponent(t *testing.T) {
 	w := newExportWorld(t)
-	for _, tc := range []struct{ path, want string }{
-		{w.proj, ""},
-		{w.proj + "/", ""},
-		{strings.Replace(w.proj, "/real/", "//real//", 1), ""},
-		{w.last, w.last},
-		{w.last + "/", w.last},
-		{filepath.Join(w.via, "proj"), w.via},
-		{filepath.Join(w.via, "nothing", "here"), w.via},
-		{filepath.Join(w.base, "gone", "deeper"), ""},
-		{"/", ""},
+	for _, tc := range []struct{ name, path, want string }{
+		{"real", w.proj, ""},
+		{"real-trailing-slash", w.proj + "/", ""},
+		{"real-doubled-slashes", strings.Replace(w.proj, "/real/", "//real//", 1), ""},
+		{"link-last", w.last, w.last},
+		{"link-last-trailing-slash", w.last + "/", w.last},
+		{"link-middle", filepath.Join(w.via, "proj"), w.via},
+		{"link-middle-missing-below", filepath.Join(w.via, "nothing", "here"), w.via},
+		{"missing", filepath.Join(w.base, "gone", "deeper"), ""},
+		{"root", "/", ""},
 	} {
-		got, err := SymlinkedComponent(tc.path)
-		if err != nil || got != tc.want {
-			t.Errorf("SymlinkedComponent(%s) = %q, %v; want %q", tc.path, got, err, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := SymlinkedComponent(tc.path)
+			if err != nil || got != tc.want {
+				t.Errorf("SymlinkedComponent(%s) = %q, %v; want %q", tc.path, got, err, tc.want)
+			}
+		})
 	}
-	for _, p := range []string{"rel/path", w.base + "/real/../via/proj", w.base + "/./via"} {
-		if got, err := SymlinkedComponent(p); err == nil {
-			t.Errorf("SymlinkedComponent(%s) = %q, nil; want an error", p, got)
-		}
+	for _, tc := range []struct{ name, path string }{
+		{"relative", "rel/path"},
+		{"dot-dot", w.base + "/real/../via/proj"},
+		{"dot", w.base + "/./via"},
+	} {
+		t.Run("refused/"+tc.name, func(t *testing.T) {
+			if got, err := SymlinkedComponent(tc.path); err == nil {
+				t.Errorf("SymlinkedComponent(%s) = %q, nil; want an error", tc.path, got)
+			}
+		})
 	}
 }
 
@@ -680,10 +694,12 @@ func TestServerMountsSelectedWithoutFollowingLinks(t *testing.T) {
 		{"tofile", tofile, tofile},
 		{"middle", middle, w.via},
 	} {
-		want := `Warning: alpha: server mount "` + tc.name + `" is not served: ` + symlinkInPathMessage(tc.path, tc.comp, exportServerMount)
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("log:\n%s\nwant a line containing:\n%s", logs.String(), want)
-		}
+		t.Run("warning/"+tc.name, func(t *testing.T) {
+			want := `Warning: alpha: server mount "` + tc.name + `" is not served: ` + symlinkInPathMessage(tc.path, tc.comp, exportServerMount)
+			if !strings.Contains(logs.String(), want) {
+				t.Errorf("log:\n%s\nwant a line containing:\n%s", logs.String(), want)
+			}
+		})
 	}
 	for _, want := range []string{
 		`Mount "missing" source does not exist, skipping: ` + missing,
@@ -700,7 +716,7 @@ func TestServerMountsSelectedWithoutFollowingLinks(t *testing.T) {
 	}
 
 	// The warning at server start names each link too, once.
-	warnSymlinkedServerMounts(c.serverCfg)
+	scanServerMounts(snapshotServerMounts(c.serverCfg), nil)
 	startWarn := `Warning: server mount "middle": host directory ` + middle + ": " + w.via + " is a symbolic link"
 	if n := strings.Count(logs.String(), startWarn); n != 1 {
 		t.Errorf("start warning logged %d times, want once:\n%s", n, logs.String())
@@ -1029,45 +1045,158 @@ func TestDoctorHelpers(t *testing.T) {
 	})
 }
 
-// NewClient starts the advisory scan of server mounts and returns without
-// waiting on it: a scan that stalls (a hung filesystem under a mount) does
-// not hold up the server's start.
-func TestNewClientDoesNotWaitOnTheMountScan(t *testing.T) {
-	started := make(chan *config.ServerConfig, 1)
-	release := make(chan struct{})
-	prev := startupMountScan
-	startupMountScan = func(cfg *config.ServerConfig) {
-		started <- cfg
-		<-release
+// NewClient starts the advisory scan of server mounts as its last step and
+// returns without waiting on it: a scan that stalls (a hung filesystem under a
+// mount) does not hold up the server's start. The scan reads a copy of the
+// mounts, and once the client is closed it logs nothing more and checks no
+// further mount; its goroutine ends when the stalled check returns. A
+// NewClient that fails starts no scan.
+func TestNewClientMountScan(t *testing.T) {
+	// scanStub stands in for the scan's check of a path: it names the path
+	// on entered, waits for release, says it returned on returned, and
+	// reports every path as a symbolic link.
+	type scanStub struct {
+		entered, returned chan string
+		release           func()
 	}
-	t.Cleanup(func() { startupMountScan = prev })
-	t.Cleanup(func() { close(release) })
+	stubCheck := func(t *testing.T) *scanStub {
+		release := make(chan struct{})
+		var once sync.Once
+		s := &scanStub{
+			entered:  make(chan string, 8),
+			returned: make(chan string, 8),
+			release:  func() { once.Do(func() { close(release) }) },
+		}
+		prev := mountScanCheck
+		mountScanCheck = func(p string) (string, error) {
+			s.entered <- p
+			<-release
+			s.returned <- p
+			return p, nil
+		}
+		t.Cleanup(func() {
+			s.release()
+			mountScanCheck = prev
+		})
+		return s
+	}
+	mounts := func() map[string]config.MountConfig {
+		return map[string]config.MountConfig{
+			"a": {Source: "/nonexistent/scan/a", Target: "/mnt/a"},
+			"b": {Source: "/nonexistent/scan/b", Target: "/mnt/b"},
+		}
+	}
+	const warning = "Warning: server mount"
+	wait := func(t *testing.T, ch <-chan string, what string) string {
+		t.Helper()
+		select {
+		case v := <-ch:
+			return v
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+			return ""
+		}
+	}
+	// newClient runs NewClient and fails if it does not return while the
+	// scan is stalled.
+	newClient := func(t *testing.T, serverCfg *config.ServerConfig) *Client {
+		t.Helper()
+		type result struct {
+			c   *Client
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			c, err := NewClient(testFirecrackerConfig(t.TempDir()), serverCfg, fcRulesCatalog(netrulestest.Untrusted()), nil, nil)
+			done <- result{c, err}
+		}()
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("NewClient: %v", r.err)
+			}
+			return r.c
+		case <-time.After(10 * time.Second):
+			t.Fatal("NewClient did not return while the mount scan was stalled")
+			return nil
+		}
+	}
 
-	cfg := testFirecrackerConfig(t.TempDir())
-	serverCfg := &config.ServerConfig{Name: "scan", StateDir: t.TempDir()}
-	type result struct {
-		c   *Client
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
+	t.Run("scans-a-copy-and-logs-each-link", func(t *testing.T) {
+		logs := captureLog(t)
+		s := stubCheck(t)
+		serverCfg := &config.ServerConfig{Name: "scan", StateDir: t.TempDir(), Mounts: mounts()}
+		c := newClient(t, serverCfg)
+		t.Cleanup(func() { _ = c.Close() })
+		if got := wait(t, s.entered, "the scan's first check"); got != "/nonexistent/scan/a" {
+			t.Errorf("first check of %q, want mount a's source", got)
+		}
+		// The scan works from a copy: a change to the config after
+		// NewClient is not seen.
+		delete(serverCfg.Mounts, "b")
+		serverCfg.Mounts["c"] = config.MountConfig{Source: "/nonexistent/scan/c"}
+		s.release()
+		if got := wait(t, s.entered, "the scan's second check"); got != "/nonexistent/scan/b" {
+			t.Errorf("second check of %q, want mount b's source", got)
+		}
+		select {
+		case <-c.mountScanDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the scan did not end")
+		}
+		for _, name := range []string{"a", "b"} {
+			if want := warning + ` "` + name + `"`; strings.Count(logs.String(), want) != 1 {
+				t.Errorf("log:\n%s\nwant one line containing %s", logs.String(), want)
+			}
+		}
+		if strings.Contains(logs.String(), `"c"`) {
+			t.Errorf("the scan saw a mount added after NewClient:\n%s", logs.String())
+		}
+	})
+
+	t.Run("close-stops-a-stalled-scan", func(t *testing.T) {
+		logs := captureLog(t)
+		s := stubCheck(t)
+		c := newClient(t, &config.ServerConfig{Name: "scan", StateDir: t.TempDir(), Mounts: mounts()})
+		wait(t, s.entered, "the scan's first check")
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		_ = c.Close() // a second Close is harmless
+		s.release()
+		wait(t, s.returned, "the stalled check to return")
+		select {
+		case <-c.mountScanDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the scan's goroutine did not end after its check returned")
+		}
+		select {
+		case p := <-s.entered:
+			t.Errorf("the scan checked %s after Close", p)
+		default:
+		}
+		if strings.Contains(logs.String(), warning) {
+			t.Errorf("the scan logged after Close:\n%s", logs.String())
+		}
+	})
+
+	t.Run("failed-new-client-starts-none", func(t *testing.T) {
+		s := stubCheck(t)
+		cfg := testFirecrackerConfig(t.TempDir())
+		cfg.InstanceDir = filepath.Join(t.TempDir(), "a-file")
+		if err := os.WriteFile(cfg.InstanceDir, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		serverCfg := &config.ServerConfig{Name: "scan", StateDir: t.TempDir(), Mounts: mounts()}
 		c, err := NewClient(cfg, serverCfg, fcRulesCatalog(netrulestest.Untrusted()), nil, nil)
-		done <- result{c, err}
-	}()
-	select {
-	case r := <-done:
-		if r.err != nil {
-			t.Fatalf("NewClient: %v", r.err)
+		if err == nil {
+			_ = c.Close()
+			t.Fatal("NewClient with an instance directory that is a file succeeded")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("NewClient did not return while the mount scan was stalled")
-	}
-	select {
-	case got := <-started:
-		if got != serverCfg {
-			t.Errorf("the scan was given %p, want the server's config %p", got, serverCfg)
+		select {
+		case p := <-s.entered:
+			t.Errorf("a failed NewClient started a scan (it checked %s)", p)
+		case <-time.After(500 * time.Millisecond):
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("NewClient never started the mount scan")
-	}
+	})
 }

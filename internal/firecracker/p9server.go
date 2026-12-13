@@ -58,7 +58,8 @@ type P9Server struct {
 	refusedFrom map[string]bool
 
 	// serveConn serves one connection until it ends: server.Handle in
-	// production. A field only so a test can make it panic.
+	// production, reading the guest's stream through a p9FrameFilter
+	// (p9_framefilter.go). A field only so a test can make it panic.
 	serveConn func(conn net.Conn)
 
 	// drainTimeout bounds Close's wait for connection handlers after their
@@ -154,7 +155,7 @@ func newP9ServerOnRoot(bridgeIP, peerIP, hostPath, mountPath string, readOnly bo
 		root:         root,
 		peer:         peer,
 		refusedFrom:  make(map[string]bool),
-		serveConn:    func(conn net.Conn) { _ = srv.Handle(conn, conn) },
+		serveConn:    func(conn net.Conn) { _ = srv.Handle(newP9FrameFilter(conn), conn) },
 		drainTimeout: defaultP9DrainTimeout,
 		done:         make(chan struct{}),
 		conns:        make(map[net.Conn]struct{}),

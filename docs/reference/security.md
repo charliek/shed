@@ -1275,8 +1275,9 @@ runs as root. Each server is held to one directory:
   kernel follows them within its own view of the mount; the host server never
   follows one.
 - **A read-only mount is enforced by the host.** With `readonly: true` on a
-  server mount, every change answers `EROFS`, whatever the guest's mount
-  options say.
+  server mount, every change is refused whatever the guest's mount options
+  say, with `EROFS` except for a non-empty extended attribute set, which
+  answers `EINVAL` as on every host directory (below).
 - **Host directories carry no extended attributes from a guest.** Reading,
   listing, setting and removing them are all refused, in every namespace
   (`user.*`, `security.*`, `trusted.*`, `system.*`), so `getfattr`, `setfattr`,
@@ -1286,8 +1287,20 @@ runs as root. Each server is held to one directory:
   reference it never held on its parent directory's handle, so repeated reads
   could close a directory the guest still had open and detach it from rename
   tracking. Refusing every attribute call means no such handle is ever made.
-  This may be reopened once the library is fixed. Files without extended
-  attributes behave as before.
+  A set's value is not held in memory either: the host zeroes the size a guest
+  declares before the library sees it, so the library refuses the value's
+  writes instead of buffering them. This may be reopened once the library is
+  fixed. Files without extended attributes behave as before.
+
+  | Call in the guest | Answer | On a read-only directory |
+  |---|---|---|
+  | `getxattr`, `listxattr` | `EINVAL` | `EINVAL` |
+  | `setxattr` with a value | `EINVAL` | `EINVAL` |
+  | `setxattr` with an empty value, `removexattr` | `EOPNOTSUPP` | `EROFS` |
+
+  Because of the `EINVAL` answers, tools that copy extended attributes when
+  the destination supports them (`cp -a`, or `mv` from another filesystem) may
+  report an error for a file that carries extended attributes.
 - **Linux 5.6 or newer is required** (`openat2`). Without it no host directory
   or server mount is served and `shed-server doctor` reports `openat2` as
   `FAIL`. A project directory then fails create and start with an error saying
