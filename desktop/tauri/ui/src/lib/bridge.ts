@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentsEmptyState, AgentsLoad } from "@/lib/agentsEmpty";
 import type { CrazeCreateOptions } from "@/lib/crazeCreate";
 import type { CrazeSavedList } from "@/lib/crazeResume";
+import { createReadiness, holdWhile, reportedPane } from "@/lib/readiness";
 import { initialReport } from "@/lib/report";
 import { pairRowsWithCards } from "@/lib/shedStatus";
 import type { SourceMachine, SourceRow, SourceStatus } from "@/lib/sources";
@@ -163,7 +164,8 @@ export function hostFailureFor(hostErrors: HostFailure[], host: string): HostFai
  *  `detail`, the pane-keyed empty state). `useUiBridge` keeps the latest one it
  *  built, so its initial report can re-send it (`initialReport`, shed#400). */
 type ReportPayload = {
-  pane: Pane;
+  /** Null until the doors held at start-up are attached (`reportedPane`). */
+  pane: Pane | null;
   sheds: Shed[];
   refreshToken: number;
   modal: Modal;
@@ -291,11 +293,14 @@ function report({ pane, sheds, refreshToken, modal, badges, sidebar, mode, hostE
  *  or drop keys (App must apply `data-mode` before this effect runs — a
  *  useLayoutEffect — so the sampled colors reflect the flip).
  *
- *  Readiness: the initial report is emitted only AFTER both the navigate + refresh
- *  listeners register, so `current_pane != null` tells the harness the listeners
- *  are live and a `ui.navigate`/`refresh` won't be lost to an attach race (which
- *  is also why `ui.navigate` fails `frontend_not_ready`, and `sheds.refresh` only
- *  blocks on the echo, until then). */
+ *  Readiness: the initial report is emitted only AFTER the navigate, refresh and
+ *  scroll-to listeners register, and the reported pane stays null until every
+ *  listener effect held with `holdDoors` (App's doors) has attached, so
+ *  `current_pane != null` tells the harness those listeners are live and an event
+ *  sent after it (`ui.navigate`, `refresh`, `ui.scroll_to`, `ui.show_create`,
+ *  `ui.set_appearance`, ...) won't be lost to an attach race (which is also why
+ *  `ui.navigate` fails `frontend_not_ready`, and `sheds.refresh` only blocks on the
+ *  echo, until then). Only the pane waits on the doors (`lib/readiness.ts`). */
 export function useUiBridge(
   pane: Pane,
   setPane: (p: Pane) => void,
@@ -313,6 +318,9 @@ export function useUiBridge(
   const paneRef = useRef(pane);
   paneRef.current = pane;
   const ready = useRef(false);
+  const [doorsLive, setDoorsLive] = useState(false);
+  const doorsLiveRef = useRef(doorsLive);
+  doorsLiveRef.current = doorsLive;
   // The latest complete report the report effect built — what the listener
   // effect's initial report re-sends (with the current pane) instead of a seed
   // that would undo it (shed#400). Null until the first one is built.
@@ -367,11 +375,19 @@ export function useUiBridge(
           void fetchSheds(typeof t === "number" ? t : 0);
         }),
       );
+      // `ui.scroll_to` (test mode) is an event like these: one emitted before its
+      // listener attaches is lost, and the harness's wait for its token would run
+      // out. So it attaches before the readiness signal too.
+      unlisten.push(await listen<{ anchor?: unknown; token?: unknown }>("scroll-to", (e) => scrollToAnchor(e.payload)));
       if (cancelled) {
         unlisten.forEach((u) => u());
         return;
       }
-      ready.current = true; // both listeners live → readiness signal + initial report
+      // The first render's other effects ran before this line: their holds are taken.
+      void doors.attached().then(() => {
+        if (!cancelled) setDoorsLive(true);
+      });
+      ready.current = true; // the listeners live → readiness signal + initial report
       await fetchSheds(0);
       // Fresh sheds arrive via the report effect on the next render; this initial
       // report publishes the pane, so `current_pane != null` = "listeners live".
@@ -380,7 +396,7 @@ export function useUiBridge(
       // host list answers on its own) — and seeds empty ONLY when none was built.
       // A seed sent after a real report replaced its every key: the Hosts badge
       // and the sidebar read empty until the next render (shed#400).
-      report(initialReport(latestReport.current, paneRef.current));
+      report(initialReport(latestReport.current, reportedPane(paneRef.current, doorsLiveRef.current)));
     })();
     return () => {
       cancelled = true;
@@ -465,17 +481,27 @@ export function useUiBridge(
     // `hosts` = the configured-host count (with reachability) the shell supplies —
     // covers zero-shed hosts, unlike a sheds-derived distinct-host count.
     const badges: Badges = { sheds: sheds.length, agents: agentCount, hosts: hostCount };
-    const payload: ReportPayload = { pane, sheds, refreshToken, modal, badges, sidebar, mode, hostErrors };
+    const payload: ReportPayload = { pane: reportedPane(pane, doorsLive), sheds, refreshToken, modal, badges, sidebar, mode, hostErrors };
     latestReport.current = payload;
     report(payload);
     // `sidebar` is rebuilt by the caller each render, so it is compared by VALUE
     // (a reference dep would re-report on every render — the flap this whole
     // shape exists to avoid).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pane, sheds, hostErrors, refreshToken, modal, mode, agentCount, hostCount, JSON.stringify(sidebar)]);
+  }, [pane, doorsLive, sheds, hostErrors, refreshToken, modal, mode, agentCount, hostCount, JSON.stringify(sidebar)]);
 
   const refresh = useCallback(() => void fetchSheds(0), [fetchSheds]);
   return { sheds, hostErrors, refresh };
+}
+
+// The doors mounted with the dashboard (`lib/readiness.ts`).
+const doors = createReadiness();
+
+/** Register a listener effect's doors under a readiness hold: call it from the
+ *  effect (before any await) and call the returned release in its cleanup. A
+ *  registration that fails is logged and releases its hold too. */
+export function holdDoors(register: () => Promise<unknown>): () => void {
+  return holdWhile(doors, register, (e) => console.error("a door's listeners did not attach", e));
 }
 
 /** Fire a lifecycle action (a shed card button). The caller re-fetches via the
@@ -771,8 +797,27 @@ export function listServerActivity(opts: { limit?: number; cursor?: string | nul
 }
 
 /** The last `ui.scroll_to` the dashboard carried out (`ui.scrolled`). */
-export function reportScrolled(snapshot: { anchor: string; token: unknown; found: boolean; animations: number }): void {
+function reportScrolled(snapshot: { anchor: string; token: unknown; found: boolean; animations: number }): void {
   void invoke("ui_report", { snapshot: { scrolled: snapshot } });
+}
+
+/** `ui.scroll_to {anchor}` (test mode): bring a section into view, so a screenshot
+ *  can show what is below the fold, and report it with its token. */
+function scrollToAnchor(payload: { anchor?: unknown; token?: unknown } | undefined): void {
+  const anchor = payload?.anchor;
+  if (typeof anchor !== "string") return;
+  const el = Array.from(document.querySelectorAll<HTMLElement>("[data-scroll-anchor]"))
+    .find((x) => x.dataset.scrollAnchor === anchor);
+  el?.scrollIntoView({ block: "start" });
+  // After a frame, so the scroll has been painted when the harness reads it.
+  requestAnimationFrame(() =>
+    reportScrolled({
+      anchor, token: payload?.token ?? null, found: !!el,
+      // Transient ones only: a busy row's spinner never finishes.
+      animations: document.getAnimations()
+        .filter((a) => a.effect?.getTiming().iterations !== Infinity).length,
+    }),
+  );
 }
 
 /** What the Activity pane rendered (`activity.dump`), or null off the pane. */

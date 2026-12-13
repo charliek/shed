@@ -180,12 +180,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	say("listening on %s", srv.Issuer())
 	done := make(chan error, 1)
 	go func() { done <- hs.Serve(ln) }()
+	// The ticker writes into the control directory and the inventory's;
+	// run joins it before returning (and before the control directory is
+	// closed), so nothing of run's still writes once it has returned.
+	tickCtx, stopTicks := context.WithCancel(ctx)
+	var ticks sync.WaitGroup
+	defer func() {
+		stopTicks()
+		ticks.Wait()
+	}()
+	ticks.Add(1)
 	go func() {
+		defer ticks.Done()
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-tickCtx.Done():
 				return
 			case <-t.C:
 				if err := srv.ComputeTick(); err != nil {
@@ -232,6 +243,11 @@ func checkLoopback(addr string) error {
 	return nil
 }
 
+// inventoryWriteHook is a test seam: nil in production, called by
+// writeInventory once the temporary file is complete and before it is
+// renamed into place.
+var inventoryWriteHook func()
+
 // writeInventory replaces path with the machines by server, atomically,
 // mode 0600.
 func writeInventory(path string, inv map[string][]string) error {
@@ -254,6 +270,9 @@ func writeInventory(path string, inv map[string][]string) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if h := inventoryWriteHook; h != nil {
+		h()
 	}
 	return os.Rename(tmp.Name(), path)
 }

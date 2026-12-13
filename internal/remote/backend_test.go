@@ -24,6 +24,7 @@ import (
 	"github.com/charliek/shed/internal/remote/guest"
 	"github.com/charliek/shed/internal/remote/provider"
 	"github.com/charliek/shed/internal/remote/provider/fake"
+	"github.com/charliek/shed/internal/remote/state"
 	"github.com/charliek/shed/internal/remote/transport"
 	"github.com/charliek/shed/internal/remote/transport/conformance"
 	"github.com/charliek/shed/internal/remote/transport/locallink"
@@ -36,6 +37,56 @@ const (
 	testHostKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIhostkeyhostkeyhostkeyhostkeyhostkeyhostkey00"
 	testTimeout = 20 * time.Second
 )
+
+// TestMain skips the state store's fsyncs for the whole package. A create's
+// first run sends inside its fast-fail window, after it writes a durable
+// "being sent" note; that write is nearly all of the time it spends there,
+// and on a busy disk it alone took the harness's window, failing creates as
+// never delivered. These tests are of the backend, not of durability (the
+// state package tests that), so their timing must not depend on the disk:
+// the fsyncs are skipped here (openOnly) and the state is kept in memory
+// where the system allows (stateDir).
+func TestMain(m *testing.M) {
+	state.SetSyncForTest(openOnly)
+	os.Exit(m.Run())
+}
+
+// openOnly is a flush without its fsync: the path is opened and closed, so
+// a flush a test makes fail by permissions (a directory that can be written
+// and not read, TestDeleteAnswerMatchesWhatHappensToTheVM) still fails, and
+// only the wait on the disk is gone.
+func openOnly(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// stateProbeSize is what stateDir writes to prove a directory takes data:
+// more than any record or marker the tests write.
+const stateProbeSize = 64 << 10
+
+// stateDir is a test's state directory: in memory where the system has a
+// tmpfs at /dev/shm (Linux) that takes a probe write, a temp directory
+// otherwise (no /dev/shm, or one out of space). Unflushed writes to a disk
+// still wait on it when it is busy (a file's create or rename behind the
+// journal's commit of other processes' data), and were seen to take the
+// window too.
+func stateDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		if dir, err := os.MkdirTemp("/dev/shm", "shed-remote-test-"); err == nil {
+			probe := filepath.Join(dir, ".probe")
+			if werr := os.WriteFile(probe, make([]byte, stateProbeSize), 0o600); werr == nil && os.Remove(probe) == nil {
+				t.Cleanup(func() { _ = os.RemoveAll(dir) })
+				return dir
+			}
+			_ = os.RemoveAll(dir)
+		}
+	}
+	return t.TempDir()
+}
 
 // --- a link factory with an in-process agent that answers probes ---
 
@@ -206,7 +257,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	e := &env{
 		t:   t,
 		fl:  newFakeLinks(),
-		dir: t.TempDir(),
+		dir: stateDir(t),
 		cfg: &config.RemoteConfig{
 			Provider:         config.RemoteProviderFake,
 			Transport:        config.RemoteTransportSSH,
@@ -256,11 +307,9 @@ func (e *env) open() *Backend {
 		StateDir:        e.dir,
 		AuthorizedKeys:  []string{testKey},
 		FirewallSources: []string{fake.DefaultIngressSource},
-		// A window a loaded machine meets: the create's durable writes
-		// (its record, its "being sent" note) are fsyncs, measured at up
-		// to hundreds of milliseconds while other packages run, and a
-		// 250ms window was spent by them alone, failing creates as never
-		// delivered. A test that measures the window sets its own.
+		// What a create does inside its window before the send does not
+		// wait on the disk (TestMain). A test that measures the window
+		// sets its own.
 		FastFailWindow:      time.Second,
 		BootTimeout:         2 * time.Second,
 		AuthGrace:           300 * time.Millisecond,
@@ -1235,7 +1284,7 @@ func TestEndToEndLocalLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, fl: newFakeLinks(), dir: t.TempDir(), prov: fake.New(fake.Options{})}
+	e := &env{t: t, fl: newFakeLinks(), dir: stateDir(t), prov: fake.New(fake.Options{})}
 	e.cfg = newEnv(t).cfg
 	e.links = factory
 	e.b = e.open()

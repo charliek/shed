@@ -53,9 +53,9 @@ import {
   type RoostPreview, type RoostToast, type RoostDumpRow,
 } from "@/lib/roost";
 import {
-  useUiBridge, shedAction, deleteShedStrict, fetchSystemDf, fetchHostRows, openTerminal,
+  useUiBridge, holdDoors, shedAction, deleteShedStrict, fetchSystemDf, fetchHostRows, openTerminal,
   createStart, createStatus, createCancel, fetchHosts,
-  reportCreateSheet, inTauri, listServerActivity, reportActivity, reportScrolled,
+  reportCreateSheet, inTauri, listServerActivity, reportActivity,
   openPreferences, setAppearanceState,
   sessionKey, reportAgents, useRcSessions,
   crazeCreate, crazeOpenTerminal, crazeReopen, crazeSaved, laneFailure,
@@ -343,7 +343,7 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
     const click = (el: Element | null | undefined) => {
       if (el instanceof HTMLButtonElement && !el.disabled) el.click();
     };
-    void (async () => {
+    const release = holdDoors(async () => {
       const { listen } = await import("@tauri-apps/api/event");
       uns.push(await listen<{ server?: unknown; shed?: unknown }>("press-shed-details", (e) => {
         click(card(e.payload)?.querySelector("button[data-shed-detail-toggle], button[data-shed-delivery-badge]"));
@@ -357,9 +357,10 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
         click(b);
       }));
       if (cancelled) uns.forEach((u) => u());
-    })();
+    });
     return () => {
       cancelled = true;
+      release();
       uns.forEach((u) => u());
     };
   }, []);
@@ -1747,7 +1748,7 @@ export default function App() {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     const uns: Array<() => void> = [];
     let cancelled = false;
-    void import("@tauri-apps/api/event").then(async ({ listen }) => {
+    const release = holdDoors(() => import("@tauri-apps/api/event").then(async ({ listen }) => {
       uns.push(await listen("show-create", () => setModal("create")));
       uns.push(await listen("close-create", () => setModal((m) => (m === "create" ? null : m))));
       // The craze create sheet's door (`ui.show_craze_create {machine}`),
@@ -1803,26 +1804,6 @@ export default function App() {
         }),
       );
       uns.push(await listen("confirm-roost-consent", () => confirmRoostBootstrap()));
-      // `ui.scroll_to {anchor}` (test mode): bring a section into view, so a
-      // screenshot can show what is below the fold.
-      uns.push(
-        await listen<{ anchor?: unknown; token?: unknown }>("scroll-to", (e) => {
-          const anchor = e.payload?.anchor;
-          if (typeof anchor !== "string") return;
-          const el = Array.from(document.querySelectorAll<HTMLElement>("[data-scroll-anchor]"))
-            .find((x) => x.dataset.scrollAnchor === anchor);
-          el?.scrollIntoView({ block: "start" });
-          // After a frame, so the scroll has been painted when the harness reads it.
-          requestAnimationFrame(() =>
-            reportScrolled({
-              anchor, token: e.payload?.token ?? null, found: !!el,
-              // Transient ones only: a busy row's spinner never finishes.
-              animations: document.getAnimations()
-                .filter((a) => a.effect?.getTiming().iterations !== Infinity).length,
-            }),
-          );
-        }),
-      );
       uns.push(await listen("close-roost-consent", () => setRoostConsent(null)));
       uns.push(
         await listen<{ mode?: unknown }>("set-appearance", (e) => {
@@ -1830,9 +1811,10 @@ export default function App() {
         }),
       );
       if (cancelled) uns.forEach((u) => u());
-    });
+    }));
     return () => {
       cancelled = true;
+      release();
       uns.forEach((u) => u());
     };
   }, []);

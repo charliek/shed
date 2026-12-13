@@ -147,48 +147,55 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Write a test script and make it executable.
+/// Write a test script and make it executable (mode `0755`).
 ///
-/// Shared by `roost::bootstrap`'s two test rigs, which both invented this same
-/// six lines independently: `create_dir_all`s the parent first (a no-op where
-/// the caller already made it, load-bearing where a fixture binary's directory
-/// — `app/`, `.local/bin/` — does not exist yet), then writes and `chmod +x`es.
+/// Shared by every test in this crate that writes a script and then runs it
+/// (`roost::bootstrap`'s two rigs and `reach`'s fakes): `create_dir_all`s the
+/// parent first (a no-op where the caller already made it, load-bearing where a
+/// fixture binary's directory — `app/`, `.local/bin/` — does not exist yet),
+/// then [`write_script`]s it.
 ///
 /// `#[cfg(test)]` rather than living under the module's `test-support` gate
-/// alone: both callers are `shed-core`'s own `#[cfg(test)]` test modules, never
+/// alone: every caller is this crate's own `#[cfg(test)]` test modules, never
 /// an external crate, so under a build that only turns on `test-support`
 /// (feature-unified in for `FakeRoost`, with no `#[cfg(test)]` code around to
 /// call this) it would otherwise be unreachable dead code.
 #[cfg(test)]
 pub(crate) fn write_exec(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt as _;
+    write_script(path, body, 0o755);
+}
+
+/// Write a test script with `mode` — **from a child process**, so that no
+/// descriptor in THIS process is ever open for writing on it.
+///
+/// That is the whole of the `ETXTBSY` ("Text file busy") race, and why it is
+/// closed here rather than retried around. A test binary runs its tests on
+/// many threads, and they spawn children all the time (fake `ssh`es, `ps`,
+/// roost's own tunnels). A spawn forks, and the child gets a copy of every
+/// descriptor this process has open at that instant; `O_CLOEXEC` (which `std`
+/// sets on every file) closes the copies only when the child execs. So a
+/// script written in-process, while a sibling thread forks, has a second
+/// writer — the forked child — for as long as that child takes to reach its
+/// own exec, and exec'ing the script inside that window fails `ETXTBSY`. A
+/// stage-and-rename does not help (the race is on the inode, not the name),
+/// and a lock cannot (the spawns are in code under test, roost's included).
+/// Written by a child, the only writable descriptor lives in that child, which
+/// has exited before this returns, and no fork of this process can ever hold
+/// one.
+///
+/// A failure of this kind is not always loud: bootstrap's sibling rung is
+/// designed to fall through when its local `identify` fails, so an exec
+/// refused `ETXTBSY` there read as "no sibling here".
+///
+/// Staged and renamed into place within the child, so the name appears only
+/// once the script is complete and executable.
+#[cfg(test)]
+pub(crate) fn write_script(path: &Path, body: &str, mode: u32) {
+    use std::io::Write as _;
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("mkdir for a test script");
     }
-
-    // **Stage and rename, rather than write in place** — so a reader never sees
-    // a half-written script, and so the name appears only once its contents are
-    // complete and executable.
-    //
-    // This does NOT fix the `ETXTBSY` flake in this rig, and it is worth saying
-    // so here rather than letting the next person assume it did. That race is
-    // about the INODE, not the name: a sibling test thread calling
-    // `Command::spawn` forks, the child inherits every open descriptor,
-    // and exec'ing a file that any descriptor still holds open for writing
-    // fails "Text file busy". Renaming moves the name onto the same inode the
-    // forked child may be holding, so the window survives.
-    //
-    // Measured on this rig: `the_sibling_rung_is_taken_when_it_speaks_the_current_protocol`
-    // fails 0 times in 20 runs on its own and about 1 in 10 inside the full
-    // `roost::bootstrap` suite, which is the signature of exactly this race —
-    // it needs concurrent forks to appear. The failure is invisible in the
-    // assertion because the sibling rung is *designed* to fall through when its
-    // local `identify` fails, so an exec error reads as "no sibling here".
-    //
-    // What closes it is `settle_first_exec` below (Linux): one traced exec
-    // that runs nothing, retried while the file is busy, before any test
-    // execs the script for real.
     let staging = path.with_file_name(format!(
         ".{}.{}.{:?}.staging",
         path.file_name()
@@ -197,108 +204,30 @@ pub(crate) fn write_exec(path: &Path, body: &str) {
         std::process::id(),
         std::thread::current().id(),
     ));
-    std::fs::write(&staging, body)
-        .unwrap_or_else(|error| panic!("writing {}: {error}", staging.display()));
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod +x a test script");
-    std::fs::rename(&staging, path).unwrap_or_else(|error| {
+    let mut writer = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cat > "$1" && chmod "$2" "$1" && mv -f "$1" "$3""#)
+        .arg("write-script")
+        .arg(&staging)
+        .arg(format!("{mode:o}"))
+        .arg(path)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+    {
+        let mut stdin = writer.stdin.take().expect("the writer's stdin");
+        stdin
+            .write_all(body.as_bytes())
+            .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+        // Dropped here: the writer's `cat` reads its end of file.
+    }
+    let status = writer
+        .wait()
+        .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+    if !status.success() {
         let _ = std::fs::remove_file(&staging);
-        panic!("renaming into {}: {error}", path.display())
-    });
-    #[cfg(target_os = "linux")]
-    settle_first_exec(path);
-}
-
-/// Exec `path` once, so the `ETXTBSY` race described in [`write_exec`] is
-/// over before the code under test execs it — without running a line of it.
-///
-/// The child asks to be traced before its `execve`; a successful `execve` then
-/// stops it on `SIGTRAP` before the new image (the script's interpreter) runs
-/// anything, and it is killed there. `spawn` returning `Ok` means the `execve`
-/// succeeded, which means no descriptor held the file open for writing at
-/// that moment — and none can appear later, since this process has closed its
-/// own. An `ETXTBSY` from `spawn` is the race itself, so it waits and tries
-/// again. Linux only: `ETXTBSY` on exec is a Linux behaviour, and macOS does
-/// not let a child trace a platform binary such as `/bin/sh`.
-#[cfg(all(test, target_os = "linux"))]
-fn settle_first_exec(path: &Path) {
-    use std::os::unix::process::CommandExt as _;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let mut command = std::process::Command::new(path);
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // SAFETY: the closure runs in the forked child before `execve` and
-        // makes one async-signal-safe system call.
-        unsafe {
-            command.pre_exec(|| {
-                // The stop after `execve` is a SIGTRAP, which a blocked mask
-                // inherited from the parent thread would hold back while the
-                // interpreter runs: unblock it first.
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGTRAP);
-                let rc = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                if rc != 0 {
-                    // No allocation after fork: the error number as it is.
-                    return Err(std::io::Error::from_raw_os_error(rc));
-                }
-                if libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        match command.spawn() {
-            Ok(child) => {
-                let pid = child.id() as libc::pid_t;
-                // SAFETY: plain system calls on our own child's pid. The child
-                // is reaped here, not through `child`, because a traced child's
-                // stop is reported by `waitpid` and `Child::wait` would take
-                // that stop for its end.
-                unsafe {
-                    if libc::kill(pid, libc::SIGKILL) == -1 {
-                        panic!(
-                            "killing the settle exec of {}: {}",
-                            path.display(),
-                            std::io::Error::last_os_error()
-                        );
-                    }
-                    loop {
-                        let mut status = 0;
-                        if libc::waitpid(pid, &mut status, 0) == -1 {
-                            let error = std::io::Error::last_os_error();
-                            match error.raw_os_error() {
-                                Some(libc::EINTR) => continue,
-                                // Already reaped: nothing is left to wait for.
-                                Some(libc::ECHILD) => break,
-                                _ => {
-                                    panic!("reaping the settle exec of {}: {error}", path.display())
-                                }
-                            }
-                        }
-                        // A stop report (the SIGTRAP) is not the end: wait on.
-                        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                            break;
-                        }
-                    }
-                }
-                drop(child);
-                return;
-            }
-            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "{} stayed busy for 10 s",
-                    path.display()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(error) => panic!("settling {}: {error}", path.display()),
-        }
+        panic!("writing {}: the writer exited {status}", path.display());
     }
 }
 
