@@ -151,6 +151,13 @@ type wireReq struct {
 
 func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
 	t.Helper()
+	return newCredEnvUpTLS(t, h1Only, nil, tweak...)
+}
+
+// newCredEnvUpTLS is newCredEnv with upTLS, when set, changing the
+// upstream's TLS config before it starts (its curves, say).
+func newCredEnvUpTLS(t *testing.T, h1Only bool, upTLS func(*tls.Config), tweak ...func(*Config)) *credEnv {
+	t.Helper()
 	ce := &credEnv{cas: map[netip.Addr]*x509.CertPool{}, stall: make(chan struct{})}
 	record := func(r *http.Request) {
 		ce.cmu.Lock()
@@ -302,6 +309,9 @@ func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
 	}
 	ce.up.EnableHTTP2 = !h1Only
 	ce.up.TLS = &tls.Config{Certificates: []tls.Certificate{upstreamTLS(t)}, NextProtos: protos}
+	if upTLS != nil {
+		upTLS(ce.up.TLS)
+	}
 	ce.up.StartTLS()
 	t.Cleanup(ce.up.Close)
 	t.Cleanup(func() { close(ce.stall) })
