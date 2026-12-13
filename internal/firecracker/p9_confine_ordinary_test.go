@@ -1,0 +1,531 @@
+//go:build linux
+
+package firecracker
+
+// Controls for the confinement tests (p9_confine_test.go): what a mount does
+// for an ordinary user, through the raw 9P client, in both configurations. A
+// server that kept everything inside the export by refusing ordinary work
+// would fail here. Also the guest's xattr namespaces (F6) and renames racing
+// walks and reads on one export.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+// ordinaryCase is one ordinary use of a writable export.
+type ordinaryCase struct {
+	name string
+	run  func(t *testing.T, label string, c *p9raw, root uint32, export string)
+}
+
+func ordinaryCases() []ordinaryCase {
+	return []ordinaryCase{
+		{name: "create-write-read-mode-0664", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			f := cloneFid(t, c, root)
+			_, err := c.lcreate(f, "f", oRDWR, 0o664, 0)
+			mustP9(t, "Tlcreate f 0664", err)
+			_, err = c.write(f, 0, []byte("hello"))
+			mustP9(t, "Twrite", err)
+			if data, err := readThrough(c, root, "f"); err != nil || string(data) != "hello" {
+				t.Errorf("%s: read back %q, %v; want hello", label, data, err)
+			}
+			r := recordPath(t, filepath.Join(export, "f"))
+			if r.mode.Perm() != 0o664 {
+				t.Errorf("%s: created with 0664, host mode %v (the process umask must not apply)", label, r.mode)
+			}
+			if got := hostContent(t, filepath.Join(export, "f")); got != "hello" {
+				t.Errorf("%s: host content %q, want hello", label, got)
+			}
+		}},
+		{name: "append", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			confineFile(t, export, "f", "hello")
+			f := c.fid()
+			mustWalk(t, c, root, f, "f")
+			_, err := c.lopen(f, oWRONLY|oAPPEND)
+			mustP9(t, "Tlopen O_WRONLY|O_APPEND", err)
+			_, err = c.write(f, 0, []byte("XY"))
+			wantOK(t, label, "Twrite to an append-mode file", err)
+			if got := hostContent(t, filepath.Join(export, "f")); got != "helloXY" {
+				t.Errorf("%s: host content %q, want helloXY", label, got)
+			}
+		}},
+		{name: "truncate", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			confineFile(t, export, "f", "hello")
+			confineFile(t, export, "g", "world")
+			f := c.fid()
+			mustWalk(t, c, root, f, "f")
+			wantOK(t, label, "Tsetattr size 2", c.setattr(f, p9SetAttrSize, p9RawSetAttr{Size: 2}))
+			if got := hostContent(t, filepath.Join(export, "f")); got != "he" {
+				t.Errorf("%s: host content %q after truncate, want he", label, got)
+			}
+			g := c.fid()
+			mustWalk(t, c, root, g, "g")
+			_, err := c.lopen(g, oWRONLY|oTRUNC)
+			wantOK(t, label, "Tlopen O_WRONLY|O_TRUNC", err)
+			if got := recordPath(t, filepath.Join(export, "g")).size; got != 0 {
+				t.Errorf("%s: g size %d after an O_TRUNC open, want 0", label, got)
+			}
+		}},
+		{name: "rename-across-directories", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			confineFile(t, export, "a/x", "x-content")
+			confineFile(t, export, "a/inner/y", "y-content")
+			confineMkdir(t, filepath.Join(export, "b"))
+			fa, fb := c.fid(), c.fid()
+			mustWalk(t, c, root, fa, "a")
+			mustWalk(t, c, root, fb, "b")
+			wantOK(t, label, "Trenameat a/x -> b/x2", c.renameat(fa, "x", fb, "x2"))
+			if got := hostContent(t, filepath.Join(export, "b", "x2")); got != "x-content" {
+				t.Errorf("%s: b/x2 = %q", label, got)
+			}
+			// A directory, with a fid held inside it that follows the move.
+			fy := c.fid()
+			mustWalk(t, c, root, fy, "a", "inner", "y")
+			wantOK(t, label, "Trenameat a/inner -> b/inner2", c.renameat(fa, "inner", fb, "inner2"))
+			if got := hostContent(t, filepath.Join(export, "b", "inner2", "y")); got != "y-content" {
+				t.Errorf("%s: b/inner2/y = %q", label, got)
+			}
+			if _, err := c.lopen(fy, oRDONLY); err != nil {
+				t.Errorf("%s: Tlopen of a fid held inside the moved directory: %v", label, err)
+			} else if data, err := c.read(fy, 0, 64); err != nil || string(data) != "y-content" {
+				t.Errorf("%s: read through the held fid = %q, %v", label, data, err)
+			}
+		}},
+		{name: "unlink-and-remove", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			confineFile(t, export, "f", "x")
+			confineFile(t, export, "g", "x")
+			wantOK(t, label, "Tunlinkat f", c.unlinkat(root, "f", 0))
+			g := c.fid()
+			mustWalk(t, c, root, g, "g")
+			wantOK(t, label, "Tremove g", c.remove(g))
+			for _, n := range []string{"f", "g"} {
+				if recordPath(t, filepath.Join(export, n)).exists {
+					t.Errorf("%s: %s still exists", label, n)
+				}
+			}
+		}},
+		{name: "mkdir-0775-and-rmdir", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			wantOK(t, label, "Tmkdir d 0775", c.mkdir(root, "d", 0o775, 0))
+			r := recordPath(t, filepath.Join(export, "d"))
+			if !r.mode.IsDir() || r.mode.Perm() != 0o775 {
+				t.Errorf("%s: d is %v, want a 0775 directory", label, r.mode)
+			}
+			wantOK(t, label, "Tunlinkat d AT_REMOVEDIR", c.unlinkat(root, "d", unix.AT_REMOVEDIR))
+			if recordPath(t, filepath.Join(export, "d")).exists {
+				t.Errorf("%s: d still exists after rmdir", label)
+			}
+		}},
+		{name: "symlink-readlink-getattr", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			wantOK(t, label, "Tsymlink ln", c.symlink(root, "ln", "../some/target text", 0))
+			if r := recordPath(t, filepath.Join(export, "ln")); r.target != "../some/target text" {
+				t.Errorf("%s: host ln -> %q", label, r.target)
+			}
+			lf := c.fid()
+			mustWalk(t, c, root, lf, "ln")
+			a, err := c.getattr(lf, p9GetAttrAll)
+			wantOK(t, label, "Tgetattr ln", err)
+			if a.Mode&unix.S_IFMT != unix.S_IFLNK {
+				t.Errorf("%s: Tgetattr ln mode %o, want a symlink", label, a.Mode)
+			}
+			target, err := c.readlink(lf)
+			wantOK(t, label, "Treadlink ln", err)
+			if target != "../some/target text" {
+				t.Errorf("%s: Treadlink = %q", label, target)
+			}
+		}},
+		{name: "hard-link-inside", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			f := confineFile(t, export, "f", "x")
+			ff := c.fid()
+			mustWalk(t, c, root, ff, "f")
+			wantOK(t, label, "Tlink f2", c.link(root, ff, "f2"))
+			if got := recordPath(t, filepath.Join(export, "f2")).ino; got != inode(t, f) {
+				t.Errorf("%s: f2 inode %d, want f's %d", label, got, inode(t, f))
+			}
+		}},
+		{name: "chmod-utimes-chown", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			p := confineFile(t, export, "f", "x")
+			f := c.fid()
+			mustWalk(t, c, root, f, "f")
+			wantOK(t, label, "Tsetattr mode 0600", c.setattr(f, p9SetAttrMode, p9RawSetAttr{Mode: 0o600}))
+			wantOK(t, label, "Tsetattr times", c.setattr(f, p9SetAttrATime|p9SetAttrMTime|p9SetAttrATimeSet|p9SetAttrMTimeSet,
+				p9RawSetAttr{ATimeSec: 1_234_567, ATimeNsec: 89, MTimeSec: 2_345_678, MTimeNsec: 90}))
+			uid, gid := os.Getuid(), os.Getgid()
+			wantOK(t, label, "Tsetattr uid/gid", c.setattr(f, p9SetAttrUID|p9SetAttrGID, p9RawSetAttr{UID: uint32(uid), GID: uint32(gid)}))
+			r := recordPath(t, p)
+			if r.mode.Perm() != 0o600 {
+				t.Errorf("%s: mode %v, want 0600", label, r.mode)
+			}
+			if r.atime.Unix() != 1_234_567 || r.atime.Nanosecond() != 89 || r.mtime.Unix() != 2_345_678 || r.mtime.Nanosecond() != 90 {
+				t.Errorf("%s: atime %v mtime %v", label, r.atime, r.mtime)
+			}
+			if int(r.uid) != uid || int(r.gid) != gid {
+				t.Errorf("%s: owner %d:%d, want %d:%d", label, r.uid, r.gid, uid, gid)
+			}
+		}},
+		{name: "user-xattrs", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			p := confineFile(t, export, "f", "x")
+			setUserXattr(t, p, "user.probe", "probe")
+			mustP9(t, "host removexattr", unix.Removexattr(p, "user.probe"))
+			f := c.fid()
+			mustWalk(t, c, root, f, "f")
+			wantOK(t, label, "xattr set user.a", c.xattrSet(cloneFid(t, c, f), "user.a", []byte("va")))
+			if got, _ := hostXattr(t, p, "user.a"); got != "va" {
+				t.Errorf("%s: host user.a = %q", label, got)
+			}
+			v, err := c.xattrGet(f, "user.a")
+			wantOK(t, label, "xattr get user.a", err)
+			if string(v) != "va" {
+				t.Errorf("%s: get user.a = %q", label, v)
+			}
+			list, err := c.xattrGet(f, "")
+			wantOK(t, label, "xattr list", err)
+			if !strings.Contains(string(list), "user.a") {
+				t.Errorf("%s: list %q lacks user.a", label, list)
+			}
+			wantOK(t, label, "xattr remove user.a", c.xattrRemove(cloneFid(t, c, f), "user.a"))
+			if _, ok := hostXattr(t, p, "user.a"); ok {
+				t.Errorf("%s: user.a still set", label)
+			}
+		}},
+		{name: "locks", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			confineFile(t, export, "f", "x")
+			a, b := c.fid(), c.fid()
+			mustWalk(t, c, root, a, "f")
+			mustWalk(t, c, root, b, "f")
+			_, err := c.lopen(a, oRDWR)
+			mustP9(t, "Tlopen a", err)
+			_, err = c.lopen(b, oRDWR)
+			mustP9(t, "Tlopen b", err)
+			wantLock := func(what string, fid uint32, typ, want uint8) {
+				t.Helper()
+				st, err := c.lock(fid, typ)
+				if err != nil || st != want {
+					t.Errorf("%s: %s = status %d, %v; want status %d", label, what, st, describeP9Err(err), want)
+				}
+			}
+			wantLock("a write lock", a, p9LockTypeWrite, p9LockSuccess)
+			wantLock("b write lock while a holds one", b, p9LockTypeWrite, p9LockBlocked)
+			wantLock("b read lock while a holds a write lock", b, p9LockTypeRead, p9LockBlocked)
+			wantLock("a unlock", a, p9LockTypeUnlock, p9LockSuccess)
+			wantLock("b write lock after a unlocked", b, p9LockTypeWrite, p9LockSuccess)
+			wantLock("b unlock", b, p9LockTypeUnlock, p9LockSuccess)
+			wantLock("a read lock", a, p9LockTypeRead, p9LockSuccess)
+			wantLock("b read lock beside it", b, p9LockTypeRead, p9LockSuccess)
+		}},
+		// Each entry carries its DT_* type (what the Linux client gives
+		// getdents callers as d_type) and its own inode as the QID path.
+		{name: "readdir-entry-types", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			dir := filepath.Join(export, "types")
+			confineFile(t, dir, "reg", "x")
+			confineMkdir(t, filepath.Join(dir, "sub"))
+			mustP9(t, "symlink", os.Symlink("reg", filepath.Join(dir, "ln")))
+			mustP9(t, "mkfifo", unix.Mkfifo(filepath.Join(dir, "fifo"), 0o644))
+			d := c.fid()
+			mustWalk(t, c, root, d, "types")
+			_, err := c.lopen(d, oRDONLY)
+			mustP9(t, "Tlopen types", err)
+			ents, err := c.readdirAll(d)
+			mustP9(t, "Treaddir types", err)
+			for name, want := range map[string]uint8{"reg": wireDTReg, "sub": wireDTDir, "ln": wireDTLnk, "fifo": wireDTFifo} {
+				ent, ok := direntNamed(ents, name)
+				if !ok {
+					t.Errorf("%s: Treaddir = %v, want %s", label, direntNames(ents), name)
+					continue
+				}
+				if ent.Type != want {
+					t.Errorf("%s: %s has entry type %d, want %d", label, name, ent.Type, want)
+				}
+				if ino := inode(t, filepath.Join(dir, name)); ent.QID.Path != ino {
+					t.Errorf("%s: %s has QID path %d, want its inode %d", label, name, ent.QID.Path, ino)
+				}
+			}
+		}},
+		{name: "readdir-large-directory", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+			const n = 300
+			want := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				name := fmt.Sprintf("entry-%03d-%s", i, strings.Repeat("x", i%17))
+				confineFile(t, export, filepath.Join("big", name), "")
+				want = append(want, name)
+			}
+			d := c.fid()
+			mustWalk(t, c, root, d, "big")
+			_, err := c.lopen(d, oRDONLY)
+			mustP9(t, "Tlopen big", err)
+			// Two passes: the second restarts at offset 0.
+			for pass := 0; pass < 2; pass++ {
+				var got []string
+				var off uint64
+				calls := 0
+				for ; calls < 10*n; calls++ {
+					ents, err := c.readdir(d, off, 512)
+					if err != nil {
+						t.Fatalf("%s: Treaddir at %d: %v", label, off, err)
+					}
+					if len(ents) == 0 {
+						break
+					}
+					for _, e := range ents {
+						got = append(got, e.Name)
+						off = e.Offset
+					}
+				}
+				sort.Strings(got)
+				if strings.Join(got, ",") != strings.Join(want, ",") {
+					t.Errorf("%s pass %d: Treaddir returned %d names (want %d), first differences hidden", label, pass, len(got), n)
+				}
+				if calls < 2 {
+					t.Errorf("%s pass %d: the listing took %d call(s); the test needs several", label, pass, calls)
+				}
+			}
+		}},
+	}
+}
+
+// TestP9Confine_OrdinaryUse: create, write, read, append, truncate, rename
+// (files and directories, across directories), unlink, mkdir, rmdir, symlink
+// and readlink, hard link inside the export, chmod, utimes, chown, user.*
+// xattrs, file locks and a large directory listing all do the ordinary thing.
+func TestP9Confine_OrdinaryUse(t *testing.T) {
+	for _, m := range p9ConfineModes() {
+		for _, oc := range ordinaryCases() {
+			t.Run(m.name+"/"+oc.name, func(t *testing.T) {
+				label := fmt.Sprintf("ordinary %s %s", m.name, oc.name)
+				w := newConfineWorld(t)
+				outside := snapshotTree(t, w.outside)
+				c, root := connectConfine(t, serveConfine(t, w.export, m, false))
+				oc.run(t, label, c, root, w.export)
+				checkTreeUnchanged(t, label, "outside/", w.outside, outside)
+			})
+		}
+	}
+}
+
+// F6: a guest may set and remove user.* xattrs only. security.* (file
+// capabilities: privilege for a host user who runs the file), trusted.* and
+// system.* are refused with EOPNOTSUPP, and reads are unchanged.
+func TestP9Confine_F6_GuestXattrWritesUserOnly(t *testing.T) {
+	refused := []string{"security.capability", "security.shedtest", "trusted.shedtest", "system.posix_acl_access"}
+	for _, m := range p9ConfineModes() {
+		for _, name := range refused {
+			for _, op := range []string{"set", "remove"} {
+				t.Run(m.name+"/"+op+"/"+name, func(t *testing.T) {
+					label := fmt.Sprintf("F6 %s %s %s", m.name, op, name)
+					w := newConfineWorld(t)
+					p := confineFile(t, w.export, "f", "x")
+					before := recordPath(t, p)
+					c, root := connectConfine(t, serveConfine(t, w.export, m, false))
+					f := c.fid()
+					mustWalk(t, c, root, f, "f")
+					var err error
+					if op == "set" {
+						err = c.xattrSet(f, name, []byte("\x01\x00\x00\x02"))
+					} else {
+						err = c.xattrRemove(f, name)
+					}
+					wantErrno(t, label, "xattr "+op, err, syscall.EOPNOTSUPP)
+					checkUnchanged(t, label, "export/f", p, before)
+				})
+			}
+		}
+		t.Run(m.name+"/user-allowed", func(t *testing.T) {
+			label := fmt.Sprintf("F6 %s user", m.name)
+			w := newConfineWorld(t)
+			p := confineFile(t, w.export, "f", "x")
+			setUserXattr(t, p, "user.probe", "probe")
+			c, root := connectConfine(t, serveConfine(t, w.export, m, false))
+			f := c.fid()
+			mustWalk(t, c, root, f, "f")
+			wantOK(t, label, "xattr set user.ok", c.xattrSet(cloneFid(t, c, f), "user.ok", []byte("fine")))
+			if got, _ := hostXattr(t, p, "user.ok"); got != "fine" {
+				t.Errorf("%s: user.ok = %q", label, got)
+			}
+			wantOK(t, label, "xattr remove user.probe", c.xattrRemove(cloneFid(t, c, f), "user.probe"))
+			v, err := c.xattrGet(f, "user.ok")
+			wantOK(t, label, "xattr get user.ok", err)
+			if string(v) != "fine" {
+				t.Errorf("%s: get user.ok = %q", label, v)
+			}
+		})
+	}
+}
+
+// Renames racing walks and reads on one export: two connections move a file
+// and a directory back and forth between two parents while a third walks to
+// them, reads them and clunks its fids. Run under -race (the gate does) this
+// checks the server's own state for data races; every read that succeeds
+// returns a file of the export, and nothing outside it changes.
+//
+// Each mover owns its entry and its two parents, so every one of its renames
+// must succeed. The reader's racing steps may fail as a name moves (ENOENT,
+// or EINVAL from the library for a deleted fid), so every few renames each
+// mover hands the reader the entry's current place and waits while it reads
+// it there (it must succeed) before moving on; the other mover keeps going
+// meanwhile. All three start together. Reads must succeed for both the file
+// and the directory's file, or the test proves nothing.
+//
+// Every rename here moves an entry between two DIFFERENT directories. A
+// rename within one directory, racing a clunk that drops the last reference
+// to the renamed entry's fid, deadlocks the library itself (hugelgupf/p9
+// v0.3.0: renameChildTo holds the directory's childMu in removeWithName, and
+// the final DecRef's removeChild takes it again), whatever File the server
+// uses; that is upstream's to fix and is not what this test is about.
+func TestP9Confine_ConcurrentRenamesAndReads(t *testing.T) {
+	const (
+		iterations = 150
+		handEvery  = 15 // renames between two hand-offs to the reader
+	)
+	type readAt struct {
+		class int // 0 the file, 1 the directory's file
+		names []string
+		done  chan struct{}
+	}
+	for _, m := range p9ConfineModes() {
+		t.Run(m.name, func(t *testing.T) {
+			label := fmt.Sprintf("concurrent %s", m.name)
+			w := newConfineWorld(t)
+			confineFile(t, w.outside, "f", confineSecret)
+			confineFile(t, w.outside, "d/f", confineSecret)
+			confineFile(t, w.export, "a/f", "file-content\n")
+			confineFile(t, w.export, "p1/d/f", "dir-content\n")
+			confineMkdir(t, filepath.Join(w.export, "b"))
+			confineMkdir(t, filepath.Join(w.export, "p2"))
+			outside := snapshotTree(t, w.outside)
+			srv := serveConfine(t, w.export, m, false)
+			c1, r1 := connectConfine(t, srv)
+			c2, r2 := connectConfine(t, srv)
+			c3, r3 := connectConfine(t, srv)
+
+			var (
+				mu   sync.Mutex
+				errs []string
+			)
+			fail := func(format string, args ...any) {
+				mu.Lock()
+				defer mu.Unlock()
+				if len(errs) < 20 {
+					errs = append(errs, fmt.Sprintf(format, args...))
+				}
+			}
+			moved := func(err error) bool {
+				return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EINVAL)
+			}
+			want := [2]string{"file-content\n", "dir-content\n"}
+			start := make(chan struct{})
+			handoff := make(chan readAt)
+			moversDone := make(chan struct{})
+			var movers sync.WaitGroup
+
+			// mover moves entry between parents a and b (fids on c), handing
+			// the reader its place every handEvery renames.
+			mover := func(c *p9raw, root uint32, class int, parents [2]string, entry string, tail []string) {
+				defer movers.Done()
+				var dirs [2]uint32
+				for i, p := range parents {
+					dirs[i] = c.fid()
+					if _, err := c.walk(root, dirs[i], p); err != nil {
+						fail("walk %s: %v", p, err)
+						return
+					}
+				}
+				<-start
+				at := 0 // the parent the entry is in
+				for i := 0; i < iterations; i++ {
+					if err := c.renameat(dirs[at], entry, dirs[1-at], entry); err != nil {
+						fail("rename %s/%s -> %s/%s (%d): %v", parents[at], entry, parents[1-at], entry, i, err)
+						return
+					}
+					at = 1 - at
+					if (i+1)%handEvery == 0 {
+						r := readAt{class: class, names: append([]string{parents[at], entry}, tail...), done: make(chan struct{})}
+						handoff <- r
+						<-r.done
+					}
+				}
+			}
+			movers.Add(2)
+			go mover(c1, r1, 0, [2]string{"a", "b"}, "f", nil)
+			go mover(c2, r2, 1, [2]string{"p1", "p2"}, "d", []string{"f"})
+			go func() { movers.Wait(); close(moversDone) }()
+
+			var reads, racingReads [2]int
+			// read walks names, opens and reads; racing reports whether a
+			// failure because the name moved is allowed.
+			read := func(class int, names []string, racing bool) {
+				f := c3.fid()
+				defer func() { _ = c3.clunk(f) }()
+				if _, err := c3.walk(r3, f, names...); err != nil {
+					if !racing || !moved(err) {
+						fail("walk %v: %v", names, err)
+					}
+					return
+				}
+				if _, err := c3.lopen(f, oRDONLY); err != nil {
+					if !racing || !moved(err) {
+						fail("open %v: %v", names, err)
+					}
+					return
+				}
+				data, err := c3.read(f, 0, 64)
+				if err != nil {
+					fail("read %v: %v", names, err)
+					return
+				}
+				if string(data) != want[class] {
+					fail("read %v = %q: want %q", names, data, want[class])
+					return
+				}
+				reads[class]++
+				if racing {
+					racingReads[class]++
+				}
+			}
+			racing := [][]string{{"a", "f"}, {"b", "f"}, {"p1", "d", "f"}, {"p2", "d", "f"}}
+			close(start)
+		reader:
+			for i := 0; ; i++ {
+				select {
+				case r := <-handoff:
+					read(r.class, r.names, false)
+					close(r.done)
+				case <-moversDone:
+					break reader
+				default:
+					read(i%4/2, racing[i%4], true)
+				}
+			}
+			for _, e := range errs {
+				t.Errorf("%s: %s", label, e)
+			}
+			for class, what := range []string{"the file", "the directory's file"} {
+				if reads[class] == 0 {
+					t.Errorf("%s: no read of %s succeeded", label, what)
+				}
+			}
+			t.Logf("%s: successful reads: file %d (%d racing), directory's file %d (%d racing)",
+				label, reads[0], racingReads[0], reads[1], racingReads[1])
+			checkTreeUnchanged(t, label, "outside/", w.outside, outside)
+			// The export still holds exactly its two files.
+			var found []string
+			_ = filepath.Walk(w.export, func(p string, fi os.FileInfo, err error) error {
+				if err == nil && fi.Mode().IsRegular() {
+					found = append(found, hostContent(t, p))
+				}
+				return nil
+			})
+			sort.Strings(found)
+			if strings.Join(found, "") != "dir-content\nfile-content\n" {
+				t.Errorf("%s: the export's files are now %q", label, found)
+			}
+		})
+	}
+}

@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/hugelgupf/p9/fsimpl/localfs"
 	"github.com/hugelgupf/p9/p9"
+	"golang.org/x/sys/unix"
 )
 
 // defaultP9DrainTimeout is Close's backstop for connection handlers that are
@@ -35,9 +37,15 @@ const defaultP9DrainTimeout = 5 * time.Second
 type P9Server struct {
 	listener  net.Listener
 	server    *p9.Server
-	hostPath  string // path on host being shared
+	hostPath  string // path on host being shared (messages only)
 	mountPath string // target path inside guest
 	readOnly  bool
+	// root is the shared directory's descriptor, which every 9P operation
+	// resolves beneath (p9_confined.go). The server owns it: Close closes it
+	// once the connection handlers have drained (or at the backstop, when a
+	// wedged handler's call keeps the descriptor itself open until it
+	// returns). A file's Close never touches it.
+	root *os.File
 	// peer is the only address a connection is accepted from: the shed's
 	// own guest address. The network rules allow each guarded shed only
 	// its own 9P ports, but a port is the kernel's to reuse: after a
@@ -82,30 +90,69 @@ type P9Server struct {
 // from peerIP (the shed's guest address) only. The server is created but
 // not yet serving; call Start to begin accepting connections.
 //
-// When targetUID and targetGID are both 0, the server uses localfs directly
-// (passthrough mode). Otherwise, it wraps the attacher with UID/GID remapping
-// so that files created by the guest are Lchown'd to the target user.
+// Every operation is confined to hostPath as it was opened here (see
+// p9_confined.go); a read-only server refuses every change with EROFS. When
+// targetUID and targetGID are both 0 owners pass through unchanged
+// (passthrough); otherwise files the guest creates are given to
+// targetUID:targetGID and an owner of 0 is reported as them (remap). It fails
+// when the kernel lacks openat2.
 func NewP9Server(bridgeIP, peerIP, hostPath, mountPath string, readOnly bool, targetUID, targetGID int) (*P9Server, error) {
+	root, err := openP9Root(hostPath)
+	if err != nil {
+		return nil, err
+	}
+	return newP9ServerOnRoot(bridgeIP, peerIP, hostPath, mountPath, readOnly, root, targetUID, targetGID)
+}
+
+// openP9Root opens a shared directory's root for a P9Server.
+func openP9Root(hostPath string) (*os.File, error) {
+	root, err := os.OpenFile(hostPath, os.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("9P server: open host directory: %w", err)
+	}
+	return root, nil
+}
+
+// p9RootOwner is the owner files the guest creates in root are given: the
+// directory's own owner, as the most reliable account of who the shed user is
+// on the host, however the server was launched. A root-owned directory (and
+// a failed fstat) maps to 1000:1000, the shed user, so the guest sees its
+// files as its own rather than root's.
+func p9RootOwner(root *os.File) (uid, gid int) {
+	info, err := root.Stat()
+	if err != nil {
+		return 1000, 1000
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid == 0 {
+		return 1000, 1000
+	}
+	return int(st.Uid), int(st.Gid)
+}
+
+// newP9ServerOnRoot is NewP9Server on an already opened root, which the server
+// then owns (it is closed here on failure).
+func newP9ServerOnRoot(bridgeIP, peerIP, hostPath, mountPath string, readOnly bool, root *os.File, targetUID, targetGID int) (*P9Server, error) {
+	fail := func(err error) (*P9Server, error) {
+		_ = root.Close()
+		return nil, err
+	}
+	if err := requireOpenat2(hostPath); err != nil {
+		return fail(err)
+	}
 	peer := net.ParseIP(peerIP)
 	if peer == nil {
-		return nil, fmt.Errorf("9P server for %s: the guest address %q is not an IP address", hostPath, peerIP)
+		return fail(fmt.Errorf("9P server for %s: the guest address %q is not an IP address", hostPath, peerIP))
+	}
+	exp, err := newP9Export(hostPath, root, readOnly, targetUID, targetGID)
+	if err != nil {
+		return fail(err)
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(bridgeIP, "0"))
 	if err != nil {
-		return nil, fmt.Errorf("listen on %s: %w", bridgeIP, err)
+		return fail(fmt.Errorf("listen on %s: %w", bridgeIP, err))
 	}
-
-	var attacher p9.Attacher
-	inner := localfs.Attacher(hostPath)
-	if targetUID == 0 && targetGID == 0 {
-		attacher = inner
-	} else {
-		if !readOnly {
-			verifyRemappingCapability(hostPath, targetUID, targetGID)
-		}
-		attacher = newRemappingAttacher(inner, hostPath, targetUID, targetGID)
-	}
-	srv := p9.NewServer(attacher)
+	srv := p9.NewServer(exp)
 
 	return &P9Server{
 		listener:     listener,
@@ -113,6 +160,7 @@ func NewP9Server(bridgeIP, peerIP, hostPath, mountPath string, readOnly bool, ta
 		hostPath:     hostPath,
 		mountPath:    mountPath,
 		readOnly:     readOnly,
+		root:         root,
 		peer:         peer,
 		refusedFrom:  make(map[string]bool),
 		serveConn:    func(conn net.Conn) { _ = srv.Handle(conn, conn) },
@@ -249,10 +297,12 @@ func (s *P9Server) Addr() string {
 }
 
 // Close stops the server: it refuses new connections, closes the listener,
-// force-closes every live connection, and waits for their handlers for at most
-// drainTimeout. A handler still running at the backstop is wedged in a host
-// syscall; Close logs it and returns, and that goroutine (with its fids)
-// leaks until the syscall returns.
+// force-closes every live connection, waits for their handlers for at most
+// drainTimeout, and closes the shared directory's root. A handler still
+// running at the backstop is wedged in a host syscall; Close logs it and
+// returns, and that goroutine (with its fids) leaks until the syscall
+// returns. Its call holds the root descriptor open until then, so the number
+// is never reused under it, and every later operation it tries is EBADF.
 //
 // Close is idempotent and safe to call concurrently: the work runs once and
 // every caller gets the same result. Close before Start only closes the
@@ -274,6 +324,7 @@ func (s *P9Server) close() error {
 	err := s.listener.Close()
 	if !started {
 		// Nothing was ever accepted and no accept loop will close done.
+		_ = s.root.Close()
 		return err
 	}
 
@@ -308,6 +359,9 @@ func (s *P9Server) close() error {
 			s.hostPath, stuck, s.drainTimeout)
 	}
 
+	// 6. Release the root: no handler is left to use it, or one is wedged
+	// and keeps the descriptor itself until its call returns.
+	_ = s.root.Close()
 	return err
 }
 

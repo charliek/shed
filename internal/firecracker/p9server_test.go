@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hugelgupf/p9/linux"
 	"github.com/hugelgupf/p9/p9"
 )
 
@@ -155,13 +157,15 @@ func TestP9Server_ReadWrite(t *testing.T) {
 	}
 }
 
+// A read-only server is read-only in the server itself, not only through the
+// guest's mount option: a client that ignores the option (root in the guest
+// remounts, or speaks 9P directly) is refused every change with EROFS, and
+// reads still work. (TestP9Confine_C8_ReadOnly covers every operation.)
 func TestP9Server_ReadOnly(t *testing.T) {
-	// The readOnly field on P9Server is stored but not enforced at the server
-	// level (the localfs attacher doesn't respect it). The readOnly flag is
-	// used for mount options in the guest (MS_RDONLY). This test verifies the
-	// server still starts and operates even when readOnly=true, and that the
-	// field is correctly stored.
 	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "existing"), []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", true, 0, 0)
 	if err != nil {
@@ -174,7 +178,6 @@ func TestP9Server_ReadOnly(t *testing.T) {
 		t.Error("readOnly should be true")
 	}
 
-	// Connect and verify the server works
 	conn, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatalf("failed to connect: %v", err)
@@ -193,12 +196,40 @@ func TestP9Server_ReadOnly(t *testing.T) {
 	}
 	defer root.Close()
 
-	// The server still allows writes because readOnly is not enforced at
-	// the 9P server level -- it's enforced by the guest mount (MS_RDONLY).
-	// Verify we can at least read the (empty) directory.
-	_, _, _, err = root.GetAttr(p9.AttrMask{Mode: true})
-	if err != nil {
+	if _, _, _, err := root.GetAttr(p9.AttrMask{Mode: true}); err != nil {
 		t.Fatalf("GetAttr() error = %v", err)
+	}
+
+	_, dir, err := root.Walk(nil)
+	if err != nil {
+		t.Fatalf("Walk(nil): %v", err)
+	}
+	defer dir.Close()
+	if _, _, _, err := dir.Create("new", p9.ReadWrite, 0o644, p9.NoUID, p9.NoGID); !errors.Is(err, linux.EROFS) {
+		t.Errorf("Create on a read-only server = %v, want EROFS", err)
+	}
+	if _, err := os.Lstat(filepath.Join(hostDir, "new")); !os.IsNotExist(err) {
+		t.Errorf("a read-only server created %s/new (%v)", hostDir, err)
+	}
+
+	_, f, err := root.Walk([]string{"existing"})
+	if err != nil {
+		t.Fatalf("Walk(existing): %v", err)
+	}
+	defer f.Close()
+	if _, _, err := f.Open(p9.WriteOnly); !errors.Is(err, linux.EROFS) {
+		t.Errorf("Open(WriteOnly) on a read-only server = %v, want EROFS", err)
+	}
+	if _, _, err := f.Open(p9.ReadOnly); err != nil {
+		t.Fatalf("Open(ReadOnly): %v", err)
+	}
+	buf := make([]byte, 16)
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && err != io.EOF {
+		t.Fatalf("ReadAt: %v", err)
+	}
+	if string(buf[:n]) != "kept" {
+		t.Errorf("ReadAt = %q, want %q", buf[:n], "kept")
 	}
 }
 
@@ -367,8 +398,8 @@ func goroutinesIn(frame string) int {
 	}
 }
 
-// localfsOpenFrame is the host-side open a wedged 9P request is parked in.
-const localfsOpenFrame = "localfs.(*Local).Open("
+// p9OpenFrame is the host-side open a wedged 9P request is parked in.
+const p9OpenFrame = "firecracker.(*confinedFile).Open("
 
 // wedgeHandler parks one of srv's connection handlers inside a host open(2)
 // that cannot return on its own: a 9P client opens a FIFO in the shared
@@ -413,12 +444,12 @@ func wedgeHandler(t *testing.T, srv *P9Server, hostDir string) {
 
 	// Earlier wedges (other tests, other -count runs) are still parked in
 	// the same frame, so wait for one MORE goroutine there, not just one.
-	before := goroutinesIn(localfsOpenFrame)
+	before := goroutinesIn(p9OpenFrame)
 	go func() {
 		_, _, _ = f.Open(p9.ReadOnly) // blocks: the server's open(2) has no writer
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for goroutinesIn(localfsOpenFrame) <= before {
+	for goroutinesIn(p9OpenFrame) <= before {
 		if time.Now().After(deadline) {
 			t.Fatalf("the 9P Tlopen never reached the host open of %s", fifo)
 		}
