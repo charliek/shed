@@ -65,6 +65,18 @@ Steps 4, 6 and 9 are plans A, B and C of
 Everything is built and proven on the existing cloud deployment first.
 [Cloud sheds on AWS](discovery/cloud-sheds-on-aws.md) follows this list.
 
+### Security and upkeep
+
+Work outside the numbered steps that keeps sheds isolated and their runtimes
+current.
+
+| Item | Plan | Status |
+|---|---|---|
+| Host directories on Firecracker stay inside the shared directory | 051a | In review |
+| Open sheds and each other's host directories | 051a | Next |
+| Host directories on VZ: an analysis | | After 051a lands |
+| Runtimes and cryptography: Firecracker v1.18, guest kernels and image tools, post-quantum key exchange for the Rust clients, release tools | 051 | Planned |
+
 ### Why this order
 
 The order was first 1 to 9. On 2026-12-10 step 4 was deferred, because the

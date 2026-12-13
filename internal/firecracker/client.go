@@ -53,6 +53,10 @@ type Client struct {
 	usedCIDs  map[uint32]string      // CID -> name
 	usedIPs   map[string]string      // IP -> name
 	p9Servers map[string][]*P9Server // name -> active 9P servers for this VM
+	// exports are each shed's export roots, opened before its VM boots and
+	// kept until the create or start that opened them ends (p9_exports.go);
+	// guarded by mu. nil until the first pin (a zero-value Client in tests).
+	exports map[string]*shedExports
 
 	// shedLocks serializes per-shed-name lifecycle operations. Originally
 	// added for CreateShed-vs-CreateShed TOCTOU but the lock has broadened
@@ -125,6 +129,14 @@ type Client struct {
 	// forces another request in between).
 	beforeStaleSave func(name string)
 
+	// mountScanStop is closed by Close, after which the start-up scan of
+	// server mounts (started as NewClient's last step, at most once per
+	// client) logs nothing more; mountScanDone is closed when that scan
+	// returns. Both nil when no scan was started (a zero-value Client).
+	mountScanStop     chan struct{}
+	mountScanDone     chan struct{}
+	mountScanStopOnce sync.Once
+
 	// beforeVMDial, when set, runs in an operation that reaches into a
 	// running VM (exec, sessions, a service dial) after it has checked the
 	// shed's record and before it connects (tests: it replaces the shed in
@@ -180,7 +192,40 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, ru
 	// whose removal was not acknowledged).
 	client.loadReservations()
 
+	// Last, once nothing can fail: a server mount with a symbolic link in
+	// its path is never served, so say so once, now (the path is looked
+	// at, never resolved). Advisory only, so it runs off the start-up path:
+	// a stalled filesystem under a mount cannot delay the server's start.
+	// It reads a copy of the mounts and ends with the client (Close).
+	// Serving is held to openExportRoot at each create or start whatever
+	// this finds.
+	client.startMountScan(snapshotServerMounts(serverCfg))
+
 	return client, nil
+}
+
+// startMountScan starts the start-up scan of server mounts, at most once per
+// client.
+func (c *Client) startMountScan(mounts []serverMountRef) {
+	if c.mountScanStop != nil {
+		return
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	c.mountScanStop, c.mountScanDone = stop, done
+	go func() {
+		defer close(done)
+		scanServerMounts(mounts, stop)
+	}()
+}
+
+// stopMountScan tells the start-up scan (if one was started) to log nothing
+// more. It does not wait: a check under way returns when its filesystem does.
+func (c *Client) stopMountScan() {
+	c.mountScanStopOnce.Do(func() {
+		if c.mountScanStop != nil {
+			close(c.mountScanStop)
+		}
+	})
 }
 
 // loadExistingInstances loads metadata for existing instances. It runs
@@ -399,6 +444,8 @@ func (c *Client) acquireCreateLock(name string) func() {
 // parallel) after releasing it. A server registered after the snapshot — a
 // create racing daemon exit — dies with the process.
 func (c *Client) Close() error {
+	c.stopMountScan()
+
 	c.mu.Lock()
 	var servers []*P9Server
 	for _, set := range c.p9Servers {
@@ -408,6 +455,7 @@ func (c *Client) Close() error {
 	c.mu.Unlock()
 
 	closeP9ServerSet(servers)
+	c.releaseAllExports()
 
 	c.credMgr.Close()
 	// No re-push starts from here on. One under way is not waited for: a
@@ -583,33 +631,15 @@ func (c *Client) stillIncarnation(name string, createdAt time.Time) error {
 	return nil
 }
 
-// resolvePathOwner returns the UID and GID of the given path's owner.
-// This is the most reliable way to determine the target UID/GID: the owner
-// of the directory being shared IS the correct target, regardless of how
-// the server was launched (sudo, systemd, direct).
-func resolvePathOwner(hostPath string) (uid, gid int) {
-	info, err := os.Stat(hostPath)
-	if err != nil {
-		return 1000, 1000 // fallback to default shed user
-	}
-	stat := info.Sys().(*syscall.Stat_t)
-	uid, gid = int(stat.Uid), int(stat.Gid)
-	// Root-owned directories trigger passthrough mode in NewP9Server
-	// (no UID remapping), which causes credential mounts to appear as
-	// root inside the guest. Fall back to the shed user UID so the
-	// remapping attacher activates and the guest sees correct ownership.
-	if uid == 0 {
-		return 1000, 1000
-	}
-	return uid, gid
-}
-
 // startP9Server creates, starts, and registers a P9 server for a VM whose
-// guest address is guestIP (the only peer the server accepts).
-// It resolves the target UID/GID from the host path's owner for remapping.
-func (c *Client) startP9Server(name, bridgeIP, guestIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
-	targetUID, targetGID := resolvePathOwner(hostPath)
-	srv, err := NewP9Server(bridgeIP, guestIP, hostPath, mountPath, readOnly, targetUID, targetGID)
+// guest address is guestIP (the only peer the server accepts), serving root:
+// a duplicate of the export's pinned root (exportRoot), which the server
+// owns from here (closed on failure too). hostPath is for messages only. The
+// owner new files are given comes from the root's fstat (p9RootOwner), never
+// a lookup of the path.
+func (c *Client) startP9Server(name, bridgeIP, guestIP string, root *os.File, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
+	targetUID, targetGID := p9RootOwner(root)
+	srv, err := newP9ServerOnRoot(bridgeIP, guestIP, hostPath, mountPath, readOnly, root, targetUID, targetGID)
 	if err != nil {
 		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
 	}
@@ -677,6 +707,9 @@ func (c *Client) removeP9Server(name string, srv *P9Server) {
 // vmmTeardown), when a failed mount is unwinding, or on DeleteShed's pid-0
 // fallback (nothing to verify): Close force-closes the guest's connections,
 // so closing them under a live guest kills its mounts.
+//
+// The shed's pinned export roots are released here too: no server is made
+// for it again until its next start pins them afresh.
 func (c *Client) stopP9Servers(name string) {
 	c.mu.Lock()
 	servers := c.p9Servers[name]
@@ -684,6 +717,7 @@ func (c *Client) stopP9Servers(name string) {
 	c.mu.Unlock()
 
 	closeP9ServerSet(servers)
+	c.releaseExports(name)
 	if len(servers) > 0 {
 		if err := c.syncP9Ports(name); err != nil {
 			log.Printf("Warning: network policy: 9P ports for %s: %v", name, err)
@@ -766,7 +800,11 @@ func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 		if err != nil {
 			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
 		}
-		srv, err := c.startP9Server(shedName, bridgeIP, guestIP, mount.Source, mount.Target, mount.ReadOnly)
+		root, err := c.exportRoot(shedName, exportServerMount, credName)
+		if err != nil {
+			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
+		}
+		srv, err := c.startP9Server(shedName, bridgeIP, guestIP, root, mount.Source, mount.Target, mount.ReadOnly)
 		if err != nil {
 			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
 		}

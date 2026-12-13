@@ -342,7 +342,7 @@ func TestNetpolHostAllowFollows9P(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := c.startP9Server("iso", "127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/x", false)
+	srv, err := c.startP9Server("iso", "127.0.0.1", "127.0.0.1", testExportRoot(t), "", "/home/shed/x", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,12 +358,12 @@ func TestNetpolHostAllowFollows9P(t *testing.T) {
 
 	// An open shed's 9P servers never reach nft.
 	n := f.callCount()
-	srv2, err := c.startP9Server("open", "127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/y", false)
+	openSrv, err := c.startP9Server("open", "127.0.0.1", "127.0.0.1", testExportRoot(t), "", "/home/shed/y", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.stopP9Servers("open")
-	_ = srv2
+	_ = openSrv
 	if f.callCount() != n {
 		t.Errorf("open shed caused %d nft calls", f.callCount()-n)
 	}
@@ -371,7 +371,7 @@ func TestNetpolHostAllowFollows9P(t *testing.T) {
 	// When the allowance cannot be applied, the 9P server is not left open
 	// for a mount that would fail anyway.
 	f.applyErr = errors.New("exit status 1")
-	if _, err := c.startP9Server("iso", "127.0.0.1", "127.0.0.1", t.TempDir(), "/home/shed/z", false); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+	if _, err := c.startP9Server("iso", "127.0.0.1", "127.0.0.1", testExportRoot(t), "", "/home/shed/z", false); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Errorf("startP9Server with failing nft = %v", err)
 	}
 	if len(c.p9Ports("iso")) != 0 {

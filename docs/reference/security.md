@@ -1240,14 +1240,125 @@ an SSH auto-start, on both backends. The selection controls which exports are
 started or attached **for that shed**: without a mount, on Firecracker no 9P
 server is started for it, and on VZ no VirtioFS device is attached.
 
-!!! warning "Leaving out a mount is not, alone, an access boundary on Firecracker"
-    Each Firecracker 9P server listens on the bridge gateway and does not
-    authenticate which shed connects. An `open` shed with no mounts can still
-    reach another running shed's 9P port, and with it that shed's export. Pair
-    a reduced mount selection with the [`isolated`](#network-profiles) profile,
-    whose rules let a guest reach only its own ports on the gateway, when the
-    shed must not reach host directories. (Service clients' sheds are
-    `isolated` by default.)
+### Host directories on Firecracker
+
+A Firecracker shed gets its host directories (`--local-dir`, `--add-dir`) and
+its server mounts (`mounts:`) over 9P from a server inside `shed-server`, which
+runs as root. Each server is held to one directory:
+
+- **Nothing outside the directory is reachable.** The server holds the
+  directory open and resolves every name beneath it, refusing every symbolic
+  link on the way (`openat2` with `RESOLVE_BENEATH` and
+  `RESOLVE_NO_SYMLINKS`). A guest cannot read or change a file elsewhere on the
+  host by planting a link, renaming a directory or reusing an old handle.
+  Four things are part of what a shared directory grants, and stay as they
+  are:
+    - **A hard link already in the directory** to a file elsewhere reaches that
+      file: it is the same file, not a pointer to it. A guest cannot make a
+      new one to a file outside, since both ends of a link it makes are
+      resolved beneath the directory.
+    - **A filesystem mounted below the shared directory on the host** is
+      crossed and served as part of the directory (no `RESOLVE_NO_XDEV`).
+    - **A directory moved out of the shared directory while an operation in it
+      is in flight** (by a host process, or through another shed's mount of
+      an enclosing directory) can leave that one operation acting in the moved
+      directory, wherever it now is: the operation has already resolved its
+      directory and acts relative to it. The next operation resolves from the
+      shared directory again.
+    - **An open file or directory keeps the object it opened.** Reads,
+      writes, directory listings, attribute reads and changes, and locks
+      through a handle the guest already opened act on that file or directory
+      for as long as the handle stays open, even after a host process moves it
+      out of the shared directory. Only new lookups, and operations by name
+      (create, rename, remove, link), resolve from the shared directory again.
+- **Symbolic links inside the directory still work for the guest.** The guest's
+  kernel follows them within its own view of the mount; the host server never
+  follows one.
+- **A read-only mount is enforced by the host.** With `readonly: true` on a
+  server mount, every change is refused whatever the guest's mount options
+  say, with `EROFS` except for a non-empty extended attribute set, which
+  answers `EINVAL` as on every host directory (below).
+- **Host directories carry no extended attributes from a guest.** Reading,
+  listing, setting and removing them are all refused, in every namespace
+  (`user.*`, `security.*`, `trusted.*`, `system.*`), so `getfattr`, `setfattr`,
+  `setcap`, `cp --preserve=xattr` and `rsync -X` report errors on files in a
+  host directory. The reason is a defect in the 9P library's extended-attribute
+  handling: each attribute read made a handle that, when closed, released a
+  reference it never held on its parent directory's handle, so repeated reads
+  could close a directory the guest still had open and detach it from rename
+  tracking. Refusing every attribute call means no such handle is ever made.
+  A set's value is not held in memory either: the host zeroes the size a guest
+  declares before the library sees it, so the library refuses the value's
+  writes instead of buffering them. This may be reopened once the library is
+  fixed. Files without extended attributes behave as before.
+
+  | Call in the guest | Answer | On a read-only directory |
+  |---|---|---|
+  | `getxattr`, `listxattr` | `EINVAL` | `EINVAL` |
+  | `setxattr` with a value | `EINVAL` | `EINVAL` |
+  | `setxattr` with an empty value, `removexattr` | `EOPNOTSUPP` | `EROFS` |
+
+  Because of the `EINVAL` answers, tools that copy extended attributes when
+  the destination supports them (`cp -a`, or `mv` from another filesystem) may
+  report an error for a file that carries extended attributes.
+- **Linux 5.6 or newer is required** (`openat2`). Without it no host directory
+  or server mount is served and `shed-server doctor` reports `openat2` as
+  `FAIL`. A project directory then fails create and start with an error saying
+  so; a server mount is skipped with a warning and the shed starts without it.
+- **The host server opens only regular files and directories.** It never opens
+  a device, FIFO or socket inside a shared directory: a device or FIFO open
+  answers `EPERM`, and the 9P library refuses a socket with `EINVAL` before
+  shed's code runs. The guest's own kernel handles an existing special file, so it is
+  the guest's own object and not the host's. A guest cannot create one inside a
+  mounted directory: `mknod` there is not implemented (`ENOSYS`, `EROFS` on a
+  read-only mount). A FIFO made elsewhere in the guest, outside the mount, is
+  unaffected.
+- **The path of a host directory is opened without following any symbolic
+  link.** A `--local-dir` or `--add-dir` path is made absolute and cleaned by
+  the `shed` CLI before it is sent. The server refuses a path with a symbolic
+  link at create, naming the link (it is never resolved or recorded as a real
+  path), and a direct API caller's relative path (`local_dir "<path>" must be an
+  absolute path`) or a path with a `.` or `..` component; only the symbolic
+  link refusal names a component. A server mount's `source` is expanded (`~`)
+  and lexically cleaned when the config loads, so `.` and `..` are gone before
+  it is opened; a source that is not absolute, or that exists and is not a
+  directory, fails the config load. Mounts are then opened without following
+  links, and one that later goes missing, gains a symbolic link in its path or
+  stops being a directory is skipped and logged. A symbolic link is also warned
+  about at server start and failed by `shed-server doctor`. Write the real
+  absolute path as the mount's `source`.
+- **The `shed` CLI and the API check the directory first, following links.**
+  Before the server's own check, both check that a `--local-dir` or
+  `--add-dir` path exists and is a directory, and that check follows symbolic
+  links. So a dangling symbolic link is reported as missing (`does not
+  exist`) and a symbolic link to a file as `is not a directory`; only a
+  symbolic link to an existing directory reaches the server's check, which
+  refuses it naming the link. The server checks the path again before any
+  image, network or disk work (an invalid request, `400`), when it records
+  the shed, and before every boot.
+
+The error for a new shed at create, and for a shed created before this rule
+whose recorded path passes through a symbolic link at start:
+
+```text
+host directory <path>: <component> is a symbolic link; shed serves a host directory only through a path with no symbolic links. Use the real path (recreate the shed with it in --local-dir or --add-dir)
+```
+
+#### Who may connect to a shed's 9P servers
+
+Each 9P server accepts connections only from its own shed's guest address.
+Whether another shed's guest can take that address depends on the shed's
+[network profile](#network-profiles):
+
+| Profile of the shed whose directories are served | Can a guest of another shed reach them? |
+|---|---|
+| `isolated`, `gated`, `none` | No. The bridge's anti-spoofing rules drop any frame from the shed's port that does not carry its own MAC and address, and no other port may use them |
+| `open` | **Yes, a known limitation.** There is no such rule for an `open` shed (the tables never put an `open` shed in the protected address sets; a server whose default profile is `open` and that has no guarded sheds installs no tables at all), so a guest of one `open` shed on the same server can take another `open` shed's address and reach that shed's host directories and server mounts |
+
+Leaving a mount out (`--mounts none`) keeps a server mount out of a shed, but
+does not stop its guest from reaching another `open` shed's directories. Use a
+guarded profile (`isolated`, `gated` or `none`) for any shed whose host
+directories must be kept from other sheds' guests on the same server.
 
 ## Network profiles
 

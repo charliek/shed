@@ -2071,8 +2071,11 @@ Each check reports `PASS` / `WARN` / `FAIL`. The command exits non-zero if any `
 | `docker` | Present on PATH (used by `shed image build`, not by `shed create`) |
 | `firecracker` | `firecracker` binary installed at `/usr/local/bin/firecracker` and reports a version |
 | `server.yaml` | Config parses cleanly via `loadConfig` (same parser as `shed-server serve`) |
+| `openat2` | The kernel has `openat2` (Linux 5.6 or newer), which host directories and server mounts need. `FAIL` when it is missing: no host directory or server mount is served |
 | `kernel_path` | The configured kernel exists and is larger than 10 MB (sanity floor against truncated downloads) |
 | `bridge` | The bridge interface named in `firecracker.bridge_name` exists and is up |
+| `mount <name>` | One line per configured `mounts:` entry whose path has a symbolic link: `FAIL` for the link, `WARN` when the path could not be checked |
+| `server mounts` | `PASS` when every configured mount is free of symbolic links (shown only when no `mount <name>` line fired and mounts are configured) |
 | `images` | Every installed tag points at a manifest with the v0.5.2+ `io.shed.rootfs.erofs.digest` annotation and the referenced blob exists locally |
 | `extensions` | Every extension named in `extensions.enabled` has its manifest under `/etc/shed-extensions.d/` |
 | `shed-server.service` | systemd unit is active |
