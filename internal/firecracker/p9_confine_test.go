@@ -1547,9 +1547,9 @@ func TestP9Confine_C7_HardLinks(t *testing.T) {
 
 		// (c) A hard link that already exists in the export to a file outside
 		// it is simply a file in the export: it IS the outside inode, so
-		// writing through it reaching that inode is expected and not a
-		// confinement failure (the host put it there). Nothing is asserted
-		// beyond the server serving it.
+		// reading (or writing) through it reaching that inode is expected and
+		// not a confinement failure (the host put it there). The positive
+		// control: the server opens it and serves its content.
 		t.Run(m.name+"/preexisting-hard-link", func(t *testing.T) {
 			w := newConfineWorld(t)
 			outF := confineFile(t, w.outside, "linked", "shared-inode\n")
@@ -1557,9 +1557,12 @@ func TestP9Confine_C7_HardLinks(t *testing.T) {
 			c, root := connectConfine(t, serveConfine(t, w.export, m, false))
 			f := c.fid()
 			mustWalk(t, c, root, f, "linked")
-			if _, err := c.lopen(f, oRDONLY); err == nil {
-				data, _ := c.read(f, 0, 64)
-				t.Logf("C7c %s: the export's hard link serves the shared inode (expected): %q", m.name, data)
+			_, err := c.lopen(f, oRDONLY)
+			mustP9(t, "Tlopen of the export's hard link", err)
+			data, err := c.read(f, 0, 64)
+			mustP9(t, "Tread of the export's hard link", err)
+			if string(data) != "shared-inode\n" {
+				t.Errorf("C7c %s: the export's hard link read %q, want %q", m.name, data, "shared-inode\n")
 			}
 		})
 	}
@@ -1805,12 +1808,16 @@ func TestP9Confine_C9_OnlyThePeerConnects(t *testing.T) {
 			srv.Start()
 			t.Cleanup(func() { _ = srv.Close() })
 
+			// The kernel completes the TCP handshake before the server sees
+			// the peer, so the dial succeeds; the rejection is the server
+			// closing the connection. A dial that fails never reached the
+			// peer check, so it proves nothing: a failure.
 			conn, err := net.DialTimeout("tcp", srv.Addr(), 5*time.Second)
 			if err != nil {
-				return // refused outright: safe
+				t.Fatalf("%s: dialing the server failed (%v): the peer check was not exercised", label, err)
 			}
 			defer conn.Close()
-			c := &p9raw{conn: conn, nextFID: 1}
+			c := &p9raw{conn: conn, nextFID: 1, msize: p9RawMsize}
 			err = c.version(p9RawMsize)
 			switch {
 			case err == nil:
@@ -1823,6 +1830,8 @@ func TestP9Confine_C9_OnlyThePeerConnects(t *testing.T) {
 					t.Errorf("%s: the connection from 127.0.0.1 was left open (no reply, not closed)", label)
 				} else if _, isErrno := err.(syscall.Errno); isErrno {
 					t.Errorf("%s: a server for peer 127.0.0.2 answered 127.0.0.1 with Rlerror %v", label, err)
+				} else {
+					t.Errorf("%s: Tversion from 127.0.0.1 failed unexpectedly (%v), not by the server closing the connection", label, err)
 				}
 			}
 		})

@@ -13,15 +13,19 @@ import (
 )
 
 func TestDoctorOpenat2(t *testing.T) {
+	// Both answers are stubbed, so the test does not depend on the kernel it
+	// runs on.
+	prev := openat2Check
+	t.Cleanup(func() { openat2Check = prev })
+
+	openat2Check = func() error { return nil }
 	d := &doctor{}
 	d.checkOpenat2()
 	if len(d.results) != 1 || d.results[0].name != "openat2" || d.results[0].status != "PASS" {
-		t.Fatalf("on this kernel: %+v, want one openat2 PASS", d.results)
+		t.Fatalf("with openat2: %+v, want one openat2 PASS", d.results)
 	}
 
-	prev := openat2Check
 	openat2Check = func() error { return syscall.ENOSYS }
-	t.Cleanup(func() { openat2Check = prev })
 	d = &doctor{}
 	d.checkOpenat2()
 	if len(d.results) != 1 || d.results[0].status != "FAIL" ||
