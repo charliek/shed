@@ -3775,7 +3775,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shed-lane",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tower-layer",
  "tower-service",
@@ -3791,7 +3791,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shed-lane",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
@@ -3854,7 +3854,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -3893,7 +3893,7 @@ dependencies = [
  "sha2 0.10.9",
  "shed-core",
  "shed-lane",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -3912,7 +3912,7 @@ dependencies = [
  "shed-core",
  "shed-provision",
  "ssh-key",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
