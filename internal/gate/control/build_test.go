@@ -307,16 +307,18 @@ func TestPolicyBound(t *testing.T) {
 		{Version: policy.Version, Mode: "gated", Sets: sets, Allow: shortEntries},
 	}
 	for i := range cases {
-		if err := cases[i].Validate(); err != nil {
-			t.Fatalf("case %d: %v", i, err)
-		}
-		data, err := json.Marshal(cases[i])
-		if err != nil {
-			t.Fatal(err)
-		}
-		if b := policyBound(&cases[i]); b < len(data) {
-			t.Errorf("case %d: bound %d below %d", i, b, len(data))
-		}
+		t.Run(fmt.Sprintf("case %d", i), func(t *testing.T) {
+			if err := cases[i].Validate(); err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(cases[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := policyBound(&cases[i]); b < len(data) {
+				t.Errorf("bound %d below %d", b, len(data))
+			}
+		})
 	}
 }
 

@@ -264,10 +264,12 @@ func TestEntrySets(t *testing.T) {
 	// A null element is refused at parse, by its entry and index, never
 	// read as set 0.
 	for _, s := range []string{`[null]`, `[null,1]`, `[0,null]`} {
-		_, err := Parse([]byte(doc(`["a","b"]`, `,"sets":`+s)))
-		if err == nil || !strings.Contains(err.Error(), "allow[0]: sets[") {
-			t.Errorf("sets %s: %v", s, err)
-		}
+		t.Run("null element "+s, func(t *testing.T) {
+			_, err := Parse([]byte(doc(`["a","b"]`, `,"sets":`+s)))
+			if err == nil || !strings.Contains(err.Error(), "allow[0]: sets[") {
+				t.Errorf("sets %s: %v", s, err)
+			}
+		})
 	}
 	// Built in Go, the same.
 	in := Policy{Version: Version, Mode: ModeGated, Sets: []string{"a"}, Allow: []Entry{{Host: "a.example.test"}}}
@@ -312,9 +314,11 @@ func TestSetMasks(t *testing.T) {
 		{"request: the methods entry", names(p.AllowRequest("paths.example.test", 443, "GET", "/b").Sets), "gamma"},
 		{"request refused", names(p.AllowRequest("paths.example.test", 443, "POST", "/b").Sets), ""},
 	} {
-		if c.got != c.want {
-			t.Errorf("%s: %q, want %q", c.what, c.got, c.want)
-		}
+		t.Run(c.what, func(t *testing.T) {
+			if c.got != c.want {
+				t.Errorf("%q, want %q", c.got, c.want)
+			}
+		})
 	}
 	// Each matcher's mask is empty exactly when its bool says no.
 	if _, ok := p.Match("api.web.example.test", 443); !ok || p.MatchSets("api.web.example.test", 443) == 0 {
