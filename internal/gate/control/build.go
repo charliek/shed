@@ -67,13 +67,15 @@ type BuiltState struct {
 // and setOverhead bound what one allow entry and one set name add besides
 // their host or name and ports; listOverhead what an entry's paths or
 // methods member adds besides its items, and itemOverhead what one item
-// adds besides its text.
+// adds besides its text; indexOverhead what an entry's sets member adds
+// besides its indices, each at most two digits and a comma (MaxSets).
 const (
 	policyOverhead = 96
 	entryOverhead  = 32
 	setOverhead    = 4
 	listOverhead   = 16
 	itemOverhead   = 4
+	indexOverhead  = 10
 )
 
 // policyBound bounds the encoded size of p without encoding it. Host names
@@ -86,7 +88,7 @@ func policyBound(p *policy.Policy) int {
 		n += setOverhead + len(s)
 	}
 	for _, e := range p.Allow {
-		n += entryOverhead + len(e.Host) + 6*len(e.Ports)
+		n += entryOverhead + len(e.Host) + 6*len(e.Ports) + indexOverhead + 3*len(e.Sets)
 		if len(e.Paths) > 0 {
 			n += listOverhead
 		}

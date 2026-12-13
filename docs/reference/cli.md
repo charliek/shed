@@ -1058,15 +1058,21 @@ shed network log bot --since 10m -f
 ```text
 TIME                 VERDICT     PROTO  DESTINATION                 REASON         DETAIL
 2026-12-03 10:21:07  deny        tls    registry.example.test:443   not_in_rules
-2026-12-03 10:21:09  allow       tls    github.com:443              in_rules       140.82.112.3
+2026-12-03 10:21:09  allow       tls    github.com:443              in_rules       set github 140.82.112.3
 2026-12-03 10:21:11  closed      tls    github.com:443              closed         sent 1204 B, received 53210 B, 1.8s
 ```
 
 A request to a [terminated host](network.md#terminated-hosts) also shows, in `DETAIL`, the method, the `paths` rule that allowed it and the name of any credential swapped into it, and a refusal by a path or method rule has the reason `path_refused` or `method_refused`:
 
 ```text
-2026-12-06 10:22:01  allow       tls    api.example.test:443        in_rules       GET rule /v1/widgets/* credential example-key
+2026-12-06 10:22:01  allow       tls    api.example.test:443        in_rules       GET rule /v1/widgets/* set example-api credential example-key
 2026-12-06 10:22:03  deny        tls    api.example.test:443        path_refused   GET
+```
+
+An allow line a rule decided also shows `set <names>` in `DETAIL`: the rule sets whose entries allowed it, comma separated (`set github,staging`). With `--json` it is the line's `rule_set` member. It comes after `rule` and before `credential`; refusals and close lines have none. See [Network](network.md#the-audit-log-and-shed-network-log).
+
+```text
+2026-12-06 10:22:05  allow       tls    api.example.test:443        in_rules       POST rule /hooks/* set github,staging credential example-key
 ```
 
 The `REASON` values are listed under [Network](network.md#the-audit-log-and-shed-network-log). A shed that is not gated has no log: the command says so and prints nothing else. With `--json`, a read prints the [`GET /api/sheds/{name}/network/log`](api.md#get-apishedsnamenetworklog) document, and `-f` prints one JSON line per log line.

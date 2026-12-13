@@ -376,6 +376,12 @@ type NetworkLogLine struct {
 	Method     string `json:"method,omitempty"`
 	Credential string `json:"credential,omitempty"`
 	Rule       string `json:"rule,omitempty"`
+	// RuleSet names, comma separated, the rule sets whose entries allowed
+	// the decision (plan 048a F8): on an allow line only, never on a
+	// refusal, a would_deny or a close line. It is distinct from Rule: for
+	// a terminated request Rule is the most specific path pattern, RuleSet
+	// every set whose entry allowed the request.
+	RuleSet string `json:"rule_set,omitempty"`
 }
 
 // NetworkLogGapLine is the line a follow (GET

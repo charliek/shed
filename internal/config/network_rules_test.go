@@ -484,6 +484,7 @@ func TestResolveNetworkRules(t *testing.T) {
 			{Host: "db.staging.example.test", Ports: []int{5432, 5432}},
 			{Host: "api.staging.example.test"},
 			{Host: "*.cdn.example.test"},
+			{Host: "*.cdn.example.test"}, // twice in one set: its index once
 		}},
 		"overlap": {Allow: []RuleEntryConfig{
 			{Host: "api.staging.example.test"},
@@ -497,11 +498,13 @@ func TestResolveNetworkRules(t *testing.T) {
 	if err != nil || len(missing) != 0 {
 		t.Fatalf("resolve: %v missing %v", err, missing)
 	}
-	want := policy.Policy{Version: 1, Mode: "gated", Sets: []string{"overlap", "staging"}, Allow: []policy.Entry{
-		{Host: "*.cdn.example.test"},
-		{Host: "api.staging.example.test"},
-		{Host: "db.staging.example.test", Ports: []int{5432}},
-		{Host: "db.staging.example.test", Ports: []int{5432, 6432}},
+	// An entry both sets give alike is kept once with both sets' indices
+	// (plan 048a F8); overlapping entries that differ stay apart.
+	want := policy.Policy{Version: 2, Mode: "gated", Sets: []string{"overlap", "staging"}, Allow: []policy.Entry{
+		{Host: "*.cdn.example.test", Sets: []int{1}},
+		{Host: "api.staging.example.test", Sets: []int{0, 1}},
+		{Host: "db.staging.example.test", Ports: []int{5432}, Sets: []int{0, 1}},
+		{Host: "db.staging.example.test", Ports: []int{5432, 6432}, Sets: []int{0}},
 	}}
 	gotJSON, _ := json.Marshal(pol)
 	wantJSON, _ := json.Marshal(want)
@@ -529,7 +532,7 @@ func TestResolveNetworkRules(t *testing.T) {
 	}
 	// An empty set reaches nothing, and encodes an empty list, not null.
 	pol, _, _ = cfg.ResolveNetworkRules([]string{"empty"})
-	if b, _ := json.Marshal(pol); string(b) != `{"version":1,"mode":"gated","audit":false,"sets":["empty"],"allow":[]}` {
+	if b, _ := json.Marshal(pol); string(b) != `{"version":2,"mode":"gated","audit":false,"sets":["empty"],"allow":[]}` {
 		t.Errorf("empty set: %s", b)
 	}
 
@@ -596,11 +599,11 @@ func TestResolveNetworkRulesPathsAndMethods(t *testing.T) {
 		t.Fatalf("resolve: %v missing %v", err, missing)
 	}
 	want := []policy.Entry{
-		{Host: "api.example.test"},
-		{Host: "api.example.test", Ports: []int{443}, Methods: []string{"GET"}},
-		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/acme/*", "/user"}, Methods: []string{"GET", "POST"}},
-		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/other/*"}},
-		{Host: "git.example.test", Ports: []int{443}, Paths: []string{"/acme/*"}},
+		{Host: "api.example.test", Sets: []int{2}},
+		{Host: "api.example.test", Ports: []int{443}, Methods: []string{"GET"}, Sets: []int{1}},
+		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/acme/*", "/user"}, Methods: []string{"GET", "POST"}, Sets: []int{0, 1}},
+		{Host: "api.example.test", Ports: []int{443}, Paths: []string{"/repos/other/*"}, Sets: []int{1}},
+		{Host: "git.example.test", Ports: []int{443}, Paths: []string{"/acme/*"}, Sets: []int{0}},
 	}
 	gotJSON, _ := json.Marshal(pol.Allow)
 	wantJSON, _ := json.Marshal(want)

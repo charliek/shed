@@ -58,7 +58,7 @@ func (rb *repushBuild) build(_ *netrules.Snapshot, id, gen uint64, sheds []contr
 	for _, s := range sheds {
 		p.Sheds[s.Addr] = gate.ShedState{
 			Identity: gate.ShedIdentity{Name: s.Shed.Name, CreatedAt: s.Shed.CreatedAt},
-			Policy:   json.RawMessage(fmt.Sprintf(`{"version":1,"mode":"gated","audit":false,"allow":[],"sets":["v%d"]}`, rb.version.Load())),
+			Policy:   json.RawMessage(fmt.Sprintf(`{"version":2,"mode":"gated","audit":false,"allow":[],"sets":["v%d"]}`, rb.version.Load())),
 		}
 	}
 	msg, err := control.EncodeSetState(id, p)

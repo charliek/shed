@@ -247,6 +247,8 @@ type RequestDecision struct {
 	Rule string
 	// Entry is the entry Rule is from (the one that admitted the request).
 	Entry Entry
+	// Sets is the union of the sets of every entry that allowed it.
+	Sets SetMask
 	// MethodRefused: refused, and an entry's paths (or an entry with no
 	// paths) matched the path, so it was a method rule that refused it.
 	MethodRefused bool
@@ -274,6 +276,7 @@ func (p *Policy) AllowRequest(host string, port int, method, path string) Reques
 			continue
 		}
 		d.Allowed = true
+		d.Sets |= e.mask()
 		if r := ruleRank(rule); r > best {
 			best, d.Rule, d.Entry = r, rule, e
 		}
@@ -313,7 +316,8 @@ func (e Entry) matchPath(path string) (string, bool) {
 }
 
 // HasEntry reports whether the policy still holds an entry equal to e: the
-// same host, ports, paths and methods.
+// same host, ports, paths and methods. Its sets are not compared: a change
+// to which sets give an entry leaves what it allows as it was.
 func (p *Policy) HasEntry(e Entry) bool {
 	for _, have := range p.Allow {
 		if have.Host == e.Host && slices.Equal(have.Ports, e.Ports) &&

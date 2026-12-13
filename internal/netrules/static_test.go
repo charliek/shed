@@ -399,7 +399,7 @@ func TestStaticResolveShed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(raw) != `{"version":1,"mode":"gated","audit":false,"sets":["staging"],"allow":[{"host":"db.staging.example.test","ports":[5432]}]}` {
+	if string(raw) != `{"version":2,"mode":"gated","audit":false,"sets":["staging"],"allow":[{"host":"db.staging.example.test","ports":[5432],"sets":[0]}]}` {
 		t.Errorf("policy %s", raw)
 	}
 	if !slices.Equal(missing, []string{"removed"}) {

@@ -320,9 +320,15 @@ def probe_tlds(hosts: Mapping[str, str] = HOSTS) -> list[str]:
 # The lifecycle cases' replacement policy (the web host only: every other
 # bypass host is old-only), and the rule-removal case's two sets (a stream
 # admitted by each; the case drops DROP_RULES from the server's config).
+BYPASS_RULES = "bypass"
 ALT_RULES = "bypass-alt"
 KEEP_RULES = "bypass-keep"
 DROP_RULES = "bypass-drop"
+# The rule-set case's shed (plan 048a F8): the bypass set and ALT_RULES,
+# which both list the web host as the same entry; every other bypass host is
+# in the bypass set alone, and the unlisted host in neither
+# (sets_case_premise_problem).
+SETS_CASE_RULES = (BYPASS_RULES, ALT_RULES)
 
 
 def rule_sets_yaml(hosts: Mapping[str, str] = HOSTS) -> str:
@@ -330,7 +336,7 @@ def rule_sets_yaml(hosts: Mapping[str, str] = HOSTS) -> str:
     import yaml
 
     doc = {"network": {"rule_sets": {
-        "bypass": {"allow": bypass_rule_set(hosts)},
+        BYPASS_RULES: {"allow": bypass_rule_set(hosts)},
         ALT_RULES: {"allow": [{"host": hosts["web"]}]},
         KEEP_RULES: {"allow": [{"host": hosts["sse"]}]},
         DROP_RULES: {"allow": [{"host": hosts["download"]}]},
@@ -1217,6 +1223,94 @@ def lines_for(lines: Iterable[dict], host: str, verdict: Optional[str] = None,
         if port is not None and l.get("port") != port:
             continue
         out.append(l)
+    return out
+
+
+# --- the rule sets a log line names (plan 048a F8) ------------------------------
+#
+# An allow line (reason in_rules) names, in `rule_set`, every rule set of the
+# shed whose entry allowed it, comma separated in name order; no other line
+# (a refusal, a would_deny, a close line) carries the member at all.
+
+
+def rule_set_names(*names: str) -> str:
+    """The `rule_set` value naming these sets: sorted, once each, comma
+    joined (the policy's set order is the shed's sets in name order)."""
+    return ",".join(sorted(set(names)))
+
+
+def _entry_matches(pattern: str, host: str) -> bool:
+    """Whether a rule entry's host (a name, or `*.` and a suffix) covers
+    host. Generous on purpose: the premise check refuses any doubt."""
+    if pattern == host:
+        return True
+    return pattern.startswith("*.") and host.endswith(pattern[1:])
+
+
+def sets_case_premise_problem(sets: Mapping[str, Mapping], hosts: Mapping[str, str]) -> Optional[str]:
+    """Why the server's rule sets (`shed network rules --json`, by name) do
+    not hold the rule-set case's premise (None when they do): the web host
+    is the bare entry `{host: web}` in both SETS_CASE_RULES, so the gate
+    keeps it once and names both; the h2 host is a bare entry of the bypass
+    set and covered by no entry of ALT_RULES, so it names the bypass set
+    alone; the unlisted host is covered by neither, so it is a default
+    refusal. `python -m fixtures.gated rule-sets` renders these sets."""
+    missing = [n for n in SETS_CASE_RULES if n not in sets]
+    if missing:
+        return f"the server has no rule set(s) {missing}"
+    entries = {n: [e for e in (sets[n].get("allow") or []) if isinstance(e, Mapping)] for n in SETS_CASE_RULES}
+    web, h2, unlisted = hosts["web"], hosts["h2"], hosts["unlisted"]
+    for n in SETS_CASE_RULES:
+        if {"host": web} not in [dict(e) for e in entries[n]]:
+            return f"{n} does not list {web} as the bare entry {{host: {web}}}"
+    if {"host": h2} not in [dict(e) for e in entries[BYPASS_RULES]]:
+        return f"{BYPASS_RULES} does not list {h2} as the bare entry {{host: {h2}}}"
+    if any(_entry_matches(str(e.get("host", "")), h2) for e in entries[ALT_RULES]):
+        return f"{ALT_RULES} has an entry covering {h2}: it would not be allowed by one set alone"
+    for n in SETS_CASE_RULES:
+        if any(_entry_matches(str(e.get("host", "")), unlisted) for e in entries[n]):
+            return f"{n} has an entry covering {unlisted}: it would not be a default refusal"
+    return None
+
+
+def rule_set_problems(lines: Iterable[Mapping], host: str, protocols: Iterable[str], want: Optional[str],
+                      need: bool = True) -> list[str]:
+    """Why a shed's log lines about host, of protocols (taken from one
+    probe's window), do not name the rule sets they should (empty when they
+    do). want: the `rule_set` every allow line must carry (and with need,
+    there must be one), all of them reason in_rules; None for a default
+    refusal: no allow line, and with need a `deny` `not_in_rules` line. In
+    both, any other line about host (a refusal, a would_deny, a close line)
+    must have no `rule_set` member at all: absent, not empty."""
+    protocols = frozenset(protocols)
+    own = [l for l in lines if l.get("host") == host and l.get("protocol") in protocols]
+    what = "/".join(sorted(protocols))
+    out = []
+
+    def is_allow(l: Mapping) -> bool:
+        return l.get("event", "decision") == "decision" and l.get("verdict") == "allow"
+
+    if want is None:
+        allowed = [l for l in own if is_allow(l)]
+        if allowed:
+            out.append(f"{len(allowed)} {what} allow line(s) for {host}, which no set allows: {allowed[:2]}")
+        found = [l for l in own if l.get("event", "decision") == "decision" and l.get("verdict") == "deny"
+                 and l.get("reason") == "not_in_rules"]
+        if need and not found:
+            out.append(f"no {what} deny (not_in_rules) line for {host}")
+    else:
+        found = [l for l in own if is_allow(l)]
+        if need and not found:
+            out.append(f"no {what} allow line for {host}")
+    for l in own:
+        if is_allow(l) and want is not None:
+            if l.get("reason") != "in_rules" or l.get("rule_set") != want:
+                out.append(f"a {l.get('protocol')} allow line for {host} names rule_set {l.get('rule_set')!r} "
+                           f"(reason {l.get('reason')!r}), not {want!r} (in_rules): {dict(l)}")
+        elif "rule_set" in l:
+            kind = l.get("verdict") if l.get("event", "decision") == "decision" else l.get("event")
+            out.append(f"a {l.get('protocol')} {kind} line for {host} carries rule_set {l['rule_set']!r} "
+                       f"(only an allow line may name a set): {dict(l)}")
     return out
 
 

@@ -2,6 +2,7 @@ package gate
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -604,6 +605,22 @@ func TestPathRulesRevocation(t *testing.T) {
 			if !echoes(ws, br) {
 				t.Fatal("cut by an unrelated change")
 			}
+			// Only the sets that give its entry change (a second set gives
+			// it too): what it allows is the same, so the WebSocket stays.
+			twoSets := wsEntry
+			twoSets.Sets = []int{0, 1}
+			raw, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"test", "more"},
+				Allow: append([]policy.Entry{twoSets}, inTestSet([]policy.Entry{wide})...)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Policy = raw
+			if res := ce.setState(map[netip.Addr]ShedState{loopback: st}); res.Closed != 0 || res.Sheds[loopback].State != ShedLoaded {
+				t.Fatalf("a change to its entry's sets: %+v", res)
+			}
+			if !echoes(ws, br) {
+				t.Fatal("cut by a change to its entry's sets alone")
+			}
 			// Its entry goes; /* still covers /ws: cut all the same.
 			st.Policy = credPolicy(t, false, []policy.Entry{wide}, nil)
 			if res := ce.setState(map[netip.Addr]ShedState{loopback: st}); res.Closed == 0 {
@@ -623,7 +640,7 @@ func TestPathRulesRevocation(t *testing.T) {
 func TestPathRuleRefusalsQuoteNothing(t *testing.T) {
 	e := newEnv(t)
 	res := e.setState(map[netip.Addr]ShedState{loopback: {Identity: alpha,
-		Policy: []byte(`{"version":1,"mode":"gated","allow":[{"host":"api.example.test","paths":["/SENTINEL/../x"]}]}`)}})
+		Policy: []byte(`{"version":2,"mode":"gated","sets":["s"],"allow":[{"host":"api.example.test","paths":["/SENTINEL/../x"],"sets":[0]}]}`)}})
 	r := res.Sheds[loopback]
 	if r.State != ShedRefused || strings.Contains(r.Reason, "SENTINEL") || !strings.Contains(r.Reason, "paths[0]") {
 		t.Fatalf("%+v", r)

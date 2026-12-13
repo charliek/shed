@@ -758,7 +758,9 @@ func networkLogDestination(l config.NetworkLogLine) string {
 }
 
 // networkLogDetail is what else a line says: a close line's bytes and time,
-// a DNS line's question and answer, or the address dialled. It is the last
+// a terminated request's method, rule and credentials, the rule sets that
+// allowed an allow line, a DNS line's question and answer, or the address
+// dialled. It is the last
 // column: its fields are escaped and bounded, and nothing follows it.
 func networkLogDetail(l config.NetworkLogLine) string {
 	var parts []string
@@ -779,6 +781,9 @@ func networkLogDetail(l config.NetworkLogLine) string {
 	}
 	if l.Rule != "" {
 		parts = append(parts, "rule "+logField(l.Rule, 64))
+	}
+	if l.RuleSet != "" {
+		parts = append(parts, "set "+logField(l.RuleSet, 64))
 	}
 	if l.Credential != "" {
 		parts = append(parts, "credential "+logField(l.Credential, 64))

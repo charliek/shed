@@ -34,7 +34,7 @@ var credID = gate.ShedIdentity{Name: "alpha", CreatedAt: time.Date(2026, 12, 6, 
 
 func credPolicyJSON(t *testing.T, names ...string) json.RawMessage {
 	t.Helper()
-	p := policy.Policy{Version: 1, Mode: policy.ModeGated, Allow: []policy.Entry{{Host: "api.example.test"}}}
+	p := policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"test"}, Allow: []policy.Entry{{Host: "api.example.test", Sets: []int{0}}}}
 	phs := map[string]string{"forge": credPH, "model": credPH2}
 	for _, n := range names {
 		p.Credentials = append(p.Credentials, policy.Credential{Name: n, Placeholder: phs[n],
@@ -225,8 +225,8 @@ func TestHolderKeepDropsAValueWhoseBindingChanged(t *testing.T) {
 	}
 	set(credState(t, 1, credID, values("forge", credVal, "model", credVal2), "forge", "model"))
 	// forge now names another host; model is unchanged.
-	p := policy.Policy{Version: 1, Mode: policy.ModeGated,
-		Allow: []policy.Entry{{Host: "api.example.test"}, {Host: "new.example.test"}},
+	p := policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"test"},
+		Allow: []policy.Entry{{Host: "api.example.test", Sets: []int{0}}, {Host: "new.example.test", Sets: []int{0}}},
 		Credentials: []policy.Credential{
 			{Name: "forge", Placeholder: credPH, Rules: []policy.CredentialRule{{Host: "new.example.test", Header: "x-forge", Scheme: "raw"}}},
 			{Name: "model", Placeholder: credPH2, Rules: []policy.CredentialRule{{Host: "api.example.test", Header: "x-model", Scheme: "raw"}}},
@@ -468,7 +468,7 @@ func TestHolderNeverStoresInvalidValues(t *testing.T) {
 // The shed state is read exactly: a member given twice or in another case,
 // and an unknown one, are refused, and no error quotes the input.
 func TestShedStateDecodesExactly(t *testing.T) {
-	ok := `{"generation":1,"mode":"gated","identity":{"name":"a","created_at":"2026-12-06T10:00:00Z"},"policy":{"version":1,"mode":"gated"},"audit":false,"credentials":[]}`
+	ok := `{"generation":1,"mode":"gated","identity":{"name":"a","created_at":"2026-12-06T10:00:00Z"},"policy":{"version":2,"mode":"gated"},"audit":false,"credentials":[]}`
 	var st ShedState
 	if err := json.Unmarshal([]byte(ok), &st); err != nil || st.Credentials == nil || st.Credentials.Keep {
 		t.Fatalf("%+v %v", st, err)

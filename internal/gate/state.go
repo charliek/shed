@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/charliek/shed/internal/gate/policy"
@@ -77,7 +78,7 @@ func (i ShedIdentity) key() string {
 
 // ShedState is what the server tells the gate about one running gated shed,
 // keyed by the shed's source IPv4 address: who it is and its resolved
-// policy (policy.Parse's input, version 1); and, beside the policy (plan
+// policy (policy.Parse's input, policy.Version); and, beside the policy (plan
 // 045 G9), the values of the gate credentials the policy names and the
 // shed's CA.
 type ShedState struct {
@@ -221,6 +222,27 @@ type tracked struct {
 // checks each request (plan 045 P9): plaintext to its host, on any port,
 // needs a plain entry of its own, and audit mode never loosens that (nor
 // plaintext to port 443), so neither becomes a would_deny.
+// ruleSets names, comma separated in pol's order, the rule sets of every
+// entry that allows host:port over proto by verdictFor's rule: what an
+// allow line records ("" when none does).
+func ruleSets(pol *policy.Policy, host string, port int, proto string) string {
+	var m policy.SetMask
+	switch proto {
+	case ProtoTCP:
+		m = pol.PortRuleSets(host, port)
+	case ProtoDNS:
+		m = pol.NameAllowedSets(host)
+	case ProtoHTTP:
+		if port == policy.TerminatedPort {
+			return "" // verdictFor refuses plaintext to 443 whatever the rules
+		}
+		m = pol.MatchPlainSets(host, port)
+	default:
+		m = pol.MatchSets(host, port)
+	}
+	return strings.Join(pol.SetNames(m), ",")
+}
+
 func verdictFor(pol *policy.Policy, host string, port int, proto string) string {
 	ok := false
 	switch proto {

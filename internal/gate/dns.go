@@ -189,7 +189,7 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 	ups := g.res.current()
 	lctx, cancel := context.WithTimeout(ctx, g.lookupBudget(ups))
 	defer cancel()
-	cur, verdict, t := g.claimQuery(s, src, name, q.Qtype == dns.TypeA, cancel)
+	cur, verdict, sets, t := g.claimQuery(s, src, name, q.Qtype == dns.TypeA, cancel)
 	if cur == nil {
 		return nil // the incarnation is gone: no answer
 	}
@@ -201,7 +201,7 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 		return packDNS(req, resp, udp)
 	}
 	if t == nil { // not A
-		g.auditDNS(s, src, name, qtype, verdict, reason, "NOERROR", "")
+		g.auditDNSDecision(s, src, name, qtype, verdict, reason, "NOERROR", "", sets)
 		return packDNS(req, resp, udp)
 	}
 
@@ -233,7 +233,7 @@ func (g *Gate) answer(ctx context.Context, s *shed, src netip.Addr, msg []byte, 
 			A:   net.IP(a.AsSlice()),
 		})
 	}
-	g.auditDNS(s, src, name, qtype, verdict, reason, dns.RcodeToString[res.rcode], joinAddrs(res.addrs))
+	g.auditDNSDecision(s, src, name, qtype, verdict, reason, dns.RcodeToString[res.rcode], joinAddrs(res.addrs), sets)
 	return packDNS(req, resp, udp)
 }
 
@@ -263,21 +263,25 @@ func (g *Gate) ownName(s *shed, src netip.Addr, name string) bool {
 // claimQuery decides a query for name against the shed at src now, which
 // must still be s's incarnation (cur nil: it is not, and the query gets no
 // answer). For an allowed A query it registers the lookup (t), admitted for
-// name, whose kill cancels it.
-func (g *Gate) claimQuery(s *shed, src netip.Addr, name string, isA bool, cancel func()) (cur *shed, verdict string, t *tracked) {
+// name, whose kill cancels it. sets names the rule sets that allowed it
+// (ruleSets; "" unless verdict is allow).
+func (g *Gate) claimQuery(s *shed, src netip.Addr, name string, isA bool, cancel func()) (cur *shed, verdict, sets string, t *tracked) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur = g.sheds[src]
 	if g.closed.Load() || cur == nil || cur.key != s.key || cur.pol == nil {
-		return nil, VerdictDeny, nil
+		return nil, VerdictDeny, "", nil
 	}
 	verdict = verdictFor(cur.pol, name, 0, ProtoDNS)
+	if verdict == VerdictAllow {
+		sets = ruleSets(cur.pol, name, 0, ProtoDNS)
+	}
 	if verdict == VerdictDeny || !isA {
-		return cur, verdict, nil
+		return cur, verdict, sets, nil
 	}
 	t = &tracked{src: src, key: cur.key, lookup: true, admitted: true, host: name, proto: ProtoDNS, kill: cancel}
 	g.conns[t] = struct{}{}
-	return cur, verdict, t
+	return cur, verdict, sets, t
 }
 
 // commitQuery ends a lookup claimQuery registered. It returns false when
@@ -334,13 +338,23 @@ func packDNS(req, resp *dns.Msg, udp bool) []byte {
 	return out
 }
 
+// auditDNS writes a DNS decision line that names no rule set.
 func (g *Gate) auditDNS(s *shed, src netip.Addr, host, qtype, verdict, reason, rcode, addrs string) {
+	g.auditDNSDecision(s, src, host, qtype, verdict, reason, rcode, addrs, "")
+}
+
+// auditDNSDecision is auditDNS for an answered query: an allow line names
+// ruleSet.
+func (g *Gate) auditDNSDecision(s *shed, src netip.Addr, host, qtype, verdict, reason, rcode, addrs, ruleSet string) {
 	if s.quiet() {
 		return
 	}
 	r := Record{
 		Event: EventDecision, Source: src.String(), Protocol: ProtoDNS,
 		Verdict: verdict, Reason: reason, Host: host, QType: qtype, RCode: rcode, Address: addrs,
+	}
+	if verdict == VerdictAllow {
+		r.RuleSet = ruleSet
 	}
 	if s != nil {
 		stamp(&r, &s.ident)

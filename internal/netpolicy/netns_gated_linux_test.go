@@ -561,12 +561,24 @@ func gatedState(t *testing.T, entries ...policy.Entry) map[string]gate.ShedState
 // entries.
 func gatedStateFor(t *testing.T, name, ip string, entries ...policy.Entry) map[string]gate.ShedState {
 	t.Helper()
-	pol, err := json.Marshal(policy.Policy{Version: 1, Mode: policy.ModeGated, Sets: []string{"test"}, Allow: entries})
+	pol, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"test"}, Allow: inTestSet(entries)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := gate.ShedIdentity{Name: name, CreatedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}
 	return map[string]gate.ShedState{ip: {Identity: id, Policy: pol}}
+}
+
+// inTestSet gives each entry with no sets the policy's first set ("test").
+func inTestSet(entries []policy.Entry) []policy.Entry {
+	out := make([]policy.Entry, len(entries))
+	for i, e := range entries {
+		if len(e.Sets) == 0 {
+			e.Sets = []int{0}
+		}
+		out[i] = e
+	}
+	return out
 }
 
 // resolver starts the outside resolver in ns on addr.

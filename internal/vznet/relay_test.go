@@ -312,9 +312,9 @@ func TestApplyGenerationsAndRefusals(t *testing.T) {
 	for name, s := range map[string]State{
 		"unknown mode":           {Generation: 9, Mode: "open"},
 		"gated without a policy": {Generation: 9, Mode: ModeGated, Identity: alpha},
-		"isolated with a policy": {Generation: 9, Mode: ModeIsolated, Identity: alpha, Gated: &policy.Policy{Version: 1, Mode: "gated"}},
+		"isolated with a policy": {Generation: 9, Mode: ModeIsolated, Identity: alpha, Gated: &policy.Policy{Version: policy.Version, Mode: "gated"}},
 		"no identity":            {Generation: 9, Mode: ModeIsolated},
-		"allow_cidrs on gated":   {Generation: 9, Mode: ModeGated, Identity: alpha, Gated: &policy.Policy{Version: 1, Mode: "gated"}, AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}},
+		"allow_cidrs on gated":   {Generation: 9, Mode: ModeGated, Identity: alpha, Gated: &policy.Policy{Version: policy.Version, Mode: "gated"}, AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}},
 		"a bad upstream":         {Generation: 9, Mode: ModeNone, Upstreams: []string{"resolver.example.test:53"}},
 		"no generation":          {Mode: ModeNone},
 		"nine upstreams":         {Generation: 9, Mode: ModeNone, Upstreams: []string{"1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53", "1.1.1.1:53"}},
@@ -329,9 +329,10 @@ func TestApplyGenerationsAndRefusals(t *testing.T) {
 	if active, gen := w.st.PolicyActive(); !active || gen != 1 {
 		t.Fatalf("active %v generation %d after refusals", active, gen)
 	}
-	// A policy the gate refuses leaves the shed closed, not active.
+	// A policy the gate refuses (version 1, which it no longer reads)
+	// leaves the shed closed, not active.
 	bad := w.state(ModeGated)
-	bad.Gated = &policy.Policy{Version: 2, Mode: "gated"}
+	bad.Gated = &policy.Policy{Version: 1, Mode: "gated"}
 	if err := w.st.Apply(bad); err == nil {
 		t.Fatal("a refused policy applied cleanly")
 	}

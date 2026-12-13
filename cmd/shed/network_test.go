@@ -188,6 +188,43 @@ func TestRenderNetworkLogTerminatedRequest(t *testing.T) {
 	}
 }
 
+// An allow line names the rule sets that allowed it in its detail (plan
+// 048a F8), after a terminated request's rule and before its credentials;
+// the names go through the safe-text path and are bounded; a line with no
+// sets shows none.
+func TestRenderNetworkLogRuleSet(t *testing.T) {
+	long := strings.Repeat("set-name-", 12)
+	var buf bytes.Buffer
+	renderNetworkLog(&buf, []config.NetworkLogLine{
+		{Event: config.NetworkEventDecision, Verdict: "allow", Reason: "in_rules", Protocol: "tls", Host: "github.com", Port: 443, Address: "192.0.2.1:443", RuleSet: "github,staging"},
+		{Event: config.NetworkEventDecision, Verdict: "allow", Reason: "in_rules", Protocol: "tls", Host: "api.example.test", Port: 443, Method: "POST", Rule: "/acme/*", RuleSet: "forge", Credential: "forge"},
+		{Event: config.NetworkEventDecision, Verdict: "allow", Reason: "in_rules", Protocol: "dns", Host: "db.example.test", QType: "A", RCode: "NOERROR", Address: "192.0.2.7", RuleSet: "ci"},
+		{Event: config.NetworkEventDecision, Verdict: "allow", Reason: "in_rules", Protocol: "http", Host: "esc.example.test", Port: 80, RuleSet: "evil\x1b[2J"},
+		{Event: config.NetworkEventDecision, Verdict: "allow", Reason: "in_rules", Protocol: "http", Host: "long.example.test", Port: 80, RuleSet: long},
+		{Event: config.NetworkEventDecision, Verdict: "deny", Reason: "not_in_rules", Protocol: "tls", Host: "other.example.test", Port: 443},
+	}, false)
+	out := buf.String()
+	for _, want := range []string{
+		"set github,staging 192.0.2.1:443",
+		"POST rule /acme/* set forge credential forge",
+		"set ci A NOERROR 192.0.2.7",
+		`set evil\u001b[2J`,
+		"set " + long[:63] + "…",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.ContainsRune(out, 0x1b) {
+		t.Error("a raw escape reached the terminal")
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "other.example.test") && strings.Contains(l, "set ") {
+			t.Errorf("a refusal names a set: %q", l)
+		}
+	}
+}
+
 // An entry with paths and methods shows them beside its port (plan 045).
 func TestRenderRuleEntryPathsAndMethods(t *testing.T) {
 	var buf bytes.Buffer

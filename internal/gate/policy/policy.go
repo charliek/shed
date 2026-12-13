@@ -1,4 +1,4 @@
-// Package policy is the gate's resolved policy, version 1: what one gated
+// Package policy is the gate's resolved policy, version 2: what one gated
 // shed may reach, by host name and port. The server computes it from the
 // shed's rule sets and pushes it to the gate (plan 043 §3.2); the gate
 // parses it here and refuses the whole policy on anything it does not know.
@@ -8,9 +8,10 @@
 //
 // The wire form:
 //
-//	{"version": 1, "mode": "gated", "audit": false,
+//	{"version": 2, "mode": "gated", "audit": false,
 //	 "sets": ["github", "staging"],
-//	 "allow": [{"host": "github.com"}, {"host": "db.staging.example.test", "ports": [5432]}],
+//	 "allow": [{"host": "github.com", "sets": [0]},
+//	           {"host": "db.staging.example.test", "ports": [5432], "sets": [1]}],
 //	 "credentials": [{"name": "github", "placeholder": "shedgate_...",
 //	   "rules": [{"host": "api.github.com", "header": "Authorization", "scheme": "bearer"}]}]}
 //
@@ -18,7 +19,11 @@
 // bound to the shed: names, placeholders and rules, never a value. An entry
 // may carry paths and methods (plan 045 G7, requests.go):
 //
-//	{"host": "api.github.com", "ports": [443], "paths": ["/repos/acme/*"], "methods": ["GET"]}
+//	{"host": "api.github.com", "ports": [443], "paths": ["/repos/acme/*"], "methods": ["GET"], "sets": [0]}
+//
+// Each entry's sets (version 2) are indices into the top-level sets: the
+// rule sets that give the entry, so that a decision can name them. An entry
+// two sets give alike is one entry with both indices.
 //
 // A host a credential rule or an entry with paths or methods names is
 // terminated by the gate (when the rules allow it on 443); the values
@@ -31,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/charliek/shed/internal/gate/strictjson"
@@ -38,14 +44,16 @@ import (
 
 // The policy's fixed values and limits.
 const (
-	// Version is the only policy version this gate reads.
-	Version = 1
+	// Version is the only policy version this gate reads (2: entries
+	// carry their sets).
+	Version = 2
 	// ModeGated is the only mode a resolved policy carries: an open,
 	// isolated or none shed has no policy at the gate.
 	ModeGated = "gated"
 	// MaxEntries bounds the allow list of one resolved policy.
 	MaxEntries = 1024
-	// MaxSets bounds the rule-set names one policy lists.
+	// MaxSets bounds the rule-set names one policy lists (a SetMask holds
+	// one bit for each).
 	MaxSets = 64
 	// MaxSetNameLen is the longest rule-set name.
 	MaxSetNameLen = 40
@@ -73,6 +81,10 @@ type Entry struct {
 	Paths []string `json:"paths,omitempty"`
 	// Methods are the methods allowed; empty allows every method.
 	Methods []string `json:"methods,omitempty"`
+	// Sets are the indices, into the policy's sets, of the rule sets that
+	// give this entry: at least one, increasing, each once. A rule set's
+	// own entries (outside a policy) carry none.
+	Sets []int `json:"sets,omitempty"`
 }
 
 // Wildcard reports whether the entry is a "*.name" pattern.
@@ -116,7 +128,8 @@ type Policy struct {
 	// Audit allows a name outside the rules and records it as would_deny.
 	// The gate's address guard still applies.
 	Audit bool `json:"audit"`
-	// Sets names the rule sets the allow list came from (information only).
+	// Sets names the rule sets the allow list came from, in the shed's
+	// order; each entry's Sets index it.
 	Sets  []string `json:"sets,omitempty"`
 	Allow []Entry  `json:"allow"`
 	// Credentials are the gate credentials bound to the shed (names,
@@ -130,7 +143,7 @@ var (
 
 // Parse decodes and validates a resolved policy. It refuses the whole
 // policy for an unknown member (member names are matched exactly, not
-// case-folded), an empty or null "paths" or "methods", a version other than 1,
+// case-folded), an empty or null "paths" or "methods", a version other than 2,
 // a mode other than "gated", or any entry or credential that Validate
 // refuses. An absent or null "allow" is an empty list: a gated shed that
 // reaches nothing. An absent "credentials" is none; a null one is refused.
@@ -194,7 +207,7 @@ func Parse(data []byte) (*Policy, error) {
 }
 
 func parseEntry(raw json.RawMessage) (Entry, error) {
-	m, err := strictjson.Members(raw, "host", "ports", "paths", "methods")
+	m, err := strictjson.Members(raw, "host", "ports", "paths", "methods", "sets")
 	if err != nil {
 		return Entry{}, err
 	}
@@ -230,6 +243,21 @@ func parseEntry(raw json.RawMessage) (Entry, error) {
 		}
 		if len(*f.dst) == 0 {
 			return Entry{}, fmt.Errorf("%s is empty: omit it to allow every one", f.k)
+		}
+	}
+	// Sets is required (Validate refuses an entry with none); a null is none.
+	// Each element must be an integer: decoded into []int, a null element
+	// would read as 0 (set 0), so it is decoded through pointers.
+	if sr, ok := m["sets"]; ok {
+		var sets []*int
+		if err := strictUnmarshal(sr, &sets); err != nil {
+			return Entry{}, errors.New("sets is not a list of indices")
+		}
+		for i, s := range sets {
+			if s == nil || *s < 0 {
+				return Entry{}, fmt.Errorf("sets[%d] is not an index", i)
+			}
+			e.Sets = append(e.Sets, *s)
 		}
 	}
 	// An entry with paths or methods omits ports or gives [443]: a null
@@ -277,8 +305,28 @@ func (p *Policy) Validate() error {
 		if err := ValidateEntry(e); err != nil {
 			return fmt.Errorf("policy: allow[%d]: %w", i, err)
 		}
+		if err := validateEntrySets(e.Sets, len(p.Sets)); err != nil {
+			return fmt.Errorf("policy: allow[%d]: %w", i, err)
+		}
 	}
 	return validateCredentials(p.Credentials)
+}
+
+// validateEntrySets checks an entry's sets: at least one, each an index
+// below n (the policy's sets), increasing.
+func validateEntrySets(sets []int, n int) error {
+	if len(sets) == 0 {
+		return errors.New("no sets: every entry names the rule sets that give it")
+	}
+	for i, s := range sets {
+		if s < 0 || s >= n {
+			return fmt.Errorf("sets[%d]: %d is not the index of one of the policy's %d sets", i, s, n)
+		}
+		if i > 0 && s <= sets[i-1] {
+			return fmt.Errorf("sets[%d]: not increasing (each index once, in order)", i)
+		}
+	}
+	return nil
 }
 
 // ValidateEntry checks one entry: its host pattern, its ports (1 to 65535;
@@ -418,17 +466,71 @@ func numericLabel(l string) bool {
 	return true
 }
 
+// SetMask holds indices into a policy's sets, bit i for index i (MaxSets
+// fits).
+type SetMask uint64
+
+// mask is the SetMask of the entry's sets.
+func (e Entry) mask() SetMask {
+	var m SetMask
+	for _, i := range e.Sets {
+		if i >= 0 && i < MaxSets {
+			m |= 1 << uint(i)
+		}
+	}
+	return m
+}
+
+// setsOf is the union of the sets of the entries that allows accepts.
+func (p *Policy) setsOf(allows func(Entry) bool) SetMask {
+	var m SetMask
+	for _, e := range p.Allow {
+		if allows(e) {
+			m |= e.mask()
+		}
+	}
+	return m
+}
+
+// SetNames returns the names of m's sets in the policy's order, each name
+// once (two indices may carry one name).
+func (p *Policy) SetNames(m SetMask) []string {
+	var out []string
+	for i, name := range p.Sets {
+		if i < MaxSets && m&(1<<uint(i)) != 0 && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func (e Entry) allows(name string, port int) bool { return e.MatchesName(name) && e.hasPort(port) }
+
+func (e Entry) allowsPlain(name string, port int) bool {
+	return !e.HasRequestRules() && e.allows(name, port)
+}
+
+func (e Entry) portRule(name string, port int) bool {
+	return !e.Wildcard() && e.Host == name && !e.HasRequestRules() && slices.Contains(e.Ports, port)
+}
+
 // Match returns the first entry that allows name on port. name must be
 // canonical (CanonicalName). An entry with paths or methods allows its host
 // on 443 only for the requests it names: a terminated request is decided by
 // AllowRequest.
 func (p *Policy) Match(name string, port int) (Entry, bool) {
 	for _, e := range p.Allow {
-		if e.MatchesName(name) && e.hasPort(port) {
+		if e.allows(name, port) {
 			return e, true
 		}
 	}
 	return Entry{}, false
+}
+
+// MatchSets is the union of the sets of every entry Match would accept: the
+// sets that allow name on port (0: none does).
+func (p *Policy) MatchSets(name string, port int) SetMask {
+	return p.setsOf(func(e Entry) bool { return e.allows(name, port) })
 }
 
 // MatchPlain is Match among the entries without paths or methods: what
@@ -436,39 +538,39 @@ func (p *Policy) Match(name string, port int) (Entry, bool) {
 // where each request is checked).
 func (p *Policy) MatchPlain(name string, port int) (Entry, bool) {
 	for _, e := range p.Allow {
-		if !e.HasRequestRules() && e.MatchesName(name) && e.hasPort(port) {
+		if e.allowsPlain(name, port) {
 			return e, true
 		}
 	}
 	return Entry{}, false
 }
 
+// MatchPlainSets is MatchSets among the entries MatchPlain reads.
+func (p *Policy) MatchPlainSets(name string, port int) SetMask {
+	return p.setsOf(func(e Entry) bool { return e.allowsPlain(name, port) })
+}
+
 // NameAllowed reports whether any entry covers name, on any port: the
 // resolver answers only these names (outside audit).
 func (p *Policy) NameAllowed(name string) bool {
-	for _, e := range p.Allow {
-		if e.MatchesName(name) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(p.Allow, func(e Entry) bool { return e.MatchesName(name) })
+}
+
+// NameAllowedSets is the union of the sets of every entry that covers name.
+func (p *Policy) NameAllowedSets(name string) SetMask {
+	return p.setsOf(func(e Entry) bool { return e.MatchesName(name) })
 }
 
 // PortRule reports whether an exact-host entry for name, without paths or
 // methods, lists port explicitly: what the gate's listener for ports other
 // than 80 and 443 requires.
 func (p *Policy) PortRule(name string, port int) bool {
-	for _, e := range p.Allow {
-		if e.Wildcard() || e.Host != name || len(e.Ports) == 0 || e.HasRequestRules() {
-			continue
-		}
-		for _, q := range e.Ports {
-			if q == port {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(p.Allow, func(e Entry) bool { return e.portRule(name, port) })
+}
+
+// PortRuleSets is the union of the sets of every entry PortRule accepts.
+func (p *Policy) PortRuleSets(name string, port int) SetMask {
+	return p.setsOf(func(e Entry) bool { return e.portRule(name, port) })
 }
 
 // RemembersName reports whether the resolver must remember the addresses it

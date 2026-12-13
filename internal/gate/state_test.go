@@ -47,8 +47,8 @@ func TestSetStateResults(t *testing.T) {
 	bravo := ShedIdentity{Name: "bravo", CreatedAt: t0}
 	res := e.setState(map[netip.Addr]ShedState{
 		a("127.0.0.1"): {Identity: alpha, Policy: polJSON(t, true, entry("api.example.test"))},
-		a("127.0.0.2"): {Identity: bravo, Policy: []byte(`{"version":1,"mode":"gated","allow":[],"credentials":[{"name":"x"}]}`)},
-		a("127.0.0.3"): {Identity: bravo, Policy: []byte(`{"version":1,"mode":"gated","allow":[{"host":"a.example.test","paths":["/"]}]}`)},
+		a("127.0.0.2"): {Identity: bravo, Policy: []byte(`{"version":2,"mode":"gated","allow":[],"credentials":[{"name":"x"}]}`)},
+		a("127.0.0.3"): {Identity: bravo, Policy: []byte(`{"version":2,"mode":"gated","sets":["s"],"allow":[{"host":"a.example.test","paths":["/"],"sets":[0]}]}`)},
 		a("127.0.0.4"): {Identity: bravo, Policy: []byte(`not json`)},
 		a("127.0.0.5"): {Identity: ShedIdentity{Name: "nameless"}, Policy: polJSON(t, false)},
 		a("::1"):       {Identity: bravo, Policy: polJSON(t, false)},

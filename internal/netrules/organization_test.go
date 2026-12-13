@@ -120,3 +120,39 @@ func TestShedSetsBothOrigins(t *testing.T) {
 		t.Errorf("open: %v %v", sets, missing)
 	}
 }
+
+// Published sets are sets like any other in the policy (plan 048a F8): an
+// entry an operator set and a published set give alike is one entry with
+// both sets' indices, a name stored in both lists keeps two indices and is
+// named once, and the published layer's own entries are left as they were.
+func TestPolicySetsAcrossOrigins(t *testing.T) {
+	operator := &config.ServerConfig{Network: &config.NetworkConfig{RuleSets: map[string]config.RuleSetConfig{
+		"staging": {Allow: []config.RuleEntryConfig{{Host: "api.example.test"}}},
+	}}}
+	published := &Member{Version: 1, Revision: 1, RuleSets: map[string]RuleSet{
+		"alpha":   {Allow: []policy.Entry{{Host: "api.example.test"}, {Host: "alpha.example.test"}}},
+		"staging": {Allow: []policy.Entry{{Host: "api.example.test"}}},
+	}}
+	snap := &Snapshot{cfg: operator, Trusted: true, published: published}
+	sh := &config.Shed{Name: "p", NetworkProfile: config.NetworkProfileGated,
+		NetworkRules: []string{"staging"}, NetworkRulesServer: []string{"staging"}, NetworkRulesOrganization: []string{"staging", "alpha"}}
+	pol, _, err := snap.ResolveShed(sh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pol.Sets, []string{"alpha", "staging", "staging"}) || len(pol.Allow) != 2 ||
+		pol.Allow[0].Host != "alpha.example.test" || !slices.Equal(pol.Allow[0].Sets, []int{0}) ||
+		pol.Allow[1].Host != "api.example.test" || !slices.Equal(pol.Allow[1].Sets, []int{0, 1, 2}) {
+		t.Fatalf("policy %+v", pol)
+	}
+	if got := pol.SetNames(pol.MatchSets("api.example.test", 443)); !slices.Equal(got, []string{"alpha", "staging"}) {
+		t.Errorf("names %v", got)
+	}
+	for name, set := range published.RuleSets {
+		for _, e := range set.Allow {
+			if e.Sets != nil {
+				t.Errorf("the published set %s was changed: %+v", name, e)
+			}
+		}
+	}
+}
