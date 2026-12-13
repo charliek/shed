@@ -201,6 +201,10 @@ func SymlinkedServerMounts(mounts map[string]config.MountConfig) []SymlinkedMoun
 	return out
 }
 
+// startupMountScan is the server-start scan NewClient runs in the
+// background; a variable so a test can stand in for one that stalls.
+var startupMountScan = warnSymlinkedServerMounts
+
 // warnSymlinkedServerMounts logs, once at server start, each configured
 // server mount whose path has a symbolic link: it will not be served.
 func warnSymlinkedServerMounts(serverCfg *config.ServerConfig) {

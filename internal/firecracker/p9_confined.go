@@ -46,7 +46,7 @@ import (
 //     object pinned and fstat'd (see Open); a device, FIFO or socket in an
 //     export is never opened on the host.
 //   - A read-only export refuses every change with EROFS.
-//   - A guest may set or remove only user.* extended attributes.
+//   - A guest reads and writes no extended attributes (see GetXattr).
 //
 // openat2 (Linux 5.6) is required; NewP9Server refuses to serve without it.
 
@@ -332,23 +332,8 @@ func (e *p9Export) setOwner(dirfd int, name string, flags int) {
 
 // confinedFile is one fid's file: the export's root plus a relative path.
 //
-// The p9 library serialises most operations per path node, but Lock, Close,
-// StatFS and the xattr operations have weaker guarantees, so the state is
-// behind mu.
-//
-// The library's Txattrwalk shares one File between two fids: the fid it was
-// sent on and the new xattr fid, which gets the same File whenever GetXattr
-// or ListXattrs succeeds (p9/handlers.go txattrwalk; GetXattr and ListXattrs
-// refuse a result the library would then refuse, so a success always makes
-// an xattr fid). Each fid's last reference calls Close. The Linux client
-// sends Txattrwalk on an OPEN fid when that is the fid it finds for the inode
-// (fs/9p/fid.c v9fs_fid_find falls back to v9fs_fid_find_inode, the inode's
-// open fids), so Close counts owners: each successful GetXattr or ListXattrs
-// adds one, each Close drops one, and only the last Close releases the open
-// descriptor. Path operations keep resolving beneath the root after it, and
-// an operation that needs the open descriptor afterwards answers EBADF (an
-// *os.File never hands out a reused number). (Txattrcreate shares nothing: it
-// marks the fid it was sent on, whose own clunk applies it and closes it.)
+// The p9 library serialises most operations per path node, but Lock, Close
+// and StatFS have weaker guarantees, so the state is behind mu.
 type confinedFile struct {
 	exp *p9Export
 
@@ -363,10 +348,6 @@ type confinedFile struct {
 	// An open directory's position is used by Readdir under mu.
 	file *os.File
 	conn syscall.RawConn
-	// xattrOwners is the number of xattr fids sharing this File that have
-	// not been closed yet (see the type's comment): Close releases the open
-	// descriptor only when it is zero.
-	xattrOwners int
 }
 
 var _ p9.File = (*confinedFile)(nil)
@@ -688,16 +669,10 @@ func (f *confinedFile) SetAttr(valid p9.SetAttrMask, attr p9.SetAttr) error {
 	}))
 }
 
-// Close implements p9.File.Close, called once by each fid sharing this File
-// when its last reference goes: the last of them releases the open
-// descriptor, if any (see confinedFile). Idempotent once released.
+// Close implements p9.File.Close: releases the open descriptor, if any.
+// Idempotent.
 func (f *confinedFile) Close() error {
 	f.mu.Lock()
-	if f.xattrOwners > 0 {
-		f.xattrOwners--
-		f.mu.Unlock()
-		return nil
-	}
 	file := f.file
 	f.file, f.conn = nil, nil
 	f.mu.Unlock()
@@ -814,7 +789,11 @@ func (f *confinedFile) ReadAt(p []byte, offset int64) (int, error) {
 	return n, p9Err(err)
 }
 
-// WriteAt implements p9.File.WriteAt on the open descriptor.
+// WriteAt implements p9.File.WriteAt on the open descriptor. A write that
+// stops after some bytes went out returns their count and no error: the
+// library's Rwrite carries only the error when there is one, so a guest told
+// of the error would send the written part again. The error is returned only
+// when nothing was written.
 func (f *confinedFile) WriteAt(p []byte, offset int64) (int, error) {
 	if f.exp.readOnly {
 		return 0, linux.EROFS
@@ -830,7 +809,7 @@ func (f *confinedFile) WriteAt(p []byte, offset int64) (int, error) {
 	var werr error
 	cerr := conn.Control(func(fd uintptr) {
 		for n < len(p) {
-			m, err := unix.Pwrite(int(fd), p[n:], offset+int64(n))
+			m, err := p9Pwrite(int(fd), p[n:], offset+int64(n))
 			if err == unix.EINTR {
 				continue
 			}
@@ -838,7 +817,7 @@ func (f *confinedFile) WriteAt(p []byte, offset int64) (int, error) {
 				werr = err
 				return
 			}
-			if m == 0 {
+			if m <= 0 {
 				werr = io.ErrShortWrite
 				return
 			}
@@ -848,11 +827,18 @@ func (f *confinedFile) WriteAt(p []byte, offset int64) (int, error) {
 	if cerr != nil {
 		return 0, linux.EBADF // closed meanwhile
 	}
-	if werr == io.ErrShortWrite {
-		return n, linux.EIO
+	if n > 0 {
+		return n, nil
 	}
-	return n, p9Err(werr)
+	if werr == io.ErrShortWrite {
+		return 0, linux.EIO
+	}
+	return 0, p9Err(werr)
 }
+
+// p9Pwrite is pwrite(2); a variable so a test can stand in for a write that
+// stops part way.
+var p9Pwrite = unix.Pwrite
 
 // FSync implements p9.File.FSync on the open descriptor.
 func (f *confinedFile) FSync() error {
@@ -863,175 +849,45 @@ func (f *confinedFile) FSync() error {
 	return p9Err(file.Sync())
 }
 
-// xattrTarget reports whether st is an object whose extended attributes a
-// guest reads or writes: regular files and directories.
-func xattrTarget(st *unix.Stat_t) bool {
-	typ := st.Mode & unix.S_IFMT
-	return typ == unix.S_IFREG || typ == unix.S_IFDIR
+// Extended attributes: a guest reads and writes none on a host directory.
+//
+// The p9 library's Txattrwalk (p9/handlers.go txattrwalk, hugelgupf/p9
+// v0.3.0) gives the new xattr fid the same File as the fid it was sent on and
+// copies that fid's parent without taking a reference on it, so every xattr
+// fid's clunk drops a reference from the parent fid (fidRef.DecRef in
+// p9/server.go). Repeated getxattrs take a live directory fid to zero: its
+// open descriptor is closed under it and it is detached from rename tracking.
+// That cannot be fixed outside the library, so GetXattr and ListXattrs always
+// refuse (the library answers any Txattrwalk error with EINVAL and makes no
+// xattr fid, so the defect is never reached), and SetXattr and RemoveXattr
+// refuse too. Files that carry no extended attributes behave as before.
+
+// GetXattr implements p9.File.GetXattr: refused (see above).
+func (f *confinedFile) GetXattr(string) ([]byte, error) {
+	return nil, linux.EOPNOTSUPP
 }
 
-// p9Getxattr and p9Listxattr are getxattr(2) and listxattr(2); variables so
-// a test can stand in for a value that changes between calls, or a list
-// larger than the kernel would give.
-var (
-	p9Getxattr  = unix.Getxattr
-	p9Listxattr = unix.Listxattr
-)
-
-// p9MaxXattr is the p9 library's maximumLength (p9/transport.go), the largest
-// value or name list its Txattrwalk accepts: GetXattr and ListXattrs refuse a
-// larger one themselves, so that every success becomes an xattr fid sharing
-// this File (see confinedFile).
-const p9MaxXattr = 4 * 1024 * 1024
-
-// addXattrOwner records one more xattr fid sharing this File: the library
-// makes one for every successful GetXattr or ListXattrs.
-func (f *confinedFile) addXattrOwner() {
-	f.mu.Lock()
-	f.xattrOwners++
-	f.mu.Unlock()
-}
-
-// GetXattr implements p9.File.GetXattr through the pinned object. A value
-// larger than p9MaxXattr is E2BIG.
-func (f *confinedFile) GetXattr(attr string) ([]byte, error) {
-	var val []byte
-	err := f.object(func(fd int, st *unix.Stat_t) error {
-		if !xattrTarget(st) {
-			return unix.ENODATA
-		}
-		// The value can change between the size query and the read: a read
-		// that does not fit is asked again, a bounded number of times.
-		for i := 0; i < 8; i++ {
-			sz, err := p9Getxattr(procFD(fd), attr, nil)
-			if err != nil {
-				return err
-			}
-			if sz <= 0 {
-				// Empty. (A zero-length buffer would only ask the size
-				// again, so there is nothing to read.)
-				val = nil
-				return nil
-			}
-			buf := make([]byte, sz)
-			n, err := p9Getxattr(procFD(fd), attr, buf)
-			if err == unix.ERANGE || (err == nil && n > len(buf)) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			val = buf[:n]
-			return nil
-		}
-		return unix.ERANGE
-	})
-	if err == nil && len(val) > p9MaxXattr {
-		err = unix.E2BIG
-	}
-	if err != nil {
-		return nil, p9Err(err)
-	}
-	f.addXattrOwner()
-	return val, nil
-}
-
-// ListXattrs implements p9.File.ListXattrs through the pinned object. A list
-// that the library's Txattrwalk would carry in more than p9MaxXattr bytes
-// (each name and a NUL, or one NUL for none) is E2BIG.
+// ListXattrs implements p9.File.ListXattrs: refused (see above).
 func (f *confinedFile) ListXattrs() ([]string, error) {
-	var names []string
-	err := f.object(func(fd int, st *unix.Stat_t) error {
-		if !xattrTarget(st) {
-			return nil
-		}
-		for i := 0; i < 8; i++ {
-			sz, err := p9Listxattr(procFD(fd), nil)
-			if err != nil {
-				return err
-			}
-			if sz == 0 {
-				return nil
-			}
-			buf := make([]byte, sz)
-			n, err := p9Listxattr(procFD(fd), buf)
-			if err == unix.ERANGE {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			for _, name := range strings.Split(string(buf[:n]), "\x00") {
-				if name != "" {
-					names = append(names, name)
-				}
-			}
-			return nil
-		}
-		return unix.ERANGE
-	})
-	if err == nil && p9XattrListSize(names) > p9MaxXattr {
-		err = unix.E2BIG
-	}
-	if err != nil {
-		return nil, p9Err(err)
-	}
-	f.addXattrOwner()
-	return names, nil
+	return nil, linux.EOPNOTSUPP
 }
 
-// p9XattrListSize is the size of the library's encoding of names in a
-// Txattrwalk: strings.Join(names, "\x00") + "\x00".
-func p9XattrListSize(names []string) int {
-	if len(names) == 0 {
-		return 1
-	}
-	n := len(names)
-	for _, name := range names {
-		n += len(name)
-	}
-	return n
-}
-
-// p9GuestXattr refuses a name a guest may not set or remove: only user.*.
-// security.* (file capabilities), trusted.* and system.* stay the host's.
-func p9GuestXattr(attr string) error {
-	if !strings.HasPrefix(attr, "user.") {
-		return linux.EOPNOTSUPP
-	}
-	return nil
-}
-
-// SetXattr implements p9.File.SetXattr (applied at the xattr fid's clunk).
-func (f *confinedFile) SetXattr(attr string, data []byte, flags p9.XattrFlags) error {
+// SetXattr implements p9.File.SetXattr (called at the clunk of a fid a
+// Txattrcreate marked): refused, EROFS first on a read-only export.
+func (f *confinedFile) SetXattr(string, []byte, p9.XattrFlags) error {
 	if f.exp.readOnly {
 		return linux.EROFS
 	}
-	if err := p9GuestXattr(attr); err != nil {
-		return err
-	}
-	return p9Err(f.object(func(fd int, st *unix.Stat_t) error {
-		if !xattrTarget(st) {
-			return unix.EPERM
-		}
-		return unix.Setxattr(procFD(fd), attr, data, int(flags)&(unix.XATTR_CREATE|unix.XATTR_REPLACE))
-	}))
+	return linux.EOPNOTSUPP
 }
 
-// RemoveXattr implements p9.File.RemoveXattr.
-func (f *confinedFile) RemoveXattr(attr string) error {
+// RemoveXattr implements p9.File.RemoveXattr: refused, EROFS first on a
+// read-only export.
+func (f *confinedFile) RemoveXattr(string) error {
 	if f.exp.readOnly {
 		return linux.EROFS
 	}
-	if err := p9GuestXattr(attr); err != nil {
-		return err
-	}
-	return p9Err(f.object(func(fd int, st *unix.Stat_t) error {
-		if !xattrTarget(st) {
-			return unix.EPERM
-		}
-		return unix.Removexattr(procFD(fd), attr)
-	}))
+	return linux.EOPNOTSUPP
 }
 
 // Lock implements p9.File.Lock with flock on the open descriptor, never
@@ -1352,7 +1208,7 @@ func (f *confinedFile) Readdir(offset uint64, count uint32) (p9.Dirents, error) 
 // mounts with, cmd/shed-agent/mount9p.go) after its 11-byte header (size[4]
 // type[1] tag[2] count[4]). The library's Treaddir passes the guest's count
 // to Readdir unchecked against the negotiated msize or its own
-// maximumLength (p9MaxXattr), and its Rreaddir encoding keeps every entry
+// maximumLength (4 MiB, p9/transport.go), and its Rreaddir encoding keeps every entry
 // that fits that count; a page cut to this size stays within a 1 MiB frame,
 // and so within the library's limit, and bounds a call's memory and work.
 const p9MaxReaddir uint32 = 1<<20 - 11

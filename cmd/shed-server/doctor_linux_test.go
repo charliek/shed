@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/charliek/shed/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestDoctorOpenat2(t *testing.T) {
@@ -130,7 +131,15 @@ func TestDoctorServerMountsThroughTheConfigLoader(t *testing.T) {
 	if err := os.Symlink(filepath.Join(base, "nowhere-target"), dangling); err != nil {
 		t.Fatal(err)
 	}
-	writeServeConfig(t, "mounts:\n  dangling:\n    source: "+dangling+"\n    target: /home/shed/.dangling\n")
+	// YAML-encoded, so a temporary directory's path is written as itself
+	// whatever characters it holds.
+	doc, err := yaml.Marshal(map[string]any{"mounts": map[string]any{
+		"dangling": map[string]string{"source": dangling, "target": "/home/shed/.dangling"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeServeConfig(t, string(doc))
 	cfg, err := loadConfig()
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)

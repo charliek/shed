@@ -177,8 +177,11 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, ru
 	client.gate = newGate(client, netMgr.Gateway(), egress)
 
 	// A server mount with a symbolic link in its path is never served: say
-	// so once, now (the path is looked at, never resolved).
-	warnSymlinkedServerMounts(serverCfg)
+	// so once, now (the path is looked at, never resolved). Advisory only,
+	// so it runs off the start-up path: a stalled filesystem under a mount
+	// cannot delay the server's start. Serving is held to openExportRoot at
+	// each create or start whatever this finds.
+	go startupMountScan(serverCfg)
 
 	// Load existing instances to populate CID and IP maps
 	if err := client.loadExistingInstances(); err != nil {

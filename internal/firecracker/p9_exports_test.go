@@ -1028,3 +1028,46 @@ func TestDoctorHelpers(t *testing.T) {
 		}
 	})
 }
+
+// NewClient starts the advisory scan of server mounts and returns without
+// waiting on it: a scan that stalls (a hung filesystem under a mount) does
+// not hold up the server's start.
+func TestNewClientDoesNotWaitOnTheMountScan(t *testing.T) {
+	started := make(chan *config.ServerConfig, 1)
+	release := make(chan struct{})
+	prev := startupMountScan
+	startupMountScan = func(cfg *config.ServerConfig) {
+		started <- cfg
+		<-release
+	}
+	t.Cleanup(func() { startupMountScan = prev })
+	t.Cleanup(func() { close(release) })
+
+	cfg := testFirecrackerConfig(t.TempDir())
+	serverCfg := &config.ServerConfig{Name: "scan", StateDir: t.TempDir()}
+	type result struct {
+		c   *Client
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := NewClient(cfg, serverCfg, fcRulesCatalog(netrulestest.Untrusted()), nil, nil)
+		done <- result{c, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("NewClient: %v", r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewClient did not return while the mount scan was stalled")
+	}
+	select {
+	case got := <-started:
+		if got != serverCfg {
+			t.Errorf("the scan was given %p, want the server's config %p", got, serverCfg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("NewClient never started the mount scan")
+	}
+}
