@@ -1665,6 +1665,25 @@ pub mod tests {
     }
 
     #[test]
+    fn known_hosts_pinned_tolerates_whitespace() {
+        // Leading whitespace and runs of spaces or tabs between fields are a pin, as in
+        // OpenSSH and Go's ParseKnownHosts. ssh-key 0.6 rejected these lines (or read a
+        // leading tab into the host name); 0.7 accepts them.
+        for line in [
+            format!("   [box.example.test]:2222    {ED25519_KEY}\n"),
+            format!("\t[box.example.test]:2222 {ED25519_KEY}\n"),
+            format!(
+                "[box.example.test]:2222\t{}\n",
+                ED25519_KEY.replace(' ', "   ")
+            ),
+        ] {
+            let (_d, path) = write_known_hosts(&line);
+            let pinned = known_hosts_pinned(&path, "box.example.test", 2222);
+            assert!(pinned.is_ok(), "{line:?}");
+        }
+    }
+
+    #[test]
     fn known_hosts_pinned_errors() {
         // Missing file.
         assert!(known_hosts_pinned("/nonexistent/known_hosts", "mini3", 2222).is_err());

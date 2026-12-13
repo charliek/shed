@@ -47,10 +47,13 @@ futures-util = { workspace = true }
 # `rustls::sign::CertifiedKey`, the assembled leaf+key a credential source arms. Same
 # version + ring provider as the workspace pin, so cargo unifies one rustls build.
 rustls = { workspace = true }
-# The minter's `known_hosts` pin pre-check. The ecdsa/p256/p384/p521/rsa/dsa features
-# give ssh-key's `known_hosts` parser the same host-key-algorithm coverage as Go's
-# `x/crypto/ssh.ParseKnownHosts`.
-ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "ecdsa", "p256", "p384", "p521", "rsa", "dsa", "std"] }
+# The minter's `known_hosts` pin pre-check. Parsing needs no crypto backend: `std`
+# (via `alloc`) decodes ed25519, rsa and dsa host keys and `ecdsa` (sec1 points)
+# decodes nistp256/384/521, the same host-key-algorithm coverage as Go's
+# `x/crypto/ssh.ParseKnownHosts`. The ed25519/p256/p384/p521/rsa/dsa features add only
+# signature verification and conversions, which the pre-check never does, and would
+# pull in the `rsa` crate (RUSTSEC-2023-0071).
+ssh-key = { version = "0.7", default-features = false, features = ["ecdsa", "std"] }
 # `test-support` only (see [features]): the helpers build throwaway stores and
 # certificates.
 tempfile = { version = "3", optional = true }

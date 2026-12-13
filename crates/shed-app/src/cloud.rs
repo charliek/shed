@@ -7,8 +7,8 @@
 //! ([`crate::timefmt::parse_instant`]): a lease whose times do not parse is
 //! `unknown` and offers no extend.
 
-use chrono::{DateTime, Datelike, Utc};
 use serde::Serialize;
+use time::macros::format_description;
 
 use shed_core::http::ApiFailure;
 pub use shed_core::models::{refusal_words, MAX_EXTEND_HOURS};
@@ -16,7 +16,7 @@ use shed_core::models::{
     CloudUsage, Shed, ShedCloud, ShedStatus, DEFAULT_LEASE_WARN_S, FEATURE_LEASE,
 };
 
-use crate::timefmt::parse_instant;
+use crate::timefmt::{parse_instant, utc_from_unix};
 
 /// The tag a cloud row wears.
 pub const CLOUD_BADGE: &str = "Cloud";
@@ -303,19 +303,18 @@ pub fn format_left(secs: i64) -> String {
 }
 
 /// An instant in UTC: `14:30 UTC` on now's day, `2026-11-27 14:30 UTC` on any
-/// other — the server's `config.FormatLeaseTime`.
+/// other — the server's `config.FormatLeaseTime`. Empty when either instant is
+/// outside years 0000-9999.
 pub fn format_lease_time(at: i64, now: i64) -> String {
-    let (Some(t), Some(n)) = (
-        DateTime::<Utc>::from_timestamp(at, 0),
-        DateTime::<Utc>::from_timestamp(now, 0),
-    ) else {
+    let (Some(t), Some(n)) = (utc_from_unix(at), utc_from_unix(now)) else {
         return String::new();
     };
-    if t.year() == n.year() && t.ordinal() == n.ordinal() {
-        t.format("%H:%M UTC").to_string()
+    let shape = if t.date() == n.date() {
+        format_description!("[hour]:[minute] UTC")
     } else {
-        t.format("%Y-%m-%d %H:%M UTC").to_string()
-    }
+        format_description!("[year]-[month]-[day] [hour]:[minute] UTC")
+    };
+    t.format(shape).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -636,5 +635,56 @@ mod tests {
         assert_eq!(format_left(26 * H + 59 * 60), "1d 2h");
         assert_eq!(format_lease_time(NOW + 5 * H + 30 * 60, NOW), "14:30 UTC");
         assert_eq!(format_lease_time(NOW + 24 * H, NOW), "2026-11-27 09:00 UTC");
+    }
+
+    /// Characterisation (plan 050 R4): recorded from the chrono implementation and
+    /// held byte-identical after the move to `time` for years 0000-9999. Same day is
+    /// the same UTC calendar day.
+    #[test]
+    fn characterise_format_lease_time() {
+        for (at, now, want) in [
+            (NOW + 5 * H + 30 * 60, NOW, "14:30 UTC"),
+            (NOW + 24 * H, NOW, "2026-11-27 09:00 UTC"),
+            // Midnight either side of now's day.
+            (NOW - 9 * H, NOW, "00:00 UTC"),
+            (NOW - 9 * H - 1, NOW, "2026-11-25 23:59 UTC"),
+            (NOW + 15 * H - 1, NOW, "23:59 UTC"),
+            (NOW + 15 * H, NOW, "2026-11-27 00:00 UTC"),
+            // The same day of the year a year apart is another day.
+            (NOW - 365 * 24 * H, NOW, "2025-11-26 09:00 UTC"),
+            // A leap year's last day (day 366) and the next year's first.
+            (1_735_689_599, 1_704_067_200, "2024-12-31 23:59 UTC"),
+            (1_735_603_200, 1_735_689_599, "00:00 UTC"),
+            (1_735_689_600, 1_735_689_599, "2025-01-01 00:00 UTC"),
+            (0, 0, "00:00 UTC"),
+            (-1, 0, "1969-12-31 23:59 UTC"),
+            (-30_641_774_400, 0, "0998-12-31 20:00 UTC"),
+            (253_402_300_799, 253_402_300_799, "23:59 UTC"),
+            (i64::MAX, 0, ""),
+            (0, i64::MIN, ""),
+            // Past year 9999: nothing (chrono wrote `+10000-01-01 00:00 UTC`).
+            (253_402_300_800, 0, ""),
+        ] {
+            assert_eq!(format_lease_time(at, now), want, "{at} {now}");
+        }
+    }
+
+    /// The year range's edges: 0000-01-01 00:00:00 and 9999-12-31 23:59:59 UTC
+    /// format, one second outside either (`at` or `now`) is nothing.
+    #[test]
+    fn the_lease_time_year_range_edges() {
+        const FIRST: i64 = -62_167_219_200;
+        const LAST: i64 = 253_402_300_799;
+        for (at, now, want) in [
+            (FIRST, 0, "0000-01-01 00:00 UTC"),
+            (LAST, 0, "9999-12-31 23:59 UTC"),
+            (FIRST, FIRST, "00:00 UTC"),
+            (FIRST - 1, 0, ""),
+            (LAST + 1, 0, ""),
+            (0, FIRST - 1, ""),
+            (0, LAST + 1, ""),
+        ] {
+            assert_eq!(format_lease_time(at, now), want, "{at} {now}");
+        }
     }
 }

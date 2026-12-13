@@ -86,7 +86,7 @@ tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "ti
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "1"
+thiserror = "2"
 futures-util = "0.3"
 async-trait = "0.1"
 # rustls with the ring provider to match reqwest's rustls-tls stack (so cargo
@@ -101,7 +101,7 @@ hmac = "0.12"
 # the file. Pure Rust; the TOML reader, not a YAML one.
 toml = { version = "1", default-features = false, features = ["std", "parse"] }
 uuid = { version = "1", features = ["v4"] }
-httpmock = "0.7"
+httpmock = "0.9"
 # Client-certificate enrollment (shed-core's `csr` module): P-256 keypair + CSR
 # generation, pure Rust on the ring backend rustls already pulls in.
 # `default-features = false` + `ring` deliberately omits rcgen's `pem` (its own

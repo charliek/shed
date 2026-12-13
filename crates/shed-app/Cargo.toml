@@ -23,9 +23,9 @@ async-trait = { workspace = true }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Concurrent per-host list_sheds via futures::future::join_all.
 futures = "0.3"
-# Flexible ISO-8601 parse/format (`timefmt`). `clock` disabled: no
-# iana-time-zone/libc pull.
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+# `timefmt`'s RFC 3339 parse and ISO-8601 format, UTC throughout (no
+# `local-offset`).
+time = { version = "0.3", default-features = false, features = ["parsing", "formatting", "macros"] }
 
 [dev-dependencies]
 httpmock = { workspace = true }

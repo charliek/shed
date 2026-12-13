@@ -423,10 +423,17 @@ mod tests {
     const BEFORE: i64 = T0 + 5 * 3600;
 
     fn rfc(t: i64) -> String {
-        chrono::DateTime::from_timestamp(t, 0)
-            .unwrap()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
+        crate::timefmt::format_iso8601(t)
+    }
+
+    /// Characterisation (plan 050 R4): the wire form [`rfc`] writes, recorded from
+    /// the chrono implementation.
+    #[test]
+    fn characterise_the_rfc_helper() {
+        assert_eq!(rfc(T0), "2025-11-24T16:00:00Z");
+        assert_eq!(rfc(BEFORE), "2025-11-24T21:00:00Z");
+        assert_eq!(rfc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc(951_868_799), "2000-02-29T23:59:59Z");
     }
 
     fn shed(name: &str, created: &str, end: Option<i64>) -> Shed {

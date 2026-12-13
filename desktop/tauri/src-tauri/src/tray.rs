@@ -88,15 +88,20 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             });
     }
     // Icon. macOS: a monochrome TEMPLATE glyph (a black-on-transparent shippingbox
-    // silhouette) + `icon_as_template(true)`, so the status item auto-tints for the
-    // light/dark menu bar and sizes to ~18pt, like a native status item. The @2x
-    // (36px) asset renders crisp when tray-icon scales it to 18pt on retina. Falls
-    // back to the colored window icon if the embedded template can't decode.
+    // silhouette) set with `icon_templated`, so the status item auto-tints for the
+    // light/dark menu bar. Sizing: tray-icon (0.27) draws an icon at its pixel size
+    // divided by its scale factor, which Tauri always passes as 1.0, then caps the
+    // height at 22pt and scales the width by the same ratio. The asset is therefore
+    // 36x44 px: the 36x36 px glyph with 4 transparent rows above and below. Capped,
+    // that is an 18x22pt item whose glyph is 18pt tall (the size tray-icon 0.24
+    // forced), at exactly 2 px per pt on retina. A plain 36x36 px glyph would draw
+    // at 22pt. Falls back to the colored window icon if the embedded template
+    // can't decode.
     // Elsewhere (Linux): the colored window icon — a template silhouette would render
     // as a black blob on GTK trays (no template concept there).
     #[cfg(target_os = "macos")]
     match tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template@2x.png")) {
-        Ok(icon) => builder = builder.icon(icon).icon_as_template(true),
+        Ok(icon) => builder = builder.icon_templated(icon),
         Err(e) => {
             app_warn!(
                 "shed-desktop-tauri: tray template icon failed to decode ({e}); using app icon"
