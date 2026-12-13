@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -696,10 +697,8 @@ func TestConfinedRenamedFollowsOrGoesStale(t *testing.T) {
 	}
 }
 
-// Close releases only the open descriptor (with no xattr fid sharing the
-// File; see TestP9Confine_XattrwalkOnOpenFid for the shared case). Path
-// operations go on; the open descriptor is gone (EBADF, never a reused
-// number). Close is idempotent.
+// Close releases only the open descriptor. Path operations go on; the open
+// descriptor is gone (EBADF, never a reused number). Close is idempotent.
 func TestConfinedCloseReleasesOnlyTheOpenFile(t *testing.T) {
 	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "f"), "content", 0o644)
@@ -794,85 +793,69 @@ func TestP9RootOwner(t *testing.T) {
 	}
 }
 
-// An extended attribute with an empty value reads back empty (a zero-length
-// buffer would only ask the size again).
-func TestConfinedGetXattrEmptyValue(t *testing.T) {
-	hostDir := p9TempDir(t)
-	p := filepath.Join(hostDir, "f")
-	writeHostFile(t, p, "x", 0o644)
-	setUserXattr(t, p, "user.empty", "")
-	_, root := confinedRoot(t, hostDir, false, 0, 0)
-	f := walkConfined(t, root, "f")
-	v, err := f.GetXattr("user.empty")
-	if err != nil || len(v) != 0 {
-		t.Errorf("GetXattr of an empty value = %q, %v; want empty, nil", v, err)
+// A guest reads and writes no extended attributes on a host directory: every
+// xattr call is refused (EOPNOTSUPP; EROFS first for a change on a read-only
+// export) on a regular file, a directory, a symlink and a FIFO, open or not,
+// and the host's attributes are left as they were.
+func TestConfinedXattrsRefused(t *testing.T) {
+	for _, ro := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%v", ro), func(t *testing.T) {
+			hostDir := p9TempDir(t)
+			p := filepath.Join(hostDir, "f")
+			writeHostFile(t, p, "x", 0o644)
+			setUserXattr(t, p, "user.a", "va")
+			if err := os.Mkdir(filepath.Join(hostDir, "d"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("f", filepath.Join(hostDir, "l")); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mkfifo(filepath.Join(hostDir, "q"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := recordXattrs(t, p)
+			_, root := confinedRoot(t, hostDir, ro, 0, 0)
+			wantChange := linux.EOPNOTSUPP
+			if ro {
+				wantChange = linux.EROFS
+			}
+			check := func(label string, f *confinedFile) {
+				t.Helper()
+				if v, err := f.GetXattr("user.a"); !errors.Is(err, linux.EOPNOTSUPP) || v != nil {
+					t.Errorf("%s: GetXattr = %q, %v; want nil, EOPNOTSUPP", label, v, err)
+				}
+				if v, err := f.ListXattrs(); !errors.Is(err, linux.EOPNOTSUPP) || v != nil {
+					t.Errorf("%s: ListXattrs = %q, %v; want nil, EOPNOTSUPP", label, v, err)
+				}
+				if err := f.SetXattr("user.new", []byte("v"), 0); !errors.Is(err, wantChange) {
+					t.Errorf("%s: SetXattr = %v, want %v", label, err, wantChange)
+				}
+				if err := f.RemoveXattr("user.a"); !errors.Is(err, wantChange) {
+					t.Errorf("%s: RemoveXattr = %v, want %v", label, err, wantChange)
+				}
+			}
+			check("root", root)
+			for _, name := range []string{"f", "d", "l", "q"} {
+				check(name, walkConfined(t, root, name))
+			}
+			f := walkConfined(t, root, "f")
+			if _, _, err := f.Open(p9.ReadOnly); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			check("open f", f)
+			buf := make([]byte, 4)
+			if n, err := f.ReadAt(buf, 0); string(buf[:n]) != "x" {
+				t.Errorf("ReadAt after the refused xattr calls = %q, %v", buf[:n], err)
+			}
+			_ = f.Close()
+			if after := recordXattrs(t, p); !reflect.DeepEqual(after, before) {
+				t.Errorf("host xattrs of f changed: %v -> %v", before, after)
+			}
+			if after := recordXattrs(t, hostDir); len(after) != 0 {
+				t.Errorf("the export's root has xattrs %v, want none", after)
+			}
+		})
 	}
-}
-
-// A value that changes between the size query and the read is asked for
-// again: an empty value is answered at once, a read that reports more bytes
-// than its buffer holds is retried (never sliced past the buffer), and one
-// that never settles is ERANGE.
-func TestConfinedGetXattrValueChanges(t *testing.T) {
-	hostDir := p9TempDir(t)
-	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
-	_, root := confinedRoot(t, hostDir, false, 0, 0)
-	f := walkConfined(t, root, "f")
-	stub := func(t *testing.T, fn func(call int, dest []byte) (int, error)) *int {
-		calls := 0
-		prev := p9Getxattr
-		p9Getxattr = func(_ string, _ string, dest []byte) (int, error) {
-			calls++
-			return fn(calls, dest)
-		}
-		t.Cleanup(func() { p9Getxattr = prev })
-		return &calls
-	}
-
-	t.Run("empty-then-grows", func(t *testing.T) {
-		// Size 0, and the value grows before any second call: the second
-		// call must not happen (with a zero-length buffer it would answer
-		// the new size, past the buffer).
-		calls := stub(t, func(call int, dest []byte) (int, error) {
-			if call == 1 {
-				return 0, nil
-			}
-			return 5, nil
-		})
-		v, err := f.GetXattr("user.x")
-		if err != nil || len(v) != 0 || *calls != 1 {
-			t.Errorf("GetXattr = %q, %v after %d calls; want empty, nil after 1", v, err, *calls)
-		}
-	})
-	t.Run("reports-more-than-the-buffer", func(t *testing.T) {
-		calls := stub(t, func(call int, dest []byte) (int, error) {
-			switch {
-			case dest == nil && call == 1:
-				return 3, nil
-			case call == 2:
-				return 10, nil // more than the 3-byte buffer
-			case dest == nil:
-				return 4, nil
-			default:
-				return copy(dest, "abcd"), nil
-			}
-		})
-		v, err := f.GetXattr("user.x")
-		if err != nil || string(v) != "abcd" || *calls != 4 {
-			t.Errorf("GetXattr = %q, %v after %d calls; want abcd, nil after 4", v, err, *calls)
-		}
-	})
-	t.Run("never-settles", func(t *testing.T) {
-		calls := stub(t, func(call int, dest []byte) (int, error) {
-			if dest == nil {
-				return 2, nil
-			}
-			return 0, unix.ERANGE
-		})
-		if _, err := f.GetXattr("user.x"); !errors.Is(err, linux.ERANGE) || *calls != 16 {
-			t.Errorf("GetXattr = %v after %d calls; want ERANGE after 16", err, *calls)
-		}
-	})
 }
 
 // WalkGetAttr walks and reports attributes from one resolution per name, and
@@ -1153,23 +1136,23 @@ func TestConfinedFIFOMetadataNeverOpens(t *testing.T) {
 		}
 	})
 	within("GetXattr", func() {
-		if _, err := f.GetXattr("user.x"); !errors.Is(err, linux.ENODATA) {
-			t.Errorf("GetXattr = %v, want ENODATA", err)
+		if _, err := f.GetXattr("user.x"); !errors.Is(err, linux.EOPNOTSUPP) {
+			t.Errorf("GetXattr = %v, want EOPNOTSUPP", err)
 		}
 	})
 	within("ListXattrs", func() {
-		if names, err := f.ListXattrs(); err != nil || len(names) != 0 {
-			t.Errorf("ListXattrs = %v, %v; want none", names, err)
+		if names, err := f.ListXattrs(); !errors.Is(err, linux.EOPNOTSUPP) {
+			t.Errorf("ListXattrs = %v, %v; want EOPNOTSUPP", names, err)
 		}
 	})
 	within("SetXattr", func() {
-		if err := f.SetXattr("user.x", []byte("v"), 0); !errors.Is(err, linux.EPERM) {
-			t.Errorf("SetXattr = %v, want EPERM", err)
+		if err := f.SetXattr("user.x", []byte("v"), 0); !errors.Is(err, linux.EOPNOTSUPP) {
+			t.Errorf("SetXattr = %v, want EOPNOTSUPP", err)
 		}
 	})
 	within("RemoveXattr", func() {
-		if err := f.RemoveXattr("user.x"); !errors.Is(err, linux.EPERM) {
-			t.Errorf("RemoveXattr = %v, want EPERM", err)
+		if err := f.RemoveXattr("user.x"); !errors.Is(err, linux.EOPNOTSUPP) {
+			t.Errorf("RemoveXattr = %v, want EOPNOTSUPP", err)
 		}
 	})
 	var st unix.Stat_t
@@ -1467,8 +1450,9 @@ func p9ReaddirBoundedName(i int) string {
 // work is that page's.
 func TestConfinedReaddirPageIsBounded(t *testing.T) {
 	const n = 20000
-	if p9MaxReaddir+11 > 1<<20 || p9MaxReaddir+11 > p9MaxXattr {
-		t.Fatalf("p9MaxReaddir %d and an 11-byte header exceed the 1 MiB msize or the library's limit %d", p9MaxReaddir, p9MaxXattr)
+	const libraryMaximumLength = 4 << 20 // maximumLength, p9/transport.go
+	if p9MaxReaddir+11 > 1<<20 || p9MaxReaddir+11 > libraryMaximumLength {
+		t.Fatalf("p9MaxReaddir %d and an 11-byte header exceed the 1 MiB msize or the library's limit %d", p9MaxReaddir, libraryMaximumLength)
 	}
 	hostDir := p9TempDir(t)
 	big := filepath.Join(hostDir, "big")
@@ -1738,78 +1722,68 @@ func TestConfinedReaddirChangesBetweenPages(t *testing.T) {
 	}
 }
 
-// GetXattr refuses a value larger than the library's limit itself (E2BIG),
-// adding no xattr owner, so that each success is an xattr fid the library
-// makes and the owner count stays exact; a value at the limit succeeds and
-// adds one. ListXattrs measures its list as the library encodes it, and
-// refuses one past the limit the same way. (The kernel caps a value and a
-// list at 64 KiB, so stand-in getxattr and listxattr give the sizes.)
-func TestConfinedXattrLimit(t *testing.T) {
+// WriteAt that stops part way returns the bytes written and no error (the
+// library's Rwrite would carry only the error, and the guest would write the
+// first part again); the error is returned only when nothing was written. A
+// pwrite of zero bytes is EIO when nothing was written; EINTR is retried.
+func TestConfinedWriteAtPartial(t *testing.T) {
 	hostDir := p9TempDir(t)
-	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
+	p := filepath.Join(hostDir, "f")
 	_, root := confinedRoot(t, hostDir, false, 0, 0)
-	prev := p9Getxattr
-	t.Cleanup(func() { p9Getxattr = prev })
+	prev := p9Pwrite
+	t.Cleanup(func() { p9Pwrite = prev })
 	for _, tc := range []struct {
-		size   int
-		err    error
-		owners int
+		name string
+		// step answers pwrite call n (from 1) for b; real writes it to fd.
+		step    func(call int, fd int, b []byte, off int64) (int, error)
+		wantN   int
+		wantErr error
+		host    string
 	}{
-		{p9MaxXattr + 1, linux.E2BIG, 0},
-		{p9MaxXattr, nil, 1},
-	} {
-		size := tc.size
-		p9Getxattr = func(_ string, _ string, dest []byte) (int, error) {
-			if dest == nil {
-				return size, nil
+		{"partial-then-ENOSPC", func(call, fd int, b []byte, off int64) (int, error) {
+			if call == 1 {
+				return unix.Pwrite(fd, b[:3], off)
 			}
-			return len(dest), nil
-		}
-		f := walkConfined(t, root, "f")
-		val, err := f.GetXattr("user.big")
-		if !errors.Is(err, tc.err) || (err == nil && len(val) != size) {
-			t.Errorf("GetXattr of a %d-byte value = %d bytes, %v; want %v", size, len(val), err, tc.err)
-		}
-		f.mu.Lock()
-		owners := f.xattrOwners
-		f.mu.Unlock()
-		if owners != tc.owners {
-			t.Errorf("GetXattr of a %d-byte value left %d xattr owners, want %d", size, owners, tc.owners)
-		}
-	}
-	prevList := p9Listxattr
-	t.Cleanup(func() { p9Listxattr = prevList })
-	for _, tc := range []struct {
-		nameLen int // one name of this length: the encoding is nameLen+1
-		err     error
-		owners  int
-	}{
-		{p9MaxXattr, linux.E2BIG, 0},
-		{p9MaxXattr - 1, nil, 1},
-	} {
-		list := []byte("user." + strings.Repeat("a", tc.nameLen-5) + "\x00")
-		p9Listxattr = func(_ string, dest []byte) (int, error) {
-			if dest == nil {
-				return len(list), nil
+			return 0, unix.ENOSPC
+		}, 3, nil, "abc"},
+		{"ENOSPC-at-once", func(_, _ int, _ []byte, _ int64) (int, error) {
+			return 0, unix.ENOSPC
+		}, 0, linux.ENOSPC, ""},
+		{"partial-then-zero", func(call, fd int, b []byte, off int64) (int, error) {
+			if call == 1 {
+				return unix.Pwrite(fd, b[:2], off)
 			}
-			return copy(dest, list), nil
-		}
-		f := walkConfined(t, root, "f")
-		names, err := f.ListXattrs()
-		if !errors.Is(err, tc.err) || (err == nil && (len(names) != 1 || len(names[0]) != tc.nameLen)) {
-			t.Errorf("ListXattrs of one %d-byte name = %d names, %v; want %v", tc.nameLen, len(names), err, tc.err)
-		}
-		f.mu.Lock()
-		owners := f.xattrOwners
-		f.mu.Unlock()
-		if owners != tc.owners {
-			t.Errorf("ListXattrs of one %d-byte name left %d xattr owners, want %d", tc.nameLen, owners, tc.owners)
-		}
-	}
-	for _, names := range [][]string{nil, {"user.a"}, {"user.a", "user.bc"}} {
-		want := len(strings.Join(names, "\x00") + "\x00")
-		if got := p9XattrListSize(names); got != want {
-			t.Errorf("p9XattrListSize(%q) = %d, want %d (the library's encoding)", names, got, want)
-		}
+			return 0, nil
+		}, 2, nil, "ab"},
+		{"zero-at-once", func(_, _ int, _ []byte, _ int64) (int, error) {
+			return 0, nil
+		}, 0, linux.EIO, ""},
+		{"EINTR-retried", func(call, fd int, b []byte, off int64) (int, error) {
+			if call == 1 {
+				return 0, unix.EINTR
+			}
+			return unix.Pwrite(fd, b, off)
+		}, 6, nil, "abcdef"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeHostFile(t, p, "", 0o644)
+			calls := 0
+			p9Pwrite = func(fd int, b []byte, off int64) (int, error) {
+				calls++
+				return tc.step(calls, fd, b, off)
+			}
+			f := walkConfined(t, root, "f")
+			if _, _, err := f.Open(p9.ReadWrite); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer f.Close()
+			n, err := f.WriteAt([]byte("abcdef"), 0)
+			if n != tc.wantN || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Errorf("WriteAt = %d, %v; want %d, %v", n, err, tc.wantN, tc.wantErr)
+			}
+			if got, _ := os.ReadFile(p); string(got) != tc.host {
+				t.Errorf("host file = %q, want %q", got, tc.host)
+			}
+		})
 	}
 }

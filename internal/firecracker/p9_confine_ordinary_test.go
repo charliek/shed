@@ -5,8 +5,8 @@ package firecracker
 // Controls for the confinement tests (p9_confine_test.go): what a mount does
 // for an ordinary user, through the raw 9P client, in both configurations. A
 // server that kept everything inside the export by refusing ordinary work
-// would fail here. Also the guest's xattr namespaces (F6) and renames racing
-// walks and reads on one export.
+// would fail here. Also the refusal of every extended attribute (F6) and
+// renames racing walks and reads on one export.
 
 import (
 	"errors"
@@ -172,29 +172,34 @@ func ordinaryCases() []ordinaryCase {
 				t.Errorf("%s: owner %d:%d, want %d:%d", label, r.uid, r.gid, uid, gid)
 			}
 		}},
-		{name: "user-xattrs", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
+		// A guest reads and writes no extended attributes on a host
+		// directory: get and list are EINVAL (the library's answer to the
+		// refusal), set and remove EOPNOTSUPP, the host's attributes stay,
+		// and the file itself works as ever.
+		{name: "xattrs-refused", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
 			p := confineFile(t, export, "f", "x")
-			setUserXattr(t, p, "user.probe", "probe")
-			mustP9(t, "host removexattr", unix.Removexattr(p, "user.probe"))
+			setUserXattr(t, p, "user.a", "va")
+			before := recordPath(t, p)
 			f := c.fid()
 			mustWalk(t, c, root, f, "f")
-			wantOK(t, label, "xattr set user.a", c.xattrSet(cloneFid(t, c, f), "user.a", []byte("va")))
-			if got, _ := hostXattr(t, p, "user.a"); got != "va" {
-				t.Errorf("%s: host user.a = %q", label, got)
-			}
+			wantErrno(t, label, "xattr set user.b", c.xattrSet(cloneFid(t, c, f), "user.b", []byte("vb")), syscall.EOPNOTSUPP)
 			v, err := c.xattrGet(f, "user.a")
-			wantOK(t, label, "xattr get user.a", err)
-			if string(v) != "va" {
+			wantErrno(t, label, "xattr get user.a", err, syscall.EINVAL)
+			if len(v) != 0 {
 				t.Errorf("%s: get user.a = %q", label, v)
 			}
 			list, err := c.xattrGet(f, "")
-			wantOK(t, label, "xattr list", err)
-			if !strings.Contains(string(list), "user.a") {
-				t.Errorf("%s: list %q lacks user.a", label, list)
+			wantErrno(t, label, "xattr list", err, syscall.EINVAL)
+			if len(list) != 0 {
+				t.Errorf("%s: list = %q", label, list)
 			}
-			wantOK(t, label, "xattr remove user.a", c.xattrRemove(cloneFid(t, c, f), "user.a"))
-			if _, ok := hostXattr(t, p, "user.a"); ok {
-				t.Errorf("%s: user.a still set", label)
+			wantErrno(t, label, "xattr remove user.a", c.xattrRemove(cloneFid(t, c, f), "user.a"), syscall.EOPNOTSUPP)
+			checkUnchanged(t, label, "export/f", p, before)
+			if _, err := c.lopen(f, oRDONLY); err != nil {
+				t.Fatalf("%s: Tlopen f: %v", label, err)
+			}
+			if data, err := c.read(f, 0, 16); err != nil || string(data) != "x" {
+				t.Errorf("%s: Tread f = %q, %v", label, data, err)
 			}
 		}},
 		{name: "locks", run: func(t *testing.T, label string, c *p9raw, root uint32, export string) {
@@ -294,8 +299,9 @@ func ordinaryCases() []ordinaryCase {
 
 // TestP9Confine_OrdinaryUse: create, write, read, append, truncate, rename
 // (files and directories, across directories), unlink, mkdir, rmdir, symlink
-// and readlink, hard link inside the export, chmod, utimes, chown, user.*
-// xattrs, file locks and a large directory listing all do the ordinary thing.
+// and readlink, hard link inside the export, chmod, utimes, chown, file locks
+// and a large directory listing all do the ordinary thing; extended
+// attributes are refused and leave the file as it was.
 func TestP9Confine_OrdinaryUse(t *testing.T) {
 	for _, m := range p9ConfineModes() {
 		for _, oc := range ordinaryCases() {
@@ -378,52 +384,44 @@ func TestP9Confine_ReaddirOversizedCount(t *testing.T) {
 	}
 }
 
-// F6: a guest may set and remove user.* xattrs only. security.* (file
-// capabilities: privilege for a host user who runs the file), trusted.* and
-// system.* are refused with EOPNOTSUPP, and reads are unchanged.
-func TestP9Confine_F6_GuestXattrWritesUserOnly(t *testing.T) {
-	refused := []string{"security.capability", "security.shedtest", "trusted.shedtest", "system.posix_acl_access"}
+// F6: a guest reads and writes no extended attributes in any namespace:
+// user.*, security.* (file capabilities: privilege for a host user who runs
+// the file), trusted.* and system.* set and remove are EOPNOTSUPP, a get is
+// EINVAL, and the file's own attributes stay as they were.
+func TestP9Confine_F6_GuestXattrsRefused(t *testing.T) {
+	names := []string{"user.ok", "user.probe", "security.capability", "security.shedtest", "trusted.shedtest", "system.posix_acl_access"}
 	for _, m := range p9ConfineModes() {
-		for _, name := range refused {
-			for _, op := range []string{"set", "remove"} {
+		for _, name := range names {
+			for _, op := range []string{"set", "remove", "get"} {
 				t.Run(m.name+"/"+op+"/"+name, func(t *testing.T) {
 					label := fmt.Sprintf("F6 %s %s %s", m.name, op, name)
 					w := newConfineWorld(t)
 					p := confineFile(t, w.export, "f", "x")
+					setUserXattr(t, p, "user.probe", "probe")
 					before := recordPath(t, p)
 					c, root := connectConfine(t, serveConfine(t, w.export, m, false))
 					f := c.fid()
 					mustWalk(t, c, root, f, "f")
 					var err error
-					if op == "set" {
+					want := syscall.EOPNOTSUPP
+					switch op {
+					case "set":
 						err = c.xattrSet(f, name, []byte("\x01\x00\x00\x02"))
-					} else {
+					case "remove":
 						err = c.xattrRemove(f, name)
+					default:
+						var v []byte
+						v, err = c.xattrGet(f, name)
+						want = syscall.EINVAL
+						if len(v) != 0 {
+							t.Errorf("%s: get = %q", label, v)
+						}
 					}
-					wantErrno(t, label, "xattr "+op, err, syscall.EOPNOTSUPP)
+					wantErrno(t, label, "xattr "+op, err, want)
 					checkUnchanged(t, label, "export/f", p, before)
 				})
 			}
 		}
-		t.Run(m.name+"/user-allowed", func(t *testing.T) {
-			label := fmt.Sprintf("F6 %s user", m.name)
-			w := newConfineWorld(t)
-			p := confineFile(t, w.export, "f", "x")
-			setUserXattr(t, p, "user.probe", "probe")
-			c, root := connectConfine(t, serveConfine(t, w.export, m, false))
-			f := c.fid()
-			mustWalk(t, c, root, f, "f")
-			wantOK(t, label, "xattr set user.ok", c.xattrSet(cloneFid(t, c, f), "user.ok", []byte("fine")))
-			if got, _ := hostXattr(t, p, "user.ok"); got != "fine" {
-				t.Errorf("%s: user.ok = %q", label, got)
-			}
-			wantOK(t, label, "xattr remove user.probe", c.xattrRemove(cloneFid(t, c, f), "user.probe"))
-			v, err := c.xattrGet(f, "user.ok")
-			wantOK(t, label, "xattr get user.ok", err)
-			if string(v) != "fine" {
-				t.Errorf("%s: get user.ok = %q", label, v)
-			}
-		})
 	}
 }
 
@@ -438,8 +436,12 @@ func TestP9Confine_F6_GuestXattrWritesUserOnly(t *testing.T) {
 // or EINVAL from the library for a deleted fid), so every few renames each
 // mover hands the reader the entry's current place and waits while it reads
 // it there (it must succeed) before moving on; the other mover keeps going
-// meanwhile. All three start together. Reads must succeed for both the file
-// and the directory's file, or the test proves nothing.
+// meanwhile. All three start together. What is asserted: every rename
+// succeeds, every hand-off read succeeds with the right content (so at least
+// one read of the file and one of the directory's file), no read returns
+// anything else, and nothing outside the export or in it changes. Racing
+// reads are counted and logged, not required: whether any succeeds depends
+// on the scheduler.
 //
 // Every rename here moves an entry between two DIFFERENT directories. A
 // rename within one directory, racing a clunk that drops the last reference
@@ -584,12 +586,17 @@ func TestP9Confine_ConcurrentRenamesAndReads(t *testing.T) {
 			checkTreeUnchanged(t, label, "outside/", w.outside, outside)
 			// The export still holds exactly its two files.
 			var found []string
-			_ = filepath.Walk(w.export, func(p string, fi os.FileInfo, err error) error {
-				if err == nil && fi.Mode().IsRegular() {
+			if err := filepath.Walk(w.export, func(p string, fi os.FileInfo, err error) error {
+				if err != nil {
+					return err
+				}
+				if fi.Mode().IsRegular() {
 					found = append(found, hostContent(t, p))
 				}
 				return nil
-			})
+			}); err != nil {
+				t.Fatalf("%s: walk the export: %v", label, err)
+			}
 			sort.Strings(found)
 			if strings.Join(found, "") != "dir-content\nfile-content\n" {
 				t.Errorf("%s: the export's files are now %q", label, found)
@@ -791,13 +798,11 @@ func openFDs(t *testing.T) int {
 }
 
 // A Txattrwalk sent on an OPEN fid (the Linux client sends getxattr on the
-// inode's open fid when its dentry has none: fs/9p/fid.c v9fs_fid_find) makes
-// an xattr fid sharing that fid's File. Clunking the xattr fid must not close
-// the open fid's descriptor: reads and writes through the open fid go on.
-// The descriptor is released once, after the last of the fids sharing it is
-// clunked, in either order. Both the value (a name) and the list ("") take
-// that path. A failing Txattrwalk (a missing name) makes no xattr fid and
-// takes no share: the descriptor still goes with the last clunk.
+// inode's open fid when its dentry has none: fs/9p/fid.c v9fs_fid_find) is
+// refused (EINVAL) and makes no xattr fid (a Tclunk of its number is EBADF),
+// so nothing shares the open fid's File: reads and writes through the open
+// fid go on after any number of refusals, for a value (a name) and the list
+// (""), and the descriptor goes with the open fid's own clunk.
 func TestP9Confine_XattrwalkOnOpenFid(t *testing.T) {
 	for _, m := range p9ConfineModes() {
 		for _, attr := range []string{"user.a", ""} {
@@ -816,61 +821,93 @@ func TestP9Confine_XattrwalkOnOpenFid(t *testing.T) {
 					t.Fatalf("%s: %d descriptors after Tlopen, want %d", label, n, base+1)
 				}
 
-				// xattr fid made and clunked while f stays open.
-				v, err := c.xattrGet(f, attr)
-				mustP9(t, "Txattrwalk+Tread+Tclunk on the open fid", err)
-				if attr != "" && string(v) != "va" {
-					t.Errorf("%s: value %q, want va", label, v)
+				content := "0123456789"
+				for i := 0; i < 10; i++ {
+					x := c.fid()
+					if _, err := c.xattrwalk(f, x, attr); !errors.Is(err, syscall.EINVAL) {
+						t.Fatalf("%s: Txattrwalk %d on the open fid = %v, want EINVAL", label, i, describeP9Err(err))
+					}
+					if err := c.clunk(x); !errors.Is(err, syscall.EBADF) {
+						t.Errorf("%s: Tclunk of the refused xattr fid %d = %v, want EBADF (no fid made)", label, i, describeP9Err(err))
+					}
+					data, err := c.read(f, 0, 64)
+					if err != nil || string(data) != content {
+						t.Fatalf("%s: Tread through the open fid after refusal %d = %q, %v; want %q", label, i, data, err, content)
+					}
+					add := string(rune('a' + i))
+					if _, err := c.write(f, uint64(len(content)), []byte(add)); err != nil {
+						t.Fatalf("%s: Twrite through the open fid after refusal %d: %v", label, i, err)
+					}
+					content += add
+					if n := openFDs(t); n != base+1 {
+						t.Errorf("%s: %d descriptors with f open after refusal %d, want %d", label, n, i, base+1)
+					}
 				}
-				data, err := c.read(f, 0, 64)
-				if err != nil || string(data) != "0123456789" {
-					t.Fatalf("%s: Tread through the open fid after the xattr fid's clunk = %q, %v; want its content", label, data, err)
+				if got := hostContent(t, p); got != content {
+					t.Errorf("%s: host f = %q, want %q", label, got, content)
 				}
-				if _, err := c.write(f, 10, []byte("ab")); err != nil {
-					t.Fatalf("%s: Twrite through the open fid after the xattr fid's clunk: %v", label, err)
-				}
-				if data, err := c.read(f, 0, 64); err != nil || string(data) != "0123456789ab" {
-					t.Errorf("%s: Tread after the write = %q, %v", label, data, err)
-				}
-				if n := openFDs(t); n != base+1 {
-					t.Errorf("%s: %d descriptors with f open, want %d", label, n, base+1)
-				}
-
-				// A missing name fails (the library answers every failed
-				// Txattrwalk EINVAL), makes no xattr fid, and f's
-				// descriptor neither goes nor gains an owner.
-				if v, err := c.xattrGet(f, "user.missing"); !errors.Is(err, syscall.EINVAL) {
-					t.Errorf("%s: xattr get of a missing name on the open fid = %q, %v; want EINVAL", label, v, err)
-				}
-				if data, err := c.read(f, 0, 64); err != nil || string(data) != "0123456789ab" {
-					t.Errorf("%s: Tread after the failed Txattrwalk = %q, %v", label, data, err)
-				}
-				if n := openFDs(t); n != base+1 {
-					t.Errorf("%s: %d descriptors after the failed Txattrwalk, want %d", label, n, base+1)
-				}
-
-				// Twice more, the open fid clunked first this time: the
-				// descriptor stays until the last xattr fid goes.
-				x1, x2 := c.fid(), c.fid()
-				if _, err := c.xattrwalk(f, x1, attr); err != nil {
-					t.Fatalf("%s: Txattrwalk x1: %v", label, err)
-				}
-				if _, err := c.xattrwalk(f, x2, attr); err != nil {
-					t.Fatalf("%s: Txattrwalk x2: %v", label, err)
+				if got, _ := hostXattr(t, p, "user.a"); got != "va" {
+					t.Errorf("%s: host user.a = %q, want va", label, got)
 				}
 				mustP9(t, "Tclunk f", c.clunk(f))
-				if n := openFDs(t); n != base+1 {
-					t.Errorf("%s: %d descriptors after f's clunk with two xattr fids live, want %d", label, n, base+1)
-				}
-				mustP9(t, "Tclunk x1", c.clunk(x1))
-				if n := openFDs(t); n != base+1 {
-					t.Errorf("%s: %d descriptors after x1's clunk with x2 live, want %d", label, n, base+1)
-				}
-				mustP9(t, "Tclunk x2", c.clunk(x2))
 				if n := openFDs(t); n != base {
-					t.Errorf("%s: %d descriptors after the last clunk, want %d (the open descriptor leaked)", label, n, base)
+					t.Errorf("%s: %d descriptors after f's clunk, want %d (the open descriptor leaked)", label, n, base)
 				}
 			})
 		}
+	}
+}
+
+// A directory fid stays whole after many refused Txattrwalks of its
+// children (each child walked from it, refused, clunked): it still walks,
+// opens and lists, an open clone of it still lists, and it still follows a
+// rename of the directory. Had a Txattrwalk made an xattr fid, each one's
+// clunk would have dropped a reference the parent fid never gave
+// (p9/handlers.go txattrwalk), closing it and taking it out of the path
+// tree, so the rename would no longer reach it.
+func TestP9Confine_ParentFidSurvivesRefusedXattrwalks(t *testing.T) {
+	const n = 100
+	for _, m := range p9ConfineModes() {
+		t.Run(m.name, func(t *testing.T) {
+			label := fmt.Sprintf("parent fid %s", m.name)
+			w := newConfineWorld(t)
+			confineFile(t, w.export, "d/f", "inside-f\n")
+			c, root := connectConfine(t, serveConfine(t, w.export, m, false))
+			d := c.fid()
+			mustWalk(t, c, root, d, "d")
+			dOpen := cloneFid(t, c, d)
+			if _, err := c.lopen(dOpen, oRDONLY); err != nil {
+				t.Fatalf("%s: Tlopen d: %v", label, err)
+			}
+			for i := 0; i < n; i++ {
+				child := c.fid()
+				mustWalk(t, c, d, child, "f")
+				name := ""
+				if i%2 == 1 {
+					name = "user.x"
+				}
+				if _, err := c.xattrwalk(child, c.fid(), name); !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("%s: Txattrwalk %d of a child = %v, want EINVAL", label, i, describeP9Err(err))
+				}
+				mustP9(t, "Tclunk child", c.clunk(child))
+			}
+			if _, err := c.getattr(d, p9GetAttrAll); err != nil {
+				t.Errorf("%s: Tgetattr d after %d refused Txattrwalks: %v", label, n, err)
+			}
+			if names, err := c.readdirNames(dOpen); err != nil || !containsAll(names, "f") {
+				t.Errorf("%s: Treaddir of the open d = %v, %v", label, names, err)
+			}
+			mustP9(t, "Trenameat d -> d2", c.renameat(root, "d", root, "d2"))
+			data, err := readThrough(c, d, "f")
+			if err != nil || string(data) != "inside-f\n" {
+				t.Errorf("%s: reading f through d after the rename = %q, %v; want inside-f (d follows the rename)", label, data, describeP9Err(err))
+			}
+			dl := cloneFid(t, c, d)
+			if _, err := c.lopen(dl, oRDONLY); err != nil {
+				t.Errorf("%s: Tlopen d after the rename: %v", label, err)
+			} else if names, err := c.readdirNames(dl); err != nil || !containsAll(names, "f") {
+				t.Errorf("%s: Treaddir d after the rename = %v, %v", label, names, err)
+			}
+		})
 	}
 }

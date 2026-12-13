@@ -1277,10 +1277,17 @@ runs as root. Each server is held to one directory:
 - **A read-only mount is enforced by the host.** With `readonly: true` on a
   server mount, every change answers `EROFS`, whatever the guest's mount
   options say.
-- **A guest may set or remove only `user.*` extended attributes** on files in a
-  host directory. `security.*`, `trusted.*` and `system.*` are refused, so
-  `setcap` on a file in a mounted directory does not work. Reading attributes is
-  unchanged.
+- **Host directories carry no extended attributes from a guest.** Reading,
+  listing, setting and removing them are all refused, in every namespace
+  (`user.*`, `security.*`, `trusted.*`, `system.*`), so `getfattr`, `setfattr`,
+  `setcap`, `cp --preserve=xattr` and `rsync -X` report errors on files in a
+  host directory. The reason is a defect in the 9P library's extended-attribute
+  handling: each attribute read made a handle that, when closed, released a
+  reference it never held on its parent directory's handle, so repeated reads
+  could close a directory the guest still had open and detach it from rename
+  tracking. Refusing every attribute call means no such handle is ever made.
+  This may be reopened once the library is fixed. Files without extended
+  attributes behave as before.
 - **Linux 5.6 or newer is required** (`openat2`). Without it no host directory
   or server mount is served and `shed-server doctor` reports `openat2` as
   `FAIL`. A project directory then fails create and start with an error saying

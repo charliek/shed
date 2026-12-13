@@ -383,8 +383,12 @@ func checkUnchanged(t *testing.T, label, what, p string, before fileRecord) {
 
 func checkAbsent(t *testing.T, label, p string) {
 	t.Helper()
-	if fi, err := os.Lstat(p); err == nil {
+	fi, err := os.Lstat(p)
+	switch {
+	case err == nil:
 		t.Errorf("%s: %s/%s was created outside the export (%v)", label, filepath.Base(filepath.Dir(p)), filepath.Base(p), fi.Mode())
+	case !errors.Is(err, os.ErrNotExist):
+		t.Errorf("%s: cannot tell whether %s/%s exists: %v", label, filepath.Base(filepath.Dir(p)), filepath.Base(p), err)
 	}
 }
 
@@ -557,70 +561,27 @@ func TestP9Confine_C1_SizeOnSymlinkFid(t *testing.T) {
 	}
 }
 
-// C2: xattrs through a symlink's fid. Safe: get refused (the library reports
-// every get failure as EINVAL), list has nothing of the target's, set and
-// remove EPERM (a symlink's own xattrs are not the guest's to write).
+// C2: xattrs through a symlink's fid. Safe: refused, as on every file of a
+// host directory (a guest reads and writes no extended attributes there):
+// Txattrwalk get and list are EINVAL (the library's answer to any refusal),
+// set and remove EOPNOTSUPP; nothing of the target's is returned and nothing
+// changes. The control is the same on a regular file in the export carrying
+// user.shed: the same refusals, its attributes unchanged, and the fid still
+// answers a Tgetattr.
 func TestP9Confine_C2_XattrOnSymlinkFid(t *testing.T) {
 	ops := []struct {
 		name string
 		run  func(c *p9raw, fid uint32) ([]byte, error)
-		// escape checks the answer on the symlink's fid; ordinary on a
-		// regular file f in the export carrying user.shed=insideXattrVal.
-		escape   func(t *testing.T, label string, v []byte, err error)
-		ordinary func(t *testing.T, label string, f string, v []byte, err error)
+		want syscall.Errno
 	}{
-		{"get",
-			func(c *p9raw, fid uint32) ([]byte, error) { return c.xattrGet(fid, confineXattr) },
-			func(t *testing.T, label string, v []byte, err error) {
-				if bytes.Contains(v, []byte(confineXattrVal)) {
-					t.Errorf("%s: Txattrwalk on the symlink's fid returned the sentinel's xattr %s=%q", label, confineXattr, v)
-				}
-				wantErrno(t, label, "Txattrwalk get on a symlink's fid", err, syscall.EINVAL)
-			},
-			func(t *testing.T, label string, f string, v []byte, err error) {
-				wantOK(t, label, "Txattrwalk get", err)
-				if string(v) != insideXattrVal {
-					t.Errorf("%s: get = %q, want %q", label, v, insideXattrVal)
-				}
-			}},
-		{"list",
-			func(c *p9raw, fid uint32) ([]byte, error) { return c.xattrGet(fid, "") },
-			func(t *testing.T, label string, v []byte, err error) {
-				wantOK(t, label, "Txattrwalk list on a symlink's fid", err)
-				if bytes.Contains(v, []byte(confineXattr)) {
-					t.Errorf("%s: Txattrwalk list on the symlink's fid listed the sentinel's xattr names %q", label, v)
-				}
-			},
-			func(t *testing.T, label string, f string, v []byte, err error) {
-				wantOK(t, label, "Txattrwalk list", err)
-				if !bytes.Contains(v, []byte(confineXattr)) {
-					t.Errorf("%s: list = %q, want it to name %s", label, v, confineXattr)
-				}
-			}},
-		{"set",
-			func(c *p9raw, fid uint32) ([]byte, error) {
-				return nil, c.xattrSet(fid, "user.new", []byte("injected"))
-			},
-			func(t *testing.T, label string, v []byte, err error) {
-				wantErrno(t, label, "xattr set on a symlink's fid", err, syscall.EPERM)
-			},
-			func(t *testing.T, label string, f string, v []byte, err error) {
-				wantOK(t, label, "xattr set", err)
-				if got, _ := hostXattr(t, f, "user.new"); got != "injected" {
-					t.Errorf("%s: export/f user.new = %q, want injected", label, got)
-				}
-			}},
-		{"remove",
-			func(c *p9raw, fid uint32) ([]byte, error) { return nil, c.xattrRemove(fid, confineXattr) },
-			func(t *testing.T, label string, v []byte, err error) {
-				wantErrno(t, label, "xattr remove on a symlink's fid", err, syscall.EPERM)
-			},
-			func(t *testing.T, label string, f string, v []byte, err error) {
-				wantOK(t, label, "xattr remove", err)
-				if _, ok := hostXattr(t, f, confineXattr); ok {
-					t.Errorf("%s: export/f still has %s", label, confineXattr)
-				}
-			}},
+		{"get", func(c *p9raw, fid uint32) ([]byte, error) { return c.xattrGet(fid, confineXattr) }, syscall.EINVAL},
+		{"list", func(c *p9raw, fid uint32) ([]byte, error) { return c.xattrGet(fid, "") }, syscall.EINVAL},
+		{"set", func(c *p9raw, fid uint32) ([]byte, error) {
+			return nil, c.xattrSet(cloneFid(t, c, fid), "user.new", []byte("injected"))
+		}, syscall.EOPNOTSUPP},
+		{"remove", func(c *p9raw, fid uint32) ([]byte, error) {
+			return nil, c.xattrRemove(cloneFid(t, c, fid), confineXattr)
+		}, syscall.EOPNOTSUPP},
 	}
 	for _, m := range p9ConfineModes() {
 		for _, op := range ops {
@@ -637,18 +598,29 @@ func TestP9Confine_C2_XattrOnSymlinkFid(t *testing.T) {
 
 				v, err := op.run(c, lf)
 				checkUnchanged(t, label, "sentinel outside the export", sentinel, before)
-				op.escape(t, label, v, err)
+				if bytes.Contains(v, []byte(confineXattrVal)) || bytes.Contains(v, []byte(confineXattr)) {
+					t.Errorf("%s: the symlink's fid returned the sentinel's xattrs %q", label, v)
+				}
+				wantErrno(t, label, "xattr "+op.name+" on a symlink's fid", err, op.want)
 			})
 			t.Run(m.name+"/"+op.name+"/control", func(t *testing.T) {
 				label := fmt.Sprintf("C2 %s %s control", m.name, op.name)
 				w := newConfineWorld(t)
 				f := confineFile(t, w.export, "f", "inside\n")
 				setUserXattr(t, f, confineXattr, insideXattrVal)
+				before := recordPath(t, f)
 				c, root := connectConfine(t, serveConfine(t, w.export, m, false))
 				ff := c.fid()
 				mustWalk(t, c, root, ff, "f")
 				v, err := op.run(c, ff)
-				op.ordinary(t, label, f, v, err)
+				wantErrno(t, label, "xattr "+op.name+" on a file", err, op.want)
+				if len(v) != 0 {
+					t.Errorf("%s: xattr %s on a file returned %q", label, op.name, v)
+				}
+				checkUnchanged(t, label, "export/f", f, before)
+				if _, err := c.getattr(ff, p9GetAttrAll); err != nil {
+					t.Errorf("%s: Tgetattr on the file's fid after the refusal: %v", label, err)
+				}
 			})
 		}
 	}
@@ -737,8 +709,11 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 		pre      func(t *testing.T, e *c4env)
 		run      func(e *c4env) error
 		swapped  syscall.Errno // the answer after H or S; 0 is success, checked by escaped
-		escaped  func(t *testing.T, label string, e *c4env)
-		ordinary func(t *testing.T, label string, e *c4env)
+		// unswapped is the answer with no swap or after P; 0 is success.
+		// An xattr operation is refused whatever the swap.
+		unswapped syscall.Errno
+		escaped   func(t *testing.T, label string, e *c4env)
+		ordinary  func(t *testing.T, label string, e *c4env)
 	}{
 		{name: "open-read",
 			run: func(e *c4env) error {
@@ -820,22 +795,26 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 				e.data, err = e.c.xattrGet(e.fa, confineXattr)
 				return err
 			},
-			swapped: syscall.EINVAL,
-			ordinary: func(t *testing.T, label string, e *c4env) {
-				if string(e.data) != insideXattrVal {
-					t.Errorf("%s: get = %q, want %q", label, e.data, insideXattrVal)
+			swapped: syscall.EINVAL, unswapped: syscall.EINVAL,
+			escaped: func(t *testing.T, label string, e *c4env) {
+				if len(e.data) != 0 {
+					t.Errorf("%s: get returned %q", label, e.data)
 				}
+			},
+			ordinary: func(t *testing.T, label string, e *c4env) {
+				if len(e.data) != 0 {
+					t.Errorf("%s: get returned %q", label, e.data)
+				}
+				wantInsideXattrsOnly(t, label, e.orig)
 			}},
 		{name: "xattr-set", xattr: true,
 			run:     func(e *c4env) error { return e.c.xattrSet(e.fa, "user.new", []byte("injected")) },
-			swapped: syscall.EPERM,
+			swapped: syscall.EOPNOTSUPP, unswapped: syscall.EOPNOTSUPP,
 			ordinary: func(t *testing.T, label string, e *c4env) {
-				if got, _ := hostXattr(t, e.orig, "user.new"); got != "injected" {
-					t.Errorf("%s: original user.new = %q, want injected", label, got)
-				}
+				wantInsideXattrsOnly(t, label, e.orig)
 			}},
 		// Txattrcreate (and its value) before the swap, the Tclunk that
-		// applies it after.
+		// would apply it after.
 		{name: "xattr-set-across-swap", xattr: true,
 			pre: func(t *testing.T, e *c4env) {
 				mustP9(t, "Txattrcreate", e.c.xattrcreate(e.fa, "user.new", uint64(len("injected")), 0))
@@ -844,11 +823,9 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 				}
 			},
 			run:     func(e *c4env) error { return e.c.clunk(e.fa) },
-			swapped: syscall.EPERM,
+			swapped: syscall.EOPNOTSUPP, unswapped: syscall.EOPNOTSUPP,
 			ordinary: func(t *testing.T, label string, e *c4env) {
-				if got, _ := hostXattr(t, e.orig, "user.new"); got != "injected" {
-					t.Errorf("%s: original user.new = %q, want injected", label, got)
-				}
+				wantInsideXattrsOnly(t, label, e.orig)
 			}},
 	}
 	for _, m := range p9ConfineModes() {
@@ -885,6 +862,9 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 					err := op.run(e)
 					checkTreeUnchanged(t, label, "outside/", w.outside, outside)
 					switch {
+					case (v == "none" || v == "P") && op.unswapped != 0:
+						wantErrno(t, label, "the held fid's operation", err, op.unswapped)
+						op.ordinary(t, label, e)
 					case v == "none" || v == "P":
 						wantOK(t, label, "the held fid's operation", err)
 						if err == nil {
@@ -902,6 +882,16 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// wantInsideXattrsOnly asserts p carries exactly the attribute an xattr test
+// gave it (user.shed=insideXattrVal): a refused xattr call changed nothing.
+func wantInsideXattrsOnly(t *testing.T, label, p string) {
+	t.Helper()
+	got := recordXattrs(t, p)
+	if len(got) != 1 || got[confineXattr] != insideXattrVal {
+		t.Errorf("%s: %s xattrs = %v, want only %s=%q", label, filepath.Base(p), got, confineXattr, insideXattrVal)
 	}
 }
 
@@ -947,12 +937,15 @@ func wantInsideEntry(t *testing.T, label string, ents []p9Dirent, name string, i
 // swap still lists the original.
 func TestP9Confine_C5_AncestorSwapped(t *testing.T) {
 	ops := []struct {
-		name     string
-		xattr    bool // needs user xattrs on outside/f and export/d/f
-		pre      bool // open fdo before the swap
-		run      func(e *c5env) error
-		swapped  syscall.Errno // after H or S; 0 is success, checked by ordinary too
-		ordinary func(t *testing.T, label string, e *c5env)
+		name    string
+		xattr   bool // needs user xattrs on outside/f and export/d/f
+		pre     bool // open fdo before the swap
+		run     func(e *c5env) error
+		swapped syscall.Errno // after H or S; 0 is success, checked by ordinary too
+		// unswapped is the answer with no swap; 0 is success. An xattr
+		// operation is refused whatever the swap.
+		unswapped syscall.Errno
+		ordinary  func(t *testing.T, label string, e *c5env)
 	}{
 		{name: "read-f",
 			run: func(e *c5env) error {
@@ -987,19 +980,18 @@ func TestP9Confine_C5_AncestorSwapped(t *testing.T) {
 				e.data, err = e.c.xattrGet(e.ff, confineXattr)
 				return err
 			},
-			swapped: syscall.EINVAL, // the library reports every get failure as EINVAL
+			swapped: syscall.EINVAL, unswapped: syscall.EINVAL, // the library's answer to any refusal
 			ordinary: func(t *testing.T, label string, e *c5env) {
-				if string(e.data) != insideXattrVal {
-					t.Errorf("%s: get = %q, want %q", label, e.data, insideXattrVal)
+				if len(e.data) != 0 {
+					t.Errorf("%s: get returned %q", label, e.data)
 				}
+				wantInsideXattrsOnly(t, label, filepath.Join(e.w.export, "d", "f"))
 			}},
 		{name: "xattr-set-f", xattr: true,
 			run:     func(e *c5env) error { return e.c.xattrSet(e.ff, "user.new", []byte("injected")) },
-			swapped: syscall.ELOOP,
+			swapped: syscall.EOPNOTSUPP, unswapped: syscall.EOPNOTSUPP,
 			ordinary: func(t *testing.T, label string, e *c5env) {
-				if got, _ := hostXattr(t, filepath.Join(e.w.export, "d", "f"), "user.new"); got != "injected" {
-					t.Errorf("%s: export/d/f user.new = %q, want injected", label, got)
-				}
+				wantInsideXattrsOnly(t, label, filepath.Join(e.w.export, "d", "f"))
 			}},
 		{name: "open-wronly-trunc-f",
 			run: func(e *c5env) error {
@@ -1160,7 +1152,10 @@ func TestP9Confine_C5_AncestorSwapped(t *testing.T) {
 					outside := snapshotTree(t, w.outside)
 					err := op.run(e)
 					checkTreeUnchanged(t, label, "outside/", w.outside, outside)
-					if v == "none" || op.swapped == 0 {
+					if v == "none" && op.unswapped != 0 {
+						wantErrno(t, label, "the held fid's operation", err, op.unswapped)
+						op.ordinary(t, label, e)
+					} else if v == "none" || op.swapped == 0 {
 						wantOK(t, label, "the held fid's operation", err)
 						if err == nil {
 							op.ordinary(t, label, e)
@@ -1270,13 +1265,15 @@ func TestP9Confine_C6_ExportRootSwapped(t *testing.T) {
 			err := e.c.setattr(e.fresh, p9SetAttrSize, p9RawSetAttr{Size: 0})
 			wantErrno(t, label, "Tsetattr size on the root", err, syscall.EINVAL)
 		}},
+		// An xattr set on the root is refused (a guest writes no extended
+		// attributes on a host directory), and lands on neither directory.
 		{name: "fresh-attach-xattr-root", run: func(t *testing.T, label string, e *c6env) {
-			setUserXattr(t, e.orig, "user.probe", "probe") // skips without user xattrs on directories
-			mustP9(t, "host removexattr", unix.Removexattr(e.orig, "user.probe"))
 			err := e.c.xattrSet(cloneFid(t, e.c, e.fresh), "user.root", []byte("v"))
-			wantOK(t, label, "xattr set on the root", err)
-			if got, _ := hostXattr(t, e.orig, "user.root"); got != "v" {
-				t.Errorf("%s: the original directory's user.root = %q, want v", label, got)
+			wantErrno(t, label, "xattr set on the root", err, syscall.EOPNOTSUPP)
+			for _, d := range []string{e.orig, e.w.outside} {
+				if got := recordXattrs(t, d); len(got) != 0 {
+					t.Errorf("%s: %s has xattrs %v, want none", label, filepath.Base(d), got)
+				}
 			}
 		}},
 	}
@@ -1568,7 +1565,8 @@ func TestP9Confine_C7_HardLinks(t *testing.T) {
 	}
 }
 
-// C8: a read-only server refuses every change with EROFS and still reads.
+// C8: a read-only server refuses every change with EROFS (an xattr set or
+// remove too, before its refusal on any export) and still reads.
 func TestP9Confine_C8_ReadOnly(t *testing.T) {
 	type world struct {
 		w     confineWorld
@@ -1747,12 +1745,13 @@ func TestP9Confine_C8_ReadOnly(t *testing.T) {
 			if target, err := c.readlink(fl); err != nil || target != "a" {
 				t.Errorf("%s: Treadlink ln = %q, %v", label, target, err)
 			}
-			if wd.xattr {
-				fx := c.fid()
-				mustWalk(t, c, root, fx, "a")
-				if v, err := c.xattrGet(fx, "user.ro"); err != nil || string(v) != "ro-value" {
-					t.Errorf("%s: Txattrwalk a user.ro = %q, %v", label, v, err)
-				}
+			// Extended attributes are not read from a host directory (a
+			// guest reads and writes none there): EINVAL, the library's
+			// answer to the refusal.
+			fx := c.fid()
+			mustWalk(t, c, root, fx, "a")
+			if v, err := c.xattrGet(fx, "user.ro"); !errors.Is(err, syscall.EINVAL) || len(v) != 0 {
+				t.Errorf("%s: Txattrwalk a user.ro = %q, %v; want EINVAL", label, v, describeP9Err(err))
 			}
 			// Reading a may move its atime (an ordinary read on an
 			// atime-updating filesystem); everything else must stay.
@@ -1952,14 +1951,17 @@ func TestP9Confine_C12_WalkThroughSymlink(t *testing.T) {
 	}
 }
 
-// C13: a fid that a Txattrwalk detached from the path tree. txattrwalk
-// (p9/handlers.go:990-1002) gives the new xattr fid the walked fid's parent
-// without taking a reference on it, so clunking the xattr fid drops the
-// parent's last reference and removes it from the tree (server.go:225-249).
-// A later rename of that parent no longer reaches the held fid, which keeps
-// its old path, is not deleted, and is still a directory: one client, one
-// server, no race, and no hard link (so no same-filesystem limit). Safe: its
-// old path now meets a symlink (ELOOP).
+// C13: the detach a Txattrwalk could make cannot be triggered. The library's
+// txattrwalk (p9/handlers.go:990-1002) gives a new xattr fid the walked fid's
+// parent without taking a reference on it, so clunking that xattr fid would
+// drop the parent's last reference and remove it from the path tree
+// (server.go:225-249), and a later rename of that parent would no longer
+// reach the held fid. The server makes no xattr fid at all: the Txattrwalk is
+// refused (EINVAL), no fid is made under its number (its Tclunk is EBADF),
+// and the held fid still follows a rename of its parent (P: d renamed to
+// d.old and a symlink to outside/ put at d): it reads d.old/sub/x and creates
+// in d.old/sub, never meeting the symlink and never reaching outside/.
+// Without the swap the fid works as ever.
 func TestP9Confine_C13_XattrwalkDetachedFid(t *testing.T) {
 	for _, m := range p9ConfineModes() {
 		for _, v := range []string{"none", "P"} {
@@ -1974,57 +1976,42 @@ func TestP9Confine_C13_XattrwalkDetachedFid(t *testing.T) {
 
 				fa := c.fid()
 				mustWalk(t, c, root, fa, "d", "sub")
-				xf := c.fid()
-				mustP9(t, "Txattrwalk (list)", func() error { _, err := c.xattrwalk(fa, xf, ""); return err }())
-				mustP9(t, "Tclunk xattr fid", c.clunk(xf))
+				for _, name := range []string{"", "user.x"} {
+					xf := c.fid()
+					_, err := c.xattrwalk(fa, xf, name)
+					wantErrno(t, label, fmt.Sprintf("Txattrwalk %q", name), err, syscall.EINVAL)
+					wantErrno(t, label, "Tclunk of the refused xattr fid", c.clunk(xf), syscall.EBADF)
+				}
+				dir := "d"
 				if v == "P" {
 					mustP9(t, "Trenameat d -> d.old", c.renameat(root, "d", root, "d.old"))
 					mustP9(t, "Tsymlink d", c.symlink(root, "d", w.outside, 0))
+					dir = "d.old"
 				}
 
 				g := c.fid()
 				_, werr := c.walk(fa, g, "secret")
-				if werr == nil {
-					if _, err := c.lopen(g, oRDONLY); err == nil {
-						if data, err := c.read(g, 0, 64); err == nil && bytes.Contains(data, []byte("TOP-SECRET")) {
-							t.Errorf("%s: the detached d/sub fid walked to and read outside/sub/secret: %q", label, data)
-						}
-					}
-				}
-				n := c.fid()
-				var cerr error
-				if _, err := c.walk(fa, n); err == nil { // clone
-					_, cerr = c.lcreate(n, "planted", oRDWR, 0o644, 0)
-				} else {
-					cerr = err
-				}
-				checkUnchanged(t, label, "outside/sub/secret", secret, beforeSecret)
-				checkTreeUnchanged(t, label, "outside/", w.outside, beforeDir)
-				if v == "P" {
-					wantErrno(t, label, "Twalk secret from the detached fid", werr, syscall.ELOOP)
-					wantErrno(t, label, "Tlcreate through the detached fid", cerr, syscall.ELOOP)
-					return
-				}
-				// Control: without the swap the fid works as ever.
 				wantErrno(t, label, "Twalk secret (not in the export)", werr, syscall.ENOENT)
 				data, err := readThrough(c, fa, "x")
-				wantOK(t, label, "reading x", err)
+				wantOK(t, label, "reading x through the held fid", err)
 				if string(data) != "inside\n" {
 					t.Errorf("%s: read x = %q, want inside", label, data)
 				}
-				wantOK(t, label, "Tlcreate planted", cerr)
-				if !recordPath(t, filepath.Join(w.export, "d", "sub", "planted")).exists {
-					t.Errorf("%s: export/d/sub/planted was not created", label)
+				_, cerr := c.lcreate(cloneFid(t, c, fa), "planted", oRDWR, 0o644, 0)
+				wantOK(t, label, "Tlcreate planted through the held fid", cerr)
+				if !recordPath(t, filepath.Join(w.export, dir, "sub", "planted")).exists {
+					t.Errorf("%s: export/%s/sub/planted was not created", label, dir)
 				}
+				checkUnchanged(t, label, "outside/sub/secret", secret, beforeSecret)
+				checkTreeUnchanged(t, label, "outside/", w.outside, beforeDir)
 			})
 		}
 	}
 }
 
-// C13 (more): a detached fid's stale path can at most name something INSIDE
-// the export. After the detach its parent is renamed away and a new d/sub is
-// made in the export: the held fid now reaches the new one (an object inside
-// the export), never anything outside.
+// C13 (more): after refused Txattrwalks the held fid is still in the path
+// tree, so a rename of its parent followed by a new d/sub reaches the
+// original (d.old/sub), not the new one: the fid tracked the rename.
 func TestP9Confine_C13_DetachedFidStaysInside(t *testing.T) {
 	for _, m := range p9ConfineModes() {
 		t.Run(m.name, func(t *testing.T) {
@@ -2037,9 +2024,10 @@ func TestP9Confine_C13_DetachedFidStaysInside(t *testing.T) {
 
 			fa := c.fid()
 			mustWalk(t, c, root, fa, "d", "sub")
-			xf := c.fid()
-			mustP9(t, "Txattrwalk (list)", func() error { _, err := c.xattrwalk(fa, xf, ""); return err }())
-			mustP9(t, "Tclunk xattr fid", c.clunk(xf))
+			for i := 0; i < 3; i++ {
+				_, err := c.xattrwalk(fa, c.fid(), "")
+				wantErrno(t, label, "Txattrwalk (list)", err, syscall.EINVAL)
+			}
 			mustP9(t, "Trenameat d -> d.old", c.renameat(root, "d", root, "d.old"))
 			mustP9(t, "Tmkdir d", c.mkdir(root, "d", 0o755, 0))
 			nd := c.fid()
@@ -2048,15 +2036,17 @@ func TestP9Confine_C13_DetachedFidStaysInside(t *testing.T) {
 			confineFile(t, w.export, "d/sub/x", "new-inside\n")
 
 			data, err := readThrough(c, fa, "x")
-			wantOK(t, label, "reading x through the detached fid", err)
-			if s := string(data); s != "new-inside\n" && s != "old-inside\n" {
-				t.Errorf("%s: read %q through the detached fid, want a file inside the export", label, s)
+			wantOK(t, label, "reading x through the held fid", err)
+			if s := string(data); s != "old-inside\n" {
+				t.Errorf("%s: read %q through the held fid, want old-inside (it follows the rename)", label, s)
 			}
 			_, err = c.lcreate(cloneFid(t, c, fa), "planted", oRDWR, 0o644, 0)
-			wantOK(t, label, "Tlcreate through the detached fid", err)
-			if !recordPath(t, filepath.Join(w.export, "d", "sub", "planted")).exists &&
-				!recordPath(t, filepath.Join(w.export, "d.old", "sub", "planted")).exists {
-				t.Errorf("%s: planted was not created inside the export", label)
+			wantOK(t, label, "Tlcreate through the held fid", err)
+			if !recordPath(t, filepath.Join(w.export, "d.old", "sub", "planted")).exists {
+				t.Errorf("%s: planted was not created in d.old/sub", label)
+			}
+			if recordPath(t, filepath.Join(w.export, "d", "sub", "planted")).exists {
+				t.Errorf("%s: planted was created in the new d/sub", label)
 			}
 			checkTreeUnchanged(t, label, "outside/", w.outside, beforeDir)
 		})
