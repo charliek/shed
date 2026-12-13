@@ -2,13 +2,16 @@ package gate
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -371,6 +374,454 @@ func TestPlainAndPathsEntryUnion(t *testing.T) {
 		})
 	}
 }
+
+// upstreams are the upstream protocols the gate's transport may speak.
+var upstreams = []struct {
+	name   string
+	h1Only bool
+}{{"h2 upstream", false}, {"h1 upstream", true}}
+
+// hold returns a hook that, once, closes reached and waits for release
+// to be called (or the test's end).
+func hold(t *testing.T) (hook func(), reached chan struct{}, release func()) {
+	reached, released := make(chan struct{}), make(chan struct{})
+	var once, unblock sync.Once
+	release = func() { unblock.Do(func() { close(released) }) }
+	t.Cleanup(release)
+	hook = func() {
+		once.Do(func() {
+			close(reached)
+			<-released
+		})
+	}
+	return hook, reached, release
+}
+
+// await waits for ch, failing the test after 5 s.
+func await(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: never", what)
+	}
+}
+
+// setStateAsync applies a state off the test goroutine (where it may
+// block in a hook); the result comes back on the channel.
+type stateResult struct {
+	res SetStateResult
+	err error
+}
+
+func (ce *credEnv) setStateAsync(sheds map[netip.Addr]ShedState) <-chan stateResult {
+	ce.gen++
+	gen, done := ce.gen, make(chan stateResult, 1)
+	go func() {
+		res, err := ce.g.SetState(gen, sheds)
+		done <- stateResult{res, err}
+	}()
+	return done
+}
+
+// oneRevokedLine waits for method's revoked line from from on, and checks
+// it is the request's only one.
+func oneRevokedLine(t *testing.T, ce *credEnv, from int, method string) {
+	t.Helper()
+	isRevoked := func(r Record) bool {
+		return r.Event == EventDecision && r.Method == method && r.Verdict == VerdictDeny && r.Reason == ReasonRevoked
+	}
+	ce.sink.wait(t, "revoked", isRevoked)
+	time.Sleep(50 * time.Millisecond)
+	n := 0
+	for _, r := range ce.sink.all()[from:] {
+		if isRevoked(r) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d revoked lines, want 1:\n%s", n, ce.sink.text())
+	}
+}
+
+// A state change that no longer allows an HTTP/1.1 request's path, coming
+// once the request's whole answer was handed to the guest and before its
+// handler returned, revokes the request (counted, cancelled upstream, one
+// revoked line) but keeps the guest's connection, whose next request is
+// judged by the new rules. A bodyless answer (HEAD, 204, Content-Length 0)
+// is decided with its head; an answer of unknown length (chunked) is not,
+// and the connection is cut. A host the new state drops cuts the
+// connection all the same.
+func TestAnsweredRequestKeepsItsConnection(t *testing.T) {
+	onlyUser := []policy.Entry{{Host: "api.example.test", Paths: []string{"/user"}}}
+	for _, fe := range frontEnds {
+		for _, up := range upstreams {
+			for _, tc := range []struct {
+				name, method, target, body string
+				rules                      []policy.Entry
+				status                     int
+				kept                       bool
+				closed                     int
+				parts                      bool // the answer comes in parts the test lets through
+			}{
+				{name: "get", method: "GET", target: "/acme/one", rules: onlyUser, status: http.StatusOK, kept: true, closed: 1},
+				{name: "head", method: "HEAD", target: "/hooks/one", rules: onlyUser, status: http.StatusOK, kept: true, closed: 1},
+				{name: "post", method: "POST", target: "/acme/one", body: "a body", rules: onlyUser, status: http.StatusOK, kept: true, closed: 1},
+				{name: "several writes", method: "GET", target: "/acme/parts", rules: onlyUser, status: http.StatusOK, kept: true, closed: 1, parts: true},
+				{name: "204", method: "GET", target: "/acme/empty", rules: onlyUser, status: http.StatusNoContent, kept: true, closed: 1},
+				{name: "content-length 0", method: "GET", target: "/acme/zero", rules: onlyUser, status: http.StatusOK, kept: true, closed: 1},
+				{name: "chunked", method: "GET", target: "/acme/chunked", rules: onlyUser, closed: 1},
+				{name: "host removed", method: "GET", target: "/acme/one", rules: []policy.Entry{entry("alt.example.test")}, closed: 2},
+			} {
+				t.Run(fe+" "+up.name+" "+tc.name, func(t *testing.T) {
+					ce := newCredEnv(t, up.h1Only)
+					st := ce.loadPaths(pathEntries())
+					hook, arrived, proceed := hold(t)
+					ce.g.hooks.proxied.Store(&hook)
+					c, err := ce.guestTLS(fe, loopback, "api.example.test", []string{"http/1.1"}, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					br := bufio.NewReader(c)
+					raw := tc.method + " " + tc.target + " HTTP/1.1\r\nHost: api.example.test\r\n"
+					if tc.body != "" {
+						raw += fmt.Sprintf("Content-Length: %d\r\n", len(tc.body))
+					}
+					if _, err := io.WriteString(c, raw+"\r\n"+tc.body); err != nil {
+						t.Fatal(err)
+					}
+					_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+					var resp *http.Response
+					if tc.parts {
+						// Each part reaches the guest before the next leaves
+						// the upstream: the proxy writes them one by one.
+						if resp, err = http.ReadResponse(br, nil); err != nil {
+							t.Fatal(err)
+						}
+						for _, want := range []string{"one.", "two."} {
+							got := make([]byte, len(want))
+							if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != want {
+								t.Fatalf("part %q: %q %v", want, got, err)
+							}
+							ce.parts <- struct{}{}
+						}
+					}
+					await(t, arrived, "the answer")
+					from := len(ce.sink.all())
+					st.Policy = credPolicy(t, false, tc.rules, nil)
+					res := ce.setState(map[netip.Addr]ShedState{loopback: st})
+					proceed()
+					if res.Closed != tc.closed {
+						t.Fatalf("closed %d, want %d", res.Closed, tc.closed)
+					}
+					oneRevokedLine(t, ce, from, tc.method)
+					if !tc.kept {
+						expectEnded(t, c)
+						return
+					}
+					if resp == nil {
+						if resp, err = http.ReadResponse(br, &http.Request{Method: tc.method}); err != nil {
+							t.Fatalf("the answer: %v", err)
+						}
+					}
+					b := body(t, resp)
+					if resp.StatusCode != tc.status || (tc.parts && b != "six.") {
+						t.Fatalf("the answer: %d %q", resp.StatusCode, b)
+					}
+					resp = get(t, c, br, "GET /user HTTP/1.1\r\nHost: api.example.test\r\n\r\n")
+					if _ = body(t, resp); resp.StatusCode != http.StatusOK {
+						t.Fatalf("/user on the kept connection: %d", resp.StatusCode)
+					}
+					resp = get(t, c, br, "GET /acme/two HTTP/1.1\r\nHost: api.example.test\r\n\r\n")
+					if _ = body(t, resp); resp.StatusCode != http.StatusForbidden {
+						t.Fatalf("/acme/two after its rule went: %d", resp.StatusCode)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A state change that revoked an HTTP/1.1 request before the bytes that
+// complete its answer were handed over wins, even when it has not cut the
+// request yet: the guest gets no whole answer (its connection is cut), and
+// the request has its one revoked line.
+func TestRevokedBeforeTheAnswerEnds(t *testing.T) {
+	for _, fe := range frontEnds {
+		for _, up := range upstreams {
+			for _, tc := range []struct{ name, method, target string }{
+				{"known length", "GET", "/acme/one"},
+				{"bodyless", "HEAD", "/hooks/one"},
+			} {
+				t.Run(fe+" "+up.name+" "+tc.name, func(t *testing.T) {
+					ce := newCredEnv(t, up.h1Only)
+					st := ce.loadPaths(pathEntries())
+					answeredHook, answered, goOn := hold(t)
+					ce.g.hooks.answered.Store(&answeredHook)
+					revokingHook, revoking, cutNow := hold(t)
+					ce.g.hooks.revoking.Store(&revokingHook)
+					c, err := ce.guestTLS(fe, loopback, "api.example.test", []string{"http/1.1"}, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					br := bufio.NewReader(c)
+					if _, err := io.WriteString(c, tc.method+" "+tc.target+" HTTP/1.1\r\nHost: api.example.test\r\n\r\n"); err != nil {
+						t.Fatal(err)
+					}
+					await(t, answered, "the upstream's answer")
+					from := len(ce.sink.all())
+					st.Policy = credPolicy(t, false, []policy.Entry{{Host: "api.example.test", Paths: []string{"/user"}}}, nil)
+					done := ce.setStateAsync(map[netip.Addr]ShedState{loopback: st})
+					await(t, revoking, "the revocation")
+					// The state change holds between its revocation and its
+					// cut; the answer goes on.
+					goOn()
+					_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+					if resp, err := http.ReadResponse(br, &http.Request{Method: tc.method}); err == nil {
+						b, berr := io.ReadAll(resp.Body)
+						if berr == nil {
+							t.Fatalf("the guest got a revoked answer whole: %d %q", resp.StatusCode, b)
+						}
+					}
+					// Its line comes before the state change's cut does.
+					ce.sink.wait(t, "revoked", func(r Record) bool {
+						return r.Event == EventDecision && r.Method == tc.method && r.Verdict == VerdictDeny && r.Reason == ReasonRevoked
+					})
+					cutNow()
+					if r := <-done; r.err != nil || r.res.Closed != 1 {
+						t.Fatalf("closed %d, %v; want 1", r.res.Closed, r.err)
+					}
+					oneRevokedLine(t, ce, from, tc.method)
+				})
+			}
+		}
+	}
+}
+
+// A state change that revokes an HTTP/1.1 request after its answer's last
+// bytes began to be handed over (a path rule removed, or the binding of
+// the credential swapped into it) cancels the request (upstream too, while
+// its exchange is open) and writes its one revoked line, but keeps the
+// guest's connection: the answer arrives whole, and the next request is
+// judged by the new rules. A 204 or a 304 (one with a Content-Length too)
+// whose h2 stream stays open is decided with its head the same way.
+func TestRevokedAfterTheAnswerIsDecided(t *testing.T) {
+	for _, fe := range frontEnds {
+		for _, up := range upstreams {
+			for _, tc := range []struct {
+				name, target string
+				cred         bool
+				status       int
+				body         string
+			}{
+				{name: "path rule", target: "/acme/held", status: http.StatusOK, body: "held"},
+				{name: "credential binding", target: "/acme/held", cred: true, status: http.StatusOK, body: "held"},
+				{name: "204", target: "/acme/held-204", status: http.StatusNoContent},
+				{name: "304 with a length", target: "/acme/held-304", status: http.StatusNotModified},
+			} {
+				t.Run(fe+" "+up.name+" "+tc.name, func(t *testing.T) {
+					ce := newCredEnv(t, up.h1Only)
+					var st ShedState
+					var next json.RawMessage
+					auth := ""
+					if tc.cred {
+						st = ce.loadStd()
+						auth = "Authorization: Bearer " + phForge + "\r\n"
+						// forge goes; model keeps api.example.test terminated.
+						next = credPolicy(t, false, stdEntries(), stdCreds()[1:])
+					} else {
+						st = ce.loadPaths(pathEntries())
+						next = credPolicy(t, false, []policy.Entry{{Host: "api.example.test", Paths: []string{"/user"}}}, nil)
+					}
+					hook, marked, goOn := hold(t)
+					ce.g.hooks.marking.Store(&hook)
+					c, err := ce.guestTLS(fe, loopback, "api.example.test", []string{"http/1.1"}, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					br := bufio.NewReader(c)
+					if _, err := io.WriteString(c, "GET "+tc.target+" HTTP/1.1\r\nHost: api.example.test\r\n"+auth+"\r\n"); err != nil {
+						t.Fatal(err)
+					}
+					await(t, marked, "the answer handed over")
+					from := len(ce.sink.all())
+					st.Policy = next
+					if res := ce.setState(map[netip.Addr]ShedState{loopback: st}); res.Closed != 1 {
+						t.Fatalf("closed %d, want 1", res.Closed)
+					}
+					// On h2 the upstream's stream is still open (its end held
+					// back): the cancel reaches it. An HTTP/1.1 transport has
+					// already read the whole answer, so its exchange is over
+					// and there is nothing left to cancel (as before).
+					if !up.h1Only {
+						await(t, ce.held, "the upstream exchange cancelled")
+					}
+					goOn()
+					resp := get(t, c, br, "")
+					if b := body(t, resp); resp.StatusCode != tc.status || b != tc.body {
+						t.Fatalf("the answer: %d %q", resp.StatusCode, b)
+					}
+					oneRevokedLine(t, ce, from, "GET")
+					resp = get(t, c, br, "GET /user HTTP/1.1\r\nHost: api.example.test\r\n\r\n")
+					if _ = body(t, resp); resp.StatusCode != http.StatusOK {
+						t.Fatalf("/user on the kept connection: %d", resp.StatusCode)
+					}
+					if !tc.cred {
+						resp = get(t, c, br, "GET /acme/two HTTP/1.1\r\nHost: api.example.test\r\n\r\n")
+						if _ = body(t, resp); resp.StatusCode != http.StatusForbidden {
+							t.Fatalf("/acme/two after its rule went: %d", resp.StatusCode)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// A state change that revoked a request and has not cut it yet (between
+// its lock and its cut) while the request's handler ends: the request
+// still has its one revoked line, whether its answer was decided (an
+// HTTP/1.1 answer of known length), not (chunked), or on h2.
+func TestRevokedLineBetweenTheLockAndTheCut(t *testing.T) {
+	for _, fe := range frontEnds {
+		for _, up := range upstreams {
+			for _, tc := range []struct {
+				name, target string
+				h2           bool
+			}{
+				{"known length", "/acme/one", false},
+				{"chunked", "/acme/chunked", false},
+				{"h2", "/acme/one", true},
+			} {
+				t.Run(fe+" "+up.name+" "+tc.name, func(t *testing.T) {
+					ce := newCredEnv(t, up.h1Only)
+					st := ce.loadPaths(pathEntries())
+					proxiedHook, proxied, finish := hold(t)
+					ce.g.hooks.proxied.Store(&proxiedHook)
+					revokingHook, revoking, cutNow := hold(t)
+					ce.g.hooks.revoking.Store(&revokingHook)
+					got := make(chan error, 1)
+					if tc.h2 {
+						c := ce.client(fe, loopback, true)
+						go func() {
+							resp, err := c.Get("https://api.example.test" + tc.target)
+							if err == nil {
+								_, err = io.Copy(io.Discard, resp.Body)
+								_ = resp.Body.Close()
+							}
+							got <- err
+						}()
+					} else {
+						c, err := ce.guestTLS(fe, loopback, "api.example.test", []string{"http/1.1"}, false)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := io.WriteString(c, "GET "+tc.target+" HTTP/1.1\r\nHost: api.example.test\r\n\r\n"); err != nil {
+							t.Fatal(err)
+						}
+						go func() {
+							_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+							_, err := io.Copy(io.Discard, c)
+							got <- err
+						}()
+					}
+					await(t, proxied, "the answer")
+					from := len(ce.sink.all())
+					st.Policy = credPolicy(t, false, []policy.Entry{{Host: "api.example.test", Paths: []string{"/user"}}}, nil)
+					done := ce.setStateAsync(map[netip.Addr]ShedState{loopback: st})
+					await(t, revoking, "the revocation")
+					// The handler ends while the state change holds.
+					finish()
+					ce.sink.wait(t, "revoked before the cut", func(r Record) bool {
+						return r.Event == EventDecision && r.Method == "GET" && r.Verdict == VerdictDeny && r.Reason == ReasonRevoked
+					})
+					cutNow()
+					if r := <-done; r.err != nil || r.res.Closed != 1 {
+						t.Fatalf("closed %d, %v; want 1", r.res.Closed, r.err)
+					}
+					oneRevokedLine(t, ce, from, "GET")
+				})
+			}
+		}
+	}
+}
+
+// An HTTP/1.1 answer of known length whose h2 upstream holds its stream's
+// end after the last declared byte, while the guest's request goes idle:
+// the watchdog's cancel is no revocation, and the guest's connection is
+// cut as before.
+func TestWatchdogAfterTheAnswerIsDecided(t *testing.T) {
+	for _, fe := range frontEnds {
+		t.Run(fe, func(t *testing.T) {
+			ce := newCredEnv(t, false, func(c *Config) { c.Limits.StreamIdleTimeout = 400 * time.Millisecond })
+			ce.loadPaths(pathEntries())
+			c, err := ce.guestTLS(fe, loopback, "api.example.test", []string{"http/1.1"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(c, "GET /acme/held HTTP/1.1\r\nHost: api.example.test\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, err = io.Copy(io.Discard, c)
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				t.Fatal("the connection outlived the watchdog")
+			}
+			await(t, ce.held, "the upstream exchange cancelled")
+			for _, r := range ce.sink.all() {
+				if r.Event == EventDecision && r.Reason == ReasonRevoked {
+					t.Fatalf("a revoked line for a timeout: %+v", r)
+				}
+			}
+		})
+	}
+}
+
+// declaredBody turns into EOF only a state change's own cancel, after the
+// whole declared length and once the answer was decided.
+func TestDeclaredBodyMasksOnlyTheRevocation(t *testing.T) {
+	streamErr := errors.New("stream error: INTERNAL_ERROR")
+	for _, tc := range []struct {
+		name     string
+		declared int64
+		data     string
+		err      error
+		revoked  bool // revokedAfterMark
+		want     error
+	}{
+		{"the revocation's cancel", 4, "held", context.Canceled, true, io.EOF},
+		{"wrapped", 4, "held", fmt.Errorf("read: %w", context.Canceled), true, io.EOF},
+		{"bodyless", 0, "", context.Canceled, true, io.EOF},
+		{"an upstream failure with a revocation", 4, "held", streamErr, true, streamErr},
+		{"truncated", 8, "held", context.Canceled, true, context.Canceled},
+		{"not revoked after the mark (watchdog)", 4, "held", context.Canceled, false, context.Canceled},
+		{"the end", 4, "held", io.EOF, false, io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &declaredBody{
+				ReadCloser:       io.NopCloser(io.MultiReader(strings.NewReader(tc.data), errReader{tc.err})),
+				left:             tc.declared,
+				revokedAfterMark: func() bool { return tc.revoked },
+			}
+			got, err := io.ReadAll(b)
+			if tc.want == io.EOF {
+				if err != nil || string(got) != tc.data {
+					t.Fatalf("%q %v, want %q and the end", got, err, tc.data)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%q %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// errReader fails every read with err.
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 // openWS upgrades a guest connection to name's /ws (an echo).
 func openWS(t *testing.T, ce *credEnv, fe string) (net.Conn, *bufio.Reader) {

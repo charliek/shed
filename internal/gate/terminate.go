@@ -17,6 +17,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -989,23 +990,91 @@ type activeWriter struct {
 	killed atomic.Bool
 	// heading: a test hook (resHooks.heading); nil in production.
 	heading func()
+	// cut, on HTTP/1.1, ends the guest's connection: a write deadline
+	// does not hold there (the connection sets its own on each write).
+	cut func()
+	// answer, on HTTP/1.1 (not a WebSocket), marks under the lock
+	// SetState takes that the bytes completing the answer are being
+	// handed over (the last of a known length, or a bodyless answer's
+	// head); false when a state change revoked the request first. A
+	// state change from then on cancels the request upstream but leaves
+	// the guest's connection: the answer is decided, and the guest may
+	// already hold it whole and have sent its next request.
+	answer func() bool
+	marked bool
+	head   bool  // the request is a HEAD
+	left   int64 // the answer's body bytes still to write; -1 unknown
+	// marking: a test hook (resHooks.marking); nil in production.
+	marking func()
 }
 
-// cutIfKilled sets a past write deadline when the request was cut. It runs
-// after started is set, and kill sets killed before it reads started: one
-// of the two always sees the other and sets the deadline.
-func (w *activeWriter) cutIfKilled() {
-	if w.killed.Load() {
-		_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(-time.Second))
+// answerLeft is how many body bytes the answer to WriteHeader(code)
+// carries: 0 for a bodyless one, its one valid Content-Length, else -1
+// (no length, or trailers: the answer ends after the handler).
+func answerLeft(h http.Header, code int, head bool) int64 {
+	if head || code == http.StatusNoContent || code == http.StatusNotModified {
+		return 0
 	}
+	cl := h.Values("Content-Length")
+	if len(cl) != 1 || len(h.Values("Trailer")) > 0 {
+		return -1
+	}
+	n, err := strconv.ParseInt(cl[0], 10, 64)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return n
+}
+
+// markIfAnswered marks the answer as being handed over when the n body
+// bytes about to go complete it; when a state change revoked the request
+// first, the request is cut instead (killed). It runs on the handler's
+// goroutine, before the bytes go.
+func (w *activeWriter) markIfAnswered(n int) {
+	if w.answer == nil || w.marked || w.left < 0 || int64(n) < w.left {
+		return
+	}
+	w.marked = true
+	if !w.answer() {
+		w.killed.Store(true)
+		return
+	}
+	if w.marking != nil {
+		w.marking()
+	}
+}
+
+// errCut is a write of a request that was cut.
+var errCut = errors.New("gate: the request was cut")
+
+// cutIfKilled reports whether the request was cut, and then stops its
+// answer: on HTTP/1.1 the guest's connection ends (cut); on h2 the stream
+// is reset by a write deadline in the past. It runs after started is set,
+// and kill sets killed before it reads started: one of the two always
+// sees the other.
+func (w *activeWriter) cutIfKilled() bool {
+	if !w.killed.Load() {
+		return false
+	}
+	if w.cut != nil {
+		w.cut()
+	}
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(-time.Second))
+	return true
 }
 
 func (w *activeWriter) Write(p []byte) (int, error) {
 	w.started.Store(true)
-	w.cutIfKilled()
+	w.markIfAnswered(len(p))
+	if w.cutIfKilled() {
+		return 0, errCut
+	}
 	n, err := w.ResponseWriter.Write(p)
 	if n > 0 {
 		w.act.touch()
+		if w.left > 0 {
+			w.left = max(w.left-int64(n), 0)
+		}
 	}
 	return n, err
 }
@@ -1017,12 +1086,37 @@ func (w *activeWriter) WriteHeader(code int) {
 	if code >= 200 || code == http.StatusSwitchingProtocols {
 		w.started.Store(true)
 	}
+	if code >= 200 && w.answer != nil && !w.marked {
+		w.left = answerLeft(w.Header(), code, w.head)
+		w.markIfAnswered(0)
+	}
 	w.cutIfKilled()
 	w.act.touch()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *activeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// declaredBody is an upstream answer's body of a declared length (0 for
+// a bodyless answer). Once all of it was read, the one error a state
+// change's own cancel gives a read (context.Canceled), after the answer
+// was decided (revokedAfterMark), ends the body as complete: the copy is
+// not aborted, which would close the guest's connection. Any other error,
+// and any error before the declared length, passes through.
+type declaredBody struct {
+	io.ReadCloser
+	left             int64
+	revokedAfterMark func() bool
+}
+
+func (b *declaredBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.left -= int64(n)
+	if err != nil && b.left <= 0 && errors.Is(err, context.Canceled) && b.revokedAfterMark() {
+		return n, io.EOF
+	}
+	return n, err
+}
 
 // activeBody marks the request active as its body is read.
 type activeBody struct {
@@ -1174,8 +1268,17 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(-time.Second))
 		}
 	}
+	// answering: the answer's last bytes were being handed over before
+	// any state change revoked the request (activeWriter.answer).
+	var answering atomic.Bool
 	revoke := func() {
 		revoked.Store(true)
+		if answering.Load() {
+			// The answer is decided: the upstream exchange is cancelled,
+			// the guest's connection kept for its next request.
+			cancel()
+			return
+		}
 		kill()
 	}
 	for attempt := 0; ; attempt++ {
@@ -1262,6 +1365,18 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h := g.hooks.heading.Load(); h != nil {
 		aw.heading = *h
 	}
+	if ss.h1 {
+		aw.cut = a.p.kill
+		if !ws {
+			aw.left, aw.head = -1, r.Method == http.MethodHead
+			aw.answer = func() bool {
+				return g.unlessRevoked(t, func() { answering.Store(true) })
+			}
+			if h := g.hooks.marking.Load(); h != nil {
+				aw.marking = *h
+			}
+		}
+	}
 	if ctx.Err() != nil {
 		// Cut before its writer existed (kill found none to latch).
 		aw.killed.Store(true)
@@ -1315,6 +1430,12 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if resp.StatusCode == http.StatusSwitchingProtocols && (!ws || !isWebSocketSwitch(resp)) {
 				return errors.New("gate: a switch the request did not ask for")
 			}
+			// The same length the writer marks by (answerLeft).
+			if left := answerLeft(resp.Header, resp.StatusCode, aw.head); aw.answer != nil && left >= 0 && len(resp.Trailer) == 0 {
+				resp.Body = &declaredBody{ReadCloser: resp.Body, left: left, revokedAfterMark: func() bool {
+					return answering.Load() && revoked.Load() && !timedOut.Load()
+				}}
+			}
 			return nil
 		},
 		// The gate's own fixed 502 (nothing of the upstream's answer) goes
@@ -1328,9 +1449,12 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A request revoked after its answer began ends outside ErrorHandler
 	// (the proxy aborts the copy, by a panic on the server): it gets its
-	// one revoked line here, as the handler ends either way.
+	// one revoked line here, as the handler ends either way. The release
+	// comes first and says whether a state change revoked the request: one
+	// that has not cut it yet (between its lock and its cut) has revoked
+	// it all the same, and one after the release finds it ended.
 	defer func() {
-		if revoked.Load() && !ended {
+		if (g.release(t) || revoked.Load()) && !ended {
 			g.auditRequest(cur, a.src, VerdictDeny, ReasonRevoked, name, method, "", "", nil)
 		}
 	}()
@@ -1342,4 +1466,7 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	rp.ServeHTTP(aw, r.WithContext(ctx))
+	if h := g.hooks.proxied.Load(); h != nil {
+		(*h)()
+	}
 }

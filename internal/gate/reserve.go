@@ -85,6 +85,16 @@ type resHooks struct {
 	// heading runs as a terminated request's answer head is about to be
 	// written to the guest, before anything of it is (an atomic).
 	heading atomic.Pointer[func()]
+	// proxied runs when a terminated request's proxy has returned, its
+	// answer written, before the handler ends (an atomic).
+	proxied atomic.Pointer[func()]
+	// marking runs as an HTTP/1.1 request's answer was marked as being
+	// handed over whole, before its last bytes go (an atomic).
+	marking atomic.Pointer[func()]
+	// revoking runs in a state change that revoked something, after it
+	// released the gate's lock and before it cuts what it revoked (an
+	// atomic).
+	revoking atomic.Pointer[func()]
 }
 
 // What a reservation's Serve runs.
