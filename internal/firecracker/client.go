@@ -53,6 +53,10 @@ type Client struct {
 	usedCIDs  map[uint32]string      // CID -> name
 	usedIPs   map[string]string      // IP -> name
 	p9Servers map[string][]*P9Server // name -> active 9P servers for this VM
+	// exports are each shed's export roots, opened before its VM boots and
+	// kept until the create or start that opened them ends (p9_exports.go);
+	// guarded by mu. nil until the first pin (a zero-value Client in tests).
+	exports map[string]*shedExports
 
 	// shedLocks serializes per-shed-name lifecycle operations. Originally
 	// added for CreateShed-vs-CreateShed TOCTOU but the lock has broadened
@@ -171,6 +175,10 @@ func NewClient(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, ru
 	// Before the gate supervisor is built: it reports to it.
 	client.rulesApplied = applied
 	client.gate = newGate(client, netMgr.Gateway(), egress)
+
+	// A server mount with a symbolic link in its path is never served: say
+	// so once, now (the path is looked at, never resolved).
+	warnSymlinkedServerMounts(serverCfg)
 
 	// Load existing instances to populate CID and IP maps
 	if err := client.loadExistingInstances(); err != nil {
@@ -408,6 +416,7 @@ func (c *Client) Close() error {
 	c.mu.Unlock()
 
 	closeP9ServerSet(servers)
+	c.releaseAllExports()
 
 	c.credMgr.Close()
 	// No re-push starts from here on. One under way is not waited for: a
@@ -584,14 +593,12 @@ func (c *Client) stillIncarnation(name string, createdAt time.Time) error {
 }
 
 // startP9Server creates, starts, and registers a P9 server for a VM whose
-// guest address is guestIP (the only peer the server accepts). The owner new
-// files are given comes from the opened root's fstat (p9RootOwner), never a
-// second lookup of the path.
-func (c *Client) startP9Server(name, bridgeIP, guestIP, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
-	root, err := openP9Root(hostPath)
-	if err != nil {
-		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
-	}
+// guest address is guestIP (the only peer the server accepts), serving root:
+// a duplicate of the export's pinned root (exportRoot), which the server
+// owns from here (closed on failure too). hostPath is for messages only. The
+// owner new files are given comes from the root's fstat (p9RootOwner), never
+// a lookup of the path.
+func (c *Client) startP9Server(name, bridgeIP, guestIP string, root *os.File, hostPath, mountPath string, readOnly bool) (*P9Server, error) {
 	targetUID, targetGID := p9RootOwner(root)
 	srv, err := newP9ServerOnRoot(bridgeIP, guestIP, hostPath, mountPath, readOnly, root, targetUID, targetGID)
 	if err != nil {
@@ -661,6 +668,9 @@ func (c *Client) removeP9Server(name string, srv *P9Server) {
 // vmmTeardown), when a failed mount is unwinding, or on DeleteShed's pid-0
 // fallback (nothing to verify): Close force-closes the guest's connections,
 // so closing them under a live guest kills its mounts.
+//
+// The shed's pinned export roots are released here too: no server is made
+// for it again until its next start pins them afresh.
 func (c *Client) stopP9Servers(name string) {
 	c.mu.Lock()
 	servers := c.p9Servers[name]
@@ -668,6 +678,7 @@ func (c *Client) stopP9Servers(name string) {
 	c.mu.Unlock()
 
 	closeP9ServerSet(servers)
+	c.releaseExports(name)
 	if len(servers) > 0 {
 		if err := c.syncP9Ports(name); err != nil {
 			log.Printf("Warning: network policy: 9P ports for %s: %v", name, err)
@@ -750,7 +761,11 @@ func (c *Client) mount9PCredentialFunc(shedName string) vmutil.DirMountFunc {
 		if err != nil {
 			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
 		}
-		srv, err := c.startP9Server(shedName, bridgeIP, guestIP, mount.Source, mount.Target, mount.ReadOnly)
+		root, err := c.exportRoot(shedName, exportServerMount, credName)
+		if err != nil {
+			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
+		}
+		srv, err := c.startP9Server(shedName, bridgeIP, guestIP, root, mount.Source, mount.Target, mount.ReadOnly)
 		if err != nil {
 			return fmt.Errorf("start 9P server for credential %q: %w", credName, err)
 		}

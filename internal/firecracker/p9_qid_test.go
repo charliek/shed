@@ -24,7 +24,7 @@ import (
 // derives QIDs itself (p9_confined.go); a change to that derivation fails
 // here, so it gets looked at.
 func TestP9QIDIsTheInode(t *testing.T) {
-	dir := t.TempDir()
+	dir := p9TempDir(t)
 	for _, name := range []string{"f", "g"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
 			t.Fatal(err)

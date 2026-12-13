@@ -30,9 +30,9 @@ import (
 // descriptor and the file are closed at cleanup.
 func confinedRoot(t *testing.T, dir string, readOnly bool, uid, gid int) (*p9Export, *confinedFile) {
 	t.Helper()
-	root, err := openP9Root(dir)
+	root, err := openExportRoot(dir, exportProject)
 	if err != nil {
-		t.Fatalf("openP9Root(%s): %v", dir, err)
+		t.Fatalf("openExportRoot(%s): %v", dir, err)
 	}
 	t.Cleanup(func() { _ = root.Close() })
 	exp, err := newP9Export(dir, root, readOnly, uid, gid)
@@ -79,7 +79,7 @@ func hostOwner(t *testing.T, p string) (uint32, uint32) {
 
 // A file is the root plus a relative path: a clone keeps it, a walk extends it.
 func TestConfinedWalkPathTracking(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	if err := os.MkdirAll(filepath.Join(hostDir, "a", "b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestConfinedWalkPathTracking(t *testing.T) {
 // In remap, an owner of 0 is reported to the guest as the target user; other
 // owners pass through. In passthrough nothing is changed.
 func TestConfinedGetAttrRemapsRootOwner(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	st := func() *syscall.Stat_t {
 		info, err := os.Stat(hostDir)
 		if err != nil {
@@ -156,7 +156,7 @@ func TestConfinedGetAttrRemapsRootOwner(t *testing.T) {
 // UnlinkAt removes a file, and a directory only with AT_REMOVEDIR (the flag
 // the Linux client sends for rmdir), relative to the pinned directory.
 func TestConfinedUnlinkAt(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "deleteme"), "data", 0o644)
 	if err := os.Mkdir(filepath.Join(hostDir, "removedir"), 0o755); err != nil {
 		t.Fatal(err)
@@ -187,7 +187,7 @@ func TestConfinedUnlinkAt(t *testing.T) {
 // removed wrapper had to unwrap it for localfs); one from another export is
 // EXDEV, never a path resolved somewhere else.
 func TestConfinedLinkAndRenameStayInTheExport(t *testing.T) {
-	dirA, dirB := t.TempDir(), t.TempDir()
+	dirA, dirB := p9TempDir(t), p9TempDir(t)
 	writeHostFile(t, filepath.Join(dirA, "a"), "a", 0o644)
 	if err := os.Mkdir(filepath.Join(dirA, "sub"), 0o755); err != nil {
 		t.Fatal(err)
@@ -237,7 +237,7 @@ func inodeOf(t *testing.T, p string) uint64 {
 // When the target owner is 0:0 the server is passthrough: no remap, files
 // created keep the server's own owner.
 func TestConfinedPassthroughWhenZero(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, 0, 0)
 	if err != nil {
 		t.Fatalf("NewP9Server: %v", err)
@@ -299,7 +299,7 @@ func remapTarget() (int, int) {
 // target) to the remap owner.
 func TestConfinedCreateMkdirSymlinkSetOwner(t *testing.T) {
 	uid, gid := remapTarget()
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "target"), "data", 0o644)
 	tu, tg := hostOwner(t, filepath.Join(hostDir, "target"))
 	_, root := confinedRoot(t, hostDir, false, uid, gid)
@@ -334,7 +334,7 @@ func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
 		t.Skip("root can give a file to any owner")
 	}
 	logs := captureLog(t)
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	_, root := confinedRoot(t, hostDir, false, 65534, 65534)
 	dir := walkConfined(t, root)
 	f, _, _, err := dir.Create("newfile", p9.ReadWrite, 0o644, p9.NoUID, p9.NoGID)
@@ -348,7 +348,7 @@ func TestConfinedCreateSucceedsWhenOwnerFails(t *testing.T) {
 }
 
 func TestConfinedSetAttrChmod(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	p := filepath.Join(hostDir, "chmod-test")
 	writeHostFile(t, p, "data", 0o644)
 	_, root := confinedRoot(t, hostDir, false, 1000, 1000)
@@ -366,7 +366,7 @@ func TestConfinedSetAttrChmod(t *testing.T) {
 }
 
 func TestConfinedSetAttrTimestamps(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	p := filepath.Join(hostDir, "time-test")
 	writeHostFile(t, p, "data", 0o644)
 	_, root := confinedRoot(t, hostDir, false, 1000, 1000)
@@ -408,7 +408,7 @@ func TestConfinedSetAttrTimestamps(t *testing.T) {
 // Mode and times on a symlink's own file are skipped (no error) and never
 // reach its target; size is EINVAL.
 func TestConfinedSetAttrSkipsSymlinks(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	target := filepath.Join(hostDir, "target")
 	writeHostFile(t, target, "data", 0o644)
 	if err := os.Symlink("target", filepath.Join(hostDir, "link")); err != nil {
@@ -438,7 +438,7 @@ func TestConfinedSetAttrSkipsSymlinks(t *testing.T) {
 // Ownership changes act on the object itself (a symlink's own owner).
 func TestConfinedSetAttrChown(t *testing.T) {
 	uid, gid := remapTarget()
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	p := filepath.Join(hostDir, "setattr-test")
 	writeHostFile(t, p, "data", 0o644)
 	_, root := confinedRoot(t, hostDir, false, 1000, 1000)
@@ -455,7 +455,7 @@ func TestConfinedSetAttrChown(t *testing.T) {
 // to the target owner, written, and read back.
 func TestP9Server_RemappingIntegration(t *testing.T) {
 	targetUID, targetGID := remapTarget()
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/workspace", false, targetUID, targetGID)
 	if err != nil {
 		t.Fatalf("NewP9Server: %v", err)
@@ -568,7 +568,7 @@ func TestNewP9ServerFailsClosedWithoutOpenat2(t *testing.T) {
 			p9Openat2Probe = func() error { return errno }
 			t.Cleanup(func() { p9Openat2Probe = prev })
 
-			hostDir := t.TempDir()
+			hostDir := p9TempDir(t)
 			srv, err := NewP9Server("127.0.0.1", "127.0.0.1", hostDir, "/mnt/x", false, 1000, 1000)
 			if err == nil {
 				_ = srv.Close()
@@ -593,7 +593,7 @@ func TestNewP9ServerFailsClosedWithoutOpenat2(t *testing.T) {
 // Lock acts on the open descriptor only: on an unopened file it is EBADF
 // (the library would otherwise have nothing to lock); an unknown type EINVAL.
 func TestConfinedLockNeedsAnOpenFile(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
 	_, root := confinedRoot(t, hostDir, false, 0, 0)
 	f := walkConfined(t, root, "f")
@@ -615,7 +615,7 @@ func TestConfinedLockNeedsAnOpenFile(t *testing.T) {
 // else, or with a name that is not one plain entry, the file cannot know where
 // it is and every later operation is ESTALE.
 func TestConfinedRenamedFollowsOrGoesStale(t *testing.T) {
-	hostDir, otherDir := t.TempDir(), t.TempDir()
+	hostDir, otherDir := p9TempDir(t), p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "sub", "f"), "moved", 0o644)
 	exp, root := confinedRoot(t, hostDir, false, 0, 0)
 	_, otherRoot := confinedRoot(t, otherDir, false, 0, 0)
@@ -667,7 +667,7 @@ func TestConfinedRenamedFollowsOrGoesStale(t *testing.T) {
 // on; the open descriptor is gone (EBADF, never a reused number). Close is
 // idempotent.
 func TestConfinedCloseReleasesOnlyTheOpenFile(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "f"), "content", 0o644)
 	_, root := confinedRoot(t, hostDir, false, 0, 0)
 
@@ -708,9 +708,9 @@ func TestConfinedCloseReleasesOnlyTheOpenFile(t *testing.T) {
 // Once the server has closed the root, every operation is EBADF: nothing
 // resolves against a descriptor number that may since name something else.
 func TestConfinedRootClosedIsEBADF(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
-	root, err := openP9Root(hostDir)
+	root, err := openExportRoot(hostDir, exportProject)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -735,8 +735,8 @@ func TestConfinedRootClosedIsEBADF(t *testing.T) {
 // The owner new files are given comes from the opened root: its owner, or the
 // shed user when the directory is root's.
 func TestP9RootOwner(t *testing.T) {
-	hostDir := t.TempDir()
-	root, err := openP9Root(hostDir)
+	hostDir := p9TempDir(t)
+	root, err := openExportRoot(hostDir, exportProject)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,7 +763,7 @@ func TestP9RootOwner(t *testing.T) {
 // An extended attribute with an empty value reads back empty (a zero-length
 // buffer would only ask the size again).
 func TestConfinedGetXattrEmptyValue(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	p := filepath.Join(hostDir, "f")
 	writeHostFile(t, p, "x", 0o644)
 	setUserXattr(t, p, "user.empty", "")
@@ -780,7 +780,7 @@ func TestConfinedGetXattrEmptyValue(t *testing.T) {
 // than its buffer holds is retried (never sliced past the buffer), and one
 // that never settles is ERANGE.
 func TestConfinedGetXattrValueChanges(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
 	_, root := confinedRoot(t, hostDir, false, 0, 0)
 	f := walkConfined(t, root, "f")
@@ -845,7 +845,7 @@ func TestConfinedGetXattrValueChanges(t *testing.T) {
 // answers what Walk then GetAttr would; a symlink in the middle is refused.
 func TestConfinedWalkGetAttr(t *testing.T) {
 	uid, gid := remapTarget()
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	writeHostFile(t, filepath.Join(hostDir, "d", "f"), "content", 0o640)
 	if err := os.Symlink("f", filepath.Join(hostDir, "d", "ln")); err != nil {
 		t.Fatal(err)
@@ -919,7 +919,7 @@ func TestConfinedMkdirKeepsInheritedSetgid(t *testing.T) {
 		uid, gid int
 	}{{"passthrough", 0, 0}, {"remap", uid, gid}} {
 		t.Run(mode.name, func(t *testing.T) {
-			hostDir := t.TempDir()
+			hostDir := p9TempDir(t)
 			if err := unix.Chmod(hostDir, 0o2775); err != nil {
 				t.Fatal(err)
 			}
@@ -965,7 +965,7 @@ func TestConfinedMkdirKeepsInheritedSetgid(t *testing.T) {
 // before any change: no owner change goes through first. Permissions are only
 // the permission bits: a set-user-ID bit is not applied.
 func TestConfinedSetAttrRefusesBeforeChanging(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	d := filepath.Join(hostDir, "d")
 	if err := os.Mkdir(d, 0o755); err != nil {
 		t.Fatal(err)
@@ -1005,7 +1005,7 @@ func TestConfinedSetAttrRefusesBeforeChanging(t *testing.T) {
 // is the server's check behind it). On a writable export, a file opened
 // read-only cannot be written through (EBADF from the descriptor).
 func TestConfinedWriteAtReadOnly(t *testing.T) {
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	p := filepath.Join(hostDir, "f")
 	writeHostFile(t, p, "content", 0o644)
 	for _, tt := range []struct {
@@ -1034,7 +1034,7 @@ func TestConfinedWriteAtReadOnly(t *testing.T) {
 // deadline, so a regression fails instead of hanging the run.
 func TestConfinedFIFOMetadataNeverOpens(t *testing.T) {
 	uid, gid := remapTarget()
-	hostDir := t.TempDir()
+	hostDir := p9TempDir(t)
 	fifo := filepath.Join(hostDir, "fifo")
 	if err := unix.Mkfifo(fifo, 0o644); err != nil {
 		t.Fatal(err)
@@ -1119,5 +1119,108 @@ func TestConfinedFIFOMetadataNeverOpens(t *testing.T) {
 	if st.Mode&unix.S_IFMT != unix.S_IFIFO || st.Mode&0o7777 != 0o600 || st.Mtim.Sec != 2_000_000 || st.Atim.Sec != 1_000_000 {
 		t.Errorf("FIFO after SetAttr: mode %#o atime %d mtime %d; want a 0600 FIFO, atime 1000000, mtime 2000000",
 			st.Mode, st.Atim.Sec, st.Mtim.Sec)
+	}
+}
+
+// Open itself opens only regular files and directories: a FIFO (with no
+// writer: a host open would block, so each call has a deadline), a socket
+// and a character device are EPERM, a symlink ELOOP, in every mode, also
+// when the path changed type after the walk (the library's own type check
+// used the walk's answer); a regular file and a directory still open.
+func TestConfinedOpenRefusesSpecialFiles(t *testing.T) {
+	uid, gid := remapTarget()
+	hostDir := p9TempDir(t)
+	fifo := filepath.Join(hostDir, "fifo")
+	if err := unix.Mkfifo(fifo, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mknod(filepath.Join(hostDir, "sock"), unix.S_IFSOCK|0o666, 0); err != nil {
+		t.Fatal(err)
+	}
+	devErr := unix.Mknod(filepath.Join(hostDir, "null"), unix.S_IFCHR|0o666, int(unix.Mkdev(1, 3)))
+	writeHostFile(t, filepath.Join(hostDir, "f"), "x", 0o644)
+	writeHostFile(t, filepath.Join(hostDir, "was-file"), "x", 0o644)
+	if err := os.Mkdir(filepath.Join(hostDir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("f", filepath.Join(hostDir, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	_, root := confinedRoot(t, hostDir, false, uid, gid)
+
+	open := func(name string, f *confinedFile, mode p9.OpenFlags) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := f.Open(mode)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			// Release the open blocked on the FIFO (O_RDWR satisfies both
+			// ends), then fail.
+			if fd, err := unix.Open(filepath.Join(hostDir, name), unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
+				defer unix.Close(fd)
+				<-done
+			}
+			t.Fatalf("Open(%s, %v) did not return within 5s: it opened a FIFO", name, mode)
+			return nil
+		}
+	}
+	modes := []p9.OpenFlags{p9.ReadOnly, p9.WriteOnly, p9.ReadWrite, p9.ReadOnly | p9.OpenFlags(p9WireNonblock)}
+
+	// Changed after the walk: the walk saw a regular file, a FIFO is there
+	// now; Open checks the object it opens, not the walk's answer.
+	swapped := walkConfined(t, root, "was-file")
+	if err := os.Remove(filepath.Join(hostDir, "was-file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(hostDir, "was-file"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := open("was-file", swapped, p9.ReadOnly); !errors.Is(err, linux.EPERM) {
+		t.Errorf("Open of a FIFO that was a file at the walk = %v, want EPERM", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"fifo", linux.EPERM},
+		{"sock", linux.EPERM},
+		{"null", linux.EPERM},
+		{"ln", linux.ELOOP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "null" && devErr != nil {
+				t.Skipf("mknod of a character device is not permitted here (%v): the device case is not run", devErr)
+			}
+			for _, mode := range modes {
+				f := walkConfined(t, root, tc.name)
+				if err := open(tc.name, f, mode); !errors.Is(err, tc.want) {
+					t.Errorf("Open(%s, %v) = %v, want %v", tc.name, mode, err, tc.want)
+				}
+				if f.openFile() != nil {
+					t.Errorf("Open(%s, %v) left an open descriptor", tc.name, mode)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		modes []p9.OpenFlags
+	}{
+		{"f", modes},
+		{"d", []p9.OpenFlags{p9.ReadOnly}},
+	} {
+		for _, mode := range tc.modes {
+			f := walkConfined(t, root, tc.name)
+			if err := open(tc.name, f, mode); err != nil {
+				t.Errorf("Open(%s, %v) = %v", tc.name, mode, err)
+			}
+		}
 	}
 }

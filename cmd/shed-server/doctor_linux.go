@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/charliek/shed/internal/config"
+	"github.com/charliek/shed/internal/firecracker"
 	"github.com/charliek/shed/internal/vmimage"
 )
 
@@ -80,6 +81,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	d.checkKVM()
 	d.checkDocker()
 	d.checkFirecracker()
+	d.checkOpenat2()
 
 	// --- Configuration ---
 	// loadConfig is in serve.go and shared with `shed-server serve`
@@ -100,6 +102,9 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	// --- Kernel + bridge ---
 	d.checkKernel()
 	d.checkBridge()
+
+	// --- Host directories ---
+	d.checkServerMounts()
 
 	// --- Images + extensions ---
 	d.checkImages()
@@ -151,6 +156,41 @@ func (d *doctor) checkFirecracker() {
 		return
 	}
 	d.pass("firecracker", strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0]))
+}
+
+// checkOpenat2 reports whether the kernel can serve a host directory
+// confined to it: without openat2 no --local-dir, --add-dir or server mount
+// is served.
+func (d *doctor) checkOpenat2() {
+	if err := openat2Check(); err != nil {
+		d.fail("openat2", fmt.Sprintf("unavailable (%v): host directories and server mounts cannot be served; Linux 5.6 or newer is needed", err))
+		return
+	}
+	d.pass("openat2", "available; host directories and server mounts are served confined to their directory")
+}
+
+// openat2Check is firecracker.CheckOpenat2; a variable so a test can stand in
+// for a kernel that lacks it.
+var openat2Check = firecracker.CheckOpenat2
+
+// checkServerMounts reports each configured server mount whose path has a
+// symbolic link (looked at one component at a time, never resolved): the
+// server does not serve it.
+func (d *doctor) checkServerMounts() {
+	if len(d.cfg.Mounts) == 0 {
+		return
+	}
+	bad := firecracker.SymlinkedServerMounts(d.cfg.Mounts)
+	for _, m := range bad {
+		if m.Err != nil {
+			d.warn("mount "+m.Name, m.Message())
+			continue
+		}
+		d.fail("mount "+m.Name, m.Message())
+	}
+	if len(bad) == 0 {
+		d.pass("server mounts", fmt.Sprintf("%d configured, none through a symbolic link", len(d.cfg.Mounts)))
+	}
 }
 
 func (d *doctor) checkKernel() {
