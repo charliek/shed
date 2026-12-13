@@ -217,7 +217,8 @@ function useReport<T>(value: T, send: (v: T | null) => void): void {
   const latest = useRef(value);
   latest.current = value;
   useEffect(() => send(latest.current), [json]);
-  useEffect(() => () => send(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => send(null), []);
 }
 
 /** role → the colour its label is written in. Deliberately quiet: the roles are

@@ -403,7 +403,8 @@ function ShedsPane({ sheds, hostErrors, refresh, onNew, roostTick, onOpenConsent
     }
     reportShedRoost(rows);
   }, [reportedRoostKey]);
-  useEffect(() => () => reportShedRoost(null), []);
+  // Cleared in the commit that removes the nodes: React 19 runs passive cleanups a paint later.
+  useLayoutEffect(() => () => reportShedRoost(null), []);
   return (
     <div ref={paneRoot}>
       <PageHead
@@ -975,7 +976,7 @@ function ActivityPane() {
       empty: el.querySelector("[data-activity-empty]")?.textContent ?? null,
     });
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportActivity(null), []);
+  useLayoutEffect(() => () => reportActivity(null), []);
 
   return (
     <div ref={root} data-scroll-anchor="activity">
@@ -1210,7 +1211,7 @@ function NewShedDialog({ refresh, onClose }: { refresh: () => void; onClose: () 
       doors,
     });
   }, [creating, state, error, name, host, doors]);
-  useEffect(() => () => reportCreateSheet(null), []);
+  useLayoutEffect(() => () => reportCreateSheet(null), []);
 
   const submit = async () => {
     if (!name.trim() || submitting) return;

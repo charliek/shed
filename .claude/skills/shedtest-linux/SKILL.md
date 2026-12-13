@@ -777,6 +777,12 @@ Four rough edges from plan 050's UI-stack screenshots:
   `/target` (e.g. `/target/<name>`). The render gate's `/target/debug` binary is then
   never the modified one; point `SHED_TAURI_BIN` at the variant for that shot only.
 
+And one from the React 19 move, for any cell: since React 19, passive effects and
+their cleanups run after a paint (25-55 ms on WebKitGTK under Xvfb, much less in the
+Mac's WKWebView), so a harness report cleared in a `useEffect` cleanup outlives its
+DOM. Clear reports in a `useLayoutEffect` cleanup; a cell that passes on the Mac but
+fails on Linux right after a close and reopen is the first suspect.
+
 The driver is a Python script that:
 
 - adds `/work/desktop/tools/shedtest` to `sys.path` and imports `ui`, `client`,

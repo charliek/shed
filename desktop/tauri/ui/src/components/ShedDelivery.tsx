@@ -8,7 +8,7 @@
    close a row's detail, like the card's badge does), `ui.press_deliver_again` (test
    mode: presses this detail's own button through its gate) and read back with
    `shed_delivery.dump` (what the open detail rendered, off its own nodes). */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, RotateCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { holdDoors, inTauri, provisionShed, reportShedDelivery, type Pane, type Shed } from "@/lib/bridge";
@@ -215,7 +215,10 @@ export function ShedDeliveryDetail({ shed, rec, prov, onDeliver }: {
       doors,
     });
   }, [recKey, shed.host, shed.name]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => reportShedDelivery(null), []);
+  // Cleared in the commit that removes the detail's nodes, not in a passive cleanup:
+  // React 19 runs those after the next paint, and until then a closed detail's last
+  // report (its `doors` included) would still answer for one opened in its place.
+  useLayoutEffect(() => () => reportShedDelivery(null), []);
 
   const last = rec.last;
   const problems = last?.problems ?? [];
