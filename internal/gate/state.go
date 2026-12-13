@@ -473,6 +473,9 @@ func (g *Gate) applyLocked(generation uint64, next map[netip.Addr]*shed, res Set
 	})
 	g.mu.Unlock()
 
+	if h := g.hooks.revoking.Load(); h != nil && len(kills) > 0 {
+		(*h)()
+	}
 	for _, t := range kills {
 		t.kill()
 	}
@@ -757,6 +760,18 @@ func (g *Gate) admitLocked(t *tracked, host string, port int, proto string) bool
 	}
 	t.admitted, t.host, t.port, t.proto = true, host, port, proto
 	return g.admittedLocked(t)
+}
+
+// unlessRevoked runs f under the lock SetState takes, unless a state
+// change already revoked t; it reports whether f ran.
+func (g *Gate) unlessRevoked(t *tracked, f func()) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if t.revoked {
+		return false
+	}
+	f()
+	return true
 }
 
 // release removes t; it reports whether SetState revoked it.

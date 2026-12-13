@@ -141,6 +141,10 @@ type credEnv struct {
 	// stall is closed when the test ends (the stalling handlers wait on
 	// it).
 	stall chan struct{}
+	// held is closed when a held answer's request is cancelled; /acme/parts
+	// takes one from parts before each of its later parts.
+	held  chan struct{}
+	parts chan struct{}
 }
 
 // wireReq is a request as the upstream got it: its method and its target
@@ -158,7 +162,7 @@ func newCredEnv(t *testing.T, h1Only bool, tweak ...func(*Config)) *credEnv {
 // upstream's TLS config before it starts (its curves, say).
 func newCredEnvUpTLS(t *testing.T, h1Only bool, upTLS func(*tls.Config), tweak ...func(*Config)) *credEnv {
 	t.Helper()
-	ce := &credEnv{cas: map[netip.Addr]*x509.CertPool{}, stall: make(chan struct{})}
+	ce := &credEnv{cas: map[netip.Addr]*x509.CertPool{}, stall: make(chan struct{}), held: make(chan struct{}), parts: make(chan struct{})}
 	record := func(r *http.Request) {
 		ce.cmu.Lock()
 		var curve tls.CurveID
@@ -269,6 +273,69 @@ func newCredEnvUpTLS(t *testing.T, h1Only bool, upTLS func(*tls.Config), tweak .
 			w.(http.Flusher).Flush()
 		}
 	})
+	// Answers of each shape, for the end of a request (requests_test.go):
+	// /acme/parts has a Content-Length and comes in three parts, each
+	// flushed, the later ones only when the test says (ce.parts),
+	// /acme/empty is a 204, /acme/zero has Content-Length 0, and
+	// /acme/chunked has no length.
+	mux.HandleFunc("/acme/parts", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Length", "12")
+		for i, part := range []string{"one.", "two.", "six."} {
+			if i > 0 {
+				select {
+				case <-ce.parts:
+				case <-ce.stall:
+					return
+				}
+			}
+			_, _ = io.WriteString(w, part)
+			w.(http.Flusher).Flush()
+		}
+	})
+	mux.HandleFunc("/acme/empty", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/acme/zero", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/acme/chunked", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		_, _ = io.WriteString(w, "first ")
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, "second")
+	})
+	// The held answers: /acme/held (Content-Length 4), /acme/held-204
+	// and /acme/held-304 (with a Content-Length of the representation)
+	// flush their whole answer, then hold the h2 stream's end.
+	for path, code := range map[string]int{"/acme/held": http.StatusOK, "/acme/held-204": http.StatusNoContent, "/acme/held-304": http.StatusNotModified} {
+		code := code
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			record(r)
+			switch code {
+			case http.StatusOK:
+				w.Header().Set("Content-Length", "4")
+				_, _ = io.WriteString(w, "held")
+			case http.StatusNotModified:
+				w.Header().Set("Content-Length", "4")
+				w.WriteHeader(code)
+			default:
+				w.WriteHeader(code)
+			}
+			w.(http.Flusher).Flush()
+			if r.ProtoMajor == 1 {
+				return // its connection would carry no next request
+			}
+			select {
+			case <-r.Context().Done():
+				close(ce.held)
+			case <-ce.stall:
+			}
+		})
+	}
 	mux.HandleFunc("/stall-head", func(w http.ResponseWriter, r *http.Request) {
 		record(r)
 		select {
