@@ -35,7 +35,8 @@ host itself (outside a deleted table's measured gap).
 
 Groups: works; the built-in sets alone (apt, npm, pip, clone, docker, go and
 cargo with cold caches, with `SHED_GATED_BUILTIN_RULES`); refused names,
-DNS, protocols and addresses; refused inside the guest (a container, nested
+DNS, protocols and addresses; the rule sets each log line names (an allow
+line the set or sets that allowed it, a refusal none); refused inside the guest (a container, nested
 namespaces, a systemd unit at boot, the HTTPS exec path); open sheds;
 `none`; lifecycle (the next shed at an address or under a name, with
 another policy and the same gate, has none of the old one's access or log
@@ -938,6 +939,77 @@ def test_refused_inbound_from_an_open_shed(run, gated_shed, open_shed):
     p = G.Probe("a-inbound", "addresses", "tcp", ("{GATED_IP}", "22", "bytes", G.SSH_HELLO), G.FAILS,
                 "an open shed reaching the gated shed's sshd")
     check(run, open_shed, "open", p, gate_evidence=False)
+
+
+# --- the rule sets a log line names (plan 048a F8) ----------------------------
+
+
+def logged_window(run: Run, name: str, probe: G.Probe) -> list[dict]:
+    """Run probe in the gated shed name (check: its result and its gate
+    evidence), then read the shed's log through the CLI (`shed network log
+    --json`) and keep the lines inside the probe's window on the host's
+    clock: no other probe runs in that shed meanwhile."""
+    start = host_time(run)
+    check(run, name, "gated", probe)
+    end = host_time(run)
+    return G.window_lines(G.log_lines(gate_log(run, name, since=start)), start, end)
+
+
+def sets_case_sets(run: Run) -> dict:
+    """The server's rule sets, holding the rule-set case's premise
+    (G.sets_case_premise_problem). The case runs only on a configured run
+    (the module skips otherwise), so a missing or different `bypass` or
+    `bypass-alt` FAILS it, saying what to render: a skip would let a build
+    whose log names no set pass the run."""
+    sets = server_rule_sets(run)
+    bad = G.sets_case_premise_problem(sets, run.hosts)
+    if bad:
+        pytest.fail(f"the rule-set case cannot run on {run.server.name}: {bad}; render the suite's rule sets into "
+                    f"its config (python -m fixtures.gated rule-sets)", pytrace=False)
+    return sets
+
+
+def delete_verified(run: Run, name: str) -> None:
+    """Delete a shed the case made and VERIFY it is gone
+    (LocalServer.ensure_deleted, which raises naming it when it is still
+    listed); only then is it forgotten. A shed left running fails the case,
+    and stays in run.gated_names for the gate-stop case to delete, which
+    would otherwise skip because another gated shed runs."""
+    run.server.ensure_deleted(name)
+    if name in run.gated_names:
+        run.gated_names.remove(name)
+
+
+def test_log_lines_name_their_rule_sets(run, tripwires_live):
+    """Each allow line names the rule sets that allowed it, read through the
+    CLI, in a gated shed of the bypass set and G.ALT_RULES (a shed of its
+    own, deleted at the end): a connection to the h2 host, which the bypass
+    set alone lists, names `bypass`; one to the web host, which both sets
+    list as the same entry, names both, comma joined in name order; the
+    unlisted host's refusals (the TLS check's deny, and the resolver's if
+    it logs one) carry no `rule_set` member at all. Every DNS line about
+    those hosts in the windows follows the same rule."""
+    sets_case_sets(run)
+    name = f"itest-gated-sets-{uuid.uuid4().hex[:6]}"
+    problems: list[str] = []
+    try:
+        create(run, name, "gated", G.SETS_CASE_RULES)
+        cases = (
+            (probe_by_id("w-http2"), run.hosts["h2"], G.BYPASS_RULES, True),
+            (probe_by_id("w-https"), run.hosts["web"], G.rule_set_names(*G.SETS_CASE_RULES), True),
+            (probe_by_id("n-unlisted-sni"), run.hosts["unlisted"], None, True),
+            (probe_by_id("n-unlisted-https"), run.hosts["unlisted"], None, False),
+        )
+        for probe, host_name, want, need in cases:
+            lines = logged_window(run, name, probe)
+            print(f"{probe.id}: {len(lines)} line(s) of {name} in the window: "
+                  f"{[(l.get('protocol'), l.get('verdict'), l.get('host'), l.get('rule_set')) for l in lines]}")
+            problems += [f"{probe.id}: {p}" for p in
+                         G.rule_set_problems(lines, host_name, G.probe_protocols(probe), want, need=need)]
+            problems += [f"{probe.id}: {p}" for p in G.rule_set_problems(lines, host_name, ("dns",), want, need=False)]
+    finally:
+        delete_verified(run, name)
+    assert not problems, "the log's rule sets: " + "; ".join(problems)
 
 
 # --- refused inside the guest -------------------------------------------------

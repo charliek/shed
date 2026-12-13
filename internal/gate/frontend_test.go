@@ -278,7 +278,7 @@ func TestAdmitRefusesBeforeTheHandshake(t *testing.T) {
 	r.Cancel()
 
 	// A closed shed (its policy refused).
-	e.setState(map[netip.Addr]ShedState{loopback: {Identity: alpha, Policy: []byte(`{"version":1,"mode":"isolated"}`)}})
+	e.setState(map[netip.Addr]ShedState{loopback: {Identity: alpha, Policy: []byte(`{"version":2,"mode":"isolated"}`)}})
 	if _, err := e.g.Admit(loopback, netip.MustParseAddrPort("192.0.2.10:80")); refusalReason(err) != ReasonNoPolicy {
 		t.Fatalf("closed shed: %v", err)
 	}

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -503,7 +504,7 @@ var alpha = ShedIdentity{Name: "alpha", CreatedAt: t0, ID: "id-alpha"}
 
 func polJSON(t *testing.T, audit bool, entries ...policy.Entry) json.RawMessage {
 	t.Helper()
-	b, err := json.Marshal(policy.Policy{Version: 1, Mode: policy.ModeGated, Audit: audit, Sets: []string{"test"}, Allow: entries})
+	b, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: audit, Sets: []string{"test"}, Allow: inTestSet(entries)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,6 +512,17 @@ func polJSON(t *testing.T, audit bool, entries ...policy.Entry) json.RawMessage 
 }
 
 func entry(host string, ports ...int) policy.Entry { return policy.Entry{Host: host, Ports: ports} }
+
+// inTestSet gives each entry with no sets the policy's first set ("test").
+func inTestSet(entries []policy.Entry) []policy.Entry {
+	out := slices.Clone(entries)
+	for i := range out {
+		if len(out[i].Sets) == 0 {
+			out[i].Sets = []int{0}
+		}
+	}
+	return out
+}
 
 // load applies a state with one shed (alpha) at 127.0.0.1.
 func (e *env) load(entries ...policy.Entry) SetStateResult {

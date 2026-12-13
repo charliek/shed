@@ -393,7 +393,7 @@ func stdEntries() []policy.Entry {
 
 func credPolicy(t *testing.T, audit bool, entries []policy.Entry, creds []policy.Credential) json.RawMessage {
 	t.Helper()
-	b, err := json.Marshal(policy.Policy{Version: 1, Mode: policy.ModeGated, Audit: audit, Sets: []string{"test"}, Allow: entries, Credentials: creds})
+	b, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Audit: audit, Sets: []string{"test"}, Allow: inTestSet(entries), Credentials: creds})
 	if err != nil {
 		t.Fatal(err)
 	}

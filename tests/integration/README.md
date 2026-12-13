@@ -1322,7 +1322,11 @@ directly, the router, metadata, another shed, names that resolve to private
 addresses, published container ports judged by an application probe the
 host's own control picks (the fence sends port 80 to the gate's HTTP
 listener, which answers its own 403, so a connect proves nothing), every
-tripwire), refused inside the
+tripwire), the rule sets a log line names (in a shed of the `bypass` and
+`bypass-alt` sets, read through `shed network log --json`: the h2 host's
+allow line names `bypass`, the web host's, an entry both sets list,
+`bypass,bypass-alt`, and the unlisted host's refusals carry no `rule_set`;
+the `[vz]` suite has the same case), refused inside the
 guest (the HTTPS exec path, nested namespaces with and without masquerade, a
 container, a systemd unit at boot), open sheds (no gate without a gated shed,
 the open shed in no set), `none` (every probe fails; exec and the console

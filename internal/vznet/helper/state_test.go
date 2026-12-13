@@ -10,7 +10,7 @@ import (
 
 func TestShedStateParse(t *testing.T) {
 	id := gate.ShedIdentity{Name: "alpha", CreatedAt: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)}
-	pol := json.RawMessage(`{"version":1,"mode":"gated","audit":false,"sets":["web"],"allow":[{"host":"example.test","ports":[443]}]}`)
+	pol := json.RawMessage(`{"version":2,"mode":"gated","audit":false,"sets":["web"],"allow":[{"host":"example.test","ports":[443],"sets":[0]}]}`)
 	ok := []ShedState{
 		{Generation: 1, Mode: ModeNone},
 		{Generation: 2, Mode: ModeIsolated, Identity: id, AllowCIDRs: []string{"10.1.0.0/16"}, Upstreams: []string{"192.0.2.53:53"}},

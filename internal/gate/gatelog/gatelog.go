@@ -76,6 +76,7 @@ type record struct {
 	Method        string    `json:"method"`
 	Credential    string    `json:"credential"`
 	Rule          string    `json:"rule"`
+	RuleSet       string    `json:"rule_set"`
 }
 
 // matcher decides whether a line is the shed's and passes the filters.
@@ -124,7 +125,7 @@ func (r record) line() config.NetworkLogLine {
 		Verdict: r.Verdict, Reason: r.Reason, Host: r.Host, Port: r.Port,
 		Address: r.Address, QType: r.QType, RCode: r.RCode,
 		BytesUp: r.BytesUp, BytesDown: r.BytesDown, DurationMS: r.DurationMS,
-		Method: r.Method, Credential: r.Credential, Rule: r.Rule,
+		Method: r.Method, Credential: r.Credential, Rule: r.Rule, RuleSet: r.RuleSet,
 	}
 }
 

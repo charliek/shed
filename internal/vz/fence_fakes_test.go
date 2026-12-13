@@ -244,6 +244,9 @@ type fakeConn struct {
 	// held are the gate credentials' names the child holds a value for.
 	held        []string
 	setStateErr error
+	// refuse: when it answers an error for a state, SetShedState refuses
+	// that state with it, unstored (as a holder whose parser refuses it).
+	refuse func(helper.ShedState) error
 	// inactive: the child applies without forwarding (never
 	// policy_active).
 	inactive bool
@@ -292,6 +295,9 @@ func (c *fakeConn) frozen() bool { return c.procs != nil && c.procs.frozen(c.id.
 func (c *fakeConn) SetShedState(ctx context.Context, st helper.ShedState) (*helper.ApplyResult, error) {
 	c.mu.Lock()
 	hang, err, inactive, onSet := c.hangState || c.frozen(), c.setStateErr, c.inactive, c.onSet
+	if c.refuse != nil && err == nil {
+		err = c.refuse(st)
+	}
 	c.mu.Unlock()
 	if onSet != nil {
 		onSet()

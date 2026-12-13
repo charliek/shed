@@ -1153,7 +1153,7 @@ type credShed struct {
 // its values beside it, and its CA.
 func (s credShed) state(t *testing.T, entries []policy.Entry, creds []policy.Credential) gate.ShedState {
 	t.Helper()
-	pol, err := json.Marshal(policy.Policy{Version: 1, Mode: policy.ModeGated, Sets: []string{"test"}, Allow: entries, Credentials: creds})
+	pol, err := json.Marshal(policy.Policy{Version: policy.Version, Mode: policy.ModeGated, Sets: []string{"test"}, Allow: inTestSet(entries), Credentials: creds})
 	if err != nil {
 		t.Fatal(err)
 	}

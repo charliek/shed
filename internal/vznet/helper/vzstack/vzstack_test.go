@@ -59,7 +59,7 @@ func newNet(t *testing.T, audit string) (helper.Net, *net.UnixConn) {
 
 func gatedPolicy(t *testing.T) *policy.Policy {
 	t.Helper()
-	p, err := policy.Parse(json.RawMessage(`{"version":1,"mode":"gated","audit":false,"allow":[{"host":"allowed.example.test","ports":[443]}]}`))
+	p, err := policy.Parse(json.RawMessage(`{"version":2,"mode":"gated","audit":false,"sets":["s"],"allow":[{"host":"allowed.example.test","ports":[443],"sets":[0]}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}

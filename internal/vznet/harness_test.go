@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -359,7 +360,13 @@ func (w *world) state(mode Mode, entries ...policy.Entry) State {
 		s.Identity = alpha
 	}
 	if mode == ModeGated {
-		s.Gated = &policy.Policy{Version: 1, Mode: "gated", Allow: entries}
+		allow := slices.Clone(entries)
+		for i := range allow {
+			if len(allow[i].Sets) == 0 {
+				allow[i].Sets = []int{0}
+			}
+		}
+		s.Gated = &policy.Policy{Version: policy.Version, Mode: "gated", Sets: []string{"test"}, Allow: allow}
 	}
 	return s
 }

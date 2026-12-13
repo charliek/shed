@@ -174,6 +174,10 @@ func (h *httpSession) exchange(req *http.Request, hosts []string) bool {
 		h.refuse(cur, ReasonNotInRules, host, port, "")
 		return false
 	}
+	var sets string
+	if verdict == VerdictAllow {
+		sets = ruleSets(cur.pol, host, port, ProtoHTTP)
+	}
 
 	if l := h.leg; l != nil && (l.host != host || l.port != port || l.dead.Load()) {
 		h.closeLeg()
@@ -182,7 +186,7 @@ func (h *httpSession) exchange(req *http.Request, hosts []string) bool {
 	if h.leg == nil && !h.dialLeg(cur, host, port, verdict) {
 		return false
 	}
-	g.auditConn(cur, h.src, ProtoHTTP, verdict, admitReason(verdict), host, port, h.leg.ap)
+	g.auditAdmitted(cur, h.src, ProtoHTTP, verdict, host, port, h.leg.ap, sets)
 
 	authority := host
 	if explicit {

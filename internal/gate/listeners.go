@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/charliek/shed/internal/gate/policy"
@@ -112,10 +113,14 @@ func (g *Gate) handleTLS(a *accepted) {
 	}
 	// Decide against the state as it is now, not as it was when the socket
 	// opened: a rule removed in between must not cause a lookup or a dial.
+	var sets string
 	cur, _, verdict, reason := g.claim(t, ProtoTLS, port, func(cur *shed) (string, string, string) {
 		v := verdictFor(cur.pol, name, port, ProtoTLS)
 		if v == VerdictDeny {
 			return name, v, ReasonNotInRules
+		}
+		if v == VerdictAllow {
+			sets = ruleSets(cur.pol, name, port, ProtoTLS)
 		}
 		// Under the lock SetState takes: a state that turns the host
 		// between passed through and terminated cuts the connection.
@@ -131,7 +136,7 @@ func (g *Gate) handleTLS(a *accepted) {
 		return
 	}
 	if t.terminated {
-		g.serveTerminated(a, s, name, guest, hello, act)
+		g.serveTerminated(a, s, name, guest, hello, act, sets)
 		return
 	}
 	up, ap, reason := g.dialName(ctx, name, port)
@@ -149,7 +154,7 @@ func (g *Gate) handleTLS(a *accepted) {
 	if !p.setUp(up) {
 		return
 	}
-	g.auditConn(s, src, ProtoTLS, verdict, admitReason(verdict), name, port, ap)
+	g.auditAdmitted(s, src, ProtoTLS, verdict, name, port, ap, sets)
 	start := g.now()
 	upM := newMetered(up, g.lim.StreamIdleTimeout, act)
 	if _, err := upM.Write(hello); err != nil {
@@ -207,6 +212,7 @@ type tcpDecision struct {
 	dst     netip.AddrPort
 	host    string
 	verdict string
+	sets    string // the rule sets that allowed it (ruleSets)
 	up      net.Conn
 }
 
@@ -218,12 +224,23 @@ func (g *Gate) decideTCP(a *accepted, dst netip.AddrPort) (tcpDecision, string) 
 	s := a.s
 	port := int(dst.Port())
 	now := g.now()
+	var sets string
 	cur, host, verdict, reason := g.claim(a.t, ProtoTCP, port, func(cur *shed) (string, string, string) {
 		names := g.mem.names(cur.key, dst.Addr(), now)
+		// The first name whose entry allows dst decides it; the line names
+		// the sets of every remembered name's entries that allow it.
+		allowed, m := "", policy.SetMask(0)
 		for _, n := range names {
 			if cur.pol.PortRule(n, port) {
-				return n, VerdictAllow, ReasonInRules
+				if allowed == "" {
+					allowed = n
+				}
+				m |= cur.pol.PortRuleSets(n, port)
 			}
+		}
+		if allowed != "" {
+			sets = strings.Join(cur.pol.SetNames(m), ",")
+			return allowed, VerdictAllow, ReasonInRules
 		}
 		if len(names) == 0 {
 			if seen := g.seen.names(cur.key, dst.Addr(), now); len(seen) > 0 {
@@ -250,7 +267,7 @@ func (g *Gate) decideTCP(a *accepted, dst netip.AddrPort) (tcpDecision, string) 
 		reset(a.raw)
 		return tcpDecision{}, reason
 	}
-	return tcpDecision{s: s, dst: dst, host: host, verdict: verdict}, ""
+	return tcpDecision{s: s, dst: dst, host: host, verdict: verdict, sets: sets}, ""
 }
 
 // connectTCP dials what decideTCP admitted (the dial bounded by dctx, which
@@ -283,7 +300,7 @@ func (g *Gate) connectTCP(a *accepted, d *tcpDecision, dctx context.Context) str
 	if !a.p.setUp(up) {
 		return ReasonRevoked
 	}
-	g.auditConn(d.s, a.src, ProtoTCP, d.verdict, admitReason(d.verdict), d.host, port, d.dst)
+	g.auditAdmitted(d.s, a.src, ProtoTCP, d.verdict, d.host, port, d.dst, d.sets)
 	d.up = up
 	return ""
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,5 +282,29 @@ func TestTerminatedRequestFields(t *testing.T) {
 	}
 	if l := lines[0]; l.Method != "POST" || l.Credential != "forge,model" || l.Rule != "/acme/*" {
 		t.Fatalf("line %+v", l)
+	}
+}
+
+// The rule sets an allow line names (plan 048a F8) reach the API's line,
+// and its JSON as rule_set; a line that names none has no such member.
+func TestRuleSetField(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	allow := rec("box", created, gate.VerdictAllow, "api.example.test")
+	allow.Protocol, allow.Port, allow.Reason, allow.RuleSet = gate.ProtoTLS, 443, gate.ReasonInRules, "github,staging"
+	deny := rec("box", created, gate.VerdictDeny, "other.example.test")
+	write(t, path, allow, deny)
+	q := gatelog.Query{Shed: gatelog.Incarnation{Name: "box", CreatedAt: created}, Limit: 10}
+	lines, _, _, err := gatelog.Read(context.Background(), path, q, gatelog.Budget)
+	if err != nil || len(lines) != 2 {
+		t.Fatalf("%v %d", err, len(lines))
+	}
+	// Newest first.
+	if lines[1].Host != "api.example.test" || lines[1].RuleSet != "github,staging" || lines[0].RuleSet != "" {
+		t.Fatalf("lines %+v", lines)
+	}
+	a, _ := json.Marshal(lines[1])
+	d, _ := json.Marshal(lines[0])
+	if !strings.Contains(string(a), `"rule_set":"github,staging"`) || strings.Contains(string(d), "rule_set") {
+		t.Fatalf("json %s / %s", a, d)
 	}
 }
