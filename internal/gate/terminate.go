@@ -1453,8 +1453,21 @@ func (ss *termSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// comes first and says whether a state change revoked the request: one
 	// that has not cut it yet (between its lock and its cut) has revoked
 	// it all the same, and one after the release finds it ended.
+	// An answer the state change revoked before it was decided ends here,
+	// before the server can finish it (a chunked answer's last chunk, and
+	// an h2 stream's end, go after the handler): on HTTP/1.1 the guest's
+	// connection, on h2 the request's stream.
 	defer func() {
-		if (g.release(t) || revoked.Load()) && !ended {
+		released := g.release(t)
+		if released && !answering.Load() {
+			if aw.cut != nil {
+				aw.cut()
+			} else if aw.started.Load() {
+				// h2: the stream ends after the handler; reset it now.
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(-time.Second))
+			}
+		}
+		if (released || revoked.Load()) && !ended {
 			g.auditRequest(cur, a.src, VerdictDeny, ReasonRevoked, name, method, "", "", nil)
 		}
 	}()

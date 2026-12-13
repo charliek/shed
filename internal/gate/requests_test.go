@@ -2,6 +2,7 @@ package gate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -701,6 +702,7 @@ func TestRevokedLineBetweenTheLockAndTheCut(t *testing.T) {
 					revokingHook, revoking, cutNow := hold(t)
 					ce.g.hooks.revoking.Store(&revokingHook)
 					got := make(chan error, 1)
+					var guest bytes.Buffer
 					if tc.h2 {
 						c := ce.client(fe, loopback, true)
 						go func() {
@@ -721,7 +723,7 @@ func TestRevokedLineBetweenTheLockAndTheCut(t *testing.T) {
 						}
 						go func() {
 							_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-							_, err := io.Copy(io.Discard, c)
+							_, err := io.Copy(&guest, c)
 							got <- err
 						}()
 					}
@@ -735,6 +737,21 @@ func TestRevokedLineBetweenTheLockAndTheCut(t *testing.T) {
 					ce.sink.wait(t, "revoked before the cut", func(r Record) bool {
 						return r.Event == EventDecision && r.Method == "GET" && r.Verdict == VerdictDeny && r.Reason == ReasonRevoked
 					})
+					// An answer revoked before it was decided never reaches
+					// the guest whole, and the handler's end stops it while
+					// the state change still holds: a chunked answer's last
+					// chunk is not sent, an h2 stream does not end cleanly.
+					switch tc.name {
+					case "chunked":
+						<-got
+						if bytes.HasSuffix(guest.Bytes(), []byte("0\r\n\r\n")) {
+							t.Fatalf("the guest got the revoked chunked answer whole: %q", guest.String())
+						}
+					case "h2":
+						if err := <-got; err == nil {
+							t.Fatal("the guest got the revoked h2 answer whole")
+						}
+					}
 					cutNow()
 					if r := <-done; r.err != nil || r.res.Closed != 1 {
 						t.Fatalf("closed %d, %v; want 1", r.res.Closed, r.err)
