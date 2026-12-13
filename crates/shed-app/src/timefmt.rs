@@ -15,8 +15,10 @@
 //! is byte-identical. What chrono also took and is now refused (`None`), never
 //! read differently: a space or a lowercase `t` between date and time, a leap
 //! second (`:60`) and a U+2212 minus in the offset. An instant outside years
-//! 0000-9999 formats as the epoch (chrono wrote `+10000-…` up to year 262142, the epoch beyond), and
-//! [`format_rfc3339_millis`] falls back the same way where chrono panicked.
+//! 0000-9999 (UTC) formats as the epoch (chrono wrote `-0001-…` and `+10000-…` up to
+//! year ±262142, the epoch beyond), and [`format_rfc3339_millis`] falls back the same
+//! way where chrono panicked. Parsing is not held to that range: an offset can put a
+//! written 0000 or 9999 date a day outside it in UTC, and that instant is returned.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,7 +58,7 @@ pub fn parse_instant(raw: &str) -> Option<(i64, u32)> {
 /// Format unix seconds as a plain ISO-8601 UTC string with a `Z` suffix and no
 /// fractional seconds — the wire `ts` format.
 pub fn format_iso8601(unix: i64) -> String {
-    let t = OffsetDateTime::from_unix_timestamp(unix).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let t = utc_from_unix(unix).unwrap_or(OffsetDateTime::UNIX_EPOCH);
     t.format(format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
     ))
@@ -70,11 +72,27 @@ pub fn format_rfc3339_millis(t: SystemTime) -> String {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
     };
-    let t = OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let t = OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .and_then(in_years_0000_9999)
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
     t.format(format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
     ))
     .unwrap_or_default()
+}
+
+/// The UTC instant `unix` seconds after the epoch, or `None` outside years
+/// 0000-9999: the one range every formatter here writes (`time` itself takes
+/// years -9999 to 9999).
+pub(crate) fn utc_from_unix(unix: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(unix)
+        .ok()
+        .and_then(in_years_0000_9999)
+}
+
+fn in_years_0000_9999(t: OffsetDateTime) -> Option<OffsetDateTime> {
+    (0..=9999).contains(&t.year()).then_some(t)
 }
 
 /// `time`'s RFC 3339 parser, held to the `T` separator and no leap second (it
@@ -294,6 +312,48 @@ mod tests {
         ] {
             assert_eq!(format_rfc3339_millis(t), want, "{t:?}");
         }
+    }
+
+    /// The year range's edges: 0000-01-01T00:00:00Z and 9999-12-31T23:59:59Z format,
+    /// one second outside either takes the epoch (`time` itself would write `-0001`).
+    #[test]
+    fn the_year_range_edges() {
+        use std::time::{Duration, UNIX_EPOCH};
+        const FIRST: i64 = -62_167_219_200;
+        const LAST: i64 = 253_402_300_799;
+        for (unix, want) in [
+            (FIRST, "0000-01-01T00:00:00Z"),
+            (LAST, "9999-12-31T23:59:59Z"),
+            (FIRST - 1, "1970-01-01T00:00:00Z"),
+            (LAST + 1, "1970-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(format_iso8601(unix), want, "{unix}");
+        }
+        let first = UNIX_EPOCH - Duration::from_secs(FIRST.unsigned_abs());
+        let last = UNIX_EPOCH + Duration::from_secs(LAST as u64);
+        for (t, want) in [
+            (first, "0000-01-01T00:00:00.000Z"),
+            (last, "9999-12-31T23:59:59.000Z"),
+            (
+                last + Duration::from_nanos(999_999_999),
+                "9999-12-31T23:59:59.999Z",
+            ),
+            (first - Duration::from_nanos(1), "1970-01-01T00:00:00.000Z"),
+            (first - Duration::from_secs(1), "1970-01-01T00:00:00.000Z"),
+            (last + Duration::from_secs(1), "1970-01-01T00:00:00.000Z"),
+        ] {
+            assert_eq!(format_rfc3339_millis(t), want, "{t:?}");
+        }
+    }
+
+    /// Parsing keeps an instant an offset puts a day outside years 0000-9999; only
+    /// formatting it falls back.
+    #[test]
+    fn a_parsed_instant_outside_the_range_formats_as_the_epoch() {
+        let u = parse_unix("0000-01-01T00:00:00+23:59").unwrap();
+        assert_eq!(format_iso8601(u), "1970-01-01T00:00:00Z");
+        let u = parse_unix("9999-12-31T23:59:59-23:59").unwrap();
+        assert_eq!(format_iso8601(u), "1970-01-01T00:00:00Z");
     }
 
     #[test]
