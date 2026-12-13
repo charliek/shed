@@ -321,10 +321,9 @@ func TestVersionOnePolicyIsRefused(t *testing.T) {
 	if r.State != ShedRefused || !strings.Contains(r.Reason, "version 1") {
 		t.Fatalf("version 1: %+v", r)
 	}
-	if c, err := e.tlsConn("api.example.test"); err == nil {
-		_ = c.Close()
-		t.Fatal("a shed whose policy was refused was carried")
-	}
+	// Refused at accept, as every listener refuses a shed with no policy:
+	// the reset may already meet the dial.
+	e.expectResetAt(e.g.Addrs().TLS, nil)
 	d := e.sink.wait(t, "refused", isDecision(ProtoTLS, VerdictDeny, ReasonNoPolicy))
 	if d.RuleSet != "" {
 		t.Fatalf("%+v", d)
