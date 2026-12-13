@@ -335,11 +335,7 @@ func TestP9Confine_ReaddirOversizedCount(t *testing.T) {
 			w := newConfineWorld(t)
 			dir := filepath.Join(w.export, "big")
 			confineMkdir(t, dir)
-			src := confineFile(t, w.export, "src", "")
-			for i := 0; i < n; i++ {
-				// Hard links: 20,000 names at the cost of one inode.
-				mustP9(t, "link", os.Link(src, filepath.Join(dir, p9ReaddirBoundedName(i))))
-			}
+			makeP9ReaddirFixture(t, dir, n)
 			srv := serveConfine(t, w.export, m, false)
 			c := dialP9RawMsize(t, srv.Addr(), msize)
 			root := c.fid()

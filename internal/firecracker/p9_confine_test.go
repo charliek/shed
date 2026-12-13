@@ -43,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -695,8 +696,9 @@ type c4env struct {
 	root   uint32
 	fa     uint32
 	w      confineWorld
-	secret fileRecord // outside/secret, as recorded before
-	orig   string     // where the file fa first named is now (control: a, P: a.old)
+	secret fileRecord        // outside/secret, as recorded before
+	orig   string            // where the file fa first named is now (control: a, P: a.old)
+	xattrs map[string]string // orig's xattrs, recorded before the request
 	data   []byte
 	attr   p9RawAttr
 }
@@ -809,13 +811,13 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 				if len(e.data) != 0 {
 					t.Errorf("%s: get returned %q", label, e.data)
 				}
-				wantInsideXattrsOnly(t, label, e.orig)
+				wantXattrsUnchanged(t, label, e.orig, e.xattrs)
 			}},
 		{name: "xattr-set", xattr: true,
 			run:     func(e *c4env) error { return e.c.xattrSet(e.fa, "user.new", []byte("injected")) },
 			swapped: syscall.EINVAL, unswapped: syscall.EINVAL, // the value's Twrite (size zeroed on the wire)
 			ordinary: func(t *testing.T, label string, e *c4env) {
-				wantInsideXattrsOnly(t, label, e.orig)
+				wantXattrsUnchanged(t, label, e.orig, e.xattrs)
 			}},
 		// Txattrcreate (and its value) before the swap, the Tclunk that
 		// would apply it after. The value's Twrite is refused (the frame
@@ -830,7 +832,7 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 			run:     func(e *c4env) error { return e.c.clunk(e.fa) },
 			swapped: syscall.EOPNOTSUPP, unswapped: syscall.EOPNOTSUPP,
 			ordinary: func(t *testing.T, label string, e *c4env) {
-				wantInsideXattrsOnly(t, label, e.orig)
+				wantXattrsUnchanged(t, label, e.orig, e.xattrs)
 			}},
 	}
 	for _, m := range p9ConfineModes() {
@@ -851,7 +853,7 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 					}
 					srv := serveConfine(t, w.export, m, false)
 					c, root := connectConfine(t, srv)
-					e := &c4env{c: c, root: root, fa: c.fid(), w: w, secret: recordPath(t, secret), orig: a}
+					e := &c4env{c: c, root: root, fa: c.fid(), w: w, secret: recordPath(t, secret), orig: a, xattrs: recordXattrs(t, a)}
 					mustWalk(t, c, root, e.fa, "a")
 					if op.pre != nil {
 						op.pre(t, e)
@@ -890,13 +892,14 @@ func TestP9Confine_C4_NameSwappedAfterWalk(t *testing.T) {
 	}
 }
 
-// wantInsideXattrsOnly asserts p carries exactly the attribute an xattr test
-// gave it (user.shed=insideXattrVal): a refused xattr call changed nothing.
-func wantInsideXattrsOnly(t *testing.T, label, p string) {
+// wantXattrsUnchanged asserts p carries exactly the attributes it had before
+// the request (before, recorded then: the one an xattr test gave it, plus any
+// the host put there, such as an SELinux label): a refused xattr call
+// changed nothing.
+func wantXattrsUnchanged(t *testing.T, label, p string, before map[string]string) {
 	t.Helper()
-	got := recordXattrs(t, p)
-	if len(got) != 1 || got[confineXattr] != insideXattrVal {
-		t.Errorf("%s: %s xattrs = %v, want only %s=%q", label, filepath.Base(p), got, confineXattr, insideXattrVal)
+	if got := recordXattrs(t, p); !maps.Equal(got, before) {
+		t.Errorf("%s: %s xattrs = %v, want them unchanged from %v", label, filepath.Base(p), got, before)
 	}
 }
 
@@ -912,6 +915,8 @@ type c5env struct {
 	// inIno is export/d/f's inode and outIno outside/f's, both recorded
 	// before any swap.
 	inIno, outIno uint64
+	// fXattrs is export/d/f's xattrs, recorded before the request.
+	fXattrs map[string]string
 }
 
 // wantInsideEntry asserts a listing holds name as the original inside file
@@ -990,13 +995,13 @@ func TestP9Confine_C5_AncestorSwapped(t *testing.T) {
 				if len(e.data) != 0 {
 					t.Errorf("%s: get returned %q", label, e.data)
 				}
-				wantInsideXattrsOnly(t, label, filepath.Join(e.w.export, "d", "f"))
+				wantXattrsUnchanged(t, label, filepath.Join(e.w.export, "d", "f"), e.fXattrs)
 			}},
 		{name: "xattr-set-f", xattr: true,
 			run:     func(e *c5env) error { return e.c.xattrSet(e.ff, "user.new", []byte("injected")) },
 			swapped: syscall.EINVAL, unswapped: syscall.EINVAL, // the value's Twrite (size zeroed on the wire)
 			ordinary: func(t *testing.T, label string, e *c5env) {
-				wantInsideXattrsOnly(t, label, filepath.Join(e.w.export, "d", "f"))
+				wantXattrsUnchanged(t, label, filepath.Join(e.w.export, "d", "f"), e.fXattrs)
 			}},
 		{name: "open-wronly-trunc-f",
 			run: func(e *c5env) error {
@@ -1141,7 +1146,7 @@ func TestP9Confine_C5_AncestorSwapped(t *testing.T) {
 					confineFile(t, w.export, "x", "inside-x\n")
 					srv := serveConfine(t, w.export, m, false)
 					c, root := connectConfine(t, srv)
-					e := &c5env{c: c, root: root, fd: c.fid(), ff: c.fid(), w: w, inIno: inode(t, inF), outIno: inode(t, outF)}
+					e := &c5env{c: c, root: root, fd: c.fid(), ff: c.fid(), w: w, inIno: inode(t, inF), outIno: inode(t, outF), fXattrs: recordXattrs(t, inF)}
 					mustWalk(t, c, root, e.fd, "d")
 					mustWalk(t, c, root, e.ff, "d", "f")
 					if op.pre {
@@ -1186,6 +1191,9 @@ type c6env struct {
 	// inIno is the original sub/inside's inode and outIno outside/inside's
 	// (a colliding name), both recorded before any swap.
 	inIno, outIno uint64
+	// origXattrs and outXattrs are sub's and outside/'s xattrs, recorded
+	// before the swap and the request.
+	origXattrs, outXattrs map[string]string
 }
 
 // readThrough walks from root to name, opens it and reads it.
@@ -1278,11 +1286,8 @@ func TestP9Confine_C6_ExportRootSwapped(t *testing.T) {
 			wantErrno(t, label, "xattr set on the root", err, syscall.EINVAL)
 			err = e.c.xattrSet(cloneFid(t, e.c, e.fresh), "user.root", nil)
 			wantErrno(t, label, "xattr empty set on the root", err, syscall.EOPNOTSUPP)
-			for _, d := range []string{e.orig, e.w.outside} {
-				if got := recordXattrs(t, d); len(got) != 0 {
-					t.Errorf("%s: %s has xattrs %v, want none", label, filepath.Base(d), got)
-				}
-			}
+			wantXattrsUnchanged(t, label, e.orig, e.origXattrs)
+			wantXattrsUnchanged(t, label, e.w.outside, e.outXattrs)
 		}},
 	}
 	for _, m := range p9ConfineModes() {
@@ -1298,7 +1303,8 @@ func TestP9Confine_C6_ExportRootSwapped(t *testing.T) {
 					srvA := serveConfine(t, w.export, m, false) // P
 					srvB := serveConfine(t, sub, m, false)      // P/sub
 					cB, pre := connectConfine(t, srvB)
-					e := &c6env{c: cB, pre: pre, w: w, orig: sub, inIno: inode(t, inInside), outIno: inode(t, outInside)}
+					e := &c6env{c: cB, pre: pre, w: w, orig: sub, inIno: inode(t, inInside), outIno: inode(t, outInside),
+						origXattrs: recordXattrs(t, sub), outXattrs: recordXattrs(t, w.outside)}
 					if op.pre {
 						e.opened = cloneFid(t, cB, pre)
 						mustP9(t, "Tlopen root before the swap", func() error { _, err := cB.lopen(e.opened, oRDONLY); return err }())
