@@ -2642,6 +2642,21 @@ mod tests {
         crate::extend::lease_end(&shed).unwrap()
     }
 
+    /// The `expires_at` wire form [`listing`] writes for a lease ending at `end`.
+    fn expires_at(end: i64) -> String {
+        crate::timefmt::format_iso8601(end)
+    }
+
+    /// Characterisation (plan 050 R4): [`expires_at`]'s output, recorded from the
+    /// chrono implementation.
+    #[test]
+    fn characterise_the_listing_expiry_form() {
+        let end = recorded_end();
+        assert_eq!(expires_at(end), crate::timefmt::format_iso8601(end));
+        assert_eq!(expires_at(1_764_000_000), "2025-11-24T16:00:00Z");
+        assert_eq!(expires_at(951_868_799), "2000-02-29T23:59:59Z");
+    }
+
     /// `GET /api/sheds` listing the recorded shed with its lease ending at `end` and
     /// created at `created` (its incarnation).
     async fn listing<'a>(
@@ -2650,11 +2665,7 @@ mod tests {
         created: Option<&str>,
     ) -> httpmock::Mock<'a> {
         let mut v: serde_json::Value = serde_json::from_str(CLOUD_EXTEND).unwrap();
-        v["cloud"]["lease"]["expires_at"] =
-            serde_json::json!(chrono::DateTime::from_timestamp(end, 0)
-                .unwrap()
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string());
+        v["cloud"]["lease"]["expires_at"] = serde_json::json!(expires_at(end));
         if let Some(c) = created {
             v["created_at"] = serde_json::json!(c);
         }

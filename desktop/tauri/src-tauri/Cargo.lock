@@ -3750,11 +3750,11 @@ name = "shed-app"
 version = "0.16.0"
 dependencies = [
  "async-trait",
- "chrono",
  "futures",
  "serde",
  "serde_json",
  "shed-core",
+ "time",
  "tokio",
  "tracing",
 ]
