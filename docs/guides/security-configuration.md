@@ -241,9 +241,12 @@ shed list -v      # the MOUNTS column shows none, NETWORK shows isolated
   a per-shed network helper holds the guest's network card, with no nftables
   rules to flush; see [VZ operations](../reference/vz-operations.md#the-network-helper).
   See [Security › Network profiles](../reference/security.md#network-profiles).
-- **Use both.** On Firecracker, an `open` shed with no mounts can still reach
-  another running shed's 9P port on the bridge, so leaving out mounts is not a
-  boundary by itself.
+- **Use both.** On Firecracker, a guest of an `open` shed can take the address
+  of another `open` shed on the same server and reach that shed's host
+  directories and server mounts, so leaving out mounts does not protect a shed
+  that has them. Give a shed whose host directories must stay private a guarded
+  profile (`isolated`, `gated` or `none`); see
+  [Security › Host directories](../reference/security.md#host-directories-on-firecracker).
 - **Neither flag turns off credential delivery.** While a machine of the shed's
   user answers for this server, a create or `shed provision` writes that user's
   delivered credentials into the shed, and code in the shed can read and use

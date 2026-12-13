@@ -501,9 +501,13 @@ shed stop myproject
 shed start myproject
 ```
 
+### Host directories need Linux 5.6 or newer
+
+`--local-dir`, `--add-dir` and `mounts:` are served confined to their directory with `openat2`, which needs Linux 5.6 or newer. On an older kernel they are not served; `shed-server doctor` reports `openat2` as `FAIL`. A host directory's path must be absolute, with no symbolic link in it, and the `shed` CLI makes it absolute and cleans it before sending (see [Security](../reference/security.md#host-directories-on-firecracker)).
+
 ### UID mapping
 
-9P maps UIDs directly (1:1). Host UID 1000 corresponds to guest UID 1000. If the host user running `shed-server` has a different UID than the `shed` user inside the VM (UID 1000), file ownership may appear incorrect. This matches the behavior of VirtioFS on Linux. Apple VirtioFS has transparent UID mapping, but that is not available on Linux.
+The 9P server reports file owners as they are on the host, except that root ownership (UID or GID 0) is shown to the guest as the owner of the shared directory, and a root-owned directory maps to `1000:1000`, the `shed` user. Files the guest creates are owned on the host by that same owner. Other UIDs are not translated: a file owned by a host UID other than 1000 keeps that UID in the guest and may appear owned by someone else. Apple VirtioFS has transparent UID mapping, but that is not available on Linux.
 
 ### Firewall and iptables
 

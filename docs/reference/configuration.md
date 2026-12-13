@@ -519,6 +519,8 @@ mounts:
 
 **Mount sources must be directories.** Single-file mounts are not supported. For individual config files like `.gitconfig`, use [`shed sync`](sync.md) to push them as dotfiles. For SSH-based git authentication, use the SSH agent forwarding extension instead of mounting `~/.ssh`.
 
+**Symbolic links:** At config load `source` has `~` expanded and is lexically cleaned (`.` and `..` components are removed), and the config is refused if the result is not absolute or if it exists and is not a directory (a link to a regular file included, since the check follows links). On Firecracker the server then opens the cleaned path without following any symbolic link. A source that later goes missing, gains a symbolic link in its path or stops being a directory is skipped and logged; for a symbolic link the server also warns at start and `shed-server doctor` fails it. Write the real path as `source`. See [Security › Host directories](security.md#host-directories-on-firecracker).
+
 **Missing sources:** If a mount's source path does not exist on the host, it is skipped with a log warning. Create the source directory on the host before starting the shed.
 
 **Per-shed selection:** by default every shed gets every mount, as before. On a

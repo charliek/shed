@@ -1240,14 +1240,76 @@ an SSH auto-start, on both backends. The selection controls which exports are
 started or attached **for that shed**: without a mount, on Firecracker no 9P
 server is started for it, and on VZ no VirtioFS device is attached.
 
-!!! warning "Leaving out a mount is not, alone, an access boundary on Firecracker"
-    Each Firecracker 9P server listens on the bridge gateway and does not
-    authenticate which shed connects. An `open` shed with no mounts can still
-    reach another running shed's 9P port, and with it that shed's export. Pair
-    a reduced mount selection with the [`isolated`](#network-profiles) profile,
-    whose rules let a guest reach only its own ports on the gateway, when the
-    shed must not reach host directories. (Service clients' sheds are
-    `isolated` by default.)
+### Host directories on Firecracker
+
+A Firecracker shed gets its host directories (`--local-dir`, `--add-dir`) and
+its server mounts (`mounts:`) over 9P from a server inside `shed-server`, which
+runs as root. Each server is held to one directory:
+
+- **Nothing outside the directory is reachable.** The server holds the
+  directory open and resolves every name beneath it, refusing every symbolic
+  link on the way (`openat2` with `RESOLVE_BENEATH` and
+  `RESOLVE_NO_SYMLINKS`). A guest cannot read or change a file elsewhere on the
+  host by planting a link, renaming a directory or reusing an old handle.
+- **Symbolic links inside the directory still work for the guest.** The guest's
+  kernel follows them within its own view of the mount; the host server never
+  follows one.
+- **A read-only mount is enforced by the host.** With `readonly: true` on a
+  server mount, every change answers `EROFS`, whatever the guest's mount
+  options say.
+- **A guest may set or remove only `user.*` extended attributes** on files in a
+  host directory. `security.*`, `trusted.*` and `system.*` are refused, so
+  `setcap` on a file in a mounted directory does not work. Reading attributes is
+  unchanged.
+- **Linux 5.6 or newer is required** (`openat2`). Without it no host directory
+  or server mount is served and `shed-server doctor` reports `openat2` as
+  `FAIL`. A project directory then fails create and start with an error saying
+  so; a server mount is skipped with a warning and the shed starts without it.
+- **The host server opens only regular files and directories.** It never opens
+  a device, FIFO or socket inside a shared directory: a device or FIFO open
+  answers `EPERM`, and the 9P library refuses a socket with `EINVAL` before
+  shed's code runs. The guest's own kernel handles an existing special file, so it is
+  the guest's own object and not the host's. A guest cannot create one inside a
+  mounted directory: `mknod` there is not implemented (`ENOSYS`, `EROFS` on a
+  read-only mount). A FIFO made elsewhere in the guest, outside the mount, is
+  unaffected.
+- **The path of a host directory is opened without following any symbolic
+  link.** A `--local-dir` or `--add-dir` path is made absolute and cleaned by
+  the `shed` CLI before it is sent. The server refuses a path with a symbolic
+  link at create, naming the link (it is never resolved or recorded as a real
+  path), and a direct API caller's relative path (`local_dir "<path>" must be an
+  absolute path`) or a path with a `.` or `..` component; only the symbolic
+  link refusal names a component. A server mount's `source` is expanded (`~`)
+  and lexically cleaned when the config loads, so `.` and `..` are gone before
+  it is opened; a source that is not absolute, or that exists and is not a
+  directory, fails the config load. Mounts are then opened without following
+  links, and one that later goes missing, gains a symbolic link in its path or
+  stops being a directory is skipped and logged. A symbolic link is also warned
+  about at server start and failed by `shed-server doctor`. Write the real
+  absolute path as the mount's `source`.
+
+The error for a new shed at create, and for a shed created before this rule
+whose recorded path passes through a symbolic link at start:
+
+```text
+host directory <path>: <component> is a symbolic link; shed serves a host directory only through a path with no symbolic links. Use the real path (recreate the shed with it in --local-dir or --add-dir)
+```
+
+#### Who may connect to a shed's 9P servers
+
+Each 9P server accepts connections only from its own shed's guest address.
+Whether another shed's guest can take that address depends on the shed's
+[network profile](#network-profiles):
+
+| Profile of the shed whose directories are served | Can a guest of another shed reach them? |
+|---|---|
+| `isolated`, `gated`, `none` | No. The bridge's anti-spoofing rules drop any frame from the shed's port that does not carry its own MAC and address, and no other port may use them |
+| `open` | **Yes, a known limitation.** There is no such rule for an `open` shed (the tables never put an `open` shed in the protected address sets; a server whose default profile is `open` and that has no guarded sheds installs no tables at all), so a guest of one `open` shed on the same server can take another `open` shed's address and reach that shed's host directories and server mounts |
+
+Leaving a mount out (`--mounts none`) keeps a server mount out of a shed, but
+does not stop its guest from reaching another `open` shed's directories. Use a
+guarded profile (`isolated`, `gated` or `none`) for any shed whose host
+directories must be kept from other sheds' guests on the same server.
 
 ## Network profiles
 
