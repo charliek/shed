@@ -26,7 +26,9 @@ import (
 type Profile string
 
 const (
-	// Open is today's network, unchanged: the shed is not in any set.
+	// Open is the unfenced network: the shed reaches what the host routes
+	// to, and is in no guarded set. Its address alone is bound to its TAP
+	// (the bridge table's open sets), so no other shed can send as it.
 	Open Profile = config.NetworkProfileOpen
 	// Isolated gives the guest the internet and nothing else, and guards its
 	// address against spoofing (a "guarded" shed).
@@ -59,8 +61,9 @@ func Parse(s string) (Profile, error) {
 	}
 }
 
-// Guarded reports whether a shed with mode p needs rules (any mode other
-// than open).
+// Guarded reports whether a shed with mode p is fenced (any mode other
+// than open). Every shed's address is bound; a guarded shed's traffic is
+// filtered too.
 func (p Profile) Guarded() bool { return p != Open && p != "" }
 
 // Closed reports whether a shed with mode p is in closed4: none.

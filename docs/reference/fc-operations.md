@@ -296,6 +296,8 @@ journalctl -u shed-server | grep -i 'network policy'
 | `ERROR: network policy: an earlier apply of tables shed_<name> failed; reapplying` | A previous change could not be applied; the check retries it. |
 | `ERROR: network policy: cannot ensure tables shed_<name>: …; setting guarded sheds' TAPs down` | The reapply failed. Isolated sheds are cut off until it succeeds. |
 | `Network policy: tables shed_<name> are in place again; setting guarded sheds' TAPs up` | A later check applied the rules and restored the isolated sheds' network. |
+| `ERROR: network policy: open shed <name>: its address binding is not in force and could not be put back (…); closing its N 9P server(s) …` | The check could not apply or verify the tables (or keep the bridge from learning MACs from link-local frames). That `open` shed's host directories and server mounts are closed until its next start; logged once per shed. A check that cannot verify tables applied before (`nft` removed) repeats the closure on every tick and logs the error once. |
+| `ERROR: network policy: deleted the neighbour entry …` / `… forwarding entry …` | Once the tables were back, a host neighbour entry for an `open` shed's address named another MAC, or the bridge had its MAC on another port: a guest moved it while the rules were gone. The entry is deleted, and the host and the bridge learn the shed's own again. |
 
 ### `503 NETWORK_ENFORCEMENT_UNAVAILABLE`
 

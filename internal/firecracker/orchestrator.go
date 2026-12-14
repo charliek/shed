@@ -93,6 +93,12 @@ func (b *fcCreator) PreFlight(ctx context.Context, req config.CreateShedRequest,
 	if err := checkProjectRequest(req); err != nil {
 		return nil, err
 	}
+	// An open shed is served host directories only with its address bound
+	// on the bridge: a server that cannot bind any refuses them here
+	// (checked again before the VM boots, pinExports).
+	if err := b.c.checkOpenBindingRequest(req); err != nil {
+		return nil, err
+	}
 	pre := &fcPreFlight{}
 
 	// Resolve cpus/memory/upper-size with the same bounds checks the
@@ -301,7 +307,9 @@ func (b *fcCreator) AllocateNetwork(ctx context.Context, req config.CreateShedRe
 
 	// A guarded shed's rules go in before its VM exists, so the guest's very
 	// first frame is already filtered; when they cannot be applied the create
-	// fails (503) rather than boot an unguarded guest.
+	// fails (503) rather than boot an unguarded guest. An open shed's address
+	// binding goes in too; without it the create goes on, but its host
+	// directories are refused (pinExports).
 	if err := b.c.guardNewShed(ctx, req.Name, profile, tapDevice, cid, ipAddress, cleanup); err != nil {
 		return nil, err
 	}
@@ -723,6 +731,10 @@ func (c *Client) sweepStaleP9Servers(name string) {
 // startup re-populates the maps from on-disk metadata).
 func (b *fcStarter) StartVM(ctx context.Context, metaRaw orchestrator.MetadataHandle, cleanup *backend.Cleanup) (orchestrator.VMHandle, error) {
 	meta := metaRaw.(*fcMetaHandle).meta
+
+	// An open shed's address is bound before its host directories are
+	// opened (they are refused without it).
+	b.c.bindOpenForStart(ctx, meta)
 
 	// Every host directory the shed serves is opened before its VM exists.
 	if err := b.c.pinExportsForBoot(meta, cleanup); err != nil {

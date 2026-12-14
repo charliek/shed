@@ -45,6 +45,11 @@ type P9Server struct {
 	// wedged handler's call keeps the descriptor itself open until it
 	// returns). A file's Close never touches it.
 	root *os.File
+	// openAt is the binding verification an open shed's server was
+	// admitted on (Client.p9AdmissionLocked; 0 for any other server): a
+	// later loss of the bindings closes it (revokeOpenExports). Guarded by
+	// the Client's mu.
+	openAt uint64
 	// peer is the only address a connection is accepted from: the shed's
 	// own guest address. The network rules allow each guarded shed only
 	// its own 9P ports, but a port is the kernel's to reuse: after a
@@ -286,6 +291,25 @@ func (s *P9Server) handle(conn net.Conn) {
 // uses this address to connect via 9P over TCP.
 func (s *P9Server) Addr() string {
 	return s.listener.Addr().String()
+}
+
+// isClosed reports whether Close has begun or a revocation has taken the
+// server (revoke).
+func (s *P9Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// revoke marks the server closed before Close runs (revokeOpenExports takes
+// it under Client.mu and closes it after): from here Start is a no-op, the
+// accept loop registers no further connection, and isClosed is true, so a
+// starter that has not yet started it refuses it. Close still does the
+// closing.
+func (s *P9Server) revoke() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 }
 
 // Close stops the server: it refuses new connections, closes the listener,

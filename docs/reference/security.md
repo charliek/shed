@@ -1353,12 +1353,98 @@ Whether another shed's guest can take that address depends on the shed's
 | Profile of the shed whose directories are served | Can a guest of another shed reach them? |
 |---|---|
 | `isolated`, `gated`, `none` | No. The bridge's anti-spoofing rules drop any frame from the shed's port that does not carry its own MAC and address, and no other port may use them |
-| `open` | **Yes, a known limitation.** There is no such rule for an `open` shed (the tables never put an `open` shed in the protected address sets; a server whose default profile is `open` and that has no guarded sheds installs no tables at all), so a guest of one `open` shed on the same server can take another `open` shed's address and reach that shed's host directories and server mounts |
+| `open` | No. The bridge binds an `open` shed's address to its port: its port passes ARP whose sender MAC and address are its own, IPv4 from its own MAC and address, and IPv6 from its own MAC, and nothing else; a frame with its MAC, or an ARP or IPv4 packet claiming its address, is dropped from every other port (another shed's of this server, or of another server on a shared bridge) |
 
-Leaving a mount out (`--mounts none`) keeps a server mount out of a shed, but
-does not stop its guest from reaching another `open` shed's directories. Use a
-guarded profile (`isolated`, `gated` or `none`) for any shed whose host
-directories must be kept from other sheds' guests on the same server.
+Three more rules hold for every shed, guarded or `open`:
+
+- **VLAN-tagged frames are dropped** (802.1Q and 802.1ad, a priority tag
+  with VLAN ID 0 included), from every port of the bridge, before any
+  address check. The kernel takes such a frame's tag off before the bridge
+  sees it, so the address checks would read the tag's type instead of ARP or
+  IPv4, and the host would then take a VID-0 frame as untagged ARP or IPv4.
+  Before this release a tagged frame from an `open` shed or from another
+  server's port passed a guarded shed's address checks too.
+- **What reaches the host on a shed's own port is dropped.** The bridge
+  hands a frame to a reserved link-local group address (`01:80:C2:00:00:0x`)
+  up on the port itself, past the bridge's address checks; the server's
+  `inet` table drops any IPv4 or IPv6 packet that arrives that way, for
+  `open` sheds as for guarded ones, so a guest cannot reach a host listener
+  from another shed's address by that route.
+- **The bridge learns no MAC address from a link-local frame**
+  (`no_linklocal_learn`): it would learn one before any rule sees the frame,
+  and a guest could move another shed's MAC to its own port. The server sets
+  the option at its start, before each guarded shed's create and start and
+  before an `open` shed's host directories are served, and puts it back on
+  every check of the table watch.
+
+An `open` shed's binding is only that. Its other traffic is as it was: it
+reaches other `open` sheds, the host and whatever the host's NAT reaches.
+
+**The cost.** A guest that puts a nested VM, a container with its own MAC
+(macvlan, a bridged network) or anything else with another MAC on its
+network loses that traffic: frames from its port that do not carry the
+shed's own MAC are dropped. So are VLAN-tagged frames, and any frame from an
+`open` shed's port that is not ARP, IPv4 or IPv6. A container behind the
+guest's NAT (Docker's default bridge network) is unaffected.
+
+**Servers sharing a bridge need CID ranges of their own.** A shed's MAC is
+derived from its vsock CID, and each server allocates CIDs from its own
+`firecracker.vsock_base_cid` only, with nothing reserved across servers. Two
+servers on one bridge whose CID ranges overlap can give two sheds the same
+MAC; each server's binding then drops the other's frames that carry it (the
+other's shed loses its network). Give each server a range no other server on
+the bridge reaches. A server allocates upward from its base to 65535, not up
+to the next server's base: the parallel dev server's `600` beside the
+default `100` stays clear only while the default server holds at most 500
+sheds at once. The server warns at its start when the bridge's forwarding
+table has one of its sheds' MACs on another port than that shed's TAP.
+
+**When the binding cannot be applied, no host directory is served.** The
+binding needs `nft` and this server's tables applied and verified. When it
+cannot be applied for an `open` shed (no `nft`, an apply error, the server's
+rules held, the bridge option missing on a kernel older than 5.0), that shed
+gets no host directories: `--local-dir` and `--add-dir` fail its create or start with
+`503 NETWORK_ENFORCEMENT_UNAVAILABLE` and this error, and its server mounts
+are skipped with a warning (the shed starts without them):
+
+```text
+open shed <name> is not served host directories (--local-dir, --add-dir) or server mounts: its address could not be bound to its TAP on the bridge (<why>), and without that binding another shed could connect to its host directories as it. Install nftables (the nft command) on the server, run shed-server doctor, and try again; or create the shed without host directories
+```
+
+An `open` shed with no host directories and no server mounts runs as before,
+with or without `nft`. `shed-server doctor`'s `open-shed address binding` line
+passes only when the live tables hold the binding, each running `open` shed's
+included.
+
+**Each start reads the kernel.** Before an `open` shed's host directories or
+server mounts are opened (at its create and at every start), the server lists
+its tables and checks that they are what its last apply left and that they
+bind that shed; when they are not, it applies them again and checks the
+result, and refuses the directories when it cannot. A record of an earlier
+apply is never taken for the kernel's state.
+
+**While a shed runs, the table watch is the check, with a window.** The
+watch compares the tables with the last apply every 30 seconds (every second
+while a `gated` or `none` shed exists or the rules are held), with the check
+and the reapply each limited to 15 seconds (2 seconds on the one-second
+watch). When it finds them deleted or changed and puts them back, it deletes
+the neighbour and forwarding entries a guest moved meanwhile (the host's entry
+for an `open` shed's address naming another MAC, the bridge's entry for its
+MAC on another port), and frames to an `open` shed leave the bridge only
+through its own TAP, so such an entry sends nothing to another guest. When it
+cannot put them back, can no longer verify them once they were applied
+(`nft` removed while the server runs), or cannot keep the bridge from
+learning MACs from link-local frames, it fails closed: it closes every `open` shed's 9P servers,
+their listeners and live connections (the guest's mounts of its host
+directories and server mounts stop working), logs that once per shed, and
+serves them again only from that shed's next start, once its binding is
+verified. This is not continuous protection against a user with root on the
+host who deletes the tables: from the deletion to the end of the watch's next
+check (up to one watch interval plus the check's and the reapply's limits)
+another shed's guest could connect to an `open` shed's 9P servers as it.
+Each server's revocation covers what was admitted before the loss: a shed
+verified again afterwards (its next start), or a shed created again under
+the same name, is served on its own verification.
 
 ## Network profiles
 
@@ -1408,6 +1494,23 @@ elements (its TAP, MAC and IP):
   port passes only its own ARP and IPv4 (IPv6 and everything else are
   dropped). So neither the guest nor an open shed (or another server's guest
   on a shared bridge) can take an isolated shed's address.
+- **Open sheds' address binding.** Each `open` shed is in the bridge table
+  too, with its own sets and chains: its port passes only ARP and IPv4 from
+  its own MAC and address and IPv6 from its own MAC, and its MAC and address
+  are dropped from every other port. Frames to its MAC or address leave the
+  bridge only through its own port (the destination binding guarded sheds
+  have too). In the `inet` table its TAP is dropped like a guarded shed's
+  (what the bridge hands up on the port itself).
+  Nothing else applies to it (see
+  [Who may connect](#who-may-connect-to-a-sheds-9p-servers)). Each server
+  binds only its own sheds' TAPs.
+- **VLAN-tagged frames** are dropped from every port of the bridge, before
+  any address check.
+- **This server's sheds' addresses arrive only on its bridge.** The `inet`
+  table drops, on input and forward, IPv4 from any of this server's sheds'
+  addresses (guarded or `open`) that arrives on another interface than the
+  server's bridge (another server's bridge or TAP on the same host, when the
+  reverse-path filter is off).
 - **Guest to guest:** anything to or from an isolated shed's TAP is dropped at
   the bridge.
 - **Host input** from an isolated shed is dropped, except replies on
@@ -1417,9 +1520,11 @@ elements (its TAP, MAC and IP):
   and to the blocked ranges, minus `network.allow_cidrs`. New inbound
   connections routed to it are dropped.
 
-The tables exist only while something needs them: an isolated shed exists or is
-being created, or the default profile is `isolated`. An open-only server
-installs nothing and does not need `nft`.
+The tables exist only while something needs them: a shed exists or is being
+created, or the default profile is `isolated`. A server with only `open` sheds
+installs them for the address binding and needs `nft` for its sheds' host
+directories; without `nft`, its `open` sheds run but are served no host
+directory or server mount.
 
 ### Guarantees and limits
 
@@ -1433,9 +1538,15 @@ installs nothing and does not need `nft`.
   succeeds.
 - **Checked every 30 s, every second with a `gated` or `none` shed.** A missing table is put back and logged loudly. If the
   reapply fails, the isolated sheds' TAPs go down until it succeeds, then come
-  back up. So **if something else flushes the ruleset** (`nft flush ruleset`, a
-  firewall reload), isolated sheds can be open **for up to 30 s** before the
-  check restores the tables.
+  back up, and every `open` shed's 9P servers are closed until its next start
+  ([Who may connect](#who-may-connect-to-a-sheds-9p-servers)). The check and
+  the reapply are each limited to 15 s on the 30-second watch (2 s on the
+  one-second one). So **if something else flushes the ruleset** (`nft flush
+  ruleset`, a firewall reload), isolated sheds, and `open` sheds' host
+  directories, are open until the next check restores the tables or closes
+  them: on a server with only `isolated` and `open` sheds, up to 30 s, and up
+  to about 60 s when the check and the reapply each run to their limit
+  ([How the firewall is kept](network.md#how-the-firewall-is-kept)).
 - **`allow_cidrs` is forward-only.** It opens routed destinations (a LAN
   registry); it never opens the host's own addresses or other sheds.
 - **While `serve` is stopped** the tables stay in the kernel; `shed-server

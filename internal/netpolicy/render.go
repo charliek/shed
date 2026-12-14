@@ -13,9 +13,11 @@ import (
 	"github.com/charliek/shed/internal/netpolicy/blocklist"
 )
 
-// Shed is one shed's entry in the rule set. Only guarded sheds (a non-open
-// Profile) are rendered; an open shed is in no set. A closed shed (none) is
-// a guarded shed whose address is also in closed4; a gated one, in gated4.
+// Shed is one shed's entry in the rule set. A guarded shed (a non-open
+// Profile) is in the guarded sets; a closed shed (none) is a guarded shed
+// whose address is also in closed4, a gated one, in gated4. An open shed is
+// in the open sets only: its address is bound to its TAP at layer 2 (the
+// bridge table's from_open), and nothing else is rendered for it.
 type Shed struct {
 	// Name is the shed name (bookkeeping only; never rendered).
 	Name string
@@ -243,27 +245,48 @@ func uncoveredNets(nets []*net.IPNet) []*net.IPNet {
 
 // guardedSheds validates and returns the guarded sheds, sorted by name.
 func guardedSheds(sheds []Shed) ([]Shed, error) {
+	return selectSheds(sheds, Profile.Guarded)
+}
+
+// openSheds validates and returns the open sheds, sorted by name.
+func openSheds(sheds []Shed) ([]Shed, error) {
+	return selectSheds(sheds, func(p Profile) bool { return !p.Guarded() })
+}
+
+// selectSheds validates and returns the sheds whose mode keep accepts,
+// sorted by name, each with its address and MAC in canonical form.
+func selectSheds(sheds []Shed, keep func(Profile) bool) ([]Shed, error) {
 	var out []Shed
 	for _, s := range sheds {
-		if !s.Profile.Guarded() {
+		if !keep(s.Profile) {
 			continue
 		}
-		if !ifnamePattern.MatchString(s.TAP) {
-			return nil, fmt.Errorf("netpolicy: shed %q: invalid TAP name %q", s.Name, s.TAP)
-		}
-		if !macPattern.MatchString(s.MAC) {
-			return nil, fmt.Errorf("netpolicy: shed %q: invalid MAC %q", s.Name, s.MAC)
-		}
-		ip, err := ipv4(s.IP, "shed "+s.Name+" IP")
+		v, err := checkShed(s)
 		if err != nil {
 			return nil, err
 		}
-		s.IP = ip
-		s.MAC = strings.ToLower(s.MAC)
-		out = append(out, s)
+		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// checkShed validates a shed's TAP, MAC and address (what is rendered into
+// the rule set) and returns it with the address and MAC in canonical form.
+func checkShed(s Shed) (Shed, error) {
+	if !ifnamePattern.MatchString(s.TAP) {
+		return s, fmt.Errorf("netpolicy: shed %q: invalid TAP name %q", s.Name, s.TAP)
+	}
+	if !macPattern.MatchString(s.MAC) {
+		return s, fmt.Errorf("netpolicy: shed %q: invalid MAC %q", s.Name, s.MAC)
+	}
+	ip, err := ipv4(s.IP, "shed "+s.Name+" IP")
+	if err != nil {
+		return s, err
+	}
+	s.IP = ip
+	s.MAC = strings.ToLower(s.MAC)
+	return s, nil
 }
 
 // elements renders a set's elements clause, or nothing for an empty set (nft
@@ -278,7 +301,8 @@ func elements(b *strings.Builder, indent string, elems []string) {
 // Render returns one `nft -f -` script that atomically replaces both of the
 // server's tables with the rule set for sheds (each table is added, then
 // deleted, then defined: the add makes the delete safe when the table is
-// absent, and the whole script is one transaction). Open sheds are ignored.
+// absent, and the whole script is one transaction). An open shed gets its
+// address binding only (the bridge table's open sets).
 func Render(cfg Config, sheds []Shed) (string, error) {
 	return render(cfg, sheds, ruleKinds{})
 }
@@ -291,6 +315,8 @@ type ruleKinds struct {
 	closed bool
 	// gated: gated4, the redirect to the gate and the gated sheds' rules.
 	gated bool
+	// open: the open sets and the open sheds' address binding.
+	open bool
 }
 
 // render is Render, with the parts in force rendered whatever sheds holds.
@@ -318,6 +344,10 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	open, err := openSheds(sheds)
+	if err != nil {
+		return "", err
+	}
 
 	var ports, ips, macs, addr4, hostAllow, closed, closedPorts, closedHostAllow, gated, gatedPorts []string
 	for _, s := range guarded {
@@ -340,8 +370,17 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 			gatedPorts = append(gatedPorts, fmt.Sprintf("%q", s.TAP))
 		}
 	}
+	var openPorts, openIPs, openMACs, openPortMAC, openAddr4 []string
+	for _, s := range open {
+		openPorts = append(openPorts, fmt.Sprintf("%q", s.TAP))
+		openIPs = append(openIPs, s.IP)
+		openMACs = append(openMACs, s.MAC)
+		openPortMAC = append(openPortMAC, fmt.Sprintf("%q . %s", s.TAP, s.MAC))
+		openAddr4 = append(openAddr4, fmt.Sprintf("%q . %s . %s", s.TAP, s.MAC, s.IP))
+	}
 	anyClosed := force.closed || len(closed) > 0
 	anyGated := force.gated || len(gated) > 0
+	anyOpen := force.open || len(open) > 0
 	if anyGated {
 		if err := cfg.Gate.valid(); err != nil {
 			return "", err
@@ -361,6 +400,22 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	// MACs after prerouting, so letting it through would move that MAC's FDB
 	// entry to the other port, and traffic for the guarded shed (the host's
 	// replies included) would be delivered there.
+	//
+	// A VLAN-tagged frame (802.1Q or 802.1ad, a priority tag with VLAN ID 0
+	// included) is dropped first, from every port of the bridge: the
+	// receive path takes the outer tag off before the bridge sees the frame
+	// (Linux v6.12 net/core/dev.c, __netif_receive_skb_core calls
+	// skb_vlan_untag for either ethertype), and nft's `ether type` reads it
+	// back from the frame's metadata (net/netfilter/nft_payload.c,
+	// nft_payload_copy_vlan), so the frame shows the tag's ethertype, not
+	// ARP or IPv4, and passes every check keyed on `ether type arp` or
+	// `ether type ip`. With VLAN ID 0 the host's stack then takes it as
+	// untagged ARP or IPv4 (dev.c: with no VLAN device for ID 0 the tag is
+	// cleared and the frame delivered as it is), so the address checks
+	// would not hold. No shed and no other server's port on a shed bridge sends
+	// tagged frames. The drop applies to every shed, guarded ones included:
+	// before it, a tagged frame from an open shed or another server's port
+	// passed the guarded sheds' address checks the same way.
 	fmt.Fprintf(&b, "table bridge %s {\n", table)
 	b.WriteString("\tset guarded_ports {\n\t\ttype ifname\n")
 	elements(&b, "\t\t", ports)
@@ -385,18 +440,60 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 		elements(&b, "\t\t", gatedPorts)
 		b.WriteString("\t}\n")
 	}
+	if anyOpen {
+		b.WriteString("\tset open_ports {\n\t\ttype ifname\n")
+		elements(&b, "\t\t", openPorts)
+		b.WriteString("\t}\n\tset open_ip4 {\n\t\ttype ipv4_addr\n")
+		elements(&b, "\t\t", openIPs)
+		b.WriteString("\t}\n\tset open_macs {\n\t\ttype ether_addr\n")
+		elements(&b, "\t\t", openMACs)
+		b.WriteString("\t}\n\tset open_port_mac {\n\t\ttype ifname . ether_addr\n")
+		elements(&b, "\t\t", openPortMAC)
+		b.WriteString("\t}\n\tset open_addr4 {\n\t\ttype ifname . ether_addr . ipv4_addr\n")
+		elements(&b, "\t\t", openAddr4)
+		b.WriteString("\t}\n")
+	}
 	b.WriteString("\tchain pre {\n\t\ttype filter hook prerouting priority filter; policy accept;\n")
 	fmt.Fprintf(&b, "\t\tmeta ibrname != %s accept\n", br)
+	b.WriteString("\t\t" + vlanDrop + "\n")
 	b.WriteString("\t\tiifname @guarded_ports jump from_guarded\n")
 	b.WriteString("\t\tether saddr @guarded_macs drop\n")
 	b.WriteString("\t\tether type arp arp saddr ip @guarded_ip4 jump verify_arp\n")
 	b.WriteString("\t\tether type ip ip saddr @guarded_ip4 jump verify_ip\n")
+	if anyOpen {
+		// An open shed's address binding, after the guarded sheds' rules
+		// (which it leaves as they are): what its own TAP sends goes through
+		// from_open; any other port's frame carrying an open shed's MAC (as
+		// its source) or claiming its address (as an ARP sender or an IPv4
+		// source) is dropped before the bridge learns from it.
+		b.WriteString("\t\tiifname @open_ports jump from_open\n")
+		b.WriteString("\t\tether saddr @open_macs drop\n")
+		b.WriteString("\t\tether type arp arp saddr ip @open_ip4 drop\n")
+		b.WriteString("\t\tether type ip ip saddr @open_ip4 drop\n")
+	}
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain from_guarded {\n")
 	b.WriteString("\t\tether type arp jump verify_arp\n")
 	b.WriteString("\t\tether type ip jump verify_ip\n")
 	b.WriteString("\t\tdrop\n")
 	b.WriteString("\t}\n")
+	if anyOpen {
+		// What an open shed's TAP sends: ARP whose frame and sender carry
+		// the shed's own MAC and whose sender address is its own; IPv4 from
+		// its own MAC and address; IPv6 from its own MAC. Nothing else: a
+		// frame from that TAP with another source MAC, or of any other
+		// ethertype, is dropped whatever it carries, so a guest that bridges
+		// a nested VM or a macvlan onto its interface loses those frames
+		// (docs/reference/security.md).
+		b.WriteString("\tchain from_open {\n")
+		b.WriteString("\t\tether type arp jump verify_open_arp\n")
+		b.WriteString("\t\tether type ip jump verify_open_ip\n")
+		b.WriteString("\t\tether type ip6 iifname . ether saddr @open_port_mac accept\n")
+		b.WriteString("\t\tdrop\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tchain verify_open_arp {\n\t\tiifname . ether saddr . arp saddr ip @open_addr4 iifname . arp saddr ether . arp saddr ip @open_addr4 accept\n\t\tdrop\n\t}\n")
+		b.WriteString("\tchain verify_open_ip {\n\t\tiifname . ether saddr . ip saddr @open_addr4 accept\n\t\tdrop\n\t}\n")
+	}
 	b.WriteString("\tchain verify_arp {\n\t\tiifname . ether saddr . arp saddr ip @addr4 accept\n\t\tdrop\n\t}\n")
 	b.WriteString("\tchain verify_ip {\n")
 	if anyClosed {
@@ -413,14 +510,36 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	b.WriteString("\t\tiifname @guarded_ports drop\n")
 	b.WriteString("\t\toifname @guarded_ports drop\n")
 	b.WriteString("\t}\n")
-	if anyClosed || anyGated {
+	if anyClosed || anyGated || anyOpen {
 		b.WriteString("\tchain post {\n\t\ttype filter hook postrouting priority filter; policy accept;\n")
+		if anyOpen {
+			fmt.Fprintf(&b, "\t\tmeta obrname %s jump to_open\n", br)
+		}
 		if anyClosed {
 			b.WriteString("\t\toifname @closed_ports jump to_closed\n")
 		}
 		if anyGated {
 			b.WriteString("\t\toifname @gated_ports jump to_gated\n")
 		}
+		b.WriteString("\t}\n")
+	}
+	if anyOpen {
+		// Where the bridge may send what is addressed to an open shed: a
+		// frame to its MAC only out of its own TAP, and IPv4 to its address
+		// only out of its own TAP to its own MAC (the destination half of
+		// its binding, as to_gated is a gated shed's). Postrouting sees the
+		// host's frames and forwarded ones alike (see to_closed below), on
+		// this server's bridge only (obrname): another bridge's ports never
+		// come here. A bridge FDB entry or a host neighbour entry that a
+		// guest moved to its own port while the binding was not in force
+		// (a table deleted until the watch put it back) would otherwise
+		// keep sending the open shed's traffic, the host's 9P replies
+		// included, to that port after the repair: with these rules it is
+		// dropped instead, and the server deletes such entries when it
+		// applies the binding again (RepairForwarding).
+		b.WriteString("\tchain to_open {\n")
+		b.WriteString("\t\t" + openDeliverMAC + "\n")
+		b.WriteString("\t\t" + openDeliverIP + "\n")
 		b.WriteString("\t}\n")
 	}
 	if anyClosed {
@@ -499,9 +618,25 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	// to a group address is never PACKET_HOST, so ip_forward drops it
 	// (net/ipv4/ip_forward.c) before forward; the forward rule is defense in
 	// depth. No shed loses anything by these rules, because legitimate
-	// traffic always arrives with iif the bridge; an open shed's TAP is not
-	// in the set, and neither is any interface of the host or of another
-	// server.
+	// traffic always arrives with iif the bridge; no interface of the host
+	// or of another server is in the set.
+	//
+	// An open shed's TAP gets the same drop (open_ports, rendered only when
+	// an open shed exists, so a server with none has the rule set it had
+	// before): the bridge table binds its address in prerouting, which such
+	// a frame passes by, so without the drop it could send IPv4 (or IPv6)
+	// from any address, another shed's included, to a host listener. IPv4
+	// and IPv6 are what the host's stack would take from it; its ARP, which
+	// the inet family does not see, can at most make a neighbour entry on
+	// the TAP itself, which no route uses (the routes to the sheds are on
+	// the bridge), so the host's entries for the sheds' addresses stay.
+	//
+	// Next, IPv4 from any of this server's sheds' addresses that arrives on
+	// an interface other than the bridge is dropped (foreignSourceDrop):
+	// the TAP drops cover this server's TAPs only, and another server's TAP
+	// on the same bridge (or another bridge or interface) is in none of its
+	// sets, so a link-local frame handed up there could otherwise reach a
+	// host listener as one of this server's sheds.
 	//
 	// A closed shed (closed4) gets no accept because its connection is
 	// established: its input jumps to closed_in before guarded_in (whose
@@ -513,9 +648,9 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	// rendered only when a closed shed exists, so every other rule set is
 	// what it was before closed sheds existed. On a server that has one, an
 	// open shed's IPv4 also passes the closed4 lookups of input and forward,
-	// as it passed guarded4's before; the promise that open sheds pay
-	// nothing is about a server with no guarded shed, which has no tables at
-	// all.
+	// as it passed guarded4's before. An open shed is in no set of this
+	// table but open_ports and open4: its other rules are its address
+	// binding in the bridge table.
 	//
 	// What a closed shed sends is refused, not silently dropped: TCP gets a
 	// reset and everything else an ICMP "administratively prohibited". A
@@ -571,6 +706,13 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	b.WriteString("\t}\n\tset guarded_ports {\n\t\ttype ifname\n")
 	elements(&b, "\t\t", ports)
 	b.WriteString("\t}\n")
+	if anyOpen {
+		b.WriteString("\tset open_ports {\n\t\ttype ifname\n")
+		elements(&b, "\t\t", openPorts)
+		b.WriteString("\t}\n\tset open4 {\n\t\ttype ipv4_addr\n")
+		elements(&b, "\t\t", openIPs)
+		b.WriteString("\t}\n")
+	}
 	if anyClosed {
 		b.WriteString("\tset closed4 {\n\t\ttype ipv4_addr\n")
 		elements(&b, "\t\t", closed)
@@ -583,6 +725,13 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	}
 	b.WriteString("\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n")
 	b.WriteString("\t\t" + tapIngressDrop + "\n")
+	if anyOpen {
+		b.WriteString("\t\t" + openTapIngressDrop + "\n")
+	}
+	fmt.Fprintf(&b, "\t\t"+foreignSourceDrop+"\n", br, "guarded4")
+	if anyOpen {
+		fmt.Fprintf(&b, "\t\t"+foreignSourceDrop+"\n", br, "open4")
+	}
 	if anyClosed {
 		fmt.Fprintf(&b, "\t\tiifname %s ip saddr @closed4 jump closed_in\n", br)
 	}
@@ -617,6 +766,13 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 	b.WriteString("\t}\n")
 	b.WriteString("\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n")
 	b.WriteString("\t\t" + tapIngressDrop + "\n")
+	if anyOpen {
+		b.WriteString("\t\t" + openTapIngressDrop + "\n")
+	}
+	fmt.Fprintf(&b, "\t\t"+foreignSourceDrop+"\n", br, "guarded4")
+	if anyOpen {
+		fmt.Fprintf(&b, "\t\t"+foreignSourceDrop+"\n", br, "open4")
+	}
 	if anyClosed {
 		b.WriteString("\t\tip saddr @closed4 " + closedRefuseTCP + "\n")
 		b.WriteString("\t\tip saddr @closed4 " + closedRefuse + "\n")
@@ -706,7 +862,36 @@ func render(cfg Config, sheds []Shed, force ruleKinds) (string, error) {
 
 // tapIngressDrop is the first rule of the inet input and forward chains:
 // whatever reaches the IP layer on a guarded shed's TAP (see Render).
-const tapIngressDrop = "iifname @guarded_ports drop"
+// openTapIngressDrop, the second when an open shed exists, is the same for
+// an open shed's TAP.
+//
+// foreignSourceDrop (a format: the bridge, then the set), next, drops IPv4
+// from one of this server's sheds' addresses (guarded4, and open4 when an
+// open shed exists) that reaches the IP layer on any interface but the
+// bridge: a shed's own traffic always arrives with iif the bridge, so such
+// a packet claims a shed's address from somewhere else. The TAP drops above
+// cover this server's own TAPs; this covers every other interface, another
+// server's TAP on the same bridge included (a frame to a link-local group
+// address is handed up on that port, past this server's bridge rules, and
+// with rp_filter 0 a host listener would take its datagram as the shed's).
+const (
+	tapIngressDrop     = "iifname @guarded_ports drop"
+	openTapIngressDrop = "iifname @open_ports drop"
+	foreignSourceDrop  = "iifname != %s ip saddr @%s drop"
+)
+
+// openDeliverMAC and openDeliverIP are the bridge table's to_open (see
+// Render): what is addressed to an open shed's MAC, or carries IPv4 to its
+// address, leaves the bridge only through its own TAP (and, for the IPv4,
+// to its own MAC).
+const (
+	openDeliverMAC = "ether daddr @open_macs oifname . ether daddr != @open_port_mac drop"
+	openDeliverIP  = "ether type ip ip daddr @open_ip4 oifname . ether daddr . ip daddr != @open_addr4 drop"
+)
+
+// vlanDrop is the bridge table's drop of VLAN-tagged frames, from every port
+// of the bridge, before any address check (see Render).
+const vlanDrop = "ether type { 8021q, 8021ad } drop"
 
 // closedRefuseTCP and closedRefuse are the inet table's verdicts for what a
 // closed shed sends that is not allowed: a TCP reset, and an ICMP

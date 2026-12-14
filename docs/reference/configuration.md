@@ -743,13 +743,11 @@ network:
 | `network.gate.audit` | bool | `false` | The [audit switch](network.md#audit-mode), server-wide: a gated shed may reach any public host, and what its rules would have refused is recorded as `would_deny`. Read at start: a change reaches running sheds at the next restart |
 | `network.gate.resolvers` | list | `[]` | VZ only; refused at load on Firecracker. IPv4 addresses, each with an optional port (`192.0.2.53` or `192.0.2.53:5353`; at most 8), that the helper asks for names a restricted shed looks up. Empty: the nameservers macOS reports for its default resolver (`scutil --dns`, loopback excluded), re-read every 30 s. The helper tries the next one on `SERVFAIL` or a timeout, and answers `SERVFAIL` when it has none. Set it to a public resolver when the server runs under a LaunchAgent and the Mac's resolver is on the LAN ([Local Network privacy](vz-operations.md#macos-local-network-privacy)). Read at start, like the rest |
 
-Unknown keys under `network:` are refused at load, as are keys under `network.gate`. On Firecracker, a server with no `isolated`, `gated` or `none`
-sheds and an `open` default installs no rules, starts no gate and needs no `nft` binary; one
-that needs them (a guarded shed exists, or the default is one of those modes) needs
+Unknown keys under `network:` are refused at load, as are keys under `network.gate`. On Firecracker, a server with no shed and an `open` default installs no rules; a server with only `open` sheds installs both tables (`bridge` and `inet`) to bind each shed's address to its port, and starts no gate. Either needs
 `nft` on its `PATH` (tested with nftables 1.0.9), run with the server's own
 privileges, so the server must be allowed to change nftables (the deb
 package's unit runs it as root). If it cannot install them, a guarded shed
-is refused (`503 NETWORK_ENFORCEMENT_UNAVAILABLE`), never run unguarded. A `gated` shed also needs the `shed-gate` binary beside `shed-server` (the deb installs it) and the gate's user; see [Firecracker operations](fc-operations.md#the-gate). A VZ server needs none of these: each restricted shed's network helper is the `shed-server` binary itself, run as the server's own user (see [VZ operations](vz-operations.md#the-network-helper)). A service client's
+is refused (`503 NETWORK_ENFORCEMENT_UNAVAILABLE`), never run unguarded, and an `open` shed runs but is served no host directory or server mount ([Security › Who may connect](security.md#who-may-connect-to-a-sheds-9p-servers)). A `gated` shed also needs the `shed-gate` binary beside `shed-server` (the deb installs it) and the gate's user; see [Firecracker operations](fc-operations.md#the-gate). A VZ server needs none of these: each restricted shed's network helper is the `shed-server` binary itself, run as the server's own user (see [VZ operations](vz-operations.md#the-network-helper)). A service client's
 sheds use its `policy.network` (and `policy.rules`) instead of the defaults.
 
 The configuration is read at start. There is no reload: restart `shed-server` to change a rule set, `default_rules` or the audit switch (the gate keeps running, so running sheds and their connections are not dropped).
@@ -804,7 +802,7 @@ from the server version.
 | `default_cpus` | int | `2` | Default vCPUs per VM |
 | `default_memory_mb` | int | `4096` | Default memory per VM (MB) |
 | `default_disk_gb` | int | `20` | Default disk size per VM (GB) |
-| `vsock_base_cid` | int | `100` | Starting CID for vsock guest addressing |
+| `vsock_base_cid` | int | `100` | Starting CID for vsock guest addressing. Each shed's MAC is derived from its CID, so servers that share a bridge need CID ranges that do not overlap: two sheds with the same MAC on one bridge have each other's frames dropped by the other server's address binding ([Security › Who may connect](security.md#who-may-connect-to-a-sheds-9p-servers)). The server warns at its start when the bridge has one of its sheds' MACs on another port |
 | `console_port` | int | `1024` | Vsock port for VM console I/O |
 | `notify_port` | int | `1026` | Vsock port for the message channel (health checks, plugins) |
 | `tcp_proxy_port` | int | `1028` | Vsock port for the TCP proxy (used by `DialService` for tunnels and the Connect API). Must match the guest agent's flagless default (1028) — the systemd unit runs `shed-agent` without a `--tcp-proxy-port` override. |

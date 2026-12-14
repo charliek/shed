@@ -243,19 +243,35 @@ func (want tableContents) lacks(got tableContents, mode verifyMode) string {
 }
 
 // anchoredRule reports whether a rule of chain is compared by its matches
-// and verdict even in a countRules verification: the TAP ingress drop (the
-// first rule of the inet input and forward chains); every rule of the
-// bridge table's post, to_closed and to_gated chains (what the bridge sends
-// out of a closed or a gated shed's TAP); every rule of the gated sheds'
-// own chains (the redirect, their input and what the host sends them); and
-// every rule of another chain that names a gated set (their jumps, and
-// their refusals and drop in forward).
+// and verdict even in a countRules verification: the TAP ingress drops and
+// the drops of a shed's address from another interface (the first rules of
+// the inet input and forward chains), the bridge's drop of VLAN-tagged
+// frames, and the bridge table's choice of bridge (the first rule of its
+// prerouting and forward chains: on another bridge's name every frame of
+// this one is accepted before any check); every rule of the bridge table's post, to_closed, to_gated and
+// to_open chains (what the bridge sends out of a closed or a gated shed's
+// TAP, and where it may send an open shed's traffic); every rule of the
+// gated sheds' own chains (the redirect, their input and what the host
+// sends them) and of the open sheds' (their address binding); and every
+// rule of another chain that names a gated or an open set (their jumps,
+// and their refusals and drops).
 func anchoredRule(chain, rule string) bool {
 	switch chain {
-	case "post", "to_closed", "to_gated", "gated_pre", "to_gate", "gated_in", "output", "gated_out", "gate_egress":
+	case "post", "to_closed", "to_gated", "gated_pre", "to_gate", "gated_in", "output", "gated_out", "gate_egress",
+		"from_open", "verify_open_arp", "verify_open_ip", "to_open":
 		return true
 	}
-	return rule == tapIngressDrop || strings.Contains(rule, "@gated4") || strings.Contains(rule, "@gated_ports")
+	return rule == tapIngressDrop || rule == openTapIngressDrop || rule == vlanDrop || isForeignSourceDrop(rule) ||
+		strings.HasPrefix(rule, "meta ibrname ") ||
+		strings.Contains(rule, "@gated4") || strings.Contains(rule, "@gated_ports") || strings.Contains(rule, "@open_") || strings.Contains(rule, "@open4")
+}
+
+// isForeignSourceDrop reports whether rule is a foreignSourceDrop, for any
+// bridge and either set.
+func isForeignSourceDrop(rule string) bool {
+	f := strings.Fields(rule)
+	return len(f) == 7 && f[0] == "iifname" && f[1] == "!=" && f[3] == "ip" && f[4] == "saddr" &&
+		(f[5] == "@guarded4" || f[5] == "@open4") && f[6] == "drop"
 }
 
 // normHook is a chain's header in the form both a script and nft's listing
@@ -354,32 +370,79 @@ func verifyListing(script string, got reference, table string, mode verifyMode) 
 	return ""
 }
 
+// verifyApplied is verifyListing in countRules for the listing of a whole
+// rule set just applied, which must also hold nothing more in a set than the
+// script gave it: an element beside the script's (a TAP, MAC and address
+// tuple of an open shed's binding, a guarded shed's address) authorizes
+// what the script does not. Interval sets are compared by coverage only
+// (nft may print a range in other pieces).
+func verifyApplied(script string, got reference, table string) string {
+	if what := verifyListing(script, got, table, countRules); what != "" {
+		return what
+	}
+	for _, f := range []struct{ family, text string }{{"bridge", got.bridge}, {"inet", got.inet}} {
+		want, ok := parseTable(script, f.family, table)
+		if !ok {
+			continue
+		}
+		have, _ := parseTable(f.text, f.family, table)
+		for _, name := range sortedKeys(want.sets) {
+			ws := want.sets[name]
+			if ws.interval {
+				continue
+			}
+			wanted := map[string]bool{}
+			for _, e := range ws.elems {
+				wanted[normElement(e)] = true
+			}
+			for _, e := range have.sets[name].elems {
+				if !wanted[normElement(e)] {
+					return fmt.Sprintf("table %s %s: set %s holds %s, which was not applied", f.family, table, name, e)
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // verifyKeptShed says what of shed s's rules a kept table (ref, a listing of
 // this server's tables found at start) lacks ("" when it holds them all):
 // both tables; every element of s's in its sets; and every chain with the
 // rules a current rule set has, in order (sameRules). Which rules a chain
-// has depends only on the configuration and on whether a closed and a gated
-// shed are in the set, not on which sheds are, so the rules to compare with
-// are those of s alone with the closed (and the gated) rules rendered when s
-// is closed (gated) or the kept table has the closed (gated) sheds' sets
-// (the unreadable sheds' entries in it are not s's and are not checked).
+// has depends only on the configuration and on whether a closed, a gated
+// and an open shed are in the set, not on which sheds are, so the rules to
+// compare with are those of s alone with the closed (the gated, the open)
+// rules rendered when s is closed (gated, open) or the kept table has the
+// closed (gated, open) sheds' sets (the unreadable sheds' entries in it are
+// not s's and are not checked).
 func verifyKeptShed(cfg Config, s Shed, ref reference) string {
+	return verifyShed(cfg, s, ref, sameRules)
+}
+
+// verifyShed is verifyKeptShed with the chains compared in mode: sameRules
+// for a kept table, countRules for one this server has just applied or
+// whose listing is what its last apply left (VerifyOpenBinding), where the
+// rules the fence and the binding most depend on are compared all the same
+// (anchoredRule).
+func verifyShed(cfg Config, s Shed, ref reference, mode verifyMode) string {
 	table := TableName(cfg.ServerName)
 	if what := ref.missing(table); what != "" {
 		return what
 	}
-	force := ruleKinds{closed: s.Profile.Closed(), gated: s.Profile == Gated}
+	force := ruleKinds{closed: s.Profile.Closed(), gated: s.Profile == Gated, open: !s.Profile.Guarded()}
 	if b, ok := parseTable(ref.bridge, "bridge", table); ok {
 		force.closed = force.closed || b.sets["closed_ip4"] != nil
 		force.gated = force.gated || b.sets["gated_ports"] != nil
+		force.open = force.open || b.sets["open_ports"] != nil
 	}
 	if i, ok := parseTable(ref.inet, "inet", table); ok {
 		force.closed = force.closed || i.sets["closed4"] != nil
 		force.gated = force.gated || i.sets["gated4"] != nil
+		force.open = force.open || i.sets["open_ports"] != nil
 	}
 	script, err := render(cfg, []Shed{s}, force)
 	if err != nil {
 		return err.Error()
 	}
-	return verifyListing(script, ref, table, sameRules)
+	return verifyListing(script, ref, table, mode)
 }

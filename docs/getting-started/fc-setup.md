@@ -15,13 +15,16 @@ and `shed-server` on a separate Linux box you SSH into.
 - Linux host with KVM support (`/dev/kvm`)
 - Root access (for network and capability setup)
 - Docker CE (for pulling and converting images). Install from [Docker's official repository](https://docs.docker.com/engine/install/ubuntu/), not the `docker.io` package in Ubuntu's default repositories.
-- **For isolated and `none` sheds** (`--network isolated`, `--network none` or
-  a `network.default_profile` of either): nftables (`command -v nft`; `sudo apt install nftables` if it is
+- nftables (`command -v nft`; `sudo apt install nftables` if it is
   missing) and shed-server running as root, as the deb's systemd unit does.
+  The server binds every shed's address to its port on the bridge with its own
+  nftables table, and holds `isolated`, `gated` and `none` sheds' rules there.
   shed-server runs `nft` itself as a child process, and a capability set with
   `setcap` does not pass to it, so the capability-only setup below cannot
-  install the rules. A server with only open sheds needs neither. See
-  [Network](../reference/network.md).
+  install the rules. Without them, guarded sheds are refused and `open` sheds
+  run but are served no host directory (`--local-dir`, `--add-dir`) or server
+  mount. See [Network](../reference/network.md) and
+  [Security](../reference/security.md#who-may-connect-to-a-sheds-9p-servers).
 - **For source builds:** Go 1.27+ on the host where you run
   `scripts/build-firecracker-rootfs.sh` (the script unconditionally
   builds `shed-agent` and `shed-firstboot` with Go). If you don't want
@@ -94,8 +97,8 @@ This performs:
 | NAT | Enables IP forwarding and iptables masquerade rules |
 | Capabilities | Sets `CAP_NET_ADMIN` on `shed-server` and `firecracker` |
 
-`setup` does not install nftables. Install it yourself if you will run
-isolated sheds (see [Prerequisites](#prerequisites)).
+`setup` does not install nftables. Install it yourself (see
+[Prerequisites](#prerequisites)).
 
 The command is idempotent — safe to re-run after upgrades or if something needs to be reconfigured.
 

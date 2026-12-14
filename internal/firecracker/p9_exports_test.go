@@ -971,6 +971,13 @@ func TestFailedBootReleasesExportPins(t *testing.T) {
 					meta = alices(&Metadata{Name: "s", TAPDevice: "fc-tap-3", IPAddress: "172.30.0.5", CID: 103, NetworkProfile: "open"})
 				}
 				meta.ProjectMounts = []config.MountConfig{{Source: src, Target: config.HomePath + "/proj"}}
+				if path == "create" {
+					// The create bound the open shed's address before its VM
+					// (AllocateNetwork); the start binds it itself.
+					if err := c.netpol.Upsert(context.Background(), networkPolicyShed(meta, netpolicy.Open)); err != nil {
+						t.Fatal(err)
+					}
+				}
 
 				cleanup := backend.NewCleanup()
 				var err error

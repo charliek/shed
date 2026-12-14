@@ -66,6 +66,12 @@ func TestMain(m *testing.M) {
 		os.Exit(helperCount())
 	case "raw":
 		os.Exit(helperRaw())
+	case "frame":
+		os.Exit(helperFrame())
+	case "sniff":
+		os.Exit(helperSniff())
+	case "repair":
+		os.Exit(helperRepair())
 	case "await":
 		os.Exit(helperAwait())
 	case "send":
