@@ -231,6 +231,10 @@ func TestVerifyListing(t *testing.T) {
 		{"post chain gone", "\tchain post {\n\t\ttype filter hook postrouting priority filter; policy accept;\n\t\toifname @closed_ports jump to_closed\n\t}\n", "", "chain post is missing"},
 		{"chain flushed", "\t\tct state established,related accept\n\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tdrop\n", "", "chain guarded_in has 0 rules"},
 		{"table gone", "table inet shed_mini3_dev {", "table inet other {", "table inet shed_mini3_dev is missing"},
+		// CodeRabbit (PR 544): the bridge table's choice of bridge (same
+		// count): on another bridge's name the checks never run here.
+		{"prerouting on another bridge", "\t\tmeta ibrname != \"shed-br0\" accept\n\t\tether type { 8021q", "\t\tmeta ibrname != \"other-br0\" accept\n\t\tether type { 8021q", "chain pre rule 1 is"},
+		{"forward on another bridge", "\t\tmeta ibrname != \"shed-br0\" accept\n\t\tiifname @guarded_ports drop\n\t\toifname", "\t\tmeta ibrname != \"other-br0\" accept\n\t\tiifname @guarded_ports drop\n\t\toifname", "chain bridged rule 1 is"},
 	} {
 		tampered := strings.Replace(nftListing, tc.from, tc.to, 1)
 		if tampered == nftListing {

@@ -232,6 +232,26 @@ func TestDoctorOpenBinding(t *testing.T) {
 				t.Errorf("probed server %q expecting %v, want srv-a expecting %v", asked, expected, tc.running)
 			}
 		})
+		// CodeRabbit (PR 544): with a record unread, every outcome says
+		// not every running open shed was checked; a FAIL or a WARN stays
+		// one, and a PASS becomes the WARN that says so. The control is
+		// the case above, which names no unread record.
+		t.Run(tc.name+", a record unread", func(t *testing.T) {
+			bindingProbe = func(context.Context, netpolicy.Config, []netpolicy.Shed) netpolicy.BindingProbe { return tc.probe }
+			runningOpenSheds = func(string) ([]netpolicy.Shed, error) {
+				return tc.running, errors.New("1 shed record(s) could not be read (x)")
+			}
+			bridgeLearning = tc.learn
+			d := &doctor{cfg: fc}
+			d.checkOpenBinding(context.Background())
+			want := map[string]string{"PASS": "WARN"}[tc.status]
+			if want == "" {
+				want = tc.status
+			}
+			if len(d.results) != 1 || d.results[0].status != want || !strings.Contains(d.results[0].detail, "could not all be listed (1 shed record(s) could not be read (x)), so not every one's binding is checked") {
+				t.Errorf("results = %+v, want one %s naming the unread record", d.results, want)
+			}
+		})
 	}
 	t.Run("no bridge configured", func(t *testing.T) {
 		bindingProbe = func(context.Context, netpolicy.Config, []netpolicy.Shed) netpolicy.BindingProbe {

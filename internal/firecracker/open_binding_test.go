@@ -185,12 +185,18 @@ func TestOpenShedBootNeedsTheBinding(t *testing.T) {
 				if meta.PID != 0 {
 					t.Errorf("a VM process was started (pid %d)", meta.PID)
 				}
+				// Each export on its own: the project directory by its
+				// target, the server mount by its name.
+				var projPinned, serverPinned bool
 				c.mu.Lock()
-				pinned := c.exports["s"] != nil && (len(c.exports["s"].project) > 0 || len(c.exports["s"].server) > 0)
+				if e := c.exports["s"]; e != nil {
+					_, projPinned = e.project[config.HomePath+"/proj"]
+					_, serverPinned = e.server["good"]
+				}
 				c.mu.Unlock()
 				wantPinned := tc.wantPinned && (path != "create" || tc.want != fenced) // a refused create never boots
-				if (tc.project || tc.server) && pinned != wantPinned {
-					t.Errorf("exports pinned = %v, want %v", pinned, wantPinned)
+				if projPinned != (wantPinned && tc.project) || serverPinned != (wantPinned && tc.server) {
+					t.Errorf("project pinned = %v, server mount pinned = %v; want %v, %v", projPinned, serverPinned, wantPinned && tc.project, wantPinned && tc.server)
 				}
 				if !wantPinned && (fdsOpenOn(t, w.proj) != 0 || fdsOpenOn(t, good) != 0) {
 					t.Errorf("a refused export is open: %d on the project, %d on the server mount", fdsOpenOn(t, w.proj), fdsOpenOn(t, good))
@@ -668,6 +674,18 @@ func hookAt(reached chan<- struct{}, proceed <-chan struct{}) func(string) {
 	}
 }
 
+// awaitHook waits for a worker to reach its hook (reached), and fails the
+// test with what the worker returned when it finishes first instead (it
+// would never reach the hook).
+func awaitHook[T any](t *testing.T, reached <-chan struct{}, done <-chan T) {
+	t.Helper()
+	select {
+	case <-reached:
+	case r := <-done:
+		t.Fatalf("the worker returned %+v before it reached its hook", r)
+	}
+}
+
 // Ruling 2: admission and revocation race. Each order is forced with hooks
 // (the caller stopped at a point while the watch's revocation runs on
 // another goroutine), never with sleeps:
@@ -700,7 +718,7 @@ func TestOpenAdmissionRacesARevocation(t *testing.T) {
 			_, err := c.openHostDirsRefusal(meta)
 			done <- err
 		}()
-		<-reached
+		awaitHook(t, reached, done)
 		revoke(c)
 		close(proceed)
 		if err := <-done; !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "found not in force while its binding was being verified") {
@@ -739,7 +757,7 @@ func TestOpenAdmissionRacesARevocation(t *testing.T) {
 				srv, err := startTestP9(t, c, "o")
 				done <- result{srv, err}
 			}()
-			<-reached
+			awaitHook(t, reached, done)
 			revoke(c)
 			close(proceed)
 			r := <-done
@@ -766,13 +784,100 @@ func TestOpenAdmissionRacesARevocation(t *testing.T) {
 				}
 				done <- srv
 			}()
-			<-reached
+			awaitHook(t, reached, done)
 			close(proceed)
 			if srv := <-done; srv == nil || !p9ServerListening(srv) || p9Count(c, "o") != 1 {
 				t.Errorf("server %v not registered and serving", srv)
 			}
 		})
 	}
+	// CodeRabbit (PR 544): the revocation takes a registered server under
+	// c.mu and closes it only after it unlocks. A starter that reaches
+	// Start in between must neither start it nor return it, and a server
+	// already started must take no connection in between. The control for
+	// both is the no-revocation case above.
+	t.Run("taken before Start, closed after it: never started nor returned", func(t *testing.T) {
+		c, meta := setup(t)
+		admitOpen(t, c, meta)
+		startAt, startGo := make(chan struct{}), make(chan struct{})
+		c.p9BeforeStart = hookAt(startAt, startGo)
+		type result struct {
+			srv *P9Server
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			srv, err := startTestP9(t, c, "o")
+			done <- result{srv, err}
+		}()
+		awaitHook(t, startAt, done)
+		c.mu.Lock()
+		srv := c.p9Servers["o"][0]
+		c.mu.Unlock()
+		takenAt, takenGo := make(chan struct{}), make(chan struct{})
+		c.revokeTaken = func() {
+			takenAt <- struct{}{}
+			<-takenGo
+		}
+		revoked := make(chan struct{})
+		go func() {
+			revoke(c)
+			close(revoked)
+		}()
+		awaitHook(t, takenAt, revoked)
+		// The revocation has taken the server and not closed it yet: the
+		// starter goes on to Start and its check.
+		close(startGo)
+		r := <-done
+		srv.mu.Lock()
+		started := srv.started
+		srv.mu.Unlock()
+		close(takenGo)
+		<-revoked
+		if r.srv != nil || !errors.Is(r.err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("startP9Server returned a server = %v, error %v; want refused", r.srv != nil, r.err)
+		}
+		if started {
+			t.Error("a server the revocation had taken was started")
+		}
+		if p9ServerListening(srv) {
+			t.Error("the taken server outlived the revocation")
+		}
+	})
+	t.Run("started, taken, not yet closed: no connection is taken", func(t *testing.T) {
+		c, meta := setup(t)
+		admitOpen(t, c, meta)
+		srv, err := startTestP9(t, c, "o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		takenAt, takenGo := make(chan struct{}), make(chan struct{})
+		c.revokeTaken = func() {
+			takenAt <- struct{}{}
+			<-takenGo
+		}
+		revoked := make(chan struct{})
+		go func() {
+			revoke(c)
+			close(revoked)
+		}()
+		awaitHook(t, takenAt, revoked)
+		// From the shed's own address (the peer the server accepts): the
+		// server must hang up at once instead of serving it.
+		conn, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rerr := conn.Read(make([]byte, 1))
+		_ = conn.Close()
+		close(takenGo)
+		<-revoked
+		var ne net.Error
+		if errors.As(rerr, &ne) && ne.Timeout() {
+			t.Error("a connection made after the revocation took the server was held open (served) until it closed the server")
+		}
+	})
 	// A revocation that comes once the server is registered and started
 	// closes it as any other.
 	t.Run("revoked after Start: closed", func(t *testing.T) {
@@ -787,6 +892,83 @@ func TestOpenAdmissionRacesARevocation(t *testing.T) {
 			t.Error("a served open shed's server outlived the revocation")
 		}
 	})
+}
+
+// CodeRabbit (PR 544): a revocation closes every open shed's servers at
+// once. Open sheds a and b are served; a's one connection has a handler that
+// does not finish (a request wedged in a host syscall), so a's Close waits
+// out its drain backstop. b's listener is closed while a's drain still
+// runs, not after it.
+func TestRevocationClosesEveryShedAtOnce(t *testing.T) {
+	c, cfg := newP9TeardownClient(t)
+	_, _ = withFakeNetpol(c, netpolicy.Open)
+	metaA := writeNetInstance(t, cfg.InstanceDir, "a", config.StatusRunning, "open", 0)
+	metaB := writeNetInstance(t, cfg.InstanceDir, "b", config.StatusRunning, "open", 1)
+	c.networkPolicyAtStart(context.Background())
+	admitOpen(t, c, metaA)
+	admitOpen(t, c, metaB)
+	wedged := make(chan struct{})
+	release := sync.OnceFunc(func() { close(wedged) })
+	defer release()
+	c.p9BeforeStart = func(name string) {
+		if name != "a" {
+			return
+		}
+		c.mu.Lock()
+		srv := c.p9Servers["a"][0]
+		c.mu.Unlock()
+		srv.serveConn = func(net.Conn) { <-wedged }
+		srv.drainTimeout = time.Minute
+	}
+	srvA, err := startTestP9(t, c, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvB, err := startTestP9(t, c, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", srvA.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		srvA.mu.Lock()
+		n := len(srvA.conns)
+		srvA.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a's connection was never taken")
+		}
+	}
+	revoked := make(chan struct{})
+	go func() {
+		c.revokeOpenExports("a test loss", c.netpol.MarkLost())
+		close(revoked)
+	}()
+	closedB := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if !p9ServerListening(srvB) {
+			closedB = true
+			break
+		}
+	}
+	select {
+	case <-revoked:
+		t.Fatal("the revocation returned while a's handler was wedged (the test's premise)")
+	default:
+	}
+	if !closedB {
+		t.Error("b's listener stayed open while a's close waited for its wedged handler")
+	}
+	if p9ServerListening(srvA) {
+		t.Error("a's listener stayed open while its close waited for its wedged handler")
+	}
+	release()
+	<-revoked
 }
 
 // Ruling 3: a revocation belongs to the admissions it outdates, not to a

@@ -245,8 +245,10 @@ func (want tableContents) lacks(got tableContents, mode verifyMode) string {
 // anchoredRule reports whether a rule of chain is compared by its matches
 // and verdict even in a countRules verification: the TAP ingress drops and
 // the drops of a shed's address from another interface (the first rules of
-// the inet input and forward chains) and the bridge's drop of VLAN-tagged
-// frames; every rule of the bridge table's post, to_closed, to_gated and
+// the inet input and forward chains), the bridge's drop of VLAN-tagged
+// frames, and the bridge table's choice of bridge (the first rule of its
+// prerouting and forward chains: on another bridge's name every frame of
+// this one is accepted before any check); every rule of the bridge table's post, to_closed, to_gated and
 // to_open chains (what the bridge sends out of a closed or a gated shed's
 // TAP, and where it may send an open shed's traffic); every rule of the
 // gated sheds' own chains (the redirect, their input and what the host
@@ -260,6 +262,7 @@ func anchoredRule(chain, rule string) bool {
 		return true
 	}
 	return rule == tapIngressDrop || rule == openTapIngressDrop || rule == vlanDrop || isForeignSourceDrop(rule) ||
+		strings.HasPrefix(rule, "meta ibrname ") ||
 		strings.Contains(rule, "@gated4") || strings.Contains(rule, "@gated_ports") || strings.Contains(rule, "@open_") || strings.Contains(rule, "@open4")
 }
 
@@ -362,6 +365,41 @@ func verifyListing(script string, got reference, table string, mode verifyMode) 
 		}
 		if what := want.lacks(have, mode); what != "" {
 			return fmt.Sprintf("table %s %s: %s", f.family, table, what)
+		}
+	}
+	return ""
+}
+
+// verifyApplied is verifyListing in countRules for the listing of a whole
+// rule set just applied, which must also hold nothing more in a set than the
+// script gave it: an element beside the script's (a TAP, MAC and address
+// tuple of an open shed's binding, a guarded shed's address) authorizes
+// what the script does not. Interval sets are compared by coverage only
+// (nft may print a range in other pieces).
+func verifyApplied(script string, got reference, table string) string {
+	if what := verifyListing(script, got, table, countRules); what != "" {
+		return what
+	}
+	for _, f := range []struct{ family, text string }{{"bridge", got.bridge}, {"inet", got.inet}} {
+		want, ok := parseTable(script, f.family, table)
+		if !ok {
+			continue
+		}
+		have, _ := parseTable(f.text, f.family, table)
+		for _, name := range sortedKeys(want.sets) {
+			ws := want.sets[name]
+			if ws.interval {
+				continue
+			}
+			wanted := map[string]bool{}
+			for _, e := range ws.elems {
+				wanted[normElement(e)] = true
+			}
+			for _, e := range have.sets[name].elems {
+				if !wanted[normElement(e)] {
+					return fmt.Sprintf("table %s %s: set %s holds %s, which was not applied", f.family, table, name, e)
+				}
+			}
 		}
 	}
 	return ""

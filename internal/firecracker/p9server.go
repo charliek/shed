@@ -293,6 +293,25 @@ func (s *P9Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
+// isClosed reports whether Close has begun or a revocation has taken the
+// server (revoke).
+func (s *P9Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// revoke marks the server closed before Close runs (revokeOpenExports takes
+// it under Client.mu and closes it after): from here Start is a no-op, the
+// accept loop registers no further connection, and isClosed is true, so a
+// starter that has not yet started it refuses it. Close still does the
+// closing.
+func (s *P9Server) revoke() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+}
+
 // Close stops the server: it refuses new connections, closes the listener,
 // force-closes every live connection, waits for their handlers for at most
 // drainTimeout, and closes the shared directory's root. A handler still
@@ -304,13 +323,6 @@ func (s *P9Server) Addr() string {
 // Close is idempotent and safe to call concurrently: the work runs once and
 // every caller gets the same result. Close before Start only closes the
 // listener.
-// isClosed reports whether Close has begun.
-func (s *P9Server) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
-}
-
 func (s *P9Server) Close() error {
 	s.closeOnce.Do(func() { s.closeErr = s.close() })
 	return s.closeErr

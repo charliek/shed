@@ -1090,6 +1090,9 @@ func (c *Client) revokeOpenExports(why string, lostAt uint64) {
 		var keep []*P9Server
 		for _, srv := range servers {
 			if srv.openAt != 0 && srv.openAt < c.p9LostAt {
+				// Taken: it starts and registers nothing from here,
+				// before it is closed below.
+				srv.revoke()
 				closing[name] = append(closing[name], srv)
 			} else {
 				keep = append(keep, srv)
@@ -1104,15 +1107,22 @@ func (c *Client) revokeOpenExports(why string, lostAt uint64) {
 		}
 	}
 	c.mu.Unlock()
+	if c.revokeTaken != nil {
+		c.revokeTaken()
+	}
 	names := make([]string, 0, len(closing))
 	for name := range closing {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// One set for every shed: each Close shuts its listener before it waits
+	// for its handlers, so no shed's listener waits on another's drain.
+	var all []*P9Server
 	for _, name := range names {
 		log.Printf("ERROR: network policy: open shed %s: its address binding is not in force and could not be put back (%s); closing its %d 9P server(s) (its host directories and server mounts) until its next start verifies the binding", name, why, len(closing[name]))
-		closeP9ServerSet(closing[name])
+		all = append(all, closing[name]...)
 	}
+	closeP9ServerSet(all)
 }
 
 // repairOpenForwarding deletes, for the open sheds in the desired state (or

@@ -12,36 +12,41 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
 const (
-	sniffEnv  = "SHED_NETNS_SNIFF"  // "dstip|dport|millis"
+	sniffEnv  = "SHED_NETNS_SNIFF"  // "dstip|dport"
 	repairEnv = "SHED_NETNS_REPAIR" // the sheds, as JSON
 )
 
-// helperSniff counts, for SHED_NETNS_SNIFF's time, the IPv4 UDP frames to
-// dstip:dport that reach eth0 whatever their destination MAC (AF_PACKET:
-// what a guest sees on its NIC, which its IP layer would drop when the
-// address is not its own). It prints "ready" once listening, then the count.
+// helperSniff counts the IPv4 UDP frames to SHED_NETNS_SNIFF's dstip:dport
+// that reach eth0 whatever their destination MAC (AF_PACKET: what a guest
+// sees on its NIC, which its IP layer would drop when the address is not
+// its own). It prints "ready" once listening, counts until its standard
+// input closes (so the window ends only when the parent says, after its
+// send), then prints the count. A receive error other than the timeout it
+// polls with fails it.
 func helperSniff() int {
 	f := strings.Split(os.Getenv(sniffEnv), "|")
-	if len(f) != 3 {
+	if len(f) != 2 {
 		fmt.Fprintf(os.Stderr, "sniff: bad spec %q\n", os.Getenv(sniffEnv))
 		return 1
 	}
 	dst := net.ParseIP(f[0]).To4()
 	port, perr := strconv.Atoi(f[1])
-	ms, merr := strconv.Atoi(f[2])
-	if dst == nil || perr != nil || merr != nil {
+	if dst == nil || perr != nil {
 		fmt.Fprintf(os.Stderr, "sniff: bad spec %q\n", os.Getenv(sniffEnv))
 		return 1
 	}
@@ -61,14 +66,32 @@ func helperSniff() int {
 		return 1
 	}
 	tv := syscall.NsecToTimeval((50 * time.Millisecond).Nanoseconds())
-	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		fmt.Fprintf(os.Stderr, "sniff: receive timeout: %v\n", err)
+		return 1
+	}
+	stop := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(stop)
+	}()
 	fmt.Println("ready")
 	n := 0
 	buf := make([]byte, 2048)
-	for deadline := time.Now().Add(time.Duration(ms) * time.Millisecond); time.Now().Before(deadline); {
+	for {
+		select {
+		case <-stop:
+			fmt.Println(n)
+			return 0
+		default:
+		}
 		got, from, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
-			continue
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "sniff: receive: %v\n", err)
+			return 1
 		}
 		if ll, ok := from.(*syscall.SockaddrLinklayer); ok && ll.Pkttype == syscall.PACKET_OUTGOING {
 			continue
@@ -83,8 +106,6 @@ func helperSniff() int {
 		}
 		n++
 	}
-	fmt.Println(n)
-	return 0
 }
 
 // helperRepair runs RepairForwarding on shed-br0 for SHED_NETNS_REPAIR's
@@ -108,16 +129,23 @@ func helperRepair() int {
 
 // sniffer is a running helperSniff.
 type sniffer struct {
-	cmd *exec.Cmd
-	out *bufio.Reader
+	cmd   *exec.Cmd
+	out   *bufio.Reader
+	stdin io.WriteCloser
+	wait  func() error // the one Wait, whoever calls it first
 }
 
-// sniff starts counting in ns the UDP frames to dst:port for d.
-func (tp *topo) sniff(ns, dst string, port int, d time.Duration) *sniffer {
+// sniff starts counting in ns the UDP frames to dst:port; count ends the
+// window. A test that fails before count kills and reaps it.
+func (tp *topo) sniff(ns, dst string, port int) *sniffer {
 	tp.t.Helper()
 	cmd := exec.Command("ip", "netns", "exec", tp.ns(ns), tp.exe, "-test.run=^$")
-	cmd.Env = append(os.Environ(), helperEnv+"=sniff", fmt.Sprintf("%s=%s|%d|%d", sniffEnv, dst, port, d.Milliseconds()))
+	cmd.Env = append(os.Environ(), helperEnv+"=sniff", fmt.Sprintf("%s=%s|%d", sniffEnv, dst, port))
 	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		tp.t.Fatal(err)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		tp.t.Fatal(err)
@@ -125,21 +153,30 @@ func (tp *topo) sniff(ns, dst string, port int, d time.Duration) *sniffer {
 	if err := cmd.Start(); err != nil {
 		tp.t.Fatal(err)
 	}
-	s := &sniffer{cmd: cmd, out: bufio.NewReader(stdout)}
+	s := &sniffer{cmd: cmd, out: bufio.NewReader(stdout), stdin: stdin, wait: sync.OnceValue(cmd.Wait)}
+	tp.t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = s.wait()
+	})
 	if line, err := s.out.ReadString('\n'); err != nil || strings.TrimSpace(line) != "ready" {
 		tp.t.Fatalf("sniffer in %s: %q, %v", ns, line, err)
 	}
 	return s
 }
 
-// count waits for the sniffer's time to end and returns its count.
-func (s *sniffer) count(t *testing.T) int {
+// count ends the sniffer's window grace after the caller's send returned
+// (so the window covers the send and what is still in flight after it),
+// and returns its count.
+func (s *sniffer) count(t *testing.T, grace time.Duration) int {
 	t.Helper()
+	time.Sleep(grace)
+	_ = s.stdin.Close()
 	line, err := s.out.ReadString('\n')
-	_ = s.cmd.Wait()
+	werr := s.wait()
 	n, cerr := strconv.Atoi(strings.TrimSpace(line))
-	if err != nil || cerr != nil {
-		t.Fatalf("sniffer printed %q (%v)", line, err)
+	if err != nil || cerr != nil || werr != nil {
+		t.Fatalf("sniffer printed %q (%v), exited %v", line, err, werr)
 	}
 	return n
 }
@@ -191,9 +228,9 @@ func TestNetnsOpenRecoveryLeavesNoPoison(t *testing.T) {
 	toG1 := func() (atG1, atG2 int) {
 		tp.t.Helper()
 		before := g1Count()
-		s := tp.sniff("g2", g1IP, probePort, 700*time.Millisecond)
+		s := tp.sniff("g2", g1IP, probePort)
 		tp.send("host", fmt.Sprintf("%s:%d", g1IP, probePort))
-		atG2 = s.count(tp.t)
+		atG2 = s.count(tp.t, 300*time.Millisecond)
 		return g1Count() - before, atG2
 	}
 	// Control with the binding in force: the host's traffic reaches g1.

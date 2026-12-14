@@ -65,14 +65,17 @@ type Client struct {
 	// is both checked against it and registered (startP9Server), and the
 	// revocation both raises it and takes the servers it closes.
 	p9LostAt uint64
-	// p9BeforeRegister, p9BeforeStart and openVerified are test hooks:
-	// startP9Server calls the first before it checks the admission and
-	// registers the server and the second between that and the server's
-	// Start; openHostDirsRefusal calls the third between its verification
-	// and its check that no loss outdated it.
+	// p9BeforeRegister, p9BeforeStart, openVerified and revokeTaken are
+	// test hooks: startP9Server calls the first before it checks the
+	// admission and registers the server and the second between that and
+	// the server's Start; openHostDirsRefusal calls the third between its
+	// verification and its check that no loss outdated it;
+	// revokeOpenExports calls the fourth between taking the servers it
+	// closes (under mu) and closing them.
 	p9BeforeRegister func(name string)
 	p9BeforeStart    func(name string)
 	openVerified     func(name string)
+	revokeTaken      func()
 
 	// shedLocks serializes per-shed-name lifecycle operations. Originally
 	// added for CreateShed-vs-CreateShed TOCTOU but the lock has broadened
@@ -676,8 +679,9 @@ func (c *Client) startP9Server(name, bridgeIP, guestIP string, root *os.File, ho
 	// The admission is checked and the server registered together, before
 	// it accepts anything: a revocation (revokeOpenExports, under the same
 	// lock) either comes first and refuses it here, or comes after and
-	// takes it with the rest (a server it closes before Start never
-	// starts).
+	// takes it with the rest: one it takes before Start never starts, even
+	// while the revocation has not yet closed it (P9Server.revoke), and is
+	// refused here.
 	c.mu.Lock()
 	at, refusal := c.p9AdmissionLocked(name, guarded)
 	if refusal != nil {

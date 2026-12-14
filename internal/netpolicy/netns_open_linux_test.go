@@ -204,6 +204,15 @@ func TestNetnsOpenBinding(t *testing.T) {
 	})
 	t.Run("the last removal deletes the tables", func(t *testing.T) {
 		tp.t = t
+		// On its own (-run) too: g1 is removed here when the subtest
+		// before did not run (a removal of a shed already gone is a
+		// no-op), and one binding left keeps the tables.
+		if err := m.Remove(ctx, "g1"); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := m.Present(ctx); err != nil || !ok {
+			t.Errorf("Present with one open shed left = %v, %v", ok, err)
+		}
 		if err := m.Remove(ctx, "g2"); err != nil {
 			t.Fatal(err)
 		}

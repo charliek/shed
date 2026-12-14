@@ -294,17 +294,23 @@ func TestNetnsBindingFrames(t *testing.T) {
 	}
 	table := m.TableName()
 
+	// Each row of the VLAN matrices is its own subtest (from, as, tag), run
+	// in turn on the one topology.
 	t.Run("VLAN-tagged frames are dropped", func(t *testing.T) {
 		tp.t = t
 		for _, a := range attackers {
 			for _, v := range victims {
 				for _, tag := range tags {
-					if arp, n := tagged(a, v, tag.tpid); arp || n != 0 {
-						t.Errorf("%s ARP and IPv4 from %s as %s: ARP taken %v, %d datagram(s) reached %s; want neither", tag.name, a.ns, v.name, arp, n, v.sink)
-					}
+					t.Run(fmt.Sprintf("from %s as %s %s", a.ns, v.name, tag.name), func(t *testing.T) {
+						tp.t = t
+						if arp, n := tagged(a, v, tag.tpid); arp || n != 0 {
+							t.Errorf("%s ARP and IPv4 from %s as %s: ARP taken %v, %d datagram(s) reached %s; want neither", tag.name, a.ns, v.name, arp, n, v.sink)
+						}
+					})
 				}
 			}
 		}
+		tp.t = t
 		// The untagged frames of the attackers' own addresses still pass.
 		tp.expect("g2", hostPort(7001), "", true)
 		tp.expect("g4", hostPort(7001), "", true)
@@ -319,15 +325,19 @@ func TestNetnsBindingFrames(t *testing.T) {
 		}()
 		for _, v := range victims {
 			for _, tag := range tags {
-				if arp, n := tagged(attacker{"g4", g4MAC}, v, tag.tpid); !arp || n != copies {
-					t.Errorf("%s ARP and IPv4 from g4 as %s with no VLAN drop: ARP taken %v, %d of %d datagrams; want both (the drop is what stops them)", tag.name, v.name, arp, n, copies)
-				}
-				// The open port's own chain passes only ARP, IPv4 and IPv6.
-				if arp, n := tagged(attacker{"g2", g2MAC}, v, tag.tpid); arp || n != 0 {
-					t.Errorf("%s ARP and IPv4 from g2 as %s with no VLAN drop: ARP taken %v, %d datagram(s); want neither", tag.name, v.name, arp, n)
-				}
+				t.Run(fmt.Sprintf("as %s %s", v.name, tag.name), func(t *testing.T) {
+					tp.t = t
+					if arp, n := tagged(attacker{"g4", g4MAC}, v, tag.tpid); !arp || n != copies {
+						t.Errorf("%s ARP and IPv4 from g4 as %s with no VLAN drop: ARP taken %v, %d of %d datagrams; want both (the drop is what stops them)", tag.name, v.name, arp, n, copies)
+					}
+					// The open port's own chain passes only ARP, IPv4 and IPv6.
+					if arp, n := tagged(attacker{"g2", g2MAC}, v, tag.tpid); arp || n != 0 {
+						t.Errorf("%s ARP and IPv4 from g2 as %s with no VLAN drop: ARP taken %v, %d datagram(s); want neither", tag.name, v.name, arp, n)
+					}
+				})
 			}
 		}
+		tp.t = t
 	})
 	t.Run("ARP whose sender MAC is not its Ethernet source is dropped", func(t *testing.T) {
 		tp.t = t

@@ -193,9 +193,10 @@ type Manager struct {
 	// included) is an error, never a quiet tick.
 	bound bool
 	// seq orders, on one counter, each verification of an open shed's
-	// binding that succeeded (VerifyOpenBinding's answer) and each check
-	// that found the binding not in force (lostAt): an admission verified
-	// before a loss was seen is not trusted after it.
+	// binding (VerifyOpenBinding's answer, numbered before it reads the
+	// kernel) and each check that found the binding not in force (lostAt):
+	// an admission verified before a loss was seen, or while it was being
+	// recorded, is not trusted after it.
 	seq uint64
 	// lostAt is seq when a check last found the tables not in force (0:
 	// never).
@@ -466,8 +467,9 @@ func (m *Manager) OpenBinding(name string) error {
 // to its 9P servers as it. It never trusts the Manager's record of an
 // earlier apply alone.
 //
-// at is the verification's place in the binding sequence: a loss the watch
-// finds later (LostAt greater than at) outdates it.
+// at is the verification's place in the binding sequence, taken before the
+// tables are read: a loss recorded while they are, or later (LostAt greater
+// than at), outdates it.
 func (m *Manager) VerifyOpenBinding(ctx context.Context, name string) (at uint64, err error) {
 	if !m.available() {
 		return 0, errors.New(m.bindingUnavailableWhy())
@@ -488,10 +490,14 @@ func (m *Manager) VerifyOpenBinding(ctx context.Context, name string) (at uint64
 	case !ok:
 		return 0, errors.New("no address binding was applied for it")
 	}
+	// Numbered before the kernel is read: a loss recorded while it is
+	// (MarkLost, or a check that could not take the slot) is numbered
+	// after the answer and outdates it.
+	at = m.nextSeq()
 	if !pending && ref != nil {
 		got, _, err := m.list(cctx)
 		if err == nil && ref.differs(got, m.TableName()) == "" && verifyShed(refCfg, s, got, countRules) == "" {
-			return m.nextSeq(), nil
+			return at, nil
 		}
 	}
 	// Not listed, not as the last apply left them, not verified, or no
@@ -509,7 +515,7 @@ func (m *Manager) VerifyOpenBinding(ctx context.Context, name string) (at uint64
 	if what := verifyShed(refCfg, s, *ref, countRules); what != "" {
 		return 0, fmt.Errorf("tables %s do not bind it after they were applied again: %s", m.TableName(), what)
 	}
-	return m.nextSeq(), nil
+	return at, nil
 }
 
 // OpenNames returns the open sheds in the desired state (those whose
@@ -1364,7 +1370,7 @@ func (m *Manager) applyHeld(ctx context.Context, b budget) error {
 	if !both {
 		return m.setFailed(m.enforcementErr("tables %s went right after they were applied (%s)", m.TableName(), ref.missing(m.TableName())))
 	}
-	if what := verifyListing(script, ref, m.TableName(), countRules); what != "" {
+	if what := verifyApplied(script, ref, m.TableName()); what != "" {
 		return m.setFailed(m.enforcementErr("tables %s changed right after they were applied (%s)", m.TableName(), what))
 	}
 	m.mu.Lock()

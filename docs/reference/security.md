@@ -1393,9 +1393,11 @@ derived from its vsock CID, and each server allocates CIDs from its own
 servers on one bridge whose CID ranges overlap can give two sheds the same
 MAC; each server's binding then drops the other's frames that carry it (the
 other's shed loses its network). Give each server a range no other server on
-the bridge reaches (the parallel dev server's `600` beside the default `100`,
-say). The server warns at its start when the bridge's forwarding table has
-one of its sheds' MACs on another port than that shed's TAP.
+the bridge reaches. A server allocates upward from its base to 65535, not up
+to the next server's base: the parallel dev server's `600` beside the
+default `100` stays clear only while the default server holds at most 500
+sheds at once. The server warns at its start when the bridge's forwarding
+table has one of its sheds' MACs on another port than that shed's TAP.
 
 **When the binding cannot be applied, no host directory is served.** The
 binding needs `nft` and this server's tables applied and verified. When it

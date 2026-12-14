@@ -837,6 +837,83 @@ func TestManagerApplyVerifiesTheListing(t *testing.T) {
 	}
 }
 
+// CodeRabbit (PR 544): the listing of a whole rule set just applied must hold
+// nothing more in a set than the script gave it. An extra tuple in the open
+// sheds' binding (letting o's TAP claim another address), or an extra
+// address in a guarded set, beside every element applied, fails the apply:
+// it stays pending, is not recorded as the reference, and no binding is
+// vouched for on it. The control: the honest listing is recorded.
+func TestManagerApplyRefusesExtraSetElements(t *testing.T) {
+	ctx := context.Background()
+	o, a := openShed("o", "shed-tap-1", "172.30.0.3"), guarded("a", "shed-tap-0", "172.30.0.2")
+	for _, tc := range []struct{ name, family, from, to, want string }{
+		{"open binding tuple", "bridge", `"shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.3`, `"shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.3, "shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.9`, `set open_addr4 holds "shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.9`},
+		{"open port and MAC", "bridge", `"shed-tap-1" . 02:fc:00:00:00:03 }`, `"shed-tap-1" . 02:fc:00:00:00:03, "shed-tap-1" . 02:fc:00:00:00:09 }`, "set open_port_mac holds"},
+		{"guarded address", "bridge", `"shed-tap-0" . 02:fc:00:00:00:02 . 172.30.0.2`, `"shed-tap-0" . 02:fc:00:00:00:02 . 172.30.0.2, "shed-tap-0" . 02:fc:00:00:00:02 . 172.30.0.9`, "set addr4 holds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{}
+			m := NewManager(testConfig(), f, Open)
+			if err := m.Rebuild(ctx, []Shed{a, o}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(tableText(f.script, tc.family), tc.from) {
+				t.Fatalf("fixture does not match:\n%s", tableText(f.script, tc.family))
+			}
+			// Control: the honest listing verifies.
+			if _, err := m.VerifyOpenBinding(ctx, "o"); err != nil {
+				t.Fatalf("control: %v", err)
+			}
+			m.runner = &tamperAfterApply{fakeRunner: f, family: tc.family, from: tc.from, to: tc.to}
+			err := m.Rebuild(ctx, []Shed{a, o})
+			if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("apply whose listing holds an extra element = %v, want %q", err, tc.want)
+			}
+			if !m.Pending() {
+				t.Error("not pending")
+			}
+			if _, err := m.VerifyOpenBinding(ctx, "o"); err == nil {
+				t.Error("a binding was vouched for on a listing with an extra element")
+			}
+		})
+	}
+}
+
+// CodeRabbit (PR 544): an open shed's binding is not vouched for on tables
+// whose prerouting chain selects another bridge (every frame of this one
+// accepted before any check), however many rules they have: neither by the
+// single-shed check of a listing nor by VerifyOpenBinding, whose apply again
+// is listed that way. The control: the same listing on this bridge verifies.
+func TestManagerVerifyOpenBindingChecksTheBridge(t *testing.T) {
+	ctx := context.Background()
+	o := openShed("o", "shed-tap-1", "172.30.0.3")
+	f := &fakeRunner{}
+	m := NewManager(testConfig(), f, Open)
+	if err := m.Rebuild(ctx, []Shed{o}); err != nil {
+		t.Fatal(err)
+	}
+	const from, to = `meta ibrname != "shed-br0" accept`, `meta ibrname != "other-br0" accept`
+	ref := reference{bridge: tableText(f.script, "bridge"), inet: tableText(f.script, "inet")}
+	if what := verifyShed(testConfig(), o, ref, countRules); what != "" {
+		t.Fatalf("control: %s", what)
+	}
+	other := ref
+	other.bridge = strings.Replace(ref.bridge, from, to, 1)
+	if other.bridge == ref.bridge {
+		t.Fatal("fixture does not match")
+	}
+	if what := verifyShed(testConfig(), o, other, countRules); !strings.Contains(what, "chain pre rule 1 is") {
+		t.Errorf("single-shed check of tables on another bridge = %q", what)
+	}
+	m.runner = &tamperAfterApply{fakeRunner: f, family: "bridge", from: from, to: to}
+	f.mu.Lock()
+	f.installed = false
+	f.mu.Unlock()
+	if _, err := m.VerifyOpenBinding(ctx, "o"); err == nil || !strings.Contains(err.Error(), "chain pre rule 1 is") {
+		t.Errorf("VerifyOpenBinding over tables applied again on another bridge = %v", err)
+	}
+}
+
 // tamperAfterApply rewrites every listing of one table, as a reload that
 // changes the table right after each apply would.
 type tamperAfterApply struct {
@@ -2072,6 +2149,83 @@ func TestManagerCheckAfterNFTIsLost(t *testing.T) {
 			t.Errorf("never-bound tick %d = %v (lost at %d)", tick, err, never.LostAt())
 		}
 	}
+}
+
+// loseDuringList records a loss of the bindings (MarkLost, as the bridge
+// watch does, outside the apply slot) while a listing of family is read:
+// the one after skip others.
+type loseDuringList struct {
+	*fakeRunner
+	m      *Manager
+	family string
+	skip   int
+	lost   uint64
+}
+
+func (r *loseDuringList) Run(ctx context.Context, stdin string, args ...string) ([]byte, error) {
+	out, err := r.fakeRunner.Run(ctx, stdin, args...)
+	if r.lost == 0 && len(args) > 3 && args[1] == "list" && args[3] == r.family {
+		if r.skip == 0 {
+			r.lost = r.m.MarkLost()
+		}
+		r.skip--
+	}
+	return out, err
+}
+
+// CodeRabbit (PR 544): a loss recorded while VerifyOpenBinding reads the
+// kernel (on the listing of a binding in force, and on the listing after an
+// apply again) outdates its answer: the answer is numbered before the read,
+// so LostAt is past it. The control: a loss recorded before the call is
+// before its answer.
+func TestManagerVerifyOpenBindingLossDuringTheRead(t *testing.T) {
+	ctx := context.Background()
+	o := openShed("o", "shed-tap-1", "172.30.0.3")
+	for _, tc := range []struct {
+		name   string
+		damage bool // the tables deleted first: the read is after an apply again
+	}{
+		{"binding in force", false},
+		{"applied again", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{}
+			m := NewManager(testConfig(), f, Open)
+			if err := m.Rebuild(ctx, []Shed{o}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.damage {
+				f.mu.Lock()
+				f.installed = false
+				f.mu.Unlock()
+			}
+			// Applied again: the loss lands on the listing after the
+			// apply, not on the first read that found the tables gone.
+			r := &loseDuringList{fakeRunner: f, m: m, family: "bridge", skip: map[bool]int{true: 1}[tc.damage]}
+			m.runner = r
+			at, err := m.VerifyOpenBinding(ctx, "o")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.lost == 0 || tc.damage && len(f.applies()) != 2 {
+				t.Fatalf("no loss during the read, or no apply again (%d applies): the test's premise", len(f.applies()))
+			}
+			if m.LostAt() <= at {
+				t.Errorf("verification %d, loss during its read %d: the loss does not outdate it", at, m.LostAt())
+			}
+		})
+	}
+	t.Run("loss before the call (control)", func(t *testing.T) {
+		m := NewManager(testConfig(), &fakeRunner{}, Open)
+		if err := m.Rebuild(ctx, []Shed{o}); err != nil {
+			t.Fatal(err)
+		}
+		lost := m.MarkLost()
+		at, err := m.VerifyOpenBinding(ctx, "o")
+		if err != nil || at <= lost {
+			t.Errorf("verification after the loss = %d, %v; want one numbered past it (%d)", at, err, lost)
+		}
+	})
 }
 
 // VerifyOpenBinding reads the kernel at every call: a table that is what the

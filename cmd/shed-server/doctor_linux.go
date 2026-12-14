@@ -226,21 +226,27 @@ func (d *doctor) checkOpenBinding(ctx context.Context) {
 	running, listErr := runningOpenSheds(config.ExpandPath(d.cfg.Firecracker.InstanceDir))
 	p := bindingProbe(ctx, npCfg, running)
 	learns, learnErr := bridgeLearning(bridge)
+	// Whatever else the line says, it says when not every running open
+	// shed could be read (and so checked).
+	unread := ""
+	if listErr != nil {
+		unread = fmt.Sprintf("; the running open sheds could not all be listed (%v), so not every one's binding is checked", listErr)
+	}
 	switch {
 	case !p.NFT:
-		d.fail(name, "nft is not installed: open sheds' addresses cannot be bound to their TAPs on the bridge, so host directories (--local-dir, --add-dir) and server mounts are refused to open sheds; install nftables")
+		d.fail(name, "nft is not installed: open sheds' addresses cannot be bound to their TAPs on the bridge, so host directories (--local-dir, --add-dir) and server mounts are refused to open sheds; install nftables"+unread)
 	case errors.Is(learnErr, firecracker.ErrNoLinkLocalLearnUnsupported):
-		d.fail(name, fmt.Sprintf("%v: the bridge learns MAC addresses from link-local frames, past the binding, so host directories and server mounts are refused to open sheds", learnErr))
+		d.fail(name, fmt.Sprintf("%v: the bridge learns MAC addresses from link-local frames, past the binding, so host directories and server mounts are refused to open sheds", learnErr)+unread)
 	case learns && p.Present:
-		d.fail(name, fmt.Sprintf("bridge %s learns MAC addresses from link-local frames (no_linklocal_learn 0) while the server runs: a shed could take another's traffic past the binding; the running server sets it again at its next check (within 30 seconds, or a second with a gated or none shed), and closes open sheds' host directories if it cannot", bridge))
+		d.fail(name, fmt.Sprintf("bridge %s learns MAC addresses from link-local frames (no_linklocal_learn 0) while the server runs: a shed could take another's traffic past the binding; the running server sets it again at its next check (within 30 seconds, or a second with a gated or none shed), and closes open sheds' host directories if it cannot", bridge)+unread)
 	case p.Err != nil:
-		d.warn(name, fmt.Sprintf("nft present; the tables %s could not be listed (%v); run doctor as root to check them", table, p.Err))
+		d.warn(name, fmt.Sprintf("nft present; the tables %s could not be listed (%v); run doctor as root to check them", table, p.Err)+unread)
 	case !p.Present && len(running) > 0:
-		d.fail(name, fmt.Sprintf("table bridge %s is not applied, but %d open shed(s) are recorded as running: their addresses are not bound (is the server running?)", table, len(running)))
+		d.fail(name, fmt.Sprintf("table bridge %s is not applied, but %d open shed(s) are recorded as running: their addresses are not bound (is the server running?)", table, len(running))+unread)
 	case !p.Present:
-		d.warn(name, fmt.Sprintf("nft present; table bridge %s is not applied (the server is not running, or has no shed); the server applies it at its start and at each create, and serves open sheds host directories only once it is", table))
+		d.warn(name, fmt.Sprintf("nft present; table bridge %s is not applied (the server is not running, or has no shed); the server applies it at its start and at each create, and serves open sheds host directories only once it is", table)+unread)
 	case p.Problem != "":
-		d.fail(name, fmt.Sprintf("tables %s do not bind open sheds' addresses as this server renders them: %s; the running server applies them again at its next check (within 30 seconds, or a second with a gated or none shed), and closes and refuses open sheds' host directories while it cannot", table, p.Problem))
+		d.fail(name, fmt.Sprintf("tables %s do not bind open sheds' addresses as this server renders them: %s; the running server applies them again at its next check (within 30 seconds, or a second with a gated or none shed), and closes and refuses open sheds' host directories while it cannot", table, p.Problem)+unread)
 	case listErr != nil:
 		d.warn(name, fmt.Sprintf("nft present; tables %s applied; the running open sheds could not all be listed (%v), so not every one's binding is checked", table, listErr))
 	case learnErr != nil:
