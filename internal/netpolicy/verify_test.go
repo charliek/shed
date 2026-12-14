@@ -236,14 +236,16 @@ func TestVerifyListing(t *testing.T) {
 		{"prerouting on another bridge", "\t\tmeta ibrname != \"shed-br0\" accept\n\t\tether type { 8021q", "\t\tmeta ibrname != \"other-br0\" accept\n\t\tether type { 8021q", "chain pre rule 1 is"},
 		{"forward on another bridge", "\t\tmeta ibrname != \"shed-br0\" accept\n\t\tiifname @guarded_ports drop\n\t\toifname", "\t\tmeta ibrname != \"other-br0\" accept\n\t\tiifname @guarded_ports drop\n\t\toifname", "chain bridged rule 1 is"},
 	} {
-		tampered := strings.Replace(nftListing, tc.from, tc.to, 1)
-		if tampered == nftListing {
-			t.Fatalf("%s: fixture does not match", tc.name)
-		}
-		what := verifyListing(script, listingRef(tampered), table, countRules)
-		if !strings.Contains(what, tc.want) {
-			t.Errorf("%s: %q, want it to say %q", tc.name, what, tc.want)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			tampered := strings.Replace(nftListing, tc.from, tc.to, 1)
+			if tampered == nftListing {
+				t.Fatal("fixture does not match")
+			}
+			what := verifyListing(script, listingRef(tampered), table, countRules)
+			if !strings.Contains(what, tc.want) {
+				t.Errorf("%q, want it to say %q", what, tc.want)
+			}
+		})
 	}
 	// A rule added: both modes fail (a kept table's chains must be the
 	// current ones, not a superset).
