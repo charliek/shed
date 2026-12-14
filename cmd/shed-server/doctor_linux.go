@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/charliek/shed/internal/config"
 	"github.com/charliek/shed/internal/firecracker"
+	"github.com/charliek/shed/internal/netpolicy"
 	"github.com/charliek/shed/internal/vmimage"
 )
 
@@ -105,6 +107,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 
 	// --- Host directories ---
 	d.checkServerMounts()
+	d.checkOpenBinding(cmd.Context())
 
 	// --- Images + extensions ---
 	d.checkImages()
@@ -191,6 +194,74 @@ func (d *doctor) checkServerMounts() {
 	if len(bad) == 0 {
 		d.pass("server mounts", fmt.Sprintf("%d configured, none through a symbolic link", len(d.cfg.Mounts)))
 	}
+}
+
+// checkOpenBinding reports whether open sheds' addresses are bound to their
+// TAPs on the bridge (the server's nftables tables): without nft no open
+// shed is served a host directory (--local-dir, --add-dir) or a server
+// mount, which is a FAIL. With nft it PASSes only when the live tables hold
+// the binding as this server renders it (netpolicy.ProbeBindings: every
+// rule, in order, of the bridge table's prerouting and postrouting chains
+// and the open sheds' own chains, and of the inet table's input and
+// forward chains, each hooked as rendered on the configured bridge; each
+// running open shed's TAP, MAC and address in every open set), every
+// running open shed is known (a record that cannot be read is a WARN), and
+// the bridge learns no MAC from link-local frames.
+func (d *doctor) checkOpenBinding(ctx context.Context) {
+	if d.cfg.Firecracker == nil {
+		return
+	}
+	const name = "open-shed address binding"
+	bridge := d.cfg.Firecracker.BridgeName
+	if bridge == "" {
+		d.warn(name, "firecracker.bridge_name unset; the binding is checked once a bridge is configured")
+		return
+	}
+	table := netpolicy.TableName(d.cfg.Name)
+	npCfg, cfgErr := firecracker.NetworkPolicyConfig(d.cfg)
+	if cfgErr != nil {
+		d.warn(name, fmt.Sprintf("the rules cannot be rendered for this configuration (%v); the binding is not checked", cfgErr))
+		return
+	}
+	running, listErr := runningOpenSheds(config.ExpandPath(d.cfg.Firecracker.InstanceDir))
+	p := bindingProbe(ctx, npCfg, running)
+	learns, learnErr := bridgeLearning(bridge)
+	switch {
+	case !p.NFT:
+		d.fail(name, "nft is not installed: open sheds' addresses cannot be bound to their TAPs on the bridge, so host directories (--local-dir, --add-dir) and server mounts are refused to open sheds; install nftables")
+	case errors.Is(learnErr, firecracker.ErrNoLinkLocalLearnUnsupported):
+		d.fail(name, fmt.Sprintf("%v: the bridge learns MAC addresses from link-local frames, past the binding, so host directories and server mounts are refused to open sheds", learnErr))
+	case learns && p.Present:
+		d.fail(name, fmt.Sprintf("bridge %s learns MAC addresses from link-local frames (no_linklocal_learn 0) while the server runs: a shed could take another's traffic past the binding; the running server sets it again at its next check (within 30 seconds, or a second with a gated or none shed), and closes open sheds' host directories if it cannot", bridge))
+	case p.Err != nil:
+		d.warn(name, fmt.Sprintf("nft present; the tables %s could not be listed (%v); run doctor as root to check them", table, p.Err))
+	case !p.Present && len(running) > 0:
+		d.fail(name, fmt.Sprintf("table bridge %s is not applied, but %d open shed(s) are recorded as running: their addresses are not bound (is the server running?)", table, len(running)))
+	case !p.Present:
+		d.warn(name, fmt.Sprintf("nft present; table bridge %s is not applied (the server is not running, or has no shed); the server applies it at its start and at each create, and serves open sheds host directories only once it is", table))
+	case p.Problem != "":
+		d.fail(name, fmt.Sprintf("tables %s do not bind open sheds' addresses as this server renders them: %s; the running server applies them again at its next check (within 30 seconds, or a second with a gated or none shed), and closes and refuses open sheds' host directories while it cannot", table, p.Problem))
+	case listErr != nil:
+		d.warn(name, fmt.Sprintf("nft present; tables %s applied; the running open sheds could not all be listed (%v), so not every one's binding is checked", table, listErr))
+	case learnErr != nil:
+		d.warn(name, fmt.Sprintf("nft present; table bridge %s applied; %v", table, learnErr))
+	default:
+		d.pass(name, fmt.Sprintf("nft present; tables %s bind %d open shed(s) (%d running, each checked); bridge %s drops VLAN-tagged frames and learns no MAC from link-local frames", table, len(p.OpenTAPs), len(running), bridge))
+	}
+}
+
+// bridgeLearning is firecracker.BridgeLinkLocalLearning; a variable so a
+// test can stand in for the host.
+var bridgeLearning = firecracker.BridgeLinkLocalLearning
+
+// runningOpenSheds is firecracker.RunningOpenSheds; a variable so a test can
+// stand in for the instance directory.
+var runningOpenSheds = firecracker.RunningOpenSheds
+
+// bindingProbe is netpolicy.ProbeBindings with nft on PATH; a variable so a
+// test can stand in for the host.
+var bindingProbe = func(ctx context.Context, cfg netpolicy.Config, open []netpolicy.Shed) netpolicy.BindingProbe {
+	return netpolicy.ProbeBindings(ctx, netpolicy.ExecRunner{Bin: "nft"}, cfg, open)
 }
 
 func (d *doctor) checkKernel() {

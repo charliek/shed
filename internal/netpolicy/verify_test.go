@@ -50,6 +50,7 @@ const nftListing = `table bridge shed_mini3_dev {
 	chain pre {
 		type filter hook prerouting priority filter; policy accept;
 		meta ibrname != "shed-br0" accept
+		ether type { 8021q, 8021ad } drop
 		iifname @guarded_ports jump from_guarded
 		ether saddr @guarded_macs drop
 		arp saddr ip @guarded_ip4 jump verify_arp
@@ -135,6 +136,7 @@ table inet shed_mini3_dev {
 	chain input {
 		type filter hook input priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
 		iifname "shed-br0" ip saddr @closed4 jump closed_in
 		iifname "shed-br0" ip saddr @guarded4 jump guarded_in
 	}
@@ -154,6 +156,7 @@ table inet shed_mini3_dev {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
 		ip saddr @closed4 meta l4proto tcp reject with tcp reset
 		ip saddr @closed4 reject with icmpx admin-prohibited
 		ip daddr @closed4 drop
@@ -206,15 +209,19 @@ func TestVerifyListing(t *testing.T) {
 		{"bridge closed set emptied", "\tset closed_ip4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }\n", "\tset closed_ip4 {\n\t\ttype ipv4_addr\n", "set closed_ip4 lacks 172.30.0.2"},
 		{"bridge refusal removed", "\t\tiifname . ether saddr . ip saddr @addr4 ip saddr @closed_ip4 meta l4proto udp reject with icmpx admin-prohibited\n", "", "chain verify_ip has 2 rules, want 3"},
 		{"set gone", "\tset closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }\n\t}\n", "", "set closed4 is missing"},
-		{"rule removed", "\t\tip daddr @closed4 drop\n", "", "chain forward has 8 rules, want 9"},
-		{"TAP drop removed from input", "\t\tiifname @guarded_ports drop\n\t\tiifname \"shed-br0\"", "\t\tiifname \"shed-br0\"", "chain input has 2 rules, want 3"},
-		{"TAP drop removed from forward", "\t\tiifname @guarded_ports drop\n\t\tip saddr @closed4", "\t\tip saddr @closed4", "chain forward has 8 rules, want 9"},
+		{"rule removed", "\t\tip daddr @closed4 drop\n", "", "chain forward has 9 rules, want 10"},
+		{"TAP drop removed from input", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "chain input has 3 rules, want 4"},
+		{"TAP drop removed from forward", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tip saddr @closed4", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tip saddr @closed4", "chain forward has 9 rules, want 10"},
 		// The TAP drop moved down (same count): its position is checked.
-		{"TAP drop moved in input", "\t\tiifname @guarded_ports drop\n\t\tiifname \"shed-br0\" ip saddr @closed4 jump closed_in\n", "\t\tiifname \"shed-br0\" ip saddr @closed4 jump closed_in\n\t\tiifname @guarded_ports drop\n", "chain input rule 1 is"},
+		{"TAP drop moved in input", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4 jump closed_in\n", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4 jump closed_in\n\t\tiifname @guarded_ports drop\n", "chain input rule 1 is"},
 		// Its verdict changed (same count): checked too.
-		{"TAP drop made an accept", "\t\tiifname @guarded_ports drop\n\t\tip saddr @closed4", "\t\tiifname @guarded_ports accept\n\t\tip saddr @closed4", "chain forward rule 1 is"},
+		{"TAP drop made an accept", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tip saddr @closed4", "\t\tiifname @guarded_ports accept\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tip saddr @closed4", "chain forward rule 1 is"},
 		// Its match changed to another set.
-		{"TAP drop on another set", "\t\tiifname @guarded_ports drop\n\t\tiifname \"shed-br0\"", "\t\tiifname @other drop\n\t\tiifname \"shed-br0\"", "chain input rule 1 is"},
+		{"TAP drop on another set", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname @other drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "chain input rule 1 is"},
+		// The drop of a guarded address from another interface: anchored, as is its bridge.
+		{"foreign source drop removed from input", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname @guarded_ports drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "chain input has 3 rules, want 4"},
+		{"foreign source drop on another bridge", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tip saddr @closed4", "\t\tiifname != \"other-br0\" ip saddr @guarded4 drop\n\t\tip saddr @closed4", "chain forward rule 2 is"},
+		{"foreign source drop made an accept", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 accept\n\t\tiifname \"shed-br0\" ip saddr @closed4", "chain input rule 2 is"},
 		{"to_closed flushed", "\t\tether type arp accept\n\t\tether type != ip drop\n\t\tip saddr 172.30.0.1 ip daddr . tcp sport @closed_host_allow accept\n\t\ttcp flags rst / rst accept\n\t\ticmp type destination-unreachable icmp code admin-prohibited accept\n\t\tdrop\n", "", "chain to_closed has 0 rules"},
 		// A rule of to_closed replaced by an accept of everything (same
 		// count): every rule of the chain is compared.
@@ -256,7 +263,7 @@ func TestVerifyListing(t *testing.T) {
 	if what := verifyListing(script, listingRef(swapped), table, countRules); what != "" {
 		t.Errorf("countRules with an unanchored rule changed: %q", what)
 	}
-	if what := verifyListing(script, listingRef(swapped), table, sameRules); !strings.Contains(what, "chain forward rule 9 is") {
+	if what := verifyListing(script, listingRef(swapped), table, sameRules); !strings.Contains(what, "chain forward rule 10 is") {
 		t.Errorf("sameRules with a rule changed: %q", what)
 	}
 }
@@ -379,6 +386,7 @@ const gatedListing = `table bridge shed_lab_dev {
 	chain pre {
 		type filter hook prerouting priority filter; policy accept;
 		meta ibrname != "shed-br0" accept
+		ether type { 8021q, 8021ad } drop
 		iifname @guarded_ports jump from_guarded
 		ether saddr @guarded_macs drop
 		arp saddr ip @guarded_ip4 jump verify_arp
@@ -459,6 +467,7 @@ table inet shed_lab_dev {
 	chain input {
 		type filter hook input priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
 		iifname "shed-br0" ip saddr @gated4 jump gated_in
 		iifname "shed-br0" ip saddr @guarded4 jump guarded_in
 	}
@@ -482,6 +491,7 @@ table inet shed_lab_dev {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
 		ip saddr @gated4 meta l4proto tcp reject with tcp reset
 		ip saddr @gated4 reject with icmpx admin-prohibited
 		ip daddr @gated4 drop
@@ -573,8 +583,8 @@ func TestVerifyGatedListing(t *testing.T) {
 		{"post jump made an accept", "\t\toifname @gated_ports jump to_gated\n", "\t\toifname @gated_ports accept\n", "chain post rule 1 is"},
 		{"to_gated delivers everything", "\t\toifname . ether daddr . ip daddr @addr4 accept\n", "\t\taccept\n", "chain to_gated rule 2 is"},
 		{"to_gated drop removed", "@addr4 accept\n\t\tdrop\n\t}\n}", "@addr4 accept\n\t}\n}", "chain to_gated has 2 rules, want 3"},
-		{"input gated jump moved after guarded_in", "\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in\n\t\tiifname \"shed-br0\" ip saddr @guarded4 jump guarded_in\n", "\t\tiifname \"shed-br0\" ip saddr @guarded4 jump guarded_in\n\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in\n", "chain input rule 2 is"},
-		{"input gated jump removed", "\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in\n", "", "chain input has 2 rules, want 3"},
+		{"input gated jump moved after guarded_in", "\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in\n\t\tiifname \"shed-br0\" ip saddr @guarded4 jump guarded_in\n", "\t\tiifname \"shed-br0\" ip saddr @guarded4 jump guarded_in\n\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in\n", "chain input rule 3 is"},
+		{"input gated jump removed", "\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in\n", "", "chain input has 3 rules, want 4"},
 		{"gated_in accepts without the redirect", "ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x02000000 tcp dport 15080 accept", "ip daddr 172.30.0.1 ct mark & 0x0f000000 == 0x02000000 tcp dport 15080 accept", "chain gated_in rule 2 is"},
 		{"gated_in accepts a redirect without the mark", "ip daddr 172.30.0.1 ct status dnat ct mark & 0x0f000000 == 0x03000000 tcp dport 15443 accept", "ip daddr 172.30.0.1 ct status dnat tcp dport 15443 accept", "chain gated_in rule 3 is"},
 		{"gated_in takes the TLS redirect on the TCP port", "ct status dnat ct mark & 0x0f000000 == 0x04000000 tcp dport 15000 accept", "ct status dnat ct mark & 0x0f000000 == 0x03000000 tcp dport 15000 accept", "chain gated_in rule 4 is"},
@@ -582,9 +592,9 @@ func TestVerifyGatedListing(t *testing.T) {
 		{"gated_in DNS port changed", "th dport 15353 accept", "th dport 53 accept", "chain gated_in rule 5 is"},
 		{"gated_in DNS mark changed", "== 0x01000000 meta l4proto { tcp, udp } th dport 15353 accept", "== 0x04000000 meta l4proto { tcp, udp } th dport 15353 accept", "chain gated_in rule 5 is"},
 		{"gated_in reset made an accept", "\t\tmeta l4proto tcp reject with tcp reset\n\t\treject with icmpx admin-prohibited\n\t}\n\n\tchain guarded_in", "\t\taccept\n\t\treject with icmpx admin-prohibited\n\t}\n\n\tchain guarded_in", "chain gated_in rule 6 is"},
-		{"forward gated rules moved after the established accept", fwdGated, fwdSw, "chain forward rule 2 is"},
-		{"forward drop to gated made an accept", "\t\tip daddr @gated4 drop\n", "\t\tip daddr @gated4 accept\n", "chain forward rule 4 is"},
-		{"forward gated refusal removed", "\t\tip saddr @gated4 reject with icmpx admin-prohibited\n", "", "chain forward has 8 rules, want 9"},
+		{"forward gated rules moved after the established accept", fwdGated, fwdSw, "chain forward rule 3 is"},
+		{"forward drop to gated made an accept", "\t\tip daddr @gated4 drop\n", "\t\tip daddr @gated4 accept\n", "chain forward rule 5 is"},
+		{"forward gated refusal removed", "\t\tip saddr @gated4 reject with icmpx admin-prohibited\n", "", "chain forward has 9 rules, want 10"},
 		{"redirect port changed", "| 0x03000000 dnat ip to 172.30.0.1:15443", "| 0x03000000 dnat ip to 172.30.0.1:15444", "chain to_gate rule 5 is"},
 		{"redirect marks nothing", "tcp dport 443 ct mark set ct mark & 0xf3ffffff | 0x03000000 dnat", "tcp dport 443 dnat", "chain to_gate rule 5 is"},
 		{"redirect marks the wrong listener", "tcp dport 443 ct mark set ct mark & 0xf3ffffff | 0x03000000 dnat", "tcp dport 443 ct mark set ct mark & 0xf4ffffff | 0x04000000 dnat", "chain to_gate rule 5 is"},

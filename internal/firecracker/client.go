@@ -57,6 +57,22 @@ type Client struct {
 	// kept until the create or start that opened them ends (p9_exports.go);
 	// guarded by mu. nil until the first pin (a zero-value Client in tests).
 	exports map[string]*shedExports
+	// p9LostAt is the binding sequence number (netpolicy.Manager.LostAt)
+	// of the last loss of the open sheds' bindings the watch acted on
+	// (revokeOpenExports): every open shed's 9P server admitted on a
+	// verification numbered before it was closed then, and none is made
+	// on such an admission after it. Guarded by mu, under which a server
+	// is both checked against it and registered (startP9Server), and the
+	// revocation both raises it and takes the servers it closes.
+	p9LostAt uint64
+	// p9BeforeRegister, p9BeforeStart and openVerified are test hooks:
+	// startP9Server calls the first before it checks the admission and
+	// registers the server and the second between that and the server's
+	// Start; openHostDirsRefusal calls the third between its verification
+	// and its check that no loss outdated it.
+	p9BeforeRegister func(name string)
+	p9BeforeStart    func(name string)
+	openVerified     func(name string)
 
 	// shedLocks serializes per-shed-name lifecycle operations. Originally
 	// added for CreateShed-vs-CreateShed TOCTOU but the lock has broadened
@@ -120,6 +136,16 @@ type Client struct {
 	repush       rulesRepush
 	// setLinkState overrides netlink for setting a TAP up or down (tests).
 	setLinkState func(name string, up bool) error
+	// noLinkLocalLearn overrides turning off the bridge's learning from
+	// link-local frames (tests; see bridge_learning.go): set reports that it
+	// was on and has just been turned off.
+	noLinkLocalLearn func() (set bool, err error)
+	// fdbEntries overrides reading the bridge's forwarding database (tests;
+	// see warnForeignMACs).
+	fdbEntries func() ([]fdbEntry, error)
+	// repairForwarding overrides netpolicy.RepairForwarding on the
+	// configured bridge (tests).
+	repairForwarding func(sheds []netpolicy.Shed) ([]string, error)
 	// procRoot is where the network policy reads this server's VM processes
 	// from ("" is /proc; tests give a fake process table).
 	procRoot string
@@ -643,11 +669,33 @@ func (c *Client) startP9Server(name, bridgeIP, guestIP string, root *os.File, ho
 	if err != nil {
 		return nil, fmt.Errorf("create P9 server for %s: %w", hostPath, err)
 	}
-	srv.Start()
-
+	guarded := c.netpol != nil && c.netpol.IsGuarded(name)
+	if c.p9BeforeRegister != nil {
+		c.p9BeforeRegister(name)
+	}
+	// The admission is checked and the server registered together, before
+	// it accepts anything: a revocation (revokeOpenExports, under the same
+	// lock) either comes first and refuses it here, or comes after and
+	// takes it with the rest (a server it closes before Start never
+	// starts).
 	c.mu.Lock()
+	at, refusal := c.p9AdmissionLocked(name, guarded)
+	if refusal != nil {
+		c.mu.Unlock()
+		srv.Close()
+		return nil, refusal
+	}
+	srv.openAt = at
 	c.p9Servers[name] = append(c.p9Servers[name], srv)
 	c.mu.Unlock()
+	if c.p9BeforeStart != nil {
+		c.p9BeforeStart(name)
+	}
+	srv.Start()
+	if srv.isClosed() {
+		c.removeP9Server(name, srv)
+		return nil, p9Revoked(name)
+	}
 
 	// A guarded shed may reach only its own ports on the gateway: allow this
 	// one before the guest is asked to mount it. Without the allowance the
@@ -659,6 +707,37 @@ func (c *Client) startP9Server(name, bridgeIP, guestIP string, root *os.File, ho
 	}
 
 	return srv, nil
+}
+
+// p9AdmissionLocked says whether a 9P server may be made for shed name
+// now, and on which admission (c.mu held): an open shed's only on the
+// verification of its binding its boot pinned its exports with
+// (shedExports.verifiedAt), and only while no loss of the bindings found
+// since has been acted on (p9LostAt); at is that verification's number,
+// which revokeOpenExports compares with later losses. A guarded shed (its
+// exports pinned as guarded, or, with none pinned, a guarded entry in the
+// rules) and a Client with no network policy are never refused here (at
+// 0: no revocation closes its servers).
+func (c *Client) p9AdmissionLocked(name string, guarded bool) (at uint64, refusal error) {
+	if c.netpol == nil {
+		return 0, nil
+	}
+	set := c.exports[name]
+	switch {
+	case set != nil && !set.open, set == nil && guarded:
+		return 0, nil
+	case set == nil || set.verifiedAt == 0:
+		return 0, fmt.Errorf("%w: open shed %s: its address binding was not verified before its exports were opened, so no 9P server is made for it", config.ErrNetworkEnforcementUnavailableSentinel, name)
+	case set.verifiedAt < c.p9LostAt:
+		return 0, p9Revoked(name)
+	}
+	return set.verifiedAt, nil
+}
+
+// p9Revoked is the refusal of an open shed's 9P server after the watch
+// found the bindings lost since its binding was verified.
+func p9Revoked(name string) error {
+	return fmt.Errorf("%w: open shed %s: its address binding was lost after it was verified; its host directories and server mounts are served again from its next start", config.ErrNetworkEnforcementUnavailableSentinel, name)
 }
 
 // guestIP returns the shed's guest address: the one reserved for it, or its

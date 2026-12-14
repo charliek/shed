@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,6 +74,14 @@ type netpolState struct {
 	// the last failure of a held rebuild (each logged again only when it
 	// changes).
 	orphanLog, procErrLog, endHoldErr string
+	// checkErr is the last error of a check that found open sheds'
+	// bindings could not be verified at all (ErrBindingsUnverifiable),
+	// logged once until it changes; the revocation runs on every tick.
+	checkErr string
+	// learnErr is the last failure to keep the bridge from learning MACs
+	// from link-local frames that the watch logged ("" after a success), so
+	// it is logged once, not on every tick.
+	learnErr string
 	// onWake, when set, runs each time the watch's timer fires (tests count
 	// the wakes); onInterval, when set, runs each time the watch sets its
 	// timer to an interval (tests read the choice).
@@ -177,8 +186,28 @@ func newNetworkPolicy(cfg *config.FirecrackerConfig, serverCfg *config.ServerCon
 		// Validated at load; fail closed if it somehow is not.
 		def = netpolicy.Isolated
 	}
+	return netpolicy.NewManager(networkPolicyConfig(cfg, serverCfg, gateway, egress), netpolicy.ExecRunner{Bin: "nft"}, def)
+}
+
+// NetworkPolicyConfig is the rules' configuration this server renders with
+// (its name, bridge, gateway, allowed ranges and gate ports), for shed-server
+// doctor: the gate's user and resolvers, which only the gate's own egress
+// rules use, are left out.
+func NetworkPolicyConfig(serverCfg *config.ServerConfig) (netpolicy.Config, error) {
+	if serverCfg == nil || serverCfg.Firecracker == nil {
+		return netpolicy.Config{}, errors.New("no firecracker backend is configured")
+	}
+	nm, err := NewNetworkManager(serverCfg.Firecracker.BridgeName, serverCfg.Firecracker.BridgeCIDR, serverCfg.Firecracker.TAPPrefix)
+	if err != nil {
+		return netpolicy.Config{}, err
+	}
+	return networkPolicyConfig(serverCfg.Firecracker, serverCfg, nm.Gateway(), gateEgress{}), nil
+}
+
+// networkPolicyConfig is the Manager's configuration.
+func networkPolicyConfig(cfg *config.FirecrackerConfig, serverCfg *config.ServerConfig, gateway string, egress gateEgress) netpolicy.Config {
 	gp := serverCfg.GatePorts()
-	return netpolicy.NewManager(netpolicy.Config{
+	return netpolicy.Config{
 		ServerName: serverCfg.Name,
 		// Written beside the tables' claim: a server that finds another's
 		// identity there while the tables exist touches none of them.
@@ -195,7 +224,7 @@ func newNetworkPolicy(cfg *config.FirecrackerConfig, serverCfg *config.ServerCon
 		// other build (gatetest.Upstreams is empty there, and the render
 		// leaves the field out).
 		GateTestUpstreams: gatetest.Upstreams(serverCfg.GateTest()),
-	}, netpolicy.ExecRunner{Bin: "nft"}, def)
+	}
 }
 
 // resolveNetworkProfile turns a create request's network (the API always
@@ -239,10 +268,10 @@ func networkPolicyShed(meta *Metadata, profile netpolicy.Profile) netpolicy.Shed
 	}
 }
 
-// networkPolicySheds reads every shed's metadata and returns the guarded ones
-// (running or stopped: a stopped shed keeps its TAP, so it keeps its entry),
-// and the record of every shed whose metadata was read, whatever its mode,
-// by name. problem is "" when every shed was read, and otherwise says why
+// networkPolicySheds reads every shed's metadata and returns every shed's
+// entry (running or stopped: a stopped shed keeps its TAP, so it keeps its
+// entry; an open shed's is its address binding), and the record of every
+// shed whose metadata was read, whatever its mode, by name. problem is "" when every shed was read, and otherwise says why
 // the returned sheds are not the whole state (the listing failed, or a
 // shed's metadata could not be read; each is logged when logErrors is set).
 func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, records map[string]tapOwner, problem string) {
@@ -290,14 +319,14 @@ func (c *Client) networkPolicySheds(logErrors bool) (sheds []netpolicy.Shed, rec
 			}
 		}
 		records[meta.Name] = owner
+		s := networkPolicyShed(meta, p)
 		if p.Guarded() {
-			s := networkPolicyShed(meta, p)
 			// A rebuild replaces the whole state: a running shed keeps the
 			// 9P servers registered before it (a hold does not close them),
 			// so their ports stay allowed.
 			s.P9Ports = c.p9Ports(name)
-			sheds = append(sheds, s)
 		}
+		sheds = append(sheds, s)
 	}
 	// A failed gated create whose gate removal is not acknowledged keeps
 	// its address and TAP (reserveForGate): fenced as none, and at start
@@ -484,7 +513,13 @@ func (c *Client) networkPolicyAtStart(ctx context.Context) {
 	if err := c.netpol.Claim(c.netpolLockDir); err != nil {
 		log.Printf("ERROR: network policy: %v. This server applies, repairs and deletes no nftables table, and creates and starts no isolated, gated or none shed (503), until it is renamed or the other stops and it restarts; its guarded sheds' TAPs are set down", err)
 	}
+	// No shed may move another's MAC with a link-local frame, which the
+	// bridge would learn before any rule sees it.
+	if _, err := c.bridgeNoLinkLocalLearn(); err != nil {
+		log.Printf("ERROR: network policy: %v; the bridge learns MAC addresses from link-local frames, which a shed could use to take another's traffic, so open sheds are served no host directory or server mount until this is fixed. Run shed-server doctor", err)
+	}
 	sheds, records, problem := c.networkPolicySheds(true)
+	c.warnForeignMACs(sheds)
 	procs, procErr := c.vmProcs(startCheckLimit)
 	problem = joinProblems(problem, c.procProblem(procs, procErr, records))
 	// A gated shed that survived the last process goes down before any
@@ -503,10 +538,19 @@ func (c *Client) networkPolicyAtStart(ctx context.Context) {
 			c.quarantineUnexplained(records)
 		}
 	} else if err := c.netpol.Rebuild(ctx, sheds); err != nil {
-		log.Printf("ERROR: network policy: could not install tables %s for %d guarded shed(s): %v; setting their TAPs down until the rules apply", c.netpol.TableName(), len(sheds), err)
+		guarded, open := countModes(sheds)
+		defGuarded := netpolicyDefaultGuarded(c.serverCfg)
+		if guarded > 0 || defGuarded {
+			log.Printf("ERROR: network policy: could not install tables %s for %d guarded shed(s): %v; setting their TAPs down until the rules apply", c.netpol.TableName(), guarded, err)
+		}
 		c.setGuardedTAPs(false)
+		if open > 0 || !defGuarded {
+			log.Printf("ERROR: network policy: open sheds' addresses could not be bound in tables %s (%v): host directories and server mounts are not served to an open shed (%d now) until they can be, since without the binding another shed could connect to them as it. Run shed-server doctor", c.netpol.TableName(), err, open)
+		}
 	} else if c.netpol.Needed() {
-		log.Printf("Network policy: tables bridge/inet %s installed (%d guarded shed(s), default mode %s)", c.netpol.TableName(), len(sheds), c.serverCfg.NetworkDefaultProfile())
+		guarded, open := countModes(sheds)
+		log.Printf("Network policy: tables bridge/inet %s installed (%d guarded shed(s), %d open shed(s) with their addresses bound, default mode %s)", c.netpol.TableName(), guarded, open, c.serverCfg.NetworkDefaultProfile())
+		c.repairOpenForwarding()
 		c.raiseIfVerified()
 	}
 	// The gate: adopt this server's running gate and give it the running
@@ -526,7 +570,7 @@ func (c *Client) holdNetworkPolicy(ctx context.Context, sheds []netpolicy.Shed, 
 	// The orphans' TAPs go down first: their sheds' modes are unknown.
 	c.lowerOrphans()
 	res, err := c.netpol.Hold(ctx, sheds, problem)
-	log.Printf("ERROR: network policy: %s; the rules of tables %s are held: no guarded shed is created, started or deleted, and no 9P change of one is made, until every shed can be read and every VM of this server is accounted for (retried every %s)", problem, c.netpol.TableName(), networkPolicyFastInterval)
+	log.Printf("ERROR: network policy: %s; the rules of tables %s are held: no shed is deleted, no guarded shed is created or started, and no 9P change of one is made, until every shed can be read and every VM of this server is accounted for (retried every %s)", problem, c.netpol.TableName(), networkPolicyFastInterval)
 	// A readable guarded shed whose rules the kept tables do not all hold
 	// is cut off until a complete rebuild verifies them.
 	for _, tap := range res.Unverified {
@@ -540,7 +584,8 @@ func (c *Client) holdNetworkPolicy(ctx context.Context, sheds []netpolicy.Shed, 
 	case res.TablesKept:
 		log.Printf("Network policy: the tables %s that were present are kept as they are while the rules are held", c.netpol.TableName())
 	case res.Applied:
-		log.Printf("ERROR: network policy: tables bridge/inet %s were absent; applied the %d readable guarded shed(s)", c.netpol.TableName(), len(sheds))
+		guarded, open := countModes(sheds)
+		log.Printf("ERROR: network policy: tables bridge/inet %s were absent; applied the %d readable guarded shed(s) and %d open shed(s)' address bindings", c.netpol.TableName(), guarded, open)
 		c.setGuardedTAPs(true)
 	}
 }
@@ -875,6 +920,7 @@ func (c *Client) recoverFromScan(ctx context.Context, scan heldScan, locked bool
 	c.netpolSt.mu.Lock()
 	c.netpolSt.endHoldErr = ""
 	c.netpolSt.mu.Unlock()
+	c.repairOpenForwarding()
 	// An open shed's TAP set down while held (an orphan's, whose record
 	// reads again and is open) is to come back up, whatever the rebuild
 	// does; the quarantine of the rest ends with the hold.
@@ -988,6 +1034,119 @@ func (c *Client) watchInterval(fast, slow time.Duration) time.Duration {
 	return slow
 }
 
+// watchLinkLocalLearn is the watch's check that the bridge learns no MAC
+// from a link-local frame (the option can be reset by whatever recreates or
+// reconfigures the bridge): it sets the option again when it is off, and
+// logs that, and logs a failure once (until it changes or succeeds). It
+// checks nothing while no shed exists and the default mode is open. An
+// error means the option is off and could not be set.
+func (c *Client) watchLinkLocalLearn() error {
+	if !c.netpol.Needed() {
+		return nil
+	}
+	set, err := c.bridgeNoLinkLocalLearn()
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	c.netpolSt.mu.Lock()
+	prev := c.netpolSt.learnErr
+	c.netpolSt.learnErr = msg
+	c.netpolSt.mu.Unlock()
+	switch {
+	case err != nil && msg != prev:
+		log.Printf("ERROR: network policy: %v; the bridge learns MAC addresses from link-local frames, which a shed could use to take another's traffic: open sheds' host directories and server mounts are closed and refused until it can be set. Run shed-server doctor", err)
+	case err == nil && set:
+		log.Printf("ERROR: network policy: the bridge was learning MAC addresses from link-local frames (no_linklocal_learn was reset to 0, by whatever recreated or reconfigured it?); set it to 1 again")
+	}
+	return err
+}
+
+// revokeOpenExports fails closed when the watch finds the open sheds'
+// address bindings not in force and cannot put them back (the tables went
+// or changed and could not be applied again, nft is gone, or the bridge
+// learns MACs from link-local frames): lostAt is that loss's number in the
+// binding sequence (netpolicy.Manager.LostAt). Every open shed's 9P server
+// admitted on a verification numbered before it (its host directories and
+// server mounts) is closed, its listener and live connections, and no 9P
+// server is made on such an admission again (startP9Server): the shed's
+// next start verifies its binding afresh. A guarded shed's servers, and an
+// open one admitted on a verification made after the loss (its binding was
+// put back and checked again since), are not touched; so a shed deleted and
+// created again under the same name keeps what its own admission gave it.
+// The servers are taken under the lock a server is registered under, so
+// none is registered past a revocation it should have been closed by. Each
+// shed whose servers are closed is logged once, with why.
+func (c *Client) revokeOpenExports(why string, lostAt uint64) {
+	if c.netpol == nil {
+		return
+	}
+	c.mu.Lock()
+	if lostAt > c.p9LostAt {
+		c.p9LostAt = lostAt
+	}
+	closing := map[string][]*P9Server{}
+	for name, servers := range c.p9Servers {
+		var keep []*P9Server
+		for _, srv := range servers {
+			if srv.openAt != 0 && srv.openAt < c.p9LostAt {
+				closing[name] = append(closing[name], srv)
+			} else {
+				keep = append(keep, srv)
+			}
+		}
+		switch {
+		case len(closing[name]) == 0:
+		case len(keep) == 0:
+			delete(c.p9Servers, name)
+		default:
+			c.p9Servers[name] = keep
+		}
+	}
+	c.mu.Unlock()
+	names := make([]string, 0, len(closing))
+	for name := range closing {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		log.Printf("ERROR: network policy: open shed %s: its address binding is not in force and could not be put back (%s); closing its %d 9P server(s) (its host directories and server mounts) until its next start verifies the binding", name, why, len(closing[name]))
+		closeP9ServerSet(closing[name])
+	}
+}
+
+// repairOpenForwarding deletes, for the open sheds in the desired state (or
+// those named), the host's neighbour entries and the bridge's forwarding
+// entries that point another way than the shed's own MAC and TAP
+// (netpolicy.RepairForwarding): once the binding is in force again, what a
+// guest moved while it was not must not keep sending the shed's traffic
+// elsewhere. Each deletion is logged; a failure is logged too (the binding's
+// to_open rules drop what such an entry would misdeliver meanwhile).
+func (c *Client) repairOpenForwarding(names ...string) {
+	if c.netpol == nil {
+		return
+	}
+	sheds := c.netpol.OpenSheds(names...)
+	if len(sheds) == 0 {
+		return
+	}
+	repair := c.repairForwarding
+	if repair == nil {
+		if c.cfg == nil {
+			return
+		}
+		bridge := c.cfg.BridgeName
+		repair = func(sheds []netpolicy.Shed) ([]string, error) { return netpolicy.RepairForwarding(bridge, sheds) }
+	}
+	fixed, err := repair(sheds)
+	for _, f := range fixed {
+		log.Printf("ERROR: network policy: deleted the %s: it pointed away from the shed's own MAC or TAP (set while its address binding was not in force?)", f)
+	}
+	if err != nil {
+		log.Printf("Warning: network policy: repair of the open sheds' neighbour and forwarding entries: %v", err)
+	}
+}
+
 // checkNetworkPolicy is one run of the table watch. Held: first check the
 // held tables (bounded by FastCheckLimit) and set every held TAP down when
 // they changed or went (or cannot be verified), and retry the TAPs whose
@@ -1009,10 +1168,15 @@ func (c *Client) checkNetworkPolicy(ctx context.Context) {
 	}
 	defer c.retryOpenRecovery()
 	c.followResolvers(ctx)
+	// The bridge option is checked after the tables (and any guarded
+	// shed's cut-off): closing open sheds' servers for it can take a while
+	// and must not hold up a closed shed's quarantine.
+	defer c.checkLinkLocalLearn()
 	if c.netpol.Held() != "" {
 		if _, err := c.netpol.Check(ctx, netpolicy.FastCheckLimit); err != nil {
 			log.Printf("ERROR: network policy: %v; setting every TAP of tables %s down", err, c.netpol.TableName())
 			c.quarantineTAPs(c.netpol.HeldTAPs())
+			c.revokeOpenExports(err.Error(), c.netpol.LostAt())
 		}
 		c.retryQuarantine()
 		if !c.retryHeldRebuild(ctx) {
@@ -1029,19 +1193,38 @@ func (c *Client) checkNetworkPolicy(ctx context.Context) {
 		log.Printf("ERROR: network policy: %s (flushed or changed by something else?); reapplying tables %s", repaired, c.netpol.TableName())
 		if err == nil {
 			log.Printf("Network policy: tables %s reapplied", c.netpol.TableName())
+			c.repairOpenForwarding()
 		}
 	}
 	if err != nil {
-		log.Printf("ERROR: network policy: cannot ensure tables %s: %v; setting guarded sheds' TAPs down", c.netpol.TableName(), err)
+		c.netpolSt.mu.Lock()
+		repeat := errors.Is(err, netpolicy.ErrBindingsUnverifiable) && c.netpolSt.checkErr == err.Error()
+		c.netpolSt.checkErr = err.Error()
+		c.netpolSt.mu.Unlock()
+		if !repeat {
+			log.Printf("ERROR: network policy: cannot ensure tables %s: %v; setting guarded sheds' TAPs down", c.netpol.TableName(), err)
+		}
 		c.setGuardedTAPs(false)
+		c.revokeOpenExports(err.Error(), c.netpol.LostAt())
 		return
 	}
 	c.netpolSt.mu.Lock()
+	c.netpolSt.checkErr = ""
 	down := c.netpolSt.tapsDown
 	c.netpolSt.mu.Unlock()
 	if down {
 		log.Printf("Network policy: tables %s are in place again; setting guarded sheds' TAPs up", c.netpol.TableName())
 		c.setGuardedTAPs(true)
+	}
+}
+
+// checkLinkLocalLearn is the watch's check of the bridge's
+// no_linklocal_learn (watchLinkLocalLearn): when it is off and cannot be
+// set, the open sheds' bindings do not hold, and their 9P servers are
+// closed as for any other loss.
+func (c *Client) checkLinkLocalLearn() {
+	if err := c.watchLinkLocalLearn(); err != nil {
+		c.revokeOpenExports(fmt.Sprintf("the bridge learns MAC addresses from link-local frames: %v", err), c.netpol.MarkLost())
 	}
 }
 
@@ -1106,11 +1289,29 @@ func (c *Client) linkState(name string, up bool) error {
 	return netlink.LinkSetDown(link)
 }
 
-// guardNewShed puts a new guarded shed's entry in place (create, right after
-// its TAP exists and before its VM does) and registers its removal on the
-// create's cleanup. A failure fails the create. Open sheds do nothing.
+// guardNewShed puts a new shed's entry in place (create, right after its TAP
+// exists and before its VM does) and registers its removal on the create's
+// cleanup. A guarded shed's failure fails the create. An open shed's entry is
+// its address binding: one that cannot be applied is logged, and the create
+// goes on without it, its host directories refused (pinExports). Either way
+// the bridge is made to learn no MAC from a link-local frame first, and the
+// new shed's MAC is looked for on another port of the bridge.
 func (c *Client) guardNewShed(ctx context.Context, name string, profile netpolicy.Profile, tap string, cid uint32, ip string, cleanup *backend.Cleanup) error {
-	if !profile.Guarded() || c.netpol == nil {
+	if c.netpol == nil {
+		return nil
+	}
+	c.guardedLinkLocalLearn(name)
+	entry := netpolicy.Shed{Name: name, TAP: tap, MAC: generateMACAddress(cid), IP: ip, Profile: profile}
+	c.warnForeignMACs([]netpolicy.Shed{entry})
+	if !profile.Guarded() {
+		cleanup.Register("remove address binding", func() error {
+			return c.netpol.Remove(context.Background(), name)
+		})
+		if err := c.netpol.Upsert(ctx, entry); err != nil {
+			log.Printf("Warning: network policy: open shed %s: %s; it is served no host directory or server mount", name, openBindingMissing(c.netpol.TableName(), err))
+			return nil
+		}
+		c.repairOpenForwarding(name)
 		return nil
 	}
 	rb := c.gatedRollbackFor(name)
@@ -1120,9 +1321,180 @@ func (c *Client) guardNewShed(ctx context.Context, name string, profile netpolic
 		}
 		return c.netpol.Remove(context.Background(), name)
 	})
-	entry := netpolicy.Shed{Name: name, TAP: tap, MAC: generateMACAddress(cid), IP: ip, Profile: profile}
 	if err := c.netpol.Upsert(ctx, entry); err != nil {
 		return fmt.Errorf("network profile %s for %s: %w", profile, name, err)
+	}
+	return nil
+}
+
+// bindOpenForStart puts an open shed's address binding in place before its
+// VM starts (and before its host directories are opened, which need it: see
+// pinExports), with the bridge learning no MAC from a link-local frame. One
+// that cannot be applied is logged and the start goes on, without host
+// directories. Guarded sheds (ensureGuardedForStart) and a Client with no
+// network policy do nothing.
+func (c *Client) bindOpenForStart(ctx context.Context, meta *Metadata) {
+	if c.netpol == nil {
+		return
+	}
+	if p, _ := storedProfile(meta.NetworkProfile); p.Guarded() {
+		return
+	}
+	c.guardedLinkLocalLearn(meta.Name)
+	entry := networkPolicyShed(meta, netpolicy.Open)
+	c.warnForeignMACs([]netpolicy.Shed{entry})
+	if err := c.netpol.Upsert(ctx, entry); err != nil {
+		log.Printf("Warning: network policy: open shed %s: %s; it is served no host directory or server mount", meta.Name, openBindingMissing(c.netpol.TableName(), err))
+		return
+	}
+	c.repairOpenForwarding(meta.Name)
+}
+
+// openHostDirsRefusal is why an open shed is served no host directory and no
+// server mount: its address binding is not in force (Manager.
+// VerifyOpenBinding), so another shed on the bridge could take its address
+// or MAC and connect to its 9P servers as it. nil for a guarded shed (its
+// rules are in force, or it does not start), and for a Client with no
+// network policy (a test's). at is the verification's number (0 for a
+// guarded shed): the shed's 9P servers are made on it, and a loss of the
+// bindings the watch finds later closes them (revokeOpenExports). A loss
+// found while it was being verified refuses it.
+func (c *Client) openHostDirsRefusal(meta *Metadata) (at uint64, refusal error) {
+	if c.netpol == nil {
+		return 0, nil
+	}
+	if p, _ := storedProfile(meta.NetworkProfile); p.Guarded() {
+		return 0, nil
+	}
+	// The kernel's tables, not a record of an earlier apply: a table
+	// deleted since (between two runs of the watch) is applied again here,
+	// or the host directories are refused.
+	at, err := c.netpol.VerifyOpenBinding(context.Background(), meta.Name)
+	if err != nil {
+		return 0, openHostDirsError(meta.Name, err)
+	}
+	// The binding holds only while the bridge learns no MAC from a
+	// link-local frame (which no bridge hook sees).
+	if _, err := c.bridgeNoLinkLocalLearn(); err != nil {
+		return 0, openHostDirsError(meta.Name, fmt.Errorf("the bridge learns MAC addresses from link-local frames, past the binding: %w", err))
+	}
+	if c.openVerified != nil {
+		c.openVerified(meta.Name)
+	}
+	// A loss of the bindings found while this one was verified (by the
+	// watch, numbered after it) outdates it.
+	if lost := c.netpol.LostAt(); lost > at {
+		return 0, openHostDirsError(meta.Name, errors.New("the network rules were found not in force while its binding was being verified"))
+	}
+	// What a guest may have moved while the binding was not in force
+	// points the shed's way again.
+	c.repairOpenForwarding(meta.Name)
+	return at, nil
+}
+
+// guardedLinkLocalLearn makes sure the bridge learns no MAC from a link-local
+// frame before a guarded shed is created or started (the bridge may have
+// been created, or reset, after the server started): a guest could
+// otherwise move a guarded shed's MAC to its own port past the fence. A
+// failure is logged; the guarded shed's own rules are what they were.
+func (c *Client) guardedLinkLocalLearn(name string) {
+	if set, err := c.bridgeNoLinkLocalLearn(); err != nil {
+		log.Printf("Warning: network policy: shed %s: %v; the bridge learns MAC addresses from link-local frames, which another guest could use to take this shed's traffic. Run shed-server doctor", name, err)
+	} else if set {
+		log.Printf("Network policy: shed %s: the bridge was learning MAC addresses from link-local frames; no_linklocal_learn set to 1", name)
+	}
+}
+
+// openHostDirsError is the refusal of an open shed's host directories when
+// its address cannot be bound (why).
+func openHostDirsError(name string, why error) error {
+	return fmt.Errorf("%w: open shed %s is not served host directories (--local-dir, --add-dir) or server mounts: its address could not be bound to its TAP on the bridge (%v), and without that binding another shed could connect to its host directories as it. Install nftables (the nft command) on the server, run shed-server doctor, and try again; or create the shed without host directories",
+		config.ErrNetworkEnforcementUnavailableSentinel, name, why)
+}
+
+// openBindingMissing is the log's wording for an open shed's binding that
+// could not be applied.
+func openBindingMissing(table string, err error) string {
+	return fmt.Sprintf("its address could not be bound in tables %s (%v)", table, err)
+}
+
+// RunningOpenSheds returns the entries (TAP, MAC, address) of the open sheds
+// whose records in instanceDir say they are running: the ones the server's
+// tables must bind (shed-server doctor). An error means not every running
+// open shed is known: the sheds could not be listed, or a record could not
+// be read (it may be a running open shed's); the entries read are returned
+// with it.
+func RunningOpenSheds(instanceDir string) ([]netpolicy.Shed, error) {
+	names, unlisted, err := listInstancesCounting(instanceDir)
+	if err != nil {
+		return nil, err
+	}
+	var out []netpolicy.Shed
+	var unread []string
+	for _, u := range unlisted {
+		unread = append(unread, u.name)
+	}
+	for _, name := range names {
+		meta, err := LoadMetadata(instanceDir, name)
+		if errors.Is(err, ErrInstanceNotFound) || errors.Is(err, ErrLegacyMetadata) {
+			continue // deleted meanwhile; a legacy record cannot run
+		}
+		if err != nil {
+			unread = append(unread, name)
+			continue
+		}
+		if meta.Status != config.StatusRunning {
+			continue
+		}
+		if p, _ := storedProfile(meta.NetworkProfile); !p.Guarded() {
+			out = append(out, networkPolicyShed(meta, p))
+		}
+	}
+	if len(unread) > 0 {
+		sort.Strings(unread)
+		return out, fmt.Errorf("%d shed record(s) could not be read (%s)", len(unread), strings.Join(unread, ", "))
+	}
+	return out, nil
+}
+
+// countModes counts sheds' guarded and open entries.
+func countModes(sheds []netpolicy.Shed) (guarded, open int) {
+	for _, s := range sheds {
+		if s.Profile.Guarded() {
+			guarded++
+		} else {
+			open++
+		}
+	}
+	return guarded, open
+}
+
+// netpolicyDefaultGuarded reports whether the server's default mode is a
+// guarded one.
+func netpolicyDefaultGuarded(serverCfg *config.ServerConfig) bool {
+	p, err := netpolicy.Parse(serverCfg.NetworkDefaultProfile())
+	return err != nil || p.Guarded()
+}
+
+// checkOpenBindingRequest refuses, in PreFlight, a create of an open shed
+// with host directories (--local-dir, --add-dir) on a server that cannot
+// bind open sheds' addresses at all (no nft, another server's table name,
+// the rules held): before any image, network or upper work. The binding
+// itself is checked again before the VM boots (pinExports).
+func (c *Client) checkOpenBindingRequest(req config.CreateShedRequest) error {
+	if c.netpol == nil || req.Repo != "" {
+		return nil
+	}
+	p, err := c.resolveNetworkProfile(req.Network)
+	if err != nil || p.Guarded() {
+		return nil // the profile's own error is AllocateNetwork's
+	}
+	mounts, _, err := config.ResolveCreateLayout(req)
+	if err != nil || len(mounts) == 0 {
+		return nil
+	}
+	if err := c.netpol.BindingsAvailable(); err != nil {
+		return openHostDirsError(req.Name, err)
 	}
 	return nil
 }
@@ -1146,6 +1518,7 @@ func (c *Client) ensureGuardedForStart(ctx context.Context, meta *Metadata) (err
 	if !p.Guarded() {
 		return nil
 	}
+	c.guardedLinkLocalLearn(meta.Name)
 	if p == netpolicy.Gated {
 		if err := c.closeStartingGatedTAP(meta); err != nil {
 			return fmt.Errorf("start %s: %w", meta.Name, err)
@@ -1214,20 +1587,17 @@ func storedProfile(mode string) (p netpolicy.Profile, invalid bool) {
 	return p, false
 }
 
-// networkPolicyDeleteRefusal refuses the delete of a guarded shed while the
-// rules are held: removing its entry would re-render them from a partial
-// state. An open shed's delete is unaffected; an unknown stored mode counts
-// as guarded.
+// networkPolicyDeleteRefusal refuses the delete of any shed while the rules
+// are held: removing a guarded shed's entry would re-render them from a
+// partial state, and an open shed's binding stays in the kept tables, where
+// its TAP, MAC and address (freed by the delete and given to a new shed)
+// would cut that new shed off until the hold ends.
 func (c *Client) networkPolicyDeleteRefusal(meta *Metadata) error {
 	if c.netpol == nil {
 		return nil
 	}
 	held := c.netpol.Held()
 	if held == "" {
-		return nil
-	}
-	p, err := netpolicy.Parse(meta.NetworkProfile)
-	if err == nil && !p.Guarded() {
 		return nil
 	}
 	return fmt.Errorf("%w: delete %s: the network rules are held: %s", config.ErrNetworkEnforcementUnavailableSentinel, meta.Name, held)

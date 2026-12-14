@@ -28,6 +28,7 @@ table bridge shed_lab_dev {
 	chain pre {
 		type filter hook prerouting priority filter; policy accept;
 		meta ibrname != "shed-br0" accept
+		ether type { 8021q, 8021ad } drop
 		iifname @guarded_ports jump from_guarded
 		ether saddr @guarded_macs drop
 		ether type arp arp saddr ip @guarded_ip4 jump verify_arp
@@ -92,6 +93,7 @@ table inet shed_lab_dev {
 	chain input {
 		type filter hook input priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
 		iifname "shed-br0" ip saddr @gated4 jump gated_in
 		iifname "shed-br0" ip saddr @guarded4 jump guarded_in
 	}
@@ -112,6 +114,7 @@ table inet shed_lab_dev {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
 		ip saddr @gated4 meta l4proto tcp reject with tcp reset
 		ip saddr @gated4 reject with icmpx admin-prohibited
 		ip daddr @gated4 drop

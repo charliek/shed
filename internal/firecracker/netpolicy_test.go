@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,6 +204,15 @@ func (f *fakeNFT) callCount() int {
 func withFakeNetpol(c *Client, def netpolicy.Profile) (*fakeNFT, *[]string) {
 	f := &fakeNFT{}
 	c.netpol = netpolicy.NewManager(netpolicy.Config{ServerName: "test", Bridge: "fc-br0", Gateway: "172.30.0.1", Gate: netpolicy.GatePorts{HTTP: 15080, TLS: 15443, TCP: 15000, DNS: 15353}}, f, def)
+	// The bridge learns no MAC from a link-local frame (a test that needs
+	// otherwise replaces this).
+	c.noLinkLocalLearn = func() (bool, error) { return false, nil }
+	// The bridge's forwarding table is empty (a test that needs entries
+	// replaces this).
+	c.fdbEntries = func() ([]fdbEntry, error) { return nil, nil }
+	// No neighbour or forwarding entry points away from a shed (a test
+	// that needs otherwise replaces this).
+	c.repairForwarding = func([]netpolicy.Shed) ([]string, error) { return nil, nil }
 	// An empty process table: no VM of this server runs unless a test
 	// says so (fakeVM).
 	// Beside the test's instance directory (inside the test's temporary
@@ -264,14 +274,38 @@ func TestNetpolCreateGuardsBeforeTheVM(t *testing.T) {
 		t.Error("create cleanup did not remove the entry")
 	}
 
-	// An open shed makes no call.
-	n := f.callCount()
-	if err := c.guardNewShed(ctx, "open", netpolicy.Open, "fc-tap-4", 604, "172.30.0.6", backend.NewCleanup()); err != nil {
+	// An open shed's address is bound (and only that), and a failed create
+	// unwinds the binding.
+	openCleanup := backend.NewCleanup()
+	if err := c.guardNewShed(ctx, "open", netpolicy.Open, "fc-tap-4", 604, "172.30.0.6", openCleanup); err != nil {
 		t.Fatal(err)
 	}
-	if f.callCount() != n {
-		t.Error("open shed called nft")
+	if !strings.Contains(f.last(t), `set open_addr4 {
+		type ifname . ether_addr . ipv4_addr
+		elements = { "fc-tap-4" . 02:fc:00:00:02:5c . 172.30.0.6 }`) || c.netpol.IsGuarded("open") {
+		t.Errorf("open shed not bound (or guarded):\n%s", f.last(t))
 	}
+	if err := c.netpol.OpenBinding("open"); err != nil {
+		t.Errorf("open binding after the create's apply = %v", err)
+	}
+	openCleanup.Run()
+	if c.netpol.OpenBinding("open") == nil || f.installed {
+		t.Error("create cleanup did not remove the open shed's binding")
+	}
+	// A binding that cannot be applied does not fail an open shed's create
+	// (its host directories are refused later, pinExports); it is logged.
+	logs := captureLog(t)
+	f.applyErr = errors.New("exit status 1")
+	if err := c.guardNewShed(ctx, "open2", netpolicy.Open, "fc-tap-6", 606, "172.30.0.8", backend.NewCleanup()); err != nil {
+		t.Errorf("open create with failing nft = %v", err)
+	}
+	if !strings.Contains(logs.String(), "open shed open2: its address could not be bound") {
+		t.Errorf("not logged: %s", logs.String())
+	}
+	if c.netpol.OpenBinding("open2") == nil {
+		t.Error("open2 bound though its apply failed")
+	}
+	f.applyErr = nil
 
 	// Rules that cannot be applied fail the create with the sentinel (503).
 	f.applyErr = errors.New("exit status 1")
@@ -356,7 +390,13 @@ func TestNetpolHostAllowFollows9P(t *testing.T) {
 		t.Errorf("closing the 9P servers should drop their ports:\n%s", f.last(t))
 	}
 
-	// An open shed's 9P servers never reach nft.
+	// An open shed's 9P servers (made on its verified binding) never reach
+	// nft.
+	om := writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 1)
+	if err := c.netpol.Upsert(context.Background(), networkPolicyShed(om, netpolicy.Open)); err != nil {
+		t.Fatal(err)
+	}
+	admitOpen(t, c, om)
 	n := f.callCount()
 	openSrv, err := c.startP9Server("open", "127.0.0.1", "127.0.0.1", testExportRoot(t), "", "/home/shed/y", false)
 	if err != nil {
@@ -396,9 +436,19 @@ func TestNetpolServeStartRebuildsFromMetadata(t *testing.T) {
 			t.Errorf("rebuild lacks %q", want)
 		}
 	}
-	for _, unwanted := range []string{"172.30.0.4", "172.30.0.5"} {
-		if strings.Contains(script, unwanted) {
-			t.Errorf("open or legacy shed %s guarded", unwanted)
+	// The open and the legacy shed (no stored mode: open) are bound, not
+	// guarded.
+	for i, ip := range []string{"172.30.0.4", "172.30.0.5"} {
+		if !strings.Contains(script, fmt.Sprintf(`"fc-tap-%d" . %s . %s`, i+2, strings.ToLower(generateMACAddress(uint32(602+i))), ip)) {
+			t.Errorf("open or legacy shed %s not bound:\n%s", ip, script)
+		}
+		if strings.Count(script, ip) != 3 { // open_ip4, open_addr4 and the inet open4
+			t.Errorf("open or legacy shed %s is in %d sets, want the three open ones", ip, strings.Count(script, ip))
+		}
+	}
+	for _, name := range []string{"open", "legacy"} {
+		if c.netpol.IsGuarded(name) || c.netpol.OpenBinding(name) != nil {
+			t.Errorf("%s: guarded %v, binding %v", name, c.netpol.IsGuarded(name), c.netpol.OpenBinding(name))
 		}
 	}
 	if got := metadataToShed(stopped).NetworkProfile; got != "isolated" {
@@ -657,7 +707,7 @@ func TestNetpolHealthyStartSetsNoTAPDown(t *testing.T) {
 			writeNetInstance(t, cfg.InstanceDir, "vault", config.StatusRunning, "none", 1)
 			writeNetInstance(t, cfg.InstanceDir, "open", config.StatusRunning, "open", 2)
 			sheds, _, problem := c.networkPolicySheds(false)
-			if problem != "" || len(sheds) != 2 {
+			if problem != "" || len(sheds) != 3 {
 				t.Fatalf("sheds = %v, %q", sheds, problem)
 			}
 			switch before {
@@ -969,6 +1019,15 @@ func TestNetpolUnreadableMetadataWithTablesPresentHolds(t *testing.T) {
 	if _, err := LoadMetadata(cfg.InstanceDir, "iso"); err != nil {
 		t.Errorf("the refused delete removed the shed: %v", err)
 	}
+	// An open shed's delete too: its binding stays in the kept tables, and
+	// its TAP, MAC and address would be freed for a new shed they would cut
+	// off.
+	if err := c.DeleteShed(ctx, "open"); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "delete open: the network rules are held") {
+		t.Errorf("open delete while held = %v", err)
+	}
+	if _, err := LoadMetadata(cfg.InstanceDir, "open"); err != nil {
+		t.Errorf("the refused delete removed the open shed: %v", err)
+	}
 	if n := nftApplies(f); n != 0 {
 		t.Fatalf("%d applies while held", n)
 	}
@@ -1017,6 +1076,9 @@ func TestNetpolUnreadableMetadataWithTablesPresentHolds(t *testing.T) {
 	}
 	if err := c.DeleteShed(ctx, "iso"); err != nil {
 		t.Errorf("delete after the hold: %v", err)
+	}
+	if err := c.DeleteShed(ctx, "open"); err != nil {
+		t.Errorf("open delete after the hold: %v", err)
 	}
 }
 
@@ -1991,8 +2053,8 @@ func TestNetpolInvalidStoredModeIsFencedAsNone(t *testing.T) {
 	if !strings.Contains(script, "set closed4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.2 }") {
 		t.Errorf("the shed with an invalid mode is not fenced as none:\n%s", script)
 	}
-	if strings.Contains(script, "172.30.0.3") {
-		t.Errorf("the shed with no stored mode (open) is in the rules:\n%s", script)
+	if strings.Count(script, "172.30.0.3") != 3 || !strings.Contains(script, `"fc-tap-1" . 02:fc:00:00:02:59 . 172.30.0.3`) {
+		t.Errorf("the shed with no stored mode is not bound as open (and only that):\n%s", script)
 	}
 	if got := strings.Join(g.callList(), ","); got != "adopt,replace 0" {
 		t.Errorf("gate calls = %s; the invalid mode reached the gate", got)

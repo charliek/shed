@@ -45,6 +45,11 @@ type P9Server struct {
 	// wedged handler's call keeps the descriptor itself open until it
 	// returns). A file's Close never touches it.
 	root *os.File
+	// openAt is the binding verification an open shed's server was
+	// admitted on (Client.p9AdmissionLocked; 0 for any other server): a
+	// later loss of the bindings closes it (revokeOpenExports). Guarded by
+	// the Client's mu.
+	openAt uint64
 	// peer is the only address a connection is accepted from: the shed's
 	// own guest address. The network rules allow each guarded shed only
 	// its own 9P ports, but a port is the kernel's to reuse: after a
@@ -299,6 +304,13 @@ func (s *P9Server) Addr() string {
 // Close is idempotent and safe to call concurrently: the work runs once and
 // every caller gets the same result. Close before Start only closes the
 // listener.
+// isClosed reports whether Close has begun.
+func (s *P9Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
 func (s *P9Server) Close() error {
 	s.closeOnce.Do(func() { s.closeErr = s.close() })
 	return s.closeErr

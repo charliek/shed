@@ -3,6 +3,8 @@ package netpolicy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -254,6 +256,16 @@ func guarded(name, tap, ip string) Shed {
 	return Shed{Name: name, TAP: tap, MAC: "02:fc:00:00:00:02", IP: ip, Profile: Isolated}
 }
 
+// openShed is an open shed whose MAC ends in its address's last byte.
+func openShed(name, tap, ip string) Shed {
+	last := ip[strings.LastIndex(ip, ".")+1:]
+	n := 0
+	for _, c := range last {
+		n = n*10 + int(c-'0')
+	}
+	return Shed{Name: name, TAP: tap, MAC: fmt.Sprintf("02:fc:00:00:00:%02x", n), IP: ip, Profile: Open}
+}
+
 func TestManagerEveryChangeAppliesTheWholeSet(t *testing.T) {
 	f := &fakeRunner{}
 	m := NewManager(testConfig(), f, Open)
@@ -300,7 +312,8 @@ func TestManagerEveryChangeAppliesTheWholeSet(t *testing.T) {
 		t.Error("closing the 9P servers should drop their ports")
 	}
 
-	// An open shed's ports change nothing at all.
+	// An open shed's ports change nothing at all, and neither does the
+	// removal of one with no entry.
 	n = f.count()
 	if err := m.SetP9Ports(ctx, "open-one", []uint16{1}); err != nil {
 		t.Fatal(err)
@@ -308,11 +321,42 @@ func TestManagerEveryChangeAppliesTheWholeSet(t *testing.T) {
 	if err := m.Remove(ctx, "open-one"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Upsert(ctx, Shed{Name: "open-one", Profile: Open}); err != nil {
+	if f.count() != n {
+		t.Errorf("open shed with no entry caused %d nft calls", f.count()-n)
+	}
+	// An open shed's entry is its address binding: one apply, which binds
+	// it and keeps every guarded shed's rules; its 9P ports are never
+	// rendered.
+	if err := m.Upsert(ctx, openShed("open-one", "shed-tap-5", "172.30.0.7")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.lastApply(t), `"shed-tap-5" . 02:fc:00:00:00:07 . 172.30.0.7`) || !strings.Contains(f.lastApply(t), "172.30.0.2") {
+		t.Errorf("open shed's binding not applied with the guarded sheds:\n%s", f.lastApply(t))
+	}
+	if m.IsGuarded("open-one") || m.OpenBinding("open-one") != nil {
+		t.Errorf("open shed: guarded %v, binding %v", m.IsGuarded("open-one"), m.OpenBinding("open-one"))
+	}
+	// Its 9P ports change nothing; an unchanged upsert (a start) applies
+	// again all the same: no start takes an earlier apply on trust.
+	n = f.count()
+	if err := m.SetP9Ports(ctx, "open-one", []uint16{1}); err != nil {
 		t.Fatal(err)
 	}
 	if f.count() != n {
-		t.Errorf("open shed caused %d nft calls", f.count()-n)
+		t.Errorf("an open shed's 9P ports caused %d nft calls", f.count()-n)
+	}
+	applies := len(f.applies())
+	if err := m.Upsert(ctx, openShed("open-one", "shed-tap-5", "172.30.0.7")); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.applies()) != applies+1 {
+		t.Errorf("an unchanged open binding's upsert made %d applies, want 1", len(f.applies())-applies)
+	}
+	if err := m.Remove(ctx, "open-one"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f.lastApply(t), "172.30.0.7") || m.OpenBinding("open-one") == nil {
+		t.Errorf("removed open shed still bound:\n%s", f.lastApply(t))
 	}
 
 	// Removing the last guarded shed with an open default deletes the tables.
@@ -820,7 +864,7 @@ func TestManagerHold(t *testing.T) {
 	}
 	f := &fakeRunner{installed: true, script: kept}
 	m := NewManager(testConfig(), f, Open)
-	res, err := m.Hold(ctx, []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), {Name: "o", Profile: Open}}, "shed x could not be read")
+	res, err := m.Hold(ctx, []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), openShed("o", "shed-tap-6", "172.30.0.8")}, "shed x could not be read")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -845,9 +889,17 @@ func TestManagerHold(t *testing.T) {
 			t.Errorf("%s while held = %v", name, err)
 		}
 	}
-	// An open shed is unaffected.
-	if err := m.Upsert(ctx, Shed{Name: "o2", Profile: Open}); err != nil {
+	// An open shed's binding is not applied while held either: its upsert
+	// is refused (the shed runs, with no host directory), and it is not
+	// bound; its removal applies nothing.
+	if err := m.Upsert(ctx, openShed("o2", "shed-tap-5", "172.30.0.7")); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
 		t.Errorf("open upsert while held = %v", err)
+	}
+	if err := m.OpenBinding("o"); err == nil || !strings.Contains(err.Error(), "held") {
+		t.Errorf("open binding while held = %v", err)
+	}
+	if err := m.Remove(ctx, "o"); err != nil {
+		t.Errorf("open remove while held = %v", err)
 	}
 	if len(f.applies()) != 0 {
 		t.Fatal("applied while held")
@@ -897,7 +949,7 @@ func TestManagerHoldReportsUnverifiedSheds(t *testing.T) {
 		// Same rule counts, a rule not the current one: the TAP drop
 		// replaced (as in a table from before it, padded by another
 		// shed's rule), and to_closed's final drop made an accept.
-		{"TAP drop replaced", "inet", "\t\tiifname @guarded_ports drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname \"shed-br0\" ip saddr @guarded4 accept\n\t\tiifname \"shed-br0\" ip saddr @closed4", "shed-tap-0,shed-tap-1"},
+		{"TAP drop replaced", "inet", "\t\tiifname @guarded_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "\t\tiifname \"shed-br0\" ip saddr @guarded4 accept\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname \"shed-br0\" ip saddr @closed4", "shed-tap-0,shed-tap-1"},
 		{"to_closed drop made an accept", "bridge", "admin-prohibited accept\n\t\tdrop\n", "admin-prohibited accept\n\t\taccept\n", "shed-tap-0,shed-tap-1"},
 		{"guarded_in drop made an accept", "inet", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\tdrop\n", "\t\tip daddr 172.30.0.1 ip saddr . tcp dport @host_allow accept\n\t\taccept\n", "shed-tap-0,shed-tap-1"},
 		{"bridge chain flushed", "bridge", "\t\tiifname @guarded_ports drop\n\t\toifname @guarded_ports drop\n", "", "shed-tap-0,shed-tap-1"},
@@ -1670,4 +1722,506 @@ func TestOwnerIdentity(t *testing.T) {
 	if len(a) != 16 || a == b || OwnerIdentity("/var/lib/shed-a/") != a {
 		t.Errorf("identities %q %q", a, b)
 	}
+}
+
+// A server with open sheds only (and an open default) installs its tables:
+// every open shed's address is bound. Each open shed's create and delete
+// re-applies the whole set, and the last one's removal deletes the tables.
+func TestManagerOpenOnlyServerBindsItsSheds(t *testing.T) {
+	f := &fakeRunner{}
+	m := NewManager(testConfig(), f, Open)
+	ctx := context.Background()
+	a, b := openShed("a", "shed-tap-0", "172.30.0.2"), openShed("b", "shed-tap-1", "172.30.0.3")
+	if err := m.Rebuild(ctx, []Shed{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Needed() || !f.installed || len(m.Guarded()) != 0 {
+		t.Fatalf("open-only rebuild: needed %v, installed %v, guarded %v", m.Needed(), f.installed, m.Guarded())
+	}
+	for _, s := range []Shed{a, b} {
+		if err := m.OpenBinding(s.Name); err != nil {
+			t.Errorf("binding of %s = %v", s.Name, err)
+		}
+		if !strings.Contains(f.lastApply(t), fmt.Sprintf("%q . %s . %s", s.TAP, s.MAC, s.IP)) {
+			t.Errorf("%s not bound:\n%s", s.Name, f.lastApply(t))
+		}
+	}
+	if err := m.OpenBinding("c"); err == nil {
+		t.Error("a shed with no entry is bound")
+	}
+	if repaired, err := m.Check(ctx, SlowCheckLimit); repaired != "" || err != nil {
+		t.Errorf("quiet check = %q, %v", repaired, err)
+	}
+	// A deleted table is repaired by the watch, as a guarded shed's is.
+	f.absent = map[string]bool{"bridge": true}
+	if repaired, err := m.Check(ctx, SlowCheckLimit); repaired == "" || err != nil {
+		t.Errorf("check with the bridge table gone = %q, %v", repaired, err)
+	}
+	c := openShed("c", "shed-tap-2", "172.30.0.4")
+	if err := m.Upsert(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.OpenBinding("c"); err != nil || !strings.Contains(f.lastApply(t), "172.30.0.4") {
+		t.Errorf("upsert of an open shed: binding %v\n%s", err, f.lastApply(t))
+	}
+	for _, name := range []string{"a", "c"} {
+		if err := m.Remove(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Contains(f.lastApply(t), "172.30.0.2") || !strings.Contains(f.lastApply(t), "172.30.0.3") || m.OpenBinding("a") == nil {
+		t.Errorf("after removing a and c:\n%s", f.lastApply(t))
+	}
+	if err := m.Remove(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lastApply(t); got != RenderTeardown(testConfig().ServerName) || f.installed || m.Needed() {
+		t.Errorf("last apply = %q (installed %v), want the teardown", got, f.installed)
+	}
+}
+
+// When an open shed's binding cannot be applied (no nft, an apply that
+// fails, a listing that cannot vouch for it), OpenBinding says why, and the
+// next successful apply binds it. A server whose tables hold open bindings
+// only is quiet about nft missing (nothing to repair, nothing to set down);
+// one with a guarded shed is not.
+func TestManagerOpenBindingMissing(t *testing.T) {
+	ctx := context.Background()
+	o := openShed("o", "shed-tap-0", "172.30.0.2")
+
+	t.Run("no nft", func(t *testing.T) {
+		f := &fakeRunner{missing: true}
+		m := NewManager(testConfig(), f, Open)
+		err := m.Rebuild(ctx, []Shed{o})
+		if !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "nft is not installed") {
+			t.Errorf("rebuild without nft = %v", err)
+		}
+		for name, err := range map[string]error{"binding": m.OpenBinding("o"), "available": m.BindingsAvailable()} {
+			if err == nil || !strings.Contains(err.Error(), "nft is not installed") {
+				t.Errorf("%s without nft = %v", name, err)
+			}
+		}
+		if repaired, err := m.Check(ctx, SlowCheckLimit); repaired != "" || err != nil {
+			t.Errorf("open-only check without nft = %q, %v; want quiet", repaired, err)
+		}
+		if err := m.Remove(ctx, "o"); err != nil {
+			t.Errorf("open remove without nft = %v", err)
+		}
+		if f.count() != 0 {
+			t.Errorf("%d nft calls without nft", f.count())
+		}
+		// Control: with a guarded shed, the same check is an error.
+		g := NewManager(testConfig(), &fakeRunner{missing: true}, Open)
+		_ = g.Rebuild(ctx, []Shed{o, guarded("a", "shed-tap-1", "172.30.0.3")})
+		if _, err := g.Check(ctx, SlowCheckLimit); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("check without nft and a guarded shed = %v, want the enforcement error", err)
+		}
+	})
+
+	t.Run("apply fails", func(t *testing.T) {
+		f := &fakeRunner{applyErr: errors.New("exit status 1")}
+		m := NewManager(testConfig(), f, Open)
+		if err := m.Upsert(ctx, o); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+			t.Errorf("upsert with a failing nft = %v", err)
+		}
+		if err := m.OpenBinding("o"); err == nil || !strings.Contains(err.Error(), "boom") {
+			t.Errorf("binding after a failed apply = %v, want nft's error", err)
+		}
+		// The watch repairs it, and then it is bound.
+		f.applyErr = nil
+		if repaired, err := m.Check(ctx, SlowCheckLimit); repaired == "" || err != nil {
+			t.Errorf("repair = %q, %v", repaired, err)
+		}
+		if err := m.OpenBinding("o"); err != nil {
+			t.Errorf("binding after the repair = %v", err)
+		}
+		// A later failed apply (another shed's) unbinds it until a success:
+		// the kernel may hold an older rule set.
+		f.applyErr = errors.New("exit status 1")
+		_ = m.Upsert(ctx, openShed("p", "shed-tap-1", "172.30.0.3"))
+		if err := m.OpenBinding("o"); err == nil {
+			t.Error("bound after a failed apply")
+		}
+	})
+
+	t.Run("listing cannot vouch", func(t *testing.T) {
+		f := &fakeRunner{listFailsAfterApply: true}
+		m := NewManager(testConfig(), f, Open)
+		if err := m.Upsert(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.OpenBinding("o"); err == nil || !strings.Contains(err.Error(), "could not be listed") {
+			t.Errorf("binding with no listing = %v", err)
+		}
+	})
+
+	t.Run("another server's table name", func(t *testing.T) {
+		m := NewManager(testConfig(), &fakeRunner{}, Open)
+		m.mu.Lock()
+		m.unclaimed = "another server holds table " + testTable
+		m.mu.Unlock()
+		_ = m.Upsert(ctx, o)
+		if err := m.OpenBinding("o"); err == nil || !strings.Contains(err.Error(), "another server") {
+			t.Errorf("binding while unclaimed = %v", err)
+		}
+	})
+}
+
+// An open shed whose record cannot be rendered (a TAP, MAC or address that
+// is not one) gets no binding, and does not stop the guarded sheds' rules
+// (or the other open sheds' bindings) from applying.
+func TestManagerInvalidOpenShedDoesNotBlockTheRest(t *testing.T) {
+	f := &fakeRunner{}
+	m := NewManager(testConfig(), f, Open)
+	ctx := context.Background()
+	bad := Shed{Name: "bad", TAP: `x" accept;`, MAC: "02:fc:00:00:00:09", IP: "172.30.0.9", Profile: Open}
+	if err := m.Rebuild(ctx, []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), openShed("o", "shed-tap-1", "172.30.0.3"), bad}); err != nil {
+		t.Fatalf("rebuild with an invalid open shed = %v", err)
+	}
+	if !strings.Contains(f.lastApply(t), "172.30.0.2") || m.OpenBinding("o") != nil {
+		t.Errorf("the rest did not apply:\n%s", f.lastApply(t))
+	}
+	if m.OpenBinding("bad") == nil || strings.Contains(f.lastApply(t), "172.30.0.9") {
+		t.Error("an invalid open shed is bound")
+	}
+	if err := m.Upsert(ctx, bad); !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) {
+		t.Errorf("upsert of an invalid open shed = %v", err)
+	}
+	if !strings.Contains(f.lastApply(t), "172.30.0.2") {
+		t.Error("the refused upsert changed the applied set")
+	}
+}
+
+// Tables kept at a held start that bind open sheds still vouch for each
+// readable guarded shed (verifyKeptShed renders the open rules when the
+// kept bridge table has the open sets), and for one with no open shed in
+// the readable records.
+func TestManagerHoldOverTablesWithOpenBindings(t *testing.T) {
+	ctx := context.Background()
+	sheds := []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), openShed("o", "shed-tap-1", "172.30.0.3")}
+	kept, err := Render(testConfig(), sheds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, readable := range map[string][]Shed{"with the open shed": sheds, "guarded only": sheds[:1]} {
+		f := &fakeRunner{installed: true, script: kept}
+		m := NewManager(testConfig(), f, Open)
+		res, err := m.Hold(ctx, readable, "a test hold")
+		if err != nil || !res.TablesKept || len(res.Unverified) != 0 {
+			t.Errorf("%s: hold = %+v, %v; want kept with every guarded shed verified", name, res, err)
+		}
+		// The open shed's TAP is not among those set down when the held
+		// tables change.
+		if got := strings.Join(m.HeldTAPs(), ","); got != "shed-tap-0" {
+			t.Errorf("%s: held TAPs = %q", name, got)
+		}
+	}
+	// Control: a kept table whose open rules are not the current ones (here,
+	// its from_open lacks the MAC check) does not vouch for a guarded shed.
+	stale := strings.Replace(kept, "\t\tether type ip6 iifname . ether saddr @open_port_mac accept\n", "", 1)
+	if stale == kept {
+		t.Fatal("control: nothing replaced")
+	}
+	m := NewManager(testConfig(), &fakeRunner{installed: true, script: stale}, Open)
+	if res, _ := m.Hold(ctx, sheds, "a test hold"); len(res.Unverified) != 1 {
+		t.Errorf("hold over stale open rules = %+v, want the guarded shed unverified", res)
+	}
+}
+
+// ProbeBindings (shed-server doctor's line) reads the host as it is: no nft,
+// the table absent, applied with open sheds bound or with none, and a
+// listing that fails another way. A table that is there but does not bind
+// as this server renders it is a Problem: a chain missing, flushed or
+// unhooked, a rule of the binding's chains changed in place (made
+// permissive, its bridge changed, moved), and an expected open shed's TAP,
+// MAC or address missing from any set that holds it. Each has its control:
+// the complete table has none, with a gated shed in it too. It never
+// applies anything.
+func TestProbeBindings(t *testing.T) {
+	ctx := context.Background()
+	cfg := withGate(testConfig())
+	o, p := openShed("o", "shed-tap-1", "172.30.0.3"), openShed("p", "shed-tap-2", "172.30.0.4")
+	if pr := ProbeBindings(ctx, &fakeRunner{missing: true}, cfg, nil); pr.NFT || pr.Present {
+		t.Errorf("no nft = %+v", pr)
+	}
+	if pr := ProbeBindings(ctx, &fakeRunner{}, cfg, nil); !pr.NFT || pr.Present || pr.Err != nil {
+		t.Errorf("absent = %+v", pr)
+	}
+	gatedShed := Shed{Name: "g", TAP: "shed-tap-5", MAC: "02:fc:00:00:00:07", IP: "172.30.0.7", Profile: Gated}
+	script, err := Render(cfg, []Shed{guarded("a", "shed-tap-0", "172.30.0.2"), gatedShed, o, p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{installed: true, script: script}
+	if pr := ProbeBindings(ctx, f, cfg, []Shed{o, p}); !pr.Present || strings.Join(pr.OpenTAPs, ",") != "shed-tap-1,shed-tap-2" || pr.Err != nil || pr.Problem != "" {
+		t.Errorf("applied (control) = %+v", pr)
+	}
+	guardedOnly, err := Render(cfg, []Shed{guarded("a", "shed-tap-0", "172.30.0.2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr := ProbeBindings(ctx, &fakeRunner{installed: true, script: guardedOnly}, cfg, nil); !pr.Present || len(pr.OpenTAPs) != 0 || pr.Problem != "" {
+		t.Errorf("applied with no open shed (control) = %+v", pr)
+	}
+	// A running open shed the table does not bind (a table from before
+	// open sheds were bound, or one flushed of its open rules).
+	if pr := ProbeBindings(ctx, &fakeRunner{installed: true, script: guardedOnly}, cfg, []Shed{o}); pr.Problem == "" {
+		t.Errorf("guarded-only table with a running open shed = %+v", pr)
+	}
+	q := openShed("q", "shed-tap-3", "172.30.0.5")
+	if pr := ProbeBindings(ctx, f, cfg, []Shed{o, q}); !strings.Contains(pr.Problem, `set open_addr4 lacks "shed-tap-3" . 02:fc:00:00:00:05 . 172.30.0.5`) {
+		t.Errorf("a running open shed missing from the table = %+v", pr)
+	}
+	// Rendered for another bridge, the same tables do not bind this one's.
+	other := cfg
+	other.Bridge = "other-br0"
+	if pr := ProbeBindings(ctx, f, other, []Shed{o, p}); !strings.Contains(pr.Problem, "rule 1 is") || !strings.Contains(pr.Problem, "other-br0") {
+		t.Errorf("tables of another bridge = %+v", pr)
+	}
+	for _, tc := range []struct{ name, family, from, to, want string }{
+		{"pre unhooked", "bridge", "\t\ttype filter hook prerouting priority filter; policy accept;\n\t\tmeta ibrname", "\t\tmeta ibrname", "chain pre is not hooked"},
+		{"pre for another bridge", "bridge", `meta ibrname != "shed-br0" accept`, `meta ibrname != "other-br0" accept`, "chain pre rule 1 is"},
+		{"no VLAN drop", "bridge", "\t\tether type { 8021q, 8021ad } drop\n", "", "chain pre has"},
+		{"from_open flushed", "bridge", "\tchain from_open {\n\t\tether type arp jump verify_open_arp\n\t\tether type ip jump verify_open_ip\n\t\tether type ip6 iifname . ether saddr @open_port_mac accept\n\t\tdrop\n", "\tchain from_open {\n", "chain from_open has 0 rules"},
+		{"verify_open_ip made permissive", "bridge", "\t\tiifname . ether saddr . ip saddr @open_addr4 accept\n", "\t\taccept\n", "chain verify_open_ip rule 1 is"},
+		{"verify_open_arp without the sender MAC check", "bridge", " iifname . arp saddr ether . arp saddr ip @open_addr4 accept", " accept", "chain verify_open_arp rule 1 is"},
+		{"no jump to from_open", "bridge", "\t\tiifname @open_ports jump from_open\n", "", "chain pre has"},
+		{"other-port drops swapped for accepts", "bridge", "\t\tether type ip ip saddr @open_ip4 drop\n", "\t\tether type ip ip saddr @open_ip4 accept\n", "chain pre rule 10 is"},
+		{"egress for another bridge", "bridge", `meta obrname "shed-br0" jump to_open`, `meta obrname "other-br0" jump to_open`, "chain post rule 1 is"},
+		{"to_open made an accept", "bridge", "\t\t" + openDeliverMAC + "\n", "\t\taccept\n", "chain to_open rule 1 is"},
+		{"post unhooked", "bridge", "\t\ttype filter hook postrouting priority filter; policy accept;\n\t\tmeta obrname", "\t\tmeta obrname", "chain post is not hooked"},
+		{"inet input unhooked", "inet", "\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n", "\tchain input {\n", "chain input is not hooked"},
+		{"inet open TAP drop gone", "inet", "\t\tiifname @open_ports drop\n\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname != \"shed-br0\" ip saddr @open4 drop\n\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in", "\t\tiifname != \"shed-br0\" ip saddr @guarded4 drop\n\t\tiifname != \"shed-br0\" ip saddr @open4 drop\n\t\tiifname \"shed-br0\" ip saddr @gated4 jump gated_in", "chain input has"},
+		{"inet foreign drop for another bridge", "inet", `iifname != "shed-br0" ip saddr @open4 drop`, `iifname != "other-br0" ip saddr @open4 drop`, "chain input rule 4 is"},
+		{"tuple gone", "bridge", `"shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.3, `, "", `set open_addr4 lacks "shed-tap-1"`},
+		{"MAC gone", "bridge", "02:fc:00:00:00:03, ", "", "set open_macs lacks 02:fc:00:00:00:03"},
+		{"inet address gone", "inet", "\tset open4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.3, 172.30.0.4 }", "\tset open4 {\n\t\ttype ipv4_addr\n\t\telements = { 172.30.0.4 }", "set open4 lacks 172.30.0.3"},
+	} {
+		text := tableText(script, tc.family)
+		tampered := strings.Replace(text, tc.from, tc.to, 1)
+		if tampered == text {
+			t.Fatalf("%s: fixture does not match:\n%s", tc.name, text)
+		}
+		pr := ProbeBindings(ctx, &fakeRunner{installed: true, script: script, tamper: map[string]string{tc.family: tampered}}, cfg, []Shed{o, p})
+		if !strings.Contains(pr.Problem, tc.want) {
+			t.Errorf("%s: problem %q, want %q", tc.name, pr.Problem, tc.want)
+		}
+	}
+	if pr := ProbeBindings(ctx, &fakeRunner{installed: true, script: script, absent: map[string]bool{"inet": true}}, cfg, []Shed{o}); !strings.Contains(pr.Problem, "table inet "+TableName(cfg.ServerName)+" is missing") {
+		t.Errorf("inet table gone = %+v", pr)
+	}
+	if pr := ProbeBindings(ctx, &fakeRunner{listFailure: "Error: Operation not permitted"}, cfg, nil); !pr.NFT || pr.Present || pr.Err == nil {
+		t.Errorf("listing refused = %+v", pr)
+	}
+	if len(f.applies()) != 0 {
+		t.Error("the probe applied a rule set")
+	}
+}
+
+// Losing nft at runtime (ruling 1): once an open shed's binding was applied
+// and verified, a check that cannot verify it (nft gone) is an error on
+// every tick, wrapping ErrBindingsUnverifiable, each numbered as a loss
+// (LostAt); when nft is back the check applies the tables again and is
+// quiet. The control: a server that never had a binding (nft missing from
+// its start) is quiet.
+func TestManagerCheckAfterNFTIsLost(t *testing.T) {
+	ctx := context.Background()
+	o := openShed("o", "shed-tap-1", "172.30.0.3")
+	f := &fakeRunner{}
+	m := NewManager(testConfig(), f, Open)
+	if err := m.Rebuild(ctx, []Shed{o}); err != nil {
+		t.Fatal(err)
+	}
+	at, err := m.VerifyOpenBinding(ctx, "o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Check(ctx, SlowCheckLimit); err != nil || m.LostAt() != 0 {
+		t.Fatalf("check with nft = %v (lost at %d)", err, m.LostAt())
+	}
+	f.mu.Lock()
+	f.missing = true
+	f.mu.Unlock()
+	var last uint64
+	for tick := 0; tick < 3; tick++ {
+		_, err := m.Check(ctx, SlowCheckLimit)
+		if !errors.Is(err, ErrBindingsUnverifiable) || !errors.Is(err, config.ErrNetworkEnforcementUnavailableSentinel) || !strings.Contains(err.Error(), "nft is not installed") {
+			t.Fatalf("tick %d with nft gone = %v", tick, err)
+		}
+		if lost := m.LostAt(); lost <= at || lost <= last {
+			t.Fatalf("tick %d: lost at %d, want past the verification (%d) and the last tick (%d)", tick, lost, at, last)
+		}
+		last = m.LostAt()
+	}
+	f.mu.Lock()
+	f.missing = false
+	f.mu.Unlock()
+	n := len(f.applies())
+	if repaired, err := m.Check(ctx, SlowCheckLimit); err != nil || repaired == "" || len(f.applies()) != n+1 {
+		t.Errorf("check with nft back = %q, %v (%d applies)", repaired, err, len(f.applies())-n)
+	}
+	if again, err := m.VerifyOpenBinding(ctx, "o"); err != nil || again <= m.LostAt() {
+		t.Errorf("verification after the repair = %d, %v; want one numbered after the loss (%d)", again, err, m.LostAt())
+	}
+
+	// Control: never bound (nft missing from the start): quiet.
+	never := NewManager(testConfig(), &fakeRunner{missing: true}, Open)
+	_ = never.Rebuild(ctx, []Shed{o})
+	for tick := 0; tick < 2; tick++ {
+		if _, err := never.Check(ctx, SlowCheckLimit); err != nil || never.LostAt() != 0 {
+			t.Errorf("never-bound tick %d = %v (lost at %d)", tick, err, never.LostAt())
+		}
+	}
+}
+
+// VerifyOpenBinding reads the kernel at every call: a table that is what the
+// last apply left vouches for the shed with no apply (the control); one that
+// was deleted, flushed or edited since is applied again and verified; one
+// that cannot be applied again is a refusal, as are a shed with no binding,
+// the rules held and no nft. A Manager's record of an earlier apply is never
+// taken for the kernel's state.
+func TestManagerVerifyOpenBinding(t *testing.T) {
+	ctx := context.Background()
+	a, o := guarded("a", "shed-tap-0", "172.30.0.2"), openShed("o", "shed-tap-1", "172.30.0.3")
+	setup := func(t *testing.T) (*fakeRunner, *Manager) {
+		t.Helper()
+		f := &fakeRunner{}
+		m := NewManager(testConfig(), f, Open)
+		if err := m.Rebuild(ctx, []Shed{a, o}); err != nil {
+			t.Fatal(err)
+		}
+		return f, m
+	}
+	t.Run("in force: no apply (control)", func(t *testing.T) {
+		f, m := setup(t)
+		n := len(f.applies())
+		if _, err := m.VerifyOpenBinding(ctx, "o"); err != nil {
+			t.Fatalf("verify = %v", err)
+		}
+		if len(f.applies()) != n {
+			t.Errorf("a binding in force was applied again")
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		damage func(f *fakeRunner)
+	}{
+		{"tables deleted", func(f *fakeRunner) { f.installed = false }},
+		{"bridge table deleted", func(f *fakeRunner) { f.absent = map[string]bool{"bridge": true} }},
+		{"from_open flushed", func(f *fakeRunner) {
+			f.tamper = map[string]string{"bridge": strings.Replace(tableText(f.script, "bridge"), "\t\tether type ip6 iifname . ether saddr @open_port_mac accept\n", "", 1)}
+		}},
+		{"tuple removed", func(f *fakeRunner) {
+			f.tamper = map[string]string{"bridge": strings.Replace(tableText(f.script, "bridge"), `elements = { "shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.3 }`, "", 1)}
+		}},
+	} {
+		t.Run(tc.name+": applied again", func(t *testing.T) {
+			f, m := setup(t)
+			// The record still says in force: only the kernel says otherwise.
+			if err := m.OpenBinding("o"); err != nil {
+				t.Fatal(err)
+			}
+			f.mu.Lock()
+			tc.damage(f)
+			f.mu.Unlock()
+			n := len(f.applies())
+			if _, err := m.VerifyOpenBinding(ctx, "o"); err != nil {
+				t.Fatalf("verify = %v", err)
+			}
+			if len(f.applies()) != n+1 || !strings.Contains(f.lastApply(t), `"shed-tap-1" . 02:fc:00:00:00:03 . 172.30.0.3`) {
+				t.Errorf("not applied again with the binding (%d applies)", len(f.applies())-n)
+			}
+		})
+		t.Run(tc.name+": cannot be applied again", func(t *testing.T) {
+			f, m := setup(t)
+			f.mu.Lock()
+			tc.damage(f)
+			f.applyErr = errors.New("exit status 1")
+			f.mu.Unlock()
+			if _, err := m.VerifyOpenBinding(ctx, "o"); err == nil {
+				t.Fatal("a lost binding that could not be applied again was vouched for")
+			}
+		})
+	}
+	t.Run("applied again but still lacking it", func(t *testing.T) {
+		f, m := setup(t)
+		f.mu.Lock()
+		f.installed = false
+		f.loseAfterApply = []string{"bridge"}
+		f.mu.Unlock()
+		if _, err := m.VerifyOpenBinding(ctx, "o"); err == nil {
+			t.Fatal("a table gone right after the apply was vouched for")
+		}
+	})
+	t.Run("no binding, held, no nft", func(t *testing.T) {
+		_, m := setup(t)
+		if _, err := m.VerifyOpenBinding(ctx, "nobody"); err == nil || !strings.Contains(err.Error(), "no address binding") {
+			t.Errorf("unknown shed = %v", err)
+		}
+		if _, err := m.Hold(ctx, []Shed{a, o}, "a test hold"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.VerifyOpenBinding(ctx, "o"); err == nil || !strings.Contains(err.Error(), "held") {
+			t.Errorf("held = %v", err)
+		}
+		gone := NewManager(testConfig(), &fakeRunner{missing: true}, Open)
+		if _, err := gone.VerifyOpenBinding(ctx, "o"); err == nil || !strings.Contains(err.Error(), "nft is not installed") {
+			t.Errorf("no nft = %v", err)
+		}
+	})
+	// Neon 3: the gate's resolvers changed (SetGateUpstreams) after the
+	// apply and before the Reapply that renders them: the live tables are
+	// what that apply left, and are verified against the configuration it
+	// rendered, not refused. The control: against the new configuration
+	// the same listing does not verify.
+	t.Run("resolvers changed since the apply: verified as applied", func(t *testing.T) {
+		g := Shed{Name: "g", TAP: "shed-tap-5", MAC: "02:fc:00:00:00:07", IP: "172.30.0.7", Profile: Gated}
+		f := &fakeRunner{}
+		m := NewManager(withGate(testConfig()), f, Open)
+		if err := m.Rebuild(ctx, []Shed{g, o}); err != nil {
+			t.Fatal(err)
+		}
+		m.SetGateUpstreams([]netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")})
+		n := len(f.applies())
+		if _, err := m.VerifyOpenBinding(ctx, "o"); err != nil || len(f.applies()) != n {
+			t.Errorf("verify = %v with %d applies; want verified as applied, none", err, len(f.applies())-n)
+		}
+		f.mu.Lock()
+		live := reference{bridge: tableText(f.script, "bridge"), inet: tableText(f.script, "inet")}
+		f.mu.Unlock()
+		if verifyShed(m.config(), o, live, countRules) == "" {
+			t.Error("control: the listing verifies against the changed configuration too, so the case proves nothing")
+		}
+	})
+	// Neon 3: a listing that is what the last apply left but does not
+	// verify (here: its recorded configuration renders otherwise) is
+	// applied again, then verified, not refused.
+	t.Run("listing as applied but not verifying: applied again", func(t *testing.T) {
+		f, m := setup(t)
+		m.mu.Lock()
+		m.refCfg.Bridge = "other-br0"
+		m.mu.Unlock()
+		n := len(f.applies())
+		if _, err := m.VerifyOpenBinding(ctx, "o"); err != nil || len(f.applies()) != n+1 {
+			t.Errorf("verify = %v with %d applies; want applied again once and verified", err, len(f.applies())-n)
+		}
+	})
+	t.Run("each verification is numbered after the last loss", func(t *testing.T) {
+		_, m := setup(t)
+		a1, err := m.VerifyOpenBinding(ctx, "o")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lost := m.MarkLost()
+		a2, err := m.VerifyOpenBinding(ctx, "o")
+		if err != nil || a1 >= lost || lost >= a2 || m.LostAt() != lost {
+			t.Errorf("verification %d, loss %d, verification %d (%v); want them in that order", a1, lost, a2, err)
+		}
+	})
+	t.Run("open names", func(t *testing.T) {
+		_, m := setup(t)
+		if got := strings.Join(m.OpenNames(), ","); got != "o" {
+			t.Errorf("open names = %q", got)
+		}
+	})
 }

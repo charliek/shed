@@ -264,6 +264,11 @@ type shedExports struct {
 	// mounts that were pinned, the ones the shed's credentials set-up mounts.
 	server map[string]*os.File
 	mounts map[string]config.MountConfig
+	// open: the shed is open (its servers need its binding verified);
+	// verifiedAt is the number of the verification that admitted its
+	// exports (netpolicy.Manager.VerifyOpenBinding; 0: none was).
+	open       bool
+	verifiedAt uint64
 }
 
 func (e *shedExports) close() {
@@ -315,11 +320,36 @@ func selectedServerMounts(serverCfg *config.ServerConfig, sel *config.MountSelec
 // mount that cannot be opened is logged and not served (a missing one as a
 // missing mount always was). Pins from an earlier run of the shed still
 // kept are released.
+//
+// An open shed whose address binding is not in force (openHostDirsRefusal)
+// is served no export at all: its project mounts fail the create or start
+// with that refusal, and its server mounts are skipped with a warning (the
+// shed starts without them).
 func (c *Client) pinExports(meta *Metadata) (*shedExports, error) {
 	set := &shedExports{
 		project: make(map[string]*os.File, len(meta.ProjectMounts)),
 		server:  make(map[string]*os.File),
 		mounts:  make(map[string]config.MountConfig),
+	}
+	selected := selectedServerMounts(c.serverCfg, meta.MountSelection)
+	if p, _ := storedProfile(meta.NetworkProfile); c.netpol != nil && !p.Guarded() {
+		set.open = true
+	}
+	if len(meta.ProjectMounts) > 0 || len(selected) > 0 {
+		at, refusal := c.openHostDirsRefusal(meta)
+		set.verifiedAt = at
+		if refusal != nil {
+			if len(meta.ProjectMounts) > 0 {
+				return nil, refusal
+			}
+			names := make([]string, 0, len(selected))
+			for name := range selected {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			log.Printf("Warning: %s: server mount(s) %s are not served: %v", meta.Name, strings.Join(names, ", "), refusal)
+			selected = nil
+		}
 	}
 	for _, m := range meta.ProjectMounts {
 		f, err := openExportRoot(m.Source, exportProject)
@@ -329,7 +359,6 @@ func (c *Client) pinExports(meta *Metadata) (*shedExports, error) {
 		}
 		set.project[m.Target] = f
 	}
-	selected := selectedServerMounts(c.serverCfg, meta.MountSelection)
 	names := make([]string, 0, len(selected))
 	for name := range selected {
 		names = append(names, name)

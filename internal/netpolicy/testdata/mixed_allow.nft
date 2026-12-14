@@ -21,17 +21,56 @@ table bridge shed_mini3_dev {
 		type ifname . ether_addr . ipv4_addr
 		elements = { "shed-tap-0" . 02:fc:00:00:02:58 . 172.30.0.2, "shed-tap-2" . 02:fc:00:00:02:5a . 172.30.0.4 }
 	}
+	set open_ports {
+		type ifname
+		elements = { "shed-tap-1" }
+	}
+	set open_ip4 {
+		type ipv4_addr
+		elements = { 172.30.0.3 }
+	}
+	set open_macs {
+		type ether_addr
+		elements = { 02:fc:00:00:02:59 }
+	}
+	set open_port_mac {
+		type ifname . ether_addr
+		elements = { "shed-tap-1" . 02:fc:00:00:02:59 }
+	}
+	set open_addr4 {
+		type ifname . ether_addr . ipv4_addr
+		elements = { "shed-tap-1" . 02:fc:00:00:02:59 . 172.30.0.3 }
+	}
 	chain pre {
 		type filter hook prerouting priority filter; policy accept;
 		meta ibrname != "shed-br0" accept
+		ether type { 8021q, 8021ad } drop
 		iifname @guarded_ports jump from_guarded
 		ether saddr @guarded_macs drop
 		ether type arp arp saddr ip @guarded_ip4 jump verify_arp
 		ether type ip ip saddr @guarded_ip4 jump verify_ip
+		iifname @open_ports jump from_open
+		ether saddr @open_macs drop
+		ether type arp arp saddr ip @open_ip4 drop
+		ether type ip ip saddr @open_ip4 drop
 	}
 	chain from_guarded {
 		ether type arp jump verify_arp
 		ether type ip jump verify_ip
+		drop
+	}
+	chain from_open {
+		ether type arp jump verify_open_arp
+		ether type ip jump verify_open_ip
+		ether type ip6 iifname . ether saddr @open_port_mac accept
+		drop
+	}
+	chain verify_open_arp {
+		iifname . ether saddr . arp saddr ip @open_addr4 iifname . arp saddr ether . arp saddr ip @open_addr4 accept
+		drop
+	}
+	chain verify_open_ip {
+		iifname . ether saddr . ip saddr @open_addr4 accept
 		drop
 	}
 	chain verify_arp {
@@ -47,6 +86,14 @@ table bridge shed_mini3_dev {
 		meta ibrname != "shed-br0" accept
 		iifname @guarded_ports drop
 		oifname @guarded_ports drop
+	}
+	chain post {
+		type filter hook postrouting priority filter; policy accept;
+		meta obrname "shed-br0" jump to_open
+	}
+	chain to_open {
+		ether daddr @open_macs oifname . ether daddr != @open_port_mac drop
+		ether type ip ip daddr @open_ip4 oifname . ether daddr . ip daddr != @open_addr4 drop
 	}
 }
 
@@ -73,9 +120,20 @@ table inet shed_mini3_dev {
 		type ifname
 		elements = { "shed-tap-0", "shed-tap-2" }
 	}
+	set open_ports {
+		type ifname
+		elements = { "shed-tap-1" }
+	}
+	set open4 {
+		type ipv4_addr
+		elements = { 172.30.0.3 }
+	}
 	chain input {
 		type filter hook input priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname @open_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
+		iifname != "shed-br0" ip saddr @open4 drop
 		iifname "shed-br0" ip saddr @guarded4 jump guarded_in
 	}
 	chain guarded_in {
@@ -86,6 +144,9 @@ table inet shed_mini3_dev {
 	chain forward {
 		type filter hook forward priority filter; policy accept;
 		iifname @guarded_ports drop
+		iifname @open_ports drop
+		iifname != "shed-br0" ip saddr @guarded4 drop
+		iifname != "shed-br0" ip saddr @open4 drop
 		ip daddr @guarded4 ct state established,related accept
 		ip daddr @guarded4 drop
 		ip saddr @guarded4 oifname "shed-br0" drop

@@ -13,6 +13,16 @@ import (
 
 var update = flag.Bool("update", false, "rewrite the golden files")
 
+// otherServerConfig is testConfig under another server name.
+func otherServerConfig() Config {
+	c := testConfig()
+	c.ServerName = "srv-a"
+	return c
+}
+
+// testTable is the tables' name for testConfig's server.
+var testTable = TableName(testConfig().ServerName)
+
 func testConfig() Config {
 	return Config{ServerName: "mini3-dev", Bridge: "shed-br0", Gateway: "172.30.0.1"}
 }
@@ -76,6 +86,15 @@ func closedSheds() []Shed {
 	}
 }
 
+// openOnly is two open sheds, one with 9P ports (never rendered for an open
+// shed) and an upper-case MAC.
+func openOnly() []Shed {
+	return []Shed{
+		{Name: "dev", TAP: "shed-tap-1", MAC: "02:fc:00:00:02:59", IP: "172.30.0.3", Profile: Open, P9Ports: []uint16{41003}},
+		{Name: "app", TAP: "shed-tap-4", MAC: "02:FC:00:00:02:5C", IP: "172.30.0.6", Profile: Open},
+	}
+}
+
 // gatedOnly is one gated shed with a 9P port.
 func gatedOnly() []Shed {
 	return []Shed{{Name: "agent", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: Gated, P9Ports: []uint16{41003}}}
@@ -105,7 +124,8 @@ func TestRenderGoldens(t *testing.T) {
 	}{
 		{"mixed_allow.nft", withAllow, mixedSheds()},
 		{"mixed_noallow.nft", testConfig(), mixedSheds()},
-		{"no_guarded.nft", testConfig(), []Shed{{Name: "dev", TAP: "shed-tap-1", MAC: "02:fc:00:00:02:59", IP: "172.30.0.3", Profile: Open}}},
+		{"no_guarded.nft", testConfig(), nil},
+		{"open_only.nft", otherServerConfig(), openOnly()},
 		{"none_only.nft", testConfig(), []Shed{{Name: "vault", TAP: "shed-tap-0", MAC: "02:fc:00:00:02:58", IP: "172.30.0.2", Profile: None, P9Ports: []uint16{41003}}}},
 		{"mixed_closed.nft", withAllow, closedSheds()},
 		{"gated_only.nft", labConfig(), gatedOnly()},
@@ -171,10 +191,9 @@ func TestRenderShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The open shed is in no set.
-	if strings.Contains(got, "172.30.0.3") || strings.Contains(got, "shed-tap-1") || strings.Contains(got, "40002") {
-		t.Error("an open shed was rendered into a set")
-	}
+	// The open shed is in the open sets of the bridge table and nowhere
+	// else (openShedOnlyBound checks every set).
+	openShedOnlyBound(t, got, "shed-tap-1", "02:fc:00:00:02:59", "172.30.0.3")
 	// The script replaces only this server's two tables, atomically.
 	for _, want := range []string{
 		"add table bridge shed_mini3_dev\ndelete table bridge shed_mini3_dev\n",
@@ -236,10 +255,15 @@ func TestRenderRefusesBadInput(t *testing.T) {
 			t.Errorf("%s: rendered", name)
 		}
 	}
-	// An open shed is never validated or rendered.
-	bad := Shed{Name: "o", TAP: `"`, Profile: Open}
-	if _, err := Render(testConfig(), []Shed{bad}); err != nil {
-		t.Errorf("open shed validated: %v", err)
+	// An open shed's binding is rendered, so it is validated as a guarded
+	// shed is (the Manager leaves an invalid one out of its state).
+	for name, mut := range cases {
+		cfg, s := testConfig(), ok
+		s.Profile = Open
+		mut(&cfg, &s)
+		if _, err := Render(cfg, []Shed{s}); err == nil {
+			t.Errorf("open shed, %s: rendered", name)
+		}
 	}
 }
 
@@ -403,7 +427,7 @@ func TestRenderGatedRedirectsToTheGate(t *testing.T) {
 	}, "|") {
 		t.Errorf("gated_out is not its 9P replies, the gate's replies, the refusals, then a drop: %v", g)
 	}
-	if post := chains["bridge shed_lab_dev/post"]; post == nil || strings.Join(post.rules, "|") != "oifname @closed_ports jump to_closed|oifname @gated_ports jump to_gated" {
+	if post := chains["bridge shed_lab_dev/post"]; post == nil || strings.Join(post.rules, "|") != "meta obrname \"shed-br0\" jump to_open|oifname @closed_ports jump to_closed|oifname @gated_ports jump to_gated" {
 		t.Errorf("post = %v", post)
 	}
 	if tg := chains["bridge shed_lab_dev/to_gated"]; tg == nil || strings.Join(tg.rules, "|") != "ether type arp accept|"+gatedDeliverUnicast+"|drop" {
@@ -658,9 +682,26 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 			if matched < 3 {
 				t.Errorf("only %d rules match @closed4:\n%s", matched, script)
 			}
+			// The TAP drops come first: the guarded TAPs', then (when an open
+			// shed is in the set) the open TAPs'.
+			// The TAP drops come first, then the drops of the sheds'
+			// addresses from another interface.
+			drops := []string{tapDrop}
+			anyOpen := false
+			for _, s := range sheds {
+				anyOpen = anyOpen || !s.Profile.Guarded()
+			}
+			if anyOpen {
+				drops = append(drops, openTapIngressDrop)
+			}
+			drops = append(drops, `iifname != "shed-br0" ip saddr @guarded4 drop`)
+			if anyOpen {
+				drops = append(drops, `iifname != "shed-br0" ip saddr @open4 drop`)
+			}
+			k := len(drops)
 			fwd := chains["inet shed_mini3_dev/forward"]
-			if fwd == nil || len(fwd.rules) < 4 || fwd.rules[0] != tapDrop || fwd.rules[1] != "ip saddr @closed4 "+closedRefuseTCP || fwd.rules[2] != "ip saddr @closed4 "+closedRefuse || fwd.rules[3] != "ip daddr @closed4 drop" {
-				t.Errorf("forward does not open with the TAP drop, then the closed refusals and drop: %v", fwd)
+			if fwd == nil || len(fwd.rules) < k+3 || !slices.Equal(fwd.rules[:k], drops) || fwd.rules[k] != "ip saddr @closed4 "+closedRefuseTCP || fwd.rules[k+1] != "ip saddr @closed4 "+closedRefuse || fwd.rules[k+2] != "ip daddr @closed4 drop" {
+				t.Errorf("forward does not open with the TAP drops, then the closed refusals and drop: %v", fwd)
 			}
 			// The bridge table refuses a closed shed's UDP once its source
 			// is verified (past the kernel's ICMP rate limit), from a set
@@ -677,13 +718,16 @@ func TestRenderClosedRulesPrecedeEstablishedAccepts(t *testing.T) {
 				t.Errorf("closed_in is not host_allow, then a TCP reset, then a refusal of the rest: %v", ci)
 			}
 			in := chains["inet shed_mini3_dev/input"]
-			if in == nil || len(in.rules) != 3 || in.rules[0] != tapDrop || !strings.Contains(in.rules[1], "@closed4 jump closed_in") || !strings.Contains(in.rules[2], "@guarded4 jump guarded_in") {
+			if in == nil || len(in.rules) != k+2 || !slices.Equal(in.rules[:k], drops) || !strings.Contains(in.rules[k], "@closed4 jump closed_in") || !strings.Contains(in.rules[k+1], "@guarded4 jump guarded_in") {
 				t.Errorf("input does not drop the TAPs, then reach closed_in before guarded_in: %v", in)
 			}
 			// What the bridge sends out of a closed shed's TAP (the host's
 			// frames and forwarded ones alike): ARP, its 9P replies and the
 			// two refusals, nothing else; no inet output chain.
 			post := chains["bridge shed_mini3_dev/post"]
+			if anyOpen && post != nil && len(post.rules) > 0 && post.rules[0] == `meta obrname "shed-br0" jump to_open` {
+				post = &nftChain{table: post.table, name: post.name, rules: post.rules[1:]}
+			}
 			if post == nil || len(post.rules) != 1 || post.rules[0] != "oifname @closed_ports jump to_closed" {
 				t.Errorf("post does not send what goes out of a closed TAP to to_closed: %v", post)
 			}
@@ -826,15 +870,17 @@ func TestParseChainsSeesTheEstablishedAccepts(t *testing.T) {
 		t.Fatal(err)
 	}
 	chains := parseChains(t, script)
+	// mixedSheds has an open shed: the TAP drops and the foreign-source
+	// drops are the first four rules.
 	in := chains["inet shed_mini3_dev/input"]
-	if in == nil || len(in.rules) < 2 || !acceptsEstablished(chains, in.table, in.rules[1], map[string]bool{}) {
+	if in == nil || len(in.rules) < 5 || !acceptsEstablished(chains, in.table, in.rules[4], map[string]bool{}) {
 		t.Error("the jump to guarded_in is not seen as accepting established connections")
 	}
 	fwd := chains["inet shed_mini3_dev/forward"]
-	if fwd == nil || len(fwd.rules) < 2 || !acceptsEstablished(chains, fwd.table, fwd.rules[1], map[string]bool{}) {
+	if fwd == nil || len(fwd.rules) < 5 || !acceptsEstablished(chains, fwd.table, fwd.rules[4], map[string]bool{}) {
 		t.Error("the forward chain's established accept is not seen")
 	}
-	if pre := chains["bridge shed_mini3_dev/pre"]; pre == nil || len(pre.rules) != 5 {
+	if pre := chains["bridge "+testTable+"/pre"]; pre == nil || len(pre.rules) != 10 {
 		t.Errorf("bridge pre = %v", pre)
 	}
 }
@@ -885,7 +931,7 @@ func TestRenderDropsTAPIngressFirst(t *testing.T) {
 				if s.Profile.Guarded() {
 					want = append(want, fmt.Sprintf("%q", s.TAP))
 				}
-				closed = closed || s.Profile.Closed() || s.Profile == Gated
+				closed = closed || s.Profile.Closed() || s.Profile == Gated || !s.Profile.Guarded()
 			}
 			bridgeT, _ := parseTable(script, "bridge", "shed_mini3_dev")
 			inetT, _ := parseTable(script, "inet", "shed_mini3_dev")
@@ -899,7 +945,7 @@ func TestRenderDropsTAPIngressFirst(t *testing.T) {
 				}
 			}
 			if _, ok := chains["bridge shed_mini3_dev/post"]; ok != closed {
-				t.Errorf("post chain rendered = %v, want %v (a closed or gated shed exists)", ok, closed)
+				t.Errorf("post chain rendered = %v, want %v (a closed, gated or open shed exists)", ok, closed)
 			}
 		})
 	}
@@ -912,4 +958,196 @@ func sameElems(a, b []string) bool {
 	slices.Sort(a)
 	slices.Sort(b)
 	return slices.Equal(a, b)
+}
+
+// openShedOnlyBound checks that an open shed (its TAP, MAC and address) is
+// in each of the bridge table's open sets and the inet table's open_ports
+// (its TAP) and open4 (its address) and in no other set of either table,
+// and that no 9P port of it is rendered.
+func openShedOnlyBound(t *testing.T, script, tap, mac, ip string) {
+	t.Helper()
+	want := map[string]string{
+		"open_ports":    fmt.Sprintf("%q", tap),
+		"open_ip4":      ip,
+		"open_macs":     mac,
+		"open_port_mac": fmt.Sprintf("%q . %s", tap, mac),
+		"open_addr4":    fmt.Sprintf("%q . %s . %s", tap, mac, ip),
+		"open4":         ip,
+	}
+	for _, family := range []string{"bridge", "inet"} {
+		tc, ok := parseTable(script, family, testTable)
+		if !ok {
+			t.Fatalf("no %s table", family)
+		}
+		for name, set := range tc.sets {
+			w, isOpen := want[name]
+			if isOpen && (family == "bridge" && name != "open4" || family == "inet" && (name == "open_ports" || name == "open4")) {
+				if !slices.Contains(set.elems, w) {
+					t.Errorf("%s set %s lacks the open shed's %s: %v", family, name, w, set.elems)
+				}
+				continue
+			}
+			for _, e := range set.elems {
+				if strings.Contains(e, ip) || strings.Contains(e, tap) || strings.Contains(e, mac) {
+					t.Errorf("%s set %s holds the open shed: %s", family, name, e)
+				}
+			}
+		}
+	}
+	for name := range want {
+		if tc, _ := parseTable(script, "bridge", testTable); tc.sets[name] == nil && name != "open4" {
+			t.Errorf("bridge set %s is missing", name)
+		}
+	}
+	if tc, _ := parseTable(script, "inet", testTable); tc.sets["open_ports"] == nil || tc.sets["open4"] == nil {
+		t.Error("inet set open_ports or open4 is missing")
+	}
+}
+
+// An open shed's binding: a VLAN-tagged frame is dropped from every port
+// first; its own TAP jumps to from_open (after every guarded rule of pre,
+// which stay as they were); from it, ARP must carry its MAC in the frame
+// and as the sender and its address as the sender, IPv4 its MAC and
+// address, IPv6 its MAC, and nothing else passes; from any other port, its
+// MAC, an ARP claiming its address and an IPv4 packet from its address are
+// dropped. What is addressed to it leaves the bridge only through its own
+// TAP (post jumps to to_open first, on this server's bridge only). In the
+// inet table its TAP is dropped right after the guarded TAPs, in input and
+// forward, then the guarded and the open addresses from any interface but
+// the bridge; its sets are named nowhere else; the bridge's forward chain
+// has nothing for it (open to open stays as it was).
+func TestRenderOpenShedsAddressBinding(t *testing.T) {
+	for name, sheds := range map[string][]Shed{"open only": openOnly(), "mixed": mixedSheds(), "gated": gatedSheds(), "closed": closedSheds()} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig()
+			if name == "gated" {
+				cfg = withGate(cfg)
+			}
+			got, err := Render(cfg, sheds)
+			if err != nil {
+				t.Fatal(err)
+			}
+			openShedOnlyBound(t, got, "shed-tap-1", "02:fc:00:00:02:59", "172.30.0.3")
+			chains := parseChains(t, got)
+			pre := chains["bridge "+testTable+"/pre"]
+			wantPre := []string{
+				`meta ibrname != "shed-br0" accept`,
+				"ether type { 8021q, 8021ad } drop",
+				"iifname @guarded_ports jump from_guarded",
+				"ether saddr @guarded_macs drop",
+				"ether type arp arp saddr ip @guarded_ip4 jump verify_arp",
+				"ether type ip ip saddr @guarded_ip4 jump verify_ip",
+				"iifname @open_ports jump from_open",
+				"ether saddr @open_macs drop",
+				"ether type arp arp saddr ip @open_ip4 drop",
+				"ether type ip ip saddr @open_ip4 drop",
+			}
+			if pre == nil || !slices.Equal(pre.rules, wantPre) {
+				t.Errorf("bridge pre = %v, want %v", pre, wantPre)
+			}
+			for chain, want := range map[string][]string{
+				"from_open": {
+					"ether type arp jump verify_open_arp",
+					"ether type ip jump verify_open_ip",
+					"ether type ip6 iifname . ether saddr @open_port_mac accept",
+					"drop",
+				},
+				"verify_open_arp": {
+					"iifname . ether saddr . arp saddr ip @open_addr4 iifname . arp saddr ether . arp saddr ip @open_addr4 accept",
+					"drop",
+				},
+				"verify_open_ip": {
+					"iifname . ether saddr . ip saddr @open_addr4 accept",
+					"drop",
+				},
+			} {
+				c := chains["bridge "+testTable+"/"+chain]
+				if c == nil || !slices.Equal(c.rules, want) {
+					t.Errorf("bridge %s = %v, want %v", chain, c, want)
+				}
+			}
+			if post := chains["bridge "+testTable+"/post"]; post == nil || len(post.rules) == 0 || post.rules[0] != `meta obrname "shed-br0" jump to_open` {
+				t.Errorf("bridge post does not send this bridge's frames to to_open first: %v", post)
+			}
+			if to := chains["bridge "+testTable+"/to_open"]; to == nil || !slices.Equal(to.rules, []string{openDeliverMAC, openDeliverIP}) {
+				t.Errorf("bridge to_open = %v", to)
+			}
+			wantDrops := []string{tapDrop, openTapIngressDrop, `iifname != "shed-br0" ip saddr @guarded4 drop`, `iifname != "shed-br0" ip saddr @open4 drop`}
+			for _, c := range []string{"input", "forward"} {
+				ch := chains["inet "+testTable+"/"+c]
+				if ch == nil || len(ch.rules) < len(wantDrops) || !slices.Equal(ch.rules[:len(wantDrops)], wantDrops) {
+					t.Errorf("inet %s does not open with the TAP drops, then the foreign-source drops: %v", c, ch)
+				}
+			}
+			for key, c := range chains {
+				for _, r := range c.rules {
+					if (strings.Contains(r, "@open_") || strings.Contains(r, "@open4")) && !strings.HasPrefix(key, "bridge "+testTable+"/") && r != openTapIngressDrop && r != wantDrops[3] {
+						t.Errorf("%s names an open set: %s", key, r)
+					}
+				}
+				if strings.HasSuffix(key, "/bridged") {
+					for _, r := range c.rules {
+						if strings.Contains(r, "open") {
+							t.Errorf("%s holds a rule for open sheds: %s", key, r)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// A rule set with no open shed has no open set and no open rule, so a
+// server with guarded sheds only renders byte for byte what it rendered
+// before open sheds were bound, but for the bridge's drop of VLAN-tagged
+// frames, which every rule set has (gated_only.nft and none_only.nft hold
+// the bytes); removing the open shed from a mixed set gives exactly the
+// rule set without the open additions.
+func TestRenderNoOpenShedRendersNoOpenRules(t *testing.T) {
+	for name, sheds := range map[string][]Shed{"isolated": mixedSheds(), "closed": closedSheds(), "gated": gatedSheds(), "none at all": nil} {
+		var guardedOnly []Shed
+		for _, s := range sheds {
+			if s.Profile.Guarded() {
+				guardedOnly = append(guardedOnly, s)
+			}
+		}
+		got, err := Render(withGate(testConfig()), guardedOnly)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(got, "open") {
+			t.Errorf("%s: open rules without an open shed:\n%s", name, got)
+		}
+		if len(guardedOnly) == len(sheds) {
+			continue
+		}
+		withOpen, err := Render(withGate(testConfig()), sheds)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var kept []string
+		skip := false
+		for _, line := range strings.Split(withOpen, "\n") {
+			trimmed := strings.TrimSpace(line)
+			switch {
+			case skip:
+				if line == "\t}" {
+					skip = false
+				}
+				continue
+			case strings.HasPrefix(trimmed, "set open_") || trimmed == "set open4 {" || strings.HasPrefix(trimmed, "chain from_open") || strings.HasPrefix(trimmed, "chain verify_open_") || trimmed == "chain to_open {":
+				skip = true
+				continue
+			case strings.Contains(line, "@open_") || strings.Contains(line, "@open4") || strings.Contains(line, "jump to_open"):
+				continue
+			}
+			kept = append(kept, line)
+		}
+		// A post chain that held only the jump to to_open (no closed or
+		// gated shed) is the open shed's too.
+		stripped := strings.Replace(strings.Join(kept, "\n"), "\tchain post {\n\t\ttype filter hook postrouting priority filter; policy accept;\n\t}\n", "", 1)
+		if stripped != got {
+			t.Errorf("%s: the rule set with an open shed is not the guarded one plus the open additions", name)
+		}
+	}
 }

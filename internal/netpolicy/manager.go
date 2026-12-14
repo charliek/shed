@@ -148,10 +148,16 @@ type Manager struct {
 
 	mu    sync.Mutex
 	sheds map[string]Shed // guarded sheds only
+	// open are the open sheds, by name, whose addresses are bound to their
+	// TAPs (the bridge table's open sets); never in sheds.
+	open map[string]Shed
 	// pending is set when the last apply or teardown failed: the kernel may
 	// hold an older rule set than the desired state (or tables that should
 	// be gone).
 	pending bool
+	// failure is why the last apply or teardown failed ("" after one that
+	// succeeded).
+	failure string
 	// ref is the listing recorded after the last successful apply, or nil
 	// when there is none to compare with.
 	ref *reference
@@ -176,6 +182,68 @@ type Manager struct {
 
 	// fenceTAPs are the kept tables' TAPs when the hold began (FenceTAPs).
 	fenceTAPs []string
+
+	// refCfg is the configuration the tables in ref were rendered with
+	// (the gate's resolvers can change between a render and a later
+	// verification: SetGateUpstreams).
+	refCfg Config
+	// bound is set once tables holding an open shed's binding were
+	// applied and verified, and cleared when the tables are torn down:
+	// from then on a check that cannot verify the binding (nft gone
+	// included) is an error, never a quiet tick.
+	bound bool
+	// seq orders, on one counter, each verification of an open shed's
+	// binding that succeeded (VerifyOpenBinding's answer) and each check
+	// that found the binding not in force (lostAt): an admission verified
+	// before a loss was seen is not trusted after it.
+	seq uint64
+	// lostAt is seq when a check last found the tables not in force (0:
+	// never).
+	lostAt uint64
+}
+
+// ErrBindingsUnverifiable is Check's error when open sheds' bindings were
+// in force and can no longer be checked at all (nft gone, or the table
+// name no longer this server's): the caller closes what relied on them.
+var ErrBindingsUnverifiable = errors.New("the open sheds' address bindings were applied but can no longer be verified")
+
+// nextSeq takes the next number of the binding sequence.
+func (m *Manager) nextSeq() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seq++
+	return m.seq
+}
+
+// lost records that a check found the tables not in force (LostAt) and
+// returns err.
+func (m *Manager) lost(err error) error {
+	if err != nil {
+		m.mu.Lock()
+		m.seq++
+		m.lostAt = m.seq
+		m.mu.Unlock()
+	}
+	return err
+}
+
+// MarkLost records a loss of the open sheds' bindings found outside Check
+// (the bridge learning from link-local frames) and returns its number.
+func (m *Manager) MarkLost() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seq++
+	m.lostAt = m.seq
+	return m.lostAt
+}
+
+// LostAt is the number of the last check that found the tables not in
+// force (or of MarkLost; 0: none). A verification VerifyOpenBinding
+// answered with a smaller number came before it and no longer counts.
+func (m *Manager) LostAt() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lostAt
 }
 
 // Claim takes the host-wide claim on this server's table name (ClaimTables,
@@ -288,7 +356,7 @@ func NewManager(cfg Config, runner Runner, defaultProfile Profile) *Manager {
 	if defaultProfile == "" {
 		defaultProfile = Open
 	}
-	return &Manager{cfg: cfg, runner: runner, defaultProfile: defaultProfile, sheds: map[string]Shed{}, applySem: make(chan struct{}, 1), changed: make(chan struct{}, 1)}
+	return &Manager{cfg: cfg, runner: runner, defaultProfile: defaultProfile, sheds: map[string]Shed{}, open: map[string]Shed{}, applySem: make(chan struct{}, 1), changed: make(chan struct{}, 1)}
 }
 
 // Changed is signalled whenever the guarded sheds or the hold may have
@@ -339,8 +407,9 @@ func (m *Manager) SetGateUpstreams(ups []netip.AddrPort) bool {
 	return true
 }
 
-// Needed reports whether this server needs its tables: a guarded shed exists,
-// or the default profile is not open.
+// Needed reports whether this server needs its tables: a shed exists (every
+// shed's address is bound, an open one's too), or the default profile is not
+// open.
 func (m *Manager) Needed() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -348,7 +417,155 @@ func (m *Manager) Needed() bool {
 }
 
 func (m *Manager) neededLocked() bool {
-	return len(m.sheds) > 0 || m.defaultProfile.Guarded()
+	return len(m.sheds) > 0 || len(m.open) > 0 || m.defaultProfile.Guarded()
+}
+
+// bindingsOnlyLocked reports whether the tables are needed for nothing but
+// open sheds' address bindings: no guarded shed, and an open default.
+func (m *Manager) bindingsOnlyLocked() bool {
+	return len(m.sheds) == 0 && !m.defaultProfile.Guarded()
+}
+
+// OpenBinding returns nil when open shed name's address binding was in
+// force at the last apply: the tables that hold it were applied, listed and
+// verified, nothing has failed since, and the rules are not held. Otherwise
+// it says why not. It reads the Manager's record only, never the kernel: a
+// host directory is served only on VerifyOpenBinding's word.
+func (m *Manager) OpenBinding(name string) error {
+	if !m.available() {
+		return errors.New(m.bindingUnavailableWhy())
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.open[name]
+	switch {
+	case m.held != "":
+		return fmt.Errorf("the network rules are held: %s", m.held)
+	case !ok:
+		return errors.New("no address binding was applied for it")
+	case m.pending && m.failure != "":
+		return errors.New(m.failure)
+	case m.pending:
+		return fmt.Errorf("the last apply of tables %s failed", m.TableName())
+	case m.ref == nil:
+		return fmt.Errorf("tables %s were applied but could not be listed and verified", m.TableName())
+	}
+	return nil
+}
+
+// VerifyOpenBinding returns nil when open shed name's address binding is in
+// force in the kernel now: both tables are listed, are what the last apply
+// left, and hold the shed's binding (its TAP, MAC and address in every open
+// set; the open chains and the prerouting and postrouting hooks, each rule
+// where a current rule set has it), checked against the configuration that
+// apply rendered. When they are not (a table deleted or changed since, an
+// apply that failed, or a listing that does not verify), the desired state
+// is applied again and the listing after it checked the same way. Otherwise
+// it says why the binding is not in force: the caller then serves the shed
+// no host directory, since without the binding another shed could connect
+// to its 9P servers as it. It never trusts the Manager's record of an
+// earlier apply alone.
+//
+// at is the verification's place in the binding sequence: a loss the watch
+// finds later (LostAt greater than at) outdates it.
+func (m *Manager) VerifyOpenBinding(ctx context.Context, name string) (at uint64, err error) {
+	if !m.available() {
+		return 0, errors.New(m.bindingUnavailableWhy())
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), applyTimeout)
+	defer cancel()
+	if !m.acquireBy(cctx) {
+		return 0, fmt.Errorf("an apply of tables %s has run for more than %s", m.TableName(), applyTimeout)
+	}
+	defer m.release()
+	m.mu.Lock()
+	s, ok := m.open[name]
+	held, pending, ref, refCfg := m.held, m.pending, m.ref, m.refCfg
+	m.mu.Unlock()
+	switch {
+	case held != "":
+		return 0, fmt.Errorf("the network rules are held: %s", held)
+	case !ok:
+		return 0, errors.New("no address binding was applied for it")
+	}
+	if !pending && ref != nil {
+		got, _, err := m.list(cctx)
+		if err == nil && ref.differs(got, m.TableName()) == "" && verifyShed(refCfg, s, got, countRules) == "" {
+			return m.nextSeq(), nil
+		}
+	}
+	// Not listed, not as the last apply left them, not verified, or no
+	// apply succeeded: apply the desired state again, then check the listing
+	// taken after it against the configuration that apply rendered.
+	if err := m.applyHeld(ctx, perCall(applyTimeout)); err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	ref, refCfg = m.ref, m.refCfg
+	m.mu.Unlock()
+	if ref == nil {
+		return 0, fmt.Errorf("tables %s were applied again but could not be listed and verified", m.TableName())
+	}
+	if what := verifyShed(refCfg, s, *ref, countRules); what != "" {
+		return 0, fmt.Errorf("tables %s do not bind it after they were applied again: %s", m.TableName(), what)
+	}
+	return m.nextSeq(), nil
+}
+
+// OpenNames returns the open sheds in the desired state (those whose
+// addresses the tables bind), sorted.
+func (m *Manager) OpenNames() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.open))
+	for name := range m.open {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// OpenSheds returns the open sheds in the desired state (their TAP, MAC and
+// address), sorted by name: those named, or every one when none is.
+func (m *Manager) OpenSheds(names ...string) []Shed {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Shed
+	if len(names) == 0 {
+		for _, s := range m.open {
+			out = append(out, s)
+		}
+	}
+	for _, name := range names {
+		if s, ok := m.open[name]; ok {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// BindingsAvailable returns nil when this server can bind open sheds'
+// addresses at all (nft is there, its table name is its own, and the rules
+// are not held), and otherwise says why not: then no open shed can be served
+// a host directory.
+func (m *Manager) BindingsAvailable() error {
+	if !m.available() {
+		return errors.New(m.bindingUnavailableWhy())
+	}
+	if held := m.Held(); held != "" {
+		return fmt.Errorf("the network rules are held: %s", held)
+	}
+	return nil
+}
+
+// bindingUnavailableWhy is why open sheds' addresses cannot be bound
+// (available false).
+func (m *Manager) bindingUnavailableWhy() string {
+	if why := m.Unclaimed(); why != "" {
+		return why
+	}
+	return "nft is not installed; it is needed to bind each shed's address to its TAP"
 }
 
 // FastWatch reports whether the table watch should run every second: a
@@ -429,11 +646,15 @@ func (m *Manager) heldErrLocked() error {
 	return m.enforcementErr("the network rules are held: %s; nothing that changes them is done until every shed can be read", m.held)
 }
 
-// Upsert sets a shed's entry (all of it, ports included) and applies. An open
-// shed is removed instead. Refused while held.
+// Upsert sets a shed's entry (all of it, ports included) and applies. An
+// open shed's entry is its address binding only (no ports); it is applied
+// like any other, unchanged or not (a start never takes an earlier apply on
+// trust). Refused while held. An open shed whose TAP, MAC or address cannot
+// be rendered is refused and left out of the state, so it cannot stop the
+// guarded sheds' rules from applying.
 func (m *Manager) Upsert(ctx context.Context, s Shed) error {
 	if !s.Profile.Guarded() {
-		return m.Remove(ctx, s.Name)
+		return m.upsertOpen(ctx, s)
 	}
 	m.mu.Lock()
 	if m.held != "" {
@@ -441,28 +662,62 @@ func (m *Manager) Upsert(ctx context.Context, s Shed) error {
 		return m.heldErrLocked()
 	}
 	s.P9Ports = slices.Clone(s.P9Ports)
+	delete(m.open, s.Name)
 	m.sheds[s.Name] = s
 	m.mu.Unlock()
 	m.notify()
 	return m.apply(ctx)
 }
 
-// Remove drops a shed's entry and applies. Removing a shed that is not guarded
-// changes nothing and runs nothing; removing a guarded one is refused while
-// held.
-func (m *Manager) Remove(ctx context.Context, name string) error {
-	m.mu.Lock()
-	if _, ok := m.sheds[name]; !ok {
-		m.mu.Unlock()
-		return nil
+// upsertOpen is Upsert of an open shed.
+func (m *Manager) upsertOpen(ctx context.Context, s Shed) error {
+	s.P9Ports = nil
+	if _, err := checkShed(s); err != nil {
+		return m.enforcementErr("%v", err)
 	}
+	m.mu.Lock()
 	if m.held != "" {
 		defer m.mu.Unlock()
 		return m.heldErrLocked()
 	}
-	delete(m.sheds, name)
+	delete(m.sheds, s.Name)
+	m.open[s.Name] = s
 	m.mu.Unlock()
 	m.notify()
+	return m.apply(ctx)
+}
+
+// Remove drops a shed's entry and applies. Removing a shed that has none
+// changes nothing and runs nothing; removing a guarded one is refused while
+// held. An open shed's entry is dropped while held without an apply (the
+// hold's end renders the complete state), and without nft (no binding can
+// be in place).
+func (m *Manager) Remove(ctx context.Context, name string) error {
+	m.mu.Lock()
+	_, guarded := m.sheds[name]
+	_, open := m.open[name]
+	if !guarded && !open {
+		m.mu.Unlock()
+		return nil
+	}
+	if guarded && m.held != "" {
+		defer m.mu.Unlock()
+		return m.heldErrLocked()
+	}
+	delete(m.sheds, name)
+	delete(m.open, name)
+	if !guarded && m.held != "" {
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+	m.notify()
+	if !guarded && !m.available() {
+		m.mu.Lock()
+		m.pending = m.neededLocked()
+		m.mu.Unlock()
+		return nil
+	}
 	return m.apply(ctx)
 }
 
@@ -494,19 +749,28 @@ func (m *Manager) SetP9Ports(ctx context.Context, name string, ports []uint16) e
 	return m.apply(ctx)
 }
 
-// setState replaces the desired state with the guarded sheds of sheds.
+// setState replaces the desired state with sheds: the guarded ones, and the
+// open ones whose binding can be rendered (one that cannot is left out, so
+// it gets no binding and cannot stop the rest from applying).
 func (m *Manager) setStateLocked(sheds []Shed) {
 	m.sheds = map[string]Shed{}
+	m.open = map[string]Shed{}
 	for _, s := range sheds {
 		if s.Profile.Guarded() {
 			s.P9Ports = slices.Clone(s.P9Ports)
 			m.sheds[s.Name] = s
+			continue
 		}
+		if _, err := checkShed(s); err != nil {
+			continue
+		}
+		s.P9Ports = nil
+		m.open[s.Name] = s
 	}
 }
 
-// Rebuild replaces the whole desired state with sheds (open ones are
-// ignored), which must be every shed of the server, ends a hold, and brings
+// Rebuild replaces the whole desired state with sheds (an open one's entry is
+// its address binding), which must be every shed of the server, ends a hold, and brings
 // the kernel in line: when the tables are needed they are applied; when they
 // are not, stale tables of this server are deleted. With nft missing and
 // nothing needed it runs nothing and succeeds.
@@ -802,25 +1066,43 @@ var ErrHeldTablesChanged = errors.New("the network-policy tables changed while t
 // tables is ErrHeldTablesChanged, and the caller sets HeldTAPs down.
 func (m *Manager) Check(ctx context.Context, limit time.Duration) (repaired string, err error) {
 	m.mu.Lock()
-	held, pending, needed, ref := m.held, m.pending, m.neededLocked(), m.ref
+	held, pending, needed, ref, bound := m.held, m.pending, m.neededLocked(), m.ref, m.bound
 	heldTAPs := len(m.heldTAPs) > 0
 	m.mu.Unlock()
 	if held != "" && ref == nil {
-		return "", m.heldUnverified(heldTAPs)
+		return "", m.lost(m.heldUnverified(heldTAPs))
 	}
 	if held == "" && !pending && !needed {
 		return "", nil
 	}
+	if held == "" && m.bindingsOnly() && !m.available() {
+		if !bound {
+			// Only open sheds' bindings are wanted, none was ever in
+			// force, and none can be applied (no nft, or the table name
+			// is not this server's): nothing to repair and nothing to set
+			// down; those sheds are served no host directory
+			// (VerifyOpenBinding), and the server's start and doctor say
+			// why.
+			return "", nil
+		}
+		// A binding was in force and can no longer be checked: an error
+		// on every tick (the caller closes the open sheds' host
+		// directories each time; it need not log each one).
+		return "", m.lost(m.setFailed(fmt.Errorf("%w: %w: %s", config.ErrNetworkEnforcementUnavailableSentinel, ErrBindingsUnverifiable, m.bindingUnavailableWhy())))
+	}
 	if why := m.Unclaimed(); why != "" {
 		// The tables may be another server's: not listed, not repaired.
-		return "", m.enforcementErr("%s", why)
+		return "", m.lost(m.enforcementErr("%s", why))
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
 	if !m.acquireBy(cctx) {
-		return "", m.enforcementErr("an apply of tables %s has run for more than %s", m.TableName(), limit)
+		return "", m.lost(m.enforcementErr("an apply of tables %s has run for more than %s", m.TableName(), limit))
 	}
 	defer m.release()
+	// A failure found under the slot is numbered before the slot is given
+	// up, so no verification can come between it and its number.
+	defer func() { _ = m.lost(err) }()
 	// Read again under the slot: an apply may have finished meanwhile.
 	m.mu.Lock()
 	held, pending, needed, ref = m.held, m.pending, m.neededLocked(), m.ref
@@ -922,6 +1204,13 @@ func (r *reference) differs(got reference, table string) string {
 	return ""
 }
 
+// bindingsOnly is bindingsOnlyLocked under the state lock.
+func (m *Manager) bindingsOnly() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.bindingsOnlyLocked()
+}
+
 // Pending reports whether the last apply or teardown failed, so the kernel
 // may not hold the desired state even when both tables exist.
 func (m *Manager) Pending() bool {
@@ -1001,6 +1290,20 @@ func (m *Manager) setApplied(pending bool, ref *reference) {
 	defer m.mu.Unlock()
 	m.pending = pending
 	m.ref = ref
+	if !pending {
+		m.failure = ""
+	}
+}
+
+// setFailed records an apply or teardown that failed with err, and returns
+// err.
+func (m *Manager) setFailed(err error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pending = true
+	m.ref = nil
+	m.failure = err.Error()
+	return err
 }
 
 // applyHeld renders the latest desired state and applies it, or deletes the
@@ -1014,14 +1317,18 @@ func (m *Manager) setApplied(pending bool, ref *reference) {
 func (m *Manager) applyHeld(ctx context.Context, b budget) error {
 	m.mu.Lock()
 	needed := m.neededLocked()
-	sheds := make([]Shed, 0, len(m.sheds))
+	bindingsOnly := m.bindingsOnlyLocked()
+	sheds := make([]Shed, 0, len(m.sheds)+len(m.open))
 	for _, s := range m.sheds {
+		sheds = append(sheds, s)
+	}
+	for _, s := range m.open {
 		sheds = append(sheds, s)
 	}
 	m.mu.Unlock()
 	if !needed {
-		// Nothing guarded and an open default: the tables go (when nft is
-		// there to have installed them at all).
+		// No shed and an open default: the tables go (when nft is there to
+		// have installed them at all).
 		if !m.available() {
 			m.setApplied(false, nil)
 			return nil
@@ -1029,20 +1336,21 @@ func (m *Manager) applyHeld(ctx context.Context, b budget) error {
 		return m.teardownHeld(ctx, b)
 	}
 	if !m.available() {
-		m.setApplied(true, nil)
-		return m.enforcementErr("%s", m.unavailableWhy())
+		if bindingsOnly {
+			return m.setFailed(m.enforcementErr("%s", m.bindingUnavailableWhy()))
+		}
+		return m.setFailed(m.enforcementErr("%s", m.unavailableWhy()))
 	}
-	script, err := Render(m.config(), sheds)
+	cfg := m.config()
+	script, err := Render(cfg, sheds)
 	if err != nil {
-		m.setApplied(true, nil)
-		return m.enforcementErr("%v", err)
+		return m.setFailed(m.enforcementErr("%v", err))
 	}
 	actx, cancel := b.ctx(ctx)
 	out, err := m.runner.Run(actx, script, "-f", "-")
 	cancel()
 	if err != nil {
-		m.setApplied(true, nil)
-		return m.enforcementErr("nft -f: %v: %s", err, strings.TrimSpace(string(out)))
+		return m.setFailed(m.enforcementErr("nft -f: %v: %s", err, strings.TrimSpace(string(out))))
 	}
 	lctx, cancel := b.ctx(ctx)
 	ref, both, lerr := m.list(lctx)
@@ -1054,24 +1362,38 @@ func (m *Manager) applyHeld(ctx context.Context, b budget) error {
 		return nil
 	}
 	if !both {
-		m.setApplied(true, nil)
-		return m.enforcementErr("tables %s went right after they were applied (%s)", m.TableName(), ref.missing(m.TableName()))
+		return m.setFailed(m.enforcementErr("tables %s went right after they were applied (%s)", m.TableName(), ref.missing(m.TableName())))
 	}
 	if what := verifyListing(script, ref, m.TableName(), countRules); what != "" {
-		m.setApplied(true, nil)
-		return m.enforcementErr("tables %s changed right after they were applied (%s)", m.TableName(), what)
+		return m.setFailed(m.enforcementErr("tables %s changed right after they were applied (%s)", m.TableName(), what))
 	}
+	m.mu.Lock()
+	m.refCfg = cfg
+	m.bound = m.bound || anyOpen(sheds)
+	m.mu.Unlock()
 	m.setApplied(false, &ref)
 	return nil
+}
+
+// anyOpen reports whether sheds holds an open shed.
+func anyOpen(sheds []Shed) bool {
+	for _, s := range sheds {
+		if !s.Profile.Guarded() {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) teardownHeld(ctx context.Context, b budget) error {
 	ctx, cancel := b.ctx(ctx)
 	defer cancel()
 	if out, err := m.runner.Run(ctx, RenderTeardown(m.cfg.ServerName), "-f", "-"); err != nil && !isNotFound(err) {
-		m.setApplied(true, nil)
-		return m.enforcementErr("nft teardown: %v: %s", err, strings.TrimSpace(string(out)))
+		return m.setFailed(m.enforcementErr("nft teardown: %v: %s", err, strings.TrimSpace(string(out))))
 	}
+	m.mu.Lock()
+	m.bound = false
+	m.mu.Unlock()
 	m.setApplied(false, nil)
 	return nil
 }
@@ -1277,4 +1599,137 @@ func unionSorted(a, b []string) []string {
 
 func isNotFound(err error) bool {
 	return errors.Is(err, exec.ErrNotFound)
+}
+
+// BindingProbe is what ProbeBindings found on this host: whether nft is
+// installed, whether this server's bridge table is applied, the TAPs of the
+// open sheds it binds, and what of the binding the live tables lack.
+type BindingProbe struct {
+	// NFT: the nft binary is installed.
+	NFT bool
+	// Present: this server's bridge table exists.
+	Present bool
+	// OpenTAPs are the TAPs in the bridge table's open_ports set (none when
+	// it has no open shed).
+	OpenTAPs []string
+	// Problem says what of the binding the live tables lack ("" when they
+	// hold it all): see bindingProblem.
+	Problem string
+	// Err is why a table could not be listed (nft ran and failed another
+	// way than absence: not root, say); nil otherwise.
+	Err error
+}
+
+// ProbeBindings lists this server's tables through runner (nil: nft on PATH)
+// and reports whether open sheds' addresses are bound (shed-server doctor):
+// the rules every binding needs, as this server renders them for cfg (its
+// name, bridge, gateway, allowed ranges and gate ports; the gate's user and
+// resolvers are not needed), and each of open (the open sheds that should
+// be bound: the running ones) in them. It changes nothing.
+func ProbeBindings(ctx context.Context, runner Runner, cfg Config, open []Shed) BindingProbe {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	if a, ok := runner.(availability); ok && !a.Available() {
+		return BindingProbe{}
+	}
+	m := NewManager(cfg, runner, Open)
+	table := m.TableName()
+	lctx, cancel := context.WithTimeout(ctx, applyTimeout)
+	defer cancel()
+	out, present, err := m.listTable(lctx, "bridge")
+	res := BindingProbe{NFT: true, Present: present, Err: err}
+	if err != nil || !present {
+		return res
+	}
+	b, ok := parseTable(out, "bridge", table)
+	if !ok {
+		res.Problem = fmt.Sprintf("table bridge %s could not be read from nft's listing", table)
+		return res
+	}
+	if set := b.sets["open_ports"]; set != nil {
+		for _, e := range set.elems {
+			res.OpenTAPs = append(res.OpenTAPs, strings.Trim(strings.TrimSpace(e), `"`))
+		}
+	}
+	iout, ipresent, ierr := m.listTable(lctx, "inet")
+	if ierr != nil {
+		res.Err = ierr
+		return res
+	}
+	if !ipresent {
+		res.Problem = fmt.Sprintf("table inet %s is missing", table)
+		return res
+	}
+	res.Problem = bindingProblem(cfg, reference{bridge: out, inet: iout}, open)
+	return res
+}
+
+// bindingChains are the chains of each table that hold the open sheds'
+// address binding, the hooks that reach them and the rules around them
+// whose order matters to it: bridge prerouting (the VLAN drop and the
+// address checks, on the configured bridge), the open TAPs' own chains,
+// postrouting and to_open (where an open shed's traffic may go); inet input
+// and forward (the TAP drops and the drops of the sheds' addresses from
+// any other interface, before every accept).
+var bindingChains = map[string][]string{
+	"bridge": {"pre", "from_open", "verify_open_arp", "verify_open_ip", "post", "to_open"},
+	"inet":   {"input", "forward"},
+}
+
+// bindingSets are the sets whose elements bindingProblem checks: each
+// expected open shed's TAP, MAC and address in every one that holds them.
+var bindingSets = map[string][]string{
+	"bridge": {"open_ports", "open_ip4", "open_macs", "open_port_mac", "open_addr4"},
+	"inet":   {"open_ports", "open4"},
+}
+
+// bindingProblem is ProbeBindings' check of the listed tables (ref): the
+// binding's chains (bindingChains) as a current rule set for cfg renders
+// them, every rule in order and every hook (sameRules, as a kept table is
+// verified), with the closed, gated and open parts rendered when the live
+// tables have them or an open shed is expected; and each of open in every
+// open set (bindingSets). "" when they hold it all.
+func bindingProblem(cfg Config, ref reference, open []Shed) string {
+	table := TableName(cfg.ServerName)
+	if what := ref.missing(table); what != "" {
+		return what
+	}
+	force := ruleKinds{open: len(open) > 0}
+	b, _ := parseTable(ref.bridge, "bridge", table)
+	i, _ := parseTable(ref.inet, "inet", table)
+	force.closed = b.sets["closed_ip4"] != nil || i.sets["closed4"] != nil
+	force.gated = b.sets["gated_ports"] != nil || i.sets["gated4"] != nil
+	force.open = force.open || b.sets["open_ports"] != nil || i.sets["open_ports"] != nil
+	for _, s := range open {
+		if _, err := checkShed(s); err != nil {
+			return err.Error()
+		}
+	}
+	script, err := render(cfg, open, force)
+	if err != nil {
+		return fmt.Sprintf("the rules cannot be rendered for this configuration: %v", err)
+	}
+	for _, f := range []struct {
+		family string
+		got    tableContents
+	}{{"bridge", b}, {"inet", i}} {
+		full, _ := parseTable(script, f.family, table)
+		want := tableContents{sets: map[string]*setContents{}, chains: map[string][]string{}, hooks: map[string]string{}, family: f.family}
+		for _, name := range bindingSets[f.family] {
+			if set, ok := full.sets[name]; ok {
+				want.sets[name] = set
+			}
+		}
+		for _, name := range bindingChains[f.family] {
+			if rules, ok := full.chains[name]; ok {
+				want.chains[name] = rules
+				want.hooks[name] = full.hooks[name]
+			}
+		}
+		if what := want.lacks(f.got, sameRules); what != "" {
+			return fmt.Sprintf("table %s %s: %s", f.family, table, what)
+		}
+	}
+	return ""
 }
