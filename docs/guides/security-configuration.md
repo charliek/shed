@@ -237,7 +237,10 @@ shed list -v      # the MOUNTS column shows none, NETWORK shows isolated
   service, and no IPv6. On Firecracker shed-server enforces it with its own
   nftables tables, so a process in the guest cannot opt out. Something on the
   host can remove them (`nft flush ruleset`, a firewall reload), and the shed
-  is then open for up to 30 s, until shed-server's check puts them back. On VZ
+  is then open until shed-server's next check puts them back: up to 30 s, and
+  up to about 60 s when the check and the reapply each run to their 15 s
+  limit (every second, with a 2 s limit, while a `gated` or `none` shed
+  exists). On VZ
   a per-shed network helper holds the guest's network card, with no nftables
   rules to flush; see [VZ operations](../reference/vz-operations.md#the-network-helper).
   See [Security › Network profiles](../reference/security.md#network-profiles).
@@ -274,8 +277,9 @@ or other sheds.
 **Requirements (Firecracker).** An isolated shed needs the `nft` binary on the server's
 `PATH` and shed-server running as root, which the deb package's systemd unit
 does. Without them the create or start is refused with
-`503 NETWORK_ENFORCEMENT_UNAVAILABLE`; a server with only open sheds needs
-neither. See [Firecracker setup › Prerequisites](../getting-started/fc-setup.md#prerequisites).
+`503 NETWORK_ENFORCEMENT_UNAVAILABLE`. A server with only open sheds needs
+them for its sheds' host directories: without them an open shed runs but is
+served no `--local-dir`, `--add-dir` or server mount. See [Firecracker setup › Prerequisites](../getting-started/fc-setup.md#prerequisites).
 
 **VZ (macOS).** On an Apple Silicon build VZ holds `isolated`, `gated` and `none` with a per-shed network helper, with no `nft` and no root; see [Network](../reference/network.md#restricted-modes-on-vz) and [VZ operations](../reference/vz-operations.md#the-network-helper). A VZ build without the helper supports only `open`: `--network isolated` and `none` are refused there (`422 NETWORK_PROFILE_UNSUPPORTED`), and the server refuses `network.default_profile: isolated` or `none` at load. `--mounts` works on both backends.
 

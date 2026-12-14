@@ -2072,6 +2072,7 @@ Each check reports `PASS` / `WARN` / `FAIL`. The command exits non-zero if any `
 | `firecracker` | `firecracker` binary installed at `/usr/local/bin/firecracker` and reports a version |
 | `server.yaml` | Config parses cleanly via `loadConfig` (same parser as `shed-server serve`) |
 | `openat2` | The kernel has `openat2` (Linux 5.6 or newer), which host directories and server mounts need. `FAIL` when it is missing: no host directory or server mount is served |
+| `open-shed address binding` | Whether `open` sheds' addresses are bound to their ports on the bridge. `PASS` only when `nft` is installed and the live tables hold the binding as this server renders it: every rule, in order, of the bridge table's prerouting and postrouting chains and the `open` sheds' own chains, and of the `inet` table's input and forward chains, each hooked as rendered on the configured bridge; the TAP, MAC and address of each `open` shed recorded as running, in every set that holds it; and the bridge learns no MAC from link-local frames. `FAIL` without `nft` or on a kernel without the bridge's `no_linklocal_learn` option (host directories and server mounts are refused to `open` sheds), when the bridge learns from link-local frames while the server runs, when the table is absent while an `open` shed is recorded as running, and when the tables lack any part of the binding (naming it); `WARN` when the table is not applied and no shed runs (the server is not running or has no shed), when the tables or the sheds cannot be listed (run as root), when a shed's record cannot be read (it may be a running `open` shed's), and when `firecracker.bridge_name` is unset |
 | `kernel_path` | The configured kernel exists and is larger than 10 MB (sanity floor against truncated downloads) |
 | `bridge` | The bridge interface named in `firecracker.bridge_name` exists and is up |
 | `mount <name>` | One line per configured `mounts:` entry whose path has a symbolic link: `FAIL` for the link, `WARN` when the path could not be checked |
@@ -2239,7 +2240,7 @@ Nothing else is touched: not the bridge, not the NAT or `FORWARD` rules, not any
 other table, not another server's gate. The command stops the `shed-gate` process this server's record names (and any other `shed-gate` started with this server's control socket), and deletes the gate's input accept that `shed-server setup` added. A missing table, gate or rule, or a missing `nft` or `iptables`, counts as success. The
 command lists the `isolated`, `gated` and `none` sheds found in this server's metadata, because they
 lose their fence until `shed-server serve` starts again and reinstalls the
-tables. Stop `serve` first: a running server puts the tables back within 30 s.
+tables. Stop `serve` first: a running server puts the tables back at its next check (every 30 s, or every second while a `gated` or `none` shed exists).
 Tables another server on this host owns are refused without `--force` (see
 [Two servers on one host](fc-operations.md#two-servers-on-one-host)). A process
 the gate record names that answers on the gate's control socket, but not as the
